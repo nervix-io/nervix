@@ -29,23 +29,23 @@ use crate::application::cli_values::{HumanBytes, HumanDuration};
 #[derive(clap::Args, Debug, Clone, PartialEq)]
 #[command(next_help_heading = "Expression engine")]
 pub struct EngineArgs {
-    #[arg(long = WasmStackBytes::NAME, env = "NERVIX_WASM_STACK_BYTES", help = super::settings::capability_help::<WasmStackBytes>("Stack a guest's own frames may use in one call, which runs on this stack plus a fixed 1.5 MiB host allowance", HumanBytes(ubyte::ByteUnit::Byte(WasmStackBytes::default_value(&()).arch_into()))))]
+    #[arg(value_name = super::value_kind::BYTES, long = WasmStackBytes::NAME, env = "NERVIX_WASM_STACK_BYTES", help = super::settings::capability_help::<WasmStackBytes>("Stack a guest's own frames may use in one call, which runs on this stack plus a fixed 1.5 MiB host allowance", HumanBytes(ubyte::ByteUnit::Byte(WasmStackBytes::default_value(&()).arch_into()))))]
     pub wasm_stack_bytes: Option<HumanBytes>,
-    #[arg(long = WasmMemoryReservationBytes::NAME, env = "NERVIX_WASM_MEMORY_RESERVATION_BYTES", help = super::settings::capability_help::<WasmMemoryReservationBytes>("Virtual address reservation per guest memory", HumanBytes(ubyte::ByteUnit::Byte(WasmMemoryReservationBytes::default_value(&())))))]
+    #[arg(value_name = super::value_kind::BYTES, long = WasmMemoryReservationBytes::NAME, env = "NERVIX_WASM_MEMORY_RESERVATION_BYTES", help = super::settings::capability_help::<WasmMemoryReservationBytes>("Virtual address reservation per guest memory", HumanBytes(ubyte::ByteUnit::Byte(WasmMemoryReservationBytes::default_value(&())))))]
     pub wasm_memory_reservation_bytes: Option<HumanBytes>,
-    #[arg(long = WasmMemoryGuardBytes::NAME, env = "NERVIX_WASM_MEMORY_GUARD_BYTES", help = super::settings::capability_help::<WasmMemoryGuardBytes>("Unmapped guard on each side of every guest memory", HumanBytes(ubyte::ByteUnit::Byte(WasmMemoryGuardBytes::default_value(&())))))]
+    #[arg(value_name = super::value_kind::BYTES, long = WasmMemoryGuardBytes::NAME, env = "NERVIX_WASM_MEMORY_GUARD_BYTES", help = super::settings::capability_help::<WasmMemoryGuardBytes>("Unmapped guard on each side of every guest memory", HumanBytes(ubyte::ByteUnit::Byte(WasmMemoryGuardBytes::default_value(&())))))]
     pub wasm_memory_guard_bytes: Option<HumanBytes>,
-    #[arg(long = WasmMemoryGrowthReservationBytes::NAME, env = "NERVIX_WASM_MEMORY_GROWTH_RESERVATION_BYTES", help = super::settings::capability_help::<WasmMemoryGrowthReservationBytes>("Address space a guest memory reserves to grow into past its reservation", HumanBytes(ubyte::ByteUnit::Byte(WasmMemoryGrowthReservationBytes::default_value(&())))))]
+    #[arg(value_name = super::value_kind::BYTES, long = WasmMemoryGrowthReservationBytes::NAME, env = "NERVIX_WASM_MEMORY_GROWTH_RESERVATION_BYTES", help = super::settings::capability_help::<WasmMemoryGrowthReservationBytes>("Address space a guest memory reserves to grow into past its reservation", HumanBytes(ubyte::ByteUnit::Byte(WasmMemoryGrowthReservationBytes::default_value(&())))))]
     pub wasm_memory_growth_reservation_bytes: Option<HumanBytes>,
-    #[arg(long = VmInlineRowLimit::NAME, env = "NERVIX_VM_INLINE_ROW_LIMIT", help = format!("Largest batch executed inline without an extension call; zero admits every nonempty batch. Default: {}", VmInlineRowLimit::DEFAULT))]
+    #[arg(value_name = super::value_kind::COUNT, long = VmInlineRowLimit::NAME, env = "NERVIX_VM_INLINE_ROW_LIMIT", help = format!("Largest batch executed inline without an extension call; zero admits every nonempty batch. Default: {}", VmInlineRowLimit::DEFAULT))]
     pub vm_inline_row_limit: Option<usize>,
-    #[arg(long = VmRegexSearchCacheBytes::NAME, env = "NERVIX_VM_REGEX_SEARCH_CACHE_BYTES", help = format!("Lazy-DFA search cache bytes per compiled regex. Default: {}", VmRegexSearchCacheBytes::DEFAULT))]
+    #[arg(value_name = super::value_kind::BYTES, long = VmRegexSearchCacheBytes::NAME, env = "NERVIX_VM_REGEX_SEARCH_CACHE_BYTES", help = format!("Lazy-DFA search cache bytes per compiled regex. Default: {}", VmRegexSearchCacheBytes::DEFAULT))]
     pub vm_regex_search_cache_bytes: Option<HumanBytes>,
-    #[arg(long = VmDynamicPatternCacheCapacity::NAME, env = "NERVIX_VM_DYNAMIC_PATTERN_CACHE_CAPACITY", help = format!("Field-supplied regex patterns retained per call. Default: {}", VmDynamicPatternCacheCapacity::DEFAULT))]
+    #[arg(value_name = super::value_kind::COUNT, long = VmDynamicPatternCacheCapacity::NAME, env = "NERVIX_VM_DYNAMIC_PATTERN_CACHE_CAPACITY", help = format!("Field-supplied regex patterns retained per call. Default: {}", VmDynamicPatternCacheCapacity::DEFAULT))]
     pub vm_dynamic_pattern_cache_capacity: Option<usize>,
-    #[arg(long = VmPatternSetsPerBatch::NAME, env = "NERVIX_VM_PATTERN_SETS_PER_BATCH", help = format!("Dynamic contains_any sets retained per batch. Default: {}", VmPatternSetsPerBatch::DEFAULT))]
+    #[arg(value_name = super::value_kind::COUNT, long = VmPatternSetsPerBatch::NAME, env = "NERVIX_VM_PATTERN_SETS_PER_BATCH", help = format!("Dynamic contains_any sets retained per batch. Default: {}", VmPatternSetsPerBatch::DEFAULT))]
     pub vm_pattern_sets_per_batch: Option<usize>,
-    #[arg(long = UdfWatchdog::NAME, env = "NERVIX_UDF_WATCHDOG", help = format!("How long one call of a compiled Roto UDF may run before its batch fails. Default: {}", HumanDuration(UdfWatchdog::default_value(&()))))]
+    #[arg(value_name = super::value_kind::DURATION, long = UdfWatchdog::NAME, env = "NERVIX_UDF_WATCHDOG", help = format!("How long one call of a compiled Roto UDF may run before its batch fails. Default: {}", HumanDuration(UdfWatchdog::default_value(&()))))]
     pub udf_watchdog: Option<HumanDuration>,
 }
 

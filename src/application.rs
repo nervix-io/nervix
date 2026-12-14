@@ -555,18 +555,18 @@ impl Application {
             tracing.install_dns(&dns);
         }
         info!(
-            resolver_configuration = %dns_configuration.resolver_configuration.display(),
-            hosts_file = %dns_configuration.hosts_file.display(),
-            name_servers = ?dns_configuration.name_servers,
+            dns_resolver_config = %dns_configuration.resolver_configuration.display(),
+            dns_hosts_file = %dns_configuration.hosts_file.display(),
+            dns_name_server = ?dns_configuration.name_servers,
             "loaded the name resolver configuration"
         );
 
         info!(
-            grpc_mode = grpc_mode.scheme(),
-            grpc_listen_addr = %grpc_listen_addr,
-            grpc_advertise_addr = %grpc_advertise_url,
-            http_listen_addr = %http_listen_addr,
-            https_listen_addr = %https_listen_addr,
+            client_session_grpc_server_transport_mode = grpc_mode.scheme(),
+            client_session_grpc_server_listen_addr = %grpc_listen_addr,
+            client_session_grpc_server_advertise_url = %grpc_advertise_url,
+            endpoint_http_listen_addr = %http_listen_addr,
+            endpoint_https_listen_addr = %https_listen_addr,
             observability_listen_addr = %observability_listen_addr,
             web_console_listen_addr = %web_console_listen_addr,
             interconnect_listen_addr = %interconnect_listen_addr,
@@ -578,14 +578,14 @@ impl Application {
             raft_election_timeout_max = ?raft_timings.election_timeout_max(),
             gossip_interval = ?settings.membership.gossip_interval(),
             clock_skew_tolerance = ?settings.membership.clock_skew_tolerance(),
-            memory = %memory,
-            replica_count,
-            state_snapshot_interval = ?state_snapshot_interval,
+            node_memory_limit = %memory,
+            runtime_state_replica_count = replica_count,
+            runtime_state_snapshot_interval = ?state_snapshot_interval,
             cluster_id,
             %node_id,
-            bootstrap = cluster_bootstrap_host.as_deref().unwrap_or(""),
-            db_path = db_path.display().to_string(),
-            temp_dir = temp_dir.display().to_string(),
+            cluster_bootstrap_host = cluster_bootstrap_host.as_deref().unwrap_or(""),
+            node_data_directory = db_path.display().to_string(),
+            node_temp_directory = temp_dir.display().to_string(),
             resource_max_archive_bytes = resource_store_limits.max_archive_bytes,
             resource_max_extracted_bytes = resource_store_limits.max_extracted_bytes,
             resource_max_file_count = resource_store_limits.max_file_count,

@@ -1746,6 +1746,16 @@ parameter, its `ALTER CLUSTER SET` keyword in the same upper case and its `DESCR
 A repeatable option keeps its singular name, and its variable takes a comma-separated list, as
 `--dns-name-server` and `NERVIX_DNS_NAME_SERVER` do. An option has exactly one spelling.
 
+Help shows every option that takes a value with the kind of value it takes, and parse errors and
+the generated reference show the same word: `--node-data-directory <PATH>`,
+`--public-listener-io-idle-timeout <DURATION>`. The name says what the value is for, so the
+placeholder never repeats it. The kinds are `ADDR` (a host or IP address with its port), `URL`,
+`PATH` (a file or directory), `NAME` (an identifier), `PASSWORD`, `JSON` (an inline document),
+`TAGS` (`key=value` tags), `LIST` (names separated by commas, in order), `MODE` (one of the choices
+the option lists), `BOOL`, `DURATION` (such as `250ms` or `15m`), `BYTES` (such as `64MiB`),
+`COUNT` (a whole number of the things the name counts), `PERCENT`, `PERMILLE`, `FACTOR` (a whole
+multiplier) and `RATIO` (a fraction from 0 to 1).
+
 A name is built from these parts, in this order, each used only when the reader needs it:
 
 1. **The consumer**: the one service, operation or component that reads the value. Examples are
@@ -1811,6 +1821,7 @@ the server-image [deployment checks](installation-kubernetes.md#deployment-quali
 native architectures. Values, defaults, units, bounds and behaviour stay as they were.
 
 Unit tests at the command-line edge require every option to read the variable its name gives,
+every option that takes a value to show one of the kinds above, agreeing with the type it parses,
 every settings option to be named by its definition, the session server's options to carry their
 twins, and the help of the refusal drain timeout, the WebSocket write buffer and the accept retry
 delay to name the services each reaches. The registered `node-settings-command-line` Bolero
@@ -2058,7 +2069,11 @@ come from the declarations.
 Startup reports resolved settings with credentials and sensitive material redacted: the
 `starting nervix server` line at `info` names the Raft heartbeat and the election timeouts derived
 from it, the gossip interval, the clock-skew tolerance, the memory limit with where it came
-from, and the storage key source as `file <path>`, `inline (redacted)` or `none`. Gossip exposes per-node prerequisites and the running committed revision. `DESCRIBE CLUSTER`
+from, and the storage key source as `file <path>`, `inline (redacted)` or `none`. Each key is the
+name of the option its value comes from in snake case, such as `node_data_directory` and
+`runtime_state_replica_count`; a value resolved from several options is named for what it is, such
+as `client_session_grpc_server_listen_addr`, the session server's HTTP or HTTPS listen address by
+its transport mode. Gossip exposes per-node prerequisites and the running committed revision. `DESCRIBE CLUSTER`
 shows each live node's prerequisites and the timings that differ from the leader's, and
 `nervix_cluster_timing_drift_nodes` counts those nodes. Committed parameters and capability
 records, once a node announces them, are reported beside the running values they govern, with the

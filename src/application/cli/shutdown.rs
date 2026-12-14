@@ -25,6 +25,7 @@ use crate::application::{
 #[command(next_help_heading = "Shutdown")]
 pub struct ShutdownArgs {
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = ShutdownTimeout::NAME,
         env = "NERVIX_SHUTDOWN_TIMEOUT",
         default_value_t = HumanDuration(ShutdownTimeout::default_value(&())),
@@ -32,6 +33,7 @@ pub struct ShutdownArgs {
     )]
     pub shutdown_timeout: HumanDuration,
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = TaskGracePeriod::NAME,
         env = "NERVIX_SHUTDOWN_TASK_GRACE_PERIOD",
         default_value_t = HumanDuration(TaskGracePeriod::default_value(&())),

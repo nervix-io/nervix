@@ -29,6 +29,7 @@ use crate::application::cli_values::{HumanDuration, parse_trace_sample_ratio};
 #[command(next_help_heading = "Trace export")]
 pub struct TraceExportArgs {
     #[arg(
+        value_name = super::value_kind::RATIO,
         long = TraceSampleRatio::NAME,
         env = "NERVIX_NODE_TRACE_EXPORT_SAMPLE_RATIO",
         value_parser = parse_trace_sample_ratio,
@@ -39,6 +40,7 @@ pub struct TraceExportArgs {
     )]
     pub otel_trace_sample_ratio: Option<SampleRatio>,
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = TraceExportTimeout::NAME,
         env = "NERVIX_NODE_TRACE_EXPORT_TIMEOUT",
         help = capability_help::<TraceExportTimeout>(
@@ -48,6 +50,7 @@ pub struct TraceExportArgs {
     )]
     pub otel_trace_export_timeout: Option<HumanDuration>,
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = TraceExportInterval::NAME,
         env = "NERVIX_NODE_TRACE_EXPORT_INTERVAL",
         help = capability_help::<TraceExportInterval>(
@@ -57,6 +60,7 @@ pub struct TraceExportArgs {
     )]
     pub otel_trace_export_interval: Option<HumanDuration>,
     #[arg(
+        value_name = super::value_kind::COUNT,
         long = TraceQueueCapacity::NAME,
         env = "NERVIX_NODE_TRACE_EXPORT_QUEUE_CAPACITY",
         help = capability_help::<TraceQueueCapacity>(
@@ -66,6 +70,7 @@ pub struct TraceExportArgs {
     )]
     pub otel_trace_queue_capacity: Option<NonZeroU64>,
     #[arg(
+        value_name = super::value_kind::COUNT,
         long = TraceExportBatchSpans::NAME,
         env = "NERVIX_NODE_TRACE_EXPORT_BATCH_SPANS",
         help = capability_help::<TraceExportBatchSpans>(

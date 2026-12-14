@@ -41,6 +41,7 @@ pub const NODE_TAGS_OPTION: &str = "node-tags";
 #[command(next_help_heading = "Identity, addresses and paths")]
 pub struct NodeArgs {
     #[arg(
+        value_name = super::value_kind::ADDR,
         long = "client-session-grpc-server-http-listen-addr",
         env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_LISTEN_ADDR",
         default_value = "127.0.0.1:47391",
@@ -48,6 +49,7 @@ pub struct NodeArgs {
     )]
     pub addr: String,
     #[arg(
+        value_name = super::value_kind::MODE,
         long = "client-session-grpc-server-transport-mode",
         env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_TRANSPORT_MODE",
         value_enum,
@@ -56,12 +58,14 @@ pub struct NodeArgs {
     )]
     pub grpc_mode: InternalTransportMode,
     #[arg(
+        value_name = super::value_kind::ADDR,
         long = "client-session-grpc-server-https-listen-addr",
         env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTPS_LISTEN_ADDR",
         help = "HTTPS listen address for native client sessions"
     )]
     pub grpc_https_listen_addr: Option<String>,
     #[arg(
+        value_name = super::value_kind::ADDR,
         long = "client-session-grpc-server-https-advertise-addr",
         env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTPS_ADVERTISE_ADDR",
         help = "HTTPS address advertised to native session clients"
@@ -69,17 +73,20 @@ pub struct NodeArgs {
     pub grpc_https_advertise_addr: Option<String>,
     /// PEM certificate chain presented to native session clients in HTTPS mode; loaded at startup.
     #[arg(
+        value_name = super::value_kind::PATH,
         long = "client-session-grpc-server-tls-cert",
         env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_CERT"
     )]
     pub grpc_tls_cert: Option<PathBuf>,
     /// Matching PEM private key for the native session certificate; loaded at startup.
     #[arg(
+        value_name = super::value_kind::PATH,
         long = "client-session-grpc-server-tls-key",
         env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_KEY"
     )]
     pub grpc_tls_key: Option<PathBuf>,
     #[arg(
+        value_name = super::value_kind::ADDR,
         long = "endpoint-http-listen-addr",
         env = "NERVIX_ENDPOINT_HTTP_LISTEN_ADDR",
         default_value = "0.0.0.0:8080",
@@ -87,6 +94,7 @@ pub struct NodeArgs {
     )]
     pub http_listen_addr: String,
     #[arg(
+        value_name = super::value_kind::ADDR,
         long = "endpoint-https-listen-addr",
         env = "NERVIX_ENDPOINT_HTTPS_LISTEN_ADDR",
         default_value = "0.0.0.0:8443",
@@ -94,6 +102,7 @@ pub struct NodeArgs {
     )]
     pub https_listen_addr: String,
     #[arg(
+        value_name = super::value_kind::ADDR,
         long,
         env = "NERVIX_OBSERVABILITY_LISTEN_ADDR",
         default_value = "0.0.0.0:9090"
@@ -102,38 +111,42 @@ pub struct NodeArgs {
     /// The OpenTelemetry collector the node exports its own traces to over OTLP gRPC, such as
     /// `http://collector:4317`. Without it the node exports no traces.
     #[arg(
+        value_name = super::value_kind::URL,
         long = "node-trace-export-otlp-endpoint",
         env = "NERVIX_NODE_TRACE_EXPORT_OTLP_ENDPOINT"
     )]
     pub otel_otlp_endpoint: Option<String>,
     /// The OpenTelemetry service name the node's exported traces carry.
     #[arg(
+        value_name = super::value_kind::NAME,
         long = "node-trace-export-service-name",
         env = "NERVIX_NODE_TRACE_EXPORT_SERVICE_NAME",
         default_value = "nervix"
     )]
     pub otel_service_name: String,
     #[arg(
+        value_name = super::value_kind::ADDR,
         long,
         env = "NERVIX_WEB_CONSOLE_LISTEN_ADDR",
         default_value = "0.0.0.0:47420"
     )]
     pub web_console_listen_addr: String,
-    #[arg(long, env = "NERVIX_WEB_CONSOLE_ADVERTISE_ADDR")]
+    #[arg(value_name = super::value_kind::ADDR, long, env = "NERVIX_WEB_CONSOLE_ADVERTISE_ADDR")]
     pub web_console_advertise_addr: Option<String>,
-    #[arg(long, env = "NERVIX_WEB_CONSOLE_HTTPS_LISTEN_ADDR")]
+    #[arg(value_name = super::value_kind::ADDR, long, env = "NERVIX_WEB_CONSOLE_HTTPS_LISTEN_ADDR")]
     pub web_console_https_listen_addr: Option<String>,
-    #[arg(long, env = "NERVIX_WEB_CONSOLE_TLS_CERT")]
+    #[arg(value_name = super::value_kind::PATH, long, env = "NERVIX_WEB_CONSOLE_TLS_CERT")]
     pub web_console_tls_cert: Option<PathBuf>,
-    #[arg(long, env = "NERVIX_WEB_CONSOLE_TLS_KEY")]
+    #[arg(value_name = super::value_kind::PATH, long, env = "NERVIX_WEB_CONSOLE_TLS_KEY")]
     pub web_console_tls_key: Option<PathBuf>,
-    #[arg(long, env = "NERVIX_CLUSTER_ID", default_value = "default")]
+    #[arg(value_name = super::value_kind::NAME, long, env = "NERVIX_CLUSTER_ID", default_value = "default")]
     pub cluster_id: String,
-    #[arg(long, env = "NERVIX_NODE_ID")]
+    #[arg(value_name = super::value_kind::NAME, long, env = "NERVIX_NODE_ID")]
     pub node_id: ClusterNodeName,
     /// Read as text and validated when the identity is resolved, so a refused tag ends the process
     /// as every other option relationship does.
     #[arg(
+        value_name = super::value_kind::TAGS,
         long = NODE_TAGS_OPTION,
         env = "NERVIX_NODE_TAGS",
         value_delimiter = ',',
@@ -144,25 +157,27 @@ pub struct NodeArgs {
     )]
     pub node_tags: Vec<String>,
     #[arg(
+        value_name = super::value_kind::ADDR,
         long = "client-session-grpc-server-http-advertise-addr",
         env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_ADVERTISE_ADDR",
         help = "Plaintext HTTP/2 address advertised to native session clients"
     )]
     pub grpc_advertise_addr: Option<String>,
-    #[arg(long, env = "NERVIX_INTERCONNECT_LISTEN_ADDR")]
+    #[arg(value_name = super::value_kind::ADDR, long, env = "NERVIX_INTERCONNECT_LISTEN_ADDR")]
     pub interconnect_listen_addr: Option<String>,
-    #[arg(long, env = "NERVIX_INTERCONNECT_ADVERTISE_ADDR")]
+    #[arg(value_name = super::value_kind::ADDR, long, env = "NERVIX_INTERCONNECT_ADVERTISE_ADDR")]
     pub interconnect_advertise_addr: Option<String>,
-    #[arg(long, env = "NERVIX_INTERCONNECT_TLS_CA")]
+    #[arg(value_name = super::value_kind::PATH, long, env = "NERVIX_INTERCONNECT_TLS_CA")]
     pub interconnect_tls_ca: PathBuf,
-    #[arg(long, env = "NERVIX_INTERCONNECT_TLS_CERT")]
+    #[arg(value_name = super::value_kind::PATH, long, env = "NERVIX_INTERCONNECT_TLS_CERT")]
     pub interconnect_tls_cert: PathBuf,
-    #[arg(long, env = "NERVIX_INTERCONNECT_TLS_KEY")]
+    #[arg(value_name = super::value_kind::PATH, long, env = "NERVIX_INTERCONNECT_TLS_KEY")]
     pub interconnect_tls_key: PathBuf,
     #[arg(long, env = "NERVIX_ALLOW_BOOTSTRAP", default_value_t = false)]
     pub allow_bootstrap: bool,
     /// The user this node creates with `--initial-user-password` when no user of that name exists.
     #[arg(
+        value_name = super::value_kind::NAME,
         long = "initial-user-name",
         env = "NERVIX_INITIAL_USER_NAME",
         default_value = DEFAULT_USER
@@ -170,14 +185,16 @@ pub struct NodeArgs {
     pub default_user: String,
     /// The password of the initial user, which this node creates while that user does not exist.
     #[arg(
+        value_name = super::value_kind::PASSWORD,
         long = "initial-user-password",
         env = "NERVIX_INITIAL_USER_PASSWORD",
         hide_env_values = true
     )]
     pub init_default_user_password: Option<String>,
-    #[arg(long, env = "NERVIX_CLUSTER_BOOTSTRAP_HOST")]
+    #[arg(value_name = super::value_kind::ADDR, long, env = "NERVIX_CLUSTER_BOOTSTRAP_HOST")]
     pub cluster_bootstrap_host: Option<String>,
     #[arg(
+        value_name = super::value_kind::PATH,
         long,
         env = "NERVIX_STORAGE_KEYS_FILE",
         conflicts_with = "storage_keys",
@@ -187,6 +204,7 @@ pub struct NodeArgs {
     )]
     pub storage_keys_file: Option<PathBuf>,
     #[arg(
+        value_name = super::value_kind::JSON,
         long,
         env = "NERVIX_STORAGE_KEYS",
         hide_env_values = true,
@@ -196,6 +214,7 @@ pub struct NodeArgs {
     )]
     pub storage_keys: Option<String>,
     #[arg(
+        value_name = super::value_kind::PATH,
         long,
         env = "NERVIX_DNS_RESOLVER_CONFIG",
         default_value = nervix_dns::SYSTEM_RESOLVER_CONFIGURATION,
@@ -204,6 +223,7 @@ pub struct NodeArgs {
     )]
     pub dns_resolver_config: PathBuf,
     #[arg(
+        value_name = super::value_kind::PATH,
         long,
         env = "NERVIX_DNS_HOSTS_FILE",
         default_value = nervix_dns::SYSTEM_HOSTS_FILE,
@@ -211,6 +231,7 @@ pub struct NodeArgs {
     )]
     pub dns_hosts_file: PathBuf,
     #[arg(
+        value_name = super::value_kind::ADDR,
         long = "dns-name-server",
         env = "NERVIX_DNS_NAME_SERVER",
         value_delimiter = ',',
@@ -221,12 +242,14 @@ pub struct NodeArgs {
     /// The directory of this node's stores and resources: its node database, the consensus
     /// database beneath it and its resource versions.
     #[arg(
+        value_name = super::value_kind::PATH,
         long = "node-data-directory",
         env = "NERVIX_NODE_DATA_DIRECTORY",
         default_value = "./.nervix-db"
     )]
     pub db_path: String,
     #[arg(
+        value_name = super::value_kind::PATH,
         long = "node-temp-directory",
         env = "NERVIX_NODE_TEMP_DIRECTORY",
         default_value = crate::runtime::DEFAULT_TEMP_DIR,
@@ -353,7 +376,7 @@ impl TryFrom<NodeArgs> for NodeIdentity {
             .as_deref()
             .map(|addr| {
                 addr.parse::<NodeEndpoint>().map_err(|error| {
-                    Report::new(AppError::ParseWebConsoleListenAddress).attach_printable(error)
+                    Report::new(AppError::ParseWebConsoleAdvertiseAddress).attach_printable(error)
                 })
             })
             .transpose()?;
