@@ -534,10 +534,9 @@ impl RelayPeerOwner {
         if state.watermarks.get(&record.attempt.channel).is_some()
             && let Some(note) = record.take_note()
         {
-            grant.reservation = grant
-                .reservation
-                .merge(note)
-                .verified("a grant's charges come from one memory class within its capacity");
+            grant.reservation = grant.reservation.merge(note).verified(
+                "a grant's watermark charge was split from the grant's own arriving charge",
+            );
         }
         state
             .active_channels

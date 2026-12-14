@@ -31,7 +31,7 @@
 
 use ahash::{HashMap, HashMapExt as _};
 use arch_into::ArchInto as _;
-use nervix_execution::Reservation;
+use nervix_execution::{DataKind, Reservation};
 
 use super::*;
 use crate::RelayChannelRetention;
@@ -68,9 +68,12 @@ pub(crate) struct RelayChannelWatermarks {
     /// longer retention's floor lies below it, so the floors fall as their retention grows, and the
     /// first floor at or above a retention is the highest floor of every retention at least as long.
     floors: BTreeMap<RelayChannelRetention, [u8; 16]>,
-    /// The memory in the node's total every retained watermark and floor is charged for, or `None`
-    /// while the set retains neither.
-    charge: Option<Reservation>,
+    /// The memory in the node's total every retained watermark and floor is charged for, by the
+    /// kind of work that reserved it: a grant reserves its watermark with its delivery's arriving
+    /// batch, and a cancellation that fences a position reserves its watermark as a transfer's
+    /// bookkeeping. Charges of different kinds never merge, so each kind keeps its own, and a kind
+    /// with nothing charged has no entry.
+    charges: BTreeMap<DataKind, Reservation>,
 }
 
 // A forgotten watermark returns its charge, out of which the floor that forgetting it may add
@@ -112,7 +115,7 @@ impl RelayChannelWatermarks {
             retentions: BTreeMap::new(),
             next_order: 0,
             floors: BTreeMap::new(),
-            charge: None,
+            charges: BTreeMap::new(),
         }
     }
 
@@ -312,7 +315,7 @@ impl RelayChannelWatermarks {
         self.expiries.clear();
         self.retentions.clear();
         self.floors.clear();
-        self.charge = None;
+        self.charges.clear();
     }
 
     fn take_order(&mut self) -> u64 {
@@ -332,15 +335,18 @@ impl RelayChannelWatermarks {
         reason.capacity().arch_into()
     }
 
-    /// Add `note`, the charge of a watermark the set now retains, to the set's charge.
+    /// Add `note`, the charge of a watermark the set now retains, to the set's charge of its kind.
     fn take_charge(&mut self, note: Reservation) {
-        let charge = match self.charge.take() {
-            Some(charge) => charge
-                .merge(note)
-                .verified("one memory class never charges more than its capacity, which fits u32"),
+        let kind = note.charge().data_kind().assured(
+            "a grant and a cancellation both reserve a watermark's charge in the node's total",
+        );
+        let charge = match self.charges.remove(&kind) {
+            Some(charge) => charge.merge(note).assured(
+                "charges of one kind against one node's total merge, and the total fits u64",
+            ),
             None => note,
         };
-        self.charge = Some(charge);
+        self.charges.insert(kind, charge);
     }
 
     /// Charge `status`'s rejection reason on top of the set's charge. When the node's total
@@ -351,10 +357,13 @@ impl RelayChannelWatermarks {
         if reason == 0 {
             return status;
         }
-        let charge = self
-            .charge
-            .as_mut()
+        // The reason may grow any of the set's charges: each counts in the same total, and every
+        // release draws from all of them.
+        let mut charge = self
+            .charges
+            .first_entry()
             .verified("a retained watermark's own charge is held before its reason is charged");
+        let charge = charge.get_mut();
         let Some(target) = charge.bytes().checked_add(reason) else {
             return RelayAdmissionStatus::Rejected(String::new());
         };
@@ -371,21 +380,37 @@ impl RelayChannelWatermarks {
         }
     }
 
-    /// Return `bytes` of the set's charge to the node's total.
+    /// Return `bytes` of the set's charges to the node's total, from the kinds in their order:
+    /// a kind that may use an extra gives back before a kind that stays within Data, so what the
+    /// set holds above Data returns first.
     fn release(&mut self, bytes: u64) {
-        if bytes == 0 {
-            return;
-        }
-        let charge = self
-            .charge
-            .take()
-            .verified("the set holds the charge of every watermark it retains");
-        let (released, kept) = charge
-            .split(bytes)
-            .verified("the set holds the charge of every watermark it retains");
-        drop(released);
-        if kept.bytes() > 0 {
-            self.charge = Some(kept);
+        let mut remaining = bytes;
+        while remaining > 0 {
+            let charge = self
+                .charges
+                .first_entry()
+                .verified("the set holds the charge of every watermark and floor it retains")
+                .remove();
+            let held = charge.bytes();
+            let Some(left) = held.checked_sub(remaining) else {
+                drop(charge);
+                remaining = remaining
+                    .checked_sub(held)
+                    .verified("the charge holds less than what remains to release");
+                continue;
+            };
+            let kind = charge
+                .charge()
+                .data_kind()
+                .verified("the set keeps only charges against the node's total");
+            let (released, kept) = charge
+                .split(remaining)
+                .verified("the charge holds at least what remains to release");
+            drop(released);
+            if left > 0 {
+                self.charges.insert(kind, kept);
+            }
+            remaining = 0;
         }
     }
 
@@ -464,10 +489,13 @@ impl WatermarkExpiry {
 impl RelayChannelWatermarks {
     /// The memory in the node's total the set holds charged for its watermarks.
     pub(super) fn charged_bytes(&self) -> u64 {
-        match &self.charge {
-            Some(charge) => charge.bytes(),
-            None => 0,
+        let mut charged = 0_u64;
+        for charge in self.charges.values() {
+            charged = charged
+                .checked_add(charge.bytes())
+                .assured("a test's charges fit u64 bytes");
         }
+        charged
     }
 
     /// What the set's watermarks and floors call for: each watermark's entries and the rejection

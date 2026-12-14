@@ -72,6 +72,15 @@ impl Charge {
             Self::Data(kind) => kind.budget_name(),
         }
     }
+
+    /// The kind of work a charge against the node's total reserved for, or `None` for a charge of
+    /// a memory class.
+    pub fn data_kind(self) -> Option<DataKind> {
+        match self {
+            Self::Class(_) => None,
+            Self::Data(kind) => Some(kind),
+        }
+    }
 }
 
 impl From<MemoryClass> for Charge {

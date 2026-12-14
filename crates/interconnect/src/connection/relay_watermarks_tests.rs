@@ -55,6 +55,16 @@ fn note(executor: &Executor) -> Reservation {
         .assured("the fixture's Data holds a watermark's charge")
 }
 
+/// One watermark's charge, reserved as a cancellation that fences a position reserves it.
+fn fence(executor: &Executor) -> Reservation {
+    executor
+        .try_reserve(
+            nervix_execution::DataKind::Transfer,
+            RelayChannelWatermarks::watermark_charge(),
+        )
+        .assured("the fixture's Data holds a watermark's charge")
+}
+
 fn reserved(executor: &Executor) -> u64 {
     executor.snapshot().data.total_bytes
 }
@@ -397,6 +407,58 @@ fn a_rejection_reason_is_charged_or_left_out_for_want_of_room() {
     );
     assert_eq!(watermarks.charged_bytes(), watermarks.charge_owed());
     drop(filled);
+    watermarks.clear();
+    assert_eq!(reserved(&executor), 0);
+}
+
+/// A grant reserves its watermark with its delivery's arriving batch, and a cancellation that
+/// fences a position reserves its watermark as a transfer's bookkeeping. One peer's set retains
+/// both kinds side by side, charges each watermark's rejection reason on top, and returns every
+/// byte of both as their watermarks expire.
+#[test]
+fn a_granted_and_a_fenced_watermark_keep_their_own_kinds_of_charge() {
+    let executor = Executor::default();
+    let mut watermarks = RelayChannelWatermarks::new();
+    let start = Instant::now();
+    watermarks.record(
+        &attempt(1, 0),
+        RelayAdmissionStatus::Admitted,
+        retention(100),
+        Some(note(&executor)),
+        start,
+    );
+    watermarks.record(
+        &attempt(2, 0),
+        RelayAdmissionStatus::Cancelled,
+        retention(200),
+        Some(fence(&executor)),
+        start,
+    );
+    watermarks.record(
+        &attempt(3, 0),
+        RelayAdmissionStatus::Rejected("refused by the fixture".to_string()),
+        retention(300),
+        Some(fence(&executor)),
+        start,
+    );
+    watermarks.record(
+        &attempt(1, 1),
+        RelayAdmissionStatus::Rejected("refused again by the fixture".to_string()),
+        retention(100),
+        None,
+        at(start, 10),
+    );
+    assert_eq!(watermarks.len(), 3);
+    assert_eq!(watermarks.charged_bytes(), watermarks.charge_owed());
+    assert_eq!(reserved(&executor), watermarks.charge_owed());
+    watermarks.expire(at(start, 110), nothing_outstanding);
+    assert_eq!(watermarks.len(), 2);
+    assert_eq!(watermarks.charged_bytes(), watermarks.charge_owed());
+    assert_eq!(reserved(&executor), watermarks.charge_owed());
+    watermarks.expire(at(start, 300), nothing_outstanding);
+    assert_eq!(watermarks.len(), 0);
+    assert_eq!(watermarks.charged_bytes(), watermarks.charge_owed());
+    assert_eq!(reserved(&executor), watermarks.charge_owed());
     watermarks.clear();
     assert_eq!(reserved(&executor), 0);
 }
