@@ -82,6 +82,8 @@ enum ConsumerFrameKind {
     Settled,
     Ended,
     OwningHeartbeat,
+    /// Last, so that every other kind keeps the leading byte its corpus input names.
+    Fetch,
 }
 
 /// One frame of a stream, as the type its direction carries.
@@ -202,7 +204,9 @@ impl ConsumerFrameKind {
     fn direction(self) -> ConsumerDirection {
         match self {
             Self::Opening => ConsumerDirection::Opening,
-            Self::Settle | Self::ServingHeartbeat | Self::Close => ConsumerDirection::Serving,
+            Self::Settle | Self::Fetch | Self::ServingHeartbeat | Self::Close => {
+                ConsumerDirection::Serving
+            }
             Self::Opened
             | Self::Refused
             | Self::DeliveryStart
@@ -230,6 +234,7 @@ impl ConsumerFrameKind {
                 reference: identity(arbitrary),
                 answer: answer(arbitrary),
             }),
+            Self::Fetch => ConsumerFrame::Item(ConsumerItem::Fetch),
             Self::ServingHeartbeat => ConsumerFrame::Item(ConsumerItem::Heartbeat),
             Self::Close => ConsumerFrame::Item(ConsumerItem::Close),
             Self::Opened => ConsumerFrame::Event(ConsumerEvent::Opened {
@@ -285,6 +290,7 @@ impl ConsumerFrame {
             Self::Opening(OpenConsumerStream { .. }) => ConsumerFrameKind::Opening,
             Self::Item(item) => match item {
                 ConsumerItem::Settle { .. } => ConsumerFrameKind::Settle,
+                ConsumerItem::Fetch => ConsumerFrameKind::Fetch,
                 ConsumerItem::Heartbeat => ConsumerFrameKind::ServingHeartbeat,
                 ConsumerItem::Close => ConsumerFrameKind::Close,
             },
@@ -404,6 +410,7 @@ fn chunk_of(length: usize) -> ConsumerFrame {
 /// sends in one.
 fn boundary_frames() -> Vec<ConsumerFrame> {
     let mut frames = vec![
+        ConsumerFrame::Item(ConsumerItem::Fetch),
         ConsumerFrame::Item(ConsumerItem::Heartbeat),
         ConsumerFrame::Item(ConsumerItem::Close),
         ConsumerFrame::Event(ConsumerEvent::Ended),

@@ -13,11 +13,13 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use error_stack::ResultExt as _;
 use nervix_connector::{
     IngestorAckPolicy, IngestorConnector as _, IngestorHost, ResolvedClientConfig,
 };
 use nervix_connector_rabbitmq::{
-    RabbitMqConsumerMode, RabbitMqQueueIngestor, RabbitMqQueueIngestorPlan,
+    RabbitMqConsumerMode, RabbitMqQueueIngestor, RabbitMqQueueIngestorError,
+    RabbitMqQueueIngestorPlan,
 };
 
 use super::{
@@ -54,7 +56,9 @@ impl IngestorComposition for RabbitMqQueueIngestorStartPlan {
         client: ResolvedClientConfig,
         _host: &IngestorHost,
     ) -> error_stack::Result<RabbitMqQueueIngestorPlan, IngestorStartError> {
-        let consumer_mode = self.consumer_mode();
+        let consumer_mode = self
+            .consumer_mode(&client.entries)
+            .change_context_lazy(|| unit.ingestor.initialize_failure())?;
         Ok(RabbitMqQueueIngestorPlan::new(
             client.entries,
             self.queue,
@@ -65,14 +69,19 @@ impl IngestorComposition for RabbitMqQueueIngestorStartPlan {
 }
 
 impl RabbitMqQueueIngestorStartPlan {
-    fn consumer_mode(&self) -> RabbitMqConsumerMode {
+    /// The consumer the delivery mode asks for: under `NO ACK`, a window of deliveries the client's
+    /// ingestor settings size; otherwise the prefetch window the mode keeps unacknowledged.
+    fn consumer_mode(
+        &self,
+        config: &[nervix_models::ClientConfigEntry],
+    ) -> error_stack::Result<RabbitMqConsumerMode, RabbitMqQueueIngestorError> {
         match self.acknowledgement {
-            None => RabbitMqConsumerMode::NoAck,
-            Some(BrokerAcknowledgement::Sequential { .. }) => RabbitMqConsumerMode::Ack {
+            None => RabbitMqConsumerMode::no_ack(config),
+            Some(BrokerAcknowledgement::Sequential { .. }) => Ok(RabbitMqConsumerMode::Ack {
                 prefetch: std::num::NonZeroU16::MIN,
-            },
+            }),
             Some(BrokerAcknowledgement::Parallel { max, .. }) => {
-                RabbitMqConsumerMode::Ack { prefetch: max }
+                Ok(RabbitMqConsumerMode::Ack { prefetch: max })
             }
         }
     }

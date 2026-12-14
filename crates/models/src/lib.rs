@@ -77,7 +77,9 @@ mod password_credential;
 mod placement;
 mod prerequisites;
 pub use node_operations::*;
-pub use password_credential::{PasswordCost, PasswordCredential};
+pub use password_credential::{
+    PasswordCost, PasswordCredential, PasswordProfileError, UserPassword,
+};
 mod mqtt_session_retirement;
 mod processor;
 mod quiesce;
@@ -144,6 +146,8 @@ pub use completion::{
     BuiltinFunctionScope, CodecDirection, RelayQuestion, RelayRule, SemanticReference,
     WindowRouteValue,
 };
+/// The required receive limit of a Pulsar client.
+pub use connector::PULSAR_MAX_MESSAGE_SIZE_KEY;
 pub use connector::{
     AcknowledgementConfirmation, AlterClient, AlterClientError, AlterClientOperation,
     AzureBlobConfigEntry, BufferBound, BufferCapacity, BufferOverflow, CLICKHOUSE_EXCEPTION_NAMES,
@@ -261,16 +265,17 @@ pub use connector::{
     PulsarIngestorEntity, PulsarSubscription, PulsarSubscriptionName, PulsarSubscriptionOwnership,
     PulsarSubscriptionType, PulsarTopicEmitter, PulsarTopicEmitterChange, PulsarTopicEmitterMode,
     PulsarTopicIngestor, PulsarTopicIngestorAlteration, PulsarTopicIngestorChange, PulsarTopicName,
-    PulsarTopicPublishingMode, QuiescedIntake, RABBITMQ_MESSAGE_SIZE_REFUSAL, RABBITMQ_REPLY_CODES,
-    REDIS_PUBSUB_EXTERNAL_CODES, RabbitMqConfigEntry, RabbitMqEmitter, RabbitMqEmitterChange,
-    RabbitMqEmitterEntity, RabbitMqEmitterMode, RabbitMqExchangeEmitter,
-    RabbitMqExchangeEmitterChange, RabbitMqExchangeName, RabbitMqExchangePublishingMode,
-    RabbitMqIngestMode, RabbitMqIngestor, RabbitMqIngestorEntity, RabbitMqQueueEmitter,
-    RabbitMqQueueEmitterChange, RabbitMqQueueIngestor, RabbitMqQueueIngestorAlteration,
-    RabbitMqQueueIngestorChange, RabbitMqQueueName, RabbitMqQueuePublishingMode, RateLimit,
-    RateLimitDeclaration, RateLimitHandling, RateLimitRefusal, RateLimits, RatePeriodError,
-    RateQuantity, RateQuantityError, RedisChannelName, RedisChannelPattern, RedisConfigEntry,
-    RedisEmitter, RedisEmitterChange, RedisEmitterEntity, RedisIngestor, RedisIngestorAlteration,
+    PulsarTopicPublishingMode, QuiescedIntake, RABBITMQ_MESSAGE_SIZE_REFUSAL,
+    RABBITMQ_NO_ACK_BUFFER_MESSAGES, RABBITMQ_REPLY_CODES, REDIS_PUBSUB_EXTERNAL_CODES,
+    RabbitMqConfigEntry, RabbitMqEmitter, RabbitMqEmitterChange, RabbitMqEmitterEntity,
+    RabbitMqEmitterMode, RabbitMqExchangeEmitter, RabbitMqExchangeEmitterChange,
+    RabbitMqExchangeName, RabbitMqExchangePublishingMode, RabbitMqIngestMode, RabbitMqIngestor,
+    RabbitMqIngestorEntity, RabbitMqQueueEmitter, RabbitMqQueueEmitterChange,
+    RabbitMqQueueIngestor, RabbitMqQueueIngestorAlteration, RabbitMqQueueIngestorChange,
+    RabbitMqQueueName, RabbitMqQueuePublishingMode, RateLimit, RateLimitDeclaration,
+    RateLimitHandling, RateLimitRefusal, RateLimits, RatePeriodError, RateQuantity,
+    RateQuantityError, RedisChannelName, RedisChannelPattern, RedisConfigEntry, RedisEmitter,
+    RedisEmitterChange, RedisEmitterEntity, RedisIngestor, RedisIngestorAlteration,
     RedisIngestorEntity, RedisPubSubEmitter, RedisPubSubEmitterChange, RedisPubSubEmitterMode,
     RedisPubSubIngestMode, RedisPubSubIngestor, RedisPubSubIngestorChange,
     RedisPubSubPublishingMode, RedisSubscriptionTarget, ReplacedHeaderWrite, RuntimeCapability,

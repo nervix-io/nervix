@@ -5,7 +5,8 @@
 //! - **Owns.** Simulation configuration, host supervision, the real-time escape bound around a run
 //!   and its cleanup, the first panic of each thread, the simulated UTC clock and entropy each
 //!   simulated host is given, and the semantic event trace a replay is compared by.
-//! - **Depends on.** Turmoil and Tokio test runtimes, and the Rustls clock contract.
+//! - **Depends on.** Turmoil and Tokio test runtimes, the Rustls clock contract, and the stack a
+//!   node declares for each of its runtime workers.
 //! - **Must not know.** Product graph state, connector drivers, or persisted cluster state.
 
 use std::{
@@ -306,6 +307,14 @@ impl ProgressCell {
 }
 
 impl SimulationConfig {
+    /// The stack of the scheduler thread. It polls every simulated host's tasks, so it gets the
+    /// stack a node gives each of its own runtime workers, and a simulated node's deepest task fits
+    /// as it does on a real one.
+    fn scheduler_stack_bytes() -> usize {
+        usize::try_from(nervix_execution::RuntimeThreadStackSize::default_bytes().as_u64())
+            .assured("the declared worker stack fits the address space")
+    }
+
     pub fn run<F>(self, scenario: &'static str, setup: F) -> Result<(), SimulationError>
     where
         F: for<'a> FnOnce(&mut turmoil::Sim<'a>) + Send + 'static,
@@ -338,6 +347,7 @@ impl SimulationConfig {
         let scheduler_progress = StdArc::clone(&progress);
         let scheduler = nervix_primitives::thread::Builder::new()
             .name(format!("turmoil scheduler: {scenario} seed {}", self.seed))
+            .stack_size(Self::scheduler_stack_bytes())
             .spawn(move || self.schedule(scenario, setup, control, &scheduler_progress, channels))
             .map_err(|source| SimulationError::SchedulerUnavailable {
                 scenario,

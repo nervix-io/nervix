@@ -799,12 +799,16 @@ run_lifetimes() {
         local leader
         leader="$(<"${case_dir}/leader.txt")"
         local node
-        for node in node-3 node-2 node-1; do
-            if [[ "${node}" != "${leader}" ]]; then
-                state_owner="${node}"
-                break
-            fi
-        done
+        if [[ -n "${fault_node}" ]]; then
+            state_owner="${fault_node}"
+        else
+            for node in node-3 node-2 node-1; do
+                if [[ "${node}" != "${leader}" ]]; then
+                    state_owner="${node}"
+                    break
+                fi
+            done
+        fi
         for node in node-1 node-2 node-3; do
             if [[ "${node}" != "${state_owner}" ]]; then
                 ingest_node="${node}"

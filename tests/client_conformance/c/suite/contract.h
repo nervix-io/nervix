@@ -1271,7 +1271,7 @@ static void test_entity_labels_retain_exact_values_and_revision_views(void) {
     suite_kind(nx_outcome_entity_labels(created, &absent), NX_ERROR_INVALID_ARGUMENT);
     REQUIRE(absent == NULL);
 
-    suite_completed(session, "CREATE USER c_label_user WITH PASSWORD 'probe-password' LABELS { 'owner' = ' Δ ' };");
+    suite_completed(session, "CREATE USER c_label_user WITH PASSWORD 'probe-sign-in-password' LABELS { 'owner' = ' Δ ' };");
     nx_outcome *account_outcome = suite_completed(session, "SHOW LABELS ON USER c_label_user FORMAT JSON;");
     nx_entity_labels *account = NULL;
     suite_check(nx_outcome_entity_labels(account_outcome, &account));

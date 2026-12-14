@@ -262,6 +262,32 @@ async fn committed_relay_bound(
 }
 
 #[then(
+    expr = "within {string} node {string} describes node {string} accepting relay bodies of \
+            {string}"
+)]
+async fn committed_relay_bound_within(
+    world: &mut ScenarioWorld,
+    duration: String,
+    reader: String,
+    node: String,
+    bound: String,
+) {
+    let duration = crate::parse_duration_text(&duration).expect("valid observation duration");
+    let started = nervix_primitives::time::Instant::now();
+    let observed = nervix_primitives::time::timeout(
+        duration,
+        committed_relay_bound(world, reader, node, bound),
+    )
+    .await;
+    crate::append_cucumber_log_line(&format!(
+        "committed and adopted relay bound observed after {:?}: {}",
+        started.elapsed(),
+        observed.is_ok(),
+    ));
+    observed.expect("the answering transport adopted the bound within the scenario limit");
+}
+
+#[then(
     expr = "node {string} eventually describes node {string} with CPU count {int} and memory \
             {string}"
 )]

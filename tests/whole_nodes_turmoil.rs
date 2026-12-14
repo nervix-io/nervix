@@ -22,9 +22,12 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use arrow_array::{Int64Array, RecordBatch};
+use arrow_array::{Int64Array, RecordBatch, StringArray};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_client_core::{Client, CommandOutcome, ConnectOptions, ProducerOutcome};
+use nervix_client_core::{
+    Client, CommandOutcome, ConnectOptions, EmitterConsumer, Producer, ProducerOutcome,
+    SubmissionId,
+};
 use nervix_client_wire::{
     CellView, Leadership, StateInspectionPage, StateInspectionResult, StateInspectionUnit,
 };
@@ -32,14 +35,16 @@ use nervix_dns::{DnsResolver, DnsSettings};
 use nervix_interconnect::TransportEntropy;
 use nervix_model_harness::turmoil;
 use nervix_models::{
-    ClientProducerLimits, ClusterNodeName, DomainName, NodeEndpoint, ParseAsType, SchemaField,
+    ClientConsumerLimits, ClientProducerLimits, ClusterNodeName, DomainName, NodeEndpoint,
+    ParseAsType, SchemaField,
 };
 use nervix_primitives::{
     net::TcpStream,
     sync::{StdArc, mpsc, oneshot},
     task::{AbortOnDropHandle, consume_budget, spawn},
-    time::{sleep, system_time, timeout},
+    time::{Instant, sleep, sleep_until, system_time, timeout},
 };
+use nervix_recovery::Discarded as _;
 use nervix_server::{
     ConfiguredFaultInjection, SchedulerMode,
     application::{Application, NodeIdentity, NodeSettings, SimulationSeeds},
@@ -47,12 +52,13 @@ use nervix_server::{
 };
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-    KeyUsagePurpose, SanType,
+    KeyUsagePurpose, PKCS_RSA_SHA256, SanType,
 };
 use runner::{
     HostSupervisor, NetworkParameters, SemanticTrace, SimulatedEntropy, SimulationBounds,
     SimulationConfig, SimulationError, Topology,
 };
+use rustls::pki_types::PrivatePkcs8KeyDer;
 use scenario::{Scenario, ScenarioRun};
 use ubyte::ByteUnit;
 
@@ -62,7 +68,7 @@ const NODES: [&str; 3] = ["node-1", "node-2", "node-3"];
 const DOMAIN: &str = "replay_domain";
 const SESSION_PORT: u16 = 7441;
 const INTERCONNECT_PORT: u16 = 7442;
-const PASSWORD: &str = "turmoil-test";
+const PASSWORD: &str = "turmoil-test-password";
 const EVENT_KEY: i64 = 1;
 const TICK: Duration = Duration::from_millis(10);
 const POLL: Duration = Duration::from_millis(100);
@@ -99,6 +105,21 @@ fn whole_nodes_replay_partition_restart_and_leader_loss_during_relocation() {
 }
 
 #[test]
+fn whole_nodes_reassign_a_clock_when_a_lease_recovers_or_a_new_leader_wins() {
+    Scenario {
+        name: "clock moves follow recovered write readiness",
+        fault_plan: "isolate all voters to lapse one leader's lease, repair until the same leader \
+                     can write, then isolate that leader while the other two elect",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::ClockWrite)
+    });
+}
+
+#[test]
 fn whole_nodes_replicate_a_resource_after_source_loss_leader_change_and_rejoin() {
     Scenario {
         name: "resource replication follows availability and leadership",
@@ -114,6 +135,22 @@ fn whole_nodes_replicate_a_resource_after_source_loss_leader_change_and_rejoin()
 }
 
 #[test]
+fn whole_nodes_forward_consumers_both_ways_between_two_full_nodes() {
+    Scenario {
+        name: "consumers forwarded both ways between two full nodes",
+        fault_plan: "none; a client emitter on node-1 and one on node-2 fill their nodes' bulk \
+                     pools with deliveries for a consumer that reads each through the other node, \
+                     then both consumers read every delivery",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::ForwardedConsumers)
+    });
+}
+
+#[test]
 fn whole_nodes_join_after_resource_upload_fetches_the_committed_version() {
     Scenario {
         name: "a node joining after an upload fetches the committed version",
@@ -124,6 +161,21 @@ fn whole_nodes_join_after_resource_upload_fetches_the_committed_version() {
         Fixture::new()
             .assured("the simulation provisions node directories and certificates")
             .run(run, Check::ResourceJoin)
+    });
+}
+
+#[test]
+fn whole_nodes_resume_placement_work_after_a_partition_and_election() {
+    Scenario {
+        name: "committed placement facts wake a joining run and a new leader",
+        fault_plan: "hold the joining node's record, partition it as it tries to announce, repair \
+                     the link, then transfer leadership with a recorded loss and no new probe",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::Placement)
     });
 }
 
@@ -154,8 +206,11 @@ struct Fixture {
 enum Check {
     Start,
     Disrupt,
+    ClockWrite,
     Resources,
     ResourceJoin,
+    ForwardedConsumers,
+    Placement,
 }
 
 enum Fault {
@@ -200,7 +255,17 @@ impl Fixture {
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-        let key = KeyPair::generate().map_err(io::Error::other)?;
+        // Gossip compresses the prerequisites carrying the trust root fingerprint. A fresh
+        // root changes their compressed length and can move HTTP/2 flow-control updates between
+        // packets. This test key and deterministic signature keep the root certificate identical
+        // across replay processes. Each simulated node still generates its own leaf key.
+        let key = KeyPair::from_pkcs8_der_and_sign_algo(
+            &PrivatePkcs8KeyDer::from(
+                include_bytes!("fixtures/turmoil/whole-node-test-ca-key.pk8").as_slice(),
+            ),
+            &PKCS_RSA_SHA256,
+        )
+        .map_err(io::Error::other)?;
         let authority = params.self_signed(&key).map_err(io::Error::other)?;
         let ca = root.path().join("ca.pem");
         fs::write(&ca, authority.pem())?;
@@ -227,6 +292,11 @@ impl Fixture {
             fs::create_dir(&resource_dir).assured("the resource fixture directory is created");
             fs::write(resource_dir.join("content.bin"), vec![b'r'; 1024 * 1024])
                 .assured("the resource fixture content is written");
+        }
+        if check == Check::Placement {
+            self.fault.hold_node_record_announcement(
+                NODES[2].parse().assured("the simulated joiner is named"),
+            );
         }
         let (faults, mut requested) = mpsc::channel(1);
         let controls = self.fault.clone();
@@ -272,17 +342,19 @@ impl Fixture {
             });
         };
         match check {
-            Check::Start => run.simulate(setup),
-            Check::Disrupt | Check::Resources | Check::ResourceJoin => {
-                run.simulate_with_control(setup, move |simulation| {
-                    if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
-                        fault.apply(simulation, &controls);
-                        applied
-                            .send(())
-                            .assured("the observer waits for the controller to apply its fault");
-                    }
-                })
-            }
+            Check::Start | Check::ForwardedConsumers => run.simulate(setup),
+            Check::Disrupt
+            | Check::ClockWrite
+            | Check::Resources
+            | Check::ResourceJoin
+            | Check::Placement => run.simulate_with_control(setup, move |simulation| {
+                if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
+                    fault.apply(simulation, &controls);
+                    applied
+                        .send(())
+                        .assured("the observer waits for the controller to apply its fault");
+                }
+            }),
         }
     }
 
@@ -310,7 +382,10 @@ impl Fixture {
             .interconnect_tls_ca(self.ca.clone())
             .interconnect_tls_cert(certificate)
             .interconnect_tls_key(key)
-            .init_default_user_password(bootstrap.then(|| PASSWORD.to_string()))
+            .init_default_user_password(bootstrap.then(|| {
+                nervix_models::UserPassword::try_from(PASSWORD.to_string())
+                    .assured("the test password is inside the password profile")
+            }))
             .db_path(directory.join("data"))
             .temp_dir(directory.join("tmp"))
             .build())
@@ -328,12 +403,19 @@ impl Fixture {
             ..NodeSettings::default()
         };
         if identity.allow_bootstrap && first_start {
-            settings.parameter_seeds.password_iterations = Some(1);
+            settings.parameter_seeds.password_iterations =
+                Some(nervix_models::PasswordIterations::MINIMUM);
         }
-        if check == Check::Resources {
+        if check == Check::ForwardedConsumers {
+            settings.execution.bulk_memory_bytes = Some(ByteUnit::Mebibyte(FORWARDED_BULK_MIB));
+        }
+        if matches!(check, Check::Resources | Check::Placement) {
             settings.operational.control_plane = nervix_models::ControlPlaneCapabilities::resolve(
                 nervix_models::ControlPlaneCapabilityValues {
-                    resource_replication_retry_interval: Some(Duration::from_secs(30)),
+                    resource_replication_retry_interval: (check == Check::Resources)
+                        .then_some(Duration::from_secs(30)),
+                    runtime_state_retry_interval: (check == Check::Placement)
+                        .then_some(Duration::from_secs(60)),
                     ..Default::default()
                 },
             )
@@ -389,19 +471,36 @@ async fn exercise(
     wait_for_voters(&first).await?;
     let leader = observe_leader(&first, None).await?;
     trace.record("observer", format!("three nodes ready, leader {leader}"));
-    if check == Check::Resources {
-        return resource_fault_plan(
-            trace,
-            [&first, &second, &third],
-            faults,
-            pauses,
-            leader,
-            resource_dir,
-        )
-        .await;
-    }
-    if check == Check::ResourceJoin {
-        return resource_join_plan(trace, &first, faults, leader, resource_dir).await;
+    match check {
+        Check::Resources => {
+            return resource_fault_plan(
+                trace,
+                [&first, &second, &third],
+                faults,
+                pauses,
+                leader,
+                resource_dir,
+            )
+            .await;
+        }
+        Check::ResourceJoin => {
+            return resource_join_plan(trace, &first, faults, leader, resource_dir).await;
+        }
+        Check::ClockWrite => {
+            return clock_write_fault_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                leader,
+            )
+            .await;
+        }
+        Check::ForwardedConsumers => {
+            return forwarded_consumers_plan(trace, &first, &second).await;
+        }
+        Check::Placement => return placement_fault_plan(trace, faults, pauses, leader).await,
+        Check::Start | Check::Disrupt => {}
     }
     let initial_leader = host_name(&leader)?;
     command(&first, &format!("CORDON NODE {initial_leader};")).await?;
@@ -435,19 +534,278 @@ async fn exercise(
             format!("{name} served cluster status and graph state"),
         );
     }
-    match check {
-        Check::Start => {
-            check_session_response_date(NODES[0]).await?;
-            trace.record(
-                "observer",
-                "the session listener dated its response in simulated time",
-            );
-        }
-        Check::Disrupt => fault_plan(trace, sessions, faults, pauses, leader, owner).await?,
-        Check::Resources => unreachable!("resource checks return before the graph setup"),
-        Check::ResourceJoin => unreachable!("resource checks return before the graph setup"),
+    if check == Check::Disrupt {
+        return fault_plan(trace, sessions, faults, pauses, leader, owner).await;
     }
+    check_session_response_date(NODES[0]).await?;
+    trace.record(
+        "observer",
+        "the session listener dated its response in simulated time",
+    );
     Ok(())
+}
+
+async fn clock_write_fault_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; 3],
+    faults: &mpsc::Sender<FaultRequest>,
+    pauses: &ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+) -> io::Result<()> {
+    // Storage work completes asynchronously. Sample each phase at a fixed simulated instant
+    // after checking the actual outcomes and their deadlines.
+    let timeline = Instant::now();
+    let domain = DomainName::parse("clock_recovery").assured("the fixture domain name is valid");
+    let leader_host = host_name(&leader)?;
+    let survivor = NODES
+        .into_iter()
+        .zip(sessions)
+        .find_map(|(host, client)| (host != leader_host).then_some(client))
+        .assured("two sessions reach other voters");
+    let client = sessions[0];
+    command(
+        client,
+        "CREATE PACED DOMAIN clock_recovery WITH PERIOD 100ms SKEW 10ms;",
+    )
+    .await?;
+    client.set_domain(Some(domain.clone())).await;
+    command(client, "START AT '2026-01-01T00:00:00Z' TIME RATE 1.0;").await?;
+    let starting_lease = pauses
+        .wait_for_clock_write_lease(&leader)
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+
+    let proposal = pauses.probe_clock_authority_proposals(&leader);
+    pauses
+        .assign_clock_to_departed_node(&leader, domain.clone())
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    timeout(READY, proposal.wait_until_first_proposal())
+        .await
+        .map_err(|_| io::Error::other("the initial leader never proposed the clock move"))?;
+    for host in NODES {
+        request(faults, Fault::Partition(host)).await?;
+    }
+    wait_for_clock_lease_to_lapse(pauses, &leader).await?;
+    proposal.release_first_proposal();
+    timeout(READY, proposal.wait_until_lease_refusal())
+        .await
+        .map_err(|_| io::Error::other("Raft did not refuse the isolated leader's clock move"))?;
+    // Leave no route to a quorum for four intervals of the removed 200ms retry.
+    let isolated = Duration::from_millis(800);
+    sleep(isolated).await;
+    reach_clock_checkpoint(timeline + Duration::from_secs(6), "isolated leader").await?;
+    if proposal.attempts() != 1 {
+        return Err(io::Error::other(format!(
+            "the isolated leader proposed {} times before a voter replied",
+            proposal.attempts()
+        )));
+    }
+    trace.record(
+        "observer",
+        "the isolated leader refused exactly one clock move",
+    );
+
+    request(faults, Fault::Repair(leader_host)).await?;
+    let renewed = timeout(READY, pauses.wait_for_clock_write_lease(&leader))
+        .await
+        .map_err(|_| io::Error::other("the repaired leader never confirmed its lease"))?
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    let confirmed_at = Instant::now();
+    if renewed.tenure() != starting_lease.tenure() {
+        return Err(io::Error::other("repair changed the leader's term"));
+    }
+    timeout(
+        Duration::from_secs(2),
+        pauses.wait_for_live_clock_owner(&leader, &domain),
+    )
+    .await
+    .map_err(|_| {
+        io::Error::other("the same leader failed to commit the clock move after repair")
+    })?;
+    if proposal.attempts() != 2 {
+        return Err(io::Error::other(
+            "the recovered leader did not propose the move exactly once",
+        ));
+    }
+    eprintln!(
+        "same-term clock move observed {:?} after the renewed lease",
+        confirmed_at.elapsed()
+    );
+    reach_clock_checkpoint(timeline + Duration::from_secs(11), "repaired leader").await?;
+    trace.record(
+        "observer",
+        "the same leader committed the clock move after renewing its lease",
+    );
+
+    check_clock_move_after_leader_changes(survivor, faults, pauses, &leader, &domain).await?;
+    reach_clock_checkpoint(timeline + Duration::from_secs(25), "replacement leader").await?;
+    trace.record(
+        "observer",
+        "a different leader committed the second clock move",
+    );
+    Ok(())
+}
+
+async fn check_clock_move_after_leader_changes(
+    survivor: &Client,
+    faults: &mpsc::Sender<FaultRequest>,
+    pauses: &ConfiguredFaultInjection,
+    leader: &ClusterNodeName,
+    domain: &DomainName,
+) -> io::Result<()> {
+    for host in NODES {
+        request(faults, Fault::Repair(host)).await?;
+    }
+    let lost_proposal = pauses.probe_clock_authority_proposals(leader);
+    pauses
+        .assign_clock_to_departed_node(leader, domain.clone())
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    timeout(READY, lost_proposal.wait_until_first_proposal())
+        .await
+        .map_err(|_| io::Error::other("the initial leader never proposed the second clock move"))?;
+    request(faults, Fault::Partition(host_name(leader)?)).await?;
+    wait_for_clock_lease_to_lapse(pauses, leader).await?;
+    lost_proposal.release_first_proposal();
+    timeout(READY, lost_proposal.wait_until_lease_refusal())
+        .await
+        .map_err(|_| io::Error::other("Raft did not refuse the former leader's second move"))?;
+    let new_leader = observe_leader(survivor, Some(leader)).await?;
+    timeout(READY, pauses.wait_for_live_clock_owner(&new_leader, domain))
+        .await
+        .map_err(|_| io::Error::other("the next leader never committed a live clock owner"))?;
+    if lost_proposal.attempts() != 1 {
+        return Err(io::Error::other(
+            "the isolated former leader attempted the second move again",
+        ));
+    }
+    eprintln!("new leader {new_leader} committed the second clock move");
+    Ok(())
+}
+
+async fn reach_clock_checkpoint(at: Instant, phase: &str) -> io::Result<()> {
+    if Instant::now() > at {
+        return Err(io::Error::other(format!(
+            "the {phase} phase did not finish before its observation time"
+        )));
+    }
+    sleep_until(at).await;
+    Ok(())
+}
+
+async fn wait_for_clock_lease_to_lapse(
+    pauses: &ConfiguredFaultInjection,
+    leader: &ClusterNodeName,
+) -> io::Result<()> {
+    timeout(READY, async {
+        while pauses.current_clock_write_lease(leader).is_some() {
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other("the cut-off leader never lost its writable lease"))
+}
+
+async fn placement_fault_plan(
+    trace: SemanticTrace,
+    faults: mpsc::Sender<FaultRequest>,
+    controls: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+) -> io::Result<()> {
+    let joiner = NODES[2].parse().assured("the simulated joiner is named");
+    if leader == joiner {
+        return Err(io::Error::other("the held joiner unexpectedly leads"));
+    }
+    let leader_observer = controls.consensus_observer(&leader);
+    request(&faults, Fault::Partition(NODES[2])).await?;
+    controls.release_node_record_announcement(&joiner);
+    sleep(Duration::from_secs(2)).await;
+    if leader_observer.node_record(&joiner).is_some() {
+        return Err(io::Error::other("the isolated joiner committed its record"));
+    }
+    trace.record("observer", "the isolated joiner has no committed record");
+    let leader_probe = controls.consensus_probe_for_simulation(&leader);
+    leader_probe.hold_admission_reply_to(joiner.clone());
+    controls.refuse_runtime_installations_on(joiner.clone(), NonZeroUsize::MIN);
+    request(&faults, Fault::Repair(NODES[2])).await?;
+    let observer = controls.consensus_observer(&joiner);
+    timeout(
+        Duration::from_secs(10),
+        leader_probe.wait_for_held_admission_reply(),
+    )
+    .await
+    .map_err(|_| io::Error::other("the healed joiner did not request its strict read"))?;
+    if observer.node_record(&joiner).is_none() {
+        return Err(io::Error::other(
+            "the joiner requested a read without a committed record",
+        ));
+    }
+    request(&faults, Fault::Partition(NODES[2])).await?;
+    leader_probe.release_admission_reply();
+    sleep(Duration::from_secs(3)).await;
+    if controls.runtime_installation_refusals_delivered(&joiner) {
+        return Err(io::Error::other(
+            "the partitioned joiner received the held read",
+        ));
+    }
+    request(&faults, Fault::Repair(NODES[2])).await?;
+    timeout(Duration::from_secs(10), async {
+        while !controls.runtime_installation_refusals_delivered(&joiner) {
+            consume_budget().await;
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other("the healed joiner did not reach runtime installation"))?;
+    trace.record(
+        "observer",
+        "the repaired link carried the run's record and strict read",
+    );
+
+    let successor = NODES
+        .into_iter()
+        .find(|name| *name != NODES[2] && *name != leader.as_str())
+        .assured("there is a second established voter");
+    let successor = successor.parse().assured("the surviving voter is named");
+    controls.fail_health_responses_between(leader.clone(), joiner.clone());
+    wait_for_simulated_loss(&leader_observer, &joiner, true, READY).await?;
+    let observer = controls.consensus_observer(&successor);
+    wait_for_simulated_loss(&observer, &joiner, true, READY).await?;
+    controls.hold_health_round(successor.clone());
+    timeout(
+        Duration::from_secs(5),
+        controls.wait_for_held_health_round(&successor),
+    )
+    .await
+    .map_err(|_| io::Error::other("the successor did not pause its health rounds"))?;
+    controls.request_leadership_transfer(leader, successor.clone());
+    wait_for_simulated_loss(&observer, &joiner, false, Duration::from_secs(5)).await?;
+    trace.record(
+        "observer",
+        "the new leader withdrew the loss using its previous probe",
+    );
+    controls.release_health_round(&successor);
+    Ok(())
+}
+
+async fn wait_for_simulated_loss(
+    observer: &nervix_consensus::Observer,
+    node: &ClusterNodeName,
+    lost: bool,
+    budget: Duration,
+) -> io::Result<()> {
+    timeout(budget, async {
+        loop {
+            consume_budget().await;
+            if observer.node_losses().contains_key(node) == lost {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("the expected loss state of {node} did not commit")))
 }
 
 async fn check_session_response_date(node: &str) -> io::Result<()> {
@@ -490,6 +848,262 @@ async fn check_session_response_date(node: &str) -> io::Result<()> {
         )));
     }
     Ok(())
+}
+
+/// The bulk pool of every node in the forwarded consumer check: the smallest whole number of
+/// mebibytes that holds a sealed snapshot section's working set beside one body chunk, which every
+/// node's startup preflight requires, and eight of its deliveries fill it.
+const FORWARDED_BULK_MIB: u64 = 17;
+/// The padding of each row, so that a delivery of one row takes two mebibytes.
+const FORWARDED_PADDING_BYTES: usize = 2 * 1024 * 1024;
+/// The rows each producer sends, more than one node's bulk pool holds deliveries of, which its
+/// ingestor's route collects into one relay batch within the relay batch bound.
+const FORWARDED_ROWS: i64 = 10;
+/// The deliveries one node's bulk pool holds: eight two-mebibyte payloads and their Arrow framing
+/// fit seventeen mebibytes, and a ninth does not.
+const FORWARDED_FULL: &str = "retained batches: 8";
+
+/// Two client emitters, each sending one row per delivery and keeping several attempts outstanding.
+/// Each ingestor's route collects what its producer submits into one relay batch: an emitter that
+/// waits for its application's ACK takes the next batch of its relay only once every message of the
+/// one before is confirmed, and one submission carries no more than one session frame, so only a
+/// relay batch of many submissions brings an emitter more deliveries than its node's bulk pool holds.
+const FORWARDED_GRAPH: &str = "
+    CREATE SCHEMA reading ( reading_id I64, padding STRING );
+    CREATE RELAY east SCHEMA reading UNPARAMETRIZED;
+    CREATE RELAY west SCHEMA reading UNPARAMETRIZED;
+    CREATE CLIENT PRODUCER INGESTOR east_in FROM SCHEMA reading
+        MODE ACK PARALLEL MAX 16 ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND
+        TIMESTAMP NOW TO east INHERIT ALL UNPARAMETRIZED FLUSH EACH 5s MAX BATCH SIZE 24MiB;
+    CREATE CLIENT PRODUCER INGESTOR west_in FROM SCHEMA reading
+        MODE ACK PARALLEL MAX 16 ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND
+        TIMESTAMP NOW TO west INHERIT ALL UNPARAMETRIZED FLUSH EACH 5s MAX BATCH SIZE 24MiB;
+    CREATE CLIENT CONSUMER EMITTER east_out FROM east TO SCHEMA reading
+        MODE ACK PARALLEL MAX 16 ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+        INHERIT ALL BATCH MAX MESSAGES 1 MAX SIZE 4MiB FLUSH IMMEDIATE;
+    CREATE CLIENT CONSUMER EMITTER west_out FROM west TO SCHEMA reading
+        MODE ACK PARALLEL MAX 16 ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+        INHERIT ALL BATCH MAX MESSAGES 1 MAX SIZE 4MiB FLUSH IMMEDIATE;
+";
+
+fn reading_fields() -> Vec<SchemaField> {
+    let field = |name: &str, ty| SchemaField {
+        name: name.parse().assured("the fixture column name is valid"),
+        ty,
+        optional: false,
+        sensitive: false,
+    };
+    vec![
+        field("reading_id", ParseAsType::I64),
+        field("padding", ParseAsType::String),
+    ]
+}
+
+/// Runs `east_out` on node-1 and `west_out` on node-2 and reads each through the other node, so
+/// each node serves a consumer of the emitter the other runs. Both emitters fill their nodes' bulk
+/// pools with deliveries before either consumer reads; the east consumer then reads all of its
+/// deliveries while node-2's pool is still full of west's, and the west consumer after it. Every
+/// row arrives once, and every batch the producers sent completes.
+async fn forwarded_consumers_plan(
+    trace: SemanticTrace,
+    first: &Client,
+    second: &Client,
+) -> io::Result<()> {
+    command(first, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    first.set_domain(Some(domain())).await;
+    second.set_domain(Some(domain())).await;
+    command(first, "BEGIN;").await?;
+    command(first, FORWARDED_GRAPH).await?;
+    command(first, "COMMIT;").await?;
+    command(first, "START;").await?;
+    command(
+        first,
+        "RELOCATE EMITTER east_out ONTO NODE node-1 IGNORE PREFERENCES;",
+    )
+    .await?;
+    command(
+        first,
+        "RELOCATE EMITTER west_out ONTO NODE node-2 IGNORE PREFERENCES;",
+    )
+    .await?;
+    let east = open_forwarded(second, first, "east_out").await?;
+    let west = open_forwarded(first, second, "west_out").await?;
+    trace.record(
+        "observer",
+        "each emitter's consumer reads through the node that runs the other",
+    );
+    let (east_producer, east_sent) = send_rows(first, "east_in").await?;
+    let (west_producer, west_sent) = send_rows(second, "west_in").await?;
+    wait_for_description(first, "east_out", FORWARDED_FULL).await?;
+    wait_for_description(first, "west_out", FORWARDED_FULL).await?;
+    trace.record(
+        "observer",
+        "both emitters hold as many deliveries as their nodes' bulk pools allow",
+    );
+    let east_read = read_every_row(&east).await?;
+    trace.record(
+        "observer",
+        "the east consumer read every row through node-2",
+    );
+    let west_read = read_every_row(&west).await?;
+    trace.record(
+        "observer",
+        "the west consumer read every row through node-1",
+    );
+    let expected = (0..FORWARDED_ROWS).collect::<Vec<_>>();
+    if east_read != expected || west_read != expected {
+        return Err(io::Error::other(format!(
+            "every row arrives once: east read {east_read:?}, west read {west_read:?}"
+        )));
+    }
+    for (producer, sent) in [(east_producer, east_sent), (west_producer, west_sent)] {
+        for submission in sent {
+            consume_budget().await;
+            let outcome = producer
+                .rejoin(submission)
+                .await
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            if outcome != ProducerOutcome::Completed {
+                return Err(io::Error::other(format!(
+                    "a producer batch did not complete: {outcome:?}"
+                )));
+            }
+        }
+    }
+    trace.record("observer", "every batch both producers sent completed");
+    Ok(())
+}
+
+/// Opens a consumer of `emitter` through `serving`'s session, once the emitter runs on another node
+/// than `serving`'s: until the relocation reached it, an open may attach on `serving` itself, which
+/// the emitter's description shows, and is opened again.
+async fn open_forwarded(
+    serving: &Client,
+    describing: &Client,
+    emitter: &str,
+) -> io::Result<EmitterConsumer> {
+    let limits = ClientConsumerLimits {
+        batches: NonZeroU32::new(16).assured("sixteen is positive"),
+        bytes: NonZeroU64::new(8 * 1024 * 1024).assured("the window holds a delivery"),
+    };
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            let name = emitter.parse().assured("the fixture emitter name is valid");
+            if let Ok(consumer) = serving
+                .subscribe_emitter(domain(), name, reading_fields(), limits)
+                .await
+            {
+                // The executing node counts a forwarded consumer before it answers the open.
+                let description =
+                    command(describing, &format!("DESCRIBE EMITTER {emitter};")).await;
+                if let Ok(description) = description
+                    && description.message.contains("forwarded consumers: 1")
+                {
+                    return consumer;
+                }
+                consumer
+                    .close()
+                    .await
+                    .discarded("an open that attached on the serving node is opened again");
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other(format!(
+            "{emitter} never had a consumer served through another node"
+        ))
+    })
+}
+
+/// Opens a producer of `ingestor` and submits one row per batch, `0` up to [`FORWARDED_ROWS`],
+/// without waiting for any of them to complete. The ingestor's route collects them into one relay
+/// batch, whose rows their emitter sends as a delivery each, so its node fills as far as its bulk
+/// pool allows.
+async fn send_rows(client: &Client, ingestor: &str) -> io::Result<(Producer, Vec<SubmissionId>)> {
+    let limits = ClientProducerLimits {
+        batches: NonZeroU32::new(16).assured("sixteen is positive"),
+        bytes: NonZeroU64::new(24 * 1024 * 1024).assured("the window holds every row"),
+    };
+    let name = ingestor
+        .parse()
+        .assured("the fixture ingestor name is valid");
+    let producer = client
+        .open_ingestor(domain(), name, reading_fields(), limits)
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    let mut sent = Vec::new();
+    for reading in 0..FORWARDED_ROWS {
+        consume_budget().await;
+        let columns: Vec<arrow_array::ArrayRef> = vec![
+            StdArc::new(Int64Array::from(vec![reading])),
+            StdArc::new(StringArray::from(vec!["p".repeat(FORWARDED_PADDING_BYTES)])),
+        ];
+        let rows = RecordBatch::try_new(StdArc::new(producer.arrow_schema()), columns)
+            .map_err(io::Error::other)?;
+        let batch = producer
+            .batch(&rows)
+            .map_err(|report| io::Error::other(report.into_error()))?;
+        let submission = producer
+            .submit(batch)
+            .await
+            .map_err(|report| io::Error::other(report.into_error()))?;
+        sent.push(submission);
+    }
+    Ok((producer, sent))
+}
+
+/// Reads and acknowledges [`FORWARDED_ROWS`] deliveries, and returns their readings in order.
+async fn read_every_row(consumer: &EmitterConsumer) -> io::Result<Vec<i64>> {
+    let mut readings = Vec::new();
+    while readings.len() < usize::try_from(FORWARDED_ROWS).assured("ten rows fit usize") {
+        consume_budget().await;
+        let delivery = timeout(READY, consumer.next_batch())
+            .await
+            .map_err(|_| io::Error::other("a delivery never reached its consumer"))?
+            .map_err(|report| io::Error::other(report.into_error()))?
+            .ok_or_else(|| io::Error::other("the consumer ended before every row arrived"))?;
+        let rows = delivery
+            .record_batch()
+            .map_err(|report| io::Error::other(report.into_error()))?;
+        let column = rows
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| io::Error::other("the reading column is I64"))?;
+        readings.extend(column.values().iter().copied());
+        delivery
+            .ack()
+            .await
+            .map_err(|report| io::Error::other(report.into_error()))?;
+    }
+    readings.sort_unstable();
+    Ok(readings)
+}
+
+/// Waits until `DESCRIBE EMITTER emitter` reports `line`.
+async fn wait_for_description(client: &Client, emitter: &str, line: &str) -> io::Result<()> {
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            if let Ok(outcome) = command(client, &format!("DESCRIBE EMITTER {emitter};")).await
+                && outcome.message.contains(line)
+            {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other(format!(
+            "DESCRIBE EMITTER {emitter} never reported '{line}'"
+        ))
+    })
 }
 
 async fn resource_join_plan(

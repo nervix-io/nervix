@@ -43,6 +43,8 @@ class Operation:
     parameters: tuple[str, ...]
     indicator_unavailable: str | None
     qualification_blocker: str | None
+    # The module manifest's assumptions an approved operation's coverage rests on.
+    assumptions: tuple[str, ...]
 
 
 def parse_inventory(text: str) -> dict[str, Operation]:
@@ -59,11 +61,13 @@ def parse_inventory(text: str) -> dict[str, Operation]:
         parameters = ()
         indicator_unavailable = None
         qualification_blocker = None
+        assumptions: tuple[str, ...] = ()
         if outcome == "approved":
             service = row.text("service")
             parameters = row.texts("parameters", empty=False)
             indicator_unavailable = row.text("indicator_unavailable", required=False)
             qualification_blocker = row.text("qualification_blocker", required=False)
+            assumptions = row.texts("assumptions", required=False, empty=False)
         row.finish()
         assert identifier is not None and outcome is not None and owner is not None
         assert scope is not None and reason is not None
@@ -71,7 +75,7 @@ def parse_inventory(text: str) -> dict[str, Operation]:
             raise FipsError(f"the service inventory declares {identifier} twice")
         inventory[identifier] = Operation(
             identifier, outcome, owner, sources, scope, reason, service, parameters,
-            indicator_unavailable, qualification_blocker,
+            indicator_unavailable, qualification_blocker, assumptions,
         )
     fields.finish()
     return inventory
@@ -83,6 +87,23 @@ def check_sources(inventory: Mapping[str, Operation], root: Path) -> None:
             path = PurePosixPath(source)
             if path.is_absolute() or ".." in path.parts or not path.parts or not (root / path).exists():
                 raise FipsError(f"{operation.identifier}: {source!r} does not name a repository source")
+
+
+def check_assumptions(inventory: Mapping[str, Operation], manifest: fips_module.Manifest) -> None:
+    """Hold each operation's assumptions to the module manifest, which declares every one and
+    names it in every claim the module's evidence supports."""
+
+    declared = {assumption.id for assumption in manifest.assumptions}
+    for operation in inventory.values():
+        for identifier in operation.assumptions:
+            if identifier not in declared:
+                raise FipsError(
+                    f"{operation.identifier}: rests on assumption {identifier!r}, which the module manifest does not declare"
+                )
+            if identifier not in manifest.module.assumptions:
+                raise FipsError(
+                    f"{operation.identifier}: rests on assumption {identifier!r}, which the module's claims do not name"
+                )
 
 
 @dataclass(frozen=True)
@@ -314,9 +335,10 @@ def _release_images(images: Sequence[str], targets: Sequence[str]) -> dict[str, 
     return selected
 
 
-def _run_release(options: argparse.Namespace, inventory: Mapping[str, Operation], inventory_digest: str) -> int:
-    module_path = options.root / fips_module.MANIFEST
-    manifest = fips_module.parse_manifest(module_path.read_text(encoding="utf-8"))
+def _run_release(
+    options: argparse.Namespace, manifest: fips_module.Manifest, inventory: Mapping[str, Operation],
+    inventory_digest: str,
+) -> int:
     as_of = date.fromisoformat(options.as_of)
     targets = options.target or [target.id for target in manifest.targets]
     if not COMMIT.fullmatch(options.revision):
@@ -361,6 +383,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
         inventory_bytes = inventory_path.read_bytes()
         inventory = parse_inventory(inventory_bytes.decode("utf-8"))
         check_sources(inventory, options.root)
+        manifest = fips_module.parse_manifest((options.root / fips_module.MANIFEST).read_text(encoding="utf-8"))
+        check_assumptions(inventory, manifest)
         if options.command == "check":
             print(f"{len(inventory)} security-service operations are mapped to repository sources")
             return 0
@@ -370,7 +394,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             for report, digest in fingerprints.items():
                 print(f'{report} = "{digest}"')
             return 0
-        return _run_release(options, inventory, hashlib.sha256(inventory_bytes).hexdigest())
+        return _run_release(options, manifest, inventory, hashlib.sha256(inventory_bytes).hexdigest())
     except (FipsError, OSError, ValueError) as error:
         print(f"fips service error: {error}", file=sys.stderr)
         return 2

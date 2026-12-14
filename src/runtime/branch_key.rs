@@ -289,15 +289,6 @@ impl RelayPartitioning {
         matches!(self, Self::Partitioned(partitions) if partitions.is_inherited())
     }
 
-    /// The partitioning of a relay whose resolved layout is `layout`, or of one whose inherited
-    /// topology is still awaited.
-    pub(crate) fn of_layout(layout: Option<ResolvedParametrizerPartitions>) -> Self {
-        match layout {
-            Some(partitions) => Self::of_partitions(partitions),
-            None => Self::AwaitingTopology,
-        }
-    }
-
     /// The layout this partitioning divides keys by: the one partition of a whole relay, and none
     /// while its inherited topology is awaited.
     pub(crate) fn layout(self) -> Option<ResolvedParametrizerPartitions> {

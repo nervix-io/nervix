@@ -1159,6 +1159,16 @@ impl Runtime {
     }
 
     #[cfg(feature = "testing")]
+    pub(crate) fn clock_authority_proposal_probe(
+        &self,
+        node: &nervix_models::ClusterNodeName,
+    ) -> Option<Arc<crate::ClockAuthorityProposalProbe>> {
+        self.inner
+            .fault_injection
+            .clock_authority_proposal_probe(node)
+    }
+
+    #[cfg(feature = "testing")]
     pub(crate) fn take_domain_clock_authority_proposal_rejection(
         &self,
         node: &nervix_models::ClusterNodeName,

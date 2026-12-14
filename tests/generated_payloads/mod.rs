@@ -1,10 +1,12 @@
-//! Generated distinct-tenant HTTP payloads acknowledged by one node, and their delivery to the
-//! observed broker.
+//! Generated distinct-tenant payloads, posted to one node's HTTP endpoint or published to a Kafka
+//! topic, and their delivery to the observed broker.
 //!
 //! Layer: test harness.
-//! - **Owns.** Generating one payload per tenant, waiting for its public HTTP completion before
-//!   posting the next, and asserting that each reaches the observed broker exactly once.
-//! - **Depends on.** The cluster's public HTTP addresses, endpoint outcomes and broker observer.
+//! - **Owns.** Generating one payload per tenant, posting each to a public HTTP endpoint and waiting
+//!   for its completion before the next or publishing all of them to Kafka at once, and asserting
+//!   that each reaches the observed broker exactly once.
+//! - **Depends on.** The cluster's public HTTP addresses, endpoint outcomes, Kafka producer and
+//!   broker observer.
 //! - **Must not know.** Branches, relay channels, or the transport that carries them.
 
 use cucumber::{then, when};
@@ -91,7 +93,8 @@ impl GeneratedPayload {
     }
 }
 
-/// The payloads the last generating step posted that no assertion has received yet.
+/// The payloads the generating steps since the last assertion produced, which the next assertion
+/// expects.
 #[derive(Debug, Default)]
 pub(super) struct GeneratedPayloads {
     pending: BTreeSet<GeneratedPayload>,
@@ -135,12 +138,47 @@ async fn when_distinct_tenant_payloads_are_acknowledged(
         payload.post_acknowledged(&client, &uri, &host).await;
     }
     world.last_publish_at = Some(Instant::now());
-    world.generated_payloads = GeneratedPayloads { pending: generated };
+    world.generated_payloads.pending.extend(generated);
 }
 
-/// Every payload the last generating step posted must arrive exactly once. A payload outside every
-/// generation, such as a warm-up an earlier step repeated until one arrived, is not part of this
-/// assertion and is passed over; a generated payload that arrives again fails it.
+/// Publishes one generated payload per tenant to `topic` through one producer, so all of them wait
+/// there before anything reads them, and adds them to the payloads the next assertion expects.
+#[when(
+    expr = "{int} Kafka messages with distinct tenants and sequence {int} are published to topic \
+            {string}"
+)]
+async fn when_distinct_tenant_kafka_messages_are_published(
+    world: &mut ScenarioWorld,
+    count: usize,
+    sequence: i64,
+    topic: String,
+) {
+    let topic = expand_placeholders(world, &topic);
+    let mut generated = BTreeSet::new();
+    for tenant_index in 0..count {
+        generated.insert(GeneratedPayload::new(tenant_index, sequence));
+    }
+    let payloads = generated
+        .iter()
+        .map(|payload| payload.text().into_bytes())
+        .collect::<Vec<_>>();
+    append_cucumber_log_line(&format!(
+        "kafka publish generated: topic={topic} tenants={count} sequence={sequence}"
+    ));
+    world
+        .cluster()
+        .publish_kafka_payloads(&topic, &payloads)
+        .await
+        .unwrap_or_else(|error| {
+            panic!("failed to publish generated payloads to Kafka topic {topic}: {error}")
+        });
+    world.last_publish_at = Some(Instant::now());
+    world.generated_payloads.pending.extend(generated);
+}
+
+/// Every payload the generating steps since the last assertion produced must arrive exactly once. A
+/// payload outside every generation, such as a warm-up an earlier step repeated until one arrived, is
+/// not part of this assertion and is passed over; a generated payload that arrives again fails it.
 #[then(expr = "within {string} the observed broker receives every generated payload exactly once")]
 async fn then_every_generated_payload_arrives_once(world: &mut ScenarioWorld, duration: String) {
     let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
@@ -179,8 +217,8 @@ async fn then_every_generated_payload_arrives_once(world: &mut ScenarioWorld, du
         };
         assert!(
             pending.remove(&delivered),
-            "generated payload {delivered:?} arrived again or was never posted by the last \
-             generating step; {} of {generated} had arrived",
+            "generated payload {delivered:?} arrived again or was never produced by a generating \
+             step since the last assertion; {} of {generated} had arrived",
             received.len(),
         );
         received.insert(delivered);

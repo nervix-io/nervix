@@ -1251,42 +1251,88 @@ impl EntrypointDispatchBatch {
         selection: RoutedBranchSelection,
         ack_boundary: BranchAckBoundary,
     ) -> Result<RelayRecordBatch, IngestGroupFailure<Vec<AckSet>>> {
-        let predicate = match self.branch_predicate(&selection) {
-            Ok(predicate) => predicate,
-            Err(error) => {
-                let mut rows = selection
-                    .rows
-                    .iter()
-                    .copied()
-                    .filter(|row| *row < self.acks.len())
-                    .collect::<Vec<_>>();
-                rows.sort_unstable();
-                rows.dedup();
-                let preserved = rows.into_iter().map(|row| self.acks[row].clone()).collect();
-                return Err(IngestGroupFailure::new(error, preserved));
-            }
-        };
-        // The filter keeps rows in batch order, so the metadata and ACKs follow the predicate's set
-        // bits rather than the order the selection lists its rows in.
-        let selected_rows = predicate.values().set_indices().collect::<Vec<_>>();
-        let filtered_batch = match self.batch.filter(&predicate) {
-            Ok(batch) => batch,
-            Err(error) => {
+        // Contiguous branch rows can be sliced directly. Interleaved rows use the predicate
+        // path, which preserves their order within one branch batch.
+        let contiguous = selection.rows.first().copied().is_some_and(|start| {
+            selection
+                .rows
+                .iter()
+                .enumerate()
+                .all(|(offset, row)| start.checked_add(offset) == Some(*row))
+        });
+        let (filtered_batch, metadata, selected_rows) = if contiguous {
+            let row_count = self.batch.batch().num_rows();
+            if let Some(&row) = selection.rows.iter().find(|&&row| row >= row_count) {
                 return Err(IngestGroupFailure::new(
-                    error.change_context(IngestGroupError::RuntimeSchema {
-                        operation: IngestGroupRecordOperation::FilterBranchInput,
+                    Report::new(IngestGroupError::BranchSelectionRowOutOfBounds {
+                        row,
+                        batch_rows: row_count,
                     }),
-                    selected_rows
+                    selection
+                        .rows
                         .iter()
-                        .map(|row| self.acks[*row].clone())
+                        .copied()
+                        .filter(|row| *row < self.acks.len())
+                        .map(|row| self.acks[row].clone())
                         .collect(),
                 ));
             }
+            let start = selection.rows[0];
+            let length = selection.rows.len();
+            let batch = self.batch.slice(start, length).map_err(|error| {
+                IngestGroupFailure::new(
+                    error.change_context(IngestGroupError::RuntimeSchema {
+                        operation: IngestGroupRecordOperation::FilterBranchInput,
+                    }),
+                    selection
+                        .rows
+                        .iter()
+                        .map(|row| self.acks[*row].clone())
+                        .collect(),
+                )
+            })?;
+            (
+                batch,
+                self.metadata.slice(start, length),
+                selection.rows.clone(),
+            )
+        } else {
+            let predicate = match self.branch_predicate(&selection) {
+                Ok(predicate) => predicate,
+                Err(error) => {
+                    let mut rows = selection
+                        .rows
+                        .iter()
+                        .copied()
+                        .filter(|row| *row < self.acks.len())
+                        .collect::<Vec<_>>();
+                    rows.sort_unstable();
+                    rows.dedup();
+                    let preserved = rows.into_iter().map(|row| self.acks[row].clone()).collect();
+                    return Err(IngestGroupFailure::new(error, preserved));
+                }
+            };
+            // The filter keeps rows in source order, so metadata and ACKs use its set bits.
+            let selected_rows = predicate.values().set_indices().collect::<Vec<_>>();
+            let batch = match self.batch.filter(&predicate) {
+                Ok(batch) => batch,
+                Err(error) => {
+                    return Err(IngestGroupFailure::new(
+                        error.change_context(IngestGroupError::RuntimeSchema {
+                            operation: IngestGroupRecordOperation::FilterBranchInput,
+                        }),
+                        selected_rows
+                            .iter()
+                            .map(|row| self.acks[*row].clone())
+                            .collect(),
+                    ));
+                }
+            };
+            let metadata = self.metadata.take(&selected_rows).verified(
+                "the selection predicate spans the batch and its metadata has one entry per row",
+            );
+            (batch, metadata, selected_rows)
         };
-        let metadata = self.metadata.take(&selected_rows).verified(
-            "the selection predicate spans this batch's rows, and its metadata has one entry for \
-             every row",
-        );
         let acks = selected_rows
             .iter()
             .map(|row| match ack_boundary {
@@ -1509,7 +1555,8 @@ impl Runtime {
                 for ack in batch.acks.iter() {
                     ack.no_ack(reason.clone());
                 }
-                return Err(Box::new(batch.clone()));
+                let cause = refusal.change_context(RelayRefusal::Partition);
+                return Err(RelayRejection::new(batch.clone(), cause));
             }
         };
         let mut rerouted: Option<Box<RelayRecordBatch>> = None;
@@ -1527,7 +1574,7 @@ impl Runtime {
                 .await;
             match delivery {
                 OwnerDelivery::Admitted => return Ok(()),
-                OwnerDelivery::Failed(rows) => return Err(rows),
+                OwnerDelivery::Failed(rejection) => return Err(rejection),
                 OwnerDelivery::Rerouted(rows) => rerouted = Some(rows),
             }
         }

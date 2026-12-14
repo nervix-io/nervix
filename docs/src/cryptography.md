@@ -96,7 +96,7 @@ it runs in an image with no configuration.
 | ML-DSA-65 keys and JWS documents | `nervix_crypto::ml_dsa` owns AWS-LC key generation and import for cluster identity. `nervix_crypto::jws` owns the maintained JWS library's AWS-LC provider, RFC 9964 signatures and SHA-256 public-key thumbprints. The [licensing protocol](./licensing-protocol.md) owns the documents it signs. |
 | Backend status | `nervix_crypto::provider` reports the linked AWS-LC module's runtime FIPS status as `ModuleMode` and its version string, independently of TLS algorithm selection, and in a FIPS build verifies its approved mode, integrity test, self-tests and version. |
 | Secure randomness | `nervix_crypto::random` obtains bytes and unsigned 64-bit values from AWS-LC's operating-system-seeded generator, for interconnect entropy, password salts and the cluster identity's UID. |
-| Password derivation | `nervix_crypto::password` uses AWS-LC PBKDF2-HMAC-SHA-512 and its constant-time verifier. |
+| Password derivation | `nervix_crypto::password` uses AWS-LC PBKDF2-HMAC-SHA-512 and its constant-time verifier, only with the iteration count, salt and password lengths the FIPS module approves. |
 | Key derivation | `nervix_crypto::kdf` uses AWS-LC's SP 800-108 counter-mode KBKDF with HMAC-SHA-256; the [storage key provider](storage-keys.md#the-derivation-input) owns the fixed input it derives from. |
 | Authenticated encryption | `nervix_crypto::aead` uses AWS-LC's AES-256-GCM: a `Sealer` owns one key and numbers its 96-bit nonces deterministically, refusing a plaintext above the SP 800-38D length and the invocation after 2^32. |
 | Key wrapping | `nervix_crypto::key_wrap` uses AWS-LC's SP 800-38F AES-256 KW to wrap a 256-bit data key into 40 bytes and refuses a wrapped key that fails its integrity check. |
@@ -135,9 +135,13 @@ of one, is a defect, and [the gate](#the-check-and-the-count) refuses it.
 The interconnect uses TLS 1.3 with `TLS_AES_256_GCM_SHA384` and `TLS_AES_128_GCM_SHA256`. The
 ordinary build offers `secp256r1`, `secp384r1` and `X25519MLKEM768` in the pinned AWS-LC
 provider's order. The FIPS build offers only `X25519MLKEM768` and uses ML-DSA-65 for the
-certificate path and both peers' handshake signatures. The bundle checks the provisioned chain
-and its permitted purposes before installation. Both sides verify peer certificates with the
-bundle's certificate clock.
+certificate path and both peers' handshake signatures. In both builds a node checks its own
+credentials before it installs them, at startup and before every replacement. The chain must
+reach one of the bundle's own anchors with the build's permitted signature algorithms, carry both
+TLS purposes and be valid by the bundle's certificate clock. The identity checks and typed refusals
+are listed under [Peer Identity And
+Authentication](interconnect.md#peer-identity-and-authentication). Both sides verify peer
+certificates with the bundle's certificate clock.
 
 The exchange has TLS supported-group value `0x11EC` ([RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html)).
 The pinned rustls provider classifies this hybrid through the ML-KEM component, which contributes
@@ -263,9 +267,48 @@ callback for deterministic simulation, without changing the production cryptogra
 Password credentials carry a 128-bit salt and a 64-byte digest as fixed byte arrays, with a typed
 algorithm and validated iteration count. No text password-hash format is stored.
 
+### The Password Profile
+
+Every build, ordinary and FIPS, accepts only the passwords and costs that AWS-LC's FIPS module
+approves for PBKDF2 and that NIST's guidance for password verifiers permits, so a credential never
+depends on the build that created or checks it.
+
+| Bound | Value | Source |
+| --- | --- | --- |
+| Shortest password | 15 characters, each Unicode code point counted once | [SP 800-63B-4](https://pages.nist.gov/800-63-4/sp800-63b.html) section 3.1.1.2 requires passwords used alone to have at least 15 characters. The module approves PBKDF2 passwords from 14 bytes, which every 15-character password reaches. |
+| Longest password | 128 bytes of UTF-8 | The module's security policy (certificate #5596, section 9.4) documents PBKDF2 passwords of 112 to 1,024 bits. That is 128 ASCII characters, or 64 two-byte characters. |
+| Salt | 128 bits from AWS-LC's generator | Section 2.7 of the security policy requires at least 128 bits from the module's DRBG. |
+| Iterations | 1,000 through 1,000,000, 210,000 by default | Section 2.7 approves PBKDF2 from 1,000 iterations. The upper bound limits the work one credential can request. |
+| Pseudorandom function | HMAC-SHA-512 | An approved PRF of [SP 800-132](https://csrc.nist.gov/pubs/sp/800/132/final). |
+
+`UserPassword` holds one password inside the profile, and its debug form never shows the password.
+It refuses an input longer than 128 bytes before counting its characters. The boundary's
+`nervix_crypto::password` takes `Iterations`, `Salt` and `Password` values that can only be built
+inside the module's own approval conditions: at least 1,000 iterations, a salt of at least 16 bytes
+and a password of 14 to 128 bytes. In a FIPS build it also reads the module's service indicator
+around every calculation and refuses a result the module did not approve. The profile keeps that
+refusal unreachable.
+
+Nervix refuses input outside the profile before it has any effect:
+
+- `CREATE USER` names the bound the password misses, for example `a password needs at least 15
+  characters`, before any password work, and no user exists afterwards. A retried CREATE USER
+  command whose password is outside the profile conflicts with the command its reference admitted.
+- A node refuses to start when `--initial-user-password` is outside the profile.
+- `ALTER CLUSTER SET USER_PASSWORD_PBKDF2_ITERATIONS` and the `--user-password-pbkdf2-iterations` seed refuse a count below
+  1,000.
+- A stored, restored or archived credential whose cost is below 1,000 fails to decode. State that
+  holds one fails to load.
+- A sign-in that presents a password outside the profile is refused the way a wrong password is,
+  with the same answer for every name, and costs no password work.
+
+Accounts created with a shorter password before the profile existed can no longer sign in and are
+created again. A cluster where every account has such a password is recreated.
+
 `USER_PASSWORD_PBKDF2_ITERATIONS` is a committed cluster parameter: it promises the cost used when a new
 user is created, rather than describing one node's capacity or a prerequisite for joining.
-Its definition supplies the single default, 210,000, and accepts 1 through 1,000,000 iterations.
+Its definition supplies the single default, 210,000, and accepts 1,000 through 1,000,000
+iterations.
 `PasswordCost` validates the same bound during construction, JSON decoding and archive decoding,
 before any password work reaches the password semaphore. `PasswordCredential` has one current
 profile, PBKDF2-HMAC-SHA-512, with the complete salt, digest and cost. Its debug representation
@@ -275,8 +318,9 @@ The consensus publication retains the largest admitted verification cost. Creati
 new users and restored users raise it; lowering the creation policy does not lower verification
 work. An authentication captures that count and its optional user from one immutable publication.
 Known, unknown and invalid names perform two native calls: verification followed by padding.
-Their combined iteration count is the published work count plus one. Padding protects users
-created at a smaller cost. At startup each node draws separate secure random salts for dummy
+Their combined iteration count is the published work count plus 1,000, the module's minimum, so
+the padding calculation is one the module approves too. Padding protects users created at a
+smaller cost. At startup each node draws separate secure random salts for dummy
 verification and padding. They stay with that running node and are never persisted or included
 in diagnostics. Command replay compares the exact credential admitted with its CREATE USER,
 without replacing its salt or digest. Credential work runs behind its own password semaphore and
@@ -287,9 +331,34 @@ The Credentials memory class has 19 MiB shared by password work and mounted NATS
 files. Each password operation charges its 64-byte verifier buffer; a file charges its complete
 length until the temporary contents are cleared.
 
-The ordinary password profile accepts the existing password lengths and creation costs. FIPS
-image promotion requires separate coverage for the exact password verifier and its inputs.
-See [FIPS Release Security Services](#fips-release-security-services).
+### Service Coverage For Sign-In
+
+PBKDF2 serves three different roles, and published guidance covers each one separately:
+
+- **Storage key derivation.** SP 800-132 derives a key that protects stored data. The security
+  policy approves AWS-LC's PBKDF service for that use: "Derived keys shall only be used in
+  storage applications" (section 2.7).
+- **Module operator authentication.** FIPS 140-3 Implementation Guidance D.N, Additional Comment 2,
+  approves PBKDF2 for hashing the passwords a module checks for its own operators, when the
+  module's security policy names that use. AWS-LC authenticates no operator (section 4.1).
+- **An application's password verifier.** Nervix checks its own users' passwords, the role SP
+  800-63B-4 calls a verifier. Section 3.1.1.2 has passwords "salted and hashed using a suitable
+  password hashing scheme" and recommends "an approved password hashing scheme published in the
+  latest revision of [SP800-132]", which is PBKDF2. Section 2 requires that "Cryptography used by
+  verifiers operated by or on behalf of federal agencies" be validated to FIPS 140. Additional
+  Comment 2 reads SP 800-63B the same way: "SP 800-63B approves the use of PBKDF2 as a compliant
+  mechanism for password hashing and safe storage".
+
+Nervix sign-in rests on the third role. SP 800-63B-4 is its written basis, and every calculation
+stays inside the conditions under which the module's PBKDF service is approved. The one remaining
+gap is section 2.7's storage-only wording, which predates Additional Comment 2. The module manifest
+records it as the `password-verifier` assumption, and every claim names that assumption until AWS
+or atsec answers (see [Assumptions](#assumptions)). Passing tests and an approved service
+indicator support the claim, but neither is coverage on its own.
+
+NIST decided in 2023 to add a memory-hard function to SP 800-132 but has published no draft. Until
+it does, PBKDF2 is the only approved password hashing scheme, and the only password function
+AWS-LC's FIPS module offers. See [FIPS Release Security Services](#fips-release-security-services).
 
 ## NATS Signing And The Preparation Boundary
 
@@ -809,9 +878,14 @@ options, compiled by clang 23 with linux/arm64 cross-compiled on linux/amd64, is
 module installed as the certificate's caveat requires. AWS presents the crate as the way to embed
 the module; against it, section 11.1 builds natively on Amazon Linux 2023 with its gcc toolchain,
 and the Management Manual (7.9.2) lets a user recompile a validated module only by the security
-policy's methods "without modification". When AWS or atsec answers, the assumption becomes
-`confirmed` or `refuted` with the answer's party, date and reference; a refuted assumption
-withdraws every claim that rests on it.
+policy's methods "without modification". `password-verifier` assumes that AWS-LC's PBKDF
+service, called within the conditions under which its service indicator approves it, covers
+hashing and checking the passwords of the users of an application that embeds the module, as SP
+800-63B-4 section 3.1.1.2 has a verifier do. FIPS 140-3 Implementation Guidance D.N, Additional
+Comment 2, reads SP 800-63B as approving PBKDF2 for password hashing; against it, the security
+policy (section 2.7) limits derived keys to storage applications. When AWS or atsec answers, the
+assumption becomes `confirmed` or `refuted` with the answer's party, date and reference; a refuted
+assumption withdraws every claim that rests on it.
 
 Some things are never assumed. A claim starts only when a certificate's record lists the pinned
 source, and the manifest then pins exactly the source that certificate's security policy names.
@@ -850,9 +924,10 @@ inventory covers native and indirect operations as well as calls through `nervix
 
 An approved outcome may also name a `qualification_blocker`. It records a gap in service
 coverage that refuses promotion even when the candidate's observations and evidence pass.
-Password sign-in carries this blocker until written coverage establishes that the exact
-module and verifier in the image cover application sign-in. Operational password tests
-and a module service indicator support that review.
+Password sign-in carries none: [Service Coverage For Sign-In](#service-coverage-for-sign-in) maps
+credential creation, sign-in, the dummy verification and the padding to the module's PBKDF
+service under SP 800-63B-4, and the claim names the `password-verifier` assumption. Operational
+password tests and the module's service indicator support that review.
 
 During qualification, trace the source and the locked build graph to the packaged executables,
 every server dispatch payload, linked native objects and objects observed at runtime. Exercise
@@ -961,13 +1036,18 @@ The preparation and the FIPS build guarantee:
   recorded non-security purpose.
 - The interconnect speaks only TLS 1.3 with mutual certificate authentication and the fixed
   approved set, which every client and server bundle checks when it is built.
+- A node adopts interconnect credentials only after its own certificate verifies, against the
+  bundle's own anchors, for both TLS roles and by the bundle's clock, exactly as its peers verify
+  it.
 - Outward TLS on the governed paths follows the committed resolved policy: validated as a pair
   before commit, installed on every node without a restart, captured once by each new connection,
   and never changing a connection already open.
 - A random fill is complete, or the process aborts: there is no partial, default or deterministic
   production substitute.
 - Passwords are never stored. Known, unknown and invalid user names perform the same iteration
-  work, and a user created at a smaller cost is padded to the largest admitted cost.
+  work, and a user created at a smaller cost is padded to the largest admitted cost. Every
+  password calculation stays inside the module's approval conditions, and a FIPS build refuses
+  one its module does not approve.
 - The private-key owners Nervix holds clear their material when dropped and never print it, and a
   cluster signer signs without exporting its key.
 - A sealer never repeats a nonce under its key and refuses an invocation or plaintext beyond the
@@ -1013,9 +1093,11 @@ Its evidence:
 | The algorithm catalog, aliases and typed selections | `just test-crypto-policy` and the `tls-algorithm-selections` and `tls-algorithm-unknown-names` properties |
 | Outward policy publication and capture | `just test-tls-policy` and the production-owner Shuttle check `just test-outward-tls-publication` runs ([Data-Plane Concurrency](data-plane-concurrency.md#outward-tls-snapshot-capture)) |
 | Public behavior | `just test-outward-tls-policy`, the outward TLS policy scenarios on one and three nodes; `just test-crypto-scenarios`, the hashing, authentication and internal TLS scenarios; `tests/features/cluster/password_credentials.feature` |
+| Interconnect credential validation | The ordinary build's owner tests, `just test-interconnect local_credentials`, and the FIPS build's, `just test-interconnect-openssl`. The Turmoil checks `local_credentials_follow_the_simulated_certificate_clock` and `a_refused_replacement_leaves_peers_authenticating_the_working_credentials` in `just test-turmoil`. The startup, replacement and chain-shape scenarios of `tests/features/cluster/internal_tls.feature` on one and three nodes, through `just test-interconnect-scenarios` and `just test-interconnect-scenarios fips` |
 | FIPS interconnect authentication | `just test-signature-vectors fips` for the fixed provider, `just test-interconnect-scenarios fips` for one- and three-node admission and credential rotation, and `just test-interconnect-openssl` for independent TLS peers, intermediate certificates and certificate purposes. The OpenSSL check requires version 3.5 or later. See [FIPS interconnect credentials](interconnect.md#fips-interconnect-credentials) for provisioning and preflight. |
 | Kafka sign-in on the product's AWS-LC | `just test-kafka-sign-in`, and `just test-kafka-sign-in fips` on the FIPS module: a Kafka ingestor and emitter read and write over librdkafka's TLS with a certificate authority alone, with a SCRAM-SHA-512 password, and with an OAUTHBEARER token librdkafka fetches over HTTPS through libcurl, on one and three nodes; a wrong password, a client secret the token endpoint refuses and a token issued for another audience each report an authentication failure and deliver nothing |
 | Password credentials | the `password-credentials` and `password-credentials-malformed` properties |
+| Password sign-in on both AWS-LC builds | `just test-password-scenarios` and `just test-password-scenarios fips`: credential creation, the password profile's refusals, sign-in through every listener, equal work, and restart and restore on one and three nodes. `just test-signature-vectors` and `just test-signature-vectors fips` run the boundary's PBKDF2 vectors at the profile's bounds, and on the FIPS module they also check its service indicator at each approval bound and below it. |
 | Real-process recovery | the three-node `leader-crash` chaos scenario's outward TLS observations, which `verify-outward-tls-evidence.sh` judges and `just test-chaos-outward-tls` self-tests ([External Cluster Chaos](cluster-chaos.md#crash-scenarios)) |
 | The check, the count and the gate | `just ratchet` in `just validate`, the `tools/nervix-lint` tests and the `typed-non-aws-lc-crypto` and `typed-gate-product-graph` properties |
 | The FIPS build's one module | `just ratchet`'s FIPS-build rule; inside the FIPS image builder, the inspection of the server's loader and every dispatch payload, the CLI and the formatter, which refuses the image; `just fips-image-inspect` on a built image, which refuses a build that enables only the boundary's `fips` feature; the inspection, build-record and evidence fixtures of `scripts/tests/test_fips_module.py` |
