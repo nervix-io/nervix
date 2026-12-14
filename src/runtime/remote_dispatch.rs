@@ -113,6 +113,16 @@ enum FailedRelayAdmissionResolution {
     Indeterminate(Report<RemoteDispatchError>),
 }
 
+/// The attempt of a delivery whose send or admission wait failed: the node it was sent to, its
+/// position on its channel, and the slot of the route it was sent on, whose withdrawal tells that
+/// failover replaced that node as the route's owner.
+#[derive(Clone, Copy)]
+struct FailedRelayAttempt<'a> {
+    receiver: &'a ClusterNodeName,
+    delivery: RelayDelivery,
+    route: &'a RelayOutboundSlot,
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub(super) enum RemoteDispatchError {
     #[error("node '{target}' requires a smaller relay batch")]
@@ -824,9 +834,11 @@ impl RemoteDispatcher {
             };
             let resolution = self
                 .resolve_failed_relay_admission(
-                    node_id,
-                    delivery,
-                    channel.slot,
+                    FailedRelayAttempt {
+                        receiver: node_id,
+                        delivery,
+                        route: channel.slot,
+                    },
                     error,
                     &mut cancellation_guard,
                     payload.ack_timing,
@@ -867,9 +879,11 @@ impl RemoteDispatcher {
             self.clear_pending_relay_admission(&registration);
             let resolution = self
                 .resolve_failed_relay_admission(
-                    node_id,
-                    delivery,
-                    channel.slot,
+                    FailedRelayAttempt {
+                        receiver: node_id,
+                        delivery,
+                        route: channel.slot,
+                    },
                     error,
                     &mut cancellation_guard,
                     payload.ack_timing,
@@ -899,21 +913,24 @@ impl RemoteDispatcher {
     /// receiver's record of the attempt. The outcome stays indeterminate only when the receiver
     /// leaves the cluster, the run that held the attempt ended, which the run that replaced it
     /// answers for the channels it never opened, the transport refuses the cancellation for good,
-    /// or failover replaced the receiver as the owner `route` delivers to and this node cannot reach
-    /// it; the delivery's cancellation guard then keeps cancelling it in the background. The last
+    /// or failover replaced the receiver as the owner of the attempt's route and this node cannot
+    /// reach it; the delivery's cancellation guard then keeps cancelling it in the background. The last
     /// ends the delivery as the route change that replaced its owner ends every delivery that named
     /// that owner: a forced swap that waits for the delivery's dispatch gates never waits for an
     /// owner this node cannot reach and the cluster has replaced.
     async fn resolve_failed_relay_admission(
         &self,
-        node_id: &ClusterNodeName,
-        delivery: RelayDelivery,
-        route: &RelayOutboundSlot,
+        attempt: FailedRelayAttempt<'_>,
         original_error: Report<RemoteDispatchError>,
         cancellation_guard: &mut RelayCancellationGuard,
         timing: nervix_models::RemoteAckTiming,
         earlier_run_may_have_admitted: bool,
     ) -> FailedRelayAdmissionResolution {
+        let FailedRelayAttempt {
+            receiver: node_id,
+            delivery,
+            route,
+        } = attempt;
         let indeterminate = |original_error: Report<RemoteDispatchError>| {
             FailedRelayAdmissionResolution::Indeterminate(
                 Report::new(RemoteDispatchError::AdmissionIndeterminate {

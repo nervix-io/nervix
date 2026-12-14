@@ -525,9 +525,11 @@ async fn a_delivery_on_a_channel_the_new_run_never_opened_is_reconciled_at_once(
     let resolution = timeout(
         HANG_GUARD,
         dispatcher.resolve_failed_relay_admission(
-            receiver,
-            delivery,
-            slot,
+            FailedRelayAttempt {
+                receiver,
+                delivery,
+                route: slot,
+            },
             Report::new(RemoteDispatchError::Send {
                 target: receiver.clone(),
             }),
@@ -598,9 +600,11 @@ async fn a_delivery_to_an_owner_failover_replaced_ends_once_this_node_cannot_rea
             .interconnect
             .relay_cancellation_guard(receiver.clone(), delivery, timing);
     let settling = dispatcher.resolve_failed_relay_admission(
-        receiver,
-        delivery,
-        &route,
+        FailedRelayAttempt {
+            receiver,
+            delivery,
+            route: &route,
+        },
         Report::new(RemoteDispatchError::BranchEvicted {
             target: receiver.clone(),
             sequence: delivery.sequence,
@@ -661,9 +665,11 @@ async fn a_delivery_takes_its_owners_answer_unless_failover_replaced_an_owner_it
         timeout(
             HANG_GUARD,
             dispatcher.resolve_failed_relay_admission(
-                receiver,
-                admitted,
-                &route,
+                FailedRelayAttempt {
+                    receiver,
+                    delivery: admitted,
+                    route: &route,
+                },
                 Report::new(RemoteDispatchError::BranchEvicted {
                     target: receiver.clone(),
                     sequence: admitted.sequence,
