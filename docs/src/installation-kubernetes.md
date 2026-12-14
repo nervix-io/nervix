@@ -44,7 +44,9 @@ manage Nervix clusters in any namespace.
 
 Create a namespace and a Secret containing the initial password for the `default` user. Use a
 password file that contains the exact password without a trailing newline, and do not commit that
-file:
+file. The password needs at least 15 characters and at most 128 bytes
+([The Password Profile](cryptography.md#the-password-profile)), and a node refuses to start with
+any other.
 
 ```bash
 kubectl create namespace nervix
@@ -308,7 +310,8 @@ Each check resolves the server image built by that run and the published operato
 digests, records the chart and example's revision, and changes only the example's server
 image. It waits for user initialization, all three pods running that exact image, and a leader with
 three Raft voters reported by `SHOW CLUSTER STATUS` through the bootstrap NodePort. The CLI comes
-from the tested server image. It checks that each pod answers HTTP on endpoint port 8080 and accepts
+from the tested server image and signs in with the initial password held by the Secret the example's
+cluster names. It checks that each pod answers HTTP on endpoint port 8080 and accepts
 TCP on endpoint port 8443. A graph must configure a TLS virtual host before port 8443 can complete
 a TLS handshake. Through `DESCRIBE CLUSTER`, the check requires the example's replica
 count of 2 to be committed and running at its committed revision on all three nodes. It then

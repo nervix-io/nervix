@@ -20,9 +20,10 @@ its properties. Cluster parameters have one committed Raft record, seeded at the
 and changed through `ALTER CLUSTER SET`. Every admitted node announces its
 [node record](#the-node-record), which holds its resolved capability claim, through Raft.
 
-Runtime admission and failed committed-runtime installation share the configured
-`--control-plane-runtime-state-retry-interval`, 500ms by default. Committed schedule and domain
-updates can wake an installation retry sooner, and success ends that cadence.
+Runtime admission starts when the node's record commits and a quorum confirms the read of the
+cluster state. A failed local runtime installation retries at
+`--control-plane-runtime-state-retry-interval`, 500ms by default. Schedule, domain and resource
+updates can wake a failed installation sooner.
 
 Canonical Kafka start admission derives its deadline from the interconnect checkpoint-transfer
 contract. Selecting and durably adopting a start cut waits for that transfer, so it shares the
@@ -398,7 +399,6 @@ These options have the same node-capability change procedure and environment-var
 | `--raft-append-idle-bound` | 5s |
 | `--raft-snapshot-transfer-timeout` | 30s |
 | `--raft-membership-mutation-timeout` | 10s |
-| `--raft-retention-interval` | 5s |
 | `--raft-retention-admission-timeout` | 30s |
 | `--raft-purge-batch-entries` | 1 |
 | `--raft-api-channel-capacity` | 65,536 |
@@ -419,10 +419,10 @@ The duration options in this table use positive whole milliseconds and reject fr
 rounding the configured value in the engine.
 The default replication retry series remains 200ms, 400ms, 800ms, then 1s at its ceiling.
 
-Retention admission polls at the smaller of the retention interval divided by 100 and its
-admission timeout divided by 600, with a one-millisecond engine floor: 50ms by default. Snapshot
-replication lag is twice the snapshot entry threshold, saturating only at the integer ceiling
-and remaining strictly greater than that threshold; the threshold cannot be `u64::MAX`.
+A mutation that finds the retained log above its cap waits up to the retention admission timeout
+for a purge or truncation to announce room; the store announces each one, so the wait has no poll.
+Snapshot replication lag is twice the snapshot entry threshold, saturating only at the integer
+ceiling and remaining strictly greater than that threshold; the threshold cannot be `u64::MAX`.
 Snapshot chunks follow the executor's bulk chunk bound. The replication chapter owns durability,
 whole-transfer deadlines and the explicit maintained OpenRaft configuration.
 
@@ -496,18 +496,20 @@ polling and readiness propagation are committed cluster parameters. Their defaul
 `ALTER CLUSTER SET`. New operations capture the current committed values at their owning
 admission boundary. An expired forced-recovery budget fails that recovery attempt: the schedule is
 not published, every replica keeps its state, and the next scheduling pass prepares the recovery
-again. The initial membership, scheduling, health and resource pass delays derive from the gossip
-round. Derived values have no independent flag.
+again. The initial membership and scheduling pass delays derive from the gossip round. Failure
+detection starts its first health round immediately. Derived values have no independent flag.
 
 Local transaction-application and gate release/engagement retries, clock-progress delivery,
-clock authority reassignment, backup retries and restore conversion admission have their own
+backup retries and restore conversion admission have their own
 `--control-plane-*` capabilities. Their defaults are 100ms for transaction application and for
-gate release and engagement, 200ms for clock progress and for clock authority reassignment
-(`--control-plane-domain-clock-authority-retry-interval`), 50ms for backups, and a 30s restore
+gate release and engagement, 200ms for clock progress, 50ms for backups, and a 30s restore
 conversion wait retried every 50ms. A change to the Raft heartbeat changes none of them.
-`--control-plane-runtime-state-retry-interval` keeps runtime admission, installation and node
-capability publication retries at 500ms by default, independently of the Raft heartbeat. A node
-may tune that retry without changing the cluster's consensus prerequisite.
+Clock authority reassignment wakes on changes in consensus, membership and committed domain
+state. See [Domain Clock](./domain-clock.md) for clock moves and progress delivery.
+`--control-plane-runtime-state-retry-interval` paces retries of a failed local runtime installation.
+The application barrier still uses half the interval while it waits for other nodes to report
+preparation and readiness. A node can tune this interval independently of the Raft heartbeat
+without changing the cluster's consensus prerequisite.
 Completion probes use one Raft heartbeat. A stopping node's cordon release keeps four heartbeats
 and its leader observation uses one tenth of a heartbeat. Those two ratios are hidden tunables
 that [Desired Placement 06](https://app.clickup.com/t/86bd72dnh) deletes along with the
@@ -2069,8 +2071,12 @@ before opening the database or binding listeners.
 ### Password Creation Policy
 
 `ALTER CLUSTER SET USER_PASSWORD_PBKDF2_ITERATIONS = 210000;` changes the cost of newly created user
-credentials. The setting defaults to 210,000 and accepts positive counts through 1,000,000.
-`--user-password-pbkdf2-iterations` (`NERVIX_USER_PASSWORD_PBKDF2_ITERATIONS`) seeds it only at first bootstrap.
+credentials. The setting defaults to 210,000 and accepts 1,000 through 1,000,000: AWS-LC's FIPS
+module approves PBKDF2 from 1,000 iterations, and every build keeps to its bounds.
+`--user-password-pbkdf2-iterations` (`NERVIX_USER_PASSWORD_PBKDF2_ITERATIONS`) seeds it only at first bootstrap. The
+default user's `--initial-user-password` must be inside the
+[password profile](cryptography.md#the-password-profile), at least 15 characters and at most 128
+bytes, or the node refuses to start.
 The value is cluster policy, because every node must honor the same creation promise.
 Existing users and admitted CREATE USER command executions retain their exact credential.
 Verification uses a persisted common work count that never falls below any cost the cluster has

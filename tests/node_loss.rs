@@ -265,6 +265,38 @@ async fn node_reports_node_not_lost(
         .await;
 }
 
+#[then(
+    expr = "node {string} withdraws the loss of node {string} within {string} of taking \
+            leadership from node {string}"
+)]
+async fn new_leader_withdraws_loss(
+    world: &mut ScenarioWorld,
+    successor: String,
+    lost: String,
+    duration: String,
+    previous: String,
+) {
+    let successor = expand_placeholders(world, &successor);
+    let lost = expand_placeholders(world, &lost);
+    let previous = expand_placeholders(world, &previous);
+    let requested = nervix_primitives::time::Instant::now();
+    world
+        .cluster()
+        .move_leadership(&previous, &successor)
+        .await
+        .expect("leadership transferred to the requested node");
+    let observed = nervix_primitives::time::Instant::now();
+    world
+        .wait_for_loss(&successor, &lost, &duration, |loss| loss.is_none())
+        .await;
+    crate::append_cucumber_log_line(&format!(
+        "withdrawal observed {:?} after requesting transfer and {:?} after the new leader \
+         reported itself",
+        requested.elapsed(),
+        observed.elapsed(),
+    ));
+}
+
 /// Runtime coordination counts on every node `reader` reports live, whether or not gossip lists it.
 #[then(expr = "within {string} node {string} reports node {string} live")]
 async fn node_reports_node_live(

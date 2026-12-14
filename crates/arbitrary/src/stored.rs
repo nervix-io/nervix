@@ -375,17 +375,7 @@ impl Arbitrary<'_> {
                 u32::try_from(self.entropy.up_to(999_999_999))
                     .verified("generated subsecond nanos fit u32"),
             ),
-            retention_interval: std::time::Duration::new(
-                self.entropy.any_u64(),
-                u32::try_from(self.entropy.up_to(999_999_999))
-                    .verified("generated subsecond nanos fit u32"),
-            ),
             retention_admission_timeout: std::time::Duration::new(
-                self.entropy.any_u64(),
-                u32::try_from(self.entropy.up_to(999_999_999))
-                    .verified("generated subsecond nanos fit u32"),
-            ),
-            retention_admission_poll: std::time::Duration::new(
                 self.entropy.any_u64(),
                 u32::try_from(self.entropy.up_to(999_999_999))
                     .verified("generated subsecond nanos fit u32"),

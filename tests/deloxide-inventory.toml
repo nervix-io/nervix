@@ -2321,6 +2321,16 @@ scenario = "A survivor receives replacement clock ticks while its own runtime pr
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
+coverage = "A clock move refused while a backup holds the domain. The conflict wait reads the mutation under the tracked consensus store lock. The applied-state notification and subsequent wait are asynchronous."
+examples = 1
+feature = "tests/features/runtime/domain_clock_write_readiness.feature"
+id = "scenario.clock-takeover-after-backup"
+invariant = "After the owner goes away during a backup, a surviving node delivers increasing ticks for the same clock once the backup releases the domain."
+invocation = "scenarios"
+scenario = "A surviving node takes over the clock after a backup releases its domain"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
 coverage = "Restore staging quota, reclamation and retry across restart."
 examples = 2
 feature = "tests/features/cluster/backup_staging.feature"
@@ -3471,6 +3481,16 @@ id = "stress.backup-lease-release-recovery"
 invariant = "A refused first-domain mutation lease release leaves the admitted backup recoverable under its original reference, and the recovered archive contains both quiesced domain cuts on one and three nodes."
 invocation = "stress-restore-scenarios"
 scenario = "A cluster backup recovers a first-domain lease release refused by a lapsed leader lease on <cluster_size> nodes"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "Under scheduling stress: a clock move refused while a backup holds the domain. The conflict wait reads the mutation under the tracked consensus store lock and uses asynchronous applied-state notifications."
+examples = 1
+feature = "tests/features/runtime/domain_clock_write_readiness.feature"
+id = "stress.clock-takeover-after-backup"
+invariant = "After the owner goes away during a backup, a surviving node delivers increasing ticks for the same clock once the backup releases the domain."
+invocation = "stress-restore-scenarios"
+scenario = "A surviving node takes over the clock after a backup releases its domain"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
@@ -4750,6 +4770,8 @@ workloads = [
 gap = "The listed workloads reach the consensus store's tracked locks and dispatch its persistence operations through the store-owned FIFO lane. The execution owner's workers.rs entry accounts for that lane's queue lock. Ordering of concurrently admitted batches is checked via Shuttle."
 path = "crates/consensus/src/storage.rs"
 workloads = [
+  "scenario.clock-takeover-after-backup",
+  "stress.clock-takeover-after-backup",
   "scenario.entity-label-publication-4",
   "scenario.entity-label-publication-5",
   "scenario.entity-label-publication-6",
@@ -5301,6 +5323,34 @@ workloads = [
 ]
 
 [[owner]]
+gap = "These workloads reach the tracked maintenance-handle lock during partition installation and retirement. The partition registry's async owner lock and immutable table publication are outside Deloxide; the targeted Shuttle and Turmoil tests cover their ordering and transport faults."
+path = "src/runtime/parametrizer_partition.rs"
+workloads = [
+  "scenario.branch-state-resume",
+  "stress.branch-state-resume",
+  "scenario.inherited-count-agreement",
+  "stress.inherited-count-agreement",
+]
+
+[[owner]]
+gap = "The listed schedule-transition workloads reach the tracked maintenance-handle lock when an existing partition service is replaced. The partition registry's async owner lock and immutable branch-table publication are outside Deloxide; focused Shuttle and Turmoil checks cover their ordering and transport faults."
+path = "src/runtime/parametrizer_partition/install.rs"
+workloads = [
+  "scenario.inherited-count-agreement",
+  "stress.inherited-count-agreement",
+]
+
+[[owner]]
+gap = "The listed workloads reach the tracked maintenance-handle lock when a partition's maintenance task is installed. The task's async owner lock and branch-table publication are outside Deloxide; focused Shuttle and Turmoil checks cover their ordering and transport faults."
+path = "src/runtime/parametrizer_partition/maintenance.rs"
+workloads = [
+  "scenario.branch-state-resume",
+  "stress.branch-state-resume",
+  "scenario.inherited-count-agreement",
+  "stress.inherited-count-agreement",
+]
+
+[[owner]]
 path = "src/runtime/branch_runtime.rs"
 workloads = [
   "scenario.inherited-kafka-readers",
@@ -5353,6 +5403,18 @@ workloads = [
   "stress.ingestor-instance-layout-02",
   "scenario.ingestor-instance-layout-03",
   "stress.ingestor-instance-layout-03",
+]
+
+[[owner]]
+gap = "The listed ingestor workloads reach the tracked route-task lock when an entry point starts and stops. They do not force a stop between task spawn and its first poll; that brief setup race is outside these lane workloads. The lock holds only the task handle and is not nested with another blocking acquisition."
+path = "src/runtime/branch_runtime/entrypoint.rs"
+workloads = [
+  "scenario.inherited-kafka-readers",
+  "stress.inherited-kafka-readers",
+  "scenario.ingestor-instance-01",
+  "stress.ingestor-instance-01",
+  "scenario.shutdown-flush-before-freeze",
+  "stress.shutdown-flush-before-freeze",
 ]
 
 [[owner]]

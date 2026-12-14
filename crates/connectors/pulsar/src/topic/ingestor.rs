@@ -29,8 +29,9 @@
     nervix_lint,
     nervix::host_services(
         tls_policy,
+        cancellation,
         reason = "the Pulsar topic ingestor connects its client under its node's outward TLS \
-                  policy"
+                  policy and stops its instance on a receive-limit refusal"
     )
 )]
 
@@ -730,20 +731,28 @@ impl PulsarSubscriptionRemoval {
         host: &IngestorHost,
     ) -> PulsarTopicIngestorResult<Self> {
         let budget = PulsarConnectionRetryOptions::default().connection_timeout;
-        Self::connect_within(settings, budget, &host.tls_policy()).await
+        Self::connect_within(
+            settings,
+            budget,
+            &host.tls_policy(),
+            host.client_receive_stop(),
+        )
+        .await
     }
 
     async fn connect_within(
         settings: PulsarTopicIngestorSettings<'_>,
         budget: Duration,
         tls_policy: &nervix_connector::OutwardTlsPolicy,
+        receive_stop: nervix_connector::ClientReceiveStop,
     ) -> PulsarTopicIngestorResult<Self> {
         let time = PulsarRemovalBudget {
             subscription: settings.owned_subscription(),
             budget,
             deadline: Instant::now() + budget,
         };
-        let connection = PulsarClientConnection::new(&settings.config, None, tls_policy);
+        let connection =
+            PulsarClientConnection::new(&settings.config, None, tls_policy, receive_stop);
         let connected = nervix_primitives::declare_timer!(
             deadline,
             "Bounds the wait by the operation's deadline",
@@ -1124,13 +1133,15 @@ impl PulsarTopicIngestor {
     fn prepare(
         plan: PulsarTopicIngestorPlan,
         tls_policy: &nervix_connector::OutwardTlsPolicy,
+        receive_stop: nervix_connector::ClientReceiveStop,
         instance_index: u64,
         operation_timeout: Option<Duration>,
     ) -> IngestorResult<Self> {
         let connector = PULSAR.keyword();
-        let client = PulsarClientConnection::new(&plan.config, operation_timeout, tls_policy)
-            .prepare()
-            .change_context(IngestorError::Open { connector })?;
+        let client =
+            PulsarClientConnection::new(&plan.config, operation_timeout, tls_policy, receive_stop)
+                .prepare()
+                .change_context(IngestorError::Open { connector })?;
         Ok(Self {
             subscription: plan.subscription,
             instance_index,
@@ -1207,6 +1218,7 @@ impl IngestorConnector for PulsarTopicIngestor {
         std::future::ready(Self::prepare(
             plan,
             &host.tls_policy(),
+            host.client_receive_stop(),
             instance_index,
             None,
         ))

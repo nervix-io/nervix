@@ -5,13 +5,18 @@
 //!
 //! - **Owns.** Domain- and node-scoped holds of an authority's progress before its delivery, a
 //!   domain's initial elapsed wall time, and node-scoped refusals of an authority proposal.
-//! - **Depends on.** Typed domain and node names and the fault harness's existing pause primitive.
-//! - **Must not know.** Authority selection, consensus, or how the runtime installs a clock.
+//! - **Depends on.** Typed domain and node names, the test consensus probe and pause primitive.
+//! - **Must not know.** Authority selection or how the runtime installs a clock.
 
 use std::time::Duration;
 
-use nervix_models::{ClusterNodeName, DomainName};
-use nervix_primitives::sync::{Arc, CancellationToken};
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_consensus::{ConsensusError, Proposer, WritableTenure};
+use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, DomainName};
+use nervix_primitives::sync::{
+    Arc, CancellationToken,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use super::{FaultInjection, TestPause};
 
@@ -21,7 +26,149 @@ pub(super) struct DomainClockProgressPausePoint {
     node: Option<ClusterNodeName>,
 }
 
+fn departed_clock_owner() -> ClusterNodeName {
+    ClusterNodeName::parse("departed-clock")
+        .assured("the fixture uses a valid node name distinct from the cluster's nodes")
+}
+
+/// Counts a node's clock proposals and holds the first so a network fault can reach Raft.
+#[derive(Debug, Default)]
+pub struct ClockAuthorityProposalProbe {
+    first: TestPause,
+    attempts: AtomicUsize,
+}
+
+impl ClockAuthorityProposalProbe {
+    pub async fn wait_until_first_proposal(&self) {
+        self.first.wait_until_reached().await;
+    }
+
+    pub fn release_first_proposal(&self) {
+        self.first.release();
+    }
+
+    pub async fn wait_until_lease_refusal(&self) {
+        self.first.wait_until_delivered().await;
+    }
+
+    pub fn attempts(&self) -> usize {
+        self.attempts.load(Ordering::Relaxed)
+    }
+
+    pub(crate) async fn proposing(&self) {
+        if self.attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.first.reach();
+            self.first.wait_until_released().await;
+        }
+    }
+
+    pub(crate) fn lease_refused(&self) {
+        self.first.mark_delivered();
+    }
+}
+
 impl FaultInjection {
+    fn clock_proposer(&self, node: &ClusterNodeName) -> Proposer {
+        let state = self
+            .inner
+            .consensus_probes
+            .get(node)
+            .assured("the test node registered its consensus probe");
+        state
+            .probe
+            .as_ref()
+            .assured("the test node still runs consensus")
+            .proposer
+            .clone()
+    }
+
+    pub fn probe_clock_authority_proposals(
+        &self,
+        node: &ClusterNodeName,
+    ) -> Arc<ClockAuthorityProposalProbe> {
+        let probe = Arc::new(ClockAuthorityProposalProbe::default());
+        self.inner
+            .clock_authority_proposal_probes
+            .insert(node.clone(), probe.clone());
+        probe
+    }
+
+    pub(crate) fn clock_authority_proposal_probe(
+        &self,
+        node: &ClusterNodeName,
+    ) -> Option<Arc<ClockAuthorityProposalProbe>> {
+        self.inner
+            .clock_authority_proposal_probes
+            .get(node)
+            .map(|probe| probe.value().clone())
+    }
+
+    pub fn current_clock_write_lease(&self, node: &ClusterNodeName) -> Option<WritableTenure> {
+        self.clock_proposer(node).current_writable_tenure()
+    }
+
+    pub async fn wait_for_clock_write_lease(
+        &self,
+        node: &ClusterNodeName,
+    ) -> error_stack::Result<WritableTenure, ConsensusError> {
+        self.clock_proposer(node).wait_for_writable_tenure().await
+    }
+
+    /// Records an absent owner so the clock reconciler owes a move on an otherwise settled cluster.
+    pub async fn assign_clock_to_departed_node(
+        &self,
+        leader: &ClusterNodeName,
+        domain: DomainName,
+    ) -> error_stack::Result<(), nervix_consensus::ConsensusError> {
+        let proposer = self.clock_proposer(leader);
+        let state = proposer.current_runtime_state().await;
+        let start_version = state
+            .domains
+            .get(&domain)
+            .assured("the scenario created and started this paced domain")
+            .start_version;
+        let authority = state
+            .domain_clock_authorities
+            .get(&domain)
+            .assured("starting the paced domain recorded its clock authority")
+            .clone();
+        let departed =
+            ClusterNodeIdentity::new(departed_clock_owner(), ClusterNodeIncarnation::new(1));
+        proposer
+            .reconcile_domain_clock_authority(domain, start_version, authority, Some(departed))
+            .await
+    }
+
+    /// Observes the committed replacement of the absent owner before the public client reads time.
+    pub async fn wait_for_live_clock_owner(&self, node: &ClusterNodeName, domain: &DomainName) {
+        let observer = {
+            let state = self.inner.consensus_probes.get(node);
+            let Some(state) = state else {
+                panic!("the test node '{node}' has no consensus probe");
+            };
+            let Some(probe) = &state.probe else {
+                panic!("the test node '{node}' stopped before observing the clock");
+            };
+            probe.observer.clone()
+        };
+        let departed = departed_clock_owner();
+        let mut changes = observer.subscribe_domains();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let state = observer.current_runtime_state().await;
+            if let Some(authority) = state.domain_clock_authorities.get(domain)
+                && let Some(owner) = authority.owner()
+                && owner.node_id() != &departed
+            {
+                return;
+            }
+            changes
+                .changed()
+                .await
+                .assured("the observer keeps the live node's domain sender");
+        }
+    }
+
     pub fn pause_domain_clock_progress(&self, domain: impl Into<String>) {
         self.inner.domain_clock_progress_pauses.insert(
             DomainClockProgressPausePoint {

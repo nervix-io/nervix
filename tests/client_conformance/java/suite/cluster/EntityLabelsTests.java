@@ -59,7 +59,7 @@ public final class EntityLabelsTests {
             }
             // ANCHOR_END: entity_labels
 
-            completed(session, "CREATE USER " + name + " WITH PASSWORD 'probe-password' LABELS { 'owner' = ' Δ ' };");
+            completed(session, "CREATE USER " + name + " WITH PASSWORD 'probe-sign-in-password' LABELS { 'owner' = ' Δ ' };");
             try (var cancel = deadline();
                     var outcome = session.command("SHOW LABELS ON USER " + name + " FORMAT JSON;", cancel);
                     var user = outcome.entityLabels()) {

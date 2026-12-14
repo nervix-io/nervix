@@ -26,7 +26,7 @@ const REPO_ROOT = resolve(HERE, "../..");
 // here is the console they get by following it.
 const NODE_ID = "node-1";
 const USER = "default";
-const PASSWORD = "nervix-docs";
+const PASSWORD = "nervix-docs-password";
 const DOMAIN = "quickstart";
 
 // Wide enough that the sidebar plus a zoomed-out execution graph fit without the

@@ -451,7 +451,6 @@ impl<'bytes> GeneratedSettings<'bytes> {
             append_idle_bound: Some(self.infrastructure_duration()),
             snapshot_transfer_timeout: Some(self.infrastructure_duration()),
             membership_mutation_timeout: Some(self.infrastructure_duration()),
-            retention_interval: Some(self.infrastructure_duration()),
             retention_admission_timeout: Some(self.infrastructure_duration()),
             purge_batch_entries: Some(self.entropy.between(1..=4096)),
             api_channel_capacity: Some(self.entropy.between(1..=4096)),

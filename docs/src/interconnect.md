@@ -160,7 +160,7 @@ The standard pool layout is:
 | Pool | Primary traffic | Outbound connections per peer | Streams per connection | Readiness |
 | --- | --- | ---: | ---: | --- |
 | Management | Membership, health, consensus control, clock progress, relay progress and outcomes | 1 | 64 | Preconnected |
-| Commands | Control-plane and runtime requests | 1 | 32 | Preconnected |
+| Commands | Control-plane and runtime requests | 1 | 33 | Preconnected |
 | Replication | Consensus log entries, runtime-state descriptions and acknowledgements, ownership handoff control | 1 | 8 | Preconnected |
 | Relay | Arrow record batches | 2 | 64 each | Preconnected |
 | Bulk | Resources, runtime checkpoints and snapshots, consensus snapshots | 1 | 4 | On demand |
@@ -243,9 +243,27 @@ nervix://cluster/<cluster-id>/node/<node-id>
 ```
 
 The certificate also contains a DNS or IP subject alternative name for the node's advertised
-endpoint. Local credentials are rejected at startup unless their cluster identifier, node
-identifier, endpoint name, validity period, and key all agree. A remote connection is accepted only
-when all of the following are true:
+endpoint. A node checks its own credentials as its peers will check them before it uses them, at
+startup and before every replacement, and in the ordinary and FIPS builds alike. It refuses them
+unless all of the following hold:
+
+- the private key matches the node certificate
+- the certificate names the node's own cluster identifier, node identifier and advertised endpoint
+- the certificate is inside its validity period by the bundle's certificate clock
+- the certificate reaches one of the anchors in its own CA file through the intermediates that
+  follow it in the certificate file, for both the TLS client and the TLS server role, with every
+  certificate on that path valid, permitted for its purpose and signed with an algorithm the
+  build's interconnect policy permits
+
+A refusal is typed. It names the role and the category of a path that does not verify, such as an
+issuer no anchor in the CA file vouches for, an expired intermediate or a missing purpose, and never
+a certificate's or key's bytes or a file path. A node refused at startup does not start. A refused
+replacement leaves the node's working credentials, connections and published trust root as they
+were. A CA file that does not hold the issuer of the node's own certificate is therefore refused
+even when the certificate and key match. A trust-anchor change first adds the new anchor beside
+the old one, then replaces each node's certificate and key, and removes the old anchor last.
+
+A remote connection is accepted only when all of the following are true:
 
 - its certificate chains to the configured cluster CA
 - its identity URI names the same cluster; a certificate that names another one is refused as a
@@ -804,11 +822,17 @@ The management connection reserves its 64 outbound stream slots as follows:
 | Relay cancellation | 4 |
 | Relay terminal outcomes | 4 |
 
+The Commands connection keeps its 32 shared slots and reserves one more for branch-table pages.
+When many entry routes place branches at once, all shared slots may hold placements waiting for
+a complete table. A follower can still fetch a page through the reserved slot, letting those
+placements finish. The page keeps the Commands payload bound, so large tables retain the same
+page size.
+
 The replication pool reserves two of its eight slots for the active ordered consensus-append
 stream and a replacement while the previous generation closes. The other six are shared
 replication slots. The bulk pool reserves two slots for resources, one for snapshots, and one for
-other bulk work, which backup section fetches use. Commands and relay bodies use the shared capacity
-of their dedicated pools.
+other bulk work, which backup section fetches use. Relay bodies use the shared capacity of their
+dedicated pool.
 
 A typed request has no node-wide count that could refuse it, whatever its subquota. It waits for a
 stream slot of its class and subquota on its peer's connection, within its own deadline. A request
@@ -1848,6 +1872,26 @@ an attached record acknowledged when no attached consumer took the batch, so an 
 cannot be committed at its ingestor without a consumer having completed it. A batch without record
 acknowledgements, such as a detached send, completes at admission as before.
 
+## Parametrizer Partition Decisions
+
+Each scheduled parametrizer partition has one owner. A route that computes a new branch key sends
+one typed place request to that owner while retaining its one source record and acknowledgement.
+The owner serializes these requests, chooses any capacity removal, persists its registry revision,
+and publishes the removal and creation in one immutable branch-table revision. Nodes running
+entry points, processor units or generator units keep one view of that partition's table. When a
+node misses a publication, the owner asks it to resynchronize. The node reads bounded pages from
+the owner's immutable published view and installs a complete replacement only after every page
+names the same revision and total. Each page uses at most half of the configured command payload
+limit; the other half covers the enclosing reply and its accounting. The owner serves these pages
+without taking its placement lock, so it can answer while waiting for the node to finish.
+
+Activity reports distinguish entry-point input, processor input, generator input and a
+generator's own output; the last does not refresh TTL. The protocol also carries drain decisions,
+the count of work a follower still owns for a draining branch, requests that take only an already
+drained place, and withdrawal of a request whose entry point stopped. These shapes allow the
+draining and waiting rules to use the same request path when those rules are enabled. The
+ownership-handoff poll interval supplies the retry cadence after an owner becomes unavailable.
+
 ## Membership, Consensus, And Bulk Transfer
 
 Gossip carries membership-scoped state: node identities and endpoints, prerequisites, admission
@@ -2750,43 +2794,53 @@ node opens one `client_consumer_stream` duplex stream for that attachment on the
 shared subquota. The opening request names the authenticated serving node, domain, emitter, exact
 schema fields, granted window and the largest delivery chunk the serving node takes in one frame.
 The owner checks the peer identity and attaches to its local emitter endpoint before replying
-`Opened` with the endpoint description or `Refused` with a typed cause. The owner reserves nothing
-for the window: it charges each delivery to its `bulk` pool when its emitter prepares it, until the
-application settles it. The serving node has reserved the window in its own `bulk` pool before it
-opened the stream, waiting for room rather than refusing, and every delivery it relays is counted
-against that reservation, so relaying never waits for memory. A relay that waited could deadlock
-two nodes whose consumers read through each other: each pool full of deliveries that wait for the
-other node to relay them.
+`Opened` with the endpoint description or `Refused` with a typed cause. Neither node reserves
+memory for the window. The owner charges each delivery to its `bulk` pool when its emitter prepares
+it, until the application settles it. The serving node sets nothing aside: it sends `Fetch` to ask
+for one delivery, and asks for the next only once its client took the last one. It therefore holds
+at most one delivery its client has not read, outside every pool, at most the emitter's batch
+maximum, which the granted window holds. The owner sends a delivery only when asked, and every
+other attempt it assigned to the consumer waits on the owner, retained by its emitter; an attempt's
+`ACK TIMEOUT` runs from that assignment, as for a consumer on the owner's own node. The serving node
+reserves a delivery's place in its client's queue when it asks for the delivery, so relaying never
+waits for memory, and it reads the stream at all times. A serving node that stopped reading while
+its client was slow would leave the answers to the client's settlements behind the next delivery,
+and the stream's unread bytes would count against its connection's receive window, which four
+stalled streams fill at the default stream and connection windows, holding up every other stream of
+that connection.
 
 The owner sends each attempt's identity, fresh ACK reference, source relay, opaque branch
-fingerprint, member count, execution snapshot and total byte count before its Arrow IPC bytes,
-which it splits into ordered chunks charged by the relay pool. Every chunk frame stays within what
-both nodes carry, as a producer link's frames do. A chunk is at most 1 MiB, never more than the
-serving node announced, and never more than the owner's own relay encoded limit carries beside a
+fingerprint, member count, execution snapshot and total byte count before its Arrow IPC bytes, which
+it splits into ordered chunks charged by the relay pool. Every chunk frame stays within what both
+nodes carry, as a producer link's frames do. A chunk is at most 1 MiB, never more than the serving
+node announced, and never more than the owner's own relay encoded limit carries beside a
 `DeliveryChunk` frame's envelope, which the frame's archived layout fixes. The serving node
 announces 1 MiB, or less when its committed relay batch bound carries less beside that envelope.
-Both bounds carry at least one byte beside that envelope, since a node whose bounds cannot
-refuses to start, as [Client Producer Links](#client-producer-links) describes.
-The serving node checks the announced length against the grant, refuses a chunk larger than it
-announced as a break of the stream contract, and reassembles one delivery before answering a
-client read. It sends `Settle` frames with a stream-local correlation key and receives
-one typed result for each; an independent writer keeps settlement and heartbeat sends from
-blocking response reads. The opening request and the owner's first answer announce their
+Both bounds carry at least one byte beside that envelope, since a node whose bounds cannot refuses
+to start, as [Client Producer Links](#client-producer-links) describes. The serving node checks that
+a delivery was asked for and that its announced length is within the emitter's batch maximum,
+refuses a chunk larger than it announced as a break of the stream contract, and reassembles one
+delivery before answering a client read. It sends `Settle` frames with a stream-local correlation
+key and receives one typed result for each; an independent writer keeps settlement and heartbeat
+sends from blocking response reads. The opening request and the owner's first answer announce their
 respective heartbeat intervals. Each receiver tolerates five of the peer's intervals without
-traffic; each sender uses its own interval. The two-second default therefore tolerates ten
-seconds of silence, while mixed intervals remain independent in both directions. Stream-open
-deadlines and the owner-answer and serving-writer capacities are node capabilities. One captured open deadline covers both transport setup and the first answer; silence expiry follows the peer's announced cadence independently of the local send timer.
-A lost stream detaches the owner's consumer, revokes its attempts and
-allows the retained batches to be reassigned. Output and ACK state stay volatile, so an owner
-loss can require upstream replay. [Client Session
+traffic; each sender uses its own interval. The two-second default therefore tolerates ten seconds
+of silence, while mixed intervals remain independent in both directions. Stream-open deadlines and
+the owner-answer and serving-writer capacities are node capabilities. One captured open deadline
+covers both transport setup and the first answer; silence expiry follows the peer's announced
+cadence independently of the local send timer. A lost stream detaches the owner's consumer, revokes
+its attempts and allows the retained batches to be reassigned. Output and ACK state stay volatile,
+so an owner loss can require upstream replay. [Client Session
 Protocol](./client-session-protocol.md#emitter-consumers) owns what clients observe.
 
 `client-consumer-stream-frames` and `client-consumer-stream-frames-malformed` hold the stream's
 frames to its codec as the two link properties hold a link's: every opening message, serving-node
 frame and owning-node answer reaches the other end whole, a chunk of the largest size included, and
 damaged bytes fail with the typed decode failure or decode to a frame the codec keeps whole. They
-check each frame alone. Putting a delivery's chunks back together stays with the serving loop, and
-no property splits a delivery at arbitrary bytes. `client-emitter-deliveries` holds the Arrow IPC
+check each frame alone. Putting a delivery's chunks back together stays with the serving node's
+relay, and no property splits a delivery at arbitrary bytes; Shuttle checks hold that relay to
+asking for the next delivery only once its client took the last one, whether the client keeps
+reading, stops reading or the stream ends first. `client-emitter-deliveries` holds the Arrow IPC
 stream those chunks carry, from the emitter that writes it to the client library that decodes it.
 
 ## Domain Clock Progress
@@ -2989,15 +3043,25 @@ the whole interval. A process that has just started observed nothing yet, so aft
 restart each voter has the whole interval from the new leader's first failed probe to answer, and no
 further grace.
 
-The leader judges again after every probe result, at the moment a standing next changes, and at
-least every `--control-plane-health-probe-interval`, and proposes each change through Raft under the
-leader tenure that judged it. A new leader judges nothing before it [caught
+The leader judges when a probe result or a committed placement input changes, at the next silence
+transition, and when Raft reports new leadership or membership. It proposes each change under
+the tenure that judged it. A new leader judges after it has [caught
 up](./consensus-storage-and-replication.md#a-leaders-catch-up) with what its predecessors committed,
 so the recorded runs and the verdicts it judges by are the cluster's. The verdict records the run,
 the leader's clock when it recorded it and the leader's term. It is refused once another leader
 leads, when the node is no member, or when its committed record names another run. The first verdict
 about a run stands until it ends: the leader withdraws it when the run answers again, and a newer run
 that commits its record, or removing the node, ends it with the record of the run it judged.
+
+A new round of health probes starts immediately at startup, after gossip or a committed placement
+input changes, or when the health round cadence is due. A node joining through a peer keeps its
+transport's initial live set unpublished until it has a peer to reach.
+
+Node-record and runtime-admission requests ask the receiving node for a capacity notice. A busy
+receiver sends an HTTP/2 429 response with the capacity notice header and keeps that response
+open. Once a request slot is free, it ends the response normally, telling the sender to try again.
+The original stream limit bounds the number of pending notices. A reset or a closed connection
+ends the notice and lets the sender observe peer or leadership changes.
 
 `raft.lost_nodes` in `SHOW CLUSTER STATUS`, the `lost` state of `SHOW NODES` and the `lost` line of
 `DESCRIBE CLUSTER` show each verdict with its run, since when and the leader term, apart from the
@@ -3120,8 +3184,11 @@ describes what it means for commits.
 
 Interconnect certificate, key, and CA files are watched as one credential bundle. A candidate must
 be complete, valid, and identical in two consecutive reads before it replaces the active bundle, so
-a multi-file update cannot install a mixed generation. An invalid or partially written candidate
-leaves the current credentials active while the watcher continues trying.
+a multi-file update cannot install a mixed generation. Valid means it passes every check startup
+makes, as [Peer Identity And Authentication](#peer-identity-and-authentication) lists them, its own
+chain included, judged once the candidate is read and again at the one point where the transport
+publishes it. An invalid or partially written candidate leaves the current credentials active while
+the watcher continues trying, and the watcher logs each distinct refusal once.
 
 TLS loading identifies the CA certificate, node certificate, or node private key by kind and keeps
 PEM parsing failures as typed categories. Error reports and watcher logs omit credential file paths
@@ -3270,7 +3337,8 @@ Typed-request observations are labeled by the subquota a request uses: operation
 application health together with the other requests of that subquota, the drain-status polls of
 backups, domains and entities among them, and operation `progress` counts replaceable domain-clock
 delivery and HTTPS listener installation probes, so their request counts, outcomes and latency can
-be evaluated independently. Only unary requests are counted there; a streamed
+be evaluated independently. Operation `branch_table` counts the reserved Commands page reads
+separately from shared placement requests. Only unary requests are counted there; a streamed
 response, such as a backup section fetch, appears in the bulk-transfer byte series. A client
 producer link's opening, failure, silence, and the producers it ends or detaches are logged at
 `debug` on both ends; the owning node's client-ingestor metrics count forwarded producers apart

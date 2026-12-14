@@ -51,7 +51,7 @@ const SETTINGS_HEADINGS: [&str; 22] = [
 ];
 
 /// Every setting the settings groups declare, by the name its definition gives it.
-const SETTING_NAMES: [&str; 248] = [
+const SETTING_NAMES: [&str; 246] = [
     "runtime-delivery-capacity",
     "runtime-ingest-group-max-rows",
     "runtime-ingest-group-idle-flush",
@@ -104,7 +104,6 @@ const SETTING_NAMES: [&str; 248] = [
     "raft-append-idle-bound",
     "raft-snapshot-transfer-timeout",
     "raft-membership-mutation-timeout",
-    "raft-retention-interval",
     "raft-retention-admission-timeout",
     "raft-purge-batch-entries",
     "raft-api-channel-capacity",
@@ -262,7 +261,6 @@ const SETTING_NAMES: [&str; 248] = [
     "control-plane-entity-gate-engagement-retry-interval",
     "control-plane-transaction-application-retry-interval",
     "control-plane-domain-clock-progress-retry-interval",
-    "control-plane-domain-clock-authority-retry-interval",
     "control-plane-backup-retry-interval",
     "control-plane-restore-admission-wait",
     "control-plane-restore-admission-retry-interval",
@@ -826,7 +824,7 @@ fn infrastructure_overrides_preserve_derived_inputs_and_refuse_invalid_bounds() 
         ("dns-cache-entries", "0"),
         ("dns-hook-lookup-budget", "0s"),
         ("raft-outstanding-append-batches", "0"),
-        ("raft-retention-interval", "0s"),
+        ("raft-retention-admission-timeout", "0s"),
         ("raft-replication-backoff-maximum", "100ms"),
     ] {
         assert!(

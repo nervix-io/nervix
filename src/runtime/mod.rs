@@ -326,6 +326,7 @@ mod node;
 mod node_settings;
 mod observability;
 mod ownership_handoff_error;
+mod parametrizer_partition;
 mod partition_claims;
 mod partition_holdings;
 mod partition_retirement;
@@ -359,6 +360,7 @@ mod relay_interaction;
 pub mod relay_interaction_benchmark;
 mod relay_memory_hold;
 mod relay_processor_node;
+mod relay_refusal;
 mod relay_repartition;
 mod relay_send_attempts;
 mod relay_slicing;
@@ -375,10 +377,6 @@ mod resources;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub mod revision_index_inspection;
-#[cfg(feature = "benchmarks")]
-#[doc(hidden)]
-pub mod route_branch_limit_benchmark;
-mod route_branch_shares;
 pub(crate) use resources::RuntimeResourceError;
 mod connector_host_settings;
 mod runtime_lifecycle;
@@ -678,7 +676,6 @@ use record_metadata::RecordMetadataColumns;
 use reingestor::{
     PlannedReingestorInput, ReingestorInputConsumer, ReingestorRuntimes, ReingestorTask,
 };
-pub(in crate::runtime) use relay_batch::RelayDispatchResult;
 use relay_batch::build_stream_record_batch_preserving_acks;
 #[cfg(any(test, feature = "benchmarks"))]
 use relay_boundary::RelayRetention;
@@ -696,6 +693,7 @@ use relay_interaction::{
     RelayInteraction, RelayInteractionCommand, RelayInteractionEvent, RelayInteractionInput,
 };
 use relay_processor_node::RelayProcessorError;
+pub(in crate::runtime) use relay_refusal::{RelayDispatchResult, RelayRefusal, RelayRejection};
 use relay_state_task::{RelayStateTask, RelayStateTaskSpec};
 use relay_transit::{
     RelayAdmissions, RelayOwnerAdmission, RelayOwnerBatchCompletion, RelayRoutedAdmission,
