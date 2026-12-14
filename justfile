@@ -5898,6 +5898,11 @@ verify-chaos-clock *args:
 test-chaos-stateful-verifiers:
     exec bash scripts/chaos/tests/stateful-self-test.sh
 
+# Run the repartition scenario's option checks and its recovery and transition verifier controls
+# without the other external harness checks.
+test-chaos-repartition-verifiers:
+    exec bash scripts/chaos/tests/repartition-self-test.sh
+
 # Run the stateful scenario's state inspection option checks, observation reader and verifier
 # controls without the other external harness checks.
 test-chaos-inspection-verifiers:

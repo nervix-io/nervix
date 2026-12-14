@@ -1,0 +1,16 @@
+BEGIN;
+
+// The repartition scenario's per-partition emitter. Instance p publishes partition p of the
+// counted relay, in the order its relay delivered each branch's records, to the same partition of
+// a 16-partition topic, so every branch's output names the partition its key lay in.
+CREATE KAFKA TOPIC EMITTER chaos_partitioned_emitter
+  FROM chaos_counted
+  INSTANCES PER PARTITION
+  ATTACHED
+  TO chaos_kafka TOPIC 'chaos_partitioned_output'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+    ENCODE USING chaos_counted_json PARTITION FROM BRANCH
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;
