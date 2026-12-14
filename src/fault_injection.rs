@@ -151,7 +151,7 @@ pub use domain_clock::ClockAuthorityProposalProbe;
 use domain_clock::DomainClockProgressPausePoint;
 pub use domain_resume::DomainResumeBoundary;
 use emitter_mode::EmitterFaultMode;
-use entity_drain::ForcedEntityDrainTimeout;
+use entity_drain::EntityDrainFaults;
 pub(crate) use entity_drain::ObservedEntityDrain;
 use entity_swap::{EntitySwapFaultKey, EntitySwapPauses};
 use execution::NodeExecution;
@@ -308,12 +308,7 @@ struct FaultInjectionState {
     /// One-shot, domain-scoped leader refusals of the next transaction model step publication and
     /// of the pause release after it, each keeping how far it was delivered.
     refused_model_publications: DashMap<DomainName, ModelPublicationRefusal, RandomState>,
-    /// Domain-scoped failures met at the entity drain observation boundary, each refusing the drain
-    /// that met it first whenever the execution owning it observes that drain again.
-    forced_entity_drain_timeouts: DashMap<DomainName, ForcedEntityDrainTimeout, RandomState>,
-    entity_drain_timeout_armed: Notify,
-    /// A scenario's observation that an entity gate is waiting for an emitter to publish.
-    pending_entity_drain_observations: DashMap<DomainName, Arc<TestPause>, RandomState>,
+    entity_drain: EntityDrainFaults,
     /// A stale drain observation on one node omits already buffered relay-owner batches.
     stale_owner_buffer_drain_reports: DashMap<(DomainName, ClusterNodeName), (), RandomState>,
     /// One-shot, domain-scoped timeouts consumed after the durable domain pause engages.
@@ -424,7 +419,6 @@ struct FaultInjectionState {
     entity_gate_pauses: DashMap<String, Arc<TestPause>, RandomState>,
     /// A remote node pauses after engaging its gate but before replying to the coordinator.
     entity_gate_response_pauses: DashMap<EntityGateResponsePauseKey, Arc<TestPause>, RandomState>,
-    entity_drain_pauses: DashMap<(ClusterNodeName, DomainName), Arc<TestPause>, RandomState>,
     /// Runtime and harness waiters clone a pause so it remains alive after its map guard drops.
     remote_relay_admission_pauses:
         DashMap<RemoteRelayAdmissionPauseKey, Arc<TestPause>, RandomState>,
@@ -698,9 +692,7 @@ impl Default for FaultInjection {
                 lost_handoff_gate_engagements: DashMap::default(),
                 refused_relocation_commits: DashMap::default(),
                 refused_model_publications: DashMap::default(),
-                forced_entity_drain_timeouts: DashMap::default(),
-                entity_drain_timeout_armed: Notify::new(),
-                pending_entity_drain_observations: DashMap::default(),
+                entity_drain: EntityDrainFaults::default(),
                 stale_owner_buffer_drain_reports: DashMap::default(),
                 forced_domain_drain_timeouts: DashMap::default(),
                 entity_swap_replacement_failures: DashMap::default(),
@@ -744,7 +736,6 @@ impl Default for FaultInjection {
                 backup_cut_gates: DashMap::default(),
                 entity_gate_pauses: DashMap::default(),
                 entity_gate_response_pauses: DashMap::default(),
-                entity_drain_pauses: DashMap::default(),
                 remote_relay_admission_pauses: DashMap::default(),
                 remote_relay_dispatch_pauses: DashMap::default(),
                 relay_before_grant_pauses: DashMap::default(),
