@@ -123,18 +123,18 @@ async fn read_until_closed(stream: &mut TcpStream) {
     }
 }
 
-/// Connects to the node's ingest endpoint, waiting through the refusals of a port the node has
-/// not bound yet.
-async fn connect_to_ingest_endpoint(address: SocketAddr) -> TcpStream {
+/// Connects to an endpoint a node listens on, its ingest or its emission endpoint, waiting through
+/// the refusals of a port the node has not bound yet.
+async fn connect_to_node_endpoint(address: SocketAddr) -> TcpStream {
     let deadline = Instant::now() + CONNECT_BOUND;
     loop {
         nervix_primitives::task::consume_budget().await;
         match TcpStream::connect(address).await {
             Ok(stream) => return stream,
-            // The node has not bound its PULL socket yet.
+            // The node has not bound its socket yet.
             Err(_) if Instant::now() < deadline => sleep(CONNECT_RETRY).await,
             Err(error) => {
-                panic!("the ingest endpoint {address} accepted no connection: {error}")
+                panic!("the node's endpoint {address} accepted no connection: {error}")
             }
         }
     }
@@ -144,7 +144,7 @@ async fn connect_to_ingest_endpoint(address: SocketAddr) -> TcpStream {
 /// and then `after` in one go, and keeps it for the step that watches its connection.
 async fn scripted_pusher_sends_after_its_handshake(world: &mut ScenarioWorld, after: &[u8]) {
     let address = zeromq_tcp_address(&world.zeromq_ingest_addr());
-    let mut stream = connect_to_ingest_endpoint(address).await;
+    let mut stream = connect_to_node_endpoint(address).await;
     let mut bytes = greeting().to_vec();
     bytes.extend(ready("PUSH"));
     bytes.extend_from_slice(after);
@@ -225,10 +225,9 @@ async fn scripted_listener_answers_with_an_empty_command(world: &mut ScenarioWor
     scripted_listener_on_the_emission_endpoint(world, command(&[])).await;
 }
 
-/// Listens on the scenario's emission endpoint with a scripted peer that answers each connection
-/// with its greeting and then `answer` where its `READY` belongs, and counts the connections the
-/// emitter closed.
-async fn scripted_listener_on_the_emission_endpoint(world: &mut ScenarioWorld, answer: Vec<u8>) {
+/// Listens on the scenario's emission endpoint, drawing a fresh port for it while its port is
+/// taken.
+async fn listen_on_the_emission_endpoint(world: &mut ScenarioWorld) -> TcpListener {
     let mut listener = None;
     for _ in 0..ZEROMQ_OBSERVER_BIND_ATTEMPTS {
         nervix_primitives::task::consume_budget().await;
@@ -242,12 +241,19 @@ async fn scripted_listener_on_the_emission_endpoint(world: &mut ScenarioWorld, a
             draw_scenario_port(world, "replacement ZeroMQ emit")
         );
     }
-    let listener = listener.unwrap_or_else(|| {
+    listener.unwrap_or_else(|| {
         panic!(
             "failed to listen on a generated ZeroMQ emission port after \
              {ZEROMQ_OBSERVER_BIND_ATTEMPTS} fresh port allocations"
         )
-    });
+    })
+}
+
+/// Listens on the scenario's emission endpoint with a scripted peer that answers each connection
+/// with its greeting and then `answer` where its `READY` belongs, and counts the connections the
+/// emitter closed.
+async fn scripted_listener_on_the_emission_endpoint(world: &mut ScenarioWorld, answer: Vec<u8>) {
+    let listener = listen_on_the_emission_endpoint(world).await;
     let (closed_sender, closed) = nervix_primitives::sync::watch::channel(0usize);
     let accepting = nervix_primitives::task::spawn(async move {
         loop {
@@ -335,7 +341,7 @@ async fn push_peer_publishes(world: &mut ScenarioWorld, peer: usize, #[step] ste
 /// must do within `bound` and before it sends a byte: a listening socket that holds its
 /// `max_connections` closes one more connection at once, before its greeting.
 async fn closed_before_the_node_sends_anything(address: SocketAddr, bound: Duration) {
-    let mut stream = connect_to_ingest_endpoint(address).await;
+    let mut stream = connect_to_node_endpoint(address).await;
     let mut buffer = [0u8; 1024];
     let mut received = 0usize;
     let closed = timeout(bound, async {
