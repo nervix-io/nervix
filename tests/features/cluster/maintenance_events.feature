@@ -3,10 +3,7 @@ Feature: Control-plane maintenance runs on events and exact deadlines
   previous leader left applying when it is elected, with no periodic look in between.
 
   Scenario Outline: An idle transaction expires at its idle timeout on <cluster_size> nodes
-    Given node-1 starts with control-plane-transaction-sweep-interval = 1h
-    And node-2 starts with control-plane-transaction-sweep-interval = 1h
-    And node-3 starts with control-plane-transaction-sweep-interval = 1h
-    And the transaction idle timeout is configured as "2s"
+    Given the transaction idle timeout is configured as "2s"
     And a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
     And the leader node is configured with these Plexus commands
@@ -28,10 +25,7 @@ Feature: Control-plane maintenance runs on events and exact deadlines
       | 3            |
 
   Scenario: A new leader resumes a command the previous leader left applying
-    Given node-1 starts with control-plane-transaction-sweep-interval = 1h
-    And node-2 starts with control-plane-transaction-sweep-interval = 1h
-    And node-3 starts with control-plane-transaction-sweep-interval = 1h
-    And the production sticky scheduler is configured
+    Given the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     And the active domain is "{{domain}}"
     And the leader node is configured with these Plexus statements

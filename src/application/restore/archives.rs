@@ -521,7 +521,7 @@ mod tests {
     use std::num::NonZeroU64;
 
     use futures_util::stream;
-    use meticulous::{OptionExt as _, ResultExt as _};
+    use meticulous::ResultExt as _;
     use nervix_models::ArchiveDigest;
     use nervix_primitives::sync::{StdArc, atomic::Ordering};
 

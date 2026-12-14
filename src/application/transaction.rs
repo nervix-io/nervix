@@ -32,11 +32,11 @@ use nervix_models::{
     DomainStatus, ExecutionStepImpactReport, ImpactNodeCoverage, ImpactPlanningBasis, Model,
     ModelIndex, OwnershipMoveImpact, ResourceId, ResourceName, ResourceUploads, ScheduledDomain,
     Statement, TransactionOperationAdmission, TransactionOperationNumber, TransactionPosition,
-    TransactionPreviewIdentity, TransactionStatus, UserName,
+    Timestamp, TransactionPreviewIdentity, TransactionStatus, UserName,
 };
 use nervix_plexus::client_statement::ClientStatement;
 use nervix_primitives::{
-    sync::{OwnedMutexGuard, Semaphore, StdArc, blocking::Mutex as ParkingMutex},
+    sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, StdArc, blocking::Mutex as ParkingMutex},
     time::uuid_v7,
 };
 use serde::Serialize;
@@ -102,6 +102,15 @@ impl TransactionRecovery {
                     .assured("the capability validates native semaphore capacity"),
             )),
         }
+    }
+
+    /// Waits for a recovery permit behind every recovery that asked earlier. A released permit
+    /// starts the next waiting recovery, and dropping a wait gives its place to the one after it.
+    pub(in crate::application) async fn admit(&self) -> OwnedSemaphorePermit {
+        StdArc::clone(&self.permits)
+            .acquire_owned()
+            .await
+            .assured("the recovery permits are never closed")
     }
 }
 
@@ -2552,10 +2561,7 @@ impl SessionServiceImpl {
     /// Recovers the committing transaction `id` once a recovery permit and the transaction's
     /// executor are free, and reports what can clear a failure that leaves it committing.
     async fn recover_committing_transaction(&self, id: String) -> Option<StepFailure> {
-        let permit = StdArc::clone(&self.inner.transaction_recovery.permits)
-            .acquire_owned()
-            .await
-            .assured("the recovery permits are never closed");
+        let permit = self.inner.transaction_recovery.admit().await;
         let execution = self
             .inner
             .transaction_executions
@@ -2656,3 +2662,7 @@ mod tests;
 #[cfg(all(test, feature = "testing"))]
 #[path = "transaction/maintenance_tests.rs"]
 mod maintenance_tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "transaction/recovery_shuttle_tests.rs"]
+mod recovery_shuttle_tests;

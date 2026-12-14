@@ -4,9 +4,6 @@ Feature: Restore staging reclamation and storage accounting
   @restore_installation @deloxide_stress_restore @long_running
   Scenario Outline: Restore quota failures reclaim storage across restart and preserve an active retry on <cluster_size> nodes
     Given restore checkpoint staging is limited to 524288 bytes
-    And node-1 starts with control-plane-restore-staging-sweep-interval = 1h
-    And node-2 starts with control-plane-restore-staging-sweep-interval = 1h
-    And node-3 starts with control-plane-restore-staging-sweep-interval = 1h
     And Kafka is running
     And runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
@@ -99,11 +96,13 @@ Feature: Restore staging reclamation and storage accounting
     When restore "domain {{domain}} AS {{domain}}_copy" of backup archive "stateful.nvxb" is streamed to node "{{leader}}" under execution reference "{{test_id}}-active-restore" in the background with outcome recovery
     Then restoring domain "{{domain}}_copy" by coordinator "{{leader}}" has reached state publication
     And an active restore retains its staging through completed maintenance sweeps on every node
+    And node "{{leader}}" eventually retains a restore archive
     When restore coordinator "{{leader}}" yields leadership in a multi-node cluster
     And state publication of domain "{{domain}}_copy" by coordinator "{{leader}}" is released
     Then the background restore stream completes with a known outcome
     And the restore stream's report shows every step applied
     And restore checkpoint staging usage is zero on every node
+    And node "{{leader}}" eventually retains no restore archive
     Given the active domain is "{{domain}}_copy"
     When these Plexus commands are executed on the leader node
       """

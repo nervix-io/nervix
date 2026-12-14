@@ -153,3 +153,44 @@ async fn then_abandoned_restore_storage_is_reclaimed(world: &mut ScenarioWorld) 
         nervix_primitives::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+/// The node stages the archive of a restore it coordinates, and reports its bytes.
+#[then(expr = "node {string} eventually retains a restore archive")]
+async fn then_node_retains_restore_archive(world: &mut ScenarioWorld, node: String) {
+    let node = expand_placeholders(world, &node);
+    let deadline = nervix_primitives::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let bytes = world
+            .cluster()
+            .read_observability_metric(&node, "nervix_restore_archive_bytes", &[])
+            .await
+            .assured("the node reports the restore archives it retains");
+        if bytes > 0.0 {
+            return;
+        }
+        assert!(
+            nervix_primitives::time::Instant::now() < deadline,
+            "node '{node}' reported no retained restore archive"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The node released every restore archive it staged: the restore ended, wherever it ended,
+/// long before the retry validity of its execution reference.
+#[then(expr = "node {string} eventually retains no restore archive")]
+async fn then_node_retains_no_restore_archive(world: &mut ScenarioWorld, node: String) {
+    let node = expand_placeholders(world, &node);
+    world
+        .cluster()
+        .wait_for_observability_metric_value(
+            &node,
+            "nervix_restore_archive_bytes",
+            &[],
+            0,
+            Some(Duration::from_secs(60)),
+        )
+        .await
+        .assured("a node releases a restore's archive once the restore ended");
+}
