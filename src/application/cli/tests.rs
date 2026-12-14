@@ -9,8 +9,11 @@
 //! - **Must not know.** Production ownership beyond the module under test.
 
 use std::{
+    any::TypeId,
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -628,6 +631,68 @@ fn every_server_option_reads_the_environment_variable_its_name_gives() {
             Some(expected.as_str()),
             "{name}"
         );
+        checked = checked
+            .checked_add(1)
+            .assured("the server command has far fewer options than usize counts");
+    }
+    assert!(
+        checked > SETTING_NAMES.len(),
+        "the provisioning options are checked beside the settings"
+    );
+}
+
+/// Help, parse errors and the generated reference show every option that takes a value with the
+/// kind of value it takes, from one vocabulary, and the kind agrees with what the option parses.
+#[test]
+fn every_option_that_takes_a_value_shows_the_kind_of_value_it_takes() {
+    use super::value_kind::{
+        ALL, BOOL, BYTES, COUNT, DURATION, FACTOR, PATH, PERCENT, PERMILLE, RATIO,
+    };
+
+    let whole_numbers: &[&str] = &[COUNT, PERCENT, PERMILLE, FACTOR];
+    let kinds_of_parsed_values: &[(TypeId, &[&str])] = &[
+        (TypeId::of::<HumanDuration>(), &[DURATION]),
+        (TypeId::of::<HumanBytes>(), &[BYTES]),
+        (TypeId::of::<bool>(), &[BOOL]),
+        (TypeId::of::<PathBuf>(), &[PATH]),
+        (TypeId::of::<nervix_models::SampleRatio>(), &[RATIO]),
+        (TypeId::of::<u8>(), whole_numbers),
+        (TypeId::of::<u16>(), whole_numbers),
+        (TypeId::of::<u32>(), whole_numbers),
+        (TypeId::of::<u64>(), whole_numbers),
+        (TypeId::of::<usize>(), whole_numbers),
+        (TypeId::of::<NonZeroU32>(), whole_numbers),
+        (TypeId::of::<NonZeroU64>(), whole_numbers),
+        (TypeId::of::<NonZeroUsize>(), whole_numbers),
+    ];
+    let command = Args::command();
+    let mut checked = 0_usize;
+    for argument in command.get_arguments() {
+        let Some(name) = argument.get_long() else {
+            continue;
+        };
+        if !argument.get_action().takes_values() {
+            continue;
+        }
+        let shown = argument.get_value_names().unwrap_or_default();
+        let [kind] = shown else {
+            panic!("--{name} shows {shown:?} instead of one kind of value");
+        };
+        let kind = kind.as_str();
+        assert!(
+            ALL.contains(&kind),
+            "--{name} shows <{kind}>, which is not a kind of value"
+        );
+        let parsed = argument.get_value_parser().type_id();
+        if let Some((_, kinds)) = kinds_of_parsed_values
+            .iter()
+            .find(|(type_id, _)| parsed == *type_id)
+        {
+            assert!(
+                kinds.contains(&kind),
+                "--{name} shows <{kind}> for a value it parses as one of {kinds:?}"
+            );
+        }
         checked = checked
             .checked_add(1)
             .assured("the server command has far fewer options than usize counts");

@@ -704,7 +704,7 @@ impl RemoteDispatcher {
                                 sequence: payload.delivery.sequence,
                             }));
                         }
-                        () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "The next delivery position waits on the resend delay after an interrupted body. https://app.clickup.com/t/86bd7cnbk", sleep_until(retry_at)) => {}
+                        () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "The next delivery position waits on the resend delay after an interrupted body. https://app.clickup.com/t/86bd8220c", sleep_until(retry_at)) => {}
                     }
                     if Instant::now() >= deadline {
                         break Err(error.change_context(
@@ -1359,7 +1359,7 @@ impl RemoteDispatcher {
                                 target: node_id.clone(),
                             }));
                         }
-                        () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resend after a capacity refusal or a failed send. https://app.clickup.com/t/86bd7cnbk", sleep_until(retry_at)) => {}
+                        () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resend after a capacity refusal or a failed send. https://app.clickup.com/t/86bd8220c", sleep_until(retry_at)) => {}
                     }
                 }
                 RelaySendStep::End(end) => {

@@ -3377,8 +3377,10 @@ lets any other socket bind a drawn port: an outbound connection's ephemeral port
 container, or a node of a sibling worktree. The retained case is a launch of the instrumented server
 on 19 October 2026 that spent 8.4 seconds reading its executable and then found its web console port
 taken. A process that cannot bind a listener exits with status 1 after writing its report on
-standard error, such as `Error: failed to bind web console listen address`. When the readiness wait
-sees the process exit, it reads the outermost context of that report, without the escape sequences
+standard error, such as
+`Error: failed to bind the web console listen address --web-console-listen-addr`. When the
+readiness wait sees the process exit, it reads the outermost context of that report, without the
+escape sequences
 that emphasise it, and classifies it with the same table as a [node startup](#node-startup): a gRPC,
 HTTP, HTTPS, observability or web console listener, or the interconnect transport's listener, that
 another process bound first is transient and selects that listener alone. Every other ending, and an

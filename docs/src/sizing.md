@@ -12,7 +12,8 @@ classes, validation and change contracts, [Capacity Planning](capacity-planning.
 workload within these budgets, and the [nervix-server Reference](nervix-server-reference.md) lists
 every option `nervix-server` accepts. Every setting option has an environment variable named
 `NERVIX_` followed by the option in upper case with its hyphens replaced by underscores, such as
-`NERVIX_NODE_CPU_COUNT` for `--node-cpu-count`.
+`NERVIX_NODE_CPU_COUNT` for `--node-cpu-count`. Each name starts with the service or operation it
+configures, as [Option Names](node-settings.md#option-names) describes.
 
 Resource replication has no idle polling rate to size. A node checks for a missing copy when the
 catalog, source availability or leadership changes. Only a copy whose fetch or local installation
