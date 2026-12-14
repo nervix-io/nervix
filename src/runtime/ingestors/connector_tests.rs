@@ -67,7 +67,7 @@ struct RecordedSettlement {
 pub(super) struct LifecycleObservations {
     acknowledgements: Vec<IngestorAcknowledgementOutcome>,
     settlements: Vec<RecordedSettlement>,
-    resumes: Vec<IngestorResumeOutcome>,
+    pub(super) resumes: Vec<IngestorResumeOutcome>,
     suspends: Vec<IngestorSuspendCause>,
     pub(super) transport_failures: Vec<(ConnectorOutcome, Duration)>,
     /// When each of those failures was published, in the same order.
@@ -1431,9 +1431,10 @@ async fn paced_ingestor_preparation_suspends_a_ready_ingestor_until_quiesce_rele
 async fn paced_ingestor_preparation_retries_resume_until_the_ingestor_is_ready() {
     let observations = Arc::new(Mutex::new(IngestorLoopObservations::default()));
     let mut connector = empty_ingestor(observations.clone());
+    // Nothing announces what the first resume waits for, so the quiesce change ends its wait.
     connector.resume_results = VecDeque::from([
         Ok(IngestorResume::Waiting {
-            retry_after: Duration::from_secs(60),
+            until: HostAnnouncement::new(std::future::pending()),
         }),
         Err(Report::new(IngestorError::Resume { connector: "fake" })),
         Ok(IngestorResume::Ready),
@@ -1493,6 +1494,60 @@ async fn paced_ingestor_preparation_retries_resume_until_the_ingestor_is_ready()
     assert_eq!(observations.transient_clears, 1);
     assert!(observations.poll_errors.is_empty());
     assert_eq!(observations.reported_errors.len(), 1);
+}
+
+/// A paced resume that waits for what its host announces prepares the ingestor again once the
+/// announcement arrives, and an hour passing prepares nothing: the wait carries no timer.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_waiting_paced_resume_is_prepared_again_only_once_its_announcement_arrives() {
+    let observations = Arc::new(Mutex::new(IngestorLoopObservations::default()));
+    let mut connector = empty_ingestor(observations.clone());
+    let (announce, announcement) = nervix_primitives::sync::oneshot::channel::<()>();
+    connector.resume_results = VecDeque::from([Ok(IngestorResume::Waiting {
+        until: HostAnnouncement::new(async move {
+            announcement
+                .await
+                .assured("the test announces before it drops the announcement's sender");
+        }),
+    })]);
+    let mut host = FakeHost::running(observations.clone());
+    let connector_host = host.connector_host();
+    let (_shutdown_tx, mut shutdown) = watch::channel(false);
+    // An ingestor that is not ready is resumed before it polls.
+    let mut ready = false;
+    let mut failed_poll = false;
+    let mut retry = paced_cadence();
+
+    let action = {
+        let mut preparing = std::pin::pin!(prepare_paced_ingestor(
+            &mut connector,
+            &mut host,
+            &connector_host,
+            &mut ready,
+            &mut failed_poll,
+            &mut shutdown,
+            &mut retry,
+        ));
+        assert!(
+            nervix_primitives::time::timeout(Duration::from_secs(3600), preparing.as_mut())
+                .await
+                .is_err(),
+            "nothing but the announcement ends a paced resume's wait"
+        );
+        announce
+            .send(())
+            .assured("the waiting preparation keeps the announcement until it arrives");
+        preparing.await
+    };
+
+    assert_eq!(action, PacedIngestorAction::Restart);
+    assert!(!ready);
+    assert_eq!(
+        host.lifecycle.lock().resumes,
+        [IngestorResumeOutcome::Waiting]
+    );
+    assert!(host.lifecycle.lock().transport_failures.is_empty());
+    assert_eq!(observations.lock().unready, 1);
 }
 
 #[nervix_primitives::test]
@@ -2587,7 +2642,7 @@ async fn every_completed_broker_resume_is_recorded_with_its_outcome() {
     let mut connector = empty_ingestor(observations.clone());
     connector.resume_results = VecDeque::from([
         Ok(IngestorResume::Waiting {
-            retry_after: Duration::from_millis(1),
+            until: HostAnnouncement::new(std::future::ready(())),
         }),
         Err(Report::new(IngestorError::Resume { connector: "fake" })),
         Ok(IngestorResume::Ready),
@@ -2607,6 +2662,58 @@ async fn every_completed_broker_resume_is_recorded_with_its_outcome() {
             IngestorResumeOutcome::Failed,
             IngestorResumeOutcome::Ready,
         ]
+    );
+}
+
+/// A resume that waits for what its host announces is resumed again once the announcement arrives,
+/// and an hour passing resumes nothing: the wait carries no timer, and it publishes no countdown.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_waiting_broker_resume_is_resumed_only_once_its_announcement_arrives() {
+    let observations = Arc::new(Mutex::new(IngestorLoopObservations::default()));
+    let mut connector = empty_ingestor(observations.clone());
+    let (announce, announcement) = nervix_primitives::sync::oneshot::channel::<()>();
+    connector.resume_results = VecDeque::from([
+        Ok(IngestorResume::Waiting {
+            until: HostAnnouncement::new(async move {
+                announcement
+                    .await
+                    .assured("the test announces before it drops the announcement's sender");
+            }),
+        }),
+        Ok(IngestorResume::Ready),
+    ]);
+    let host = FakeHost::running(observations.clone());
+    let lifecycle = host.lifecycle.clone();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let instance = nervix_primitives::task::spawn(run_ingestor_instance_with_retry(
+        connector,
+        IngestorLoopHost::new(host),
+        replayable(sequential_policy()),
+        shutdown_rx,
+        nervix_connector::RetryBackoffSettings::default(),
+    ));
+    while lifecycle.lock().resumes.is_empty() {
+        nervix_primitives::task::yield_now().await;
+    }
+
+    nervix_primitives::time::sleep(Duration::from_secs(3600)).await;
+    assert_eq!(
+        lifecycle.lock().resumes,
+        [IngestorResumeOutcome::Waiting],
+        "nothing but the announcement resumes a waiting ingestor"
+    );
+    assert!(lifecycle.lock().transport_failures.is_empty());
+
+    announce
+        .send(())
+        .assured("the waiting loop keeps the announcement until it arrives");
+    instance
+        .await
+        .assured("the loop ends once its scripted transport closes");
+    drop(shutdown_tx);
+    assert_eq!(
+        lifecycle.lock().resumes,
+        [IngestorResumeOutcome::Waiting, IngestorResumeOutcome::Ready]
     );
 }
 

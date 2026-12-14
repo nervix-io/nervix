@@ -80,7 +80,6 @@ const SETTING_NAMES: [&str; 246] = [
     "runtime-wasm-optimize",
     "connector-retry-multiplier",
     "connector-retry-jitter-percent",
-    "kafka-domain-assignment-retry",
     "connector-partition-topology-poll-interval",
     "syslog-intake-queue-capacity",
     "syslog-read-chunk-bytes",

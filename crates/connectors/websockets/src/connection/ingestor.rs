@@ -1131,10 +1131,10 @@ mod tests {
                 .assured("the upgrade succeeds")
         };
         let (resumed, peer) = tokio::join!(ingestor.resume(&host), server);
-        assert_eq!(
+        assert!(matches!(
             resumed.assured("the ingestor resumes"),
             IngestorResume::Ready
-        );
+        ));
         (ingestor, peer)
     }
 
@@ -1727,13 +1727,13 @@ mod tests {
         let mut ingestor = WebsocketsConnectionIngestor::open(plan, &host, 0)
             .await
             .assured("the ingestor can open");
-        assert_eq!(
+        assert!(matches!(
             ingestor
                 .resume(&host)
                 .await
                 .assured("the second address is reachable"),
             IngestorResume::Ready
-        );
+        ));
         let (authority, path) = server.await.assured("the server task completes");
         assert_eq!(authority, format!("websocket.nervix.test:{port}"));
         assert_eq!(path, "/socket/path?item=42");
@@ -1804,10 +1804,10 @@ mod tests {
             ingestor.resume(&host),
             answer_subprotocol(&listener, Some("v1.events"))
         );
-        assert_eq!(
+        assert!(matches!(
             resumed.assured("the peer selected an offered subprotocol"),
             IngestorResume::Ready
-        );
+        ));
         // The offer is written as its tokens joined by commas alone.
         assert_eq!(offer.as_deref(), Some("v2.events,v1.events"));
         let mut peer = upgraded.assured("the upgrade succeeds");
@@ -1987,13 +1987,13 @@ mod tests {
         let mut ingestor = WebsocketsConnectionIngestor::open(plan, &host, 0)
             .await
             .assured("the ingestor can open");
-        assert_eq!(
+        assert!(matches!(
             ingestor
                 .resume(&host)
                 .await
                 .assured("the IPv6 endpoint is reachable"),
             IngestorResume::Ready
-        );
+        ));
         server.await.assured("the server task completes");
         assert_eq!(fixture.authority.total_questions(), 0);
     }
