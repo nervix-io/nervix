@@ -181,6 +181,8 @@ checks = [
   "application::licensing::request_turn::shuttle_tests::shuttle_an_uncontended_operator_request_leaves_no_wakeup_for_the_next_attempt",
   "application::licensing::request_turn::shuttle_tests::shuttle_a_notification_hurries_a_refresh_retry_but_never_takes_an_operators_place",
   "application::licensing::request_turn::shuttle_tests::shuttle_a_queued_background_attempt_consumes_the_notification_that_preceded_its_turn",
+  "application::licensing::stop_gate::shuttle_tests::shuttle_a_burst_of_commits_and_progress_wakes_one_more_licensing_stop_pass",
+  "application::licensing::stop_gate::shuttle_tests::shuttle_a_commit_racing_an_incomplete_licensing_stop_ends_its_wait",
   "application::backup::retained::shuttle_tests::shuttle_a_download_stays_bounded_and_waits_for_its_client",
   "application::backup::retained::shuttle_tests::shuttle_a_lost_client_releases_its_hold_exactly_once",
   "application::backup::retained::shuttle_tests::shuttle_concurrent_downloads_collect_an_archive_exactly_once",

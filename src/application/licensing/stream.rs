@@ -11,7 +11,7 @@ use error_stack::{Report, ResultExt as _};
 use eventsource_stream::Eventsource as _;
 use futures_util::StreamExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_consensus::LicensingMode;
+use nervix_consensus::{ClusterLicensingState, LicensingMode};
 use nervix_execution::MemoryClass;
 use nervix_licensing_protocol::{notifications::Notification, requests::Operation};
 use nervix_primitives::{
@@ -21,6 +21,7 @@ use nervix_primitives::{
 use thiserror::Error;
 
 use super::{
+    LicensingOperationError,
     client::{LicensingClient, LicensingRequestError},
     clock,
     notifications::{CommittedRevisions, NotificationCursor, RefreshHint},
@@ -30,10 +31,22 @@ use crate::{
     licensing::{PolicyHandle, RequestEvent},
 };
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct StreamBinding {
     activation_id: uuid::Uuid,
     key_generation: std::num::NonZeroU64,
+}
+
+impl StreamBinding {
+    fn activated(state: &ClusterLicensingState) -> Option<Self> {
+        match &state.record.mode {
+            LicensingMode::Activated(activation) => Some(Self {
+                activation_id: activation.binding.activation_id,
+                key_generation: state.identity.key_generation,
+            }),
+            LicensingMode::Free { .. } | LicensingMode::Released(_) => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -67,16 +80,7 @@ impl StreamTasks {
                 .observer()
                 .licensing_snapshot()
                 .initialized;
-            match state {
-                Some(state) => match &state.record.mode {
-                    LicensingMode::Activated(activation) => Some(StreamBinding {
-                        activation_id: activation.binding.activation_id,
-                        key_generation: state.identity.key_generation,
-                    }),
-                    LicensingMode::Free { .. } | LicensingMode::Released(_) => None,
-                },
-                None => None,
-            }
+            state.as_ref().and_then(StreamBinding::activated)
         } else {
             None
         };
@@ -85,10 +89,16 @@ impl StreamTasks {
         }
         self.stop().await;
         self.binding = desired;
-        if self.binding.is_some() {
-            self.tasks.spawn(run(service.clone(), hints.clone()));
+        if let Some(binding) = self.binding {
+            self.tasks
+                .spawn(run(service.clone(), binding, hints.clone()));
         }
     }
+}
+
+enum LocalStreamState {
+    TenureEnded,
+    ActivationChanged,
 }
 
 #[derive(Debug, Error)]
@@ -118,14 +128,30 @@ impl Drop for Connected {
 }
 
 /// This task is aborted and joined before another tenure/activation starts its stream.
-pub(super) async fn run(service: SessionServiceImpl, hints: watch::Sender<Option<RefreshHint>>) {
+async fn run(
+    service: SessionServiceImpl,
+    binding: StreamBinding,
+    hints: watch::Sender<Option<RefreshHint>>,
+) {
+    let mut applied = service.inner.consensus.observer().subscribe_applied();
     let mut cursor = NotificationCursor::default();
     let mut backoff = service.cluster_parameters().licensing_request_timeout();
     loop {
         nervix_primitives::task::consume_budget().await;
-        let result = connect(&service, &hints, &mut cursor, &mut backoff).await;
-        if let Err(error) = result {
-            tracing::warn!(error = %format_args!("{error:#}"), "licensing notification stream interrupted");
+        applied.mark_unchanged();
+        match connect(&service, binding, &hints, &mut cursor, &mut backoff).await {
+            Ok(LocalStreamState::TenureEnded) => return,
+            Ok(LocalStreamState::ActivationChanged) => {
+                // The coordinator observes the same committed changes and replaces this task
+                // when the activation changes. A local change does not advance the backoff.
+                if applied.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            Err(error) => {
+                tracing::warn!(error = %format_args!("{error:#}"), "licensing notification stream interrupted");
+            }
         }
         let parameters = service.cluster_parameters();
         let maximum = parameters.licensing_retry_backoff_max();
@@ -147,10 +173,11 @@ pub(super) async fn run(service: SessionServiceImpl, hints: watch::Sender<Option
 
 async fn connect(
     service: &SessionServiceImpl,
+    binding: StreamBinding,
     hints: &watch::Sender<Option<RefreshHint>>,
     cursor: &mut NotificationCursor,
     backoff: &mut Duration,
-) -> error_stack::Result<(), StreamError> {
+) -> error_stack::Result<LocalStreamState, StreamError> {
     // A leader that has not caught up would ask with an activation or a key its predecessor already
     // replaced, and the service would refuse it.
     let basis = match service.operation_basis().await {
@@ -158,14 +185,21 @@ async fn connect(
         // The coordinator ends this task with the tenure it belongs to.
         Err(error) if error.current_context().is_leadership_loss() => {
             tracing::debug!(error = %format_args!("{error:#}"), "licensing notification stream ends with its leadership");
-            return Ok(());
+            return Ok(LocalStreamState::TenureEnded);
+        }
+        Err(error)
+            if matches!(
+                error.current_context(),
+                LicensingOperationError::Uninitialized
+            ) =>
+        {
+            return Ok(LocalStreamState::ActivationChanged);
         }
         Err(error) => return Err(error.change_context(StreamError::Ended)),
     };
-    let LicensingMode::Activated(activation) = &basis.state.record.mode else {
-        return Err(Report::new(StreamError::Ended));
-    };
-    let activation_id = activation.binding.activation_id;
+    if StreamBinding::activated(&basis.state) != Some(binding) {
+        return Ok(LocalStreamState::ActivationChanged);
+    }
     let client = LicensingClient::new(service)
         .await
         .change_context(StreamError::Read)?;
@@ -257,14 +291,17 @@ async fn connect(
             .licensing_snapshot()
             .initialized
         else {
-            return Err(Report::new(StreamError::Ended));
+            return Ok(LocalStreamState::ActivationChanged);
         };
+        if StreamBinding::activated(&committed) != Some(binding) {
+            return Ok(LocalStreamState::ActivationChanged);
+        }
         let Some(revisions) = CommittedRevisions::from_state(&committed) else {
-            return Err(Report::new(StreamError::Ended));
+            return Ok(LocalStreamState::ActivationChanged);
         };
         if let Some(requirement) = cursor.observe(&hint, &revisions) {
             hints.send_replace(Some(RefreshHint {
-                activation_id,
+                activation_id: binding.activation_id,
                 requirement,
             }));
         }

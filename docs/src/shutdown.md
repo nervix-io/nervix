@@ -1452,7 +1452,10 @@ that time it waits for the jobs its protected blocking threads still run, flushe
 when it has a collector, stops the native runtime, which waits for the blocking calls its blocking
 threads still run, and returns from `main`. The C library then runs the exit handlers of the
 libraries the process loaded, such as ONNX Runtime's, which every node loads to detect what it can
-run. These steps normally take milliseconds, and the process exits as soon as they end.
+run. That handler would wait, without a limit, for an upload of the library's telemetry that had not
+finished; a server keeps that telemetry off ([ONNX Runtime
+Telemetry](./node-settings.md#onnx-runtime-telemetry)), so it has no upload to wait for. These
+steps normally take milliseconds, and the process exits as soon as they end.
 
 All of them share that one bound, counted from the moment terminal teardown finished. The trace
 flush waits at most what is left of it for the collector to take the spans still queued, so the
@@ -1960,7 +1963,7 @@ Start from the outcome on each phase record.
   returned, such as a startup probe stuck in a driver or a read from storage that stopped answering.
   `flushing the trace export` names a collector that did not take the node's last spans in time,
   and those spans are lost. `running the exit handlers of the libraries the process loaded` names
-  an exit handler of a library the process loaded, such as ONNX Runtime's, that did not return.
+  an exit handler of a library the process loaded that did not return.
   Raise `--shutdown-task-grace-period` only when the wait legitimately needs longer, such as a
   collector that needs longer to take the last spans.
 - **`graceful shutdown cut held work that has no saved form yet`.** Expected for work that only a

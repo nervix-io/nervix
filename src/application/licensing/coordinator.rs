@@ -5,11 +5,11 @@
 //! - **Depends on.** Consensus observations, derived policy deadlines and bounded request owners.
 //! - **Must not know.** Private keys, document parsing or graph execution.
 
-use std::time::Duration;
+use std::{future::pending, time::Duration};
 
 use error_stack::Report;
 use meticulous::ResultExt as _;
-use nervix_consensus::LeaderTenure;
+use nervix_consensus::{ClusterLicensingState, LeaderTenure};
 use nervix_models::Timestamp;
 use nervix_primitives::{
     sync::CancellationToken,
@@ -21,8 +21,12 @@ use uuid::Uuid;
 use super::{
     LicensingOperationError, clock,
     notifications::{RefreshHint, RefreshTrigger},
+    proposal_wait::ProposalWait,
 };
-use crate::{application::session_service::SessionServiceImpl, licensing::policy::PolicyState};
+use crate::{
+    application::session_service::SessionServiceImpl,
+    licensing::policy::{LicensingPolicy, PolicyState},
+};
 
 struct RequestAttempt {
     activation_id: Option<Uuid>,
@@ -30,6 +34,13 @@ struct RequestAttempt {
 }
 
 type RefreshAttempts = JoinSet<RequestAttempt>;
+
+enum DeadlineRetry {
+    Write(ProposalWait),
+    /// The applied refusal itself advances the log. Another proposal is useful once the
+    /// committed licensing inputs are different from the ones that produced the refusal.
+    Decision(Box<ClusterLicensingState>),
+}
 
 pub(in crate::application) async fn run(service: SessionServiceImpl, shutdown: CancellationToken) {
     let observer = service.inner.consensus.observer();
@@ -50,6 +61,7 @@ pub(in crate::application) async fn run(service: SessionServiceImpl, shutdown: C
     let mut announced = None;
     let mut published = None;
     let mut refreshed_revocations = None;
+    let mut deadline_retry = None;
     loop {
         nervix_primitives::task::consume_budget().await;
         let current = service
@@ -68,6 +80,7 @@ pub(in crate::application) async fn run(service: SessionServiceImpl, shutdown: C
             tenure = current;
             retry_at = Instant::now();
             refreshed_revocations = None;
+            deadline_retry = None;
         }
         streams.reconcile(&service, tenure.is_some(), &hints).await;
         let publication = (tenure.clone(), service.inner.licensing.connectivity());
@@ -90,6 +103,7 @@ pub(in crate::application) async fn run(service: SessionServiceImpl, shutdown: C
                 &mut announced,
                 &mut refreshed_revocations,
                 &mut notification_due,
+                &mut deadline_retry,
             )
             .await
         } else {
@@ -107,14 +121,20 @@ pub(in crate::application) async fn run(service: SessionServiceImpl, shutdown: C
         let timer = async {
             match delay {
                 Some(delay) => {
-                    nervix_primitives::expect_lint!(
-                        nervix::undeclared_timer,
-                        "Checks a refused licensing-time proposal again while waiting for the next licensing deadline. https://app.clickup.com/t/86bd9guqk",
+                    nervix_primitives::declare_timer!(
+                        deadline,
+                        "Wake when the next licensing deadline or scheduled service attempt is due",
                         sleep(delay)
                     )
                     .await
                 }
-                None => std::future::pending().await,
+                None => pending().await,
+            }
+        };
+        let write_ready = async {
+            match &deadline_retry {
+                Some(DeadlineRetry::Write(wait)) => wait.ready(&service.inner.consensus).await,
+                _ => pending().await,
             }
         };
         let clock_changed = async {
@@ -139,14 +159,21 @@ pub(in crate::application) async fn run(service: SessionServiceImpl, shutdown: C
             completed = streams.tasks.join_next(), if !streams.tasks.is_empty() => {
                 if let Some(Err(error)) = completed {
                     tracing::warn!(%error, "licensing stream task ended unexpectedly");
+                    streams.reset();
                 }
-                streams.reset();
             },
             _ = clock_changed => {},
             changed = connectivity_changes.changed() => if changed.is_err() { break; },
             _ = shutdown.cancelled() => break,
             changed = topology.changed() => if !changed { break; },
             changed = applied.changed() => if changed.is_err() { break; },
+            ready = write_ready => {
+                deadline_retry = if ready {
+                    None
+                } else {
+                    Some(DeadlineRetry::Write(ProposalWait::Leadership))
+                };
+            },
             completed = requests.join_next(), if !requests.is_empty() => {
                 let succeeded = matches!(&completed, Some(Ok(attempt)) if attempt.result.is_ok());
                 restore_failed_hint(&completed, &mut notification_due, || {
@@ -182,11 +209,15 @@ async fn reconcile(
     announced: &mut Option<PolicyState>,
     refreshed_revocations: &mut Option<Vec<u64>>,
     notification_due: &mut Option<RefreshHint>,
+    deadline_retry: &mut Option<DeadlineRetry>,
 ) -> Option<Duration> {
     let policy = crate::licensing::policy::evaluate_policy(
         service.inner.consensus.observer().licensing_snapshot(),
     );
-    let initialized = policy.snapshot.initialized.as_ref()?;
+    let Some(initialized) = policy.snapshot.initialized.as_ref() else {
+        *deadline_retry = None;
+        return None;
+    };
     let pending = initialized.rotation.is_some()
         || matches!(&initialized.record.mode,
         nervix_consensus::LicensingMode::Released(release) if release.awaiting());
@@ -196,23 +227,11 @@ async fn reconcile(
     ) && !pending
     {
         *notification_due = None;
+        *deadline_retry = None;
         return None;
     }
     let now = clock::observe(service.inner.runtime.fault_injection());
-    let mut delay = None;
-    if let Some(deadline) = crate::licensing::policy::next_deadline(&policy) {
-        if now >= deadline {
-            if let Err(error) = service.inner.consensus.advance_licensing_time(now).await {
-                tracing::warn!(error = %format_args!("{error:#}"), "licensing time proposal failed");
-                delay = Some(service.cluster_parameters().licensing_request_timeout());
-            }
-        } else {
-            let nanos = i128::from(deadline.unix_nanos()) - i128::from(now.unix_nanos());
-            delay = Some(Duration::from_nanos(
-                u64::try_from(nanos).assured("the future timestamp difference fits u64"),
-            ));
-        }
-    }
+    let delay = reconcile_deadline(service, &policy, initialized, now, deadline_retry).await;
     let due = RefreshTrigger::Automatic(*notification_due).needs_refresh(initialized, now);
     if !pending && !due {
         *notification_due = None;
@@ -276,6 +295,48 @@ async fn reconcile(
         *announced = Some(policy.state);
     }
     delay
+}
+
+async fn reconcile_deadline(
+    service: &SessionServiceImpl,
+    policy: &LicensingPolicy,
+    initialized: &ClusterLicensingState,
+    now: Timestamp,
+    retry: &mut Option<DeadlineRetry>,
+) -> Option<Duration> {
+    let Some(deadline) = crate::licensing::policy::next_deadline(policy) else {
+        *retry = None;
+        return None;
+    };
+    if now < deadline {
+        *retry = None;
+        let nanos = i128::from(deadline.unix_nanos()) - i128::from(now.unix_nanos());
+        return Some(Duration::from_nanos(
+            u64::try_from(nanos).assured("the future timestamp difference fits u64"),
+        ));
+    }
+    match retry {
+        Some(DeadlineRetry::Write(_)) => return None,
+        Some(DeadlineRetry::Decision(previous)) if previous.as_ref() == initialized => {
+            return None;
+        }
+        _ => {}
+    }
+
+    let consensus = &service.inner.consensus;
+    let attempted_under = consensus.current_writable_tenure();
+    *retry = match consensus.advance_licensing_time(now).await {
+        Ok(()) => None,
+        Err(error) => {
+            tracing::warn!(error = %format_args!("{error:#}"), "licensing time proposal failed");
+            let wait = match ProposalWait::after_refusal(error.current_context(), attempted_under) {
+                Some(wait) => DeadlineRetry::Write(wait),
+                None => DeadlineRetry::Decision(Box::new(initialized.clone())),
+            };
+            Some(wait)
+        }
+    };
+    None
 }
 
 /// A hold belongs to one pending rotation. Foreground completion also ends the wait so the
