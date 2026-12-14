@@ -157,6 +157,34 @@ impl<'a> PresentRunsWatcher<'a> {
     }
 }
 
+/// Resolves once `probes` cannot reach the run that `node`'s record names: the latest probe of
+/// that run failed, however long probes have failed since. A run that no probe has decided about,
+/// and a node the probes do not follow, never resolve it.
+///
+/// Only a probe's result makes a run unreachable, and each result, like each change of the
+/// interval, changes `probes`, so the wait needs no timer. It subscribes before it reads, so a
+/// result recorded while it starts is not missed.
+pub(super) async fn until_followed_run_unreachable(
+    mut probes: watch::Receiver<RunProbes>,
+    interval: &ArcSwap<Duration>,
+    node: &ClusterNodeName,
+) {
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let unreachable = probes
+            .borrow_and_update()
+            .followed_standing(node, Instant::now(), **interval.load())
+            .is_unreachable();
+        if unreachable {
+            return;
+        }
+        probes
+            .changed()
+            .await
+            .assured("the cluster handle retains its run probes for its lifetime");
+    }
+}
+
 /// Lists in `availability` each of `present`, the recorded runs that answer this node's probes,
 /// unless it lists that run or a later one of the same node already. A run that `known_nodes`
 /// describes keeps what it advertised.
@@ -250,6 +278,17 @@ impl ClusterHandle {
     /// A receiver that reports every change of what the run probes found.
     pub(crate) fn subscribe_run_probes(&self) -> watch::Receiver<RunProbes> {
         self.run_probes.subscribe()
+    }
+
+    /// Resolves once this node's own probes cannot reach the run that `node`'s record names, as
+    /// [`until_followed_run_unreachable`] decides.
+    pub(crate) async fn until_unreachable(&self, node: &ClusterNodeName) {
+        until_followed_run_unreachable(
+            self.run_probes.subscribe(),
+            &self.node_unavailability_timeout,
+            node,
+        )
+        .await;
     }
 
     /// When the standing of a run next changes without another probe.

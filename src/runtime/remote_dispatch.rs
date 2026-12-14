@@ -159,6 +159,10 @@ pub(super) enum RemoteDispatchError {
     /// removed by membership, before it admitted the delivery.
     #[error("the run of node '{target}' that granted a relay batch ended before admitting it")]
     ReceiverRunEnded { target: ClusterNodeName },
+    /// Failover replaced the receiver as the owner of the route the delivery was sent on, and this
+    /// node's own probes cannot reach the receiver's run, so the delivery waits for it no more.
+    #[error("failover replaced node '{target}' as the relay owner, and this node cannot reach it")]
+    OwnerReplaced { target: ClusterNodeName },
     #[error("timed out after {timeout:?} waiting for relay admission from node '{target}'")]
     AdmissionTotalTimeout {
         target: ClusterNodeName,
@@ -822,6 +826,7 @@ impl RemoteDispatcher {
                 .resolve_failed_relay_admission(
                     node_id,
                     delivery,
+                    channel.slot,
                     error,
                     &mut cancellation_guard,
                     payload.ack_timing,
@@ -864,6 +869,7 @@ impl RemoteDispatcher {
                 .resolve_failed_relay_admission(
                     node_id,
                     delivery,
+                    channel.slot,
                     error,
                     &mut cancellation_guard,
                     payload.ack_timing,
@@ -892,12 +898,17 @@ impl RemoteDispatcher {
     /// receiver stays live, are asked again at the delivery's retry cadence, and each ask keeps the
     /// receiver's record of the attempt. The outcome stays indeterminate only when the receiver
     /// leaves the cluster, the run that held the attempt ended, which the run that replaced it
-    /// answers for the channels it never opened, or the transport refuses the cancellation for good;
-    /// the delivery's cancellation guard then keeps cancelling it in the background.
+    /// answers for the channels it never opened, the transport refuses the cancellation for good,
+    /// or failover replaced the receiver as the owner `route` delivers to and this node cannot reach
+    /// it; the delivery's cancellation guard then keeps cancelling it in the background. The last
+    /// ends the delivery as the route change that replaced its owner ends every delivery that named
+    /// that owner: a forced swap that waits for the delivery's dispatch gates never waits for an
+    /// owner this node cannot reach and the cluster has replaced.
     async fn resolve_failed_relay_admission(
         &self,
         node_id: &ClusterNodeName,
         delivery: RelayDelivery,
+        route: &RelayOutboundSlot,
         original_error: Report<RemoteDispatchError>,
         cancellation_guard: &mut RelayCancellationGuard,
         timing: nervix_models::RemoteAckTiming,
@@ -920,11 +931,21 @@ impl RemoteDispatcher {
         };
         let target_left = self.interconnect.target_left(node_id);
         tokio::pin!(target_left);
+        let replaced = self.owner_replaced(node_id, route);
+        tokio::pin!(replaced);
+        let replaced_owner = |original_error: Report<RemoteDispatchError>| {
+            indeterminate(
+                original_error.change_context(RemoteDispatchError::OwnerReplaced {
+                    target: node_id.clone(),
+                }),
+            )
+        };
         let status = loop {
             nervix_primitives::task::consume_budget().await;
             let answer = nervix_primitives::select! {
                 biased;
                 () = &mut target_left => return indeterminate(original_error),
+                () = &mut replaced => return replaced_owner(original_error),
                 answer = self.interconnect.cancel_relay(node_id, delivery, timing) => answer,
             };
             match answer {
@@ -972,6 +993,7 @@ impl RemoteDispatcher {
             nervix_primitives::select! {
                 biased;
                 () = &mut target_left => return indeterminate(original_error),
+                () = &mut replaced => return replaced_owner(original_error),
                 () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Re-ask the status of a cancelled relay delivery. https://app.clickup.com/t/86bd8220c", sleep_until(ask_again)) => {}
             }
         };
@@ -1030,6 +1052,15 @@ impl RemoteDispatcher {
                 .attach_printable(original_error),
             ),
         }
+    }
+
+    /// Resolves once failover has replaced `node_id` as the owner `route` delivers to, and this
+    /// node's own probes cannot reach the run `node_id`'s record names. That is the verdict that
+    /// moves a run's work, recorded lost and unreachable, as this node sees it: a forced swap
+    /// withdraws a route only from an owner whose run is recorded lost.
+    async fn owner_replaced(&self, node_id: &ClusterNodeName, route: &RelayOutboundSlot) {
+        route.route_withdrawn().await;
+        self.cluster.until_unreachable(node_id).await;
     }
 
     /// Resolves once the run of `node_id` with process epoch `receiver_run` is gone, as liveness

@@ -1156,7 +1156,9 @@ the same committed policy, as [Application Health And
 Availability](#application-health-and-availability) describes. A connection that closes fails every
 stream it carried. Membership decides that a peer left: a typed request that requires a live target
 ends as `TargetLeft` when its target leaves the published live set, and a departed or replaced owner
-is replaced by failover, whose route change ends the deliveries and streams that named it. A
+is replaced by failover, whose route change ends the deliveries and streams that named it, including
+a delivery still asking that owner what became of its batch once this node's own probes cannot reach
+the owner ([Cancellation And Branch Changes](#cancellation-and-branch-changes)). A
 stopping node goes on judging its peers until its runtime has stopped, so whatever its runtime's
 stop still waits for ends as it would while the node serves
 ([Terminal Teardown](./shutdown.md#terminal-teardown)).
@@ -1898,9 +1900,17 @@ node's intake closes, a delivery that finds its owner gone, or already waits bec
 its rows at once, as work that reaches a peer after that peer saved is negatively acknowledged; see
 [Saving What The Node Holds](shutdown.md#saving-what-the-node-holds). A delivery that
 may have reached the former owner uses the same cancellation operation, asked again until the
-former owner answers, membership removes it, or the delivery's admission bound passes. The forced
-change follows membership's verdict on that owner, so the delivery need not wait for the fenced
-former owner to resume. An admitted result keeps the receiver's record-ACK
+former owner answers or membership removes it. Its admission bound does not end the asking, because
+whether a live receiver admitted the rows decides whether anything is lost. The forced change
+follows the cluster's loss verdict on that owner, which membership need not share: while the packets
+this node sends the former owner are lost and every other link works, gossip still lists the owner
+live, and no answer comes. The installer therefore withdraws the route of each unit whose owner it
+moves before it retires that route, and a delivery whose route was withdrawn also ends, as
+indeterminate, once this node's own health probes of the former owner's run fail, the evidence
+placement acts on for a run recorded lost. It gives its channel position and dispatch permits back,
+so the installer never waits for an owner the cluster replaced and this node cannot reach, and its
+cancellation guard goes on cancelling it on the former owner in the background. A former owner this
+node still reaches answers as before. An admitted result keeps the receiver's record-ACK
 obligation; an unconfirmed or cancelled delivery fails its held record ACKs for ingestor retry, with
 possible replay duplicates. No transport message or automatic replay contract changes. The installer
 publishes successor routes only after completing the local swap, so another dispatch cannot open a

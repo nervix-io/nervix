@@ -5,7 +5,9 @@
 //! - **Owns.** Focused tests of what a sender does with a delivery whose receiver returned as a new
 //!   run before membership removed it: a batch no run can have admitted reaches the new run once,
 //!   one the earlier run may have admitted ends as indeterminate, and neither waits for an answer
-//!   that no run can give.
+//!   that no run can give. Likewise a delivery whose owner failover replaced while membership still
+//!   lists it: it waits for no answer once this node cannot reach that owner, and takes the owner's
+//!   answer while this node can.
 //! - **Depends on.** Production remote dispatch over authenticated loopback transports and the
 //!   runtime test fixtures.
 //! - **Must not know.** Relay graphs, placement or connector behavior.
@@ -19,16 +21,19 @@ use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
 use nervix_execution::{Executor, MemoryClass};
 use nervix_interconnect::{
-    ConnectionDirection, ControlEnvelope, Envelope, PoolClass, ReceivedEnvelope,
+    ConnectionDirection, ControlEnvelope, Envelope, HealthProbeAnswer, PoolClass, ReceivedEnvelope,
     RelayAdmissionDecision, RelayAdmissionOutcome, RelayAdmissionStatus, RelayDelivery,
     RelayMessagePosition, RelayPayload, RelayPayloadRoute, Transport, TransportOptions,
     TransportSnapshot,
 };
-use nervix_models::{ClusterNodeName, NodeEndpoint, RemoteAckOutcome, RemoteAckTiming, Unit};
+use nervix_models::{
+    ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, NodeEndpoint, RemoteAckOutcome,
+    RemoteAckTiming, Unit,
+};
 use nervix_primitives::{
-    sync::{Arc, StdArc, mpsc},
+    sync::{Arc, CancellationToken, StdArc, mpsc},
     task::{JoinHandle, spawn},
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 
 use super::*;
@@ -511,7 +516,7 @@ async fn a_delivery_on_a_channel_the_new_run_never_opened_is_reconciled_at_once(
     let RelaySender {
         dispatcher,
         receiver,
-        slot: _,
+        slot,
     } = &fixture.sender;
     let mut guard =
         dispatcher
@@ -522,6 +527,7 @@ async fn a_delivery_on_a_channel_the_new_run_never_opened_is_reconciled_at_once(
         dispatcher.resolve_failed_relay_admission(
             receiver,
             delivery,
+            slot,
             Report::new(RemoteDispatchError::Send {
                 target: receiver.clone(),
             }),
@@ -542,6 +548,161 @@ async fn a_delivery_on_a_channel_the_new_run_never_opened_is_reconciled_at_once(
                 if target == receiver
         ),
         "{error:?}"
+    );
+    run.stop().await;
+}
+
+/// The probes of `fixture`'s sender follow the receiving node's run `incarnation`, the run its record
+/// names, and record that one probe of it came back with `answer`.
+fn probe_receiver(fixture: &RestartingReceiver, incarnation: u64, answer: &HealthProbeAnswer) {
+    let receiver = &fixture.sender.receiver;
+    let recorded = Some(ClusterNodeIncarnation::new(incarnation));
+    let cluster = &fixture.sender.dispatcher.cluster;
+    cluster.follow_member_runs(&BTreeMap::from([(receiver.clone(), recorded)]));
+    cluster.record_run_probe(receiver, recorded, answer, Instant::now());
+}
+
+/// A channel to a relay unit's owner, and what withdraws its route from that owner, as a forced swap
+/// that moves the owner does.
+fn owner_route() -> (CancellationToken, StdArc<RelayOutboundSlot>) {
+    let withdrawing = CancellationToken::new();
+    let route = StdArc::new(RelayOutboundSlot::to_owner_withdrawn_by(
+        withdrawing.clone(),
+    ));
+    (withdrawing, route)
+}
+
+/// A forced swap's route change ends every delivery that named the owner it replaced. One still
+/// asking that owner what became of its batch, which membership lists live although the cluster
+/// recorded its run lost, as during a one-way loss, stops asking once this node's own probes of the
+/// owner fail: it ends as indeterminate, so the swap waiting for its dispatch gates goes on, and its
+/// cancellation guard keeps cancelling it in the background.
+#[nervix_primitives::test]
+async fn a_delivery_to_an_owner_failover_replaced_ends_once_this_node_cannot_reach_it() {
+    let (fixture, run) = RestartingReceiver::start(8).await;
+    let timing = RemoteAckTiming::default();
+    let delivery = RelayDelivery {
+        channel_incarnation: uuid::Uuid::now_v7().into_bytes(),
+        sequence: 1,
+    };
+    // The receiver answers nothing more, and membership still lists it.
+    run.stop().await;
+    let (withdrawing, route) = owner_route();
+    let RelaySender {
+        dispatcher,
+        receiver,
+        slot: _,
+    } = &fixture.sender;
+    let mut guard =
+        dispatcher
+            .interconnect
+            .relay_cancellation_guard(receiver.clone(), delivery, timing);
+    let settling = dispatcher.resolve_failed_relay_admission(
+        receiver,
+        delivery,
+        &route,
+        Report::new(RemoteDispatchError::BranchEvicted {
+            target: receiver.clone(),
+            sequence: delivery.sequence,
+        }),
+        &mut guard,
+        timing,
+        false,
+    );
+    // The settlement waits before either holds: the forced swap withdraws the route from the owner
+    // it moves, and this node's probe of that owner's run fails.
+    let replacing = async {
+        withdrawing.cancel();
+        probe_receiver(&fixture, 1, &HealthProbeAnswer::Failed);
+    };
+    let (resolution, ()) = timeout(HANG_GUARD, async { tokio::join!(settling, replacing) })
+        .await
+        .expect("the replaced owner this node cannot reach ends the settlement");
+    let FailedRelayAdmissionResolution::Indeterminate(error) = resolution else {
+        panic!("no answer tells what became of the delivery");
+    };
+    assert!(
+        matches!(
+            error.current_context(),
+            RemoteDispatchError::AdmissionIndeterminate { target, sequence: 1 }
+                if target == receiver
+        ),
+        "{error:?}"
+    );
+    let replaced = RemoteDispatchError::OwnerReplaced {
+        target: receiver.clone(),
+    }
+    .to_string();
+    assert!(
+        format!("{error:?}").contains(&replaced),
+        "the outcome names the replaced owner: {error:?}"
+    );
+}
+
+/// The receiver's answer decides what became of a delivery whenever this node can still get it: a
+/// delivery whose route a forced swap withdrew from an owner this node still reaches, and one whose
+/// owner this node cannot reach but whose route stands, each take the owner's answer that it
+/// admitted the batch.
+#[nervix_primitives::test]
+async fn a_delivery_takes_its_owners_answer_unless_failover_replaced_an_owner_it_cannot_reach() {
+    let (fixture, mut run) = RestartingReceiver::start(8).await;
+    let admitted = fixture.open_channel(&mut run).await;
+    let timing = RemoteAckTiming::default();
+    let RelaySender {
+        dispatcher,
+        receiver,
+        slot: _,
+    } = &fixture.sender;
+    let settle = |route: StdArc<RelayOutboundSlot>| async move {
+        let mut guard =
+            dispatcher
+                .interconnect
+                .relay_cancellation_guard(receiver.clone(), admitted, timing);
+        timeout(
+            HANG_GUARD,
+            dispatcher.resolve_failed_relay_admission(
+                receiver,
+                admitted,
+                &route,
+                Report::new(RemoteDispatchError::BranchEvicted {
+                    target: receiver.clone(),
+                    sequence: admitted.sequence,
+                }),
+                &mut guard,
+                timing,
+                false,
+            ),
+        )
+        .await
+        .expect("the owner answers the settlement")
+    };
+
+    let (withdrawing, withdrawn) = owner_route();
+    withdrawing.cancel();
+    probe_receiver(
+        &fixture,
+        1,
+        &HealthProbeAnswer::Answered(ClusterNodeIdentity::new(
+            receiver.clone(),
+            ClusterNodeIncarnation::new(1),
+        )),
+    );
+    assert!(
+        matches!(
+            settle(withdrawn).await,
+            FailedRelayAdmissionResolution::Admitted
+        ),
+        "an owner this node reaches answers although failover replaced it"
+    );
+
+    probe_receiver(&fixture, 1, &HealthProbeAnswer::Failed);
+    let (_standing, route) = owner_route();
+    assert!(
+        matches!(
+            settle(route).await,
+            FailedRelayAdmissionResolution::Admitted
+        ),
+        "an owner whose route stands answers although this node's probes of it fail"
     );
     run.stop().await;
 }
