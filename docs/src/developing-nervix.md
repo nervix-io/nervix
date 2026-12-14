@@ -484,6 +484,9 @@ at a time and no shares, kache admitted up to six checks of the server together 
 out of memory. On 2026-12-14, with the server recompiling, a step that checks all of the server's
 targets peaked at 10.8 GiB, its library and test build side by side, and a step that checks only
 the library or one test target at 6.3 GiB; each share is the smallest whole GiB above its peak.
+These are the peaks of Clippy's checks, the only validation steps that compile the server. A build
+that generates the server's code needs far more: on the same day the Loom build of its library
+tests alone exceeded 26 GB.
 
 Pass `just validate 2` to set the recipe limit explicitly. `just --jobs 2 validate` and `JUST_JOBS=2`
 also set that limit when the recipe argument is empty. `CARGO_BUILD_JOBS=4` independently sets the
@@ -527,6 +530,18 @@ lints caused an out-of-memory kill in check 41066649586.
 `just test-ratchet-units` fails when the shards stop being every check or the gate stops running
 after the second shard's lints, as [the debt ratchet's CI contract](architecture-enforcement.md)
 describes.
+
+The runs of #1865 on 2026-12-14 set the baseline below, and none of them lost a process to the
+memory limit. Beside them are two checks from before 2026-12-03, when both shards ran four recipes
+and every Cargo invocation used every CPU. Times are whole jobs on 16-CPU runners with 31.3 GiB.
+
+| `checks` run | Shard 1 | Shard 2 | Peak memory, shard 1 / 2 |
+| --- | --- | --- | --- |
+| Every compile of the server in the cache (two reruns) | 8 and 10 min | 25 and 28 min | 7.4 / 16.4 GiB |
+| 13 of shard 1's 28 compiles of the server missing from the cache | 25 min | 26 min | 14.8 / 16.0 GiB |
+| Cold: a key salt unique to the run, so every compile missed | 38 min | 36 min | 22.8 / 16.0 GiB |
+| 2026-12-03, every compile of the server in the cache (check 47221584694) | 15 min | 29 min | 9.2 / 15.3 GiB |
+| 2026-12-03, 21 compiles of the server missing (check 47198935414) | 36 min | failed its script tests | 28.5 GiB |
 
 Each package and configuration is a dependency of one shared Clippy recipe, and the configurations
 run in lanes. A lane holds the configurations that can reuse one another's build artifacts: one
