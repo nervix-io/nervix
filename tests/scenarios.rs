@@ -770,9 +770,8 @@ struct ScenarioWorld {
     reported_losses: BTreeMap<String, node_loss::ReportedLoss>,
     /// The schedule records of the active domain every node held when a step captured them.
     captured_schedule_records: Option<schedule_records::AppliedScheduleRecords>,
-    /// When the scenario last released a held application progress path: progress reports or
-    /// revision replies.
-    progress_hold_released_at: Option<Instant>,
+    /// When the scenario released the work a background Plexus command was waiting for.
+    background_plexus_unblocked_at: Option<Instant>,
     /// When a client's background Plexus execution finished, which its task records itself.
     background_plexus_finished_at: Option<StdArc<OnceLock<Instant>>>,
     /// The process incarnation each node answered its application progress under when the
@@ -2625,6 +2624,7 @@ async fn when_http_receiver_releases_held_responses(
         Ok(response) => response,
         Err(error) => panic!("invalid HTTP receiver response: {error}"),
     };
+    world.background_plexus_unblocked_at = Some(Instant::now());
     http_receiver(world, &name).set_held_response(Some(response));
 }
 
@@ -12103,6 +12103,32 @@ async fn given_entity_gate_deadline_is_configured(world: &mut ScenarioWorld, tim
     world.cluster_config.shutdown_timeout = world.cluster_config.shutdown_timeout.max(timeout);
 }
 
+#[given(expr = "the next entity drain waiting for an emitter in domain {string} is observed")]
+fn given_next_pending_entity_drain_is_observed(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    world
+        .fault_injection
+        .observe_next_pending_entity_drain(domain);
+}
+
+#[then(expr = "the entity drain waiting for an emitter in domain {string} is observed")]
+async fn then_pending_entity_drain_is_observed(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    if nervix_primitives::time::timeout(
+        Duration::from_secs(20),
+        world.fault_injection.wait_for_pending_entity_drain(&domain),
+    )
+    .await
+    .is_err()
+    {
+        panic!("the coordinator did not observe the pending entity drain for {domain}");
+    }
+}
+
 #[given(expr = "the next pending entity drain in domain {string} is forced to time out")]
 async fn given_next_pending_entity_drain_is_forced_to_time_out(
     world: &mut ScenarioWorld,
@@ -15032,7 +15058,7 @@ async fn when_application_revision_responses_are_released(
     node_id: String,
 ) {
     let node_id = expand_placeholders(world, &node_id);
-    world.progress_hold_released_at = Some(Instant::now());
+    world.background_plexus_unblocked_at = Some(Instant::now());
     world
         .cluster()
         .release_application_revision_responses_from(&node_id);
@@ -15075,7 +15101,7 @@ async fn when_application_progress_reports_are_released(
     node_id: String,
 ) {
     let node_id = expand_placeholders(world, &node_id);
-    world.progress_hold_released_at = Some(Instant::now());
+    world.background_plexus_unblocked_at = Some(Instant::now());
     world
         .cluster()
         .release_application_progress_reports_from(&node_id);
@@ -15088,8 +15114,8 @@ async fn then_background_plexus_execution_succeeds_after_the_release(
 ) {
     let bound = parse_duration_text(&duration).expect("step duration must be a valid duration");
     let released_at = world
-        .progress_hold_released_at
-        .verified("a preceding step released a held application progress path");
+        .background_plexus_unblocked_at
+        .verified("a preceding step released work the background execution is waiting for");
     let finished_at = world
         .background_plexus_finished_at
         .take()
@@ -15098,7 +15124,10 @@ async fn then_background_plexus_execution_succeeds_after_the_release(
         .background_plexus
         .take()
         .verified("a preceding step started a background Plexus execution");
-    let output = nervix_primitives::time::timeout(bound, task)
+    let deadline = released_at
+        .checked_add(bound)
+        .assured("the scenario measures a short delay after the release");
+    let output = nervix_primitives::time::timeout_at(deadline, task)
         .await
         .unwrap_or_else(|error| {
             panic!("the background Plexus execution did not finish within {duration}: {error}")
@@ -15110,13 +15139,16 @@ async fn then_background_plexus_execution_succeeds_after_the_release(
         .verified("the background task records when it finished before it returns");
     assert!(
         finished_at >= released_at,
-        "the background Plexus execution finished {:?} before the held progress path was \
-         released, so something other than the released path completed it",
+        "the background Plexus execution finished {:?} before the held work was released",
         released_at.saturating_duration_since(finished_at)
     );
+    let elapsed = finished_at.duration_since(released_at);
+    assert!(
+        elapsed <= bound,
+        "the background Plexus execution finished {elapsed:?} after release, past {bound:?}"
+    );
     append_cucumber_log_line(&format!(
-        "background Plexus execution finished {:?} after the held progress path was released",
-        finished_at.saturating_duration_since(released_at)
+        "background Plexus execution finished {elapsed:?} after the held work was released"
     ));
     world.last_command_output = Some(output);
 }
@@ -19820,6 +19852,9 @@ async fn when_emitter_enters_stall_mode(world: &mut ScenarioWorld, emitter: Stri
 #[then(expr = "emitter {string} leaves stall mode")]
 async fn when_emitter_leaves_fault_mode(world: &mut ScenarioWorld, emitter: String) {
     let emitter = expand_placeholders(world, &emitter);
+    if world.background_plexus_finished_at.is_some() {
+        world.background_plexus_unblocked_at = Some(Instant::now());
+    }
     world.cluster().clear_emitter_fault_on_all_nodes(&emitter);
 }
 
