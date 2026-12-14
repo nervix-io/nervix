@@ -254,12 +254,13 @@ The server crate and executable are both named `nervix-server`. The `just server
 development CA and a `default`/`node-1` identity, then runs that dedicated server binary.
 
 ```bash
-NERVIX_INITIAL_USER_PASSWORD='nervix' just server
+NERVIX_INITIAL_USER_PASSWORD='nervix-local-password' just server
 ```
 
 Fresh clusters require an initial password for the `default` user. Set
 `NERVIX_INITIAL_USER_PASSWORD` or pass `--initial-user-password <password>` on the first
-startup. The leader stores the `default` user's typed PBKDF2-HMAC-SHA-512 credential in the strongly consistent
+startup. Every password needs at least 15 characters and at most 128 bytes, the
+[password profile](cryptography.md#the-password-profile). The leader stores the `default` user's typed PBKDF2-HMAC-SHA-512 credential in the strongly consistent
 control plane only when that user does not already exist. After the default user has been created,
 remove the environment variable or flag from normal startup. Later users can be created through Plexus:
 
@@ -343,7 +344,7 @@ identity. Started from inside a zellij session, the dashboard opens a zellij ses
 the current pane, because the panes of the outer session would not see the binaries and passwords
 it exports.
 
-The zellij dashboard seeds the `default` user once with the local password `nervix` and exports the
+The zellij dashboard seeds the `default` user once with the local password `nervix-local-password` and exports the
 same password for the interactive client pane. Override it by setting `NERVIX_PASSWORD` or
 `NERVIX_INITIAL_USER_PASSWORD` before running the dashboard. If the local dashboard state was
 already initialized with a different password, run `just reset-local-dashboard-state` before starting
@@ -451,27 +452,52 @@ fails on the first attempt. Each attempt is retained in the job's
 `go-tool-bootstrap-<job>` artifact. Run `just test-go-ci-tool` to exercise the classifier and
 workflow wiring without network access.
 
-CI installs the latest `just` release. `just validate`, `just validate-ci`, `just lint` and `just
-cargo-clippy` default to four concurrent recipe bodies across the `[parallel]` groups. Pass a job
-count, such as `just validate 2`, or use `just --jobs 2 validate` to select another limit.
-`JUST_JOBS` also supplies the default. Validation runs the product and compiler tooling Clippy
-recipes in one invocation, so they share the same limit. In `just validate-ci` the lints and the
-other validations run beside each other, each building in directories of its own, so none waits for
-another's directory lock, and the typed ratchet runs once they have finished. `just validate-ci
-<jobs> 1/2` and `just validate-ci <jobs> 2/2` each run one part of those checks, and together they
-are every check: the first checks formatting, the ordinary, Turmoil and Deloxide lints and the
-source, dependency and documentation validations, and the second lints the Shuttle and Loom modes and
-the compiler tooling and runs the typed ratchet once its own lints have finished. CI's `checks` job
-runs the two parts as the shards `checks (1 of 2)` and `checks (2 of 2)` on two Boat runners, and the
-second also runs the script tests with the ratchet tools it built. The first shard passes one job:
-four overlapping server Clippy builds exceeded its 32 GB twice in Check 48887704333 and Check
-48894234906. The second shard passes four jobs. Memory limits both rather than CPUs: each recipe's
-Cargo already uses every CPU, and in Check 41126961308, which compiled the server cold, one recipe
-per CPU overlapped enough Clippy compilations to pass the runner's 32 GB and one was killed. [How
-much runs at once](#how-much-runs-at-once) lists this and every other such value and how one
-changes. The typed ratchet's admission queue admits its server analyses as if nothing else ran:
-beside the lints, the kernel's out-of-memory killer ended the ratchet's Shuttle analysis of the
-server in Check 41066649586.
+CI installs the latest `just` release.
+`just validate`, `just validate-ci`, `just lint` and the Clippy entry points size their work as it
+starts. Choose a mode with `NERVIX_PARALLELISM`.
+
+- `measured` is the default. The run measures available CPU and memory before each step. It uses
+  whole idle CPUs to size Cargo jobs and starts another step when at least one CPU is idle, more
+  than 1 GiB of memory is available, and memory stalls account for less than 10% of the last ten
+  seconds. The CPU reading includes running builds. Another step can use the CPUs those builds
+  free as they near the end. A run with no active steps can always start one.
+- `full` starts steps immediately and gives each Cargo invocation all CPUs available to the build.
+- `cautious` runs one step at a time and gives Cargo one quarter of the available CPUs, rounded
+  down to at least one job. An unavailable reading uses cautious sizing for the affected setting.
+
+Pass `just validate 2` to set the recipe limit explicitly. `just --jobs 2 validate` and `JUST_JOBS=2`
+also set that limit when the recipe argument is empty. `CARGO_BUILD_JOBS=4` independently sets the
+number of jobs inside each Cargo invocation. An explicit Cargo `--jobs` value takes precedence at
+that invocation. Set a mode independently of either override, for example
+`NERVIX_PARALLELISM=cautious CARGO_BUILD_JOBS=2 just lint`.
+
+On Linux the build counts CPUs available to the process and applies the smallest active control
+group CPU quota, rounded up. It samples CPU time over about 25 ms and accounts for usage in groups
+with a quota. Available memory is the smaller of host `MemAvailable` and the headroom of every
+limited group up the hierarchy, including reclaimable inactive file pages. The decision line shows
+these readings, any fixed limit on active steps, the Cargo job count, and whether the named step
+starts or waits. A waiting step remeasures and reports periodically.
+[Linux CPU counters](https://docs.kernel.org/filesystems/proc.html),
+[control group v2](https://docs.kernel.org/admin-guide/cgroup-v2.html),
+[pressure stall information](https://docs.kernel.org/accounting/psi.html).
+
+The sizing owner admits steps and sets Cargo's job count. kache schedules compiler cache misses
+across worktrees, weighing each compile by its memory use. The typed ratchet owns admission of its
+compiler analyses and starts those analyses after the validation lints finish.
+[kache scheduling](https://ninja.kunobi.com/docs/kache/how-it-works/limits),
+[typed ratchet admission](architecture-enforcement.md#host-memory-admission).
+
+`just validate-ci <jobs> 1/2` and `just validate-ci <jobs> 2/2` run the two parts of validation.
+The first checks formatting, ordinary, Turmoil and Deloxide lints, and source, dependency and
+documentation rules. The second checks the Shuttle and Loom modes and compiler tooling, then runs
+the typed ratchet and the script tests. CI runs the shards on separate Boat runners. Shard 1 runs
+one recipe at a time after four overlapping server Clippy builds exceeded the runner's 32 GB in
+checks 48887704333 and 48894234906. Shard 2 runs up to four recipes at a time. Within each shard,
+the sizing owner measures free CPU for each Cargo command, including when several recipes run
+side by side. A cold run with one recipe per CPU also exceeded 32 GB in check 41126961308.
+[How much runs at once](#how-much-runs-at-once) lists the current controls and how they change.
+The ratchet's server analyses use their own queue after the lints because running them beside the
+lints caused an out-of-memory kill in check 41066649586.
 `just test-ratchet-units` fails when the shards stop being every check or the gate stops running
 after the second shard's lints, as [the debt ratchet's CI contract](architecture-enforcement.md)
 describes.
@@ -484,9 +510,9 @@ the cluster's network stack, the connectors of HTTP and database services, and t
 brokers. Mutually exclusive execution modes never share a Cargo invocation or a lane. A lane runs
 its configurations one after another in its own directory beneath `CARGO_TARGET_DIR`, or the
 repository's `target` directory when that variable is unset, at `clippy/<lane>`, so each finds fresh
-what the configurations before it compiled alike, build scripts included. Lanes run in parallel, as
-many at once as the job limit allows, and no configuration waits for another lane's build directory
-lock or holds a job slot while it waits. The longest lane bounds a run, so a family too large for one
+what the configurations before it compiled alike, build scripts included. The sizing owner admits
+configurations from independent lanes in parallel. Each lane owns its own build directory, so its
+work can proceed as soon as it is admitted. The longest lane bounds a run, so a family too large for one
 lane splits into numbered sublanes of at most eight configurations, `clippy/<lane>-<n>`, closer
 packages together, trading the reuse between sublanes for parallelism. Nothing deletes these directories, locally or on CI:
 the lanes bound what a lint leaves on disk. `just cargo-clippy-package <package> [arguments ...]`
@@ -612,14 +638,14 @@ asked for. A concurrency that a test's own contract fixes, such as a model check
 Turmoil simulation, a Deloxide inventory's declared load or a benchmark's measurement settings, is
 part of that test, not of this policy.
 
-Today each place below decides its own value, and almost none of them looks at the machine. [EPIC:
-Build parallelism](https://app.clickup.com/t/86bd9jm18) replaces them with one owner that measures
-the machine before each step starts, locally and in CI.
+Validation and linting share an owner that measures the machine before each step starts. The
+[Build Parallelism epic](https://app.clickup.com/t/86bd9jm18) tracks the remaining local and CI
+controls.
 
 | What runs at once | Where it is decided | Value today |
 | --- | --- | --- |
-| Recipe bodies, such as the lint lanes of the `[parallel]` groups | `default_jobs` in the `justfile`, passed on by `run-with-jobs` | 4, or a recipe's `jobs` argument, `--jobs` or `JUST_JOBS`; the first `checks` shard passes 1 and the second 4, and `test-scenarios-coverage-build` fixes 6 |
-| Compiler processes of one Cargo invocation | `CARGO_BUILD_JOBS`, otherwise Cargo's default | Every CPU; 8 in the `loom` job and 1 while a Bolero shard prepares its server harnesses |
+| Recipe bodies, such as the lint lanes of the `[parallel]` groups | `scripts/build_parallelism.py` for validation and linting. Just applies an explicit recipe `jobs` argument, `--jobs` or `JUST_JOBS`. | Validation and linting use measured sizing by default. The first `checks` shard passes 1 and the second 4. `test-scenarios-coverage-build` fixes 6. |
+| Compiler processes of one Cargo invocation | `scripts/build_parallelism.py` for validation and linting. Cargo honors explicit `--jobs` and `CARGO_BUILD_JOBS`. | Validation and linting use measured sizing by default. Other recipes use Cargo's usual CPU allowance unless a count is set. The `loom` job sets 8 and Bolero shard harness preparation sets 1. |
 | Scenarios | `TestParallelism` in `crates/test-environment`: the CPUs it detects times `--concurrency-factor` | A factor of 1 locally; `NERVIX_TEST_CONCURRENCY_FACTOR` sets 3 in the `scenarios` job and 2 in `client-conformance`; focused recipes pass `--concurrency` 1, 2 or 4 |
 | Shuttle checks | `--jobs` of `scripts/shuttle_checks.py` | One per CPU the process may run on |
 | Typed ratchet configurations | `--jobs` or `NERVIX_TYPED_RATCHET_JOBS` | 4, beside the ratchet's own host memory queue |
@@ -1407,8 +1433,8 @@ request without the label still checks the book's structure and its tooling.
 
 ### Credential Storage Release Note
 
-This revision requires the `raft_1ba7bef5cdd916d9_*` consensus namespace
-and `ClusterState` encoding 86. A stored state with a different namespace or encoding fails with
+This revision requires the `raft_74054a471609d048_*` consensus namespace
+and `ClusterState` encoding 88. A stored state with a different namespace or encoding fails with
 `invalid consensus record storage; recreate the node's stored state` before user records or log
 entries are decoded. Recreate the node's stored state; no credential conversion is performed.
 User backup records require version 3 and contain the complete typed credential and the user's

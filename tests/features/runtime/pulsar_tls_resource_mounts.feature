@@ -34,7 +34,8 @@ Feature: Pulsar TLS resource mounts
         MOUNT dev_tls VERSION 1
         CONFIG {
           'addr' = '{{pulsar_tls_addr}}',
-          'tls_ca_file' = '{{dev_tls}}/ca.pem'
+          'tls_ca_file' = '{{dev_tls}}/ca.pem',
+          'max_message_size' = 1048576
         };
         CREATE PULSAR TOPIC INGESTOR pulsar_notifications
         FROM pulsar_tls TOPIC 'tls_notifications_{{test_id}}' SUBSCRIPTION 'tls_notifications_group_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s

@@ -926,8 +926,10 @@ impl BranchRuntime {
             batch.domain_timestamp(),
         );
         self.metrics.source_dirty.mark();
-        if self.dispatch_stream(&root_relay, &batch).await.is_err() {
-            let error = Report::new(RouteOutputError::Forward { relay: root_relay });
+        if let Err(rejected) = self.dispatch_stream(&root_relay, &batch).await {
+            let error = rejected
+                .cause
+                .change_context(RouteOutputError::Forward { relay: root_relay });
             if self.owner.node.kind == ModelKind::Ingestor {
                 self.runtime.handle_batch_failure_for_acks(
                     &self.domain,
@@ -960,7 +962,10 @@ impl BranchRuntime {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = RelayDispatchResult> + Send + 'a>> {
         Box::pin(async move {
             let Some(runtime_stream) = self.relays.get_mut(relay) else {
-                return Err(Box::new(batch.clone()));
+                return Err(RelayRejection::new(
+                    batch.clone(),
+                    Report::new(RelayRefusal::MissingBranchPart),
+                ));
             };
             runtime_stream.dispatch_boundary(batch).await?;
             self.materialize_stream_batch(relay, batch).await;
@@ -1079,7 +1084,10 @@ impl BranchRuntime {
             .fault_injection()
             .take_processor_forward_refusal(&self.domain, source, &output.relay)
         {
-            return Err(Box::new(batch.clone()));
+            return Err(RelayRejection::new(
+                batch.clone(),
+                Report::new(RelayRefusal::InjectedForwardRefusal),
+            ));
         }
         self.dispatch_stream(&output.relay, batch).await
     }

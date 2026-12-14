@@ -1559,7 +1559,8 @@ impl Runtime {
                 for ack in batch.acks.iter() {
                     ack.no_ack(reason.clone());
                 }
-                return Err(Box::new(batch.clone()));
+                let cause = refusal.change_context(RelayRefusal::Partition);
+                return Err(RelayRejection::new(batch.clone(), cause));
             }
         };
         let mut rerouted: Option<Box<RelayRecordBatch>> = None;
@@ -1577,7 +1578,7 @@ impl Runtime {
                 .await;
             match delivery {
                 OwnerDelivery::Admitted => return Ok(()),
-                OwnerDelivery::Failed(rows) => return Err(rows),
+                OwnerDelivery::Failed(rejection) => return Err(rejection),
                 OwnerDelivery::Rerouted(rows) => rerouted = Some(rows),
             }
         }

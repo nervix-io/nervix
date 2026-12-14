@@ -336,7 +336,7 @@ fn subject_ingestion_declares_the_drivers_read_ahead_and_unkeyed_waits() {
         vec![
             BufferBound::Bounded {
                 capacity: BufferCapacity::Setting(NATS_MAX_MESSAGE_SIZE_KEY),
-                overflow: BufferOverflow::CloseSession,
+                overflow: BufferOverflow::StopClient,
             },
             BufferBound::Bounded {
                 capacity: BufferCapacity::Driver("65,536 messages"),
@@ -367,7 +367,7 @@ fn subject_emission_bounds_a_core_write_by_its_client_timeout() {
         emit.bounds.buffers[0].bound,
         BufferBound::Bounded {
             capacity: BufferCapacity::Setting(NATS_MAX_MESSAGE_SIZE_KEY),
-            overflow: BufferOverflow::CloseSession,
+            overflow: BufferOverflow::StopClient,
         }
     );
     assert_eq!(
@@ -404,7 +404,7 @@ fn stream_emission_bounds_pub_ack_answers_by_its_window() {
         emit.bounds.buffers[0].bound,
         BufferBound::Bounded {
             capacity: BufferCapacity::Setting(NATS_MAX_MESSAGE_SIZE_KEY),
-            overflow: BufferOverflow::CloseSession,
+            overflow: BufferOverflow::StopClient,
         }
     );
     assert_eq!(
@@ -920,7 +920,7 @@ fn stream_ingestion_declares_the_pull_window_and_release_waits() {
         vec![
             BufferBound::Bounded {
                 capacity: BufferCapacity::Setting(NATS_MAX_MESSAGE_SIZE_KEY),
-                overflow: BufferOverflow::CloseSession,
+                overflow: BufferOverflow::StopClient,
             },
             BufferBound::Bounded {
                 capacity: BufferCapacity::Setting(NATS_MAX_PULL_BYTES_KEY),

@@ -476,16 +476,8 @@ fn infrastructure_lines(record: &NodeCapabilityRecord) -> Vec<String> {
                 timing_text(consensus.membership_mutation_timeout)
             ),
             format!(
-                "retention-interval={}",
-                timing_text(consensus.retention_interval)
-            ),
-            format!(
                 "retention-admission-timeout={}",
                 timing_text(consensus.retention_admission_timeout)
-            ),
-            format!(
-                "retention-admission-poll={}",
-                timing_text(consensus.retention_admission_poll)
             ),
             format!("purge-batch-entries={}", consensus.purge_batch_entries),
             format!("api-channel-capacity={}", consensus.api_channel_capacity),

@@ -30,6 +30,7 @@ impl nervix_interconnect::InterconnectRequest for NodeRecordAnnouncement {
     type Response = NodeRecordAnnouncementReply;
     const NAME: &'static str = "consensus.announce_node_record";
     const CLASS: nervix_interconnect::PoolClass = nervix_interconnect::PoolClass::Commands;
+    const CAPACITY_NOTICE: bool = true;
 }
 
 impl Consensus {
@@ -43,7 +44,7 @@ impl Consensus {
                 if request.record.identity().node_id() != context.peer_node_id() {
                     return NodeRecordAnnouncementReply::SenderMismatch;
                 }
-                match proposer.inner.client_write(ConsensusCommand::AnnounceNodeRecord { record: Box::new(request.record) }).await {
+                match proposer.write_node_record(request.record).await {
                     Ok(response) => match response.data {
                         ConsensusResponse::Applied => NodeRecordAnnouncementReply::Committed,
                         ConsensusResponse::Conflict(conflict) => NodeRecordAnnouncementReply::Refused(conflict),
@@ -111,7 +112,10 @@ pub(super) fn announce(
     );
     // The verdict was about the run whose record this one replaces.
     node_losses::end(state, identity.node_id());
-    AppliedConsensusCommand::applied(StateMachineChanges::default())
+    AppliedConsensusCommand::applied(StateMachineChanges {
+        placement_changed: true,
+        ..StateMachineChanges::default()
+    })
 }
 
 /// Local observation of membership and node facts from one applied consensus state.
@@ -132,6 +136,16 @@ impl Observer {
             .node_records
             .get(node)
             .cloned()
+    }
+
+    /// Ends when this process's own run has a record in the locally applied state, or when
+    /// the caller cancels its wait. Subscribe before looking for the record.
+    pub async fn wait_for_node_record(&self, run: &ClusterNodeIdentity) -> bool {
+        wait_for_record(self.subscribe_placement_inputs(), || {
+            self.node_record(run.node_id())
+                .is_some_and(|committed| committed.record.identity() == run)
+        })
+        .await
     }
 
     /// One coherent committed view, including the last record of departed nodes.
@@ -163,6 +177,85 @@ impl Observer {
     }
 }
 
+async fn wait_for_record(mut placement: watch::Receiver<u64>, present: impl Fn() -> bool) -> bool {
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        drop(placement.borrow_and_update());
+        if present() {
+            return true;
+        }
+        if placement.changed().await.is_err() {
+            return false;
+        }
+    }
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+#[cfg_attr(nervix_lint, nervix::layer(harness, reason = "models the record wait"))]
+mod shuttle_tests {
+    use nervix_model_harness::shuttle::check_dfs;
+    use nervix_primitives::{
+        sync::{
+            Arc, CancellationToken,
+            atomic::{AtomicBool, Ordering},
+        },
+        task,
+    };
+
+    use super::*;
+
+    fn run(model: impl Future<Output = ()>) {
+        nervix_primitives::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the modeled runtime needs no external resources")
+            .block_on(model);
+    }
+
+    #[test]
+    fn shuttle_a_committed_record_racing_its_read_wakes_admission() {
+        check_dfs(
+            || {
+                run(async {
+                    let (changed, subscribed) = watch::channel(0);
+                    let present = Arc::new(AtomicBool::new(false));
+                    let read = present.clone();
+                    let waiter = task::spawn(async move {
+                        assert!(wait_for_record(subscribed, || read.load(Ordering::SeqCst)).await);
+                    });
+                    present.store(true, Ordering::SeqCst);
+                    changed.send_replace(1);
+                    waiter.await.expect("the admission waiter ends");
+                })
+            },
+            Some(1_000),
+        );
+    }
+
+    #[test]
+    fn shuttle_cancelling_an_admission_wait_leaves_no_placement_receiver() {
+        check_dfs(
+            || {
+                run(async {
+                    let (changed, subscribed) = watch::channel(0);
+                    let cancel = CancellationToken::new();
+                    let waiting = cancel.clone();
+                    let waiter = task::spawn(async move {
+                        waiting
+                            .run_until_cancelled(wait_for_record(subscribed, || false))
+                            .await
+                    });
+                    changed.send_replace(1);
+                    cancel.cancel();
+                    assert!(waiter.await.expect("the cancelled waiter ends").is_none());
+                    assert_eq!(changed.receiver_count(), 0);
+                })
+            },
+            Some(1_000),
+        );
+    }
+}
+
 impl Proposer {
     pub async fn announce_node_record(
         &self,
@@ -174,7 +267,7 @@ impl Proposer {
             let reply = self
                 .inner
                 .interconnect
-                .request(&leader, NodeRecordAnnouncement { record })
+                .request_with_capacity_notice(&leader, NodeRecordAnnouncement { record })
                 .await
                 .change_context(ConsensusError::NodeRecordAnnouncementPending)?;
             return match reply {
@@ -190,13 +283,41 @@ impl Proposer {
                 }
             };
         }
-        let response = self
-            .inner
-            .client_write(ConsensusCommand::AnnounceNodeRecord {
-                record: Box::new(record),
-            })
-            .await?;
+        let response = self.write_node_record(record).await?;
         Self::applied_response(response.data)
+    }
+
+    /// A caller waiting on a remote leader's record write cannot observe the leader's log
+    /// room or quorum. Hold the same exchange until one changes, or this node stops leading.
+    async fn write_node_record(
+        &self,
+        record: NodeRecord,
+    ) -> error_stack::Result<openraft::raft::ClientWriteResponse<TypeConfig>, ConsensusError> {
+        let mut progress = self.subscribe_placement_proposal_progress();
+        let tenure = match self.current_leader_tenure() {
+            Some(tenure) if tenure.leader_id() == self.local_node_id() => tenure,
+            _ => return Err(Report::new(ConsensusError::NodeRecordAnnouncementPending)),
+        };
+        let command = ConsensusCommand::AnnounceNodeRecord {
+            record: Box::new(record),
+        };
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            progress.before_attempt();
+            if self.current_leader_tenure().as_ref() != Some(&tenure) {
+                return Err(Report::new(ConsensusError::NodeRecordAnnouncementPending));
+            }
+            let result = self.inner.try_placement_write(command.clone()).await;
+            let Err(error) = result else {
+                return result;
+            };
+            let Some(block) = PlacementProposalBlock::for_error(error.current_context()) else {
+                return Err(error);
+            };
+            if !progress.changed(block).await {
+                return Err(error);
+            }
+        }
     }
 }
 
@@ -453,12 +574,12 @@ mod tests {
     fn announcement_is_idempotent_fenced_and_retained_through_departure() {
         let first = record(7);
         let mut state = admitted_state(&first);
-        announce(&mut state, &first);
+        assert!(announce(&mut state, &first).placement_changed);
         let fence = state.schedule_topology_inputs();
         let unchanged = state.clone();
-        announce(&mut state, &first);
+        assert!(!announce(&mut state, &first).placement_changed);
         assert_eq!(state, unchanged);
-        announce(&mut state, &record(6));
+        assert!(!announce(&mut state, &record(6)).placement_changed);
         assert_eq!(state, unchanged);
         let mut changed = first.clone();
         changed.claim.capabilities.cpu_count = NonZeroU64::new(8);
@@ -468,19 +589,20 @@ mod tests {
         announce(&mut state, &retagged);
         assert_eq!(state, unchanged, "a run cannot change its tags");
         let next = record(8);
-        announce(&mut state, &next);
+        assert!(announce(&mut state, &next).placement_changed);
         assert_ne!(state.schedule_topology_inputs(), fence);
         state.last_membership = Arc::new(StoredMembership::default());
         assert_eq!(
             committed(&state, &next).map(|committed| &committed.record),
             Some(&next)
         );
-        apply_consensus_command(
+        let fenced = apply_consensus_command(
             &mut state,
             &ConsensusCommand::FenceNodeAdmission {
                 identity: next.identity().clone(),
             },
         );
+        assert!(fenced.placement_changed);
         assert!(committed(&state, &next).is_none());
         state.last_membership = admitted_state(&next).last_membership;
         announce(&mut state, &next);

@@ -4468,7 +4468,8 @@ mod tests {
                             key: "timeout_ms".to_string(),
                             value: "5000".to_string(),
                         },
-                    ].into(),
+                    ]
+                    .into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4482,7 +4483,8 @@ mod tests {
                     config: vec![SentryConfigEntry {
                         key: "dsn".to_string(),
                         value: "https://key@sentry.example/42".to_string(),
-                    }].into(),
+                    }]
+                    .into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4518,7 +4520,8 @@ mod tests {
                     config: vec![PrometheusConfigEntry {
                         key: "url".to_string(),
                         value: "http://prometheus:9090".to_string(),
-                    }].into(),
+                    }]
+                    .into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4562,7 +4565,8 @@ mod tests {
                             "postgresql://db.example.com/nervix?sslmode=verify-full",
                         ),
                         config_entry("tls_ca_file", "{{ dev_tls }}/ca.pem"),
-                    ].into(),
+                    ]
+                    .into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4591,7 +4595,8 @@ mod tests {
                         config_entry("protocol", "tls"),
                         config_entry("addr", "logs.example.com:6514"),
                         config_entry("tls_ca_file", "{{ syslog_tls }}/ca.pem"),
-                    ].into(),
+                    ]
+                    .into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),

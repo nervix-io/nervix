@@ -27,7 +27,8 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use super::{
     Access, BlockedAttempt, MAX_ORDER_EDGES, MAX_ORDER_HISTORY_EDGES, MAX_ORDER_WITNESSES,
     OrderEdge, OrderLock, OrderWitness, PotentialCycle, SourceSite, TrackedLockId, TrackedThreadId,
-    detector::order_enabled, registry::Registry,
+    detector::{order_enabled, wake_findings},
+    registry::Registry,
 };
 use crate::{
     collections::{DashMap, dash_map::Entry},
@@ -138,8 +139,13 @@ impl OrderHistory {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 Some(count.checked_add(1).unwrap_or(count))
             });
-        counted
+        let previous = counted
             .assured("the update always supplies a count; at the limit it remains a lower bound");
+        // The findings thread takes the whole count at once, so only the loss that finds none
+        // waiting has to wake it.
+        if previous == 0 {
+            wake_findings();
+        }
     }
 
     pub(crate) fn take_lost(&self) -> Option<NonZeroU64> {

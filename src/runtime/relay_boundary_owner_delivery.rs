@@ -44,8 +44,8 @@ pub(in crate::runtime) struct DeliveryProducer<'a> {
 pub(in crate::runtime) enum OwnerDelivery {
     /// The owner admitted every row of the batch.
     Admitted,
-    /// The rows no owner admitted, whose acknowledgements the delivery failed.
-    Failed(Box<RelayRecordBatch>),
+    /// The rows no owner admitted, whose acknowledgements the delivery failed, with the cause.
+    Failed(Box<RelayRejection>),
     /// The unit's route changed before the delivery reached the owner it had named, or that owner
     /// left the cluster before the delivery reached it and has returned since, so no owner
     /// admitted these rows. Their acknowledgements are untouched, and they go to the unit's owner
@@ -154,16 +154,13 @@ impl RelayBoundaryServices {
             None => Some(permits.await),
         };
         let Some(permits) = permits else {
-            return reject_owner_delivery(batch, "relay producer lifetime ended");
+            return reject_owner_delivery(batch, RelayRefusal::ProducerLifetimeEnded);
         };
         let Some(owner_node) = self.owner_of(unit) else {
-            return reject_owner_delivery(batch, "relay owner is unavailable");
+            return reject_owner_delivery(batch, RelayRefusal::OwnerUnavailable);
         };
         let Some(dispatcher) = &self.remote_dispatcher else {
-            return reject_owner_delivery(
-                batch,
-                "remote dispatcher is unavailable for relay owner delivery",
-            );
+            return reject_owner_delivery(batch, RelayRefusal::OwnerDispatcherUnavailable);
         };
         if owner_node == *dispatcher.local_node_id() {
             // A route change that the gates held this delivery back for moved the unit to this
@@ -225,7 +222,8 @@ impl RelayBoundaryServices {
                 for ack in &batch.acks {
                     ack.no_ack(reason.clone());
                 }
-                return OwnerDelivery::Failed(Box::new(batch.clone()));
+                let cause = error.change_context(RelayRefusal::RemoteAcknowledgements);
+                return OwnerDelivery::Failed(RelayRejection::new(batch.clone(), cause));
             }
         };
         let encoding = batch.batch.encode_arrow_ipc(channel.executor());
@@ -238,9 +236,10 @@ impl RelayBoundaryServices {
                 for ack in batch.acks.iter() {
                     ack.no_ack(format!("{error:#}"));
                 }
-                return OwnerDelivery::Failed(Box::new(batch.clone()));
+                let cause = error.change_context(RelayRefusal::RemoteEncoding);
+                return OwnerDelivery::Failed(RelayRejection::new(batch.clone(), cause));
             }
-            None => return reject_owner_delivery(batch, channel.cancellation_reason()),
+            None => return reject_owner_delivery(batch, channel.cancellation_refusal()),
         };
         let delivery = channel.slot.next_delivery_with_policy(remote_acks.timing());
         let admission_result = dispatcher
@@ -348,7 +347,8 @@ impl RelayBoundaryServices {
         for ack in batch.acks[admitted..].iter() {
             ack.no_ack(reason.clone());
         }
-        OwnerDelivery::Failed(unadmitted)
+        let cause = error.change_context(RelayRefusal::RemoteAdmission);
+        OwnerDelivery::Failed(RelayRejection::new(*unadmitted, cause))
     }
 
     /// Ends a delivery whose channel ended before the delivery sent anything on it. While a route
@@ -366,7 +366,7 @@ impl RelayBoundaryServices {
         if !channel.producer_ended() && branch.is_live() && self.dispatch_is_fenced(unit) {
             return OwnerDelivery::Rerouted(Box::new(batch.clone()));
         }
-        reject_owner_delivery(batch, channel.cancellation_reason())
+        reject_owner_delivery(batch, channel.cancellation_refusal())
     }
 }
 
@@ -405,10 +405,8 @@ impl RemoteDispatcher {
     }
 }
 
-/// Fails every record of an owner delivery for `reason`, as [`reject_relay_delivery`] does.
-fn reject_owner_delivery(batch: &RelayRecordBatch, reason: &'static str) -> OwnerDelivery {
-    for ack in &batch.acks {
-        ack.no_ack(reason);
-    }
-    OwnerDelivery::Failed(Box::new(batch.clone()))
+/// Fails every record of an owner delivery for `refusal` and gives them back with it, as
+/// [`RelayRejection::refused`] does for any dispatch.
+fn reject_owner_delivery(batch: &RelayRecordBatch, refusal: RelayRefusal) -> OwnerDelivery {
+    OwnerDelivery::Failed(RelayRejection::refused(batch, refusal))
 }

@@ -79,7 +79,10 @@ fn partitions(request_id: u64, count: u32) -> CommandPartitionedTopicMetadataRes
 #[nervix_primitives::test]
 async fn an_inspector_opened_through_its_handle_counts_a_partitioned_topics_partitions() {
     let broker = broker_answering(|request_id| partitions(request_id, 4)).await;
-    let config = [entry("addr", &broker.service_url)];
+    let config = [
+        entry("addr", &broker.service_url),
+        entry("max_message_size", "5242880"),
+    ];
 
     let inspector = PulsarTopicPartitionInspector::connect(&config, &topic(), &host())
         .await
@@ -97,7 +100,10 @@ async fn an_inspector_opened_through_its_handle_counts_a_partitioned_topics_part
 #[nervix_primitives::test]
 async fn an_inspector_reports_a_topic_without_partitions_as_unpartitioned() {
     let broker = broker_answering(|request_id| partitions(request_id, 0)).await;
-    let config = [entry("addr", &broker.service_url)];
+    let config = [
+        entry("addr", &broker.service_url),
+        entry("max_message_size", "5242880"),
+    ];
 
     let inspector = PulsarTopicPartitionInspector::connect(&config, &topic(), &host())
         .await
@@ -122,7 +128,10 @@ async fn a_lookup_the_broker_refuses_is_the_inspectors_lookup_failure() {
         ..Default::default()
     })
     .await;
-    let config = [entry("addr", &broker.service_url)];
+    let config = [
+        entry("addr", &broker.service_url),
+        entry("max_message_size", "5242880"),
+    ];
     let inspector = PulsarTopicPartitionInspector::connect(&config, &topic(), &host())
         .await
         .assured("the scripted broker accepts the inspector's client");
@@ -146,7 +155,10 @@ async fn an_address_nothing_listens_at_is_the_inspectors_connection_failure() {
         .local_addr()
         .assured("a bound listener has an address");
     drop(listener);
-    let config = [entry("addr", &format!("pulsar://{address}"))];
+    let config = [
+        entry("addr", &format!("pulsar://{address}")),
+        entry("max_message_size", "5242880"),
+    ];
 
     let Err(failure) = PulsarTopicPartitionInspector::connect(&config, &topic(), &host()).await
     else {

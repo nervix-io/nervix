@@ -71,6 +71,35 @@ Feature: Internal TLS
     Then node "node-1" eventually reports interconnect to "node-4" as "connected"
     And node "node-4" eventually reports interconnect to "node-2" as "connected"
 
+  Scenario Outline: Interconnect certificates issued through <credentials> are accepted on <cluster_size> nodes
+    Given interconnect credentials are issued through "<credentials>"
+    And a <cluster_size> node nervix cluster is started
+    Then node "node-1" eventually observes a stable leader
+
+    Examples:
+      | credentials                  | cluster_size |
+      | an intermediate authority    | 1            |
+      | an intermediate authority    | 3            |
+      | one of several trust anchors | 1            |
+      | one of several trust anchors | 3            |
+
+  Scenario Outline: A node refuses to start with a certificate its certificate authority file did not issue on <cluster_size> nodes
+    When a <cluster_size> node Nervix cluster attempts to start with interconnect credentials its certificate authority file did not issue
+    Then the start is refused because the node certificate does not chain to the certificate authority file
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario: A cluster keeps its interconnect trust when its certificate authority file is replaced by one that issued none of its certificates
+    Given a 3 node nervix cluster is started
+    When the interconnect certificate authority file is replaced by an unrelated certificate authority
+    Then an interconnect peer with credentials from the original certificate authority connects to node "node-1"
+    And node "node-1" eventually reports interconnect to "node-2" as "connected"
+    And node "node-2" eventually reports interconnect to "node-3" as "connected"
+    And node "node-3" eventually reports interconnect to "node-1" as "connected"
+
   Scenario Outline: Clients execute Plexus over HTTPS gRPC
     Given client grpc transport is configured with mode "https"
     And a <cluster_size> node nervix cluster is started

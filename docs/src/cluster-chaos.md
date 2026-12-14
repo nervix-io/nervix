@@ -3107,8 +3107,9 @@ The baseline path keeps its own traffic in its own domain, and its ledger stays 
 **The graph.** `fixtures/alteration-handover.plexus` runs in its own domain, `chaos_alter`. A Kafka
 ingestor that acknowledges, in `MODE ACK SEQUENTIAL`, and one in `MODE NO ACK` each read their own
 topic into one parametrized relay. A deduplicator keyed on the event ID, parametrized by the record's branch
-name, feeds a Kafka emitter with an idempotent producer. Its parametrizer has no instance limit, and
-its relays have room to spare.
+name, feeds a Kafka emitter with an idempotent producer. Its parametrizer's `MAX BRANCHES 8192` is
+above the 6,000 branches the backlog opens, so `START` removes no branch while its records are in
+flight, and its relays have room to spare.
 
 **The trigger.** Before the graph runs, `ALTER CLUSTER SET DOMAIN_DRAIN_TIMEOUT = 1500ms` lowers the
 drain timeout. An image that still gives a stopping task a stop grace of its own, one fifteenth of

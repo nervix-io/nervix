@@ -44,8 +44,8 @@ enum AttachFailure {
         refusal: EmitterOpenRefusal,
         message: String,
     },
-    /// The session ended while the open waited for room for the consumer's window on its serving
-    /// node, which withdrew it. No consumer was attached, and no one is left to answer.
+    /// The session ended while the open waited for the node that executes the emitter to attach
+    /// the consumer, which withdrew it. No consumer was attached, and no one is left to answer.
     SessionEnded,
 }
 
@@ -69,7 +69,7 @@ struct ConsumerState {
 
 struct AttachedConsumer {
     responder: ConsumerResponder,
-    deliveries: AsyncMutex<mpsc::UnboundedReceiver<ConsumerDelivery>>,
+    deliveries: AsyncMutex<mpsc::Receiver<ConsumerDelivery>>,
     closed: AtomicBool,
     _capacity: ConsumerCapacityReservation,
 }
@@ -191,7 +191,8 @@ impl SessionConsumers {
                     domain = domain.as_str(),
                     emitter = emitter.as_str(),
                     %consumer,
-                    "a consumer open was withdrawn: its session ended while it waited for memory"
+                    "a consumer open was withdrawn: its session ended while it waited for the \
+                     node that executes its emitter"
                 );
                 return;
             }

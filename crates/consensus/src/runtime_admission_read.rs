@@ -1,0 +1,159 @@
+//! The strict consensus read that admits one process to start its runtime.
+//!
+//! Layer: engines and infrastructure.
+//! - **Owns.** Obtaining a quorum-confirmed read index from the current leader and waiting for
+//!   its local application. The leader holds a requested read while it waits for a quorum.
+//! - **Depends on.** Raft metrics, read-index confirmation and the authenticated interconnect.
+//! - **Must not know.** How the runtime installs or serves a revision.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(engine, reason = "owns the consensus admission read")
+)]
+
+use openraft::{
+    error::LinearizableReadError,
+    raft::{
+        ReadPolicy,
+        linearizable_read::{Linearizer, ReadLogId},
+    },
+};
+
+use super::*;
+
+#[derive(Debug, Error)]
+pub enum RuntimeAdmissionReadError {
+    #[error("no leader is known for the runtime admission read")]
+    NoLeader,
+    #[error("the admission read could not reach the leader")]
+    LeaderUnreachable,
+    #[error("leadership changed during the runtime admission read")]
+    LeadershipChanged,
+    #[error("raft stopped during the runtime admission read")]
+    RaftStopped,
+}
+
+impl Observer {
+    /// Establish a strict read boundary with the current leader, apply through it locally, and
+    /// take one coherent runtime-state snapshot.
+    pub async fn admitted_runtime_state(
+        &self,
+    ) -> Result<AdmittedRuntimeState, Report<RuntimeAdmissionReadError>> {
+        let mut topology = self.subscribe_topology();
+        let tenure = self
+            .current_leader_tenure()
+            .ok_or(RuntimeAdmissionReadError::NoLeader)?;
+        let leader = tenure.leader_id();
+        let read_log_id = if leader == self.local_node_id() {
+            self.confirm_runtime_admission_read(&tenure, &mut topology)
+                .await?
+        } else {
+            let request = async {
+                self.inner.connectivity.wait_until_restored().await;
+                self.inner
+                    .interconnect
+                    .request_with_capacity_notice(leader, wire::RuntimeAdmissionRead)
+                    .await
+                    .change_context(RuntimeAdmissionReadError::LeaderUnreachable)
+            };
+            let response = nervix_primitives::select! {
+                biased;
+                error = self.wait_for_tenure_end(&tenure, &mut topology) => return Err(Report::new(error)),
+                response = request => response?,
+            };
+            // The responding leader withholds its reply while a majority cannot be reached.
+            // A negative answer ends this leader's attempt and waits for another tenure.
+            let log_id = response
+                .change_context(RuntimeAdmissionReadError::LeadershipChanged)?
+                .into_log_id();
+            let read_log_id = ReadLogId::from_log_id(log_id);
+            Linearizer::new(leader.clone(), read_log_id.clone(), None)
+                .await_ready(&self.inner.raft)
+                .await
+                .change_context(RuntimeAdmissionReadError::RaftStopped)?;
+            read_log_id
+        };
+        let runtime_state = self.current_runtime_state().await;
+        Ok(AdmittedRuntimeState {
+            committed_log_index: read_log_id.index(),
+            runtime_state,
+        })
+    }
+
+    async fn wait_for_tenure_end(
+        &self,
+        tenure: &LeaderTenure,
+        topology: &mut RaftTopologyWatcher,
+    ) -> RuntimeAdmissionReadError {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if self.current_leader_tenure().as_ref() != Some(tenure) {
+                return RuntimeAdmissionReadError::LeadershipChanged;
+            }
+            if !topology.changed().await {
+                return RuntimeAdmissionReadError::RaftStopped;
+            }
+        }
+    }
+
+    async fn confirm_runtime_admission_read(
+        &self,
+        tenure: &LeaderTenure,
+        topology: &mut RaftTopologyWatcher,
+    ) -> Result<ReadLogId<TypeConfig>, Report<RuntimeAdmissionReadError>> {
+        let mut progress = self.subscribe_placement_proposal_progress();
+        let confirm = async {
+            self.inner.connectivity.wait_until_restored().await;
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                progress.before_attempt();
+                match self
+                    .inner
+                    .raft
+                    .ensure_linearizable(ReadPolicy::ReadIndex)
+                    .await
+                {
+                    Ok(boundary) => return Ok(boundary),
+                    Err(RaftError::APIError(LinearizableReadError::QuorumNotEnough(_))) => {
+                        // A strict read still needs its own proof. The next Raft acknowledgement
+                        // only says that it is useful to ask for one again.
+                        if !progress.changed(PlacementProposalBlock::Quorum).await {
+                            return Err(Report::new(RuntimeAdmissionReadError::RaftStopped));
+                        }
+                    }
+                    Err(error @ RaftError::APIError(LinearizableReadError::ForwardToLeader(_))) => {
+                        return Err(Report::new(error)
+                            .change_context(RuntimeAdmissionReadError::LeadershipChanged));
+                    }
+                    Err(error @ RaftError::Fatal(_)) => {
+                        return Err(Report::new(error)
+                            .change_context(RuntimeAdmissionReadError::RaftStopped));
+                    }
+                }
+            }
+        };
+        nervix_primitives::select! {
+            biased;
+            error = self.wait_for_tenure_end(tenure, topology) => Err(Report::new(error)),
+            boundary = confirm => boundary,
+        }
+    }
+}
+
+impl ProtocolReceiver {
+    pub(super) async fn runtime_admission_read(
+        &self,
+    ) -> Result<ReadLogId<TypeConfig>, Report<RuntimeAdmissionReadError>> {
+        let observer = Observer {
+            inner: self.inner.clone(),
+        };
+        let mut topology = observer.subscribe_topology();
+        let tenure = match observer.current_leader_tenure() {
+            Some(tenure) if tenure.leader_id() == observer.local_node_id() => tenure,
+            _ => return Err(Report::new(RuntimeAdmissionReadError::LeadershipChanged)),
+        };
+        observer
+            .confirm_runtime_admission_read(&tenure, &mut topology)
+            .await
+    }
+}

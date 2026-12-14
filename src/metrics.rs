@@ -131,7 +131,6 @@ const CLIENT_INGESTOR_ADMITTED_BATCHES: &str = "client_ingestor_admitted_batches
 const CLIENT_INGESTOR_SUBMISSIONS_TOTAL: &str = "client_ingestor_submissions_total";
 const CLIENT_EMITTER_CONSUMERS: &str = "client_emitter_consumers";
 const CLIENT_EMITTER_FORWARDED_CONSUMERS: &str = "client_emitter_forwarded_consumers";
-const CLIENT_EMITTER_FORWARDED_CREDIT_BYTES: &str = "client_emitter_forwarded_credit_bytes";
 const CLIENT_EMITTER_FORWARDED_RETAINED_BATCHES: &str = "client_emitter_forwarded_retained_batches";
 const CLIENT_EMITTER_FORWARDED_RETAINED_BYTES: &str = "client_emitter_forwarded_retained_bytes";
 const CLIENT_EMITTER_RETAINED_BATCHES: &str = "client_emitter_retained_batches";
@@ -1955,7 +1954,6 @@ struct PrometheusMetrics {
     client_ingestor_submissions_total: IntCounterVec,
     client_emitter_consumers: IntGaugeVec,
     client_emitter_forwarded_consumers: IntGaugeVec,
-    client_emitter_forwarded_credit_bytes: IntGaugeVec,
     client_emitter_forwarded_retained_batches: IntGaugeVec,
     client_emitter_forwarded_retained_bytes: IntGaugeVec,
     client_emitter_retained_batches: IntGaugeVec,
@@ -2666,11 +2664,6 @@ impl PrometheusMetrics {
             CLIENT_EMITTER_FORWARDED_CONSUMERS,
             "Client emitter consumers served on another node.",
         );
-        let client_emitter_forwarded_credit_bytes = emitter_gauge(
-            CLIENT_EMITTER_FORWARDED_CREDIT_BYTES,
-            "Window bytes of client emitter consumers served on another node, each reserved in \
-             its serving node's bulk pool.",
-        );
         let client_emitter_forwarded_retained_batches = emitter_gauge(
             CLIENT_EMITTER_FORWARDED_RETAINED_BATCHES,
             "Retained output batches assigned to consumers served on another node.",
@@ -2703,10 +2696,9 @@ impl PrometheusMetrics {
             CLIENT_EMITTER_REJECTIONS_TOTAL,
             "Client emitter output batches rejected by applications.",
         );
-        let client_emitter_collectors: [Box<dyn prometheus::core::Collector>; 11] = [
+        let client_emitter_collectors: [Box<dyn prometheus::core::Collector>; 10] = [
             Box::new(client_emitter_consumers.clone()),
             Box::new(client_emitter_forwarded_consumers.clone()),
-            Box::new(client_emitter_forwarded_credit_bytes.clone()),
             Box::new(client_emitter_forwarded_retained_batches.clone()),
             Box::new(client_emitter_forwarded_retained_bytes.clone()),
             Box::new(client_emitter_retained_batches.clone()),
@@ -2785,7 +2777,6 @@ impl PrometheusMetrics {
             client_ingestor_submissions_total,
             client_emitter_consumers,
             client_emitter_forwarded_consumers,
-            client_emitter_forwarded_credit_bytes,
             client_emitter_forwarded_retained_batches,
             client_emitter_forwarded_retained_bytes,
             client_emitter_retained_batches,
@@ -4120,9 +4111,6 @@ impl RuntimeMetrics {
                 .with_label_values(&labels),
             forwarded_consumers: prometheus
                 .client_emitter_forwarded_consumers
-                .with_label_values(&labels),
-            forwarded_credit_bytes: prometheus
-                .client_emitter_forwarded_credit_bytes
                 .with_label_values(&labels),
             forwarded_retained_batches: prometheus
                 .client_emitter_forwarded_retained_batches
@@ -6440,7 +6428,6 @@ impl ClientIngestorSeries {
 pub(crate) struct ClientEmitterSeries {
     consumers: IntGauge,
     forwarded_consumers: IntGauge,
-    forwarded_credit_bytes: IntGauge,
     forwarded_retained_batches: IntGauge,
     forwarded_retained_bytes: IntGauge,
     retained_batches: IntGauge,
@@ -6455,7 +6442,6 @@ impl ClientEmitterSeries {
     pub(crate) fn reset_gauges(&self) {
         self.consumers.set(0);
         self.forwarded_consumers.set(0);
-        self.forwarded_credit_bytes.set(0);
         self.forwarded_retained_batches.set(0);
         self.forwarded_retained_bytes.set(0);
         self.retained_batches.set(0);
@@ -6463,27 +6449,17 @@ impl ClientEmitterSeries {
         self.incomplete_batches.set(0);
     }
 
-    pub(crate) fn attach(&self, forwarded: bool, credit: u64) {
+    pub(crate) fn attach(&self, forwarded: bool) {
         self.consumers.inc();
         if forwarded {
             self.forwarded_consumers.inc();
-            self.forwarded_credit_bytes
-                .add(i64::try_from(credit).assured(
-                    "a forwarded consumer's serving node reserved its window in its bulk pool \
-                     before the stream opened, so a node's memory bounds it",
-                ));
         }
     }
 
-    pub(crate) fn detach(&self, forwarded: bool, credit: u64) {
+    pub(crate) fn detach(&self, forwarded: bool) {
         self.consumers.dec();
         if forwarded {
             self.forwarded_consumers.dec();
-            self.forwarded_credit_bytes
-                .sub(i64::try_from(credit).assured(
-                    "a forwarded consumer's serving node reserved its window in its bulk pool \
-                     before the stream opened, so a node's memory bounds it",
-                ));
         }
     }
 
@@ -6541,10 +6517,6 @@ impl ClientEmitterSeries {
         vec![
             format!("consumers: {}", self.consumers.get()),
             format!("forwarded consumers: {}", self.forwarded_consumers.get()),
-            format!(
-                "forwarded credit: {} bytes",
-                self.forwarded_credit_bytes.get()
-            ),
             format!(
                 "forwarded retained batches: {}",
                 self.forwarded_retained_batches.get()
@@ -7271,8 +7243,8 @@ mod tests {
         let emitter = EmitterName::parse("output").expect("valid emitter");
         let series = metrics.client_emitter_series(&domain, &emitter);
         series.reset_gauges();
-        series.attach(false, 1024);
-        series.attach(true, 2048);
+        series.attach(false);
+        series.attach(true);
         series.retain(512);
         series.assign(512, true);
         series.retry();
@@ -7282,7 +7254,6 @@ mod tests {
         for (name, expected) in [
             ("consumers", 2.0),
             ("forwarded_consumers", 1.0),
-            ("forwarded_credit_bytes", 2048.0),
             ("forwarded_retained_batches", 1.0),
             ("forwarded_retained_bytes", 512.0),
             ("retained_batches", 1.0),
@@ -7301,8 +7272,8 @@ mod tests {
         }
         series.unassign(512, true);
         series.release(512);
-        series.detach(true, 2048);
-        series.detach(false, 1024);
+        series.detach(true);
+        series.detach(false);
         series.reset_gauges();
         assert!(
             series

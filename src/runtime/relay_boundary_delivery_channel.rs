@@ -3,8 +3,8 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Whether a delivery's producer still lives, the reason a delivery it can no longer
-//!   make is refused, and the executor the delivery encodes its body and stores its records
+//! - **Owns.** Whether a delivery's producer still lives, the refusal of a delivery it can no longer
+//!   make, and the executor the delivery encodes its body and stores its records
 //!   through.
 //! - **Depends on.** The relay boundary's outbound slots, cancellation tokens and the executor.
 //! - **Must not know.** What the delivery carries, its route or the interconnect protocol.
@@ -60,11 +60,11 @@ impl<'a> RelayDeliveryChannel<'a> {
         self.producer_lifetime.is_some()
     }
 
-    pub(super) fn cancellation_reason(self) -> &'static str {
+    pub(super) fn cancellation_refusal(self) -> RelayRefusal {
         if self.producer_ended() {
-            "relay producer lifetime ended"
+            RelayRefusal::ProducerLifetimeEnded
         } else {
-            "relay channel was retired"
+            RelayRefusal::ChannelRetired
         }
     }
 

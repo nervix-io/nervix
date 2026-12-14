@@ -442,6 +442,22 @@ async fn then_background_backup_finishes(world: &mut ScenarioWorld) {
     world.last_cli_output = Some(task.await.expect("the background backup does not panic"));
 }
 
+/// Waits for the background backup no longer than `within`, so a backup that waits for something the
+/// scenario expects to be free fails at this step instead of at the backup's own budget.
+#[then(expr = "within {string} the background CLI backup finishes")]
+async fn then_background_backup_finishes_within(world: &mut ScenarioWorld, within: String) {
+    let within = nervix_models::parse_duration_text(&within).expect("a valid duration");
+    let task = world
+        .background_backup
+        .take()
+        .expect("a preceding step started a backup in the background");
+    let finished = nervix_primitives::time::timeout(within, task).await;
+    let Ok(output) = finished else {
+        panic!("the background backup did not finish within {within:?}");
+    };
+    world.last_cli_output = Some(output.expect("the background backup does not panic"));
+}
+
 #[then(expr = "the background CLI backup remains pending for {string}")]
 async fn then_background_backup_remains_pending(world: &mut ScenarioWorld, duration: String) {
     let duration = nervix_models::parse_duration_text(&duration).expect("a valid duration");

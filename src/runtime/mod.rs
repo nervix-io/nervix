@@ -359,6 +359,7 @@ mod relay_interaction;
 #[doc(hidden)]
 pub mod relay_interaction_benchmark;
 mod relay_processor_node;
+mod relay_refusal;
 mod relay_repartition;
 mod relay_send_attempts;
 mod relay_slicing;
@@ -675,7 +676,6 @@ use record_metadata::RecordMetadataColumns;
 use reingestor::{
     PlannedReingestorInput, ReingestorInputConsumer, ReingestorRuntimes, ReingestorTask,
 };
-pub(in crate::runtime) use relay_batch::RelayDispatchResult;
 use relay_batch::build_stream_record_batch_preserving_acks;
 #[cfg(any(test, feature = "benchmarks"))]
 use relay_boundary::RelayRetention;
@@ -693,6 +693,7 @@ use relay_interaction::{
     RelayInteraction, RelayInteractionCommand, RelayInteractionEvent, RelayInteractionInput,
 };
 use relay_processor_node::RelayProcessorError;
+pub(in crate::runtime) use relay_refusal::{RelayDispatchResult, RelayRefusal, RelayRejection};
 use relay_state_task::{RelayStateTask, RelayStateTaskSpec};
 use relay_transit::{
     RelayAdmissions, RelayOwnerAdmission, RelayOwnerBatchCompletion, RelayRoutedAdmission,

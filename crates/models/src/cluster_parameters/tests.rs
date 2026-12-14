@@ -641,7 +641,7 @@ fn bounded_counts_preserve_their_complete_public_and_stored_value_domains() {
         CountDefinition {
             change: ClusterParameterChange::PasswordIterations,
             stored_field: "password_iterations",
-            minimum: 1,
+            minimum: PasswordIterations::MINIMUM,
             maximum: PasswordIterations::MAXIMUM,
         },
     ];

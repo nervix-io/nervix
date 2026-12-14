@@ -315,7 +315,7 @@ Feature: Restore configuration, users and resources from a backup archive
     When these Plexus commands are executed through the client on the leader node
       """
       CREATE USER alice WITH PASSWORD 'archived-password';
-      CREATE USER bob WITH PASSWORD 'bob-password';
+      CREATE USER bob WITH PASSWORD 'bob-sign-in-password';
       """
     Then the current leader node is saved as placeholder "leader"
     When the CLI backs up "cluster" from node "{{leader}}" into "users.nvxb" reporting JSON
@@ -328,7 +328,7 @@ Feature: Restore configuration, users and resources from a backup archive
       """
     And the CLI restores "cluster" from "users.nvxb" on node "{{leader}}" reporting JSON
     Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "already exists; restore with ON EXISTING USER SKIP or ON EXISTING USER REPLACE"
-    When the client connects to the leader node as user "bob" with password "bob-password"
+    When the client connects to the leader node as user "bob" with password "bob-sign-in-password"
     Then the last command error contains
       """
       authentication failed
@@ -345,7 +345,7 @@ Feature: Restore configuration, users and resources from a backup archive
       """
       authentication failed
       """
-    When the client connects to the leader node as user "bob" with password "bob-password"
+    When the client connects to the leader node as user "bob" with password "bob-sign-in-password"
     Then the last command output contains
       """
       raft.current_leader:

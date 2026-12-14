@@ -741,6 +741,10 @@ pub(super) async fn dispatch_selected_processor_outputs(
         {
             Ok(()) => dispatched_acks.extend(forwarded.acks.iter().cloned()),
             Err(rejected) => {
+                let RelayRejection {
+                    rows: rejected,
+                    cause,
+                } = *rejected;
                 let admitted_rows = forwarded
                     .acks
                     .len()
@@ -755,7 +759,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                         context.node_kind,
                         context.processor,
                         rejected.acks.iter(),
-                        &Report::new(RouteOutputError::Forward {
+                        &cause.change_context(RouteOutputError::Forward {
                             relay: relay.clone(),
                         }),
                     );
@@ -883,6 +887,10 @@ async fn flush_processor_outputs(
         {
             Ok(()) => forwarded.ack_success(),
             Err(rejected) => {
+                let RelayRejection {
+                    rows: rejected,
+                    cause,
+                } = *rejected;
                 let admitted_rows = forwarded
                     .acks
                     .len()
@@ -899,7 +907,7 @@ async fn flush_processor_outputs(
                         context.node_kind,
                         context.processor,
                         rejected.acks.iter(),
-                        &Report::new(RouteOutputError::Forward {
+                        &cause.change_context(RouteOutputError::Forward {
                             relay: output.relay.clone(),
                         }),
                     );

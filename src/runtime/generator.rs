@@ -544,16 +544,17 @@ pub(super) async fn flush_generator_groups(
             Ok(()) => batch.acks.len(),
             Err(unadmitted) => {
                 task_events.report_error(format!(
-                    "failed to flush generator '{}' into relay '{}' in domain '{}'",
+                    "failed to flush generator '{}' into relay '{}' in domain '{}': {:#}",
                     generator.as_str(),
                     output_relay.as_str(),
                     domain.as_str(),
+                    unadmitted.cause,
                 ));
                 // A remote owner can take a prefix before the remaining rows fail admission.
                 batch
                     .acks
                     .len()
-                    .checked_sub(unadmitted.acks.len())
+                    .checked_sub(unadmitted.rows.acks.len())
                     .assured("a relay refusal returns a suffix of the submitted batch")
             }
         };

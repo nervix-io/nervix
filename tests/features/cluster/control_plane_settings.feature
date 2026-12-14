@@ -110,8 +110,8 @@ Feature: Control-plane and session settings
       | 1            |
       | 3            |
 
-  Scenario Outline: A configured domain clock authority retry is its own cadence, visible through inspection on a cluster of <cluster_size>
-    Given node-1 starts with control-plane-domain-clock-authority-retry-interval = 350ms
+  Scenario Outline: The configured clock-progress delivery cadence appears in cluster inspection on a cluster of <cluster_size>
+    Given node-1 starts with control-plane-domain-clock-progress-retry-interval = 350ms
     And a <cluster_size> node nervix cluster is started
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -119,7 +119,7 @@ Feature: Control-plane and session settings
       """
     Then the last command output contains
       """
-      control-plane-domain-clock-progress-retry-interval=200ms control-plane-domain-clock-authority-retry-interval=350ms
+      control-plane-domain-clock-progress-retry-interval=350ms
       """
 
     Examples:

@@ -108,10 +108,7 @@ impl RelayBoundaryServices {
                 .iter()
                 .any(|consumer| consumer.mode_for(unit) == Some(AckMode::Attached))
             {
-                for ack in batch.acks.iter() {
-                    ack.no_ack("remote dispatcher unavailable for attached delivery");
-                }
-                return Err(Box::new(batch.clone()));
+                return RelayRejection::refuse(batch, RelayRefusal::RemoteDispatcherUnavailable);
             }
             return Ok(());
         };
@@ -137,10 +134,7 @@ impl RelayBoundaryServices {
                 unit,
             );
             let Some(_slot) = outbound_slot.lock_for_delivery().await else {
-                for ack in batch.acks.iter() {
-                    ack.no_ack("relay channel lifetime ended");
-                }
-                return Err(Box::new(batch.clone()));
+                return RelayRejection::refuse(batch, RelayRefusal::ChannelLifetimeEnded);
             };
             let remote_batch = match mode {
                 AckMode::Attached => batch.attached(),
@@ -164,17 +158,20 @@ impl RelayBoundaryServices {
                 match storage {
                     Ok(RemoteAckStorage::Stored(owner)) => Some(owner),
                     Ok(RemoteAckStorage::Cancelled { unstored }) => {
+                        let refusal = RelayRefusal::ChannelLifetimeEnded;
+                        let reason = refusal.to_string();
                         for ack in unstored.iter().chain(batch.acks.iter()) {
-                            ack.no_ack("relay channel lifetime ended");
+                            ack.no_ack(reason.clone());
                         }
-                        return Err(Box::new(batch.clone()));
+                        return Err(RelayRejection::new(batch.clone(), Report::new(refusal)));
                     }
                     Err(error) => {
                         let reason = format!("{error:#}");
                         for ack in &remote_batch.acks {
                             ack.no_ack(reason.clone());
                         }
-                        return Err(Box::new(batch.clone()));
+                        let cause = error.change_context(RelayRefusal::RemoteAcknowledgements);
+                        return Err(RelayRejection::new(batch.clone(), cause));
                     }
                 }
             } else {
@@ -204,7 +201,8 @@ impl RelayBoundaryServices {
                             for ack in batch.acks.iter() {
                                 ack.no_ack(format!("{error:#}"));
                             }
-                            return Err(Box::new(batch.clone()));
+                            let cause = error.change_context(RelayRefusal::RemoteEncoding);
+                            return Err(RelayRejection::new(batch.clone(), cause));
                         }
                         warn!(
                             error = %format_args!("{error:#}"),
@@ -258,7 +256,8 @@ impl RelayBoundaryServices {
                         }
                         ack_set.no_ack(reason.clone());
                     }
-                    return Err(Box::new(batch.clone()));
+                    let cause = error.change_context(RelayRefusal::RemoteAdmission);
+                    return Err(RelayRejection::new(batch.clone(), cause));
                 }
                 (AckMode::Detached, Err(error)) => {
                     warn!(

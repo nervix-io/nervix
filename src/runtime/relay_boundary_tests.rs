@@ -2286,8 +2286,22 @@ async fn an_ended_producer_cannot_attach_to_a_recreated_relay_branch() {
             .is_retired()
     );
     let (batch, completion) = presence_test_batch(None);
-    assert!(producer.dispatch_boundary(&batch).await.is_err());
-    assert!(matches!(completion.wait().await, AckOutcome::NoAck(_)));
+    let Err(rejection) = producer.dispatch_boundary(&batch).await else {
+        panic!("an ended producer must refuse the batch");
+    };
+    assert!(
+        matches!(
+            rejection.cause.current_context(),
+            RelayRefusal::ProducerLifetimeEnded
+        ),
+        "{:#}",
+        rejection.cause
+    );
+    assert_eq!(rejection.rows.acks.len(), 1);
+    assert_eq!(
+        completion.wait().await,
+        AckOutcome::NoAck("relay producer lifetime ended".to_string())
+    );
 }
 
 /// Hand `key`'s next batch to the owner of `services` and wait until the owner has fanned it out.
