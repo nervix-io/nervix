@@ -605,8 +605,9 @@ The [concurrency](data-plane-concurrency.md), [error](errors-and-diagnostics.md)
 [state](typed-states.md) chapters retain those operational owners.
 
 CI runs the complete gate for every pull request: the `checks` job's two shards run
-`just validate-ci 4 1/2` and `just validate-ci 4 2/2` on runners of their own, four recipes at a
-time through kache. The second lints the Shuttle and Loom modes and the compiler tooling and runs
+`just validate-ci 1/2` and `just validate-ci 2/2` on runners of their own, through kache, each step
+sized by the [build sizing owner](developing-nervix.md#how-much-runs-at-once) from its runner.
+The second lints the Shuttle and Loom modes and the compiler tooling and runs
 `just ratchet` after its lints, and the first runs every other source and lint check.
 `ValidationEntrypointTests` in `scripts/tests/test_validation_entrypoint.py`, part of `just test-ratchet-units`,
 hold the job to that split. Through just's own evaluation of the job's shard matrix, exactly one
