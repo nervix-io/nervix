@@ -1298,8 +1298,14 @@ async fn an_instance_dealt_no_partition_topic_reads_until_its_host_cancels_the_r
             epoch: 0,
         },
     ));
-    let mut ingestor = PulsarTopicIngestor::prepare(plan, &host.tls_policy(), 3, Some(DEADLINE))
-        .assured("the loopback address is valid");
+    let mut ingestor = PulsarTopicIngestor::prepare(
+        plan,
+        &host.tls_policy(),
+        host.client_receive_stop(),
+        3,
+        Some(DEADLINE),
+    )
+    .assured("the loopback address is valid");
     assert!(matches!(
         ingestor
             .resume(&host)
