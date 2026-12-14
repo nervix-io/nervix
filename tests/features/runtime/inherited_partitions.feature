@@ -193,7 +193,7 @@ Feature: Parametrizers inherit their external producers' partitions
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA positioned_event PARAMETRIZED BY by_tenant;
-      CREATE PULSAR CLIENT broker CONFIG { 'addr' = '{{pulsar_addr}}' };
+      CREATE PULSAR CLIENT broker CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
       CREATE KAFKA CLIENT downstream CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE PULSAR TOPIC INGESTOR inherited_reader
         FROM broker TOPIC 'inherited_pulsar_{{test_id}}'

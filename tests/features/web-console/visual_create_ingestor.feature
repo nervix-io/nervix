@@ -404,7 +404,7 @@ Feature: Web console visual ingestor creation
       CREATE WIRE JSON SCHEMA visual_pulsar_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC visual_pulsar_codec FROM WIRE SCHEMA visual_pulsar_wire TO SCHEMA visual_pulsar_event;
       CREATE RELAY visual_pulsar_relay SCHEMA visual_pulsar_event UNPARAMETRIZED;
-      CREATE PULSAR CLIENT visual_pulsar_client CONFIG { 'addr' = '{{pulsar_addr}}' };
+      CREATE PULSAR CLIENT visual_pulsar_client CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists

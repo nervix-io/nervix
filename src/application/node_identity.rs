@@ -84,8 +84,9 @@ pub struct NodeIdentity {
     pub allow_bootstrap: bool,
     #[builder(default = DEFAULT_USER.to_string())]
     pub default_user: String,
+    /// The initial user's password, already inside the password profile.
     #[builder(default)]
-    pub init_default_user_password: Option<String>,
+    pub init_default_user_password: Option<nervix_models::UserPassword>,
     pub cluster_bootstrap_host: Option<String>,
     #[builder(default = DnsConfiguration::system())]
     pub dns: DnsConfiguration,

@@ -193,7 +193,16 @@ pub(crate) enum TraceCollectorEndpoint {
     EnvironmentTwin(String),
 }
 
+/// The option that provisions the default user's initial password, which the fixture writes
+/// unless a scenario writes it itself.
+const INITIAL_USER_PASSWORD_OPTION: &str = "--initial-user-password";
+
 impl ServerProcessOption {
+    /// Whether this option writes the default user's initial password in place of the fixture's.
+    fn writes_initial_password(&self) -> bool {
+        matches!(self, Self::Written { option, .. } if option == INITIAL_USER_PASSWORD_OPTION)
+    }
+
     fn is_parameter_seed(&self) -> bool {
         matches!(
             self,
@@ -528,8 +537,6 @@ impl ServerProcessConfiguration {
             .arg(&self.private_key)
             .arg("--initial-user-name")
             .arg(TEST_AUTH_USERNAME)
-            .arg("--initial-user-password")
-            .arg(TEST_AUTH_PASSWORD)
             .arg("--node-data-directory")
             .arg(root.join("db"))
             .arg("--node-temp-directory")
@@ -538,6 +545,15 @@ impl ServerProcessConfiguration {
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(error_log))
             .kill_on_drop(true);
+        if !self
+            .options
+            .iter()
+            .any(ServerProcessOption::writes_initial_password)
+        {
+            command
+                .arg(INITIAL_USER_PASSWORD_OPTION)
+                .arg(TEST_AUTH_PASSWORD);
+        }
         if let Some(bootstrap_host) = &self.bootstrap_host {
             command.arg("--cluster-bootstrap-host").arg(bootstrap_host);
         } else {

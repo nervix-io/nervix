@@ -341,8 +341,37 @@ struct OutboundTarget {
     pool: Arc<OutboundPool>,
 }
 
-type OutboundTargets =
+type OutboundTargetMap =
     GenericHashMap<ClusterNodeName, Arc<OutboundTarget>, RandomState, DefaultSharedPtr>;
+
+/// The targets and the last committed claims share a publication. A target created concurrently
+/// with a claim update is either in the update's preceding table or seeded from the new claims.
+#[derive(Clone, Default)]
+struct OutboundTargets {
+    peers: OutboundTargetMap,
+    claims: StdArc<BTreeMap<ClusterNodeName, nervix_models::NodeCapabilityRecord>>,
+}
+
+impl Deref for OutboundTargets {
+    type Target = OutboundTargetMap;
+
+    fn deref(&self) -> &Self::Target {
+        &self.peers
+    }
+}
+
+impl OutboundTargets {
+    fn new_target(
+        &self,
+        node: &ClusterNodeName,
+        endpoint: NodeEndpoint,
+        dial: OutboundDial,
+    ) -> Arc<OutboundTarget> {
+        let target = OutboundTarget::new(node, endpoint, dial);
+        target.pool.capabilities.publish(self.claims.get(node));
+        Arc::new(target)
+    }
+}
 
 impl OutboundTarget {
     fn new(node_id: &ClusterNodeName, endpoint: NodeEndpoint, dial: OutboundDial) -> Self {
@@ -1144,11 +1173,7 @@ impl TransportState {
             })
         })?;
         Self::validate_bulk_receive_window(&peer_receive, &executor)?;
-        tls.certificate
-            .validate_local(&cluster_id, &node_id, &advertised_host)
-            .map_err(|error| TransportError::with_cause(error, TransportError::InvalidHandshake))?;
-        tls.clock
-            .ensure_current(&tls.certificate)
+        tls.validate_local_as(&cluster_id, &node_id, &advertised_host)
             .map_err(|error| TransportError::with_cause(error, TransportError::InvalidHandshake))?;
 
         let listener = TcpListener::bind(listen_addr)
@@ -1338,6 +1363,10 @@ impl TransportState {
             }
         }
         true
+    }
+
+    pub(crate) fn connection_changes(&self) -> impl Future<Output = ()> + '_ {
+        self.connection_changed.notified()
     }
 
     pub(crate) async fn bootstrap_target(
@@ -2482,8 +2511,11 @@ impl TransportState {
                 break;
             };
             let (request, mut response) = accepted.map_err(TransportError::from)?;
-            let stream_slot = match StdArc::clone(&stream_slots).try_acquire_owned() {
-                Ok(stream_slot) => stream_slot,
+            let admission = match StdArc::clone(&stream_slots).try_acquire_owned() {
+                Ok(stream_slot) => Ok(stream_slot),
+                Err(_) if control::wants_capacity_notice(&request) => {
+                    Err(StdArc::clone(&stream_slots))
+                }
                 Err(_) => {
                     response.send_reset(Reason::REFUSED_STREAM);
                     continue;
@@ -2494,8 +2526,14 @@ impl TransportState {
             let stream_force_close = connection_force_close.clone();
             let transport_force_close = self.force_close.clone();
             self.tasks.spawn(async move {
-                let _stream_slot = stream_slot;
-                let handled = state.clone().handle_stream(peer.clone(), request, response);
+                let handled = async {
+                    match admission {
+                        Ok(_stream_slot) => {
+                            state.clone().handle_stream(peer.clone(), request, response).await
+                        }
+                        Err(slots) => control::notify_capacity(&slots, request, response).await,
+                    }
+                };
                 nervix_primitives::select! {
                     _ = stream_force_close.cancelled() => {}
                     _ = transport_force_close.cancelled() => {}
@@ -2717,11 +2755,10 @@ impl TransportState {
         &self,
         tls: TlsConfigBundle,
     ) -> Result<(), Report<TransportError>> {
-        tls.certificate
-            .validate_local(&self.cluster_id, &self.node_id, &self.advertised_host)
-            .map_err(|error| TransportError::with_cause(error, TransportError::InvalidHandshake))?;
-        tls.clock
-            .ensure_current(&tls.certificate)
+        // Every fallible check precedes the publication below, which is the only point a
+        // replacement becomes visible: a refused candidate leaves the working credentials, their
+        // connections and the published trust root untouched.
+        tls.validate_local_as(&self.cluster_id, &self.node_id, &self.advertised_host)
             .map_err(|error| TransportError::with_cause(error, TransportError::InvalidHandshake))?;
         // Published before the slots are retired. An outbound connection set up from the replaced
         // credentials checks the generation once it is established: one that checks after this
@@ -2737,13 +2774,9 @@ impl TransportState {
                 current.iter().collect();
             for (node, target) in ordered {
                 self.retire_target(target);
-                next.insert(
+                next.peers.insert(
                     node.clone(),
-                    Arc::new(OutboundTarget::new(
-                        node,
-                        target.endpoint.clone(),
-                        target.dial,
-                    )),
+                    current.new_target(node, target.endpoint.clone(), target.dial),
                 );
             }
             next

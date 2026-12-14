@@ -32,8 +32,8 @@ use futures_util::{SinkExt, future::join_all};
 use lapin::{
     BasicProperties, Connection, ConnectionProperties,
     options::{
-        BasicAckOptions, BasicConsumeOptions, BasicPublishOptions, ExchangeDeclareOptions,
-        QueueBindOptions, QueueDeclareOptions, QueueDeleteOptions,
+        BasicAckOptions, BasicConsumeOptions, BasicPublishOptions, ConfirmSelectOptions,
+        ExchangeDeclareOptions, QueueBindOptions, QueueDeclareOptions, QueueDeleteOptions,
     },
     types::FieldTable,
 };
@@ -635,7 +635,24 @@ fn uploads_resource(commands: &str) -> bool {
 
 pub(crate) struct InterconnectTestCa {
     issuer: CertifiedIssuer<'static, KeyPair>,
+    /// The intermediate that signs node certificates in place of the root, presented after each.
+    intermediate: Option<CertifiedIssuer<'static, KeyPair>>,
     pub(crate) path: PathBuf,
+}
+
+/// How a test cluster's interconnect certificates reach the anchors in its CA file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum InterconnectCredentialShape {
+    /// The CA file holds the root that issued every node certificate.
+    #[default]
+    Direct,
+    /// An intermediate the root issued signs every node certificate, and each certificate file
+    /// presents it after the node certificate.
+    Intermediate,
+    /// The CA file holds an unrelated root before the one that issued the node certificates.
+    SeveralAnchors,
+    /// The CA file holds only a root that issued none of the node certificates.
+    UnrelatedAnchor,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -688,18 +705,74 @@ impl InterconnectTestCa {
         directory: &std::path::Path,
         profile: InterconnectCertificateProfile,
     ) -> io::Result<Self> {
+        Self::new_shaped(directory, profile, InterconnectCredentialShape::Direct)
+    }
+
+    /// A fresh authority that issues node certificates in `shape`, with the CA file `shape`
+    /// describes written into `directory`.
+    fn new_shaped(
+        directory: &std::path::Path,
+        profile: InterconnectCertificateProfile,
+        shape: InterconnectCredentialShape,
+    ) -> io::Result<Self> {
+        let issuer = Self::authority(profile, BasicConstraints::Unconstrained, None)?;
+        let intermediate = match shape {
+            InterconnectCredentialShape::Intermediate => Some(Self::authority(
+                profile,
+                BasicConstraints::Constrained(0),
+                Some(&issuer),
+            )?),
+            _ => None,
+        };
+        let anchors = match shape {
+            InterconnectCredentialShape::Direct | InterconnectCredentialShape::Intermediate => {
+                issuer.pem()
+            }
+            InterconnectCredentialShape::SeveralAnchors => format!(
+                "{}{}",
+                Self::unrelated_authority_pem(profile)?,
+                issuer.pem()
+            ),
+            InterconnectCredentialShape::UnrelatedAnchor => Self::unrelated_authority_pem(profile)?,
+        };
+        let path = directory.join("interconnect-ca.pem");
+        std::fs::write(&path, anchors)?;
+        Ok(Self {
+            issuer,
+            intermediate,
+            path,
+        })
+    }
+
+    /// A certificate authority, self-signed or issued by `parent`.
+    fn authority(
+        profile: InterconnectCertificateProfile,
+        constraints: BasicConstraints,
+        parent: Option<&CertifiedIssuer<'static, KeyPair>>,
+    ) -> io::Result<CertifiedIssuer<'static, KeyPair>> {
         let mut params = CertificateParams::default();
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.is_ca = IsCa::Ca(constraints);
         params.key_usages = vec![
             KeyUsagePurpose::DigitalSignature,
             KeyUsagePurpose::KeyCertSign,
             KeyUsagePurpose::CrlSign,
         ];
         let key = KeyPair::generate_for(profile.algorithm()).map_err(io::Error::other)?;
-        let issuer = CertifiedIssuer::self_signed(params, key).map_err(io::Error::other)?;
-        let path = directory.join("interconnect-ca.pem");
-        std::fs::write(&path, issuer.pem())?;
-        Ok(Self { issuer, path })
+        match parent {
+            Some(parent) => CertifiedIssuer::signed_by(params, key, parent),
+            None => CertifiedIssuer::self_signed(params, key),
+        }
+        .map_err(io::Error::other)
+    }
+
+    /// The certificate of a fresh root that issues nothing in the cluster.
+    fn unrelated_authority_pem(profile: InterconnectCertificateProfile) -> io::Result<String> {
+        Ok(Self::authority(profile, BasicConstraints::Unconstrained, None)?.pem())
+    }
+
+    /// The certificate of the root that issued this authority's node certificates.
+    fn root_pem(&self) -> String {
+        self.issuer.pem()
     }
 
     fn issue_node(
@@ -745,13 +818,16 @@ impl InterconnectTestCa {
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
+        let signer = self.intermediate.as_ref().unwrap_or(&self.issuer);
         let key = KeyPair::generate_for(self.issuer.key().algorithm()).map_err(io::Error::other)?;
-        let certificate = params
-            .signed_by(&key, &self.issuer)
-            .map_err(io::Error::other)?;
+        let certificate = params.signed_by(&key, signer).map_err(io::Error::other)?;
+        let mut chain = certificate.pem();
+        if let Some(intermediate) = &self.intermediate {
+            chain.push_str(&intermediate.pem());
+        }
         let certificate_path = directory.join("interconnect.pem");
         let key_path = directory.join("interconnect-key.pem");
-        std::fs::write(&certificate_path, certificate.pem())?;
+        std::fs::write(&certificate_path, chain)?;
         std::fs::write(&key_path, key.serialize_pem())?;
         Ok((certificate_path, key_path))
     }
@@ -770,10 +846,14 @@ pub(crate) enum DefaultUserPasswordSeed {
 
 impl DefaultUserPasswordSeed {
     /// The initial password a node starts with, given whether it bootstraps the cluster.
-    fn initial_password(self, bootstraps: bool) -> Option<String> {
+    fn initial_password(self, bootstraps: bool) -> Option<nervix_models::UserPassword> {
+        let password = || {
+            nervix_models::UserPassword::try_from(TEST_AUTH_PASSWORD.to_string())
+                .assured("the test password is inside the password profile")
+        };
         match self {
-            Self::EveryNode => Some(TEST_AUTH_PASSWORD.to_string()),
-            Self::BootstrapNodeOnly if bootstraps => Some(TEST_AUTH_PASSWORD.to_string()),
+            Self::EveryNode => Some(password()),
+            Self::BootstrapNodeOnly if bootstraps => Some(password()),
             Self::BootstrapNodeOnly => None,
         }
     }
@@ -1167,6 +1247,8 @@ pub(crate) struct TestClusterConfig {
     pub transaction_max_open: usize,
     pub grpc_mode: InternalTransportMode,
     pub interconnect_certificate_profile: InterconnectCertificateProfile,
+    /// How the cluster's interconnect certificates reach the anchors in its CA file.
+    pub interconnect_credential_shape: InterconnectCredentialShape,
     /// The loopback family used by HTTP and WebSocket intake in this scenario.
     pub http_intake_ip: IpAddr,
     /// Whether the console's reserved port serves HTTP or HTTPS in this scenario.
@@ -1215,6 +1297,7 @@ impl Default for TestClusterConfig {
             transaction_max_open: 1024,
             grpc_mode: InternalTransportMode::Http,
             interconnect_certificate_profile: InterconnectCertificateProfile::default(),
+            interconnect_credential_shape: InterconnectCredentialShape::default(),
             http_intake_ip: HOST,
             web_console_mode: InternalTransportMode::Http,
             graceful_shutdown_drain: false,
@@ -1336,8 +1419,11 @@ impl Cluster {
         truncate_test_log_once()?;
         init_tracing_to_file(std::path::Path::new(TEST_LOG_FILE))?;
         let storage = tempdir()?;
-        let interconnect_ca =
-            InterconnectTestCa::new_in(storage.path(), config.interconnect_certificate_profile)?;
+        let interconnect_ca = InterconnectTestCa::new_shaped(
+            storage.path(),
+            config.interconnect_certificate_profile,
+            config.interconnect_credential_shape,
+        )?;
         let roots = Arc::new(ClusterRoots {
             storage,
             live: LiveClusterRegistration::start(scenario),
@@ -2131,6 +2217,19 @@ impl Cluster {
         Ok(())
     }
 
+    /// Overwrite the CA file every node reads with a root that issued none of their certificates,
+    /// as a copy mistake would, and give every node's reload time to judge the result. The
+    /// harness's authority, which probes issue from, stays the one that issued them.
+    pub(crate) async fn replace_interconnect_trust_with_unrelated_authority(
+        &mut self,
+    ) -> io::Result<()> {
+        let profile = InterconnectCertificateProfile::default();
+        let unrelated = InterconnectTestCa::unrelated_authority_pem(profile)?;
+        std::fs::write(&self.interconnect_ca.path, unrelated)?;
+        sleep(Duration::from_secs(3)).await;
+        Ok(())
+    }
+
     pub(crate) async fn open_silent_interconnect_handshake(
         &self,
         node_id: &str,
@@ -2146,6 +2245,25 @@ impl Cluster {
         target_node_id: &str,
         fault: InterconnectCredentialFault,
     ) -> io::Result<()> {
+        self.attempt_interconnect_probe(target_node_id, Some(fault))
+            .await
+    }
+
+    /// Dial `target_node_id` as a probe whose fresh certificate comes from the root that issued
+    /// the cluster's certificates, so it succeeds only while that node trusts this root.
+    pub(crate) async fn attempt_interconnect_with_valid_credentials(
+        &self,
+        target_node_id: &str,
+    ) -> io::Result<()> {
+        self.attempt_interconnect_probe(target_node_id, None).await
+    }
+
+    /// Dial `target_node_id` as a probe whose credentials carry `fault`, or none.
+    async fn attempt_interconnect_probe(
+        &self,
+        target_node_id: &str,
+        fault: Option<InterconnectCredentialFault>,
+    ) -> io::Result<()> {
         let target = self.nodes.get(target_node_id).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -2154,7 +2272,8 @@ impl Cluster {
         })?;
         let target_addr = target.spec.interconnect_listen_addr();
         let probe_directory = tempfile::tempdir_in(self.roots.storage.path())?;
-        let untrusted_authority = if let InterconnectCredentialFault::UntrustedClient = fault {
+        let untrusted_authority = if let Some(InterconnectCredentialFault::UntrustedClient) = fault
+        {
             Some(InterconnectTestCa::new(&probe_directory)?)
         } else {
             None
@@ -2163,12 +2282,12 @@ impl Cluster {
             .as_ref()
             .unwrap_or(&self.interconnect_ca);
         let certificate_cluster_id =
-            if let InterconnectCredentialFault::WrongClusterIdentity = fault {
+            if let Some(InterconnectCredentialFault::WrongClusterIdentity) = fault {
                 "another-cluster"
             } else {
                 TEST_CLUSTER_ID
             };
-        let validity = if let InterconnectCredentialFault::ExpiredCertificate = fault {
+        let validity = if let Some(InterconnectCredentialFault::ExpiredCertificate) = fault {
             TestCertificateValidity::Expired
         } else {
             TestCertificateValidity::Current
@@ -2180,8 +2299,18 @@ impl Cluster {
             validity,
             probe_directory.path(),
         )?;
+        // The probe trusts the root that issued the cluster's certificates, whatever the nodes'
+        // CA file holds now, so it can verify the node it dials. An untrusted probe also trusts
+        // the root that issued its own certificate: its transport binds only with credentials its
+        // own anchors issued, and only the node it dials may refuse them.
+        let mut anchors = self.interconnect_ca.root_pem();
+        if let Some(untrusted) = &untrusted_authority {
+            anchors.push_str(&untrusted.root_pem());
+        }
+        let anchors_path = probe_directory.path().join("probe-anchors.pem");
+        std::fs::write(&anchors_path, anchors)?;
         let tls = TlsConfigBundle::from_pem_files(
-            &self.interconnect_ca.path,
+            &anchors_path,
             certificate_path,
             key_path,
             TransportClock::system(),
@@ -2214,14 +2343,14 @@ impl Cluster {
         )
         .await
         .map_err(io::Error::other)?;
-        let server_name = if let InterconnectCredentialFault::MismatchedEndpoint = fault {
+        let server_name = if let Some(InterconnectCredentialFault::MismatchedEndpoint) = fault {
             "mismatched.invalid"
         } else {
             "localhost"
         };
         let peer_target = PeerTarget::new(target_addr, server_name);
         let attempt = async {
-            if let InterconnectCredentialFault::WrongNodeIdentity = fault {
+            if let Some(InterconnectCredentialFault::WrongNodeIdentity) = fault {
                 let addressed_node =
                     ClusterNodeName::parse("node-254").map_err(io::Error::other)?;
                 transport.register_outbound_target(addressed_node.clone(), peer_target.endpoint());
@@ -3216,6 +3345,16 @@ impl Cluster {
 
     pub(crate) async fn publish_rabbitmq(&self, queue: &str, payload: &str) -> io::Result<()> {
         publish_rabbitmq(&self.dependencies, queue, payload).await
+    }
+
+    /// Publishes `payloads` to `queue` in order over one connection, and returns once the broker
+    /// confirmed every one of them.
+    pub(crate) async fn publish_rabbitmq_confirmed(
+        &self,
+        queue: &str,
+        payloads: impl IntoIterator<Item = Vec<u8>>,
+    ) -> io::Result<()> {
+        publish_rabbitmq_confirmed(&self.dependencies, queue, payloads).await
     }
 
     pub(crate) async fn publish_redis(&self, channel: &str, payload: &str) -> io::Result<()> {
@@ -5316,9 +5455,11 @@ impl NodeHandle {
             && !db_path.join("consensus").exists()
             && settings.parameter_seeds.password_iterations.is_none()
         {
-            // The fixture explicitly seeds cheap credentials; product builds keep the definition's
-            // default. Returning nodes read the committed value rather than reseeding it.
-            settings.parameter_seeds.password_iterations = Some(1);
+            // The fixture explicitly seeds the cheapest credentials the module approves; product
+            // builds keep the definition's default. Returning nodes read the committed value
+            // rather than reseeding it.
+            settings.parameter_seeds.password_iterations =
+                Some(nervix_models::PasswordIterations::MINIMUM);
         }
         let grpc_transport = match self.config.grpc_mode {
             InternalTransportMode::Http => GrpcTransport::Http,
@@ -7011,6 +7152,50 @@ async fn publish_rabbitmq(
         .await
         .map_err(io::Error::other)?;
     sleep(POLL_INTERVAL).await;
+    Ok(())
+}
+
+async fn publish_rabbitmq_confirmed(
+    dependencies: &DependencyEndpoints,
+    queue: &str,
+    payloads: impl IntoIterator<Item = Vec<u8>>,
+) -> io::Result<()> {
+    let connection = Connection::connect(
+        dependencies.get(RABBITMQ_ADDR)?,
+        ConnectionProperties::default(),
+    )
+    .await
+    .map_err(io::Error::other)?;
+    let channel = connection
+        .create_channel()
+        .await
+        .map_err(io::Error::other)?;
+    declare_rabbitmq_queue(&channel, queue).await?;
+    channel
+        .confirm_select(ConfirmSelectOptions::default())
+        .await
+        .map_err(io::Error::other)?;
+    for payload in payloads {
+        nervix_primitives::task::consume_budget().await;
+        channel
+            .basic_publish(
+                "".into(),
+                queue.into(),
+                BasicPublishOptions::default(),
+                &payload,
+                BasicProperties::default(),
+            )
+            .await
+            .map_err(io::Error::other)?;
+    }
+    channel
+        .wait_for_confirms()
+        .await
+        .map_err(io::Error::other)?;
+    connection
+        .close(0, "published".into())
+        .await
+        .map_err(io::Error::other)?;
     Ok(())
 }
 

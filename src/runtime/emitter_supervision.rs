@@ -1173,7 +1173,7 @@ mod tests {
         drop(command_rx);
         let (stop_signal, _) = watch::channel(None);
         let client_stop = nervix_connector::ClientReceiveStop::default();
-        client_stop.stop(nervix_connector::ClientReceiveLimitExceeded {
+        client_stop.stop(nervix_connector::ClientReceiveLimitExceeded::Frame {
             required: 2048,
             maximum: 1024,
         });

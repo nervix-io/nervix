@@ -163,7 +163,8 @@ mod tests {
     use super::ApplicationHold;
     use crate::{
         ConsensusCommand, FjallStore, LicensingEnvironment, LicensingWrite, LogIdOf,
-        RaftOperationSettings, StorageFault, TypeConfig, lease_refusal::NamedWrite,
+        RaftOperationSettings, RaftRetentionSettings, StorageFault, TypeConfig,
+        lease_refusal::NamedWrite,
     };
 
     /// How long the test waits for the application to reach the held entry, or to end.
@@ -206,6 +207,7 @@ mod tests {
             StorageFault::default(),
             hold.clone(),
             RaftOperationSettings::default(),
+            RaftRetentionSettings::default(),
             LicensingEnvironment::default(),
         )
         .await?;

@@ -1410,6 +1410,7 @@ async fn requests_without_a_reserved_kind_wait_for_their_peers_streams_instead_o
 
 mod duplex;
 
+mod local_credentials;
 mod progress;
 mod tls_policy;
 

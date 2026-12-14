@@ -342,7 +342,12 @@ impl SessionServiceImpl {
             .await;
         let Some(state) = inner
             .runtime_admission
-            .runtime_state(consensus, &inner.drain_support_shutdown)
+            .runtime_state(
+                consensus,
+                &inner.cluster,
+                &inner.interconnect,
+                &inner.drain_support_shutdown,
+            )
             .await
         else {
             return Ok(Installation::ShuttingDown);
@@ -468,6 +473,10 @@ impl SessionServiceImpl {
             .change_context(crate::runtime::RuntimeError::StartIngestors {
                 revision: state.revision,
             })?;
+        inner
+            .runtime
+            .retire_previous_parametrizer_partitions(None)
+            .await;
         debug!(
             %local_node_id,
             revision = state.revision,

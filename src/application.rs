@@ -143,6 +143,7 @@ mod authentication;
 mod automatic_schedule;
 mod background_task;
 mod backup;
+mod branch_ownership;
 mod cli;
 #[cfg(not(feature = "turmoil"))]
 mod cli_completions;
@@ -539,8 +540,14 @@ impl Application {
             .await
             .change_context(AppError::LoadInterconnectTls)?;
         let interconnect_tls_fingerprint = interconnect_tls_material.fingerprint();
+        let interconnect_identity = TransportIdentity {
+            cluster_id: cluster_id.clone(),
+            node_id: node_id.clone(),
+            advertised_host: interconnect_advertise_addr.host().to_string(),
+            join_terms: settings.join_terms(),
+        };
         let interconnect_tls = interconnect_tls_material
-            .tls_bundle()
+            .tls_bundle(&interconnect_identity)
             .change_context(AppError::LoadInterconnectTls)?;
         if let Some(tracing) = tracing {
             tracing.install_dns(&dns);
@@ -669,12 +676,7 @@ impl Application {
 
         let interconnect_result = Transport::bind(
             interconnect_listen_addr,
-            TransportIdentity {
-                cluster_id: cluster_id.clone(),
-                node_id: node_id.clone(),
-                advertised_host: interconnect_advertise_addr.host().to_string(),
-                join_terms: settings.join_terms(),
-            },
+            interconnect_identity.clone(),
             interconnect_tls,
             nervix_interconnect::TransportOptions {
                 accept_retry_delay: settings.listeners.accept_retry_delay,
@@ -991,6 +993,7 @@ impl Application {
             reload_interconnect_tls(
                 interconnect_tls_transport,
                 interconnect_tls_cluster,
+                interconnect_identity,
                 interconnect_tls_paths,
                 interconnect_tls_fingerprint,
                 interconnect_tls_shutdown,
@@ -1700,7 +1703,6 @@ impl Application {
             NodeLossJudge {
                 proposer: consensus.proposer(),
                 cluster: cluster.clone(),
-                cadence: health_interval,
                 shutdown: shutdown.clone(),
             }
             .spawn(),
@@ -1716,7 +1718,6 @@ impl Application {
                 consensus: consensus.observer(),
                 local_node_id: node_id,
                 awaiting_initial_bootstrap_peer: has_bootstrap_candidates,
-                startup_delay,
                 cadence: health_interval,
                 shutdown: shutdown_coordinator.runtime_support_token(),
                 fault_injection: fault_injection.clone(),
@@ -1752,7 +1753,7 @@ impl Application {
                 schedule_shutdown,
                 schedule_service.inner.runtime_admission.retry_interval(),
             )
-            .run(None, |mut announced_parameters| {
+            .run(Some((&consensus_for_schedule, &cluster_for_schedule)), None, |mut announced_parameters| {
                 let events = &parameter_events;
                 let cluster = &cluster_for_schedule;
                 let consensus = &consensus_for_schedule;
@@ -2010,6 +2011,7 @@ impl Application {
         service.register_mqtt_session_retirement_service(shutdown.clone())?;
         service.register_wasm_state_recovery_interconnect_handler()?;
         service.register_partition_transition_handler()?;
+        service.register_branch_ownership_handler()?;
         service.register_stopping_node_drain_handler()?;
         service.register_wasm_state_recovery_coordinator(shutdown.clone());
         service.register_partition_transition_retirement(shutdown.clone());

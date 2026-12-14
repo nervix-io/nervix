@@ -16,6 +16,7 @@ sources = [
 ]
 
 [[operation]]
+assumptions = ["password-verifier"]
 id = "password-login"
 outcome = "approved"
 owner = "Nervix password authentication"
@@ -26,19 +27,29 @@ parameters = [
   "iterations",
   "equal_work_parameters",
 ]
-qualification_blocker = "Written coverage is required for the exact verifier and its use for Nervix sign-in. See https://app.clickup.com/t/86bd9khk8."
-reason = "A login must verify a password without revealing whether an account exists."
-scope = "Credential creation, successful and failed login, and the equal-work path for an account that cannot authenticate."
+reason = "A login must verify a password without revealing whether an account exists. NIST SP 800-63B-4 section 3.1.1.2 is the written basis for PBKDF2 at a verifier; see the Service Coverage For Sign-In section of docs/src/cryptography.md."
+scope = "Credential creation for CREATE USER and the default user, successful and failed login, and the equal-work dummy verification and padding, each within the module's approved PBKDF2 bounds."
 service = "Key derivation with PBKDF"
-sources = ["src/application/authentication.rs", "crates/crypto/src/password.rs"]
+sources = [
+  "src/application/authentication.rs",
+  "src/application/command_execution.rs",
+  "crates/crypto/src/password.rs",
+  "crates/models/src/password_credential.rs",
+]
 
 [[operation]]
 id = "password-unsupported-profile"
 outcome = "refused"
 owner = "Nervix password authentication"
-reason = "The selected module must accept the parameters of both the real and equal-work paths."
-scope = "Credential input outside the approved password profile, including a previously stored credential checked at login."
-sources = ["src/application/authentication.rs", "crates/crypto/src/password.rs"]
+reason = "Every refusal comes before any password calculation, so the module never receives parameters it does not approve."
+scope = "A password outside the password profile at user creation, at the default user's bootstrap and at sign-in; an iteration count below the module's minimum in ALTER CLUSTER, the bootstrap seed and a stored or restored credential."
+sources = [
+  "src/application/authentication.rs",
+  "src/application/cli/node.rs",
+  "crates/crypto/src/password.rs",
+  "crates/models/src/password_credential.rs",
+  "crates/models/src/cluster_parameters/limits.rs",
+]
 
 [[operation]]
 id = "peer-authentication"

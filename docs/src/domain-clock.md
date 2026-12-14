@@ -891,11 +891,13 @@ request deliberately skips them, and a skip supplies no evidence of its mode.
 [Property Testing And Fuzzing](./property-testing-and-fuzzing.md#commands-and-enforcement) owns
 that policy.
 
-Clock-progress retry cadence is a local control-plane capability, 200ms by default. A leader
-whose proposal to reassign a clock authority Raft refused, for example because it could not yet
-confirm its lease, proposes it again after its own local control-plane capability,
-`--control-plane-domain-clock-authority-retry-interval`, also 200ms by default. A refusal changes
-nothing the reconciliation observes, so this cadence alone brings the next attempt; any topology,
-domain or cluster change brings one sooner. The Raft heartbeat does not set it.
-These waits retain their existing cancellation, authority-fencing and progress-ordering owners;
-a cadence changes no logical deadline, attachment identity or delivery guarantee.
+Clock-progress delivery has a local retry cadence of 200ms by default. Moving a clock
+authority follows cluster events. If the leader has lost contact with too many voters to
+record a move, it waits for enough voters to answer again. If the consensus log is full, it
+waits for the store to reclaim room. A domain change in progress can also hold the clock
+move until it releases the domain. Each wake starts a fresh check of the committed clock
+and the nodes that can run it.
+
+The committed clock mapping and authority revision fence progress. Delivery follows the
+attachment identity and logical tick order, and ends on cancellation. See the events
+that let a refused write proceed. [Waiting to write](./consensus-storage-and-replication.md#waiting-to-write)
