@@ -334,11 +334,18 @@ path = "src/application/shutdown.rs"
 reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
 
 [[permission]]
-bound = "Two supervisors per server process, parked between signals or deadline changes, plus at most one forced-exit watchdog after the single exit claim. Their lifetime ends with the process; the watchdog waits only the forced-exit report budget. Tests create fixed participants, join ordinary participants, and end detached supervisors with their model execution."
+bound = "One report watchdog for the single forced exit of a server process, waiting only the forced-exit report budget and ending with the process. Tests join each thread a forced exit stops, and a watchdog a test starts ends that test's unwinding process when its budget passes."
 items = ["thread::spawn", "thread::spawn_detached"]
-owner = "The process termination-signal and shutdown-deadline supervisors, forced-exit watchdog, and their unit and Shuttle tests."
+owner = "The process's forced exit and its unit tests."
+path = "src/application/process_exit.rs"
+reason = "A forced exit must end the process when runtime workers, the bounded executor or standard output cannot progress; tests use the same owner."
+
+[[permission]]
+bound = "One supervisor per server process, parked between signals, whose lifetime ends with the process."
+items = ["thread::spawn_detached"]
+owner = "The process termination-signal supervisor."
 path = "src/application/termination_signals.rs"
-reason = "Signal delivery and forced exit must remain available when runtime workers or the bounded executor cannot progress; tests use the same supervision owner."
+reason = "Signal delivery must remain available when runtime workers or the bounded executor cannot progress, since a repeated signal is how an operator ends a shutdown that stopped making progress."
 
 [[permission]]
 bound = "Each test or model creates its fixed finite participants for one case and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."
