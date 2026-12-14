@@ -304,7 +304,6 @@ impl KafkaGroupCommit {
 /// inspectors, and in domain-offset mode the domain-owned offsets its host keeps for it.
 #[derive(Clone)]
 pub struct KafkaTopicIngestorPlan {
-    pub settings: super::KafkaTopicIngestorSettings,
     pub config: Vec<ClientConfigEntry>,
     pub topic: KafkaTopicName,
     pub offset_mode: KafkaTopicIngestorOffsetMode,
@@ -379,6 +378,11 @@ pub enum KafkaTopicIngestorError {
     InspectPartitions,
     #[error("{connector} returned no metadata for topic '{topic}'", connector = ConnectorKind::Kafka)]
     MissingMetadata { topic: String },
+    /// Kafka gives every topic at least one partition and answers a topic it is creating, or does
+    /// not know, with an error code; a topic listed with none is an answer the resume retries on
+    /// the ingestor's declared cadence.
+    #[error("{connector} listed no partition of topic '{topic}'", connector = ConnectorKind::Kafka)]
+    NoPartitions { topic: String },
     /// Nervix provisions nothing in Kafka, so a consumer reports a topic the broker does not have
     /// rather than letting the broker create it.
     #[error("{connector} topic '{topic}' does not exist", connector = ConnectorKind::Kafka)]
@@ -678,7 +682,6 @@ enum InstanceOffsetMode {
 }
 
 pub struct KafkaTopicIngestor {
-    settings: super::KafkaTopicIngestorSettings,
     control: KafkaControl,
     /// Shared with the driver jobs the ingestor admits. A commit in flight keeps the consumer open
     /// until librdkafka answers it, and whichever holder lets it go last retires it.
@@ -718,7 +721,6 @@ impl IngestorConnector for KafkaTopicIngestor {
     ) -> impl Future<Output = IngestorResult<Self>> + Send {
         async move {
             let KafkaTopicIngestorPlan {
-                settings,
                 config: entries,
                 topic,
                 offset_mode,
@@ -763,7 +765,6 @@ impl IngestorConnector for KafkaTopicIngestor {
                 Ok(Self {
                     control,
                     consumer,
-                    settings,
                     topic,
                     offset_mode,
                     // librdkafka keeps retrying a commit it could not send for as long as the group has no
@@ -856,12 +857,20 @@ impl IngestorConnector for KafkaTopicIngestor {
                 return Ok(IngestorResume::Ready);
             }
         };
-        let ready = self.initialize_domain_offsets(&offsets).await?;
-        if ready {
+        // Registered before the assignment is read, so an assignment the node installs between the
+        // read and the host's wait still ends the wait.
+        let assignment_change = nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "a resume registers once for the next change of its assignment, before it reads the \
+             assignment; the host retains the registration it answers while the resume waits",
+            offsets.assignment_change()
+        );
+        let assigned = self.initialize_domain_offsets(&offsets).await?;
+        if assigned {
             Ok(IngestorResume::Ready)
         } else {
             Ok(IngestorResume::Waiting {
-                retry_after: self.settings.assignment_retry(),
+                until: assignment_change,
             })
         }
     }
@@ -1283,6 +1292,8 @@ impl KafkaTopicIngestor {
         Ok(())
     }
 
+    /// Places this instance's partitions at the positions its domain keeps, and answers whether the
+    /// cluster has committed the partitions it reads. Until it has, the instance reads none.
     async fn initialize_domain_offsets(&mut self, host: &DomainOffsets) -> IngestorResult<bool> {
         let mut accepted_start = None;
         loop {
@@ -1291,7 +1302,11 @@ impl KafkaTopicIngestor {
             let partitions = self
                 .control
                 .run(&self.consumer, move |consumer, budget| {
-                    topic_partitions(consumer, &topic, budget)
+                    let partitions = topic_partitions(consumer, &topic, budget)?;
+                    if partitions.is_empty() {
+                        return Err(Report::new(KafkaTopicIngestorError::NoPartitions { topic }));
+                    }
+                    Ok(partitions)
                 })
                 .await
                 .map_err(|failure| {
@@ -1328,14 +1343,15 @@ impl KafkaTopicIngestor {
             let instance_index = self.instance_index;
             let mut assignment = std::mem::take(&mut self.assignment);
             struct InitializedOffsets {
-                ready: bool,
+                /// Whether the cluster has committed the partitions this instance reads.
+                assigned: bool,
                 assignment: KafkaConsumerAssignment,
                 record: DomainOffsetRecord,
             }
             let initialized = self
                 .control
                 .run(&self.consumer, move |consumer, budget| {
-                    let ready = initialization.assignment.is_some() && !partitions.is_empty();
+                    let assigned = initialization.assignment.is_some();
                     let scheduled = ScheduledPartitions {
                         topic: &topic,
                         partitions: &partitions,
@@ -1354,7 +1370,7 @@ impl KafkaTopicIngestor {
                         budget,
                     )?;
                     Ok(InitializedOffsets {
-                        ready,
+                        assigned,
                         assignment,
                         record: start.into_record(&topic, generation),
                     })
@@ -1384,7 +1400,7 @@ impl KafkaTopicIngestor {
                 continue;
             }
             self.observed_generation = Some(generation);
-            return Ok(initialized.ready);
+            return Ok(initialized.assigned);
         }
     }
 }
@@ -2623,6 +2639,14 @@ mod control_tests;
 )]
 #[path = "ingestor_rejection_tests.rs"]
 mod rejection_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "ingestor_assignment_tests.rs"]
+mod assignment_tests;
 
 #[cfg(test)]
 #[cfg_attr(

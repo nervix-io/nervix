@@ -81,7 +81,9 @@ mod settings;
 use membership::LiveMembers;
 pub(crate) use membership::MembershipChange;
 use peer_health_watcher::PeerHealthStateWatcher;
-pub use prerequisites::{ClockSkew, PrerequisitesView, register_clock_probe_handler};
+pub use prerequisites::{
+    ClockProbeError, ClockSkew, PrerequisitesView, register_clock_probe_handler,
+};
 use run_probes::PresentRunsWatcher;
 pub(crate) use run_probes::RunEvidence;
 pub use settings::{

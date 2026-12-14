@@ -1,11 +1,15 @@
-//! A pause, or a rebind of its domain offsets, meeting a composed unit under Shuttle.
+//! A pause, a rebind of its domain offsets, or the installation of its partitions, meeting a
+//! composed unit under Shuttle.
 //!
 //! Layer: test harness.
 //! - **Owns.** The invariant that a unit the composition path composed takes in what its connector
 //!   read around a pause as its entity declares, however the pause's engagement and release
-//!   interleave with the read, the dispatch and the replay. And the invariant that a unit that keeps
+//!   interleave with the read, the dispatch and the replay. The invariant that a unit that keeps
 //!   its positions in its domain commits each record it acknowledges, however the rebinds that keep
-//!   it running interleave with its commits.
+//!   it running interleave with its commits. And the invariant that a unit waiting for the
+//!   partitions its domain commits is told of the installation that commits them, however that
+//!   installation interleaves with its registration and its read, and that a burst of
+//!   installations costs it one more read.
 //! - **Depends on.** The production composition path, broker loop, ingestor host, quiesce control,
 //!   domain-offset provider and replicated offset state, the composing-node fixture, the scripted
 //!   connectors and Shuttle.
@@ -382,4 +386,108 @@ fn shuttle_a_pause_dispatches_what_a_composed_unit_of_a_suspending_entity_read()
         }
     }
     explore::<FakeKafkaTopic>(&pauses);
+}
+
+/// The partitions the cluster commits for the fixture's ingestor: two, at the first epoch.
+fn two_committed_partitions() -> nervix_models::PartitionTopology {
+    let mut topology = nervix_models::PartitionTopology::default();
+    topology.sources.insert(
+        named("source"),
+        nervix_models::SourcePartitionObservation {
+            configuration: nervix_models::PartitionSourceFingerprint::from_digest([1; 32]),
+            partitions: Some(nervix_models::ExternalPartitionSet::Partitioned(
+                std::num::NonZeroU32::new(2).assured("two is positive"),
+            )),
+            epoch: 1,
+        },
+    );
+    topology
+}
+
+/// A unit that registers for the next change of its partitions, reads them, and waits on the
+/// registration while the cluster has committed none, as a Kafka unit that keeps its positions in
+/// its domain does, while the node installs a burst of revisions: two that commit nothing for the
+/// unit, then two that commit its partitions.
+fn an_installation_meets_a_unit_waiting_for_its_partitions() {
+    shuttle::future::block_on(async move {
+        let node = ComposingNode::resolving().await;
+        let originator = node
+            .offsets()
+            .bind(LOCAL_NODE, "node-2")
+            .assured("the node originates the offsets it is bound as the primary of");
+        let plan = FakeStartPlan::<FakeKafkaTopic, BrokerLoop>::opening(FakeIngestor::empty(
+            Arc::new(Mutex::new(IngestorObservations::default())),
+        ))
+        .committing_through(originator);
+        let start = node.compose(plan).await;
+        let offsets = start
+            .connector_host
+            .handle()
+            .domain_offsets()
+            .assured("the unit's plan keeps its positions in its domain");
+        let installing = nervix_primitives::task::spawn({
+            let runtime = node.runtime.clone();
+            let domain = node.domain.clone();
+            async move {
+                for topology in [
+                    nervix_models::PartitionTopology::default(),
+                    nervix_models::PartitionTopology::default(),
+                    two_committed_partitions(),
+                    two_committed_partitions(),
+                ] {
+                    nervix_primitives::task::yield_now().await;
+                    install_test_domain_revision(
+                        &runtime,
+                        &domain,
+                        test_topology_revision(&domain, topology),
+                        DomainRoutingSnapshot::default(),
+                    );
+                }
+            }
+        });
+
+        // A wait the installations do not end leaves no task able to run, which Shuttle reports.
+        let mut reads = 0_usize;
+        let assignment = loop {
+            let registration = offsets.assignment_change();
+            let read = offsets
+                .initialization(&[0, 1])
+                .await
+                .assured("a domain that resumes reads what it recorded");
+            reads += 1;
+            if let Some(assignment) = read.assignment {
+                break assignment;
+            }
+            registration.arrived().await;
+        };
+        installing.await.assured(JOIN);
+
+        // The revisions that commit nothing for the unit end no wait, and the two that commit its
+        // partitions end one: the unit reads once more at most, however the burst meets it.
+        assert!(reads <= 2, "the burst cost the unit {reads} reads");
+
+        assert_eq!(
+            assignment,
+            nervix_models::ExternalPartitionAssignment {
+                partitions: nervix_models::ExternalPartitionSet::Partitioned(
+                    std::num::NonZeroU32::new(2).assured("two is positive"),
+                ),
+                readers: std::num::NonZeroU64::MIN,
+                epoch: 1,
+            }
+        );
+    });
+}
+
+/// A unit waiting for the partitions its domain commits learns of the installation that commits
+/// them, whether that installation lands before its registration, between its registration and its
+/// read, or after its read, and a burst of installations costs it one more read at most.
+#[test]
+fn shuttle_a_unit_waiting_for_its_partitions_is_told_of_the_installation_that_commits_them() {
+    check_random(an_installation_meets_a_unit_waiting_for_its_partitions, 100);
+    check_pct(
+        an_installation_meets_a_unit_waiting_for_its_partitions,
+        100,
+        3,
+    );
 }

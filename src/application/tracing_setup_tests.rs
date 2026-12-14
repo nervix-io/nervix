@@ -17,7 +17,11 @@ use nervix_primitives::{
     time::{Instant, timeout},
 };
 use nervix_test_environment::dns_authority::{DnsAnswer, DnsAuthority};
-use opentelemetry_sdk::{error::OTelSdkError, trace::SpanExporter as _};
+use opentelemetry::trace::{Tracer as _, TracerProvider as _};
+use opentelemetry_sdk::{
+    error::{OTelSdkError, OTelSdkResult},
+    trace::{BatchSpanProcessor, SdkTracerProvider, SpanData, SpanExporter},
+};
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt as _;
 use tower_service::Service as _;
@@ -107,6 +111,7 @@ async fn node_trace_resolution_waits_for_startup_and_retains_the_lookup_failure(
         traces: Some(TraceExportGuard {
             tracer_provider: opentelemetry_sdk::trace::SdkTracerProvider::builder().build(),
             dns: publisher,
+            export_timeout: TEST_WAIT,
         }),
     };
     guard.install_dns(&fixture.resolver);
@@ -129,6 +134,7 @@ async fn startup_wait_retains_early_exports_and_closes_if_startup_ends() {
         traces: Some(TraceExportGuard {
             tracer_provider: opentelemetry_sdk::trace::SdkTracerProvider::builder().build(),
             dns: publisher,
+            export_timeout: TEST_WAIT,
         }),
     };
     let mut connector = NodeTraceConnector {
@@ -231,6 +237,53 @@ async fn a_shut_down_exporter_refuses_further_exports_and_a_second_shutdown() {
         trace.exporter.shutdown(),
         Err(OTelSdkError::AlreadyShutdown)
     ));
+}
+
+/// A collector that takes no span: every export it is given waits forever.
+#[derive(Debug)]
+struct SilentCollector;
+
+impl SpanExporter for SilentCollector {
+    async fn export(&self, _batch: Vec<SpanData>) -> OTelSdkResult {
+        std::future::pending().await
+    }
+}
+
+/// The telemetry SDK's own shutdown bound, which a flush given a bound of its own never waits for.
+const SDK_SHUTDOWN_BOUND: Duration = Duration::from_secs(5);
+
+/// The bound the flush under test is given, well inside the SDK's own.
+const FLUSH_BOUND: Duration = Duration::from_millis(100);
+
+#[test]
+fn a_flush_its_collector_never_answers_ends_once_its_bound_passes() {
+    let tracer_provider = SdkTracerProvider::builder()
+        .with_span_processor(BatchSpanProcessor::builder(SilentCollector).build())
+        .build();
+    tracer_provider.tracer("flush").in_span("queued", |_| {});
+    let (dns, _) = watch::channel(None);
+    let traces = TraceExportGuard {
+        tracer_provider,
+        dns,
+        export_timeout: TEST_WAIT,
+    };
+    let started = Instant::now();
+
+    let flushed = traces.shut_down_within(FLUSH_BOUND);
+
+    let waited = started.elapsed();
+    assert!(
+        flushed.is_err(),
+        "a flush its collector never answers cannot succeed, got {flushed:?}"
+    );
+    assert!(
+        waited >= FLUSH_BOUND,
+        "the flush waited {waited:?}, less than its bound"
+    );
+    assert!(
+        waited < SDK_SHUTDOWN_BOUND,
+        "the flush waited {waited:?}, as long as the SDK's own bound"
+    );
 }
 
 #[test]

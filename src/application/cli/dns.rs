@@ -18,19 +18,19 @@ use crate::application::cli_values::HumanDuration;
 #[derive(clap::Args, Debug, Clone, PartialEq)]
 #[command(next_help_heading = "DNS")]
 pub struct DnsArgs {
-    #[arg(long = nervix_dns::CacheEntries::NAME, env = "NERVIX_DNS_CACHE_ENTRIES", help = super::settings::capability_help::<nervix_dns::CacheEntries>("Cache entries", nervix_dns::CacheEntries::default_value(&())))]
+    #[arg(value_name = super::value_kind::COUNT, long = nervix_dns::CacheEntries::NAME, env = "NERVIX_DNS_CACHE_ENTRIES", help = super::settings::capability_help::<nervix_dns::CacheEntries>("Cache entries", nervix_dns::CacheEntries::default_value(&())))]
     pub cache_entries: Option<u64>,
-    #[arg(long = nervix_dns::PositiveMaxTtl::NAME, env = "NERVIX_DNS_POSITIVE_MAX_TTL", help = super::settings::capability_help::<nervix_dns::PositiveMaxTtl>("Positive max ttl", HumanDuration(nervix_dns::PositiveMaxTtl::default_value(&()))))]
+    #[arg(value_name = super::value_kind::DURATION, long = nervix_dns::PositiveMaxTtl::NAME, env = "NERVIX_DNS_POSITIVE_MAX_TTL", help = super::settings::capability_help::<nervix_dns::PositiveMaxTtl>("Positive max ttl", HumanDuration(nervix_dns::PositiveMaxTtl::default_value(&()))))]
     pub positive_max_ttl: Option<HumanDuration>,
-    #[arg(long = nervix_dns::NegativeMaxTtl::NAME, env = "NERVIX_DNS_NEGATIVE_MAX_TTL", help = super::settings::capability_help::<nervix_dns::NegativeMaxTtl>("Negative max ttl", HumanDuration(nervix_dns::NegativeMaxTtl::default_value(&()))))]
+    #[arg(value_name = super::value_kind::DURATION, long = nervix_dns::NegativeMaxTtl::NAME, env = "NERVIX_DNS_NEGATIVE_MAX_TTL", help = super::settings::capability_help::<nervix_dns::NegativeMaxTtl>("Negative max ttl", HumanDuration(nervix_dns::NegativeMaxTtl::default_value(&()))))]
     pub negative_max_ttl: Option<HumanDuration>,
-    #[arg(long = nervix_dns::HookLookupBudget::NAME, env = "NERVIX_DNS_HOOK_LOOKUP_BUDGET", help = super::settings::capability_help::<nervix_dns::HookLookupBudget>("Hook lookup budget", HumanDuration(nervix_dns::HookLookupBudget::default_value(&()))))]
+    #[arg(value_name = super::value_kind::DURATION, long = nervix_dns::HookLookupBudget::NAME, env = "NERVIX_DNS_HOOK_LOOKUP_BUDGET", help = super::settings::capability_help::<nervix_dns::HookLookupBudget>("Hook lookup budget", HumanDuration(nervix_dns::HookLookupBudget::default_value(&()))))]
     pub hook_lookup_budget: Option<HumanDuration>,
-    #[arg(long = nervix_dns::AddressFamilyPolicy::NAME, env = "NERVIX_DNS_ADDRESS_FAMILY_POLICY", help = super::settings::capability_help::<nervix_dns::AddressFamilyPolicy>("Address family policy", nervix_dns::AddressFamilyPolicy::default_value(&())))]
+    #[arg(value_name = super::value_kind::MODE, long = nervix_dns::AddressFamilyPolicy::NAME, env = "NERVIX_DNS_ADDRESS_FAMILY_POLICY", help = super::settings::capability_help::<nervix_dns::AddressFamilyPolicy>("Address family policy", nervix_dns::AddressFamilyPolicy::default_value(&())))]
     pub address_family_policy: Option<nervix_dns::AddressFamilies>,
-    #[arg(long = nervix_dns::TrustNegativeAnswers::NAME, env = "NERVIX_DNS_TRUST_NEGATIVE_ANSWERS", help = super::settings::capability_help::<nervix_dns::TrustNegativeAnswers>("Trust negative answers", nervix_dns::TrustNegativeAnswers::default_value(&())))]
+    #[arg(value_name = super::value_kind::BOOL, long = nervix_dns::TrustNegativeAnswers::NAME, env = "NERVIX_DNS_TRUST_NEGATIVE_ANSWERS", help = super::settings::capability_help::<nervix_dns::TrustNegativeAnswers>("Trust negative answers", nervix_dns::TrustNegativeAnswers::default_value(&())))]
     pub trust_negative_answers: Option<bool>,
-    #[arg(long = nervix_dns::ConcurrentLookups::NAME, env = "NERVIX_DNS_CONCURRENT_LOOKUPS", help = super::settings::capability_help::<nervix_dns::ConcurrentLookups>("Concurrent lookups", nervix_dns::ConcurrentLookups::default_value(&())))]
+    #[arg(value_name = super::value_kind::COUNT, long = nervix_dns::ConcurrentLookups::NAME, env = "NERVIX_DNS_CONCURRENT_LOOKUPS", help = super::settings::capability_help::<nervix_dns::ConcurrentLookups>("Concurrent lookups", nervix_dns::ConcurrentLookups::default_value(&())))]
     pub concurrent_lookups: Option<usize>,
 }
 impl DnsArgs {

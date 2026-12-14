@@ -13,7 +13,8 @@
 //! Only the moves have a deadline. The save waits only for work already in motion, which ends on
 //! its own, and every task terminal teardown stops is given its own grace. A save or a teardown
 //! that hangs is ended by the platform's supervisor, not by the node. The coordinator records the
-//! step terminal teardown is on, so a teardown that lasts longer than it should names that step.
+//! step terminal teardown is on, so a teardown that lasts longer than it should names that step, and
+//! the moment the teardown finished, from which the process's exit is bounded.
 
 #![cfg_attr(
     nervix_lint,
@@ -243,6 +244,8 @@ enum CoordinatorState {
         request: ShutdownRequest,
         outcome: ShutdownOutcome,
         deadline: ShutdownDeadline,
+        /// When terminal teardown finished.
+        finished_at: Instant,
     },
 }
 
@@ -286,6 +289,17 @@ impl CoordinatorState {
             Self::Moving { deadline, .. }
             | Self::TerminalTeardown { deadline, .. }
             | Self::Finished { deadline, .. } => Some(deadline),
+        }
+    }
+
+    fn teardown_finished_at(self) -> Option<Instant> {
+        match self {
+            Self::Finished { finished_at, .. } => Some(finished_at),
+            Self::Serving
+            | Self::StopRequested { .. }
+            | Self::Saving { .. }
+            | Self::Moving { .. }
+            | Self::TerminalTeardown { .. } => None,
         }
     }
 
@@ -417,9 +431,15 @@ impl ShutdownCoordinator {
         self.inner.state.borrow().moves_deadline()
     }
 
-    /// The time each listener or background task has to stop cooperatively.
+    /// The time each listener or background task has to stop cooperatively, and the process has to
+    /// exit once terminal teardown has finished.
     pub(in crate::application) fn task_grace_period(&self) -> Duration {
         self.inner.task_grace_period
+    }
+
+    /// When terminal teardown finished, once it has.
+    pub fn teardown_finished_at(&self) -> Option<Instant> {
+        self.inner.state.borrow().teardown_finished_at()
     }
 
     /// Waits for the first stop request.
@@ -625,6 +645,7 @@ impl ShutdownCoordinator {
                     terminal_teardown,
                 },
                 deadline,
+                finished_at: Instant::now(),
             };
             true
         });
@@ -682,6 +703,23 @@ mod tests {
         nervix_primitives::time::advance(Duration::from_secs(30)).await;
         assert_eq!(deadline.remaining(), Duration::ZERO);
         assert!(deadline.has_passed());
+    }
+
+    #[nervix_primitives::test(start_paused = true)]
+    async fn the_coordinator_records_when_terminal_teardown_finished() {
+        let coordinator = coordinator_with_timeout(Duration::from_secs(30));
+        coordinator.request_stop();
+        coordinator.stop_admission();
+        coordinator.begin_save(ShutdownPhaseOutcome::Completed);
+        coordinator.begin_moves(ShutdownPhaseOutcome::Completed);
+        coordinator.begin_terminal_teardown(ShutdownMoveOutcome::NowhereToMove);
+        assert_eq!(coordinator.teardown_finished_at(), None);
+
+        nervix_primitives::time::advance(Duration::from_secs(5)).await;
+        let finishing = Instant::now();
+        coordinator.finish(ShutdownPhaseOutcome::Completed);
+
+        assert_eq!(coordinator.teardown_finished_at(), Some(finishing));
     }
 
     #[test]
