@@ -236,6 +236,7 @@ Feature: ZeroMQ emission
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'true',
+        'max_connections' = '16',
         'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
@@ -278,6 +279,7 @@ Feature: ZeroMQ emission
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
         'addr' = 'ipc:///nonexistent-{{test_id}}/push.sock',
         'bind' = 'true',
+        'max_connections' = '16',
         'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
@@ -402,6 +404,52 @@ Feature: ZeroMQ emission
       """
       {"user_id":43}
       """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # A listening ZeroMQ emitter's socket holds at most its client's max_connections connections.
+  # One more is closed before the node sends it anything, and the peer it holds keeps receiving.
+  Scenario Outline: A listening ZeroMQ emitter closes a connection beyond max_connections and keeps sending to the peer it holds
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE VHOST edge zeromq-limit-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
+      CREATE HTTP ENDPOINT INGESTOR http_notifications
+        FROM notifications_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE ZEROMQ CLIENT zeromq_main CONFIG {
+        'addr' = '{{zeromq_emit_addr}}',
+        'bind' = 'true',
+        'max_connections' = '1',
+        'max_message_size' = '16777216'
+      };
+      CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
+        TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 1s MAX 2s
+        ENCODE USING notification_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And a ZeroMQ PULL peer connects to the emission endpoint
+    Then a ZeroMQ peer connecting to the emission endpoint is closed before the node sends anything within "10s"
+    When http payload is posted to host "zeromq-limit-{{test_id}}.example.com" path "/notifications"
+      """
+      {"user_id":42}
+      """
+    Then the ZeroMQ PULL peer on the emission endpoint receives a payload containing '"user_id":42' within "30s"
 
     Examples:
       | cluster_size |

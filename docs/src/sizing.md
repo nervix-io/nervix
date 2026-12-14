@@ -286,7 +286,6 @@ node-unavailability-timeout (1s) must exceed node 'node-1' control-plane-health-
 | `DOMAIN_DRAIN_TIMEOUT` | `30s` | Within every admitted node's shutdown timeout | How long a domain drain waits for the domain's admitted work |
 | `ENTITY_GATE_DEADLINE` | `30s` | Within every admitted node's shutdown timeout | How long a coordinated entity gate may take to engage and drain |
 | `DOMAIN_DRAIN_POLL_INTERVAL` | `50ms` | | How often a domain drain observes the work it waits for |
-| `ENTITY_GATE_POLL_INTERVAL` | `25ms` | | How often an entity gate observes the drain it waits for |
 | `OWNERSHIP_HANDOFF_POLL_INTERVAL` | `250ms` | | How often planned ownership handoffs are reconciled |
 | `OWNERSHIP_FORCED_RECOVERY_BUDGET` | `5s` | | How long a forced ownership recovery gives its destination to prepare; an attempt that passes it is not published, every replica keeps its state, and the next scheduling pass prepares the recovery again |
 | `RUNTIME_READINESS_PROPAGATION_BOUND` | `30s` | | How long a live node has to report an applied revision ready; a completion barrier waits at most the node-unavailability timeout plus this bound |
@@ -382,7 +381,7 @@ restart its node, so that the node's claim carries the new size.
 | `OUTWARD_TLS_CIPHER_SUITES` | The `fips` alias | At least one TLS 1.3 suite | The cipher suites of outward TLS connections, in order |
 | `OUTWARD_TLS_KEY_EXCHANGE_GROUPS` | The `fips` alias | A TLS 1.2 group whenever a TLS 1.2 suite is listed | The key-exchange groups of outward TLS connections, in order |
 | `USER_PASSWORD_PBKDF2_ITERATIONS` | `210000` | 1 to 1,000,000 | The PBKDF2 iterations of newly created user credentials |
-| `LICENSING_REQUEST_TIMEOUT` | `30s` | | One licensing request, including resolution, TLS and the response body |
+| `LICENSING_REQUEST_TIMEOUT` | `30s` | | One licensing service request, including resolution, TLS and the response body. Also sets the initial service retry backoff and the spacing between automatic attempts. |
 | `LICENSING_RETRY_BACKOFF_MAX` | `10m` | | The ceiling of the exponential licensing retry |
 | `LICENSING_STREAM_IDLE_TIMEOUT` | `90s` | | How long the licensing notification stream may stay idle |
 

@@ -30,6 +30,7 @@ use crate::application::cli_values::HumanDuration;
 #[command(next_help_heading = "Web console pacing")]
 pub struct WebConsoleArgs {
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = WebConsoleRequestTimeout::NAME,
         env = "NERVIX_WEB_CONSOLE_REQUEST_TIMEOUT",
         help = capability_help::<WebConsoleRequestTimeout>(
@@ -40,6 +41,7 @@ pub struct WebConsoleArgs {
     )]
     pub web_console_request_timeout: Option<HumanDuration>,
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = WebConsoleConnectTimeout::NAME,
         env = "NERVIX_WEB_CONSOLE_CONNECT_TIMEOUT",
         help = capability_help::<WebConsoleConnectTimeout>(
@@ -49,6 +51,7 @@ pub struct WebConsoleArgs {
     )]
     pub web_console_connect_timeout: Option<HumanDuration>,
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = WebConsoleRetryBackoff::NAME,
         env = "NERVIX_WEB_CONSOLE_RETRY_BACKOFF",
         help = capability_help::<WebConsoleRetryBackoff>(
@@ -59,6 +62,7 @@ pub struct WebConsoleArgs {
     )]
     pub web_console_retry_backoff: Option<HumanDuration>,
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = WebConsoleRetryMaxBackoff::NAME,
         env = "NERVIX_WEB_CONSOLE_RETRY_MAX_BACKOFF",
         help = capability_help::<WebConsoleRetryMaxBackoff>(
@@ -68,6 +72,7 @@ pub struct WebConsoleArgs {
     )]
     pub web_console_retry_max_backoff: Option<HumanDuration>,
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = WebConsoleRestorationBackoff::NAME,
         env = "NERVIX_WEB_CONSOLE_RESTORATION_BACKOFF",
         help = capability_help::<WebConsoleRestorationBackoff>(
@@ -78,6 +83,7 @@ pub struct WebConsoleArgs {
     )]
     pub web_console_restoration_backoff: Option<HumanDuration>,
     #[arg(
+        value_name = super::value_kind::COUNT,
         long = WebConsoleRestoreFrameCapacity::NAME,
         env = "NERVIX_WEB_CONSOLE_RESTORE_FRAME_CAPACITY",
         help = capability_help::<WebConsoleRestoreFrameCapacity>(

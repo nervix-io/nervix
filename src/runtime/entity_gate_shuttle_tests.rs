@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use ahash::RandomState;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_interconnect::EntityGatePurpose;
+use nervix_interconnect::{EntityDrainRequest, EntityGatePurpose};
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::{
     ClusterNodeName, CoordinationIdentity, DomainName, DomainNodeRef, DomainNodeUnitRef,
@@ -900,7 +900,7 @@ fn shuttle_an_ownership_handoff_freeze_observation_registers_before_its_read() {
 
 /// The capture freeze follows the participant's real force-flush completion, even when the
 /// drain-status owner observes work between the route's output and obligation updates.
-fn handoff_freeze_follows_admitted_route_flush() {
+fn handoff_freeze_follows_admitted_route_flush(deadline: Instant) {
     shuttle::future::block_on(async {
         let runtime = Runtime::default();
         let domain = DomainName::parse("default").assured("valid domain");
@@ -913,7 +913,6 @@ fn handoff_freeze_follows_admitted_route_flush() {
         let counters = runtime.node_quiesce_counters(&domain, entity.clone());
         let mut participant = runtime.force_flush_participant(&domain, counters.clone());
         counters.admit(1);
-        runtime.force_flush_domain(&domain);
         let observation = StdArc::new(AtomicBool::new(false));
         let freeze = Arc::new(OwnershipHandoffFreezeWatch::new(
             &runtime,
@@ -925,14 +924,18 @@ fn handoff_freeze_follows_admitted_route_flush() {
                 .is_drained()
         );
         assert!(!freeze.observe().is_frozen());
+        let request = held_ownership_drain(&runtime, &domain, targets, deadline);
+        let held = runtime
+            .entity_drain(&request)
+            .assured("the observation names the held gate");
 
         let flushing_freeze = freeze.clone();
         let published_output = observation.clone();
         let flush = nervix_primitives::task::spawn(async move {
             let completion = participant
-                .pending_completion()
-                .assured("participant remains available")
-                .assured("this participant owes the requested generation");
+                .changed()
+                .await
+                .assured("the node driving the drain requests the participant's flush");
             assert!(!flushing_freeze.observe().is_frozen());
             // This records publication without contributing a modeled ordering or wakeup.
             published_output.store(true, Ordering::SeqCst);
@@ -945,33 +948,15 @@ fn handoff_freeze_follows_admitted_route_flush() {
             assert!(completion.complete());
         });
         let freezing_runtime = runtime.clone();
-        let freezing_domain = domain.clone();
-        let freezing_targets = targets.clone();
         let freeze_task = nervix_primitives::task::spawn(async move {
-            while !freezing_runtime
-                .freeze_drained_ownership_handoff(
-                    &coordination(),
-                    &freezing_domain,
-                    &[],
-                    &freezing_targets,
-                )
-                .is_drained()
-            {
-                nervix_primitives::task::yield_now().await;
-            }
+            let status = freezing_runtime
+                .drain_held_entity_gate(held, |_, _, _| Ok(()), |_| {})
+                .await
+                .assured("the participant's completion answers the drain");
+            assert!(status.is_drained());
             assert!(
                 observation.load(Ordering::SeqCst),
                 "capture follows publication of admitted output"
-            );
-            assert!(
-                freezing_runtime
-                    .entity_drain_status(
-                        &freezing_domain,
-                        &[],
-                        &freezing_targets,
-                        EntityGatePurpose::OwnershipHandoff
-                    )
-                    .is_drained()
             );
         });
         flush.await.assured(CHECK_TASK_JOINS);
@@ -982,7 +967,82 @@ fn handoff_freeze_follows_admitted_route_flush() {
 
 #[test]
 fn shuttle_an_ownership_handoff_freezes_only_after_admitted_route_flush_completes() {
-    explore(handoff_freeze_follows_admitted_route_flush);
+    let deadline = far_future_deadline(Instant::now());
+    explore(move || handoff_freeze_follows_admitted_route_flush(deadline));
+}
+
+fn held_ownership_drain(
+    runtime: &Runtime,
+    domain: &DomainName,
+    targets: EntityGateTargets,
+    deadline: Instant,
+) -> EntityDrainRequest {
+    let coordination = coordination();
+    let purpose = EntityGatePurpose::OwnershipHandoff;
+    let operation = Arc::new(EntityGateOperation::new(
+        EntityGateScope::new(domain, &[], &targets, purpose),
+        deadline,
+    ));
+    operation.complete(EntityAlterHold {
+        coordination: coordination.clone(),
+        gates: EntityGateHold {
+            gates: Vec::new(),
+            branch_gates: Vec::new(),
+        },
+        targets,
+        purpose,
+        quiesced_ingestors: Vec::new(),
+    });
+    runtime
+        .inner
+        .entity_gate_holds
+        .insert(coordination.clone(), operation);
+    EntityDrainRequest {
+        coordination,
+        domain: domain.clone(),
+    }
+}
+
+#[test]
+fn shuttle_a_released_entity_drain_leaves_no_capture_freeze() {
+    let deadline = far_future_deadline(Instant::now());
+    explore(move || {
+        shuttle::future::block_on(async move {
+            let runtime = Runtime::default();
+            let domain = DomainName::parse("default").assured("valid domain");
+            let entity = NodeRef::new(
+                ModelKind::Ingestor,
+                ModelName::parse("source").assured("valid source"),
+            );
+            let targets =
+                EntityGateTargets::Units(vec![NodeUnitRef::new(entity.clone(), Unit::SINGLE)]);
+            let freeze = OwnershipHandoffFreezeWatch::new(&runtime, entity.in_domain(&domain));
+            let request = held_ownership_drain(&runtime, &domain, targets, deadline);
+            let held = runtime
+                .entity_drain(&request)
+                .assured("the observation names the held gate");
+            let draining_runtime = runtime.clone();
+            let drain = nervix_primitives::task::spawn(async move {
+                draining_runtime
+                    .drain_held_entity_gate(held, |_, _, _| Ok(()), |_| {})
+                    .await
+            });
+            runtime
+                .release_entity_gate_operation(&request.coordination, &domain)
+                .await
+                .assured("the operation releases the held gate");
+            if let Ok(status) = drain.await.assured(CHECK_TASK_JOINS) {
+                assert!(
+                    status.is_drained(),
+                    "a completed observation took up the hold"
+                );
+            }
+            assert!(
+                !freeze.observe().is_frozen(),
+                "release clears the freeze whichever task observed first"
+            );
+        })
+    });
 }
 
 fn taking_up_a_hold_as_its_deadline_ends_it_either_keeps_it_or_is_refused(anchor: Instant) {

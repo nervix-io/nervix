@@ -106,6 +106,9 @@ pub(super) enum CommandPausePoint {
     OwnershipHandoffCommit(DomainName),
     OwnershipHandoffActivation(DomainName),
     OwnershipHandoffRelease(DomainName),
+    /// A leader's watcher holding the changed partition topology it observed for a domain, before
+    /// it publishes it.
+    PartitionObservationPublication(DomainName),
     GracefulDrain(ClusterNodeName),
     TransactionCommit {
         node_id: ClusterNodeName,

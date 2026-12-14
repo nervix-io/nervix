@@ -16,9 +16,9 @@ use async_trait::async_trait;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
     BrokerIngestorConnector as _, DomainOffsetInitialization, DomainOffsetPosition,
-    DomainOffsetResult, DomainOffsetServices, DomainOffsetStart, DomainOffsets, HostServiceError,
-    IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost,
-    IngestorMessage as _, IngestorReadCancellation, IngestorResume,
+    DomainOffsetResult, DomainOffsetServices, DomainOffsetStart, DomainOffsets, HostAnnouncement,
+    HostServiceError, IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError,
+    IngestorHost, IngestorMessage as _, IngestorReadCancellation, IngestorResume,
 };
 use nervix_connector_fake::FakeIngestorHost;
 use nervix_execution::Executor;
@@ -593,6 +593,11 @@ impl DomainOffsetServices for ScriptedDomainOffsets {
         Some(1)
     }
 
+    /// The scripted domain assigns its one partition from the start and never changes it.
+    fn assignment_change(&self) -> HostAnnouncement {
+        HostAnnouncement::new(std::future::pending())
+    }
+
     async fn initialization(
         &self,
         _partitions: &[i32],
@@ -664,7 +669,6 @@ async fn domain_ingestor(
     let stored = Arc::new(Mutex::new(Vec::new()));
     let resets = Arc::new(Mutex::new(Vec::new()));
     let plan = KafkaTopicIngestorPlan {
-        settings: crate::KafkaTopicIngestorSettings::default(),
         config: vec![entry("bootstrap.servers", &cluster.bootstrap_servers())],
         topic: KafkaTopicName::parse(TOPIC).assured("the test topic is a valid Kafka topic"),
         offset_mode: KafkaTopicIngestorOffsetMode::Domain {
@@ -697,7 +701,6 @@ async fn a_domain_offset_ingestor_whose_host_keeps_no_domain_offsets_fails_to_op
 {
     let cluster = cluster();
     let plan = KafkaTopicIngestorPlan {
-        settings: crate::KafkaTopicIngestorSettings::default(),
         config: vec![entry("bootstrap.servers", &cluster.bootstrap_servers())],
         topic: KafkaTopicName::parse(TOPIC).assured("the test topic is a valid Kafka topic"),
         offset_mode: KafkaTopicIngestorOffsetMode::Domain {

@@ -100,7 +100,7 @@ pub(in crate::application) async fn join_public_listeners(
         Ok(joined) => joined,
         Err(_) => {
             info!(
-                grace_period = %humantime::format_duration(grace_period),
+                shutdown_task_grace_period = %humantime::format_duration(grace_period),
                 "public listeners still hold client connections after their grace period; cutting \
                  them"
             );
@@ -115,7 +115,7 @@ pub(in crate::application) async fn join_public_listeners(
                 Ok(joined) => joined,
                 Err(_) => {
                     warn!(
-                        grace_period = %humantime::format_duration(grace_period),
+                        shutdown_task_grace_period = %humantime::format_duration(grace_period),
                         "public listeners did not close within their grace period after their \
                          connections were cut; aborting them"
                     );
@@ -171,7 +171,7 @@ pub(in crate::application) async fn await_background_task_shutdown(
         Err(_) => {
             warn!(
                 task_kind,
-                grace_period = %humantime::format_duration(grace_period),
+                shutdown_task_grace_period = %humantime::format_duration(grace_period),
                 "shutdown task exceeded grace period; aborting"
             );
             task.abort();

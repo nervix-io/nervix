@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+import fcntl
 import io
 import os
 from pathlib import Path
@@ -19,6 +20,22 @@ from unittest.mock import patch
 
 from scripts import build_parallelism as sizing
 from scripts.check_mode_dependencies import Commands
+
+
+GIB = 1024**3
+REPOSITORY = Path(__file__).resolve().parents[2]
+# These tests decide for fixture steps with made-up readings. A record their caller keeps, such as
+# the one a CI job publishes while validation runs these tests, must not receive those decisions.
+CALLER_ENVIRONMENT = patch.dict(os.environ)
+
+
+def setUpModule() -> None:
+    CALLER_ENVIRONMENT.start()
+    os.environ.pop(sizing.RECORD_ENV, None)
+
+
+def tearDownModule() -> None:
+    CALLER_ENVIRONMENT.stop()
 
 
 class DecisionTests(unittest.TestCase):
@@ -62,6 +79,32 @@ class DecisionTests(unittest.TestCase):
                 self.assertTrue(alone.start)
                 self.assertEqual(alone.reason, "first active step")
 
+    def test_measured_decides_without_a_memory_pressure_reading(self) -> None:
+        # A machine that cannot report memory pressure, such as Blacksmith's runners, is still
+        # measured: its steps start and wait on idle CPUs, available memory and their memory
+        # shares (Decision 2 of Build Parallelism 04, 2026-12-14).
+        unread = self.readings(memory_pressure=None)
+        beside = sizing.decide(sizing.Mode.MEASURED, unread, active_steps=1)
+        self.assertEqual((beside.start, beside.reason), (True, "CPU and memory available"))
+        self.assertIsNone(beside.step_limit)
+        self.assertEqual(beside.compiler_jobs, "24")
+        alone = sizing.decide(sizing.Mode.MEASURED, unread, active_steps=0)
+        self.assertEqual((alone.start, alone.reason), (True, "first active step"))
+        for changes, reason in (
+            ({"idle_cpus": 0.5}, "no idle CPU"),
+            ({"available_memory": sizing.MEMORY_FLOOR_BYTES}, "low available memory"),
+        ):
+            with self.subTest(changes=changes):
+                readings = self.readings(memory_pressure=None, **changes)
+                wait = sizing.decide(sizing.Mode.MEASURED, readings, active_steps=1)
+                self.assertEqual((wait.start, wait.reason), (False, reason))
+                self.assertIsNone(wait.step_limit)
+        share = sizing.ALL_TARGETS_SHARE_BYTES
+        held = (sizing.HeldShare("ordinary-server/nervix-server", share, 4 * GIB),)
+        crowded = sizing.decide(sizing.Mode.MEASURED, self.readings(memory_pressure=None, available_memory=12 * GIB),
+                                1, share=share, held=held)
+        self.assertEqual((crowded.start, crowded.reason), (False, "memory share does not fit"))
+
     def test_full_and_cautious_apply_affinity_and_quota(self) -> None:
         for count, readings in (
             (10, self.readings(affinity_cpus=10, quota_cpus=12)),
@@ -86,6 +129,9 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(quota.compiler_jobs, "6")
         self.assertFalse(cpu.start)
         self.assertFalse(memory.start)
+        # Without its CPU or memory readings a measured step cannot be judged, so steps take turns.
+        for decision in (cpu, memory):
+            self.assertEqual((decision.step_limit, decision.reason), (sizing.CAUTIOUS_STEPS, "readings unavailable"))
 
     def test_overrides_apply_to_their_setting_in_each_mode(self) -> None:
         readings = self.readings(idle_cpus=0, available_memory=0)
@@ -110,6 +156,240 @@ class DecisionTests(unittest.TestCase):
         ):
             with self.subTest(arguments=arguments):
                 self.assertEqual(sizing.cargo_job_override(arguments, "8"), value)
+
+    def test_a_share_starts_beside_held_shares_only_where_it_fits(self) -> None:
+        all_targets, library = sizing.ALL_TARGETS_SHARE_BYTES, sizing.LIBRARY_SHARE_BYTES
+        readings = self.readings(available_memory=29 * GIB)
+        grown = sizing.HeldShare("ordinary-server/nervix-server", all_targets, 4 * GIB)
+        # Each all-targets check that holds 4 GiB may still take 7 GiB.
+        self.assertEqual(grown.growth, 7 * GIB)
+        two = (grown, replace(grown, step="deloxide/nervix-server"))
+        three = (*two, replace(grown, step="deloxide-order/nervix-server"))
+        self.assertEqual(sizing.memory_left(readings, three), 8 * GIB)
+        self.assertTrue(sizing.decide(sizing.Mode.MEASURED, readings, 2, share=all_targets, held=two).start)
+        wait = sizing.decide(sizing.Mode.MEASURED, readings, 3, share=all_targets, held=three)
+        self.assertFalse(wait.start)
+        self.assertEqual(wait.reason, "memory share does not fit")
+        self.assertTrue(sizing.decide(sizing.Mode.MEASURED, readings, 3, share=library, held=three).start)
+        # A step without a share needs only the floor, after the shares' growth.
+        self.assertTrue(sizing.decide(sizing.Mode.MEASURED, readings, 3, held=three).start)
+        full = sizing.decide(sizing.Mode.MEASURED, self.readings(available_memory=22 * GIB), 3, held=three)
+        self.assertFalse(full.start)
+        self.assertEqual(full.reason, "low available memory")
+
+    def test_a_share_counts_what_its_processes_do_not_hold_yet(self) -> None:
+        share = sizing.LIBRARY_SHARE_BYTES
+        self.assertEqual(sizing.HeldShare("unread", share, None).growth, share)
+        self.assertEqual(sizing.HeldShare("starting", share, GIB).growth, share - GIB)
+        self.assertEqual(sizing.HeldShare("outgrown", share, share + GIB).growth, 0)
+
+    def test_shares_never_stop_a_run_or_the_host_from_progressing(self) -> None:
+        all_targets, library = sizing.ALL_TARGETS_SHARE_BYTES, sizing.LIBRARY_SHARE_BYTES
+        small = self.readings(available_memory=2 * GIB)
+        alone = sizing.decide(sizing.Mode.MEASURED, small, 0, share=all_targets)
+        self.assertTrue(alone.start)
+        self.assertEqual(alone.reason, "first active step")
+        # Beside this run's own steps, a share that does not fit waits for them to end.
+        beside = sizing.decide(sizing.Mode.MEASURED, small, 2, share=library)
+        self.assertFalse(beside.start)
+        self.assertEqual(beside.reason, "memory share does not fit")
+        # Another run's share holds back this run's first share step until it fits, never a step
+        # without a share.
+        other = (sizing.HeldShare("other/nervix-server", all_targets, GIB),)
+        roomy = self.readings(available_memory=20 * GIB)
+        held_back = sizing.decide(sizing.Mode.MEASURED, roomy, 0, share=all_targets, held=other)
+        self.assertFalse(held_back.start)
+        self.assertEqual(held_back.reason, "memory share does not fit")
+        self.assertTrue(sizing.decide(sizing.Mode.MEASURED, roomy, 0, share=library, held=other).start)
+        self.assertTrue(sizing.decide(sizing.Mode.MEASURED, small, 0, held=other).start)
+
+    def test_modes_and_explicit_counts_keep_their_meaning_beside_shares(self) -> None:
+        share = sizing.ALL_TARGETS_SHARE_BYTES
+        nothing_left = self.readings(available_memory=0)
+        held = (sizing.HeldShare("other/nervix-server", share, None),)
+        self.assertTrue(sizing.decide(sizing.Mode.FULL, nothing_left, 5, share=share, held=held).start)
+        explicit = sizing.decide(sizing.Mode.MEASURED, nothing_left, 5, recipe_jobs=2, share=share, held=held)
+        self.assertTrue(explicit.start)
+        cautious = sizing.decide(sizing.Mode.CAUTIOUS, nothing_left, 0, share=share, held=held)
+        self.assertFalse(cautious.start)
+        self.assertEqual(cautious.reason, "memory share does not fit")
+        self.assertTrue(sizing.decide(sizing.Mode.CAUTIOUS, nothing_left, 0, share=share).start)
+        unreadable = self.readings(available_memory=None)
+        self.assertFalse(sizing.decide(sizing.Mode.MEASURED, unreadable, 0, share=share, held=held).start)
+        self.assertTrue(sizing.decide(sizing.Mode.MEASURED, unreadable, 0, held=held).start)
+
+
+class ShareSelectionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        (self.root / "Cargo.toml").write_text('[package]\nname = "nervix-server"\n\n[workspace]\n'
+                                              'members = ["crates/primitives"]\n', encoding="utf-8")
+        self.member = self.root / "crates/primitives"
+        (self.member / "src").mkdir(parents=True)
+        (self.member / "Cargo.toml").write_text('[package]\nname = "nervix-primitives"\n', encoding="utf-8")
+
+    def test_a_command_holds_the_share_of_what_cargo_compiles(self) -> None:
+        all_targets, library = sizing.ALL_TARGETS_SHARE_BYTES, sizing.LIBRARY_SHARE_BYTES
+        root_manifest = str(self.root / "Cargo.toml")
+        cases: tuple[tuple[tuple[str, ...], int | None], ...] = (
+            (("clippy", "--package", "nervix-server", "--all-targets", "-q"), all_targets),
+            (("clippy", "--package", "nervix-server", "--all-targets", "--package", "nervix-scenarios",
+              "--features", "benchmarks testing"), all_targets),
+            (("clippy", "--package", "nervix-server", "--lib", "--profile", "test", "--features", "loom"), library),
+            (("clippy", "--package", "nervix-server", "--lib", "--bins", "--features", "deloxide"), library),
+            (("clippy", "--package", "nervix-scenarios", "--test", "whole_nodes_turmoil"), library),
+            (("+nightly-2026-11-21", "check", "-p", "nervix-server", "--tests"), all_targets),
+            (("build", "-pnervix-server"), library),
+            (("test", "--package=nervix-server@0.1.0"), library),
+            (("check", "--workspace", "--all-targets"), all_targets),
+            (("clippy",), library),
+            (("clippy", f"--manifest-path={root_manifest}", "--all-targets"), all_targets),
+            (("clippy", "--package", "nervix-primitives", "--all-targets"), None),
+            (("clippy", "--manifest-path", "crates/primitives/Cargo.toml"), None),
+            (("clippy", "--package", "nervix-primitives", "--", "--package", "nervix-server"), None),
+            (("tree", "--package", "nervix-server"), None),
+            (("metadata",), None),
+            ((), None),
+        )
+        for arguments, expected in cases:
+            with self.subTest(arguments=arguments):
+                self.assertEqual(sizing.cargo_share(list(arguments), self.root), expected)
+        # Inside a member, Cargo compiles that member.
+        self.assertIsNone(sizing.cargo_share(["clippy", "--all-targets"], self.member / "src"))
+
+    def test_a_package_cargo_cannot_name_counts_as_every_package(self) -> None:
+        for name, manifest in (("virtual", '[workspace]\nmembers = []\n'), ("unreadable", "[package\n")):
+            with self.subTest(manifest=name):
+                directory = self.root / name
+                directory.mkdir()
+                (directory / "Cargo.toml").write_text(manifest, encoding="utf-8")
+                self.assertEqual(sizing.cargo_share(["check"], directory), sizing.LIBRARY_SHARE_BYTES)
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        self.assertEqual(sizing.default_packages(Path(outside.name)), frozenset())
+        self.assertIsNone(sizing.cargo_share(["check"], Path(outside.name)))
+
+
+class ShareLeaseTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.shares = self.root / "shares"
+        self.shares.mkdir()
+
+    def wait_for(self, path: Path, process: subprocess.Popen[bytes]) -> None:
+        deadline = time.monotonic() + 10
+        while not path.exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(path.exists())
+
+    def holder(self, code: str) -> subprocess.Popen[bytes]:
+        process = subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
+        self.addCleanup(self.stop, process)
+        return process
+
+    def stop(self, process: subprocess.Popen[bytes]) -> None:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=5)
+
+    def test_a_held_share_is_read_whole_with_its_processes_and_leaves_with_its_step(self) -> None:
+        with sizing.hold_share(self.shares, "ordinary-server/nervix-server", sizing.LIBRARY_SHARE_BYTES):
+            (held,) = sizing.held_shares(self.shares)
+            self.assertEqual(held.step, "ordinary-server/nervix-server")
+            self.assertEqual(held.share, sizing.LIBRARY_SHARE_BYTES)
+            self.assertIsNotNone(held.resident)
+            self.assertGreater(held.resident or 0, 0)
+        self.assertEqual(sizing.held_shares(self.shares), ())
+        self.assertEqual(sorted(path.name for path in self.shares.iterdir()), [])
+
+    def test_the_next_reader_removes_the_share_of_a_step_that_ended_without_releasing_it(self) -> None:
+        marker = self.root / "holding"
+        code = (f"import sys, time\nfrom pathlib import Path\nsys.path.insert(0, {str(REPOSITORY)!r})\n"
+                "from scripts import build_parallelism as sizing\n"
+                f"with sizing.hold_share(Path({str(self.shares)!r}), 'holder', {sizing.ALL_TARGETS_SHARE_BYTES}):\n"
+                f"    Path({str(marker)!r}).touch()\n    time.sleep(60)\n")
+        process = self.holder(code)
+        self.wait_for(marker, process)
+        (held,) = sizing.held_shares(self.shares)
+        self.assertEqual(held.step, "holder")
+        self.assertGreater(held.resident or 0, 0)
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=5)
+        self.assertEqual(sizing.held_shares(self.shares), ())
+        self.assertEqual(list(self.shares.glob("share-*.lock")), [])
+        # A held lease whose content names no share counts for nothing and stays with its holder;
+        # once nothing holds it, the next reader removes it like any other.
+        unreadable = self.shares / "share-unreadable.lock"
+        unreadable.write_text("not a lease\n", encoding="utf-8")
+        with unreadable.open("rb") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            self.assertEqual(sizing.held_shares(self.shares), ())
+            self.assertTrue(unreadable.exists())
+        self.assertEqual(sizing.held_shares(self.shares), ())
+        self.assertFalse(unreadable.exists())
+
+    def test_resident_memory_counts_every_descendant_through_either_reading(self) -> None:
+        marker = self.root / "allocated"
+        child = (f"b = b'x' * (64 * 1024 * 1024)\nfrom pathlib import Path\nPath({str(marker)!r}).touch()\n"
+                 "import time\ntime.sleep(60)\n")
+        parent = f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {child!r}])\n"
+        process = self.holder(parent)
+        self.wait_for(marker, process)
+        through_lists = sizing.tree_resident_bytes(process.pid)
+        with patch.object(sizing, "process_children", return_value=None):
+            through_scan = sizing.tree_resident_bytes(process.pid)
+        for resident in (through_lists, through_scan):
+            self.assertIsNotNone(resident)
+            self.assertGreaterEqual(resident or 0, 64 * 1024 * 1024)
+        self.stop(process)
+        self.assertIsNone(sizing.tree_resident_bytes(process.pid, self.root / "no-proc"))
+
+    def test_the_process_readers_skip_what_ends_or_cannot_be_read(self) -> None:
+        proc = self.root / "proc"
+        page = os.sysconf("SC_PAGESIZE")
+
+        def process(pid: int, parent: int, resident: int | None, children: str | None) -> None:
+            entry = proc / str(pid)
+            (entry / "task" / str(pid)).mkdir(parents=True)
+            (entry / "stat").write_bytes(f"{pid} (name with ) and spaces) S {parent} 0\n".encode())
+            if resident is not None:
+                (entry / "statm").write_text(f"10 {resident} 0 0 0 0 0\n", encoding="ascii")
+            if children is not None:
+                (entry / "task" / str(pid) / "children").write_text(children, encoding="ascii")
+
+        # The root lists its children twice over two threads, one of which has already ended.
+        process(10, 1, 3, "11 12 ")
+        (proc / "10" / "task" / "13").mkdir()
+        (proc / "10" / "task" / "13" / "children").write_text("11\n", encoding="ascii")
+        process(11, 10, 4, "")
+        process(12, 10, None, None)
+        (proc / "self").mkdir()
+        (proc / "20").mkdir()
+        (proc / "21").mkdir()
+        (proc / "21" / "stat").write_bytes(b"21 (broken)\n")
+        self.assertEqual(sizing.tree_resident_bytes(10, proc), 7 * page)
+        parents = {parent: sorted(children) for parent, children in sizing.parent_map(proc).items()}
+        self.assertEqual(parents, {1: [10], 10: [11, 12]})
+        self.assertIsNone(sizing.process_children(30, proc))
+        self.assertIsNone(sizing.process_children(12, proc))
+
+    def test_a_lease_that_disappears_or_names_no_share_counts_for_nothing(self) -> None:
+        (self.shares / "share-gone.lock").symlink_to(self.root / "missing")
+        for name, content in (("short", "garbage\n"), ("words", "holder share step\n")):
+            lease = self.shares / f"share-{name}.lock"
+            lease.write_text(content, encoding="utf-8")
+        handles = [(self.shares / f"share-{name}.lock").open("rb") for name in ("short", "words")]
+        try:
+            for handle in handles:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            self.assertEqual(sizing.held_shares(self.shares), ())
+        finally:
+            for handle in handles:
+                handle.close()
 
 
 class ReaderTests(unittest.TestCase):
@@ -313,6 +593,36 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual((nested / "cargo.stderr").read_text(), "")
         self.assertFalse(list(self.target.glob("build-steps-*")))
 
+    def test_a_build_other_than_cargo_asks_for_its_compiler_jobs(self) -> None:
+        record = self.target / "build-parallelism.log"
+        environment = {**os.environ, sizing.MODE_ENV: "full", sizing.RECORD_ENV: str(record)}
+        for inherited in (sizing.RUN_ENV, sizing.RECIPE_JOBS_ENV, sizing.CARGO_JOBS_ENV):
+            environment.pop(inherited, None)
+        decided = subprocess.run([*self.command, "jobs", "sysbench"], env=environment,
+                                 capture_output=True, text=True, timeout=10)
+        self.assertEqual(decided.returncode, 0, decided.stderr)
+        # Standard output is exactly the decided count, which `make -j` reads.
+        self.assertRegex(decided.stdout, r"\A[1-9][0-9]*\n\Z")
+        decision = sizing.recorded_decision(decided.stderr.strip())
+        self.assertIsNotNone(decision, decided.stderr)
+        self.assertEqual((decision.step, decision.start), ("sysbench", True))
+        self.assertIn(" mode=full ", decided.stderr)
+        self.assertIn(f"cargo_jobs={decided.stdout.strip()} decision=start", decided.stderr)
+        self.assertEqual(record.read_text(encoding="utf-8").count("step='sysbench'"), 1)
+
+        explicit = subprocess.run([*self.command, "jobs", "flatc"],
+                                  env={**environment, sizing.CARGO_JOBS_ENV: "3"},
+                                  capture_output=True, text=True, timeout=10)
+        self.assertEqual((explicit.returncode, explicit.stdout), (0, "3\n"), explicit.stderr)
+        for invalid in ("0", "many"):
+            with self.subTest(invalid=invalid):
+                refused = subprocess.run([*self.command, "jobs", "flatc"],
+                                         env={**environment, sizing.CARGO_JOBS_ENV: invalid},
+                                         capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(refused.stdout, "")
+                self.assertIn("a build needs a positive number of jobs", refused.stderr)
+
     def test_python_validator_admits_its_cargo_call_and_captures_its_output(self) -> None:
         shim = self.target / "cargo"
         shim.write_text("#!/bin/sh\nexit 29\n", encoding="utf-8")
@@ -330,6 +640,207 @@ class ProcessTests(unittest.TestCase):
             self.assertEqual(Commands(self.target).run(["cargo", "tree"]), "7 tree\n")
         self.assertIn("cargo_jobs=7 decision=start", log.read_text())
         self.assertEqual(sizing.count_live_steps(self.target), 0)
+
+    def test_a_share_waits_for_the_growth_other_shares_still_need(self) -> None:
+        shares = self.target / "shares"
+        shares.mkdir()
+        cramped = sizing.Readings(16, 16, None, True, 16.0, 10 * GIB, 0.0)
+        roomy = replace(cramped, available_memory=30 * GIB)
+        output = io.StringIO()
+        with redirect_stderr(output), patch.object(sizing, "shares_directory", return_value=shares), \
+                patch.object(sizing, "read_machine", side_effect=[cramped, cramped, roomy]), \
+                patch.object(sizing.time, "sleep"):
+            with sizing.hold_share(shares, "other-run/nervix-server", sizing.ALL_TARGETS_SHARE_BYTES):
+                with sizing.admit("loom-2/nervix-server", sizing.Mode.MEASURED, self.target, None, None,
+                                  cargo=True, share=sizing.LIBRARY_SHARE_BYTES) as decision:
+                    self.assertTrue(decision.start)
+                    self.assertEqual({held.step for held in sizing.held_shares(shares)},
+                                     {"other-run/nervix-server", "loom-2/nervix-server"})
+                    self.assertEqual(sizing.count_live_steps(self.target), 1)
+                self.assertEqual([held.step for held in sizing.held_shares(shares)], ["other-run/nervix-server"])
+        wait, start = output.getvalue().splitlines()
+        self.assertIn(f"memory_share_bytes={sizing.LIBRARY_SHARE_BYTES} shares_held=1", wait)
+        self.assertIn("decision=wait reason='memory share does not fit'", wait)
+        self.assertIn("decision=start reason='first active step'", start)
+        self.assertEqual(sizing.count_live_steps(self.target), 0)
+
+    def test_steps_that_wait_for_nothing_still_hold_their_share_for_the_host(self) -> None:
+        shares = self.target / "shares"
+        shares.mkdir()
+        nothing_left = sizing.Readings(16, 16, None, True, 0.0, 0, 50.0)
+        share = sizing.ALL_TARGETS_SHARE_BYTES
+        output = io.StringIO()
+        with redirect_stderr(output), patch.object(sizing, "shares_directory", return_value=shares), \
+                patch.object(sizing, "read_machine", return_value=nothing_left):
+            with sizing.hold_share(shares, "other-run/nervix-server", share):
+                for directory, recipe_jobs, mode, reason, unshared in (
+                    (None, None, sizing.Mode.MEASURED, "outside a run", "first active step"),
+                    (self.target, 2, sizing.Mode.MEASURED, "explicit recipe jobs", "explicit recipe jobs"),
+                    (self.target, None, sizing.Mode.FULL, "full mode", "full mode"),
+                ):
+                    # A step without a share starts too, and holds nothing.
+                    for step_share, holding, started in ((share, 2, reason), (None, 1, unshared)):
+                        with self.subTest(reason=started, share=step_share):
+                            with sizing.admit("package/nervix-server", mode, directory, recipe_jobs, None,
+                                              cargo=True, share=step_share) as decision:
+                                self.assertTrue(decision.start)
+                                self.assertEqual(decision.reason, started)
+                                self.assertEqual(len(sizing.held_shares(shares)), holding)
+                            self.assertEqual(len(sizing.held_shares(shares)), 1)
+        self.assertEqual(sizing.count_live_steps(self.target), 0)
+
+    def test_a_record_keeps_each_decision_line_as_it_is_made_inside_a_run_or_outside_one(self) -> None:
+        record = self.target / "kept" / "decisions.log"
+        tools = self.target / "tools"
+        tools.mkdir()
+        cargo = tools / "cargo"
+        cargo.write_text('#!/bin/sh\ncat "$' + sizing.RECORD_ENV + '"\n', encoding="utf-8")
+        cargo.chmod(0o755)
+        environment = {key: value for key, value in os.environ.items()
+                       if key not in (sizing.RUN_ENV, sizing.RECIPE_JOBS_ENV, sizing.CARGO_JOBS_ENV)}
+        environment.update({sizing.RECORD_ENV: str(record), sizing.MODE_ENV: "measured",
+                            "TMPDIR": str(self.target), "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"})
+        # Outside a run, a Cargo command is the step that decides.
+        outside = subprocess.run([*self.command, "cargo", "outside-step", "--", "tree"], env=environment,
+                                 capture_output=True, text=True, timeout=10, cwd=self.target)
+        self.assertEqual(outside.returncode, 0, outside.stderr)
+        # The command already finds its own decision there: a step that never ends, such as one a
+        # job's time limit kills, still leaves its decision in the record.
+        self.assertIn("step='outside-step'", outside.stderr)
+        self.assertEqual(outside.stdout, outside.stderr)
+        show = ["sh", "-c", 'cat "$1"', "show", str(record)]
+        inside = subprocess.run([*self.command, "run", "--target-dir", str(self.target), "--recipe-jobs", "",
+                                 "--", *self.command, "step", "inside-step", "--", *show],
+                                env=environment, capture_output=True, text=True, timeout=10)
+        self.assertEqual(inside.returncode, 0, inside.stderr)
+        self.assertEqual(inside.stdout, outside.stderr + inside.stderr)
+        # The record adds to the run's own log and its output, and each line stays as written there.
+        kept = record.read_text(encoding="utf-8")
+        self.assertEqual(kept, outside.stderr + inside.stderr)
+        recorded = [sizing.recorded_decision(line) for line in kept.splitlines()]
+        self.assertEqual([(decision.step, decision.start) for decision in recorded if decision is not None],
+                         [("outside-step", True), ("inside-step", True)])
+
+    def test_a_record_is_kept_only_in_the_absolute_file_named(self) -> None:
+        record = self.target / "nested" / "decisions.log"
+        with patch.dict(os.environ, {sizing.RECORD_ENV: ""}):
+            sizing.record("unnamed")
+        self.assertEqual(list(self.target.iterdir()), [])
+        with patch.dict(os.environ, {sizing.RECORD_ENV: "decisions.log"}):
+            with self.assertRaisesRegex(ValueError, "NERVIX_PARALLELISM_RECORD must name an absolute file"):
+                sizing.record("relative")
+        with patch.dict(os.environ, {sizing.RECORD_ENV: str(record)}):
+            sizing.record("first")
+            sizing.record("second")
+        self.assertEqual(record.read_text(encoding="utf-8"), "first\nsecond\n")
+
+    def test_a_cargo_step_outside_a_run_holds_its_share_while_cargo_runs(self) -> None:
+        tools = self.target / "tools"
+        tools.mkdir()
+        shares = self.target / f"nervix-build-memory-{os.getuid()}"
+        cargo = tools / "cargo"
+        cargo.write_text(f"#!/bin/sh\ncat {shlex.quote(str(shares))}/share-*.lock\n", encoding="utf-8")
+        cargo.chmod(0o755)
+        environment = {key: value for key, value in os.environ.items()
+                       if key not in (sizing.RUN_ENV, sizing.RECIPE_JOBS_ENV, sizing.MODE_ENV)}
+        environment.update(TMPDIR=str(self.target), PATH=f"{tools}{os.pathsep}{os.environ['PATH']}")
+        result = subprocess.run([*self.command, "cargo", "package/nervix-server", "--", "clippy",
+                                 "--package", "nervix-server", "--all-targets"],
+                                env=environment, capture_output=True, text=True, timeout=10, cwd=self.target)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        holder, share, step = result.stdout.rstrip("\n").split(" ", 2)
+        self.assertTrue(holder.isdecimal())
+        self.assertEqual(int(share), sizing.ALL_TARGETS_SHARE_BYTES)
+        self.assertEqual(step, "package/nervix-server")
+        self.assertIn(f"memory_share_bytes={sizing.ALL_TARGETS_SHARE_BYTES}", result.stderr)
+        self.assertIn("decision=start", result.stderr)
+        self.assertEqual(list(shares.glob("share-*.lock")), [])
+
+
+class SummaryTests(unittest.TestCase):
+    @staticmethod
+    def line(moment: str, step: str, pid: int, decision: str, reason: str, *,
+             share: int | None, held: int, left: int) -> str:
+        memory_share = "none" if share is None else str(share)
+        return (f"build parallelism time=2026-12-14T10:{moment}.000+00:00 step={step!r} pid={pid} mode=measured "
+                "affinity_cpus=16 quota_cpus=unlimited usable_cpus=16 busy_cpus=8.00 idle_cpus=8.00 "
+                f"available_memory_bytes={30 * GIB} memory_psi_some_avg10=0.0 "
+                f"memory_share_bytes={memory_share} shares_held={held} memory_left_bytes={left} "
+                f"active_steps=2 step_limit=none cargo_jobs=8 decision={decision} reason={reason!r}")
+
+    def test_the_summary_counts_starts_shares_waits_and_the_longest_waits(self) -> None:
+        library, all_targets = sizing.LIBRARY_SHARE_BYTES, sizing.ALL_TARGETS_SHARE_BYTES
+        server, loom = "ordinary-server/nervix-server", "loom-2/nervix-server"
+        primitives = "foundation/nervix-primitives"
+        record = "\n".join((
+            self.line("00:00", server, 11, "start", "first active step", share=all_targets, held=0, left=30 * GIB),
+            self.line("00:05", loom, 12, "wait", "memory share does not fit", share=library, held=2, left=5 * GIB),
+            self.line("00:15", loom, 12, "wait", "memory share does not fit", share=library, held=2, left=5 * GIB),
+            "    Checking nervix-primitives v0.1.0",
+            self.line("00:35", loom, 12, "start", "CPU and memory available", share=library, held=1, left=8 * GIB),
+            self.line("00:36", primitives, 13, "start", "CPU and memory available", share=None, held=2, left=2 * GIB),
+        ))
+        summary = sizing.summarize(record)
+        self.assertIn("| Started | 3 |\n| Started holding a memory share | 2 (1 of 7.0 GiB, 1 of 11.0 GiB) |\n"
+                      "| Waited before starting | 1 |\n| Most memory shares held at a start | 2 |\n"
+                      "| Least memory left at a start, after the held shares' growth | 2.0 GiB |\n", summary)
+        self.assertIn("| memory share does not fit | 2 |", summary)
+        self.assertIn(f"| {loom} | 7.0 GiB | 30 s | CPU and memory available |", summary)
+
+    def test_a_written_decision_reads_back_whole(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        run = Path(directory.name)
+        (run / sizing.DECISIONS_FILE).touch()
+        readings = sizing.Readings(16, 16, None, True, 12.5, 20 * GIB, 0.5)
+        held = (sizing.HeldShare("ordinary-server/nervix-server", sizing.ALL_TARGETS_SHARE_BYTES, 4 * GIB),)
+        decision = sizing.Decision(False, "12", None, "memory share does not fit")
+        step = "cargo check (o'brien)"
+        sizing.report(step, sizing.Mode.MEASURED, readings, decision, run, cargo=True, active=3,
+                      share=sizing.LIBRARY_SHARE_BYTES, held=held)
+        (line,) = (run / sizing.DECISIONS_FILE).read_text(encoding="utf-8").splitlines()
+        recorded = sizing.recorded_decision(line)
+        assert recorded is not None, line
+        self.assertEqual(recorded, sizing.RecordedDecision(
+            recorded.time, step, str(os.getpid()), False, "memory share does not fit",
+            sizing.LIBRARY_SHARE_BYTES, 1, 13 * GIB))
+
+    def test_a_summary_without_shares_or_waits_and_lines_that_are_not_decisions(self) -> None:
+        line = self.line("00:00", "foundation/nervix-primitives", 13, "start", "first active step",
+                         share=None, held=0, left=30 * GIB)
+        summary = sizing.summarize(line)
+        self.assertIn("| Started holding a memory share | 0 |\n| Waited before starting | 0 |\n", summary)
+        self.assertNotIn("| Wait reported |", summary)
+        self.assertNotIn("| Step that waited longest |", summary)
+        for broken in (line.replace(" reason='first active step'", ""), line.replace("10:00:00.000", "noon"),
+                       line.replace("step='foundation/nervix-primitives'", "step=42"),
+                       line.replace("step='foundation/nervix-primitives'", "step='unterminated")):
+            with self.subTest(broken=broken):
+                self.assertIsNone(sizing.recorded_decision(broken))
+
+    def test_a_summary_of_waits_alone_or_of_starts_without_memory_readings(self) -> None:
+        # A job stopped while every step waited, or a machine without memory readings.
+        waiting = self.line("00:00", "ordinary-server/nervix-server", 11, "wait", "memory share does not fit",
+                            share=sizing.ALL_TARGETS_SHARE_BYTES, held=1, left=3 * GIB)
+        summary = sizing.summarize(waiting)
+        self.assertIn("| Started | 0 |\n| Started holding a memory share | 0 |\n| Waited before starting | 0 |\n\n",
+                      summary)
+        self.assertIn("| memory share does not fit | 1 |", summary)
+        unmeasured = (waiting.replace("decision=wait", "decision=start")
+                      .replace(f"memory_left_bytes={3 * GIB}", "memory_left_bytes=unavailable"))
+        summary = sizing.summarize(unmeasured)
+        self.assertTrue(summary.endswith("| Waited before starting | 0 |\n"
+                                         "| Most memory shares held at a start | 1 |\n"), summary)
+
+    def test_a_record_without_a_decision_says_so(self) -> None:
+        self.assertEqual(sizing.summarize("    Checking nervix v0.1.0\n"),
+                         "## Build parallelism\n\nNo step decision was recorded.\n")
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(sizing.main(["summary", str(Path(directory.name) / "missing.log")]), 0)
+        self.assertIn("No step decision was recorded.", output.getvalue())
 
 
 if __name__ == "__main__":

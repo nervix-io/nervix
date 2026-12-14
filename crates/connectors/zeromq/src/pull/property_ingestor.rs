@@ -56,6 +56,10 @@ impl PropertyIngestor {
                     value: "true".to_string(),
                 },
                 ClientConfigEntry {
+                    key: "max_connections".to_string(),
+                    value: "64".to_string(),
+                },
+                ClientConfigEntry {
                     key: "max_message_size".to_string(),
                     value: max_message_size.to_string(),
                 },

@@ -40,6 +40,7 @@ mod shutdown;
 mod tests;
 mod trace_export;
 mod transactions;
+mod value_kind;
 mod web_console;
 
 #[cfg(feature = "deloxide")]

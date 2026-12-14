@@ -36,7 +36,7 @@ use nervix_models::{
 use nervix_primitives::{
     collections::DashMap,
     sync::{
-        Arc,
+        Arc, Notify,
         atomic::{AtomicBool, Ordering},
         blocking::RwLock,
         broadcast, mpsc, oneshot, watch,
@@ -80,6 +80,8 @@ mod ingestor_quiesce_hold;
 pub(crate) use ingestor_quiesce_hold::IngestorHoldTurn;
 mod interest_visibility;
 mod licensing;
+mod link_breaks;
+pub use link_breaks::LinkBreakRequest;
 mod listener_accept;
 mod live_targets;
 mod live_view_gap;
@@ -95,6 +97,7 @@ mod orphaned_domain_pause;
 mod ownership_handoff_commit;
 mod ownership_handoff_reads;
 mod ownership_handoff_release;
+mod partition_observation;
 mod pause;
 mod payload_decoding_hold;
 mod processor_branch_restore;
@@ -151,7 +154,7 @@ pub use domain_clock::ClockAuthorityProposalProbe;
 use domain_clock::DomainClockProgressPausePoint;
 pub use domain_resume::DomainResumeBoundary;
 use emitter_mode::EmitterFaultMode;
-use entity_drain::ForcedEntityDrainTimeout;
+use entity_drain::EntityDrainFaults;
 pub(crate) use entity_drain::ObservedEntityDrain;
 use entity_swap::{EntitySwapFaultKey, EntitySwapPauses};
 use execution::NodeExecution;
@@ -281,6 +284,7 @@ struct FaultInjectionState {
     /// One-shot, node-local refusals of the next subscription interest visibility check a node
     /// answers, each keeping whether it was delivered so a scenario proves the refusal happened.
     refused_interest_visibility: DashMap<ClusterNodeName, InterestVisibilityRefusal, RandomState>,
+    link_breaks: link_breaks::LinkBreaks,
     /// One-shot, node-local refusals of the next subscription a node is asked to open, each removed
     /// when its node delivers it.
     refused_subscription_openings: DashMap<ClusterNodeName, (), RandomState>,
@@ -308,9 +312,7 @@ struct FaultInjectionState {
     /// One-shot, domain-scoped leader refusals of the next transaction model step publication and
     /// of the pause release after it, each keeping how far it was delivered.
     refused_model_publications: DashMap<DomainName, ModelPublicationRefusal, RandomState>,
-    /// Domain-scoped failures met at the entity drain observation boundary, each refusing the drain
-    /// that met it first whenever the execution owning it observes that drain again.
-    forced_entity_drain_timeouts: DashMap<DomainName, ForcedEntityDrainTimeout, RandomState>,
+    entity_drain: EntityDrainFaults,
     /// A stale drain observation on one node omits already buffered relay-owner batches.
     stale_owner_buffer_drain_reports: DashMap<(DomainName, ClusterNodeName), (), RandomState>,
     /// One-shot, domain-scoped timeouts consumed after the durable domain pause engages.
@@ -684,6 +686,7 @@ impl Default for FaultInjection {
                 refused_runtime_installations: DashMap::default(),
                 background_reconciliation_holds: DashMap::default(),
                 refused_interest_visibility: DashMap::default(),
+                link_breaks: link_breaks::LinkBreaks::default(),
                 refused_subscription_openings: DashMap::default(),
                 withheld_request_progress: DashMap::default(),
                 refused_clock_attachments: DashMap::default(),
@@ -694,7 +697,7 @@ impl Default for FaultInjection {
                 lost_handoff_gate_engagements: DashMap::default(),
                 refused_relocation_commits: DashMap::default(),
                 refused_model_publications: DashMap::default(),
-                forced_entity_drain_timeouts: DashMap::default(),
+                entity_drain: EntityDrainFaults::default(),
                 stale_owner_buffer_drain_reports: DashMap::default(),
                 forced_domain_drain_timeouts: DashMap::default(),
                 entity_swap_replacement_failures: DashMap::default(),

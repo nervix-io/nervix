@@ -478,6 +478,9 @@ Register for changes to every input before reading the inputs. A change between 
 and the wait then wakes the waiter. Treat the event as permission to read the current state.
 Keep one active pass and coalesce changes during the pass into one more read. Publish a result
 only when it changes so a publication that wakes its own owner converges on the next pass.
+A connector waits across its host boundary the same way: it takes a `HostAnnouncement` from the
+host service that owns the input before it reads that input, and hands it back in
+`IngestorResume::Waiting` for the host loop to wait on beside its stop and quiesce changes.
 
 A timer belongs in the same wait when time itself changes the answer. For example, compute the
 instant a silent member becomes unavailable and wait for that instant alongside the member's
@@ -1153,16 +1156,26 @@ not repeatedly acquire the registry guard.
 ### Ownership handoff drain before freeze
 
 The runtime closes intake and the affected boundary gates, then requests a force flush and
-confirms the admission hold. The coordinator can observe pending work and its timeout diagnostics
-while the installed ingestor routes and processors finish that flush. Each participant's exact
-operation drain-status query publishes its ownership freeze only when the local affected scope is
-drained. Capture requires both the held operation and its own coordination identity's freeze.
-The status query retains the operation's registry guard through publication, so release cannot
-withdraw its hold between observing drain and publishing capture readiness.
+confirms the admission hold. Each participant registers with the affected owners and reads the
+work counts. When those owners see work leave, they wake the participant to read again and flush
+what remains. The participant sends updated counts for timeout diagnostics and publishes its
+ownership freeze when the local scope drains. Capture requires both the held operation and its
+own coordination identity's freeze. The observation retains the operation's registry guard through
+publication, so release cannot withdraw its hold between observing drain and publishing capture
+readiness.
 
-This is lifecycle work: the polls read existing quiesce and acknowledgement registries, and hot
-paths continue to retain their counters and freeze publications. The existing force-flush and
-quiesce checks cover completion visibility; freeze checks cover publication and wakeup order.
+Relay consumers reuse the notification that wakes publishers when a queue frees room. The relay
+transit, quiesce and acknowledgement counts hold the observer bit in their existing atomic word.
+The same update that counts released work sees that bit, so without an observer it performs no
+extra atomic operation or notification. Only registration and cancellation acquire the observer
+lock. Before each snapshot, the drain registers for changes and uses an acquiring read-modify-write
+on each observed word. Work released before that step is visible in the snapshot. Work released
+after it can wake the registered drain. Force-flush completion also wakes the observer, and a new
+generation requires evidence that work moved since the last flush. This lets a pending connector
+retry finish on its own wake.
+
+The force-flush and quiesce checks cover completion visibility. Freeze checks cover publication
+and wakeup order.
 The ownership drain reads force-flush obligations before admitted-work counts. Acquiring a
 completed flush therefore makes a parked message that the flush resumed visible to that drain.
 `loom_an_ownership_handoff_drain_sees_work_resumed_before_flush_completion` exercises the production

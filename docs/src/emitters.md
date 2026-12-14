@@ -3040,9 +3040,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | Not offered: A PUSH socket hands frames to its peer without any answer, so nothing refuses a record with a code. |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
-| Buffers | bytes queued for a peer: about one message and the codec's 128 KiB write mark, since each send waits for its flush; no option bounds it: unbounded<br>the READY command a peer sends in its handshake, per connection: set by max_message_size; when exceeded, closes only that peer's session<br>one READY command from each peer connecting to a bound socket, across unlimited connections: unbounded |
+| Buffers | the message being sent to a peer: the record's own payload, which the driver writes without copying, and its frame headers; each send waits until the driver has written it: at most 1 message; when full, holds back what fills it<br>connections a listening socket holds from the peers that connect to it, each counted from its accept, handshake included, until it closes; one beyond the ceiling is accepted and closed at once: set by max_connections; when full, immediately refuses the request for its sender to retry<br>the READY command a peer sends in its handshake, per connection, across at most max_connections connections of a listening socket or the one connection of a connecting socket: set by max_message_size; when exceeded, closes only that peer's session |
 | Network waits | connecting and the ZMTP handshake: `connect_timeout_ms`; 30s when omitted<br>a send: `timeout_ms`; unbounded when omitted |
-| Driver limits | The driver has no high-water mark or heartbeat.<br>Within `connect_timeout_ms` the driver retries a refused connection by itself, with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
+| Driver limits | The driver has no heartbeat.<br>Within `connect_timeout_ms` the driver retries a refused connection by itself, with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |
 
 See the [ZEROMQ PUSH capability and mirror reference](connector-capabilities.md#zeromq-push-emit).
@@ -3075,7 +3075,19 @@ Each publish sends one payload frame, including when `BATCH` packs several recor
 encoded message. The PUSH socket offers no transport headers, multipart envelope or delivery
 receipt from a PULL peer.
 
-A PUSH socket reads nothing from its peers but their ZMTP handshake. Every `ZEROMQ` client sets
+A listening client, one with `'bind' = 'true'`, also sets `max_connections`, the most connections
+its socket holds from the peers that connect to it. The key has no default: `CREATE CLIENT` refuses
+a listening client without it or with a value that is not a positive whole number, and refuses the
+key on a connecting client, which opens its one connection itself. A connection counts from the
+moment the socket accepts it, its handshake included, until it closes. One more is accepted and
+closed at once, before the socket sends it anything, and the driver logs the peer's address and the
+limit at debug level; the peers already connected keep receiving. A ZeroMQ peer connects again by
+itself, libzmq every 100 ms by default, so a refused peer gets in once a place frees. The socket
+watches each connection for its end, though it reads nothing from its peers, so a peer that closes
+its connection gives its place back at once and is no longer sent to.
+
+A PUSH socket reads nothing from its peers but their ZMTP handshake; a peer that sends anything
+after it loses its connection. Every `ZEROMQ` client sets
 `max_message_size`, which has no default, and the emitter holds each handshake frame a peer sends,
 its `READY` command included, to that many bytes, counting 32 bytes for the frame's handle as
 [Ingestors](ingestors.md#zeromq) describes. A frame begins with its length, and the socket checks
@@ -3100,8 +3112,10 @@ refused connection on its own, about 1.4 s after the first refusal and then at m
 apart, as its driver limits declare, and waits for the peer's ZMTP handshake, so the client's
 `connect_timeout_ms`, 30 seconds when it is left out, is what ends the attempt of a peer that never
 accepts: the start fails naming the key and its bound, and the emitter opens the socket again on its
-retry policy. The driver has no high-water mark, so a send to a peer that stops reading waits until
-the connection's buffers drain. The client's `timeout_ms` bounds that wait for each send; a send that
+retry policy. Each send hands the record's own bytes to the driver, which writes them without
+copying them, together with the frame's header, and waits until the connection has taken them, so
+the socket holds one message at a time and a send to a peer that stops reading waits until the
+connection's buffers drain. The client's `timeout_ms` bounds that wait for each send; a send that
 runs out of it fails the publish, and the emitter opens a new socket and sends the message again,
 since the one it left partly written on the old connection is never completed. Without `timeout_ms`
 a send waits for as long as the peer reads nothing.

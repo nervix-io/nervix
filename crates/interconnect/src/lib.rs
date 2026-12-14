@@ -67,6 +67,7 @@ mod peer_resolver;
 mod peer_target;
 mod pool;
 mod request;
+mod retry;
 mod runtime_state;
 mod settings;
 #[cfg(all(test, feature = "turmoil"))]
@@ -81,8 +82,8 @@ mod wire;
 pub use authentication::TransportClock;
 pub use connection::{
     ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
-    DuplexSender, EncodedMessage, IncomingByteStream, RelayAdmission, RelayCancellationGuard,
-    RelaySendProgress,
+    DuplexSender, EncodedMessage, IncomingByteStream, MemberLink, RelayAdmission,
+    RelayCancellationGuard, RelaySendProgress,
 };
 pub use entropy::TransportEntropy;
 pub use health::{
@@ -130,6 +131,7 @@ pub use request::{
     StreamingResponse,
 };
 use request::{RequestEnvelope, RequestState, ResponseEnvelope};
+pub use retry::{LinkState, PeerRetry, RetryEnd};
 pub use runtime_state::{
     BranchCheckpointCursor, BranchCheckpointListing, BranchCheckpointListingRequest,
     BranchCheckpointListingResponse, BranchCheckpointPage, BranchCheckpointRevision,
@@ -937,19 +939,33 @@ pub struct EntityDrainStatusEnvelope {
     pub emitter_publishing: Vec<EmitterPublishingDrainStatusEnvelope>,
 }
 
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct EntityDrainStatusRequest {
-    pub coordination: CoordinationIdentity,
-    pub domain: DomainName,
-    pub relays: Vec<RelayName>,
-    pub targets: nervix_models::EntityGateTargets,
-    pub purpose: EntityGatePurpose,
+impl EntityDrainStatusEnvelope {
+    pub fn is_drained(&self) -> bool {
+        self.buffered_relay_batches == 0 && self.node_work_items == 0 && self.outstanding_acks == 0
+    }
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct EntityDrainStatusResponse {
+pub struct EntityDrainRequest {
+    pub coordination: CoordinationIdentity,
+    pub domain: DomainName,
+}
+
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EntityDrainProgress {
+    pub coordination: CoordinationIdentity,
     pub result: Result<EntityDrainStatusEnvelope, RemoteOperationFailure>,
 }
+
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum EntityDrainQuestion {
+    Watch(EntityDrainRequest),
+    Cancel(CoordinationIdentity),
+}
+
+/// Carries independent entity drains to one peer in a single flow-controlled exchange.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EntityDrainExchange;
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EntityGateReleaseRequest {
@@ -1064,16 +1080,14 @@ impl InterconnectRequest for EntityGateRequest {
     }
 }
 
-impl InterconnectRequest for EntityDrainStatusRequest {
-    type Response = EntityDrainStatusResponse;
+impl InterconnectDuplexRequest for EntityDrainExchange {
+    type Item = EntityDrainQuestion;
+    type Response = EntityDrainProgress;
 
-    const NAME: &'static str = "entity_drain_status";
+    const NAME: &'static str = "entity_drain";
     const CLASS: PoolClass = PoolClass::Management;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Liveness;
-
-    fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
-        Some(&self.coordination)
-    }
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Progress;
+    const SETUP_DEADLINE: DuplexSetupDeadline = DuplexSetupDeadline::Liveness;
 }
 
 impl InterconnectRequest for EntityGateReleaseRequest {
@@ -1240,6 +1254,19 @@ impl Transport {
             ._relay_body_faults
             .cancellations
             .load(nervix_primitives::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Arm one test transport to close the connection the next request `M` to `node` leases,
+    /// before the request is sent, as a link that breaks while the request is on its way.
+    /// `broken` is cancelled once that connection has closed.
+    #[cfg(feature = "testing")]
+    pub fn break_link_on_next_request_for_test<M: InterconnectRequest>(
+        &self,
+        node: ClusterNodeName,
+        broken: nervix_primitives::sync::CancellationToken,
+    ) {
+        self.inner
+            .break_link_on_next_request_for_test(node, M::NAME, broken);
     }
 
     /// Listen on `listen_addr` as `identity`. Peers' advertised endpoints are resolved through

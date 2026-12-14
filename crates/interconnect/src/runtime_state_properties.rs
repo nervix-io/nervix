@@ -23,8 +23,10 @@ use nervix_models::{
 use super::*;
 use crate::{
     CaptureOwnershipHandoffStateRequest, ConfirmOwnershipHandoffStateRequest,
-    DescribeIngestorRequest, EntityDrainStatusRequest, EntityGatePurpose, EntityGateReleaseRequest,
-    EntityGateRequest, OwnershipHandoffFailure, OwnershipHandoffResponse,
+    DescribeIngestorRequest, DuplexCodec, EmitterPublishingDrainStateEnvelope,
+    EmitterPublishingDrainStatusEnvelope, EntityDrainExchange, EntityDrainProgress,
+    EntityDrainQuestion, EntityDrainRequest, EntityDrainStatusEnvelope, EntityGatePurpose,
+    EntityGateReleaseRequest, EntityGateRequest, OwnershipHandoffFailure, OwnershipHandoffResponse,
     PrepareOwnershipHandoffStateRequest, RemoteOperationSubject, TransportError,
     request::RkyvMessage,
 };
@@ -1043,13 +1045,32 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 deadline_millis: messages.number(),
                 reason: messages.arbitrary.string(),
             };
-            let status = EntityDrainStatusRequest {
+            let watch = EntityDrainQuestion::Watch(EntityDrainRequest {
                 coordination: coordination.clone(),
                 domain: domain.clone(),
-                relays: gate.relays.clone(),
-                targets: gate.targets.clone(),
-                purpose,
+            });
+            let cancel = EntityDrainQuestion::Cancel(coordination.clone());
+            let publishing = EmitterPublishingDrainStatusEnvelope {
+                emitter: messages.arbitrary.rule_name(),
+                unit: nervix_models::Unit::SINGLE,
+                state: EmitterPublishingDrainStateEnvelope::RetryingCommit,
+                pending_messages: messages.number(),
+                retry_backoff_millis: Some(messages.number()),
+                retry_wait_millis: Some(messages.number()),
             };
+            let pending = EntityDrainStatusEnvelope {
+                buffered_relay_batches: messages.number(),
+                node_work_items: messages.number(),
+                outstanding_acks: messages.number(),
+                emitter_publishing: vec![publishing],
+            };
+            let drained = EntityDrainStatusEnvelope {
+                buffered_relay_batches: 0,
+                node_work_items: 0,
+                outstanding_acks: 0,
+                emitter_publishing: Vec::new(),
+            };
+            let failed = messages.failure();
             let release = EntityGateReleaseRequest {
                 coordination,
                 domain: domain.clone(),
@@ -1074,10 +1095,38 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
             let executor = Executor::default();
             runtime.block_on(async {
                 round_trip(&executor, EntityGateRequest::CLASS, &gate).await;
-                round_trip(&executor, EntityDrainStatusRequest::CLASS, &status).await;
+                let codec = DuplexCodec::of::<EntityDrainExchange>(&executor);
+                round_trip_drain_frame(&codec, EntityDrainExchange).await;
+                round_trip_drain_frame(&codec, watch).await;
+                round_trip_drain_frame(&codec, cancel).await;
+                for result in [Ok(pending), Ok(drained), Err(failed)] {
+                    round_trip_drain_frame(
+                        &codec,
+                        EntityDrainProgress {
+                            coordination: gate.coordination.clone(),
+                            result,
+                        },
+                    )
+                    .await;
+                }
                 round_trip(&executor, EntityGateReleaseRequest::CLASS, &release).await;
                 round_trip(&executor, DescribeIngestorRequest::CLASS, &describe).await;
             });
             assert_no_charge(&executor);
         });
+}
+
+async fn round_trip_drain_frame<M: RkyvMessage + Clone + Debug + PartialEq>(
+    codec: &DuplexCodec,
+    value: M,
+) {
+    let encoded = codec
+        .encode(value.clone())
+        .await
+        .expect("the drain frame encodes");
+    let decoded = codec
+        .decode::<M>(encoded.bytes)
+        .await
+        .expect("the drain frame decodes");
+    assert_eq!(value, decoded.item);
 }

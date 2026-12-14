@@ -1015,12 +1015,16 @@ h2 = { git = "https://github.com/nervix-io/h2.git", rev = "f81b35a091efff45439e4
 # zeromq 0.4.1 reserves whatever frame length a peer announces, before any of the frame arrives:
 # one connection announcing a terabyte aborts the node. Its decoder also calls itself once per
 # frame, so a burst of empty frames overflows the stack of the task that reads them, and a command
-# after a peer's handshake, or one whose lengths overrun its frame, panics that task. Pin the 0.4.1
-# fork whose SocketOptions::max_message_size refuses a frame that would take its message past the
-# limit before reserving it, whose decoder steps through frames in a loop and checks a command's
-# lengths, and whose PULL socket drops a peer that sends a command after its handshake: each drops
-# only that peer, until a release does the same.
-zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "ba134a1df44410f6feebffe346aabfec570baf94" }
+# after a peer's handshake, or one whose lengths overrun its frame, panics that task. A bound socket
+# accepts any number of connections, keeps a disconnected peer's connection open, and copies every
+# message it sends into a write buffer that keeps the size of the largest one. Pin the 0.4.1 fork
+# whose SocketOptions::max_message_size refuses a frame that would take its message past the limit
+# before reserving it, whose decoder steps through frames in a loop and checks a command's lengths,
+# whose PULL socket drops a peer that sends a command after its handshake, whose
+# SocketOptions::max_connections closes a connection beyond the limit at once, whose sockets close
+# the connection of a peer that went away, and whose writer sends a message from its own bytes
+# under SocketOptions::send_high_water_mark, until a release does the same.
+zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "c3a937a37aeb216c80ae7404425b70fac234371c" }
 # lapin 4.13.0 queues every delivery a consumer receives without a bound, and a consumer with
 # automatic acknowledgements has no prefetch window to bound it, so a RabbitMQ ingestor in MODE NO
 # ACK held whatever its broker sent. RabbitMQ lets no client pause a channel. Pin the 4.13.0 fork
@@ -1059,9 +1063,18 @@ jaq-std = { git = "https://github.com/nervix-io/jaq.git", rev = "6459f05f7d47458
 [profile.release]
 panic = "unwind"
 
+# Line tables keep file and line in panics and backtraces, while full type and variable information
+# for every generic instantiation made the test binaries several gigabytes and their codegen and
+# linking the largest backend cost of an incremental rebuild. A debugger session that needs
+# variables sets CARGO_PROFILE_DEV_DEBUG=full for its build.
+[profile.dev]
+debug = "line-tables-only"
+
 # Loom's coordinator has a fixed coroutine stack before it can start our larger model stacks.
-# Reduce instrumented allocation frames while retaining the dev profile's diagnostics and checks.
+# Reduce instrumented allocation frames while retaining the dev profile's diagnostics and checks,
+# with full debug information.
 [profile.loom]
+debug = "full"
 debug-assertions = true
 inherits = "dev"
 opt-level = 1

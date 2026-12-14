@@ -17,12 +17,16 @@ use error_stack::Report;
 use error_stack::ResultExt as _;
 use meticulous::ResultExt as _;
 
+#[cfg(not(feature = "shuttle"))]
+use super::process_exit::{ExitBound, ExitStep, ServerProcess};
 use super::{
     AppError, Application, Args, Command, TerminationSignals, TracingGuard,
     cli_completions::print_completions,
 };
 #[cfg(not(feature = "shuttle"))]
 use super::{RuntimeThreadOverrides, RuntimeThreadSettings, init_tracing};
+#[cfg(not(feature = "shuttle"))]
+use crate::runtime::OnnxRuntimeTelemetry;
 
 /// Runs this process as the server, from its own command line to its exit. The `nervix-server`
 /// executable is this call, and a test process that re-executes itself under the server's name
@@ -31,6 +35,13 @@ use super::{RuntimeThreadOverrides, RuntimeThreadSettings, init_tracing};
 /// no such entry point.
 #[cfg(not(feature = "shuttle"))]
 pub fn run_server_process() -> Result<(), Report<AppError>> {
+    // Every node loads ONNX Runtime at startup to detect what it can run, and the library reads
+    // its telemetry switch once, when it first loads.
+    // SAFETY: this is the process's first step. The `nervix-server` executable's `main` and a test
+    // process re-executed under the server's name make this call before anything else, so no other
+    // thread exists yet; every thread of the process, the termination-signal thread first, starts
+    // below.
+    unsafe { OnnxRuntimeTelemetry::disable_before_any_thread() };
     // Reading the module starts no thread and needs no runtime, signal, setting or node option.
     if Args::requests_crypto_module(std::env::args_os()) {
         return report_crypto_module();
@@ -110,17 +121,20 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
         let _entered = runtime.enter();
         init_tracing(application.trace_export())?
     };
+    #[cfg(feature = "testing")]
+    ServerProcess::register_exit_handler_that_never_returns_if_asked();
+    let shutdown = application.shutdown.clone();
     let result = runtime.block_on(async {
         let blocking = runtime_settings.blocking_capacity();
         tracing::info!(
             target: "nervix_server::application",
-            worker_threads = runtime_settings.worker_threads().get(),
-            blocking_threads = blocking.threads().get(),
-            connector_blocking_permits = blocking.connector_permits().value().get(),
-            data_path_permits = permits.data_path.get(),
-            password_permits = permits.password.get(),
-            control_permits = permits.control.get(),
-            thread_stack_size = runtime_settings.thread_stack_size().as_u64(),
+            execution_async_worker_threads = runtime_settings.worker_threads().get(),
+            blocking_pool_thread_ceiling = blocking.threads().get(),
+            execution_connector_blocking_permits = blocking.connector_permits().value().get(),
+            execution_data_path_permits = permits.data_path.get(),
+            execution_password_permits = permits.password.get(),
+            execution_control_permits = permits.control.get(),
+            execution_thread_stack_bytes = %runtime_settings.thread_stack_size(),
             "the native runtime capacity was resolved"
         );
         termination_signals.supervise(application.shutdown.clone())?;
@@ -128,12 +142,27 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
             .run_with_tracing(Some(&tracing_guard), Some(protected_blocking.clone()))
             .await
     });
+    // The node has stopped. Whatever the process still waits for shares the exit bound, which
+    // ends the process with the status this run chose once the task grace period has passed.
+    let exit = ExitBound::arm(
+        ServerProcess,
+        shutdown.teardown_finished_at(),
+        shutdown.task_grace_period(),
+        &result,
+    );
     protected_blocking.shutdown();
+    exit.enter(ExitStep::TraceExport);
+    tracing_guard.flush_within(exit.remaining());
+    exit.enter(ExitStep::NativeRuntime);
+    drop(runtime);
+    exit.enter(ExitStep::ExitHandlers);
     result
 }
 
 /// Runs the command line on a runtime the caller owns, with termination signals registered
 /// before that runtime started. The native process entry point sizes its runtime before entering it.
+/// The caller's process keeps ONNX Runtime's telemetry off before it starts any thread
+/// ([`OnnxRuntimeTelemetry`](crate::runtime::OnnxRuntimeTelemetry)), as the native one does.
 pub async fn run_cli(
     args: Args,
     termination_signals: TerminationSignals,

@@ -3308,7 +3308,13 @@ the server. The options and environment variables a scenario gives the process a
 that removal, written exactly as the scenario states them, so a scenario can hand the node a value
 it must refuse; such a scenario starts the process without waiting for readiness and asserts how it
 exits. A scenario about what the node's log records hands it an operator's trace filter as
-`RUST_LOG` and waits for readiness as usual. A claim about a
+`RUST_LOG` and waits for readiness as usual. The suite keeps ONNX Runtime's telemetry off for
+itself before it starts any thread, as a server does ([ONNX Runtime
+Telemetry](node-settings.md#onnx-runtime-telemetry)), so neither its in-process nodes nor the
+server children that inherit its environment start the library's uploader. The scenario about the
+server's own switch removes every variable with which the library turns its telemetry off on its
+own, the CI markers included, and names a cache directory of the process's own in `XDG_CACHE_HOME`,
+where the library would keep its telemetry state. A claim about a
 node process dying while its peers keep running, such as what a client producer is told when the
 node that executes its ingestor or serves its session is killed or frozen, runs the three-process
 cluster and faults one member, because only a real process death closes, or stops answering on,
@@ -3337,6 +3343,21 @@ HTTP admission by 60 seconds. Those failures quote the last 80 lines of the proc
 the fixture kills the process, so cleanup never waits for a graceful stop and a failed scenario
 never leaves a server running. What the process does between a signal and its exit is product
 behavior; see [Shutdown And Recovery](./shutdown.md#exit-status).
+
+**A process that does not exit.** A process still running when its exit wait ends describes itself
+before the fixture's drop kills it. The failure quotes the observation of the process and its host
+that a failed startup quotes, described below, and the stack of every thread, which `gdb` reads from
+outside the process. The observation says what each thread waits in; the stacks say which code
+waits, which the observation cannot: a server's runtime threads share one name, and a blocking call
+that never returns sleeps in the same futex as an idle worker. Every launch names the harness as the
+process's tracer before it executes (`prctl(PR_SET_PTRACER)`), so the debugger, a child of the
+harness and therefore the process's sibling, may attach under the Yama `ptrace_scope` of one that
+most hosts run with. The debugger loads the executable with its debug information, which it needs
+both to name the executable's frames and to unwind through them; for the debug test build that
+takes about a minute. Threads whose stacks are the same are listed once with their count and names,
+so a server's idle runtime workers take one entry. The read has 180 seconds and its description at
+most 64 KiB. A host without `gdb` gets the observation alone, and the failure says why the stacks
+are missing. A startup that fails is described with the same stacks.
 
 A whole-cluster restart polls every persisted voter's executable read, launch and readiness
 concurrently, then checks convergence through public status endpoints. Each voter retains its own
@@ -3377,8 +3398,10 @@ lets any other socket bind a drawn port: an outbound connection's ephemeral port
 container, or a node of a sibling worktree. The retained case is a launch of the instrumented server
 on 19 October 2026 that spent 8.4 seconds reading its executable and then found its web console port
 taken. A process that cannot bind a listener exits with status 1 after writing its report on
-standard error, such as `Error: failed to bind web console listen address`. When the readiness wait
-sees the process exit, it reads the outermost context of that report, without the escape sequences
+standard error, such as
+`Error: failed to bind the web console listen address --web-console-listen-addr`. When the
+readiness wait sees the process exit, it reads the outermost context of that report, without the
+escape sequences
 that emphasise it, and classifies it with the same table as a [node startup](#node-startup): a gRPC,
 HTTP, HTTPS, observability or web console listener, or the interconnect transport's listener, that
 another process bound first is transient and selects that listener alone. Every other ending, and an

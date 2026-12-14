@@ -1064,13 +1064,13 @@ async fn an_ingestor_looks_its_queue_up_once_its_first_resume_made_it_ready() {
         .expect("an ingestor without its queue's URL asks to resume");
     assert!(matches!(batch, IngestorBatch::ResumeRequired));
 
-    assert_eq!(
+    assert!(matches!(
         ingestor
             .resume(&host)
             .await
             .expect("resuming acquires nothing"),
         IngestorResume::Ready
-    );
+    ));
     verify_ingestor(&mut ingestor, &host)
         .await
         .expect("an ingestor that has not resolved its queue looks it up")
@@ -1086,13 +1086,13 @@ async fn an_ingestor_looks_its_queue_up_once_its_first_resume_made_it_ready() {
         requests[0]
     );
     // The stand-in no longer listens, so only an ingestor that kept the URL is ready again.
-    assert_eq!(
+    assert!(matches!(
         ingestor
             .resume(&host)
             .await
             .expect("an ingestor that has its queue's URL sends no request"),
         IngestorResume::Ready
-    );
+    ));
     assert!(
         verify_ingestor(&mut ingestor, &host).await.is_none(),
         "an ingestor that holds its queue's URL sends no lookup"
