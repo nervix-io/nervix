@@ -1275,9 +1275,15 @@ The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/inte
   any order. Full effect follows the last adoption, with rollback in reverse. Other prerequisites
   change only by provisioning. Cluster parameters cannot change in a roll. Only prerequisites
   reject incompatible peers. Mixed values in the current shape add no alternate representation.
-- Use the definition's `NAME` for each option. New names take `--<area>-<name>` and the environment
-  twin uses `NERVIX_` plus the name in upper snake case. Expose resolved settings with secrets
-  redacted, including per-node capabilities and committed-versus-running drift.
+- Name each server option for the service or operation it configures and the property it controls.
+  Include the transport, direction or unit when it distinguishes uses. For example, a gRPC listen
+  address for client sessions names client sessions, gRPC and the listen address. A protocol alone
+  (`grpc`, `http`, `websocket`), the word `protocol`, or a bare property such as `addr` cannot
+  identify the owner. For a shared option, name the common scope and list its consumers in help.
+  Review names against the code that uses the value, including provisioning and diagnostic options.
+- Use the definition's `NAME` for each declared setting. The environment twin uses `NERVIX_` plus
+  the option name in upper snake case. Expose resolved settings with secrets redacted, including
+  per-node capabilities and committed-versus-running drift.
 - Server command-line, startup settings or initialization changes update the operator's generated
   startup command, chart and example in the same delivery, verified by the server image
   deployment check. [Kubernetes operator](docs/src/installation-kubernetes.md#deployment-qualification)

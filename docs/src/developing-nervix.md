@@ -137,6 +137,16 @@ retries its own transient network failures. Offline, trunk stops at once when th
 reports another version. The image's `builder` stage runs the same installer,
 `python3 scripts/wasm_bindgen.py install`, before its own offline trunk build.
 
+### Debug information in development builds
+
+The `dev` and `test` profiles emit line tables only (`debug = "line-tables-only"`): panics and
+backtraces keep their files and lines, and debuggers step by source line, but variables and types
+are not described. Full type information for every generic instantiation made the test binaries
+several gigabytes and was the largest code-generation and linking cost of an incremental rebuild.
+For a debugger session that needs variables, build with `CARGO_PROFILE_DEV_DEBUG=full`, which
+rebuilds the dependency graph under that setting. The `loom` profile keeps full debug information,
+and the `fuzz` profile sets its own.
+
 ## Build Container Images
 
 ```bash

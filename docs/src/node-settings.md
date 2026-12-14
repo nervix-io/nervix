@@ -28,6 +28,12 @@ Canonical Kafka start admission derives its deadline from the interconnect check
 contract. Selecting and durably adopting a start cut waits for that transfer, so it shares the
 existing transfer budget rather than defining another numeric policy or operator option.
 
+A server option's long name identifies the service or operation it configures and the property
+it controls. A client-session gRPC listen address, for example, must be distinguishable from a
+peer address or a trace export destination in a startup command. When several services use one
+value, its name describes their common scope and its help identifies the services. The environment
+variable uses the same name in upper snake case with the `NERVIX_` prefix.
+
 Changes to the server's command line, startup settings and initialization contract keep the shipped
 Kubernetes operator's generated startup command, chart and example current in the same delivery.
 The server-image [deployment checks](installation-kubernetes.md#deployment-qualification) qualify
