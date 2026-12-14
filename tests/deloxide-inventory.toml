@@ -23,7 +23,7 @@ evidence = true
 features = ["testing"]
 id = "relay-body-interruption"
 kind = "libtest-each"
-marker = "runtime::remote_dispatch::receiver_restart_tests::a_body_broken_after_grant_is_resent_once_at_the_next_position"
+marker = "runtime::remote_dispatch::receiver_restart_tests::diagnostic_relay_body_interruption"
 package = "nervix-server"
 selections = [
   "deloxide",
@@ -44,7 +44,7 @@ selections = [
   "deloxide-stress",
   "deloxide-stress-restore",
 ]
-test = "runtime::remote_dispatch::receiver_restart_tests::a_body_broken_after_grant_is_resent_once_at_the_next_position"
+test = "runtime::remote_dispatch::receiver_restart_tests::diagnostic_relay_body_interruption"
 
 [[invocation]]
 bound_seconds = 120
@@ -52,7 +52,7 @@ evidence = true
 features = ["testing"]
 id = "relay-body-cancellation"
 kind = "libtest-each"
-marker = "runtime::remote_dispatch::receiver_restart_tests::a_grant_cancelled_before_its_body_is_resent_once_at_the_next_position"
+marker = "runtime::remote_dispatch::receiver_restart_tests::diagnostic_relay_body_cancellation"
 package = "nervix-server"
 selections = [
   "deloxide",
@@ -73,7 +73,7 @@ selections = [
   "deloxide-stress",
   "deloxide-stress-restore",
 ]
-test = "runtime::remote_dispatch::receiver_restart_tests::a_grant_cancelled_before_its_body_is_resent_once_at_the_next_position"
+test = "runtime::remote_dispatch::receiver_restart_tests::diagnostic_relay_body_cancellation"
 
 [[invocation]]
 bound_seconds = 600
