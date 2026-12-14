@@ -47,7 +47,8 @@ fn client_entries(entropy: &mut Entropy<'_>) -> Vec<ClientConfigEntry> {
             value: max_message_size.to_string(),
         },
     ];
-    if let Some(bind) = entropy.pick([None, Some("TRUE"), Some("False")]) {
+    let bind = entropy.pick([None, Some("TRUE"), Some("False")]);
+    if let Some(bind) = bind {
         entries.push(ClientConfigEntry {
             key: "bind".to_owned(),
             value: bind.to_owned(),
@@ -61,6 +62,19 @@ fn client_entries(entropy: &mut Entropy<'_>) -> Vec<ClientConfigEntry> {
                 value: milliseconds.to_string(),
             });
         }
+    }
+    // A listening client states the most connections its socket holds, up to the largest count the
+    // machine can represent. A connecting client never states it.
+    if let Some(bind) = bind
+        && bind.eq_ignore_ascii_case("true")
+    {
+        let most_connections =
+            u64::try_from(usize::MAX).assured("usize::MAX fits u64 on every supported target");
+        let max_connections = entropy.boundary_biased(1..=most_connections);
+        entries.push(ClientConfigEntry {
+            key: "max_connections".to_owned(),
+            value: max_connections.to_string(),
+        });
     }
     let rotation = entropy.count(entries.len());
     entries.rotate_left(rotation);

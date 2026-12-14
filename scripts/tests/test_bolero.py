@@ -732,7 +732,7 @@ class InventoryTests(unittest.TestCase):
             "registry-stored-models": 79,
             "registry-stored-models-corruption": 79,
             "domain-writes": 6,
-            "client-config-schema": 33,
+            "client-config-schema": 34,
             "console-client-drafts": 34,
             "cluster-identity-record-rkyv": 6,
             "node-settings-command-line": 49,

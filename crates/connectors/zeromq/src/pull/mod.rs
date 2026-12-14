@@ -2,9 +2,9 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Binding or connecting the PULL socket on resume with the client's
-//!   `max_message_size` on every frame its peers send, reading the first frame as the payload, and
-//!   dropping the socket after a receive failure.
+//! - **Owns.** Binding the PULL socket on resume for at most the client's `max_connections` peers,
+//!   or connecting it, with the client's `max_message_size` on every frame its peers send, reading
+//!   the first frame as the payload, and dropping the socket after a receive failure.
 //! - **Depends on.** The connector contract, typed client configuration, `error-stack`,
 //!   `nervix-primitives` for cooperative scheduling, and the ZeroMQ driver.
 //! - **Must not know.** Host retry cadence, runtime collectors, relays, branches, schedules,
@@ -28,13 +28,12 @@ use nervix_connector::{
     BrokerIngestorConnector, IngestMessageHeaders, IngestMetadataRow, IngestorBatch,
     IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost, IngestorMessage,
     IngestorReadCancellation, IngestorResult, IngestorResume, NoIngestHeaders, client_config_value,
-    optional_bool_client_config_value,
 };
 use nervix_models::{ClientConfigEntry, ConnectorKind};
 use thiserror::Error;
 use zeromq::{PullSocket, Socket, SocketRecv, ZmqError, ZmqMessage};
 
-use crate::message_size::ZeroMqMessageSize;
+use crate::{attachment::ZeroMqAttachment, message_size::ZeroMqMessageSize};
 
 const ZEROMQ: ConnectorKind = ConnectorKind::ZeroMq;
 
@@ -81,27 +80,32 @@ impl ZeroMqPullIngestorPlan {
 
     /// Opens the PULL socket. A peer that announces a frame taking its message past the client's
     /// `max_message_size` loses its connection before anything is reserved for the frame, and the
-    /// socket keeps reading its other peers.
+    /// socket keeps reading its other peers. A listening socket holds at most the client's
+    /// `max_connections` connections and closes one beyond them at once.
     async fn pull_socket(&self) -> ZeroMqPullIngestorResult<PullSocket> {
         let addr = Self::addr_from_config(&self.config)?;
-        let bind = Self::binds(&self.config)?;
+        let attachment = ZeroMqAttachment::from_config(&self.config)
+            .change_context(ZeroMqPullIngestorError::ClientConfig)?;
         let message_size = ZeroMqMessageSize::from_config(&self.config)
             .change_context(ZeroMqPullIngestorError::ClientConfig)?;
-        let mut socket = PullSocket::with_options(message_size.socket_options());
-        if bind {
-            socket.bind(&addr).await.map_err(|source| {
-                Report::new(ZeroMqPullIngestorError::Bind {
-                    addr: addr.clone(),
-                    source,
-                })
-            })?;
-        } else {
-            socket.connect(&addr).await.map_err(|source| {
-                Report::new(ZeroMqPullIngestorError::Connect {
-                    addr: addr.clone(),
-                    source,
-                })
-            })?;
+        let mut socket = PullSocket::with_options(attachment.socket_options(message_size));
+        match attachment {
+            ZeroMqAttachment::Listen { .. } => {
+                socket.bind(&addr).await.map_err(|source| {
+                    Report::new(ZeroMqPullIngestorError::Bind {
+                        addr: addr.clone(),
+                        source,
+                    })
+                })?;
+            }
+            ZeroMqAttachment::Connect => {
+                socket.connect(&addr).await.map_err(|source| {
+                    Report::new(ZeroMqPullIngestorError::Connect {
+                        addr: addr.clone(),
+                        source,
+                    })
+                })?;
+            }
         }
         Ok(socket)
     }
@@ -109,12 +113,6 @@ impl ZeroMqPullIngestorPlan {
     fn addr_from_config(config: &[ClientConfigEntry]) -> ZeroMqPullIngestorResult<String> {
         client_config_value(config, "addr", ZEROMQ)
             .change_context(ZeroMqPullIngestorError::ClientConfig)
-    }
-
-    fn binds(config: &[ClientConfigEntry]) -> ZeroMqPullIngestorResult<bool> {
-        let bind = optional_bool_client_config_value(config, "bind")
-            .change_context(ZeroMqPullIngestorError::ClientConfig)?;
-        Ok(bind.unwrap_or(false))
     }
 }
 
@@ -345,12 +343,20 @@ mod tests {
     }
 
     impl BoundIngestor {
-        /// Binds a PULL ingestor whose client admits messages of `max_message_size`.
+        /// Binds a PULL ingestor whose client admits messages of `max_message_size` and holds
+        /// more connections than any test opens.
         async fn bind(max_message_size: &str) -> Self {
+            Self::bind_holding(max_message_size, "16").await
+        }
+
+        /// Binds a PULL ingestor whose client admits messages of `max_message_size` and holds at
+        /// most `max_connections` connections.
+        async fn bind_holding(max_message_size: &str, max_connections: &str) -> Self {
             let address = free_loopback_address().await;
             let plan = ZeroMqPullIngestorPlan::new(vec![
                 entry("addr", &format!("tcp://{address}")),
                 entry("bind", "true"),
+                entry("max_connections", max_connections),
                 entry("max_message_size", max_message_size),
             ]);
             let host = FakeIngestorHost::default().host();
@@ -433,11 +439,6 @@ mod tests {
             ZeroMqPullIngestorPlan::addr_from_config(&config).expect("addr"),
             "tcp://127.0.0.1:5555"
         );
-        assert!(ZeroMqPullIngestorPlan::binds(&config).assured("TRUE is a valid Boolean"));
-        assert!(
-            !ZeroMqPullIngestorPlan::binds(&[entry("addr", "tcp://127.0.0.1:5555")])
-                .assured("omitting bind selects connect")
-        );
 
         let error = ZeroMqPullIngestorPlan::addr_from_config(&[]).expect_err("missing zeromq addr");
         assert!(matches!(
@@ -448,6 +449,91 @@ mod tests {
             format!("{error:?}").contains("missing ZEROMQ client config key 'addr'"),
             "the cause names the missing key: {error:?}"
         );
+    }
+
+    /// Reads one message from `ingestor` and returns its payload.
+    async fn read_one(bound: &mut BoundIngestor) -> Vec<u8> {
+        let cancellation = IngestorReadCancellation::new();
+        let batch = timeout(
+            PEER_BOUND,
+            bound
+                .ingestor
+                .next_batch(&bound.host, one_message(), &cancellation),
+        )
+        .await
+        .assured("a message arrives")
+        .assured("the read succeeds");
+        let IngestorBatch::Messages(messages) = batch else {
+            panic!("the read returns a message");
+        };
+        messages
+            .iter()
+            .map(|message| message.payload().to_vec())
+            .collect::<Vec<_>>()
+            .concat()
+    }
+
+    /// Connects a well-behaved PUSH peer to `address`, connecting again while the socket closes
+    /// its connections at once, as a ZeroMQ peer does by itself.
+    async fn admitted_pusher(address: SocketAddr) -> PushSocket {
+        timeout(PEER_BOUND, async {
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let mut pusher = PushSocket::new();
+                if pusher.connect(&format!("tcp://{address}")).await.is_ok() {
+                    return pusher;
+                }
+            }
+        })
+        .await
+        .assured("the socket admits the peer once it has room")
+    }
+
+    /// A listening ingestor holds at most its client's `max_connections`: one beyond them is
+    /// closed before the socket sends anything, and the peer it holds keeps delivering.
+    #[nervix_primitives::test]
+    async fn a_listening_ingestor_closes_a_connection_beyond_max_connections_and_reads_its_peer() {
+        let mut bound = BoundIngestor::bind_holding("1024", "1").await;
+        let mut held = admitted_pusher(bound.address).await;
+
+        let mut extra = ScriptedPeer::connect(bound.address).await;
+
+        assert_eq!(
+            extra.bytes_until_closed(PEER_BOUND).await,
+            Some(0),
+            "the socket answered a connection beyond its max_connections"
+        );
+        held.send(ZmqMessage::from("kept"))
+            .await
+            .assured("the held peer sends");
+        assert_eq!(read_one(&mut bound).await, b"kept");
+    }
+
+    /// A peer that disconnects gives its place back while the ingestor reads, so the next peer
+    /// connects and delivers.
+    #[nervix_primitives::test]
+    async fn a_listening_ingestor_admits_a_new_peer_once_one_disconnects() {
+        let mut bound = BoundIngestor::bind_holding("1024", "1").await;
+        let mut first = admitted_pusher(bound.address).await;
+        first
+            .send(ZmqMessage::from("first"))
+            .await
+            .assured("the first peer sends");
+        assert_eq!(read_one(&mut bound).await, b"first");
+        drop(first);
+
+        // The socket notices the first peer's end while the ingestor reads.
+        let address = bound.address;
+        let second = nervix_primitives::task::spawn(async move {
+            let mut second = admitted_pusher(address).await;
+            second
+                .send(ZmqMessage::from("second"))
+                .await
+                .assured("the second peer sends");
+            second
+        });
+        assert_eq!(read_one(&mut bound).await, b"second");
+        drop(second.await.assured("the second peer's task completes"));
     }
 
     #[nervix_primitives::test]
@@ -485,6 +571,7 @@ mod tests {
         let plan = ZeroMqPullIngestorPlan::new(vec![
             entry("addr", &addr),
             entry("bind", "true"),
+            entry("max_connections", "16"),
             entry("max_message_size", "1024"),
         ]);
         let host = FakeIngestorHost::default().host();
@@ -589,6 +676,7 @@ mod tests {
         let plan = ZeroMqPullIngestorPlan::new(vec![
             entry("addr", &format!("tcp://{taken}")),
             entry("bind", "true"),
+            entry("max_connections", "16"),
             entry("max_message_size", "1024"),
         ]);
         let host = FakeIngestorHost::default().host();
