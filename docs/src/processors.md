@@ -745,7 +745,10 @@ you have measured; see [Capacity Planning](capacity-planning.md#per-branch-cost-
 `working memory: released` or `working memory: retained`. Nervix also sets every other option of
 the ONNX Runtime session itself rather than leaving it to the library: one operator thread and one
 graph thread (see [Execution](#execution)), and the library's full graph optimization level. The
-binding inspection at `CREATE` never runs the model, and its session is always released.
+library's own telemetry is off for the whole process, so a server sends nothing to Microsoft
+whether or not it runs an inferencer; see [ONNX Runtime
+Telemetry](node-settings.md#onnx-runtime-telemetry). The binding inspection at `CREATE` never runs
+the model, and its session is always released.
 
 ### Execution
 
