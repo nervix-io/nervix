@@ -16,8 +16,8 @@ use async_trait::async_trait;
 use meticulous::ResultExt as _;
 use nervix_connector::{
     BrokerIngestorConnector as _, DomainOffsetInitialization, DomainOffsetPosition,
-    DomainOffsetResult, DomainOffsetServices, DomainOffsets, IngestorConnector, IngestorHost,
-    OutwardTlsPolicy, PartitionInspectorHost,
+    DomainOffsetResult, DomainOffsetServices, DomainOffsets, HostAnnouncement, IngestorConnector,
+    IngestorHost, OutwardTlsPolicy, PartitionInspectorHost,
 };
 use nervix_connector_fake::FakeIngestorHost;
 use nervix_execution::{AdmissionError, Executor, MemoryClass};
@@ -145,6 +145,11 @@ impl DomainOffsetServices for UnreachedOffsets {
         Some(1)
     }
 
+    /// A registration reaches no broker, and nothing here announces a change.
+    fn assignment_change(&self) -> HostAnnouncement {
+        HostAnnouncement::new(std::future::pending())
+    }
+
     async fn initialization(
         &self,
         _partitions: &[i32],
@@ -265,7 +270,6 @@ async fn domain_ingestor(
     host: &IngestorHost,
 ) -> KafkaTopicIngestor {
     let plan = KafkaTopicIngestorPlan {
-        settings: crate::KafkaTopicIngestorSettings::default(),
         config: vec![
             ClientConfigEntry {
                 key: "bootstrap.servers".to_string(),

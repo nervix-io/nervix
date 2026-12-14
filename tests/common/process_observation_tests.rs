@@ -212,3 +212,41 @@ async fn a_description_orders_groups_from_the_largest() {
     };
     assert!(futex < disk, "{description}");
 }
+
+#[nervix_primitives::test]
+async fn a_child_opening_a_fifo_nothing_writes_to_is_counted_in_its_kernel_wait() {
+    let directory = tempfile::tempdir().assured("the test host creates a temporary directory");
+    let fifo = directory.path().join("never-written");
+    nix::unistd::mkfifo(
+        &fifo,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .assured("the test may create a FIFO in its own temporary directory");
+    let opening = Command::new("cat")
+        .arg(&fifo)
+        .kill_on_drop(true)
+        .spawn()
+        .assured("the test host runs cat");
+    let pid = opening
+        .id()
+        .assured("a child that was just spawned has a process id");
+    let sleeping = StandInChild::sleeping();
+    sleeping.observe_asleep().await;
+
+    let deadline = PhaseDeadline::after(STATE_BUDGET);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let observation = ProcessObservation::of(pid).await;
+        if observation.threads_waiting_in("wait_for_partner") == 1 {
+            break;
+        }
+        if deadline.has_passed() {
+            panic!("cat never waited to open the FIFO:\n{observation}");
+        }
+        deadline.pause(STATE_POLL_INTERVAL).await;
+    }
+
+    let asleep = ProcessObservation::of(sleeping.pid).await;
+    assert_eq!(asleep.threads_waiting_in("wait_for_partner"), 0, "{asleep}");
+    drop(opening);
+}

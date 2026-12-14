@@ -4,8 +4,9 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** The checks that only the node originating a unit's offsets starts it, that its
-//!   connector reads and commits them through its host handle, and that a rebind hands exactly the
-//!   unit that runs on them its next originator.
+//!   connector reads and commits them through its host handle, that a registration for the next
+//!   change of its partitions completes only once a revision the node installs changes them, and
+//!   that a rebind hands exactly the unit that runs on them its next originator.
 //! - **Depends on.** The production composition path, the replicated offset state, a loopback
 //!   cluster of one node, the composing-node fixture and the scripted connector.
 //! - **Must not know.** Broker drivers, relays, or how a schedule places a unit.
@@ -15,6 +16,9 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::pin::pin;
+
+use futures_util::FutureExt as _;
 use nervix_connector::{DomainOffsetError, DomainOffsetPosition, DomainOffsetStart, DomainOffsets};
 use nervix_connector_fake::{FakeIngestor, FakeKafkaTopic, IngestorObservations};
 use nervix_models::ConnectorKind;
@@ -205,4 +209,92 @@ async fn a_rebind_hands_the_unit_that_runs_on_the_offsets_its_next_originator() 
         }
     );
     assert_eq!(bound.recorded(), Some(3));
+}
+
+/// The partitions the cluster committed for the fixture's ingestor: two, observed at `epoch`.
+fn committed_partitions(epoch: u64) -> nervix_models::PartitionTopology {
+    let mut topology = nervix_models::PartitionTopology::default();
+    topology.sources.insert(
+        named("source"),
+        nervix_models::SourcePartitionObservation {
+            configuration: nervix_models::PartitionSourceFingerprint::from_digest([1; 32]),
+            partitions: Some(two_partitions()),
+            epoch,
+        },
+    );
+    topology
+}
+
+fn two_partitions() -> nervix_models::ExternalPartitionSet {
+    nervix_models::ExternalPartitionSet::Partitioned(
+        std::num::NonZeroU32::new(2).assured("two is positive"),
+    )
+}
+
+/// A unit's registration for the next change of its partitions, taken before it reads them, looks
+/// again at every revision the node installs for its domain, and completes only for one that
+/// changes what the unit read. A revision that commits nothing for the unit changes nothing, and
+/// neither does one that commits the partitions but holds the unit back; the unit then reads the
+/// partitions the revision that lifts the hold commits.
+#[nervix_primitives::test]
+async fn a_units_registration_completes_only_once_an_installed_revision_changes_its_partitions() {
+    let node = ComposingNode::resolving().await;
+    let originator = node
+        .offsets()
+        .bind(LOCAL_NODE, "node-2")
+        .assured("the node is bound as the primary");
+    let start = node.compose(plan().committing_through(originator)).await;
+    let offsets = reached(&start);
+
+    let registration = offsets.assignment_change();
+    let read = offsets
+        .initialization(&[0, 1])
+        .await
+        .assured("a domain that resumes reads what it recorded");
+    assert!(read.assignment.is_none());
+    let mut arrival = pin!(registration.arrived());
+
+    install_test_domain_revision(
+        &node.runtime,
+        &node.domain,
+        test_topology_revision(&node.domain, nervix_models::PartitionTopology::default()),
+        DomainRoutingSnapshot::default(),
+    );
+    assert!(
+        arrival.as_mut().now_or_never().is_none(),
+        "a revision that commits no partitions for the unit leaves it waiting"
+    );
+
+    let mut held_back = committed_partitions(2);
+    held_back.suspended.insert(named("source"));
+    install_test_domain_revision(
+        &node.runtime,
+        &node.domain,
+        test_topology_revision(&node.domain, held_back),
+        DomainRoutingSnapshot::default(),
+    );
+    assert!(
+        arrival.as_mut().now_or_never().is_none(),
+        "a revision that commits the partitions but holds the unit back leaves it waiting"
+    );
+
+    install_test_domain_revision(
+        &node.runtime,
+        &node.domain,
+        test_topology_revision(&node.domain, committed_partitions(3)),
+        DomainRoutingSnapshot::default(),
+    );
+    arrival.await;
+    let read = offsets
+        .initialization(&[0, 1])
+        .await
+        .assured("a domain that resumes reads what it recorded");
+    assert_eq!(
+        read.assignment,
+        Some(nervix_models::ExternalPartitionAssignment {
+            partitions: two_partitions(),
+            readers: std::num::NonZeroU64::MIN,
+            epoch: 3,
+        })
+    );
 }

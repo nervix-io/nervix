@@ -6,8 +6,9 @@
 //!   the interleavings of a lost broker connection with the broker loop's acknowledgements and
 //!   rejections, the interleavings of a drain's observation with a batch's confirmation, the
 //!   interleavings of a quiesce change or a stop with the broker loop's hold while its `RATE LIMIT`
-//!   allowance is spent, and the interleavings of quiesce changes and a stop with the waits of the
-//!   broker loop's retry cadence.
+//!   allowance is spent, the interleavings of quiesce changes and a stop with the waits of the
+//!   broker loop's retry cadence, and the interleavings of an announcement, a quiesce change or a
+//!   stop with a broker resume that waits for what its host announces.
 //! - **Depends on.** The production ingestor loops, ingestor contract, quiesce control, the runtime's
 //!   batch acknowledgement and confirmed ACK roots, the gathering doubles of the read tests, the
 //!   connection-bound doubles of the reconnect tests and Shuttle.
@@ -18,7 +19,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use nervix_connector::{IngestMetadataRow, IngestorReadCancellation};
+use nervix_connector::{HostAnnouncement, IngestMetadataRow, IngestorReadCancellation};
 use nervix_connector_fake::{FakeIngestor as ChannelIngestor, FakeMessage as ChannelMessage};
 use nervix_model_harness::shuttle::{check_pct, check_random};
 // The dispatch count is a record: an unmodeled atomic is not a Shuttle scheduling point, so it
@@ -1598,5 +1599,124 @@ fn shuttle_every_failed_attempt_waits_on_the_one_cadence_beside_quiesce_changes_
     for stops in [false, true] {
         check_random(move || failures_beside_quiesce_changes(stops), 500);
         check_pct(move || failures_beside_quiesce_changes(stops), 500, 3);
+    }
+}
+
+/// What ends a broker resume's wait for what its host announces.
+#[derive(Clone, Copy, Debug)]
+enum EndsTheWait {
+    /// The announcement arrives.
+    Announcement,
+    /// The ingestor's quiesce control changes.
+    QuiesceChange,
+    /// The ingestor stops.
+    Stop,
+}
+
+/// How many turns the check gives the loop to record its waiting resume.
+const WAITING_TURNS: usize = 1024;
+
+/// Counts the registrations a loop let go of, as it lets go of the one it waited on once the wait
+/// ends or the loop stops.
+struct LetGo(StdArc<AtomicUsize>);
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A broker resume that waits for what its host announces, which `ends` ends while the loop may be
+/// anywhere between the resume and its wait. A quiesce change before the resume restarts the
+/// resume instead, so the check changes the quiesce control only once the resume waits.
+fn a_waiting_resume_meets(ends: EndsTheWait) {
+    shuttle::future::block_on(async move {
+        let observations = Arc::new(nervix_primitives::sync::blocking::Mutex::new(
+            nervix_connector_fake::IngestorObservations::default(),
+        ));
+        let (announce, announcement) = oneshot::channel::<()>();
+        let let_go = StdArc::new(AtomicUsize::new(0));
+        let registration = LetGo(StdArc::clone(&let_go));
+        let mut connector = ChannelIngestor::empty(observations.clone());
+        connector.resume_results = [Ok(IngestorResume::Waiting {
+            until: HostAnnouncement::new(async move {
+                let _registration = registration;
+                // A sender dropped unsent ends no wait: only a sent announcement does.
+                if announcement.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }),
+        })]
+        .into();
+        let changed = Arc::new(Notify::new());
+        let mut host = super::tests::FakeHost::running(observations.clone());
+        host.quiesce_change = Some(changed.clone());
+        let lifecycle = host.lifecycle.clone();
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let loop_task = nervix_primitives::task::spawn(run_ingestor_instance_with_retry(
+            connector,
+            IngestorLoopHost::new(host),
+            sequential_policy(PositionClass::Replayable),
+            shutdown_rx,
+            nervix_connector::RetryBackoffSettings::default(),
+        ));
+        nervix_primitives::task::yield_now().await;
+        match ends {
+            EndsTheWait::Announcement => announce
+                .send(())
+                .assured("the waiting loop keeps the announcement until it arrives"),
+            EndsTheWait::QuiesceChange => {
+                let mut turns = 0;
+                while lifecycle.lock().resumes.is_empty() {
+                    turns += 1;
+                    assert!(turns < WAITING_TURNS, "the loop never resumed its ingestor");
+                    nervix_primitives::task::yield_now().await;
+                }
+                changed.notify_one();
+            }
+            EndsTheWait::Stop => {
+                shutdown.send_replace(true);
+            }
+        }
+        loop_task.await.assured(JOIN);
+
+        let resumes = lifecycle.lock().resumes.clone();
+        match ends {
+            // The resume after the wait finds the ingestor ready, and its read finds the transport
+            // closed, which ends the loop.
+            EndsTheWait::Announcement | EndsTheWait::QuiesceChange => assert_eq!(
+                resumes,
+                [IngestorResumeOutcome::Waiting, IngestorResumeOutcome::Ready],
+                "{ends:?} resumes the waiting ingestor once"
+            ),
+            // Nothing else ends the wait, and no timer resumes the ingestor before it stops. A stop
+            // that meets the loop before its resume ends it before it resumes at all.
+            EndsTheWait::Stop => assert!(
+                resumes.is_empty() || resumes == [IngestorResumeOutcome::Waiting],
+                "a stopped loop does not resume its waiting ingestor again: {resumes:?}"
+            ),
+        }
+        assert!(lifecycle.lock().transport_failures.is_empty());
+        // Whatever ended the wait, the loop that ended keeps no registration waiting.
+        assert_eq!(
+            let_go.load(Ordering::Relaxed),
+            1,
+            "the loop let go of its registration"
+        );
+    });
+}
+
+/// A broker resume that waits for what its host announces is resumed once for the announcement or
+/// a quiesce change, and a stop ends the loop without resuming it, wherever each meets the loop.
+/// The loop keeps no registration once it has ended.
+#[test]
+fn shuttle_a_waiting_broker_resume_ends_only_for_its_announcement_a_quiesce_change_or_a_stop() {
+    for ends in [
+        EndsTheWait::Announcement,
+        EndsTheWait::QuiesceChange,
+        EndsTheWait::Stop,
+    ] {
+        check_random(move || a_waiting_resume_meets(ends), 200);
+        check_pct(move || a_waiting_resume_meets(ends), 200, 3);
     }
 }

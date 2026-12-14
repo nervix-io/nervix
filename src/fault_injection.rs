@@ -97,6 +97,7 @@ mod orphaned_domain_pause;
 mod ownership_handoff_commit;
 mod ownership_handoff_reads;
 mod ownership_handoff_release;
+mod partition_observation;
 mod pause;
 mod payload_decoding_hold;
 mod processor_branch_restore;
@@ -283,7 +284,6 @@ struct FaultInjectionState {
     /// One-shot, node-local refusals of the next subscription interest visibility check a node
     /// answers, each keeping whether it was delivered so a scenario proves the refusal happened.
     refused_interest_visibility: DashMap<ClusterNodeName, InterestVisibilityRefusal, RandomState>,
-    /// The link breaks scenarios arm under the next request of one kind sent to a node.
     link_breaks: link_breaks::LinkBreaks,
     /// One-shot, node-local refusals of the next subscription a node is asked to open, each removed
     /// when its node delivers it.
