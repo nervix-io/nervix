@@ -483,7 +483,7 @@ class ContractTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/check.yaml").read_text(encoding="utf-8")
         extras = job_section(workflow, "extra-tests")
 
-        self.assertIn("just coverage-crap-report-runner", step_section(extras, "CRAP report"))
+        self.assertIn("just sized coverage-crap-report-runner", step_section(extras, "CRAP report"))
         self.assertIn("target/crap-report/python.lcov", step_section(extras, "Upload native extra coverage"))
 
 

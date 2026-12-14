@@ -230,7 +230,10 @@ class ImageTests(unittest.TestCase):
         for line in builds:
             self.assertIn("--offline", line)
             self.assertIn('PATH="${wasm_bindgen_bin}:${PATH}"', line)
-        install = dockerfile.index('wasm_bindgen_bin="$(python3 scripts/wasm_bindgen.py install)"')
+        install = dockerfile.index(
+            'wasm_bindgen_bin="$(build-parallelism run --target-dir /app/target --recipe-jobs \'\' -- '
+            'python3 scripts/wasm_bindgen.py install)"'
+        )
         self.assertLess(install, dockerfile.index("trunk build"))
 
 
