@@ -1309,9 +1309,18 @@ The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/inte
   any order. Full effect follows the last adoption, with rollback in reverse. Other prerequisites
   change only by provisioning. Cluster parameters cannot change in a roll. Only prerequisites
   reject incompatible peers. Mixed values in the current shape add no alternate representation.
-- Use the definition's `NAME` for each option. New names take `--<area>-<name>` and the environment
-  twin uses `NERVIX_` plus the name in upper snake case. Expose resolved settings with secrets
-  redacted, including per-node capabilities and committed-versus-running drift.
+- Name each option for what reads it and what it is: its consumer (one service or operation, or
+  `node-` for the node itself), then the transport when the consumer has several, the property, and
+  the direction and unit when the value does not show them, such as
+  `--client-session-grpc-server-https-listen-addr` beside `--endpoint-https-listen-addr`. A protocol
+  or library word alone never names a consumer. A control several services read stays one option
+  named for its actual shared scope, such as `--public-listener-*`, and its help names every
+  consumer. The definition's `NAME`, or the provisioning argument, is the one source of every
+  spelling: the environment twin is `NERVIX_` plus the name in upper snake case, and a cluster
+  parameter's `ALTER CLUSTER SET` keyword is that upper case too. A rename replaces every spelling in
+  one delivery, with no alias. [Option Names](docs/src/node-settings.md#option-names)
+- Expose resolved settings with secrets redacted, including per-node capabilities and
+  committed-versus-running drift.
 - Server command-line, startup settings or initialization changes update the operator's generated
   startup command, chart and example in the same delivery, verified by the server image
   deployment check. [Kubernetes operator](docs/src/installation-kubernetes.md#deployment-qualification)
