@@ -4,8 +4,8 @@
 //! Outside the layer order: a harness. It may name any layer, and no product code may name it.
 //!
 //! - **Owns.** One loopback listener, the connections it accepts, the one request or tunnel each
-//!   connection carries to its origin, the record of what each carried, the credentials it may
-//!   require, and the bounded stop that ends all of them.
+//!   connection carries to its origin or holds unanswered, the record of what each carried, the
+//!   credentials it may require, and the bounded stop that ends all of them.
 //! - **Depends on.** Tokio, the HTTP/1.1 request grammar through `httparse`, URL parsing and
 //!   Base64 for the `Basic` credentials it checks.
 //! - **Must not know.** Scenario state, nodes, Plexus, or what the requests it carries mean.
@@ -28,6 +28,10 @@
 //! A proxy started with credentials answers `407` to a request whose `Proxy-Authorization` does not
 //! carry exactly those `Basic` credentials, and records the refusal. A request in origin form, which
 //! a client sends only to the origin itself, is answered `400` and recorded as misdirected.
+//!
+//! A proxy started to never answer records the request each connection opens with and then holds
+//! the connection open without answering it, as a proxy whose upstream stopped answering would,
+//! until the proxy stops. A client waiting for its answer waits as long as its own limits let it.
 //!
 //! # Bounds
 //!
@@ -94,6 +98,19 @@ pub(crate) enum ProxiedRequest {
     Refused { request_line: String },
     /// A request in origin form, which the proxy cannot route and answered `400`.
     Misdirected { request_line: String },
+    /// A request a proxy that never answers held without answering, by its request line as the
+    /// client wrote it.
+    Unanswered { request_line: String },
+}
+
+/// What a proxy does with the request each connection opens with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProxyConduct {
+    /// Carries each request or tunnel to its origin, or answers why it cannot.
+    Carries,
+    /// Records each request and holds its connection open without ever answering it, until the
+    /// proxy stops.
+    NeverAnswers,
 }
 
 /// The `Basic` credentials a proxy requires, by the `Proxy-Authorization` value that carries them.
@@ -146,6 +163,7 @@ enum ConnectionFault {
 }
 
 struct ProxyState {
+    conduct: ProxyConduct,
     credentials: Option<ProxyCredentials>,
     recorded: Mutex<Vec<ProxiedRequest>>,
     recorded_count: watch::Sender<usize>,
@@ -199,6 +217,7 @@ impl fmt::Debug for HttpProxy {
 impl HttpProxy {
     pub(crate) async fn start(
         address: SocketAddr,
+        conduct: ProxyConduct,
         credentials: Option<ProxyCredentials>,
     ) -> Result<Self, ProxyStartError> {
         let listener = TcpListener::bind(address)
@@ -209,6 +228,7 @@ impl HttpProxy {
             .map_err(|source| ProxyStartError::Bind { address, source })?;
         let (recorded_count, _) = watch::channel(0);
         let state = Arc::new(ProxyState {
+            conduct,
             credentials,
             recorded: Mutex::new(Vec::new()),
             recorded_count,
@@ -383,6 +403,12 @@ impl Connection {
 
     async fn carry(&self, mut client: TcpStream) -> Result<(), ConnectionFault> {
         let head = Self::read_head(&mut client).await?;
+        if self.state.conduct == ProxyConduct::NeverAnswers {
+            self.state.record(ProxiedRequest::Unanswered {
+                request_line: head.request_line,
+            });
+            return Self::hold_unanswered(client).await;
+        }
         if !self.state.admits(head.field("proxy-authorization")) {
             self.state.record(ProxiedRequest::Refused {
                 request_line: head.request_line.clone(),
@@ -468,6 +494,14 @@ impl Connection {
             Ok(address) => SocketAddr::from((address, port)),
             Err(_) => SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
         }
+    }
+
+    /// Keeps `client` open and unanswered. Only the proxy's stop, which ends every connection it
+    /// serves, ends it.
+    async fn hold_unanswered(client: TcpStream) -> Result<(), ConnectionFault> {
+        std::future::pending::<()>().await;
+        drop(client);
+        Ok(())
     }
 
     async fn answer(client: &mut TcpStream, response: &[u8]) -> Result<(), ConnectionFault> {
