@@ -462,10 +462,14 @@ starts. Choose a mode with `NERVIX_PARALLELISM`.
   stalls account for less than 10% of the last ten seconds. The CPU reading includes running
   builds. Another step can use the CPUs those builds free as they near the end. A run with no
   active steps can always start one, unless a memory share held by another run leaves no room for
-  its own share.
+  its own share. A machine whose kernel reports no memory stalls, such as Blacksmith's CI runners,
+  is measured by its CPUs, memory and shares alone, by the human's decision of 2026-12-14: before
+  it, such a runner took one step at a time, and the scenario build's six builds took turns,
+  adding 2 to 4 minutes in checks 49233376445 and 49315550341.
 - `full` starts steps immediately and gives each Cargo invocation all CPUs available to the build.
 - `cautious` runs one step at a time and gives Cargo one quarter of the available CPUs, rounded
-  down to at least one job. An unavailable reading uses cautious sizing for the affected setting.
+  down to at least one job. An unavailable CPU or memory reading uses cautious sizing for the
+  affected setting.
 
 A step whose Cargo command compiles the server, by selecting `nervix-server` or `nervix-scenarios`,
 the one package that depends on it, holds a memory share from its start to its end: 11 GiB when it

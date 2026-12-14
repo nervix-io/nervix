@@ -79,6 +79,32 @@ class DecisionTests(unittest.TestCase):
                 self.assertTrue(alone.start)
                 self.assertEqual(alone.reason, "first active step")
 
+    def test_measured_decides_without_a_memory_pressure_reading(self) -> None:
+        # A machine that cannot report memory pressure, such as Blacksmith's runners, is still
+        # measured: its steps start and wait on idle CPUs, available memory and their memory
+        # shares (Decision 2 of Build Parallelism 04, 2026-12-14).
+        unread = self.readings(memory_pressure=None)
+        beside = sizing.decide(sizing.Mode.MEASURED, unread, active_steps=1)
+        self.assertEqual((beside.start, beside.reason), (True, "CPU and memory available"))
+        self.assertIsNone(beside.step_limit)
+        self.assertEqual(beside.compiler_jobs, "24")
+        alone = sizing.decide(sizing.Mode.MEASURED, unread, active_steps=0)
+        self.assertEqual((alone.start, alone.reason), (True, "first active step"))
+        for changes, reason in (
+            ({"idle_cpus": 0.5}, "no idle CPU"),
+            ({"available_memory": sizing.MEMORY_FLOOR_BYTES}, "low available memory"),
+        ):
+            with self.subTest(changes=changes):
+                readings = self.readings(memory_pressure=None, **changes)
+                wait = sizing.decide(sizing.Mode.MEASURED, readings, active_steps=1)
+                self.assertEqual((wait.start, wait.reason), (False, reason))
+                self.assertIsNone(wait.step_limit)
+        share = sizing.ALL_TARGETS_SHARE_BYTES
+        held = (sizing.HeldShare("ordinary-server/nervix-server", share, 4 * GIB),)
+        crowded = sizing.decide(sizing.Mode.MEASURED, self.readings(memory_pressure=None, available_memory=12 * GIB),
+                                1, share=share, held=held)
+        self.assertEqual((crowded.start, crowded.reason), (False, "memory share does not fit"))
+
     def test_full_and_cautious_apply_affinity_and_quota(self) -> None:
         for count, readings in (
             (10, self.readings(affinity_cpus=10, quota_cpus=12)),
@@ -103,6 +129,9 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(quota.compiler_jobs, "6")
         self.assertFalse(cpu.start)
         self.assertFalse(memory.start)
+        # Without its CPU or memory readings a measured step cannot be judged, so steps take turns.
+        for decision in (cpu, memory):
+            self.assertEqual((decision.step_limit, decision.reason), (sizing.CAUTIOUS_STEPS, "readings unavailable"))
 
     def test_overrides_apply_to_their_setting_in_each_mode(self) -> None:
         readings = self.readings(idle_cpus=0, available_memory=0)

@@ -167,8 +167,7 @@ def decide(mode: Mode, readings: Readings, active_steps: int, *,
         if not share_fits:
             return Decision(False, jobs, CAUTIOUS_STEPS, "memory share does not fit")
         return Decision(True, jobs, CAUTIOUS_STEPS, "cautious mode")
-    if (not cpu_capacity_known or idle is None or left is None
-            or readings.memory_pressure is None):
+    if not cpu_capacity_known or idle is None or left is None:
         start = active_steps < CAUTIOUS_STEPS and share_fits
         return Decision(start, jobs, CAUTIOUS_STEPS, "readings unavailable")
     if active_steps == 0:
@@ -179,7 +178,9 @@ def decide(mode: Mode, readings: Readings, active_steps: int, *,
         return Decision(False, jobs, None, "no idle CPU")
     if left <= MEMORY_FLOOR_BYTES:
         return Decision(False, jobs, None, "low available memory")
-    if readings.memory_pressure >= MEMORY_PRESSURE_WARNING:
+    # A kernel without pressure stall information, as on Blacksmith's runners, leaves the step to
+    # its CPUs, memory and share (the human's decision of 2026-12-14, Build Parallelism 04).
+    if readings.memory_pressure is not None and readings.memory_pressure >= MEMORY_PRESSURE_WARNING:
         return Decision(False, jobs, None, "memory pressure")
     if share is not None and left < share:
         return Decision(False, jobs, None, "memory share does not fit")
