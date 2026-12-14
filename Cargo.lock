@@ -15635,7 +15635,7 @@ dependencies = [
 [[package]]
 name = "zeromq"
 version = "0.4.1"
-source = "git+https://github.com/nervix-io/zmq.rs.git?rev=c3a937a37aeb216c80ae7404425b70fac234371c#c3a937a37aeb216c80ae7404425b70fac234371c"
+source = "git+https://github.com/nervix-io/zmq.rs.git?rev=775ff3209f45e885a4fac8b814caa0172fd63f3a#775ff3209f45e885a4fac8b814caa0172fd63f3a"
 dependencies = [
  "async-trait",
  "asynchronous-codec",
