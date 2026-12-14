@@ -291,6 +291,20 @@ Feature: Server command-line values
       shutdown-timeout=10m
       """
 
+  Scenario: A starting node reports its runtime capacity and its listeners under their option names
+    When a nervix-server process is started
+    Then the server process log eventually contains "the web console is listening over HTTP web_console_listen_addr="
+    And the server process log contains "the native runtime capacity was resolved execution_async_worker_threads="
+    And the server process log contains " execution_connector_blocking_permits="
+    And the server process log contains " execution_data_path_permits="
+    And the server process log contains " execution_password_permits="
+    And the server process log contains " execution_control_permits="
+    And the server process log contains " execution_thread_stack_bytes=8MiB"
+    And the server process log contains "the client-session gRPC server is listening client_session_grpc_server_listen_addr="
+    And the server process log contains "the endpoints are listening over HTTP endpoint_http_listen_addr="
+    And the server process log contains "the endpoints are listening over HTTPS endpoint_https_listen_addr="
+    And the server process log contains "the observability server is listening observability_listen_addr="
+
   Scenario: A node refuses a duration setting from its environment that it cannot read
     When a nervix-server process is started with environment variable "NERVIX_TRANSACTION_IDLE_TIMEOUT" set to "18446744073709551615s 1000000000ns"
     Then the server process exits with status 2

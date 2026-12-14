@@ -1335,8 +1335,35 @@ pub(super) fn install_test_domain_execution(
     nodes: Vec<NodeSchedule>,
     routing: DomainRoutingSnapshot,
 ) {
+    install_test_domain_revision(
+        runtime,
+        domain,
+        test_execution_revision(domain, nodes),
+        routing,
+    );
+}
+
+/// The revision of `domain` that schedules no node and commits `topology`, as the cluster commits
+/// the partitions it observed for the domain's ingestors.
+pub(super) fn test_topology_revision(
+    domain: &DomainName,
+    topology: nervix_models::PartitionTopology,
+) -> Arc<ExecutionRevision> {
+    let mut scheduled = ScheduledDomain::new(domain.clone(), Vec::new(), Vec::new());
+    scheduled.schedule.partition_topology = topology;
+    ExecutionRevision::from_scheduled(&scheduled)
+        .assured("the test fixture schedules a complete domain revision")
+}
+
+/// Installs `revision` as the execution of `domain` through the path that installs every rebuilt
+/// execution, which announces it to the waits on what it commits.
+pub(super) fn install_test_domain_revision(
+    runtime: &Runtime,
+    domain: &DomainName,
+    revision: Arc<ExecutionRevision>,
+    routing: DomainRoutingSnapshot,
+) {
     let (shutdown, _) = watch::channel(false);
-    let revision = test_execution_revision(domain, nodes);
     runtime.install_domain_execution(
         domain,
         DomainExecution {

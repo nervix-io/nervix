@@ -206,6 +206,8 @@ pub use nervix_execution::{
 #[cfg(not(feature = "turmoil"))]
 mod process;
 #[cfg(not(feature = "turmoil"))]
+mod process_exit;
+#[cfg(not(feature = "turmoil"))]
 pub use process::run_cli;
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
 pub use process::run_server_process;
@@ -1018,7 +1020,6 @@ impl Application {
                 local_node: node_id.clone(),
                 standing: join_standing,
                 clock_skew_tolerance: settings.membership.clock_skew_tolerance(),
-                probe_retry_interval: settings.membership.gossip_interval(),
             };
             background_tasks.push(nervix_primitives::task::spawn(supervision.supervise(
                 shutdown.clone(),
@@ -1126,13 +1127,29 @@ impl Application {
                 restore_archives: Default::default(),
             }),
         };
-        info!(mode = grpc_mode.scheme(), addr = %grpc_listen_addr, "nervix gRPC server listening");
-        info!(addr = %http_listen_addr, "nervix HTTP server listening");
-        info!(addr = %https_listen_addr, "nervix HTTPS server listening");
-        info!(addr = %observability_listen_addr, "nervix observability server listening");
-        info!(addr = %web_console_listen_addr, "nervix web console server listening");
+        info!(
+            client_session_grpc_server_listen_addr = %grpc_listen_addr,
+            client_session_grpc_server_transport_mode = grpc_mode.scheme(),
+            "the client-session gRPC server is listening"
+        );
+        info!(
+            endpoint_http_listen_addr = %http_listen_addr,
+            "the endpoints are listening over HTTP"
+        );
+        info!(
+            endpoint_https_listen_addr = %https_listen_addr,
+            "the endpoints are listening over HTTPS"
+        );
+        info!(
+            observability_listen_addr = %observability_listen_addr,
+            "the observability server is listening"
+        );
+        info!(
+            web_console_listen_addr = %web_console_listen_addr,
+            "the web console is listening over HTTP"
+        );
         if let Some(addr) = web_console_https_listen_addr {
-            info!(addr = %addr, "nervix web console TLS server listening");
+            info!(web_console_https_listen_addr = %addr, "the web console is listening over HTTPS");
         }
 
         let listener_shutdown = shutdown_coordinator.admission_token();

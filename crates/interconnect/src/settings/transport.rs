@@ -107,7 +107,9 @@ impl SettingDefinition for ConnectionSetupTimeout {
     }
 }
 
-/// The node's `interconnect-reconnect-backoff` budget.
+/// The node's `interconnect-reconnect-backoff`: the first pause of every retry towards another
+/// node, a redial, a request sent again and a relay cancellation asked again, and the least spacing
+/// between two dials of one pool slot.
 pub struct ReconnectBackoff;
 impl SettingDefinition for ReconnectBackoff {
     type Class = NodeCapabilities;
@@ -124,7 +126,8 @@ impl SettingDefinition for ReconnectBackoff {
     }
 }
 
-/// The node's `interconnect-max-reconnect-backoff` budget.
+/// The node's `interconnect-max-reconnect-backoff`: the longest pause of a retry towards another
+/// node.
 pub struct MaxReconnectBackoff;
 impl SettingDefinition for MaxReconnectBackoff {
     type Class = NodeCapabilities;
@@ -185,7 +188,8 @@ impl SettingDefinition for ConnectionReceiveWindow {
     }
 }
 
-/// The fraction of a reconnect delay varied downward, in thousandths; zero preserves fixed delays.
+/// The fraction of each retry pause towards another node varied downward, in thousandths; zero
+/// preserves fixed pauses.
 pub struct ReconnectJitterPermille;
 impl SettingDefinition for ReconnectJitterPermille {
     type Class = NodeCapabilities;

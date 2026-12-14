@@ -482,6 +482,10 @@ pub(super) struct RuntimeDomainState {
     /// How this node tears the domain down for the stop that just ended it, while that stop's
     /// report is not committed.
     pub(super) stop_teardown: Option<super::domain_stop::StopTeardown>,
+    /// Announces each execution revision of the domain this node installs, to the waits that read
+    /// what the installed revision commits for them, such as the partitions of a unit. It holds
+    /// one value, how many revisions it announced, so a burst of installations wakes a waiter once.
+    pub(super) installed_revisions: watch::Sender<u64>,
 }
 
 impl RuntimeDomainState {
@@ -685,6 +689,7 @@ impl Runtime {
                     clock,
                     progress: watch::channel(None).0,
                     stop_teardown: super::domain_stop::StopTeardown::of(state),
+                    installed_revisions: watch::channel(0).0,
                 }
             });
             if entry.lifecycle_revision > revision {
@@ -781,6 +786,29 @@ impl Runtime {
             });
         }
         installation
+    }
+
+    /// Announces that this node installed a new execution revision of `domain`, to every wait that
+    /// reads what the installed revision commits for it. Each place that installs a revision calls
+    /// it once the revision is installed, never while it holds the domain's execution.
+    pub(super) fn announce_installed_revision(&self, domain: &DomainName) {
+        let Some(state) = self.inner.domains.get(domain) else {
+            // A domain whose lifecycle this node does not hold has no unit, so nothing waits on it.
+            return;
+        };
+        state.installed_revisions.send_modify(|announced| {
+            *announced = announced
+                .checked_add(1)
+                .assured("a node installs fewer than 2^64 revisions of one domain");
+        });
+    }
+
+    /// The announcements of the execution revisions of `domain` this node installs, absent while
+    /// the node holds no lifecycle of the domain. A waiter subscribes before it reads what the
+    /// installed revision commits for it.
+    pub(super) fn installed_revisions(&self, domain: &DomainName) -> Option<watch::Receiver<u64>> {
+        let state = self.inner.domains.get(domain)?;
+        Some(state.installed_revisions.subscribe())
     }
 
     #[cfg(test)]

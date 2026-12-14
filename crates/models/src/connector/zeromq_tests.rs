@@ -15,13 +15,25 @@
 
 use super::*;
 use crate::{
-    ClientConfigPresence, ClientConfigReaders, ClientConfigValue, EmitterEntityKind,
-    ExternalAnswers, IngestorEntityKind,
+    ClientConfigChoice, ClientConfigEntry, ClientConfigPresence, ClientConfigReaders,
+    ClientConfigSchemaError, ClientConfigValue, EmitterEntityKind, ExternalAnswers,
+    IngestorEntityKind,
 };
+
+fn entries(values: &[(&str, &str)]) -> Vec<ClientConfigEntry> {
+    values
+        .iter()
+        .map(|(key, value)| ClientConfigEntry {
+            key: (*key).to_string(),
+            value: (*value).to_string(),
+        })
+        .collect()
+}
 
 /// Every client states the largest message its sockets admit, which has no default, and both
 /// sides read it: a PULL ingestor's peers send messages through the driver's decoder, and a PUSH
-/// emitter's peers send their handshake through it.
+/// emitter's peers send their handshake through it. A listening client also states how many
+/// connections its sockets hold.
 #[test]
 fn every_client_states_the_largest_message_its_sockets_admit() {
     let keys: Vec<(
@@ -58,6 +70,12 @@ fn every_client_states_the_largest_message_its_sockets_admit() {
                 ClientConfigReaders::All,
             ),
             (
+                "max_connections",
+                ClientConfigPresence::Required,
+                ClientConfigValue::PositiveInteger,
+                ClientConfigReaders::All,
+            ),
+            (
                 "max_message_size",
                 ClientConfigPresence::Required,
                 ClientConfigValue::PositiveInteger,
@@ -73,9 +91,77 @@ fn every_client_states_the_largest_message_its_sockets_admit() {
     );
 }
 
+/// `max_connections` is required exactly while the client listens: a listening socket's peers
+/// connect to it, while a connecting socket opens its one connection itself. A Boolean listens in
+/// any case.
+#[test]
+fn a_listening_client_states_how_many_connections_its_sockets_hold() {
+    let schema = CreateClientZeroMq::<u64>::DECLARATION.config;
+    let max_connections = schema
+        .keys()
+        .iter()
+        .find(|key| key.name == "max_connections")
+        .map(|key| key.choice);
+    assert_eq!(
+        max_connections,
+        Some(Some(ClientConfigChoice {
+            selector: "bind",
+            choices: &["true"],
+        }))
+    );
+    for bind in ["true", "TRUE"] {
+        schema
+            .validate(&entries(&[
+                ("addr", "tcp://127.0.0.1:5555"),
+                ("bind", bind),
+                ("max_connections", "16"),
+                ("max_message_size", "1024"),
+            ]))
+            .expect("a listening client states its connection limit");
+        let missing = schema
+            .validate(&entries(&[
+                ("addr", "tcp://127.0.0.1:5555"),
+                ("bind", bind),
+                ("max_message_size", "1024"),
+            ]))
+            .expect_err("a listening client states how many connections it holds");
+        assert_eq!(
+            missing.current_context(),
+            &ClientConfigSchemaError::MissingRequired {
+                key: "max_connections"
+            }
+        );
+    }
+    for bind in [Some("false"), None] {
+        let mut connecting = vec![
+            ("addr", "tcp://127.0.0.1:5555"),
+            ("max_message_size", "1024"),
+        ];
+        if let Some(bind) = bind {
+            connecting.push(("bind", bind));
+        }
+        schema
+            .validate(&entries(&connecting))
+            .expect("a connecting client needs no connection limit");
+        connecting.push(("max_connections", "16"));
+        let refused = schema
+            .validate(&entries(&connecting))
+            .expect_err("a connecting client holds the one connection it opens");
+        assert_eq!(
+            refused.current_context(),
+            &ClientConfigSchemaError::RequiresChoice {
+                key: "max_connections",
+                selector: "bind",
+                choices: &["true"],
+            }
+        );
+    }
+}
+
 /// The message a peer is sending is held to the client's `max_message_size` on each connection,
-/// and one that grows past it ends only that peer's connection. The number of connections has no
-/// bound, so what all of them hold together stays declared unbounded.
+/// and one that grows past it ends only that peer's connection. A listening socket holds at most
+/// `max_connections` connections, and one beyond them is closed at once, so what all of them hold
+/// together is bounded too.
 #[test]
 fn a_pull_ingestor_holds_each_peers_message_to_the_clients_max_message_size() {
     let buffers = ZeroMqPullIngestor::CAPABILITIES.bounds.buffers;
@@ -87,19 +173,29 @@ fn a_pull_ingestor_holds_each_peers_message_to_the_clients_max_message_size() {
             .collect::<Vec<_>>(),
         vec![
             BufferBound::Bounded {
+                capacity: BufferCapacity::Setting("max_connections"),
+                overflow: BufferOverflow::RefuseRequest,
+            },
+            BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("max_message_size"),
                 overflow: BufferOverflow::CloseSession,
             },
-            BufferBound::Unbounded,
         ]
     );
-    assert!(buffers[1].holds.contains("unlimited connections"));
+    assert!(buffers[0].holds.contains("closed at once"));
+    assert!(
+        buffers[1]
+            .holds
+            .contains("at most max_connections connections")
+    );
 }
 
-/// A PUSH socket reads only the handshake from a peer, so its `READY` command is what the
-/// client's `max_message_size` holds on each connection.
+/// A PUSH socket holds one message at a time, the record's own bytes, which a send hands to the
+/// driver and waits for it to write. It reads only the handshake from a peer, so its `READY`
+/// command is what the client's `max_message_size` holds on each connection, across at most
+/// `max_connections` connections of a listening socket.
 #[test]
-fn a_push_emitter_holds_each_peers_handshake_to_the_clients_max_message_size() {
+fn a_push_emitter_holds_one_message_and_each_peers_handshake() {
     let buffers = ZeroMqPushEmitter::CAPABILITIES.bounds.buffers;
 
     assert_eq!(
@@ -108,16 +204,43 @@ fn a_push_emitter_holds_each_peers_handshake_to_the_clients_max_message_size() {
             .map(|buffer| buffer.bound)
             .collect::<Vec<_>>(),
         vec![
-            BufferBound::Unbounded,
+            BufferBound::Bounded {
+                capacity: BufferCapacity::Items {
+                    count: 1,
+                    unit: "message",
+                },
+                overflow: BufferOverflow::Backpressure,
+            },
+            BufferBound::Bounded {
+                capacity: BufferCapacity::Setting("max_connections"),
+                overflow: BufferOverflow::RefuseRequest,
+            },
             BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("max_message_size"),
                 overflow: BufferOverflow::CloseSession,
             },
-            BufferBound::Unbounded,
         ]
     );
-    assert!(buffers[1].holds.contains("READY"));
-    assert!(buffers[2].holds.contains("unlimited connections"));
+    assert!(buffers[0].holds.contains("without copying"));
+    assert!(buffers[2].holds.contains("READY"));
+    assert!(
+        buffers[2]
+            .holds
+            .contains("at most max_connections connections")
+    );
+}
+
+/// No ZeroMQ entity declares data in transit without a bound.
+#[test]
+fn no_zeromq_buffer_is_unbounded() {
+    let buffers = ZeroMqPullIngestor::CAPABILITIES
+        .bounds
+        .buffers
+        .iter()
+        .chain(ZeroMqPushEmitter::CAPABILITIES.bounds.buffers);
+    for buffer in buffers {
+        assert_ne!(buffer.bound, BufferBound::Unbounded, "{}", buffer.holds);
+    }
 }
 
 /// A PULL socket's peers push frames and never answer one, so the ingestor has no answer to

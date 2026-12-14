@@ -477,6 +477,9 @@ Register for changes to every input before reading the inputs. A change between 
 and the wait then wakes the waiter. Treat the event as permission to read the current state.
 Keep one active pass and coalesce changes during the pass into one more read. Publish a result
 only when it changes so a publication that wakes its own owner converges on the next pass.
+A connector waits across its host boundary the same way: it takes a `HostAnnouncement` from the
+host service that owns the input before it reads that input, and hands it back in
+`IngestorResume::Waiting` for the host loop to wait on beside its stop and quiesce changes.
 
 A timer belongs in the same wait when time itself changes the answer. For example, compute the
 instant a silent member becomes unavailable and wait for that instant alongside the member's

@@ -283,6 +283,16 @@ The leader keeps one ordered append stream to each follower. That stream uses th
 heartbeats and leadership probes use a separate management connection so a slow or flow-controlled
 log transfer cannot consume the path that maintains the leader lease.
 
+When the leader cannot reach a follower, OpenRaft pauses before it replicates to that follower
+again: 200 milliseconds at first, doubling to one second, set by `--raft-replication-backoff` and
+`--raft-replication-backoff-maximum`. OpenRaft sleeps that pause itself, and only the end of the
+replication stream cuts it short: the adapter supplies the series of pauses and cannot end one
+that has started. The return of the follower's link therefore does not end the pause, unlike a
+request the interconnect sends again ([Sending A Request
+Again](./interconnect.md#sending-a-request-again)), and copying to a follower whose connection
+returns resumes at most one pause later. It is the one retry towards another node that keeps its own
+settings, a declared retry of the library.
+
 Before opening an append stream, the network adapter consumes the caller's first request. OpenRaft
 applies its retry delay and cancellation while producing that input; even an immediate local
 admission rejection therefore passes through the caller's gate. An ended input opens no transport.
@@ -657,8 +667,8 @@ or a write to an unrelated record does not notify this watch.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_74054a471609d048_logs`, `raft_74054a471609d048_meta`, `raft_74054a471609d048_state` and
-`raft_74054a471609d048_snapshots`, named by the stored-shape marker `74054a471609d048` ([Keyspace
+`raft_7563cab48b7bb90f_logs`, `raft_7563cab48b7bb90f_meta`, `raft_7563cab48b7bb90f_state` and
+`raft_7563cab48b7bb90f_snapshots`, named by the stored-shape marker `7563cab48b7bb90f` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery

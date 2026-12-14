@@ -2131,7 +2131,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Acknowledgement confirmation | answered |
 | External outcomes | `AuthenticationError`: misconfigured<br>`AuthorizationError`: misconfigured<br>`TopicNotFound`: misconfigured<br>`SubscriptionNotFound`: misconfigured |
 | Buffers | the frame the broker is sending, held whole once its length is read: a message of up to max_message_size and 10 KiB of room for the frame's command and metadata: set by max_message_size; when exceeded, stops the instance using the client with a client error<br>messages the broker sends each partition consumer under its flow-permit window, in the driver's channels before the receiver queue; the driver asks for more once fewer than half its permits remain, and one batch entry can exceed the window: driver default, a flow-permit window of 1000 messages; when full, holds back what fills it<br>messages each partition consumer receives ahead of the host: driver default, a receiver queue of 1000 messages; when full, holds back what fills it |
-| Network waits | name resolution: unbounded<br>connection: TCP, TLS and CONNECT: driver default, 10 s per address, one attempt<br>topic lookup and subscribe: driver default, 30 s, one attempt<br>partition topology observation, including resolution and connection: driver default, one operation timeout per connection or metadata lookup<br>an idle inherited group with no assigned partition topics: driver default, the batch timeout or one driver operation timeout; cancellation ends it earlier<br>an acknowledgement under ACK: driver default, 30 s operation timeout<br>close: unbounded |
+| Network waits | name resolution: unbounded<br>connection: TCP, TLS and CONNECT: driver default, 10 s per address, one attempt<br>topic lookup and subscribe: driver default, 30 s, one attempt<br>partition topology observation, including resolution and connection: driver default, one operation timeout per connection or metadata lookup<br>the read of an instance dealt no partition topic: the host's cancellation of the read<br>an acknowledgement under ACK: driver default, 30 s operation timeout<br>close: unbounded |
 | Driver limits | A broker that announces a larger maximum message size than the client's max_message_size, 5 MiB when it announces none, is refused whenever a connection opens, and the instance using the client stops with a client error naming both sizes. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
@@ -3420,9 +3420,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | none |
 | Acknowledgement confirmation | none |
 | External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
-| Buffers | the message a peer is sending, every frame of it with the driver's handle for each frame, per connection: set by max_message_size; when exceeded, closes only that peer's session<br>one message from each connected peer, across unlimited connections: unbounded |
+| Buffers | connections a listening socket holds from the peers that connect to it, each counted from its accept, handshake included, until it closes; one beyond the ceiling is accepted and closed at once: set by max_connections; when full, immediately refuses the request for its sender to retry<br>the message a peer is sending, every frame of it with the driver's handle for each frame, per connection, across at most max_connections connections of a listening socket or the one connection of a connecting socket: set by max_message_size; when exceeded, closes only that peer's session |
 | Network waits | connecting, retried without limit: unbounded<br>the ZMTP handshake: unbounded<br>receiving the next message: unbounded |
-| Driver limits | The driver has no high-water mark or heartbeat.<br>The driver retries a refused connection by itself, without limit and with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
+| Driver limits | The driver has no heartbeat.<br>The driver retries a refused connection by itself, without limit and with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt.<br>A listening socket notices that a peer closed its connection while the ingestor reads, and only then frees the connection's place. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [ZEROMQ PULL capability and mirror reference](connector-capabilities.md#zeromq-pull-ingest).
@@ -3461,8 +3461,19 @@ taking its message past `max_message_size` loses its connection, and nothing of 
 reaches the ingestor. The socket keeps reading its other peers, and the ingestor reports no error.
 A PUSH peer usually reconnects and sends the same message again, so a message above the limit
 never gets in until the client's `max_message_size` grows. Each connected peer holds at most one
-such message at a time, and the number of connected peers has no limit, as the **Buffers** row
-above declares.
+such message at a time.
+
+A listening client, one with `'bind' = 'true'`, also sets `max_connections`, the most connections
+its socket holds from the peers that connect to it. The key has no default: `CREATE CLIENT` refuses
+a listening client without it or with a value that is not a positive whole number, and refuses the
+key on a connecting client, which opens its one connection itself. A connection counts from the
+moment the socket accepts it, its handshake included, until it closes. One more is accepted and
+closed at once, before the socket sends it anything, and the driver logs the peer's address and the
+limit at debug level; the peers already connected keep delivering. A ZeroMQ peer connects again by
+itself, libzmq every 100 ms by default, so a refused peer gets in once a place frees. A peer that
+closes its connection gives its place back as soon as the socket notices, which it does while the
+ingestor reads. The socket therefore holds at most `max_connections` messages of
+`max_message_size` bytes, as the **Buffers** row above declares.
 
 The ingestor reads no deadline key: a `ZEROMQ` client's `timeout_ms` and `connect_timeout_ms` bound
 only an emitter's waits. A connecting socket connects when the ingestor starts. The driver retries a
@@ -4768,14 +4779,17 @@ divides its keys by fingerprint (`PARTITIONS n`), a transport partition still ca
 parametrizer partition, and a record travels once to its key's partition.
 
 For Pulsar, every subscription type deals partition topics this way: each instance subscribes only
-to the partition topics dealt to it, and an instance dealt none stays idle. Its instances wait,
+to the partition topics dealt to it, and an instance dealt none stays idle. An idle instance reads
+nothing and wakes for nothing until Nervix stops, pauses or replaces it. Its instances wait,
 without reading, until the leader has observed the topic's partitions, and a later change of that
 count deals the partition topics again. An unpartitioned topic is one transport partition, read by
 instance `0`.
 
 For Kafka, `PER TRANSPORT PARTITION` requires `OFFSET BY DOMAIN`. Each unit owns the offsets of the
 topic partitions dealt to its global index, and commits through the originator on that unit's
-primary. Changing a domain-offset ingestor's unit count preserves its recorded positions while
+primary. An `OFFSET BY DOMAIN` unit that starts before the leader has committed the topic's
+partitions for it waits, asking the broker nothing, until its node installs the change that commits
+them, and then reads at once. Changing a domain-offset ingestor's unit count preserves its recorded positions while
 running or stopped. Nervix drains the affected units and prepares their redistributed state on the
 new primaries and replicas before publishing the layout. A failed preparation retains the preceding
 layout. Changing the broker topic's partition set with a fixed instance count retains its existing

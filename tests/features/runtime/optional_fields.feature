@@ -224,6 +224,7 @@ Feature: Optional fields
         CONFIG {
           'addr' = '{{zeromq_ingest_addr}}',
           'bind' = 'true',
+          'max_connections' = '16',
           'max_message_size' = '16777216'
         };
         CREATE ZEROMQ PULL INGESTOR zeromq_notifications

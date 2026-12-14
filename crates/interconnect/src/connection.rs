@@ -82,6 +82,7 @@ use crate::{
     },
     peer_resolver::PeerResolver,
     request::RequestAdmission,
+    retry::RetryBackoff,
     wire::{
         AnswerEncoding, ConnectionAccepted, ConnectionAnswer, ConnectionHello,
         RelayAdmissionRequest, RelayAdmissionResponse, RelayGrantDisposition, RelayGrantRequest,
@@ -97,6 +98,7 @@ mod duplex;
 mod inbound_control;
 mod inbound_slots;
 mod join;
+mod links;
 mod published_tls;
 mod receive_window;
 mod relay;
@@ -120,6 +122,9 @@ pub use duplex::{
     ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
     DuplexSender, EncodedMessage,
 };
+pub use links::MemberLink;
+#[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
+pub(crate) use links::MemberLinks;
 pub use relay::RelaySendProgress;
 use relay_owner::{
     PeerRuns, RelayControl, RelayGrantPosition, RelayOwnersPublication, RelayPeerOwner,
@@ -279,12 +284,14 @@ struct SlotControl {
     /// The slot worker publishes each authenticated connection here. A stream lease retains that
     /// exact connection, including its cancellation and peer incarnation, after the load ends.
     connection: ArcSwapOption<ClientConnection>,
-    /// Ends the slot worker's present wait for its next dial, or its next one.
+    /// Ends the slot worker's present wait for its next dial, or its next one, at the first delay
+    /// after that wait began.
     redial: Notify,
 }
 
 impl SlotControl {
-    /// Dials at once instead of waiting out the reconnect delay, unless the slot is connected.
+    /// Dials as soon as the first delay after the slot's previous dial allows, instead of waiting
+    /// out the rest of the back-off, unless the slot is connected.
     fn redial(&self) {
         if self.connection.load().is_none() {
             self.redial.notify_one();
@@ -433,7 +440,8 @@ impl OutboundTarget {
         &self.pool.slots[class.index()]
     }
 
-    /// Dials every slot that is not connected at once instead of waiting out its reconnect delay.
+    /// Dials every slot that is not connected as soon as the first delay after its previous dial
+    /// allows, instead of waiting out the rest of its back-off.
     fn redial(&self) {
         for slots in &self.pool.slots {
             for slot in slots {
@@ -1128,6 +1136,11 @@ pub(crate) struct TransportStateInner {
     peer_runs: PeerRuns,
     relay_progress_changed: Notify,
     pub(crate) _relay_body_faults: RelayBodyFaults,
+    /// A test transport's armed link break; nothing in an ordinary build.
+    pub(crate) _link_faults: links::LinkFaults,
+    /// The link to each member someone waits on, published at every connection a slot
+    /// establishes or loses and at every change of the member's target.
+    links: links::MemberLinks,
     /// The relay channel retention the installed committed parameters give a delivery that starts
     /// now: an owner still awaiting membership ends after it, and the sweep passes at least once a
     /// tenth of it.
@@ -1224,6 +1237,8 @@ impl TransportState {
                 peer_runs: PeerRuns::default(),
                 relay_progress_changed: Notify::new(),
                 _relay_body_faults: RelayBodyFaults::default(),
+                _link_faults: links::LinkFaults::default(),
+                links: links::MemberLinks::default(),
                 relay_retention: watch::channel(RelayChannelRetention::default()).0,
                 relay_retention_changed: Notify::new(),
                 relay_items: StdArc::new(Semaphore::new(options.incoming_queue_capacity)),
@@ -1262,6 +1277,10 @@ impl TransportState {
 
     pub(crate) fn connection_setup_timeout(&self) -> Duration {
         self.options.connection_setup_timeout
+    }
+
+    pub(crate) fn options(&self) -> &TransportOptions {
+        &self.options
     }
 
     pub(crate) fn node_id(&self) -> &ClusterNodeName {
@@ -1505,6 +1524,7 @@ impl TransportState {
         if connection.is_some() {
             self.decrement_peer(&slot.key.node_id);
         }
+        self.publish_link(&slot.key.node_id, None);
         self.connection_changed.notify_waiters();
     }
 
@@ -1519,7 +1539,7 @@ impl TransportState {
     async fn run_slot(self, slot: Arc<SlotControl>) {
         let key = slot.key.clone();
         let slot_cancel = slot.cancel.clone();
-        let mut backoff = self.options.reconnect_backoff;
+        let mut backoff = crate::retry::RetryBackoff::new(&self.options);
         loop {
             nervix_primitives::task::consume_budget().await;
             if slot_cancel.is_cancelled() || self.admission_closed.is_cancelled() {
@@ -1532,7 +1552,7 @@ impl TransportState {
             };
             match connected {
                 Ok(connection) => {
-                    backoff = self.options.reconnect_backoff;
+                    backoff.reset();
                     match self.register_connection(&slot, connection.clone()) {
                         Ok(()) => {
                             self.observations.connection_established(key.class);
@@ -1581,23 +1601,43 @@ impl TransportState {
                     );
                 }
             }
-            nervix_primitives::select! {
-                _ = slot_cancel.cancelled() => break,
-                _ = self.admission_closed.cancelled() => break,
-                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Waits before a pool slot dials again. The return of a kept member ends the wait early. https://app.clickup.com/t/86bd9guby", sleep(self.options.retry_delay(backoff))) => {}
-                _ = slot.redial.notified() => {}
+            if !self.pause_before_redial(&slot, &mut backoff).await {
+                break;
             }
-            let doubled = nervix_primitives::expect_lint!(
-                nervix::hidden_tunable,
-                "the redial backoff keeps doubling until its repair task decides how it grows \
-                 https://app.clickup.com/t/86bd8j4cq",
-                backoff.checked_mul(2)
-            );
-            backoff = doubled
-                .unwrap_or(self.options.max_reconnect_backoff)
-                .min(self.options.max_reconnect_backoff);
         }
         slot.connection.store(None);
+    }
+
+    /// Waits before the slot dials again: the next pause of `backoff`, which a member reported
+    /// live again ends at the first delay after the pause began, so the first delay stays the
+    /// least spacing between two dials of the slot. Returns `false` once the slot is retired or
+    /// the transport stops admitting.
+    async fn pause_before_redial(&self, slot: &SlotControl, backoff: &mut RetryBackoff) -> bool {
+        let paused_at = Instant::now();
+        let earliest = paused_at
+            .checked_add(backoff.first())
+            .assured("a validated reconnect delay fits the monotonic clock");
+        let mut redial_at = paused_at
+            .checked_add(backoff.next_pause(&self.options))
+            .assured("a validated reconnect delay fits the monotonic clock");
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::select! {
+                _ = slot.cancel.cancelled() => return false,
+                _ = self.admission_closed.cancelled() => return false,
+                () = nervix_primitives::declare_timer!(
+                    retry,
+                    "Waits before a pool slot dials again. A member reported live again ends the \
+                     wait at the first delay after the previous dial",
+                    setting = "interconnect-reconnect-backoff, \
+                               interconnect-max-reconnect-backoff, \
+                               interconnect-reconnect-jitter-permille" => sleep_until(redial_at)
+                ) => return true,
+                () = slot.redial.notified() => {
+                    redial_at = redial_at.min(earliest);
+                }
+            }
+        }
     }
 
     /// End a blackholed HTTP/2 connection without waiting for the kernel's TCP retransmission
@@ -1671,6 +1711,7 @@ impl TransportState {
         self.increment_peer(&key.node_id);
         entry.insert(connection.clone());
         slot.connection.store(Some(connection));
+        self.publish_link(&key.node_id, Some(key.class));
         self.connection_changed.notify_waiters();
         Ok(())
     }
@@ -1688,6 +1729,7 @@ impl TransportState {
             return;
         }
         self.decrement_peer(&key.node_id);
+        self.publish_link(&key.node_id, None);
         self.connection_changed.notify_waiters();
     }
 
@@ -2860,3 +2902,7 @@ impl StreamLease {
 #[cfg(test)]
 #[path = "connection/retained_slots_tests.rs"]
 mod retained_slots_tests;
+
+#[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
+#[path = "connection/redial_tests.rs"]
+mod redial_tests;

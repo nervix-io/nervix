@@ -5,9 +5,12 @@
 //!   sends a second `READY`, an empty command or thousands of empty frames in one write, and a
 //!   listener on the emission endpoint whose handshake answers with a `READY` larger than the
 //!   emitter's client admits or with an empty command. Watching whether the node closes those
-//!   connections.
-//! - **Depends on.** The scenario's ZeroMQ ingest and emission addresses, loopback TCP and Tokio's
-//!   I/O traits.
+//!   connections. Well-behaved peers that the ZeroMQ driver runs and that hold connections to a
+//!   node's listening sockets: pushers on the ingest endpoint, and a puller on the emission
+//!   endpoint that connects again whenever it loses its connection. A raw connection beyond a
+//!   listening socket's `max_connections`, which the node closes before it sends anything.
+//! - **Depends on.** The scenario's ZeroMQ ingest and emission addresses, loopback TCP, Tokio's
+//!   I/O traits and the ZeroMQ driver's sockets.
 //! - **Must not know.** The ZeroMQ driver's decoder, or how an ingestor or emitter runs.
 //!
 //! The driver never writes a frame header without the frame behind it, so only bytes written here
@@ -23,6 +26,7 @@ use nervix_primitives::{
     time::{sleep, timeout},
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use zeromq::{PullSocket, PushSocket, Socket as _, SocketEvent, SocketRecv as _, SocketSend as _};
 
 use super::*;
 
@@ -50,6 +54,16 @@ const CONNECT_BOUND: Duration = Duration::from_secs(30);
 pub(crate) struct ScriptedZeroMqListener {
     closed: nervix_primitives::sync::watch::Receiver<usize>,
     _accepting: AbortOnDropHandle<()>,
+}
+
+/// A PULL peer that holds a connection to the node's listening emission endpoint, connects again
+/// whenever its socket loses its peer, and keeps the payloads it receives.
+pub(crate) struct ZeroMqEmissionPuller {
+    /// How many times the puller has connected.
+    connected: nervix_primitives::sync::watch::Receiver<usize>,
+    /// Every payload the puller has received, in order.
+    received: nervix_primitives::sync::watch::Receiver<Vec<String>>,
+    _pulling: AbortOnDropHandle<()>,
 }
 
 /// The ZMTP 3.0 greeting of a peer that uses the NULL mechanism.
@@ -283,4 +297,179 @@ async fn scripted_listener_stops_listening(world: &mut ScenarioWorld) {
         .take()
         .expect("a scripted ZeroMQ peer listens on the emission endpoint");
     drop(listener);
+}
+
+#[when(expr = "{int} ZeroMQ PUSH peers connect to the ingest endpoint")]
+async fn push_peers_connect_to_the_ingest_endpoint(world: &mut ScenarioWorld, count: usize) {
+    let address = world.zeromq_ingest_addr();
+    for _ in 0..count {
+        nervix_primitives::task::consume_budget().await;
+        let mut pusher = PushSocket::new();
+        // The driver connects again by itself while the node has not bound its socket yet.
+        timeout(CONNECT_BOUND, pusher.connect(&address))
+            .await
+            .unwrap_or_else(|_| {
+                panic!("no ZeroMQ PUSH peer connected to {address} within {CONNECT_BOUND:?}")
+            })
+            .unwrap_or_else(|error| {
+                panic!("a ZeroMQ PUSH peer failed to connect to {address}: {error}")
+            });
+        world.zeromq_pushers.push(pusher);
+    }
+}
+
+#[when(expr = "ZeroMQ PUSH peer {int} publishes")]
+async fn push_peer_publishes(world: &mut ScenarioWorld, peer: usize, #[step] step: &Step) {
+    let payload = expand_placeholders(world, docstring(step));
+    let pusher = peer
+        .checked_sub(1)
+        .and_then(|index| world.zeromq_pushers.get_mut(index))
+        .unwrap_or_else(|| panic!("no ZeroMQ PUSH peer {peer} connected to the ingest endpoint"));
+    pusher
+        .send(payload.as_bytes().to_vec().into())
+        .await
+        .unwrap_or_else(|error| panic!("ZeroMQ PUSH peer {peer} failed to publish: {error}"));
+}
+
+/// Connects a raw TCP peer to `address` and reads until the node closes the connection, which it
+/// must do within `bound` and before it sends a byte: a listening socket that holds its
+/// `max_connections` closes one more connection at once, before its greeting.
+async fn closed_before_the_node_sends_anything(address: SocketAddr, bound: Duration) {
+    let mut stream = connect_to_ingest_endpoint(address).await;
+    let mut buffer = [0u8; 1024];
+    let mut received = 0usize;
+    let closed = timeout(bound, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => return,
+                Ok(read) => {
+                    received = received
+                        .checked_add(read)
+                        .expect("a scenario peer reads far fewer bytes than usize::MAX");
+                }
+            }
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "the node kept a connection to {address} beyond its max_connections open for {bound:?}"
+    );
+    assert_eq!(
+        received, 0,
+        "the node sent {received} bytes to a connection to {address} beyond its max_connections"
+    );
+}
+
+#[then(
+    expr = "a ZeroMQ peer connecting to the {word} endpoint is closed before the node sends \
+            anything within {string}"
+)]
+async fn extra_peer_is_closed_before_the_node_sends_anything(
+    world: &mut ScenarioWorld,
+    endpoint: String,
+    bound: String,
+) {
+    let bound = parse_duration_text(&bound).expect("step duration must be a valid duration");
+    let address = match endpoint.as_str() {
+        "ingest" => zeromq_tcp_address(&world.zeromq_ingest_addr()),
+        "emission" => zeromq_tcp_address(&world.zeromq_emit_addr),
+        other => panic!("no ZeroMQ {other} endpoint; name the ingest or the emission endpoint"),
+    };
+    closed_before_the_node_sends_anything(address, bound).await;
+}
+
+#[when("a ZeroMQ PULL peer connects to the emission endpoint")]
+async fn pull_peer_connects_to_the_emission_endpoint(world: &mut ScenarioWorld) {
+    let address = world.zeromq_emit_addr.clone();
+    let (connected_sender, mut connected) = nervix_primitives::sync::watch::channel(0usize);
+    let (received_sender, received) = nervix_primitives::sync::watch::channel(Vec::new());
+    let pulling = nervix_primitives::task::spawn(async move {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let mut puller = PullSocket::new();
+            let mut events = puller.monitor();
+            // The node's emitter binds the endpoint only once it starts, and a listening socket
+            // that holds its max_connections closes a connection at once.
+            if puller.connect(&address).await.is_err() {
+                sleep(CONNECT_RETRY).await;
+                continue;
+            }
+            connected_sender.send_modify(|connections| {
+                *connections = connections
+                    .checked_add(1)
+                    .expect("a scenario connects far fewer times than usize::MAX");
+            });
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                nervix_primitives::select! {
+                    message = puller.recv() => {
+                        let Ok(message) = message else {
+                            break;
+                        };
+                        let Some(payload) = message.get(0) else {
+                            continue;
+                        };
+                        let payload = String::from_utf8_lossy(payload).into_owned();
+                        received_sender.send_modify(|received| received.push(payload));
+                    }
+                    event = events.next() => {
+                        // The emitter's socket closed the connection, for example as it opened its
+                        // socket again: connect again.
+                        if matches!(event, Some(SocketEvent::Disconnected(_)) | None) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let first_connected = matches!(
+        timeout(
+            CONNECT_BOUND,
+            connected.wait_for(|connections| *connections > 0),
+        )
+        .await,
+        Ok(Ok(_))
+    );
+    assert!(
+        first_connected,
+        "no ZeroMQ PULL peer connected to the emission endpoint within {CONNECT_BOUND:?}"
+    );
+    world.zeromq_emission_puller = Some(ZeroMqEmissionPuller {
+        connected,
+        received,
+        _pulling: AbortOnDropHandle::new(pulling),
+    });
+}
+
+#[then(
+    expr = "the ZeroMQ PULL peer on the emission endpoint receives a payload containing {string} \
+            within {string}"
+)]
+async fn pull_peer_receives_a_payload(world: &mut ScenarioWorld, fragment: String, bound: String) {
+    let fragment = expand_placeholders(world, &fragment);
+    let bound = parse_duration_text(&bound).expect("step duration must be a valid duration");
+    let puller = world
+        .zeromq_emission_puller
+        .as_mut()
+        .expect("a ZeroMQ PULL peer connected to the emission endpoint");
+    let arrived = matches!(
+        timeout(
+            bound,
+            puller
+                .received
+                .wait_for(|received| received.iter().any(|payload| payload.contains(&fragment))),
+        )
+        .await,
+        Ok(Ok(_))
+    );
+    assert!(
+        arrived,
+        "the ZeroMQ PULL peer on the emission endpoint received no payload containing {fragment} \
+         within {bound:?}; it received {:?} over {} connections",
+        *puller.received.borrow(),
+        *puller.connected.borrow()
+    );
 }

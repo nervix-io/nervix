@@ -4,12 +4,13 @@
 //!
 //! - **Owns.** The provider behind the domain offsets a unit's connector reaches through its host
 //!   handle: the generation its domain started under, where its assignment starts and which
-//!   partitions the cluster committed for it, an explicit start, and the replicated commit; the
-//!   refusal of a unit whose offsets this node does not originate, before its connector opens; and
-//!   the originator a running unit commits through, as a rebind of its offsets finds it.
-//! - **Depends on.** The contract's domain-offset services, the replicated offset state, the
-//!   coordination of explicit starts, the domain's clock lifecycle and the partition topology of
-//!   its installed execution.
+//!   partitions the cluster committed for it, the registration for the next change of those
+//!   partitions, an explicit start, and the replicated commit; the refusal of a unit whose offsets
+//!   this node does not originate, before its connector opens; and the originator a running unit
+//!   commits through, as a rebind of its offsets finds it.
+//! - **Depends on.** The contract's domain-offset services and host announcements, the replicated
+//!   offset state, the coordination of explicit starts, the domain's clock lifecycle, and the
+//!   partition topology of its installed execution with the announcement of each installation.
 //! - **Must not know.** A broker driver, connector-specific configuration, how a unit's loop takes
 //!   in what its connector reads, Plexus parsing, registry validation, or placement computation.
 
@@ -22,9 +23,9 @@ use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use nervix_connector::{
     DomainOffsetError, DomainOffsetInitialization, DomainOffsetPosition, DomainOffsetResult,
-    DomainOffsetServices, DomainOffsetStart, DomainOffsets,
+    DomainOffsetServices, DomainOffsetStart, DomainOffsets, HostAnnouncement,
 };
-use nervix_models::ConnectorKind;
+use nervix_models::{ConnectorKind, ExternalPartitionAssignment};
 
 use super::{super::*, IngestorConnectorStartError, IngestorStartError, composition::ComposedUnit};
 
@@ -79,13 +80,25 @@ impl UnitDomainOffsets {
             runtime, ingestor, ..
         } = *unit;
         let originator = StdArc::new(UnitOffsetOriginator::new(originator));
+        let lifecycle = runtime
+            .domain_clock_lifecycle(&ingestor.domain)
+            .change_context_lazy(|| ingestor.initialize_failure())?;
+        // The lifecycle above came from the domain's entry, which also holds its announcements, and
+        // the runtime never removes an entry.
+        let installed_revisions = runtime
+            .installed_revisions(&ingestor.domain)
+            .assured("the domain's entry the lifecycle above came from holds its announcements");
         let service = DomainOffsets::new(RuntimeDomainOffsets {
-            lifecycle: runtime
-                .domain_clock_lifecycle(&ingestor.domain)
-                .change_context_lazy(|| ingestor.initialize_failure())?,
+            lifecycle,
             runtime: runtime.clone(),
             domain: ingestor.domain.clone(),
-            ingestor: ingestor.name.clone(),
+            assignment: UnitAssignment {
+                runtime: runtime.clone(),
+                domain: ingestor.domain.clone(),
+                ingestor: ingestor.name.clone(),
+                readers: kept.instances,
+            },
+            installed_revisions,
             connector: ingestor.declared_input.entity_kind().connector(),
             topic: kept.topic.to_string(),
             instances: kept.instances,
@@ -98,12 +111,67 @@ impl UnitDomainOffsets {
     }
 }
 
+/// What the cluster committed for one unit's ingestor, as the execution revision this node installed
+/// for the unit's domain states it.
+#[derive(Clone)]
+struct UnitAssignment {
+    runtime: Runtime,
+    domain: DomainName,
+    ingestor: IngestorName,
+    /// How many units the statement runs, which deal the partitions among themselves.
+    readers: NonZeroU64,
+}
+
+impl UnitAssignment {
+    /// The partitions the cluster committed for the unit's ingestor and the units that deal them
+    /// among themselves, absent while the cluster has committed none or holds the units back.
+    fn committed(&self) -> Option<ExternalPartitionAssignment> {
+        let execution = self.runtime.inner.executions.get(&self.domain)?;
+        let topology = &execution.revision.partition_topology;
+        if topology.suspended.contains(&self.ingestor) {
+            return None;
+        }
+        let observation = topology.sources.get(&self.ingestor)?;
+        Some(ExternalPartitionAssignment {
+            partitions: observation.partitions?,
+            readers: self.readers,
+            epoch: observation.epoch,
+        })
+    }
+
+    /// Ends once the assignment this node reads differs from `registered`, which was read after
+    /// `installed` was subscribed, so an installation between that read and this wait still ends
+    /// it. An installation that commits the same assignment makes it read again and ends nothing.
+    async fn change_from(
+        self,
+        mut installed: watch::Receiver<u64>,
+        registered: Option<ExternalPartitionAssignment>,
+    ) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // The domain's entry holds the announcements' sender, and the runtime never removes an
+            // entry, so the runtime this wait holds keeps them for as long as it waits.
+            installed
+                .changed()
+                .await
+                .assured("the runtime this wait holds keeps the domain's announcements");
+            if self.committed() != registered {
+                return;
+            }
+        }
+    }
+}
+
 /// The provider behind one unit's domain offsets.
 struct RuntimeDomainOffsets {
     runtime: Runtime,
     lifecycle: domain_clock::DomainClockLifecycle,
     domain: DomainName,
-    ingestor: IngestorName,
+    /// What the cluster committed for the unit.
+    assignment: UnitAssignment,
+    /// The announcements of the execution revisions this node installs for the domain, which a
+    /// registration for the next change of the unit's assignment subscribes to.
+    installed_revisions: watch::Receiver<u64>,
     /// The connector that reads through the offsets, as their failures name it.
     connector: ConnectorKind,
     topic: String,
@@ -127,28 +195,20 @@ impl RuntimeDomainOffsets {
             connector: self.connector,
         }
     }
-
-    /// The partitions the cluster committed for the unit's ingestor and the units that deal them
-    /// among themselves, absent while the cluster has committed none or holds the units back.
-    fn committed_assignment(&self) -> Option<nervix_models::ExternalPartitionAssignment> {
-        let execution = self.runtime.inner.executions.get(&self.domain)?;
-        let topology = &execution.revision.partition_topology;
-        if topology.suspended.contains(&self.ingestor) {
-            return None;
-        }
-        let observation = topology.sources.get(&self.ingestor)?;
-        Some(nervix_models::ExternalPartitionAssignment {
-            partitions: observation.partitions?,
-            readers: self.instances,
-            epoch: observation.epoch,
-        })
-    }
 }
 
 #[async_trait]
 impl DomainOffsetServices for RuntimeDomainOffsets {
     fn generation(&self) -> Option<u64> {
         self.lifecycle.generation()
+    }
+
+    fn assignment_change(&self) -> HostAnnouncement {
+        let mut installed = self.installed_revisions.clone();
+        // Subscribed before the read below, so an installation from here on ends the wait.
+        installed.borrow_and_update();
+        let registered = self.assignment.committed();
+        HostAnnouncement::new(self.assignment.clone().change_from(installed, registered))
     }
 
     async fn initialization(
@@ -163,7 +223,7 @@ impl DomainOffsetServices for RuntimeDomainOffsets {
         };
         let generation = domain_state.generation;
         let last_start = domain_state.last_start.clone();
-        let assignment = self.committed_assignment();
+        let assignment = self.assignment.committed();
         let originator = self.originator.current();
         if self.instances.get() > 1 {
             self.runtime

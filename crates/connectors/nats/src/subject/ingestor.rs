@@ -808,7 +808,7 @@ mod tests {
             .resume(&host)
             .await
             .expect("the ingestor subscribes through the stand-in server");
-        assert_eq!(resumed, IngestorResume::Ready);
+        assert!(matches!(resumed, IngestorResume::Ready));
 
         let batch = timeout(
             OBSERVATION_BOUND,

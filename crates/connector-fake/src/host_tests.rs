@@ -84,6 +84,11 @@ impl DomainOffsetServices for ScriptedOffsets {
         Some(self.generation)
     }
 
+    /// The fixture's domain never changes the partitions it committed, so nothing announces one.
+    fn assignment_change(&self) -> HostAnnouncement {
+        HostAnnouncement::new(std::future::pending())
+    }
+
     async fn initialization(
         &self,
         _partitions: &[i32],
@@ -302,13 +307,13 @@ async fn an_ingestor_publishes_its_failures_through_the_handle_it_is_driven_with
         fixture.observations().transient_error.as_deref(),
         Some("failed to resume fake ingestor")
     );
-    assert_eq!(
+    assert!(matches!(
         connector
             .resume(&handle)
             .await
             .assured("the next scripted resume succeeds"),
         IngestorResume::Ready
-    );
+    ));
     assert_eq!(fixture.observations().transient_error, None);
     assert_eq!(fixture.observations().transient_clears, 1);
 
