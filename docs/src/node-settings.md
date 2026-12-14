@@ -1536,9 +1536,9 @@ what a node is provisioned with, not settings. A diagnostic build adds `--deadlo
 `--deadlock-active-only`, with `NERVIX_DEADLOCK_EVIDENCE_DIRECTORY` and `NERVIX_DEADLOCK_ACTIVE_ONLY`, under
 their own heading; they choose what the deadlock detector records and checks, and are not settings
 either. Every other group is the command-line form of one owner's class-typed group: each option is
-named by its definition's
-`NAME`, has the environment variable `NERVIX_` followed by that name with underscores, and shows
-the default its definition returns. Cluster-parameter help identifies it as a bootstrap default. Durations and byte quantities print in the edge's forms, such as `250ms`,
+named by its definition's `NAME`, chosen as [Option Names](#option-names) states, has the
+environment variable `NERVIX_` followed by that name with underscores, and shows the default its
+definition returns. Cluster-parameter help identifies it as a bootstrap default. Durations and byte quantities print in the edge's forms, such as `250ms`,
 `15m` and `64MiB`, which read back to exactly the same value.
 
 The session listener's `--client-session-grpc-server-tls-cert` and `--client-session-grpc-server-tls-key` paths belong to that provisioning
@@ -1744,6 +1744,87 @@ Rendered duration options preserve every nanosecond. Compact values use the larg
 such as `250ms` or `15m`; a large fractional value uses whole seconds and remaining nanoseconds,
 such as `169112806400s 601538000ns`. These values read back unchanged when settings are reapplied
 or another option is overridden.
+
+## Option Names
+
+An option's name tells a reader of a deployment which part of Nervix reads the value and what the
+value is, without the reference at hand. A declared setting's name is its definition's `NAME`; a
+provisioning option's name is declared once on its argument at the command-line edge. Every
+spelling an operator meets derives from that one name: the long option `--<name>`, the environment
+variable `NERVIX_` followed by the name in upper case with underscores, and, for a cluster
+parameter, its `ALTER CLUSTER SET` keyword in the same upper case and its `DESCRIBE CLUSTER` entry.
+A repeatable option keeps its singular name, and its variable takes a comma-separated list, as
+`--dns-name-server` and `NERVIX_DNS_NAME_SERVER` do. An option has exactly one spelling.
+
+A name is built from these parts, in this order, each used only when the reader needs it:
+
+1. **The consumer**: the one service, operation or component that reads the value. Examples are
+   `client-session-grpc-server` (the server of native client sessions), `endpoint` (graph HTTP and
+   WebSocket endpoints), `web-console`, `interconnect`, `raft`, `runtime-state`, `state-inspection`,
+   `emitter-batch`, `connector` and `shutdown`. A value that describes the node itself starts
+   with `node-`: `--node-data-directory`, `--node-memory-limit`, `--node-trace-export-otlp-endpoint`.
+   A protocol or library word is never the consumer by itself, because several services speak
+   gRPC, HTTP and TLS and run on the same runtime. The session server's options say
+   `client-session-grpc-server`, and the outward TLS policy says `outward-tls`, because the
+   interconnect keeps its own fixed TLS.
+2. **The transport**, when the consumer serves more than one or when the value bounds the transport
+   itself: `--endpoint-http-…` beside `--endpoint-websocket-…`,
+   `--client-session-grpc-server-http-listen-addr` beside its `https` twin, and
+   `--public-listener-http1-…` beside `--public-listener-tcp-keepalive-…`.
+3. **The property**, with the operation it applies to when the consumer performs several:
+   `listen-addr` and `advertise-addr`, `request-handler-timeout`, `request-body-timeout`,
+   `keepalive-ping-interval`, `catch-up-pages-per-pass`.
+4. **The direction**, when the value bounds one direction of a flow: `stream-receive-window-bytes`,
+   `stream-send-buffer-bytes`, `max-request-body-bytes`.
+5. **The unit**, when the property does not already imply it. A byte quantity that the property
+   does not name as a size says `-bytes`, such as `stream-send-buffer-bytes` beside
+   `--node-memory-limit`. A count names what it counts and the scope it counts within, such as
+   `max-streams-per-connection` or `receive-queue-capacity`. A duration names what it bounds or
+   paces, such as `-timeout`, `-interval`, `-delay` or `-grace-period`.
+
+A control that several services read stays one setting, named for the scope it actually covers, and
+its help names every service it reaches. The `--public-listener-*` controls are read by the graph
+endpoints, the web console and the observability listener, and the TCP, idle and TLS handshake ones
+also by the session server; `--listener-accept-retry-delay` is read by the public and interconnect
+listeners ([Listener Bounds](#listener-bounds) lists each scope). A shared control is not split into
+one option per consumer, and an option named for one consumer never governs another.
+
+A node that serves native client sessions and graph endpoints over HTTPS shows the rule:
+
+| Option | Consumer | Transport | Property |
+| --- | --- | --- | --- |
+| `--client-session-grpc-server-https-listen-addr` | The server of native client sessions | gRPC over HTTPS | Listen address |
+| `--endpoint-https-listen-addr` | Graph HTTP and WebSocket endpoints | HTTPS | Listen address |
+| `--public-listener-max-connections` | Shared: each endpoint, web console, observability and native gRPC listener | TCP | Most connections each listener admits |
+
+Both addresses are HTTPS listeners of the same node, for two different services, so each name
+starts with its service, and changing one never moves the other. The connection ceiling is one
+setting that every public listener enforces for itself, so its name gives the scope they share and
+its help lists the four listeners. Each service's own bounds stay its own:
+`--client-session-grpc-server-max-streams-per-connection` never limits an endpoint, and
+`--endpoint-http-max-request-body-bytes` never limits a session.
+
+A new option uses the shortest spelling that still names its consumer and its property. An area
+word that already belongs to one consumer starts the name, such as `raft-`, `interconnect-`,
+`session-`, `client-link-`, `web-console-`, `transaction-`, `licensing-` or `execution-`. A word
+that several consumers could claim, such as `runtime`, `listener`, `database`, `state`, `grpc`,
+`http`, `tls` or `otel`, needs its consumer in front of it.
+
+Renaming an option replaces every spelling in one delivery, with no alias, second variable or
+second default: the definition's `NAME` or the provisioning argument, the variable, help, parsing
+and rendering, startup and refusal messages, inspection output, fixtures, scripts and Compose
+files, the local dashboard (`.zellij/layouts/local-3-nodes.kdl` and the `cluster-dashboard` recipe,
+see [Local Multi-Node Setup](developing-nervix.md#local-multi-node-setup)), examples, manuals and the
+generated [nervix-server Reference](nervix-server-reference.md). The shipped Kubernetes operator's
+generated startup command, environment, chart and example change in the same delivery, qualified by
+the server-image [deployment checks](installation-kubernetes.md#deployment-qualification) on both
+native architectures. Values, defaults, units, bounds and behaviour stay as they were.
+
+Unit tests at the command-line edge require every option to read the variable its name gives,
+every settings option to be named by its definition, the session server's options to carry their
+twins, and the help of the refusal drain timeout, the WebSocket write buffer and the accept retry
+delay to name the services each reaches. The registered `node-settings-command-line` Bolero
+property requires every rendered setting to read back unchanged under its name.
 
 ## Rolling Changes
 
@@ -1979,9 +2060,10 @@ defaults.
 
 ## Names And Observability
 
-Flags use `--<area>-<name>` and environment variables use `NERVIX_<AREA>_<NAME>`. Durations and
-sizes use the existing human-readable forms. The [nervix-server Reference](nervix-server-reference.md)
-is the help output, whose names and defaults come from the declarations.
+Options, their environment variables and cluster-parameter keywords are named as
+[Option Names](#option-names) states. Durations and sizes use the existing human-readable forms. The
+[nervix-server Reference](nervix-server-reference.md) is the help output, whose names and defaults
+come from the declarations.
 
 Startup reports resolved settings with credentials and sensitive material redacted: the
 `starting nervix server` line at `info` names the Raft heartbeat and the election timeouts derived
