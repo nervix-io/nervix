@@ -42,7 +42,7 @@ impl TeardownPosition {
         warn!(
             step = %self.step,
             runtime,
-            timeout = %humantime::format_duration(deadline.timeout()),
+            shutdown_timeout = %humantime::format_duration(deadline.timeout()),
             "terminal teardown is still running past the shutdown timeout"
         );
     }

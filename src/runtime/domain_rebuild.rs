@@ -266,6 +266,7 @@ impl Runtime {
             .domain_routings
             .insert(domain.clone(), execution.routing.shared());
         self.inner.executions.insert(domain.clone(), execution);
+        self.announce_installed_revision(domain);
     }
 
     /// Publishes an execution's endpoint routes into the routing index. Called with the execution

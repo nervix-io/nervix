@@ -247,18 +247,19 @@ jobs:
         with:
           label: validate
 
-      # The first shard overlaps several large server Clippy builds. It exceeded the runner's
-      # 32 GB twice with four recipes active, so run its recipes one at a time. The second shard
-      # keeps four; its compiler analysis already admits server builds separately from its lints.
+      # How much runs at once comes from the sizing owner, scripts/build_parallelism.py: it measures
+      # this runner before each step starts and holds memory for the steps that compile the server.
+      # No count is set here. AGENTS.md makes how much runs at once a policy only the human changes,
+      # for every run (Build Parallelism 01).
       - name: Validate
         run: |
           just toolchains-install
-          just validate-ci "${VALIDATION_JOBS}" "${SHARD}"
+          just validate-ci "${SHARD}"
         env:
           GH_TOKEN: ${{ github.token }}
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
-          VALIDATION_JOBS: ${{ matrix.shard == 1 && '1' || '4' }}
 
+      # The owner's decisions reach the job summary and this artifact beside the runner's load.
       - name: Publish runner load
         if: always()
         uses: ./.github/actions/runner-load
@@ -2498,8 +2499,9 @@ jobs:
   # Loom's memory-ordering models run in their own coverage collection job beside the other extra
   # tests, and only for a pull request labeled `loom`.
   # How many recipes and compilers its builds start at once comes from the sizing owner,
-  # scripts/build_parallelism.py, which measures this runner right before each build starts, and
-  # never from this job: a count here is a global decision for the human under AGENTS.md.
+  # scripts/build_parallelism.py, which measures this runner right before each build starts, except
+  # each Cargo invocation's compilers, which the human kept at the eight below on 2026-12-14. Any
+  # other count here is a global decision for the human under AGENTS.md.
   loom:
     name: loom
     if: contains(github.event.pull_request.labels.*.name, 'loom')
@@ -2513,6 +2515,11 @@ jobs:
       NO_COLOR: "1"
       CARGO_TERM_COLOR: never
       RUST_LOG_STYLE: never
+      # Sixteen compilers of the instrumented Loom build exceeded the 32 GB of Boat's 16-CPU
+      # machine, so the build keeps the eight it had on an 8-CPU, 32 GB runner. The owner's measured
+      # sizing gave it 14 to 16 and its server build ran out of memory again in Check 49233376445,
+      # so the human kept this count; the owner takes it as an explicit count.
+      CARGO_BUILD_JOBS: "8"
     steps:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@master

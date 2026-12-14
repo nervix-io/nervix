@@ -23,10 +23,11 @@ use nervix_connector::{
 use nervix_models::{ClientConfigEntry, DEFAULT_CONNECT_TIMEOUT, DeadlineKey, Timestamp};
 use nervix_primitives::{
     net::{TcpListener, TcpSocket},
+    stream::{Stream, StreamExt as _},
     task::spawn,
     time::{Instant, pause, resume, sleep, timeout},
 };
-use zeromq::{PullSocket, Socket as _, SocketRecv as _, ZmqError};
+use zeromq::{PullSocket, Socket as _, SocketEvent, SocketRecv as _, ZmqError};
 
 use super::{ZEROMQ, ZeroMqPushEmitter, ZeroMqPushEmitterError};
 use crate::scripted_peer::{AnnouncedFrame, ScriptedPeer, TERABYTE};
@@ -145,6 +146,7 @@ async fn a_failed_bind_keeps_its_typed_cause_and_the_same_owner_can_resume() {
         ("addr", &address),
         ("max_message_size", MESSAGE_SIZE),
         ("bind", "true"),
+        ("max_connections", "16"),
     ])
     .await
     .assured("opening prepares the occupied address without binding it");
@@ -198,14 +200,22 @@ async fn a_failed_bind_keeps_its_typed_cause_and_the_same_owner_can_resume() {
 async fn opening_prepares_configuration_without_dialling_or_binding() {
     let (_occupied, address) = refusing_address();
     let started = Instant::now();
-    for bind in ["false", "true"] {
-        let mut emitter = prepared(&[
-            ("addr", &address),
+    for config in [
+        vec![
+            ("addr", address.as_str()),
             ("max_message_size", MESSAGE_SIZE),
-            ("bind", bind),
-        ])
-        .await
-        .assured("opening uses no socket even when the port is occupied");
+            ("bind", "false"),
+        ],
+        vec![
+            ("addr", address.as_str()),
+            ("max_message_size", MESSAGE_SIZE),
+            ("bind", "true"),
+            ("max_connections", "16"),
+        ],
+    ] {
+        let mut emitter = prepared(&config)
+            .await
+            .assured("opening uses no socket even when the port is occupied");
         assert!(emitter.needs_resume());
         assert_eq!(started.elapsed(), Duration::ZERO);
     }
@@ -535,6 +545,7 @@ async fn a_send_with_no_peer_connected_fails_without_holding_the_message() {
         ("addr", "tcp://127.0.0.1:0"),
         ("max_message_size", MESSAGE_SIZE),
         ("bind", "true"),
+        ("max_connections", "16"),
     ])
     .await
     .assured("a loopback TCP port is available");
@@ -604,6 +615,7 @@ async fn a_push_emitter_whose_peer_answers_nothing_fails_transiently_and_verifie
         ("addr", &address),
         ("max_message_size", MESSAGE_SIZE),
         ("bind", "true"),
+        ("max_connections", "16"),
     ])
     .await
     .assured("opening prepares the occupied address without binding it");
@@ -762,6 +774,7 @@ async fn a_bound_socket_drops_a_peer_whose_handshake_announces_more_than_max_mes
         ("addr", &address),
         ("max_message_size", "1024"),
         ("bind", "true"),
+        ("max_connections", "16"),
     ])
     .await
     .assured("the released loopback port binds");
@@ -778,4 +791,119 @@ async fn a_bound_socket_drops_a_peer_whose_handshake_announces_more_than_max_mes
         "the emitter keeps its bound socket for its other peers"
     );
     emitter.close().await.assured("the bound socket closes");
+}
+
+/// Connects a PULL peer to a listening emitter at `address`, connecting again while the emitter's
+/// socket closes its connections at once, as a ZeroMQ peer does by itself.
+async fn admitted_puller(address: &str) -> PullSocket {
+    timeout(READ_BOUND, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let mut puller = PullSocket::new();
+            if puller.connect(address).await.is_ok() {
+                return puller;
+            }
+        }
+    })
+    .await
+    .assured("the emitter's socket admits the peer once it has room")
+}
+
+/// A listening emitter on a loopback port that was free when it bound, the address its peers
+/// connect to, and its socket's monitor.
+async fn listening_emitter(
+    max_connections: &str,
+) -> (
+    ZeroMqPushEmitter,
+    SocketAddr,
+    impl Stream<Item = SocketEvent> + Unpin,
+) {
+    let (listener, address) = scripted_listener().await;
+    let bound = listener
+        .local_addr()
+        .assured("a bound listener has an address");
+    drop(listener);
+    let mut emitter = connected(&[
+        ("addr", &address),
+        ("max_message_size", "1024"),
+        ("bind", "true"),
+        ("max_connections", max_connections),
+    ])
+    .await
+    .assured("the released loopback port binds");
+    let events = emitter
+        .socket
+        .as_mut()
+        .assured("a resumed emitter holds its socket")
+        .monitor();
+    (emitter, bound, events)
+}
+
+/// Waits until the emitter's socket has taken a peer it accepted into its round of peers, past
+/// the connections it closed at once. A peer's own connect returns before that.
+async fn registered(events: &mut (impl Stream<Item = SocketEvent> + Unpin)) {
+    timeout(READ_BOUND, async {
+        loop {
+            match events.next().await {
+                Some(SocketEvent::Accepted(..)) => return,
+                Some(_) => {}
+                None => panic!("the socket's monitor closed"),
+            }
+        }
+    })
+    .await
+    .assured("the socket takes the peer it accepted");
+}
+
+/// A listening emitter holds at most its client's `max_connections`: one beyond them is closed
+/// before the socket sends anything, and the peer it holds keeps receiving.
+#[nervix_primitives::test]
+async fn a_listening_emitter_closes_a_connection_beyond_max_connections_and_sends_to_its_peer() {
+    let (mut emitter, bound, mut events) = listening_emitter("1").await;
+    let mut held = admitted_puller(&format!("tcp://{bound}")).await;
+    registered(&mut events).await;
+
+    let mut extra = ScriptedPeer::connect(bound).await;
+
+    assert_eq!(
+        extra.bytes_until_closed(READ_BOUND).await,
+        Some(0),
+        "the socket answered a connection beyond its max_connections"
+    );
+    let outcome = publish(&mut emitter, 64).await;
+    assert!(
+        outcome.infrastructure_error.is_none(),
+        "the held peer takes the message"
+    );
+    assert_eq!(outcome.delivered, vec![EmitterRecordId::new(0)]);
+    let message = timeout(READ_BOUND, held.recv())
+        .await
+        .assured("the held peer receives the message")
+        .assured("the receive succeeds");
+    assert_eq!(message.get(0).map(|frame| frame.len()), Some(64));
+}
+
+/// A peer that leaves a listening emitter gives its place back at once, though the emitter sends
+/// nothing in between, so the next peer connects and receives.
+#[nervix_primitives::test]
+async fn a_listening_emitter_admits_a_new_peer_once_one_leaves_without_a_send() {
+    let (mut emitter, bound, mut events) = listening_emitter("1").await;
+    let first = admitted_puller(&format!("tcp://{bound}")).await;
+    registered(&mut events).await;
+    drop(first);
+
+    let mut second = admitted_puller(&format!("tcp://{bound}")).await;
+    registered(&mut events).await;
+
+    let outcome = publish(&mut emitter, 64).await;
+    assert!(
+        outcome.infrastructure_error.is_none(),
+        "the new peer takes the message"
+    );
+    assert_eq!(outcome.delivered, vec![EmitterRecordId::new(0)]);
+    let message = timeout(READ_BOUND, second.recv())
+        .await
+        .assured("the new peer receives the message")
+        .assured("the receive succeeds");
+    assert_eq!(message.get(0).map(|frame| frame.len()), Some(64));
 }

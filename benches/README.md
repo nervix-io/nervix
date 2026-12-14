@@ -27,8 +27,11 @@ quarters of records whose value carries the retain marker, drop the duplicate of
 aggregate the survivors into tumbling windows, and publish one JSON summary per closed window. Its
 measured path is ingestor → deduplicator → window processor → emitter.
 
-All six Kafka workloads have `nervix`, `vector`, and `flink` implementations. The four `hot-path-*`
-workloads cover direct ingestion, a mapped processor, four-way fanout, and remote delivery.
+All seven Kafka workloads have `nervix`, `vector`, and `flink` implementations. The four
+`hot-path-*` workloads cover direct ingestion, a mapped processor, four-way fanout, and remote
+delivery. `branch-owner-below-limit` passes every record unchanged through a parametrized relay
+whose records all share one branch, far below the parametrizer's `MAX BRANCHES` limit, so it
+measures the branch owner on the hot path without eviction.
 
 ## Running implementations
 
@@ -80,7 +83,8 @@ client-core API:
 just benchmark-nervix-image nervix:benchmark
 ```
 
-Run all six Nervix graphs as a bounded codec-declaration smoke check against a local image:
+Run the Nervix graphs of the six workloads other than `branch-owner-below-limit` as a bounded
+codec-declaration smoke check against a local image:
 
 ```bash
 just benchmark-codec-heads nervix:benchmark
@@ -529,6 +533,11 @@ random host port instead. A multi-node Nervix implementation receives one certif
 directory per node, waits for the complete Raft membership, starts the graph, and then submits its
 rendered `after_start` statements. This lets a workload establish remote placement before load
 generation without embedding benchmark-only behavior in the server.
+
+`just test-benchmark-framework` renders every workload and splits each Nervix graph and its
+`after_start` statements with the statement grammar, as a run does before it submits them. A
+template the grammar refuses therefore fails the ordinary tests of the pull request that adds it,
+or of the grammar change that leaves it behind, instead of the next `benchmark` run.
 
 The typed dependency contract is Kafka-to-Kafka. The shared test-environment crate retains the
 other Cucumber dependency starters, but a workload using one of them needs a corresponding typed

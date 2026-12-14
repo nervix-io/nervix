@@ -1680,9 +1680,25 @@ impl RequestState {
         }
     }
 
-    pub(crate) fn replace_live_nodes(&self, live_nodes: &BTreeSet<ClusterNodeName>) {
-        self.live_nodes.store(Some(StdArc::new(live_nodes.clone())));
+    /// Publishes `live_nodes` as the live membership, and returns the nodes it lists that the live
+    /// membership it replaces did not. The first live membership returns none.
+    pub(crate) fn replace_live_nodes(
+        &self,
+        live_nodes: &BTreeSet<ClusterNodeName>,
+    ) -> BTreeSet<ClusterNodeName> {
+        let preceding = self
+            .live_nodes
+            .rcu(|_| Some(StdArc::new(live_nodes.clone())));
         self.membership_changed.notify_waiters();
+        let mut returned = BTreeSet::new();
+        if let Some(preceding) = preceding {
+            for node in live_nodes {
+                if !preceding.contains(node) {
+                    returned.insert(node.clone());
+                }
+            }
+        }
+        returned
     }
 
     pub(crate) async fn target_left(&self, node: &ClusterNodeName) {
@@ -1860,9 +1876,13 @@ impl Transport {
             .map_err(|error| RequestError::stream_with_cause(error, node.clone(), M::NAME))
     }
 
+    /// Makes `live_nodes` the live membership: retires the targets of the members it no longer
+    /// lists, unless they are kept, and dials a member it lists again at once where its slots
+    /// wait to dial.
     pub fn replace_live_nodes(&self, live_nodes: &BTreeSet<ClusterNodeName>) {
-        self.inner.requests().replace_live_nodes(live_nodes);
+        let returned = self.inner.requests().replace_live_nodes(live_nodes);
         self.inner.retire_departed_connections(live_nodes);
+        self.inner.redial_returned_members(&returned);
     }
 
     /// Whether membership keeps `node` live: the live set the node last published to this
@@ -2158,6 +2178,10 @@ impl Transport {
             let lease = self
                 .lease_control_stream::<M, F>(node, deadline, fence)
                 .await?;
+            #[cfg(feature = "testing")]
+            self.inner
+                .break_armed_link_for_test(node, M::NAME, &lease)
+                .await;
             let (payload, payload_reservation) = message
                 .encode_rkyv(
                     self.inner.executor().clone(),

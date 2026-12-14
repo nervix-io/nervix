@@ -4,12 +4,12 @@
 //!
 //! - **Owns.** The position a domain keeps for one partition of a partitioned transport in place of
 //!   the transport's own consumer-group commit, where a resumed ingestor resolves its next
-//!   assignment from, and the opaque handle through which it reads, replaces and commits those
-//!   positions.
+//!   assignment from, the registration for the next change of that assignment, and the opaque
+//!   handle through which it reads, replaces and commits those positions.
 //! - **Depends on.** The vocabulary's connector kinds, timestamps and external partition
-//!   assignments, `error-stack`, and shared ownership.
-//! - **Must not know.** How the host stores, replicates, places or schedules offset state, or any
-//!   driver.
+//!   assignments, the host announcement a registration is, `error-stack`, and shared ownership.
+//! - **Must not know.** How the host stores, replicates, places or schedules offset state, how it
+//!   announces a change of an assignment, or any driver.
 
 #![cfg_attr(
     nervix_lint,
@@ -24,6 +24,8 @@ use error_stack::Report;
 use nervix_models::{ConnectorKind, ExternalPartitionAssignment, Timestamp};
 use nervix_primitives::sync::Arc;
 use thiserror::Error;
+
+use crate::HostAnnouncement;
 
 /// The next unread offset for one partition of a transport topic.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -73,6 +75,20 @@ pub type DomainOffsetResult<T> = Result<T, Report<DomainOffsetError>>;
 )]
 pub trait DomainOffsetServices: Send + Sync + 'static {
     fn generation(&self) -> Option<u64>;
+
+    /// Registers for the next change of the partitions the cluster committed for this ingestor's
+    /// units on its node: their appearance, a change of them, or their withdrawal. The registration
+    /// counts from the moment it is taken, so a caller takes it before it reads the assignment
+    /// through [`Self::initialization`].
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a resume registers once for the next change of its assignment, before it \
+                      reads the assignment"
+        )
+    )]
+    fn assignment_change(&self) -> HostAnnouncement;
 
     #[cfg_attr(
         nervix_lint,
@@ -128,6 +144,21 @@ impl DomainOffsets {
 
     pub fn generation(&self) -> Option<u64> {
         self.inner.services.generation()
+    }
+
+    /// Registers for the next change of the partitions the cluster committed for this ingestor's
+    /// units on its node. A caller takes the registration before it reads them through
+    /// [`Self::initialization`], so a change between the read and its wait still completes it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a resume registers once for the next change of its assignment, before it \
+                      reads the assignment"
+        )
+    )]
+    pub fn assignment_change(&self) -> HostAnnouncement {
+        self.inner.services.assignment_change()
     }
 
     /// Where each of `partitions` starts. A caller places its partitions with it once, before it
