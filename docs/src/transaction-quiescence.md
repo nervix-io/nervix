@@ -362,10 +362,10 @@ engagement reply timeout, or a request whose interconnect stream broke, waits on
 receiver-owned identity, adds no pause attempt and extends no lease. Preparation retains its original deadline, and cleanup releases every attempted
 participant.
 
-Entity-gate and domain-drain polling use the operation's captured committed cluster parameters.
-Changing a polling interval does not alter its scope, begin another attempt, release a held gate
-or renew a lease. Participant RPC attempts use their remaining operation budget and the derived
-transport deadline; local retry cadence and recovery concurrency remain node capabilities.
+Entity-gate drain replies follow work leaving the held nodes. Domain-drain polling uses the
+operation's captured committed cluster parameters. Participant exchanges use their remaining
+operation budget and the applicable transport deadline. Local retry cadence and recovery
+concurrency remain node capabilities.
 [Node Settings](node-settings.md#control-plane-and-session-capabilities) owns these values and
 their change procedures.
 

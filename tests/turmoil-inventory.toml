@@ -123,6 +123,7 @@ tests = [
 name = "whole-nodes"
 tests = [
   "whole_nodes_commit_statements_while_the_leader_cannot_reach_a_relay_owner",
+  "whole_nodes_end_drain_questions_through_membership_leadership_or_the_ceiling",
   "whole_nodes_forward_consumers_both_ways_between_two_full_nodes",
   "whole_nodes_join_after_resource_upload_fetches_the_committed_version",
   "whole_nodes_reassign_a_clock_when_a_lease_recovers_or_a_new_leader_wins",
