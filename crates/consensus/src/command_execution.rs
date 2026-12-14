@@ -1052,6 +1052,10 @@ pub(crate) struct CommandExecutionRecords {
 pub struct CommandExecutionReconciliation {
     pub applying: Vec<CommandExecutionReference>,
     pub maintenance_due: bool,
+    /// The instant the oldest retained history entry was recorded: a finished execution's
+    /// `finished_at` or an expired one's `issued_at`. It ages out once the retry validity passed
+    /// since then, so the caller wakes at that instant rather than looking again.
+    pub oldest_history: Option<Timestamp>,
 }
 
 /// Retained history levels and the durable fence from one applied state revision.
@@ -1170,6 +1174,18 @@ impl CommandExecutionRecords {
     }
 
     /// Transaction identities that applying transaction requests still need for exact recovery.
+    /// Whether `other` holds these executions unchanged; see [`Records::shares_entries_with`].
+    pub(crate) fn shares_entries_with(&self, other: &Self) -> bool {
+        self.entries.shares_entries_with(&other.entries)
+    }
+
+    /// Whether the execution `reference` names is a restore that still applies.
+    pub(crate) fn applies_restore(&self, reference: &CommandExecutionReference) -> bool {
+        self.get(reference).is_some_and(|execution| {
+            execution.is_applying() && execution.restore_execution().is_some()
+        })
+    }
+
     pub(crate) fn applying_transaction_targets(&self) -> BTreeSet<&str> {
         let mut targets = BTreeSet::new();
         for reference in &self.applying {
@@ -1258,9 +1274,16 @@ impl CommandExecutionRecords {
             .iter()
             .next()
             .is_some_and(|key| key.issued_at <= retry_fence);
+        let oldest_finished = self.finished.iter().next().map(|key| key.finished_at);
+        let oldest_expired = self.expired.iter().next().map(|key| key.issued_at);
+        let oldest_history = match (oldest_finished, oldest_expired) {
+            (Some(finished), Some(expired)) => Some(finished.min(expired)),
+            (oldest, None) | (None, oldest) => oldest,
+        };
         CommandExecutionReconciliation {
             applying: self.applying.iter().cloned().collect(),
             maintenance_due: finished_due || expired_due,
+            oldest_history,
         }
     }
 

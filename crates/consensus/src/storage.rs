@@ -471,7 +471,7 @@ impl StateMachineData {
             node_losses: Records::load(b'g', sm)?,
             domain_mutations: Records::load(b'x', sm)?,
             domain_restore_installations: Records::load(b'I', sm)?,
-            transactions: Records::load(b't', sm)?,
+            transactions: crate::transaction_records::TransactionRecords::load(sm)?,
             transaction_commit_plans: crate::transaction_plan::TransactionCommitPlanRecords::load(
                 sm,
             )?,
@@ -698,7 +698,7 @@ impl StateMachineData {
             sm,
         )?;
         self.transactions
-            .write_changes(&preceding.transactions, b't', batch, sm)?;
+            .write_changes(&preceding.transactions, batch, sm)?;
         self.transaction_commit_plans.write_changes(
             &preceding.transaction_commit_plans,
             batch,
@@ -859,6 +859,9 @@ pub(super) struct StoreState {
     pub(super) resource_tx: watch::Sender<u64>,
     pub(super) transaction_tx: watch::Sender<u64>,
     pub(super) placement_tx: watch::Sender<u64>,
+    pub(super) command_execution_tx: watch::Sender<u64>,
+    pub(super) restore_retention_tx: watch::Sender<u64>,
+    pub(super) parameters_tx: watch::Sender<u64>,
 }
 
 #[derive(Clone)]
@@ -1138,7 +1141,11 @@ impl StoreInner {
             None => 0,
         };
         // Swap one coherent revision; destruction and notifications run after releasing the lock.
-        let preceding = std::mem::replace(&mut *self.state_machine.write(), state);
+        // The derived announcements compare tree roots of the two revisions while both are held.
+        let mut current = self.state_machine.write();
+        let preceding = std::mem::replace(&mut *current, state);
+        let derived = current.derived_changes_since(&preceding);
+        drop(current);
         drop(preceding);
         self.applied_tx.send_replace(revision);
         if changes.schedule_changed {
@@ -1155,6 +1162,15 @@ impl StoreInner {
         }
         if changes.placement_changed {
             self.placement_tx.send_replace(revision);
+        }
+        if derived.command_executions {
+            self.command_execution_tx.send_replace(revision);
+        }
+        if derived.restore_retention {
+            self.restore_retention_tx.send_replace(revision);
+        }
+        if derived.cluster_parameters {
+            self.parameters_tx.send_replace(revision);
         }
     }
 
@@ -1703,6 +1719,9 @@ impl FjallStore {
                                 resource_tx: watch::channel(0).0,
                                 transaction_tx: watch::channel(0).0,
                                 placement_tx: watch::channel(0).0,
+                                command_execution_tx: watch::channel(0).0,
+                                restore_retention_tx: watch::channel(0).0,
+                                parameters_tx: watch::channel(0).0,
                             }),
                         },
                     },

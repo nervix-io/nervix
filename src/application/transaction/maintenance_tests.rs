@@ -30,6 +30,7 @@ use super::{
     },
     SessionServiceImpl, TransactionLimits,
 };
+use crate::application::domain_clock::current_timestamp;
 use crate::captured_logs::CapturedLogs;
 
 /// The deepest cause a storage fault of the consensus test probe reports.
@@ -120,7 +121,10 @@ async fn a_failed_inactive_transaction_expiry_reports_its_whole_cause_chain() {
         StorageBoundary::BeforeCommit,
     );
 
-    let logs = logged_by(service.reconcile_transactions_once()).await;
+    let logs = logged_by(async {
+        service.run_leader_pass_at(current_timestamp()).await;
+    })
+    .await;
 
     let warning = reported_line(&logs, "failed to expire inactive Plexus transaction");
     assert!(
@@ -169,7 +173,10 @@ async fn a_failed_tombstone_removal_reports_its_whole_cause_chain() {
         StorageBoundary::BeforeCommit,
     );
 
-    let logs = logged_by(service.reconcile_transactions_once()).await;
+    let logs = logged_by(async {
+        service.run_leader_pass_at(current_timestamp()).await;
+    })
+    .await;
 
     let warning = reported_line(&logs, "failed to remove expired transaction tombstones");
     assert!(
@@ -219,29 +226,9 @@ async fn a_failed_commit_resume_reports_its_whole_cause_chain() {
         ),
         "the failed commit leaves the transaction committing"
     );
-    let transactions = service.inner.consensus.current_transactions().await;
-    let recovery_capacity = u32::try_from(
-        service
-            .inner
-            .operational
-            .control_plane
-            .transaction_recovery_concurrency()
-            .get(),
-    )
-    .assured("the recovery capability fits semaphore acquisition");
-
+    // The pass waits for the resume it starts, so the logs hold its report once it returns.
     let logs = logged_by(async {
-        service.schedule_transaction_recovery(&transactions);
-        // Each resume holds a recovery permit until it has reported its outcome, so the whole
-        // capacity is free again only once the scheduled resume has finished.
-        let idle = service
-            .inner
-            .transaction_recovery
-            .permits
-            .acquire_many(recovery_capacity)
-            .await
-            .assured("the recovery semaphore is never closed");
-        drop(idle);
+        service.run_leader_pass_at(current_timestamp()).await;
     })
     .await;
 

@@ -1371,11 +1371,7 @@ impl SessionServiceImpl {
         Ok(())
     }
 
-    /// Releases every retained archive whose retry validity has ended.
-    pub(in crate::application) fn sweep_retained_backups(&self) {
-        self.inner.retained_backups.sweep(current_timestamp());
-        self.sweep_captured_backup_sections();
-    }
+
 }
 
 enum BackupFailureKind<'a> {

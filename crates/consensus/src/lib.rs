@@ -90,6 +90,7 @@ use sorted_vec::SortedSet;
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
 
+mod announcements;
 mod append_submission_fault;
 mod application_hold;
 #[cfg(test)]
@@ -209,6 +210,9 @@ use replication::AppendPath;
 use storage::FjallLogReader;
 use storage::FjallStore;
 mod transaction;
+mod transaction_records;
+#[cfg(test)]
+mod transaction_records_tests;
 mod transaction_retention;
 #[cfg(test)]
 mod transaction_retention_tests;
@@ -1948,7 +1952,7 @@ struct StateMachineData {
     node_losses: Records<ClusterNodeName, nervix_models::NodeLoss>,
     domain_mutations: Records<DomainName, DomainMutationLease>,
     domain_restore_installations: Records<DomainName, restore::DomainRestoreInstallation>,
-    transactions: Records<String, ReplicatedTransaction>,
+    transactions: transaction_records::TransactionRecords,
     transaction_commit_plans: transaction_plan::TransactionCommitPlanRecords,
     transaction_reports: TransactionReportRecords,
     command_executions: command_execution::CommandExecutionRecords,
@@ -1984,7 +1988,7 @@ impl StateMachineData {
             node_losses: Records::default(),
             domain_mutations: Records::default(),
             domain_restore_installations: Records::default(),
-            transactions: Records::default(),
+            transactions: transaction_records::TransactionRecords::default(),
             transaction_commit_plans: transaction_plan::TransactionCommitPlanRecords::default(),
             transaction_reports: TransactionReportRecords::default(),
             command_executions: command_execution::CommandExecutionRecords::default(),
@@ -3906,6 +3910,22 @@ impl Consensus {
     }
 }
 
+/// The transaction work due at one instant of one replicated revision, and when more becomes due.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransactionMaintenance {
+    /// Open transactions whose inactivity deadline has passed, earliest first.
+    pub inactive: Vec<String>,
+    /// The next inactivity deadline that has not passed yet.
+    pub next_inactivity: Option<nervix_models::Timestamp>,
+    /// Transactions whose commit is in progress, in id order.
+    pub committing: Vec<String>,
+    /// Aged tombstones no applying execution can resume through, in finish order.
+    pub removable: Vec<String>,
+    /// When the next retained transaction that has not aged out yet finished; it ages out once the
+    /// tombstone retention passed since then.
+    pub next_finished: Option<nervix_models::Timestamp>,
+}
+
 impl Observer {
     pub fn subscribe_events(&self) -> broadcast::Receiver<String> {
         self.inner.events.subscribe()
@@ -3939,6 +3959,26 @@ impl Observer {
 
     pub fn subscribe_transactions(&self) -> watch::Receiver<u64> {
         self.inner.store.inner.transaction_tx.subscribe()
+    }
+
+    /// The applied index of the last publication that admitted, advanced, finished, expired or
+    /// reclaimed a command execution. Store open and snapshot installation also publish. One
+    /// retained index coalesces a burst. Subscribe before reading command executions.
+    pub fn subscribe_command_executions(&self) -> watch::Receiver<u64> {
+        self.inner.store.inner.command_execution_tx.subscribe()
+    }
+
+    /// The applied index of the last publication that changed what restore staging retention
+    /// reads: a domain restore installation, or whether an installing restore still applies.
+    /// Subscribe before reading the retention.
+    pub fn subscribe_restore_retention(&self) -> watch::Receiver<u64> {
+        self.inner.store.inner.restore_retention_tx.subscribe()
+    }
+
+    /// The applied index of the last publication that changed the committed cluster parameters.
+    /// Subscribe before reading them.
+    pub fn subscribe_cluster_parameters(&self) -> watch::Receiver<u64> {
+        self.inner.store.inner.parameters_tx.subscribe()
     }
 
     /// The applied index of the last publication that changed a cordon, node record or loss
@@ -4005,18 +4045,22 @@ impl Observer {
     pub async fn current_transactions(&self) -> BTreeMap<String, ReplicatedTransaction> {
         (&self.inner.store.inner.state().transactions).into()
     }
-    /// Whether the current replicated state has an aged transaction no applying execution needs.
-    pub async fn has_removable_finished_transactions(
+    /// What the leader's transaction maintenance has to do at `now` in the current replicated
+    /// state, and when the next of it becomes due. It reads the indexes of due work, so it costs the
+    /// transactions that are active or due, never every retained tombstone.
+    pub async fn transaction_maintenance(
         &self,
+        now: nervix_models::Timestamp,
         finished_before: nervix_models::Timestamp,
-    ) -> bool {
-        !self
-            .inner
-            .store
-            .inner
-            .state()
-            .finished_transaction_removals(finished_before)
-            .is_empty()
+    ) -> TransactionMaintenance {
+        let state = self.inner.store.inner.state();
+        TransactionMaintenance {
+            inactive: state.transactions.inactive_at(now),
+            next_inactivity: state.transactions.next_inactivity_after(now),
+            committing: state.transactions.committing(),
+            removable: state.finished_transaction_removals(finished_before),
+            next_finished: state.transactions.next_finished_after(finished_before),
+        }
     }
     pub async fn current_transaction(&self, id: &str) -> Option<ReplicatedTransaction> {
         self.inner.store.inner.state().transactions.get(id).cloned()
@@ -8250,13 +8294,15 @@ fn mutate_transaction(
         &mut ReplicatedTransaction,
     ) -> error_stack::Result<(), TransactionMutationError>,
 ) -> error_stack::Result<ReplicatedTransaction, TransactionMutationError> {
-    let Some(transaction) = state.transactions.get_mut(id) else {
+    let mutated = state
+        .transactions
+        .update(id, |transaction| mutation(transaction).map(|()| transaction.clone()));
+    let Some(mutated) = mutated else {
         return Err(Report::new(TransactionMutationError::Unknown {
             id: id.to_string(),
         }));
     };
-    mutation(transaction)?;
-    Ok(transaction.clone())
+    mutated
 }
 
 fn validate_transaction_domain_mutation(

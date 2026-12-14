@@ -17,6 +17,8 @@
     )
 )]
 
+use std::collections::BTreeSet;
+
 use super::{generation::*, *};
 use crate::metrics::RestoreStagingObservation;
 
@@ -278,6 +280,74 @@ impl RuntimeStateStore {
                 .checked_add(self.replaced_chunk_bytes.take())
                 .ok_or(RuntimePersistenceError::RestoreStagingSize)?;
             Ok(after)
+        })
+    }
+
+    /// Reclaim the chunk sets at `addresses`, whose last holds were released, where a whole sweep
+    /// would: each lies in its domain's active namespace, no header selects it and nothing holds
+    /// it again. A set a header selects, a set held again and a set of a restored namespace stay;
+    /// a restored namespace is reclaimed whole by a sweep once nothing retains it. Returns the
+    /// bytes removed.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the admitted maintenance owner checks cancellation between \
+                                   chunk sets and bounded deletion batches")
+    )]
+    pub(in crate::runtime) fn reclaim_released_copies(
+        &self,
+        addresses: &BTreeSet<Vec<u8>>,
+        mut check: impl FnMut() -> error_stack::Result<(), RuntimePersistenceError>,
+    ) -> error_stack::Result<u64, RuntimePersistenceError> {
+        self.latest_snapshot_writer().with_installation(|| {
+            check()?;
+            let view = self.db.snapshot();
+            let mut reclaimed = 0_u64;
+            for address in addresses {
+                check()?;
+                if self.copy_holds.holds(address) {
+                    continue;
+                }
+                let (namespace, tail) = physical_namespace(address)?;
+                let domain = Self::restore_key_domain(tail)?;
+                if backup::active_namespace(&view, &self.restore_publications, &domain)?
+                    != namespace
+                {
+                    continue;
+                }
+                let Some(item) = view
+                    .range::<&[u8], _>(&self.checkpoint_chunks, address.as_slice()..)
+                    .next()
+                else {
+                    continue;
+                };
+                let key = item
+                    .key()
+                    .change_context(RuntimePersistenceError::ReadValue)?;
+                if !key.starts_with(address) {
+                    continue;
+                }
+                let chunks = CheckpointChunkSet::try_from(key.as_ref())?;
+                if chunks.is_selected(&view, &self.latest)? {
+                    continue;
+                }
+                let bytes = remove_bounded(
+                    &self.db,
+                    &self.checkpoint_chunks,
+                    address,
+                    |_| Ok(true),
+                    &mut check,
+                )?;
+                reclaimed = reclaimed
+                    .checked_add(bytes)
+                    .ok_or(RuntimePersistenceError::RestoreStagingSize)?;
+            }
+            drop(view);
+            if reclaimed > 0 {
+                self.db
+                    .persist(PersistMode::SyncAll)
+                    .change_context(RuntimePersistenceError::Synchronize)?;
+            }
+            Ok(reclaimed)
         })
     }
 

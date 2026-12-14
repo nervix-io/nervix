@@ -35,6 +35,7 @@ use super::{
     },
     TransactionAttachment, TransactionLimits,
 };
+use crate::application::domain_clock::current_timestamp;
 #[cfg(feature = "testing")]
 use crate::captured_logs::CapturedLogs;
 
@@ -538,35 +539,8 @@ async fn attaching_an_overdue_transaction_atomically_expires_it() {
 }
 
 #[test]
-fn transaction_recovery_rotates_fairly_after_the_last_considered_identity() {
+fn transaction_recovery_admits_its_configured_concurrency() {
     let recovery = super::TransactionRecovery::default();
-    let owner =
-        nervix_models::UserName::parse("operator").assured("the test owner is an accepted literal");
-    let domain = DomainName::parse("default").assured("the test domain is an accepted literal");
-    let mut transactions = std::collections::BTreeMap::new();
-    for id in ["a", "b", "c"] {
-        let activity = TransactionActivity::from_timeout(
-            Timestamp::from_unix_nanos(1),
-            Duration::from_secs(1),
-        );
-        let mut transaction =
-            ReplicatedTransaction::open(id.to_string(), domain.clone(), owner.clone(), activity);
-        transaction.state =
-            TransactionState::Committing(Box::new(nervix_consensus::TransactionCommitProgress {
-                last_activity_at: Timestamp::from_unix_nanos(1),
-                next_statement: 0,
-                results: Vec::new(),
-                applying: None,
-                domain_mutation: None,
-            }));
-        transactions.insert(id.to_string(), transaction);
-    }
-
-    assert_eq!(recovery.candidates(&transactions), ["a", "b", "c"]);
-    recovery.considered("a".to_string());
-    assert_eq!(recovery.candidates(&transactions), ["b", "c", "a"]);
-    recovery.considered("c".to_string());
-    assert_eq!(recovery.candidates(&transactions), ["a", "b", "c"]);
     assert_eq!(
         recovery.permits.available_permits(),
         usize::try_from(
@@ -1112,7 +1086,7 @@ async fn a_session_that_held_a_transaction_another_commit_finished_commits_it_af
         .transaction_bindings
         .insert(transaction_id.clone(), resumed.session_id.clone());
 
-    service.reconcile_transactions_once().await;
+    service.run_leader_pass_at(current_timestamp()).await;
     let committed = service
         .test_command(
             CommandRequest {

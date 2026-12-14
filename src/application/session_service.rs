@@ -37,7 +37,7 @@ use nervix_plexus::{
 };
 use nervix_primitives::{
     collections::DashMap,
-    sync::{Arc, CancellationToken, Mutex as AsyncMutex, StdArc, broadcast},
+    sync::{Arc, CancellationToken, Mutex as AsyncMutex, StdArc, broadcast, watch},
     time::uuid_v7,
 };
 use nervix_recovery::Discarded;
@@ -272,6 +272,9 @@ pub(in crate::application) struct SessionServiceInner {
     /// Node-local staged state sections awaiting the coordinator's bulk fetch.
     pub(in crate::application) captured_backup_sections:
         DashMap<CaptureSectionKey, CapturedSectionStage, RandomState>,
+    /// Changes after every staged section or upload, so archive retention re-arms its earliest
+    /// expiry and the coordinator runs it waits for.
+    pub(in crate::application) backup_stage_additions: watch::Sender<u64>,
     /// Quota-charged, partially received guest saves awaiting a verified restore install.
     pub(in crate::application) restored_state_uploads: DashMap<
         nervix_models::CoordinationIdentity,

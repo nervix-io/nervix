@@ -160,6 +160,12 @@ impl ApplicationProgressState {
         self.inner.local.borrow().clone()
     }
 
+    /// Changes of this incarnation's progress, for a waiter whose step this node's installation
+    /// can clear. Subscribe before reading the progress.
+    pub(in crate::application) fn subscribe_local(&self) -> watch::Receiver<ApplicationProgress> {
+        self.inner.local.subscribe()
+    }
+
     /// Takes a report from another incarnation, keeping only reports from the incarnations `live`
     /// holds besides the reporter, so the reports stay bounded by the live cluster.
     pub(in crate::application) fn record_report(

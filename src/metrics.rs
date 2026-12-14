@@ -4824,6 +4824,22 @@ impl RuntimeMetrics {
         self.series.prometheus.restore_staging.record(observation);
     }
 
+    /// Bytes restore staging maintenance reclaimed outside a whole sweep.
+    pub(crate) fn record_restore_staging_reclaimed(&self, bytes: u64) {
+        self.series
+            .prometheus
+            .restore_staging
+            .record_reclaimed(bytes);
+    }
+
+    /// The staged bytes of the restore archives this node retains.
+    pub(crate) fn record_restore_archive_bytes(&self, bytes: u64) {
+        self.series
+            .prometheus
+            .restore_staging
+            .record_archive_bytes(bytes);
+    }
+
     /// The families the traffic of this node's client listeners is recorded into.
     pub(crate) fn client_traffic(&self) -> &ClientTrafficMetrics {
         &self.series.prometheus.client_traffic

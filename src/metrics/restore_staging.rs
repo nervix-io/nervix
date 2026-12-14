@@ -31,6 +31,7 @@ pub(super) struct RestoreStagingMetrics {
     disk_bytes: Gauge,
     reclaimed_bytes: IntCounter,
     sweeps: IntCounter,
+    archive_bytes: Gauge,
 }
 
 impl RestoreStagingMetrics {
@@ -58,8 +59,9 @@ impl RestoreStagingMetrics {
             ),
             reclaimed_bytes: IntCounter::new(
                 "nervix_restore_staging_reclaimed_bytes_total",
-                "Checkpoint key and value bytes removed by completed maintenance sweeps, \
-                 including chunk sets a newer checkpoint replaced since the previous sweep.",
+                "Checkpoint key and value bytes removed by restore staging maintenance, \
+                 including chunk sets a newer checkpoint replaced and released copies no header \
+                 selected.",
             )
             .assured("fixed metric names and descriptions are valid"),
             sweeps: IntCounter::new(
@@ -67,14 +69,20 @@ impl RestoreStagingMetrics {
                 "Completed restore checkpoint maintenance sweeps.",
             )
             .assured("fixed metric names and descriptions are valid"),
+            archive_bytes: gauge(
+                "nervix_restore_archive_bytes",
+                "Staged bytes of the restore archives this node retains for a restore to read or \
+                 resume, at the last archive retention pass.",
+            ),
         };
-        let collectors: [Box<dyn Collector>; 6] = [
+        let collectors: [Box<dyn Collector>; 7] = [
             Box::new(metrics.bytes.clone()),
             Box::new(metrics.keys.clone()),
             Box::new(metrics.limit_bytes.clone()),
             Box::new(metrics.disk_bytes.clone()),
             Box::new(metrics.reclaimed_bytes.clone()),
             Box::new(metrics.sweeps.clone()),
+            Box::new(metrics.archive_bytes.clone()),
         ];
         for collector in collectors {
             registry
@@ -91,5 +99,14 @@ impl RestoreStagingMetrics {
         self.disk_bytes.set(observation.disk_bytes.approx_into());
         self.reclaimed_bytes.inc_by(observation.reclaimed_bytes);
         self.sweeps.inc();
+    }
+
+    /// Bytes reclaimed outside a sweep: replaced chunks reported, or released copies reclaimed.
+    pub(super) fn record_reclaimed(&self, bytes: u64) {
+        self.reclaimed_bytes.inc_by(bytes);
+    }
+
+    pub(super) fn record_archive_bytes(&self, bytes: u64) {
+        self.archive_bytes.set(bytes.approx_into());
     }
 }

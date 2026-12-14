@@ -109,6 +109,13 @@ impl<K: Ord + Clone, V: Clone> Records<K, V> {
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
+
+    /// Whether `other` is this revision's records unchanged: both share one tree root. A mutation
+    /// copies the path it touches, so a revision that changed nothing shares the root it started
+    /// from, and an unequal root means only that something may have changed.
+    pub(crate) fn shares_entries_with(&self, other: &Self) -> bool {
+        self.entries.ptr_eq(&other.entries)
+    }
 }
 
 impl<K: Ord + Clone, V: Clone> FromIterator<(K, V)> for Records<K, V> {
