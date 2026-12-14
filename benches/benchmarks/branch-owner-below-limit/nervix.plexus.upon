@@ -36,8 +36,7 @@ CREATE KAFKA TOPIC INGESTOR kafka_in_{{ lane }}
   TO benchmark_records
     INHERIT ALL
     PARAMETRIZED BY benchmark_tenants SET tenant = "benchmark"
-    FLUSH EACH {{ parameters.ingestor_flush_each }} MAX BATCH SIZE {{ parameters.ingestor_max_batch_size }}
-  ON GENERAL ERROR LOG;
+    FLUSH EACH {{ parameters.ingestor_flush_each }} MAX BATCH SIZE {{ parameters.ingestor_max_batch_size }};
 {% endfor %}
 CREATE KAFKA TOPIC EMITTER kafka_out
   FROM benchmark_records
@@ -45,6 +44,5 @@ CREATE KAFKA TOPIC EMITTER kafka_out
     MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING benchmark_codec
   INHERIT ALL
-  FLUSH EACH {{ parameters.emitter_flush_each }} MAX BATCH SIZE {{ parameters.emitter_max_batch_size }}
-  ON GENERAL ERROR LOG;
+  FLUSH EACH {{ parameters.emitter_flush_each }} MAX BATCH SIZE {{ parameters.emitter_max_batch_size }};
 COMMIT;
