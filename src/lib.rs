@@ -87,7 +87,7 @@ mod test_allocator;
 #[cfg(feature = "testing")]
 pub use fault_injection::{
     BackupCutBoundary, ClockAuthorityProposalProbe, DomainResumeBoundary, FaultInjection,
-    ForeignExecutionObservation, ModelPublicationRefusalKind,
+    ForeignExecutionObservation, LinkBreakRequest, ModelPublicationRefusalKind,
     ObservedOwnershipHandoffReconciliations, OwnershipHandoffReleaseEvent, RelayCapabilityRefusal,
     RestoreStagingKind, StandaloneTransactionBoundary, StartPlacementBoundary,
     WasmCheckpointWindow, WasmStatePageFault, WasmStateResetRequestError,

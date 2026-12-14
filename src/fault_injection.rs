@@ -80,6 +80,8 @@ mod ingestor_quiesce_hold;
 pub(crate) use ingestor_quiesce_hold::IngestorHoldTurn;
 mod interest_visibility;
 mod licensing;
+mod link_breaks;
+pub use link_breaks::LinkBreakRequest;
 mod listener_accept;
 mod live_targets;
 mod live_view_gap;
@@ -282,6 +284,7 @@ struct FaultInjectionState {
     /// One-shot, node-local refusals of the next subscription interest visibility check a node
     /// answers, each keeping whether it was delivered so a scenario proves the refusal happened.
     refused_interest_visibility: DashMap<ClusterNodeName, InterestVisibilityRefusal, RandomState>,
+    link_breaks: link_breaks::LinkBreaks,
     /// One-shot, node-local refusals of the next subscription a node is asked to open, each removed
     /// when its node delivers it.
     refused_subscription_openings: DashMap<ClusterNodeName, (), RandomState>,
@@ -683,6 +686,7 @@ impl Default for FaultInjection {
                 refused_runtime_installations: DashMap::default(),
                 background_reconciliation_holds: DashMap::default(),
                 refused_interest_visibility: DashMap::default(),
+                link_breaks: link_breaks::LinkBreaks::default(),
                 refused_subscription_openings: DashMap::default(),
                 withheld_request_progress: DashMap::default(),
                 refused_clock_attachments: DashMap::default(),

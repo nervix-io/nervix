@@ -25,7 +25,7 @@ use nervix_consensus::{
     WritableTenure,
 };
 use nervix_interconnect::{
-    DomainClockAttachReceipt, DomainClockAttachRequest, DomainClockProgressRequest,
+    DomainClockAttachReceipt, DomainClockAttachRequest, DomainClockProgressRequest, RetryEnd,
 };
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeName, DomainClockAdvancement, DomainClockAuthority,
@@ -170,52 +170,85 @@ impl DomainClockProgressDelivery {
         mut latest: watch::Receiver<Option<DomainClockProgressRequest>>,
         shutdown: CancellationToken,
     ) {
-        let mut retry_pending = false;
+        let interconnect = &service.inner.interconnect;
+        let receiver = target.identity.node_id();
+        let run = target.peer_process_epoch;
+        // One subscription to the receiver's link serves every delivery of this target.
+        let mut link = interconnect.link(receiver);
         loop {
             nervix_primitives::task::consume_budget().await;
-            if !retry_pending {
-                let changed = nervix_primitives::select! {
-                    biased;
-                    _ = shutdown.cancelled() => return,
-                    _ = target.lifetime.cancelled() => return,
-                    changed = latest.changed() => changed,
-                };
-                if changed.is_err() {
-                    return;
-                }
-            }
-
-            let Some(request) = latest.borrow_and_update().clone() else {
-                retry_pending = false;
-                continue;
-            };
-            let domain_id = request.domain_id.clone();
-            let result = nervix_primitives::select! {
+            let changed = nervix_primitives::select! {
                 biased;
                 _ = shutdown.cancelled() => return,
                 _ = target.lifetime.cancelled() => return,
-                result = service.inner.interconnect.request_to_process(
-                    target.identity.node_id(), target.peer_process_epoch, request,
-                ) => result,
+                changed = latest.changed() => changed,
             };
-            match result {
-                Ok(()) => {
-                    retry_pending = false;
+            if changed.is_err() {
+                return;
+            }
+            let domain_id = match latest.borrow().as_ref() {
+                Some(request) => request.domain_id.clone(),
+                None => continue,
+            };
+            // Each send takes the newest progress, so progress published while an earlier send
+            // waited to go again replaces what that send carried.
+            let delivery = interconnect
+                .retry::<DomainClockProgressRequest>(receiver)
+                .to_run(run)
+                .until_answered_on(&mut link, || {
+                    let request = latest.borrow_and_update().clone();
+                    #[cfg(feature = "testing")]
+                    if let Some(broken) = service.inner.runtime.fault_injection().take_link_break(
+                        receiver,
+                        crate::fault_injection::LinkBreakRequest::DomainClockProgress,
+                    ) {
+                        interconnect
+                            .break_link_on_next_request_for_test::<DomainClockProgressRequest>(
+                                receiver.clone(),
+                                broken,
+                            );
+                    }
+                    async move {
+                        match request {
+                            Some(request) => {
+                                interconnect
+                                    .request_to_process(receiver, run, request)
+                                    .await
+                            }
+                            None => Ok(()),
+                        }
+                    }
+                });
+            let delivered = nervix_primitives::select! {
+                biased;
+                _ = shutdown.cancelled() => return,
+                _ = target.lifetime.cancelled() => return,
+                delivered = delivery => delivered,
+            };
+            let Err(error) = delivered else {
+                continue;
+            };
+            match RetryEnd::of(&error) {
+                Some(
+                    RetryEnd::Unavoidable | RetryEnd::DeadlinePassed | RetryEnd::CallerStopped,
+                )
+                | None => {
+                    warn!(
+                        domain = domain_id.as_str(),
+                        node = %target.identity,
+                        error = %format_args!("{error:#}"),
+                        "domain clock progress could not be delivered; the next progress is sent \
+                         when it is published"
+                    );
                 }
-                Err(error) => {
+                Some(RetryEnd::MemberLeft | RetryEnd::RunEnded | RetryEnd::TransportStopped) => {
                     debug!(
                         domain = domain_id.as_str(),
                         node = %target.identity,
                         error = %format_args!("{error:#}"),
-                        "failed to deliver domain clock progress"
+                        "domain clock progress delivery ends with its receiver's run"
                     );
-                    nervix_primitives::select! {
-                        biased;
-                        _ = shutdown.cancelled() => return,
-                        _ = target.lifetime.cancelled() => return,
-                        _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resends the latest clock progress after a failed delivery. https://app.clickup.com/t/86bd9guby", sleep(service.inner.operational.control_plane.domain_clock_progress_retry_interval())) => {}
-                    }
-                    retry_pending = true;
+                    return;
                 }
             }
         }
