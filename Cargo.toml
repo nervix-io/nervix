@@ -1027,11 +1027,14 @@ h2 = { git = "https://github.com/nervix-io/h2.git", rev = "f81b35a091efff45439e4
 zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "c3a937a37aeb216c80ae7404425b70fac234371c" }
 # lapin 4.13.0 queues every delivery a consumer receives without a bound, and a consumer with
 # automatic acknowledgements has no prefetch window to bound it, so a RabbitMQ ingestor in MODE NO
-# ACK held whatever its broker sent. RabbitMQ lets no client pause a channel. Pin the 4.13.0 fork
-# whose ConnectionProperties::with_max_buffered_deliveries stops reading the connection once a
-# consumer holds that many deliveries, so TCP holds the broker back, and reads on once half of them
-# are taken, until a release does the same.
-lapin = { git = "https://github.com/nervix-io/lapin.git", rev = "8d872a9fefc38e177a11571c7508f8e9f90f7362" }
+# ACK held whatever its broker sent. RabbitMQ lets no client pause a channel. lapin also assembles
+# each delivery's body whole, which only the broker's unannounced max_message_size bounds. Pin the
+# 4.13.0 fork whose ConnectionProperties::with_max_buffered_deliveries stops reading the connection
+# once a consumer holds that many deliveries, so TCP holds the broker back, and reads on once half
+# of them are taken, and whose ConnectionProperties::with_max_delivery_size drops the body of a
+# larger delivery frame by frame and yields its refusal in its place, until a release does the
+# same.
+lapin = { git = "https://github.com/nervix-io/lapin.git", rev = "f2dbeb4bb4759c86a4a6d782739852a7417febc0" }
 # redis 1.8.4 reads a reply whole, however long it is. A Redis Pub/Sub subscription reads through
 # the fork's BoundedReplyReader, which reads past a reply longer than the client's
 # max_message_size without holding it and reports it, so the next reply still arrives.

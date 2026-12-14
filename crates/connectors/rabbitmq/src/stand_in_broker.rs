@@ -88,6 +88,9 @@ pub(crate) struct Script {
     /// The bodies the stand-in delivers to a consumer once it started it, in order, under the
     /// delivery tags 1, 2 and on, from the default exchange and under the consumer's queue.
     pub(crate) deliveries: &'static [&'static [u8]],
+    /// Whether the stand-in ends the connection without a close once it delivered them, as a lost
+    /// network does.
+    pub(crate) hang_up_after_deliveries: bool,
 }
 
 impl Script {
@@ -100,6 +103,7 @@ impl Script {
         max_message_size: None,
         unrouted_key: None,
         deliveries: &[],
+        hang_up_after_deliveries: false,
     };
 
     pub(crate) fn login(login: Step) -> Self {
@@ -151,6 +155,8 @@ pub(crate) struct Served {
     /// The negative acknowledgements the client wrote for its deliveries, in the order it wrote
     /// them.
     pub(crate) rejected: Vec<basic::Nack>,
+    /// The `basic.reject`s the client wrote for its deliveries, in the order it wrote them.
+    pub(crate) refused: Vec<basic::Reject>,
 }
 
 impl Served {
@@ -158,6 +164,7 @@ impl Served {
         self.took.extend(connection.took);
         self.acknowledged.extend(connection.acknowledged);
         self.rejected.extend(connection.rejected);
+        self.refused.extend(connection.refused);
         self.qos_requests = self
             .qos_requests
             .checked_add(connection.qos_requests)
@@ -402,6 +409,9 @@ impl ServedConnection {
                     .await;
                 if consuming {
                     self.deliver(channel, &consume).await;
+                    if self.script.hang_up_after_deliveries {
+                        return Serving::HungUp;
+                    }
                 }
                 serving
             }
@@ -421,6 +431,10 @@ impl ServedConnection {
             }
             AMQPClass::Basic(basic::AMQPMethod::Nack(rejected)) => {
                 self.served.rejected.push(rejected);
+                Serving::Continues
+            }
+            AMQPClass::Basic(basic::AMQPMethod::Reject(refused)) => {
+                self.served.refused.push(refused);
                 Serving::Continues
             }
             AMQPClass::Basic(basic::AMQPMethod::Publish(publish)) => {

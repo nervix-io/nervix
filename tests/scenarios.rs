@@ -303,6 +303,7 @@ mod pulsar_subscription_types;
 mod pulsar_subscriptions;
 mod rabbitmq_access;
 mod rabbitmq_envelope;
+mod rabbitmq_message_size;
 mod rabbitmq_no_ack_window;
 mod rabbitmq_properties;
 mod redis_tls;
@@ -25961,7 +25962,7 @@ impl UnacknowledgedSourceFixture {
                 r#"
       CREATE RABBITMQ CLIENT unacknowledged_client CONFIG {
         'addr' = '{{rabbitmq_addr}}'
-      };"#
+      } INGESTOR { 'max_message_size' = 1048576 };"#
             }
             Self::RedisPubSub => {
                 r#"
