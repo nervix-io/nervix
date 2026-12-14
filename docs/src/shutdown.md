@@ -1457,10 +1457,10 @@ flush waits at most what is left of it for the collector to take the spans still
 spans a collector slower than that has not taken are lost. When the bound passes before the process
 has exited, as when a blocking call never returns or an exit handler waits forever, the process
 records `the process did not exit within the task grace period after its node stopped; exiting now`
-at `warn`, with the `step` it is on, the `grace_period` and the `exit_status`, and exits at once
-with the status its shutdown chose, as a forced exit does: no further wait, destructor or exit
-handler runs. It abandons nothing the node still needs, because terminal teardown has already
-released the node's tasks, connections and storage. The steps are, in order:
+at `warn`, with the `step` it is on, the `shutdown_task_grace_period` and the `exit_status`, and
+exits at once with the status its shutdown chose, as a forced exit does: no further wait,
+destructor or exit handler runs. It abandons nothing the node still needs, because terminal
+teardown has already released the node's tasks, connections and storage. The steps are, in order:
 
 | `step` | What the process waits for |
 | --- | --- |

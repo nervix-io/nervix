@@ -33,7 +33,7 @@ Feature: Process shutdown and its timeout
     Then the server process exits with status 0 within "30s" of the last signal
     And the server process log contains "shutdown terminal-teardown phase finished outcome=Abandoned"
     And the server process log contains "the process did not exit within the task grace period after its node stopped; exiting now"
-    And the server process log contains "step=stopping the native runtime and its blocking threads grace_period=2s exit_status=0"
+    And the server process log contains "step=stopping the native runtime and its blocking threads shutdown_task_grace_period=2s exit_status=0"
 
   Scenario: A node exits within its task grace period once its teardown has finished, though an exit handler never returns
     # Every node loads ONNX Runtime to detect what it can run. Once, the exit handler that library
@@ -48,7 +48,7 @@ Feature: Process shutdown and its timeout
     Then the server process exits with status 0 within "30s" of the last signal
     And the server process log contains "shutdown terminal-teardown phase finished outcome=Completed"
     And the server process log contains "the process did not exit within the task grace period after its node stopped; exiting now"
-    And the server process log contains "step=running the exit handlers of the libraries the process loaded grace_period=3s exit_status=0"
+    And the server process log contains "step=running the exit handlers of the libraries the process loaded shutdown_task_grace_period=3s exit_status=0"
 
   Scenario Outline: A node with nowhere to move saves what it holds and stops in a <pace> domain
     Given a nervix-server process is started with shutdown timeout "5s"
