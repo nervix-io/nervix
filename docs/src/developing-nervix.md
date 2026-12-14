@@ -137,6 +137,16 @@ retries its own transient network failures. Offline, trunk stops at once when th
 reports another version. The image's `builder` stage runs the same installer,
 `python3 scripts/wasm_bindgen.py install`, before its own offline trunk build.
 
+### Debug information in development builds
+
+The `dev` and `test` profiles emit line tables only (`debug = "line-tables-only"`): panics and
+backtraces keep their files and lines, and debuggers step by source line, but variables and types
+are not described. Full type information for every generic instantiation made the test binaries
+several gigabytes and was the largest code-generation and linking cost of an incremental rebuild.
+For a debugger session that needs variables, build with `CARGO_PROFILE_DEV_DEBUG=full`, which
+rebuilds the dependency graph under that setting. The `loom` profile keeps full debug information,
+and the `fuzz` profile sets its own.
+
 ## Build Container Images
 
 ```bash
@@ -458,12 +468,39 @@ starts. Choose a mode with `NERVIX_PARALLELISM`.
 
 - `measured` is the default. The run measures available CPU and memory before each step. It uses
   whole idle CPUs to size Cargo jobs and starts another step when at least one CPU is idle, more
-  than 1 GiB of memory is available, and memory stalls account for less than 10% of the last ten
-  seconds. The CPU reading includes running builds. Another step can use the CPUs those builds
-  free as they near the end. A run with no active steps can always start one.
+  than 1 GiB of memory is left after the growth the held memory shares may still take, and memory
+  stalls account for less than 10% of the last ten seconds. The CPU reading includes running
+  builds. Another step can use the CPUs those builds free as they near the end. A run with no
+  active steps can always start one, unless a memory share held by another run leaves no room for
+  its own share. A machine whose kernel reports no memory stalls, such as Blacksmith's CI runners,
+  is measured by its CPUs, memory and shares alone, by the human's decision of 2026-12-14: before
+  it, such a runner took one step at a time, and the scenario build's six builds took turns,
+  adding 2 to 4 minutes in checks 49233376445 and 49315550341.
 - `full` starts steps immediately and gives each Cargo invocation all CPUs available to the build.
 - `cautious` runs one step at a time and gives Cargo one quarter of the available CPUs, rounded
-  down to at least one job. An unavailable reading uses cautious sizing for the affected setting.
+  down to at least one job. An unavailable CPU or memory reading uses cautious sizing for the
+  affected setting.
+
+A step whose Cargo command compiles the server, by selecting `nervix-server` or `nervix-scenarios`,
+the one package that depends on it, holds a memory share from its start to its end: 11 GiB when it
+checks all of the server's targets (`--all-targets` or `--tests`), and 7 GiB when it checks only
+its library or one test target. Another step starts only where its own share, or the 1 GiB above,
+fits in the available memory once every held share has grown to its size, a held share's growth
+being its size less what its step's processes hold now. A share step also starts whenever no share
+is held and its run has nothing active, so validation always progresses: with too little memory,
+the server's steps run one at a time. Shares are held for the user on the host, in a directory
+below the temporary directory, so the validations of several worktrees count each other's server
+steps, as the typed ratchet's analyses share one queue. Full mode and an explicit recipe count
+start a step at once, and other runs still count its share. kache weighs each compile by the peak
+memory it last measured for that crate name on the same machine, which a fresh CI runner has not
+measured and the server's small binary target overwrites: in check 48887704333, with four recipes
+at a time and no shares, kache admitted up to six checks of the server together and the runner ran
+out of memory. On 2026-12-14, with the server recompiling, a step that checks all of the server's
+targets peaked at 10.8 GiB, its library and test build side by side, and a step that checks only
+the library or one test target at 6.3 GiB; each share is the smallest whole GiB above its peak.
+These are the peaks of Clippy's checks, the only validation steps that compile the server. A build
+that generates the server's code needs far more: on the same day the Loom build of its library
+tests alone exceeded 26 GB.
 
 Pass `just validate 2` to set the recipe limit explicitly. `just --jobs 2 validate` and `JUST_JOBS=2`
 also set that limit when the recipe argument is empty. `CARGO_BUILD_JOBS=4` independently sets the
@@ -475,8 +512,12 @@ On Linux the build counts CPUs available to the process and applies the smallest
 group CPU quota, rounded up. It samples CPU time over about 25 ms and accounts for usage in groups
 with a quota. Available memory is the smaller of host `MemAvailable` and the headroom of every
 limited group up the hierarchy, including reclaimable inactive file pages. The decision line shows
-these readings, any fixed limit on active steps, the Cargo job count, and whether the named step
-starts or waits. A waiting step remeasures and reports periodically.
+these readings, the step's memory share, the shares held and the memory left after their growth,
+any fixed limit on active steps, the Cargo job count, and whether the named step starts or waits.
+A waiting step remeasures and reports periodically. With `NERVIX_PARALLELISM_RECORD` naming an
+absolute file, every decision line, inside a run or outside one, is also appended to that file as it
+is made, so a run a time limit stops keeps what it decided, and
+`python3 scripts/build_parallelism.py summary <file>` summarizes them.
 [Linux CPU counters](https://docs.kernel.org/filesystems/proc.html),
 [control group v2](https://docs.kernel.org/admin-guide/cgroup-v2.html),
 [pressure stall information](https://docs.kernel.org/accounting/psi.html).
@@ -487,20 +528,37 @@ compiler analyses and starts those analyses after the validation lints finish.
 [kache scheduling](https://ninja.kunobi.com/docs/kache/how-it-works/limits),
 [typed ratchet admission](architecture-enforcement.md#host-memory-admission).
 
-`just validate-ci <jobs> 1/2` and `just validate-ci <jobs> 2/2` run the two parts of validation.
+`just validate-ci 1/2` and `just validate-ci 2/2` run the two parts of validation, and a count
+after the shard, as in `just validate-ci 1/2 4`, sets the recipe limit explicitly.
 The first checks formatting, ordinary, Turmoil and Deloxide lints, and source, dependency and
 documentation rules. The second checks the Shuttle and Loom modes and compiler tooling, then runs
-the typed ratchet and the script tests. CI runs the shards on separate Boat runners. Shard 1 runs
-one recipe at a time after four overlapping server Clippy builds exceeded the runner's 32 GB in
-checks 48887704333 and 48894234906. Shard 2 runs up to four recipes at a time. Within each shard,
-the sizing owner measures free CPU for each Cargo command, including when several recipes run
-side by side. A cold run with one recipe per CPU also exceeded 32 GB in check 41126961308.
+the typed ratchet and the script tests. CI runs the shards on separate Boat runners and passes no
+count: within each shard the sizing owner admits every step and sizes every Cargo command from the
+runner, and the memory shares keep the server's checks within its 32 GB, which four overlapping
+server Clippy builds exceeded in checks 48887704333 and 48894234906 and one recipe per CPU in the
+cold check 41126961308. Each shard writes its decisions to the job summary and keeps them in its
+`runner-load-checks-<shard>` record, as every job that records its load does.
 [How much runs at once](#how-much-runs-at-once) lists the current controls and how they change.
 The ratchet's server analyses use their own queue after the lints because running them beside the
 lints caused an out-of-memory kill in check 41066649586.
 `just test-ratchet-units` fails when the shards stop being every check or the gate stops running
 after the second shard's lints, as [the debt ratchet's CI contract](architecture-enforcement.md)
 describes.
+
+The runs of #1865 on 2026-12-14 set the baseline below, and none of them lost a process to the
+memory limit. Beside them are two checks from before 2026-12-03, when both shards ran four recipes
+and every Cargo invocation used every CPU. Times are whole jobs on 16-CPU runners with 31.3 GiB. A
+pull request that changes the server, or that follows such a change on main, compiles the server
+in every lane, as in the third row.
+
+| `checks` run | Shard 1 | Shard 2 | Peak memory, shard 1 / 2 |
+| --- | --- | --- | --- |
+| Every compile of the server in the cache (two reruns) | 8 and 10 min | 25 and 28 min | 7.4 / 16.4 GiB |
+| 13 of shard 1's 28 compiles of the server missing from the cache | 25 min | 26 min | 14.8 / 16.0 GiB |
+| Every compile of the server missing, after main had changed it | 39 min | 39 min | 19.6 / 16.7 GiB |
+| Cold: a key salt unique to the run, so every compile missed | 38 min | 36 min | 22.8 / 16.0 GiB |
+| 2026-12-03, every compile of the server in the cache (check 47221584694) | 15 min | 29 min | 9.2 / 15.3 GiB |
+| 2026-12-03, 21 compiles of the server missing (check 47198935414) | 36 min | failed its script tests | 28.5 GiB |
 
 Each package and configuration is a dependency of one shared Clippy recipe, and the configurations
 run in lanes. A lane holds the configurations that can reuse one another's build artifacts: one
@@ -638,19 +696,50 @@ asked for. A concurrency that a test's own contract fixes, such as a model check
 Turmoil simulation, a Deloxide inventory's declared load or a benchmark's measurement settings, is
 part of that test, not of this policy.
 
-Validation and linting share an owner that measures the machine before each step starts. The
+Validation, linting and the builds every other CI job and image build starts share one owner,
+`scripts/build_parallelism.py`, which measures the machine before each step starts. The
 [Build Parallelism epic](https://app.clickup.com/t/86bd9jm18) tracks the remaining local and CI
 controls.
 
+The build recipes of the CI jobs size themselves the same way, locally too.
+`test-scenarios-coverage-build`, `test-coverage-binaries`, `build-client-conformance-tests`,
+`build-bolero`, `prepare-bolero-shard`, `test-licensing-production-smoke` and
+`test-loom-qualification` run their dependencies and body in a run of the owner, which admits each
+Cargo invocation right before it starts and sizes its compilers. The scenario coverage build starts
+its builds together, and the owner admits each when the machine has room for it. The native
+coverage collector starts each producer's prepare, build and finish recipes in such a run, and also
+the check of a producer that builds and runs in one step. A check that its producer's separate
+build recipe compiled runs outside it, because a test run is sized as one. `bench-primitives`, the
+harness build of `benchmark-ci`, and the Miri and mutation recipes ask the owner for the compilers
+of their one Cargo invocation. `just sized <recipe> [arguments]` runs any other recipe in a run of
+the owner; a CI step starts a recipe that does not size itself this way, such as
+`just sized build-web-console`.
+
+The image builds size themselves inside the build container. `Dockerfile.al2023` copies the owner
+into the builder as `build-parallelism`. Each Cargo build there asks it for its compilers or runs in
+one of its runs, and `make` and `cmake --build` take `build-parallelism jobs <name>`: the compilers a
+build other than Cargo may start now, by the rule that sizes Cargo. cargo-sonic builds one payload of
+the server for the baseline CPU and one for each target CPU. It starts every payload's build at
+once through the Cargo it finds on `PATH`, which in the owner's run admits each when the container
+has room for it.
+
+Every CI job that builds Nervix publishes the owner's decisions. The runner-load action, and the
+jobs that record their load themselves, point `NERVIX_PARALLELISM_RECORD` at
+`${RUNNER_TEMP}/build-parallelism.log`, add its summary to the job summary and keep the file in the
+runner-load artifact. An image build's decisions reach the record from BuildKit's plain progress
+output. The benchmark job keeps its record with the benchmark results, with no load sampler running
+beside the measurements.
+
 | What runs at once | Where it is decided | Value today |
 | --- | --- | --- |
-| Recipe bodies, such as the lint lanes of the `[parallel]` groups | `scripts/build_parallelism.py` for validation and linting. Just applies an explicit recipe `jobs` argument, `--jobs` or `JUST_JOBS`. | Validation and linting use measured sizing by default. The first `checks` shard passes 1 and the second 4. `test-scenarios-coverage-build` fixes 6. |
-| Compiler processes of one Cargo invocation | `scripts/build_parallelism.py` for validation and linting. Cargo honors explicit `--jobs` and `CARGO_BUILD_JOBS`. | Validation and linting use measured sizing by default. Other recipes use Cargo's usual CPU allowance unless a count is set. The `loom` job sets 8 and Bolero shard harness preparation sets 1. |
+| Recipe bodies, such as the lint lanes of the `[parallel]` groups | `scripts/build_parallelism.py` for validation, linting and the CI build recipes. Just applies an explicit recipe `jobs` argument, `--jobs` or `JUST_JOBS`. | Validation, linting and the CI build recipes use measured sizing by default, and the `checks` shards pass no count. The scenario coverage build starts its builds together, and the owner admits each. |
+| Memory a step holds while it compiles the server | `scripts/build_parallelism.py`, for validation, linting and the CI build recipes | 11 GiB for a step that checks all of `nervix-server`'s or `nervix-scenarios`' targets, 7 GiB for one that checks only the library or one test target, each the smallest whole GiB above the peak measured on 2026-12-14 |
+| Compiler processes of one Cargo invocation | `scripts/build_parallelism.py` for validation, linting, every CI job's builds and the image builds. Cargo honors explicit `--jobs` and `CARGO_BUILD_JOBS`. | Validation, linting and every CI job's and image's builds use measured sizing by default. The `loom` job sets 8, by the human's decision of 2026-12-14, because its instrumented server build ran out of the runner's 32 GB with the 14 to 16 the owner measured. Other recipes use Cargo's usual CPU allowance unless a count is set. |
 | Scenarios | `TestParallelism` in `crates/test-environment`: the CPUs it detects times `--concurrency-factor` | A factor of 1 locally; `NERVIX_TEST_CONCURRENCY_FACTOR` sets 3 in the `scenarios` job and 2 in `client-conformance`; focused recipes pass `--concurrency` 1, 2 or 4 |
 | Shuttle checks | `--jobs` of `scripts/shuttle_checks.py` | One per CPU the process may run on |
 | Typed ratchet configurations | `--jobs` or `NERVIX_TYPED_RATCHET_JOBS` | 4, beside the ratchet's own host memory queue |
 | Unit test threads | libtest's default under `scripts/unit_test_archive.py run` | Every CPU |
-| Docker image builds | `cargo build` and `make -j"$(nproc)"` in `Dockerfile.al2023` | Every CPU BuildKit's container sees |
+| Docker image builds | `build-parallelism`, the owner inside the builder of `Dockerfile.al2023` | Measured sizing from the build container's CPUs and memory, for Cargo, `make`, `cmake --build` and cargo-sonic's payloads |
 | Test contracts | `--test-threads=1` of the Loom, Turmoil and Shuttle checks, and `concurrency` in `tests/deloxide-inventory.toml` | Fixed by the test, not by the machine |
 
 The repository sets nothing for the compiler cache's scheduler: CI's kache configuration holds only
@@ -688,7 +777,10 @@ since a Boat machine has only 2 GB of memory per CPU, with 4 GB of swap beside i
   extra checks used about 95 GiB of disk and the amd64 image build lost its runner on a 16 GB
   machine.
   Sixteen compilers of the instrumented Loom build exceed the machine's 32 GB, so the `loom` job
-  sets `CARGO_BUILD_JOBS` to eight; its build then peaked at 21 GiB.
+  sets `CARGO_BUILD_JOBS` to eight; its build peaked at 21 GiB in October 2026, and the job at
+  29,521 of 32,093 MiB in Check 49083020574. When the sizing owner gave that build 14 to 16
+  compilers in Check 49233376445, its server compilation ran out of memory although kache weighed
+  each compilation by its memory, so the human kept the eight on 2026-12-14.
 - `boat-large`, with 8 CPUs, 16 GB and 111 GB, runs Turmoil and the Kani proofs. A proof runs the
   solver on one CPU, so more CPUs would only shorten the verifier's build.
 
@@ -732,10 +824,36 @@ A kache-backed job uses the cache bucket in its runner's region: the EU bucket o
 machines, and the US bucket on GitHub's hosted runners and on Blacksmith's US runners.
 [What Runs Where](integration-test-lifecycle.md#what-runs-where) names their settings.
 
-How much a job runs at once on its runner, such as the `loom` job's eight compilers above, is not
-part of the runner's choice: only the human directing the session changes it, as a change to the
-policy for every run and never inside a change made for another purpose. [How much runs at
-once](#how-much-runs-at-once) lists what each job sets today.
+How much a job runs at once on its runner is not part of the runner's choice. It comes from the
+sizing owner, which measures the runner before each step, and no job sets a count but the `loom`
+job's eight compilers above. Only the human directing the session changes the owner's policy or that
+count, as a change for every run and never inside a change made for another purpose. [How much runs
+at once](#how-much-runs-at-once) lists what decides it.
+
+The runs of #1866 on 2026-12-14 set each build job's baseline under the sizing owner. They came
+right after main changed the server, so many of the server's compiles missed the cache, as in the
+third row of the `checks` table above, and a job whose compiles hit the cache finishes sooner. Times
+are whole jobs, memory is the peak of the job's runner-load record, and compilers are the counts the
+owner gave each Cargo command. No job lost a process to memory, and the owner held back no step. The
+Loom build and the arm64 image build come within about 1 GiB of their runner's 31.3 GiB. A step
+keeps the compilers it started with: the scenario suite's build, which starts beside the other five
+builds of its group, ran with 11. Other branches' scenario builds on the same main took 54.8 to 74.9
+minutes.
+
+| Job | Runner | Run | Time | Peak memory | Compilers |
+| --- | --- | --- | --- | --- | --- |
+| `diagnostic-evidence` | `boat-xlarge` | check 49315550341 | 1.8 min | 2.7 of 31.3 GiB | 16 |
+| `loom` | `boat-xlarge` | check 49315550341 | 23.3 min | 30.2 of 31.3 GiB | 8, the human's count |
+| `shuttle` | `boat-xlarge` | check 49315550341 | 81.2 min | 27.9 of 31.3 GiB | 14 to 16 |
+| `turmoil` | `boat-large` | check 49339348665 | 14.2 min | 9.3 of 15.6 GiB | 6 to 8 |
+| `extra-tests`, every `extra-*` step | `boat-xlarge` | check 49315550341 | 90.0 min | 17.1 of 31.3 GiB | 11 to 16 |
+| `bolero-random` | `boat-xlarge` | check 49315550341 | 78.8 min | 15.6 of 31.3 GiB | 12 to 16 |
+| `loom-qualification`, each shard | `blacksmith-16vcpu-ubuntu-2404` | check 49315550341 | 78.8 and 80.9 min | 46.8 and 45.0 of 62.0 GiB | 14 to 16 |
+| `client-conformance` | `blacksmith-16vcpu-ubuntu-2404` | check 49315550341 | 30.8 min | 11.3 of 62.0 GiB | 15 to 16 |
+| `scenarios-build` | `blacksmith-16vcpu-ubuntu-2404` | check 49339348665 | 55.9 min | 16.5 of 62.0 GiB | 7 to 16, six builds at once |
+| `build-al2023-amd64` | `boat-xlarge` | Docker Build 49315550336 | 36.2 min | 26.2 of 31.3 GiB | 13 to 16, two server payloads at once |
+| `build-al2023-arm64` | `boat-xlarge` | Docker Build 49315550336 | 35.0 min | 30.2 of 31.3 GiB | 14 to 16 |
+| `benchmarks` | `boat-xlarge` | Docker Build 49315550336 | 68.6 min | not sampled beside the measurements | 16 |
 
 ### CI artifacts
 
@@ -1433,8 +1551,8 @@ request without the label still checks the book's structure and its tooling.
 
 ### Credential Storage Release Note
 
-This revision requires the `raft_dab88b8e8cecb842_*` consensus namespace
-and `ClusterState` encoding 88. A stored state with a different namespace or encoding fails with
+This revision requires the `raft_4b105e23fa2a11ce_*` consensus namespace
+and `ClusterState` encoding 89. A stored state with a different namespace or encoding fails with
 `invalid consensus record storage; recreate the node's stored state` before user records or log
 entries are decoded. Recreate the node's stored state; no credential conversion is performed.
 User backup records require version 3 and contain the complete typed credential and the user's

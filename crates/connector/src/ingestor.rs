@@ -46,7 +46,7 @@ use nervix_tls::OutwardTlsPolicy;
 use thiserror::Error;
 
 use crate::{
-    ArrivingIngestMetadata, DomainOffsets, EntityVerification, HostServiceError,
+    ArrivingIngestMetadata, DomainOffsets, EntityVerification, HostAnnouncement, HostServiceError,
     IngestMessageHeaders, IngestMetadataRow, ParsedRetryPolicy, RetainedIngestHeaders,
     RetainedIngestMetadata, SessionRetirement,
 };
@@ -266,11 +266,17 @@ pub trait IngestorMessage: Send {
     fn metadata(&self) -> IngestMetadataRow<'_>;
 }
 
-/// Whether a resumed ingestor is ready to poll or is waiting for an external assignment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Whether a resumed ingestor is ready to poll, or waits for a fact only its host knows, such as
+/// the partitions the cluster commits for it.
+#[derive(Debug)]
 pub enum IngestorResume {
     Ready,
-    Waiting { retry_after: Duration },
+    /// The ingestor waits on the registration it took before it read the fact it waits for. The
+    /// host resumes it again when that announcement arrives or its quiesce control changes, and
+    /// not at all once it stops; no timer resumes it.
+    Waiting {
+        until: HostAnnouncement,
+    },
 }
 
 /// Why a connector could not complete an ingestor operation.
@@ -672,7 +678,8 @@ impl<T> From<&IngestorResult<T>> for IngestorSettlementOutcome {
 pub enum IngestorResumeOutcome {
     /// The connector is ready to read.
     Ready,
-    /// The connector waits for an external assignment before it reads.
+    /// The connector waits for a fact its host announces, such as the partitions the cluster
+    /// commits for it, before it reads.
     Waiting,
     /// The resume failed.
     Failed,

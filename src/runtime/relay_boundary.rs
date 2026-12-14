@@ -1139,7 +1139,7 @@ impl RelayBoundaryFanout {
             .sum()
     }
 
-    fn consumers(&self) -> &RelayConsumerFanout {
+    pub(super) fn consumers(&self) -> &RelayConsumerFanout {
         match self {
             Self::Direct(fanout) => fanout,
             Self::BranchCollapse(collapse) => &collapse.fanout,

@@ -229,6 +229,7 @@ pub(in crate::application) struct SessionServiceInner {
     /// The draws every subscription on this node samples its rows with.
     pub(in crate::application) subscription_sampler: SubscriptionSampler,
     pub(in crate::application) interconnect: Transport,
+    pub(in crate::application) entity_drain_peers: super::entity_gate::EntityDrainPeers,
     /// This incarnation's application progress and the reports it holds while it leads. Also held
     /// by the revision and report handlers, the reporter and the authoritative writer.
     pub(in crate::application) application_progress: ApplicationProgressState,

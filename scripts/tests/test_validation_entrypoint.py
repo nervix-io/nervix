@@ -85,12 +85,10 @@ class ValidationEntrypointTests(unittest.TestCase):
         matrix = re.search(r"^        shard: \[(?P<values>[^\]]+)\]\n", self.job, re.MULTILINE)
         assert matrix is not None, "the checks job declares no shard matrix"
         values = [value.strip() for value in matrix.group("values").split(",")]
-        limits = {"1": "1", "2": "4"}
-        self.assertEqual(values, list(limits), values)
         shards = {}
         for value in values:
             shard = f"{value}/{len(values)}"
-            shards[shard] = self.nested_recipe("validate-ci", limits[value], shard)
+            shards[shard] = self.nested_recipe("validate-ci", shard)
         return shards
 
     def work(self, *roots: str) -> set[str]:
@@ -133,12 +131,19 @@ class ValidationEntrypointTests(unittest.TestCase):
                 self.assertEqual(nested[-1], recipe)
                 if entry != "lint-typed-ratchet":
                     self.assertIn("clippy-target", dependencies(self.recipes, recipe))
+        # A shard alone, as the checks job passes it, keeps the owner's sizing.
+        for shard, recipe in (("1/2", "validate-ci-shard-1"), ("2/2", "validate-ci-shard-2")):
+            with self.subTest(shard=shard):
+                options, nested = self.managed_run("validate-ci", shard, environment=environment)
+                self.assertEqual(options[options.index("--recipe-jobs") + 1], "")
+                self.assertNotIn("--jobs", nested)
+                self.assertEqual(nested[-1], recipe)
 
     def test_explicit_just_job_overrides_reach_both_the_owner_and_just(self) -> None:
         environment = {**os.environ, "JUST_JOBS": "5"}
         for arguments, expected in (
-            (("validate-ci", "", "1/2"), "5"), (("--jobs", "3", "lint"), "3"),
-            (("--jobs", "3", "validate", "2"), "2"), (("validate-ci", "1", "2/2"), "1"),
+            (("validate-ci", "1/2"), "5"), (("--jobs", "3", "lint"), "3"),
+            (("--jobs", "3", "validate", "2"), "2"), (("validate-ci", "2/2", "1"), "1"),
         ):
             with self.subTest(arguments=arguments):
                 options, nested = self.managed_run(*arguments, environment=environment)
@@ -157,13 +162,6 @@ class ValidationEntrypointTests(unittest.TestCase):
                 self.assertEqual(command[owner + 3], "--")
                 self.assertIn("/", command[owner + 2])
 
-    def test_other_ci_jobs_keep_their_explicit_cargo_values(self) -> None:
-        checks = (REPOSITORY / ".github/workflows/check.yaml").read_text(encoding="utf-8")
-        self.assertIn('      CARGO_BUILD_JOBS: "8"\n', job_section(checks, "loom"))
-        bolero = (REPOSITORY / ".github/workflows/bolero.yaml").read_text(encoding="utf-8")
-        prepare = step_section(job_section(bolero, "bolero-fuzz"), "Prepare this shard's declared server harnesses")
-        self.assertIn('          CARGO_BUILD_JOBS: "1"\n', prepare)
-
     def test_every_shard_validates_the_checked_out_revision(self) -> None:
         # The job runs for every pull request and push, and no shard's failure cancels the other.
         self.assertIsNone(re.search(r"^    if:", self.job, re.MULTILINE))
@@ -172,10 +170,20 @@ class ValidationEntrypointTests(unittest.TestCase):
         self.assertIn("uses: actions/checkout@v4", checkout)
         self.assertIsNone(re.search(r"^          (ref|path|repository):", checkout, re.MULTILINE))
         validate = step_section(self.job, "Validate")
-        self.assertIn('          just validate-ci "${VALIDATION_JOBS}" "${SHARD}"\n', validate)
+        # The shard is the only argument: the sizing owner decides how much runs at once.
+        self.assertIn('          just validate-ci "${SHARD}"\n', validate)
+        self.assertEqual(validate.count("just validate-ci"), 1, validate)
         self.assertIn("          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}\n", validate)
-        self.assertIn("          VALIDATION_JOBS: ${{ matrix.shard == 1 && '1' || '4' }}\n", validate)
-        self.assertNotRegex(validate, r"(?m)^\s+(CARGO_BUILD_JOBS|NERVIX_PARALLELISM):")
+        self.assertNotRegex(validate, r"(?m)^\s+(CARGO_BUILD_JOBS|NERVIX_PARALLELISM\w*|JUST_JOBS):")
+        self.assertNotRegex(self.job, r"(?m)^\s+(CARGO_BUILD_JOBS|JUST_JOBS):")
+        # Whatever the verdict, the owner's decisions reach the job summary and the runner-load
+        # artifact: the runner-load action records them for every job that records its load.
+        for phase, step in (("start", "Start recording runner load"), ("finish", "Publish runner load")):
+            with self.subTest(phase=phase):
+                recorder = step_section(self.job, step)
+                self.assertIn("uses: ./.github/actions/runner-load\n", recorder)
+                self.assertIn(f"          phase: {phase}\n", recorder)
+        self.assertIn("        if: always()\n", step_section(self.job, "Publish runner load"))
         for key in ("if", "continue-on-error", "working-directory"):
             with self.subTest(key=key):
                 self.assertIsNone(re.search(rf"^        {key}:", validate, re.MULTILINE))
@@ -210,7 +218,7 @@ class ValidationEntrypointTests(unittest.TestCase):
     def test_the_shards_together_run_every_check_validate_runs(self) -> None:
         shards = list(self.shard_recipes().values())
         local = self.nested_recipe("validate", "4")
-        everything = self.nested_recipe("validate-ci", "4")
+        everything = self.nested_recipe("validate-ci")
         self.assertEqual(self.gate_runs(local), 1)
         self.assertEqual(self.gate_runs(everything), 1)
         self.assertIn("fmt", dependencies(self.recipes, local))

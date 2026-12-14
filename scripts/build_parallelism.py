@@ -4,28 +4,38 @@
 from __future__ import annotations
 
 import argparse
+import ast
+from collections import Counter
 from collections.abc import Iterator
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import StrEnum
 import fcntl
 import math
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
 
 MODE_ENV = "NERVIX_PARALLELISM"
 RUN_ENV = "NERVIX_PARALLELISM_RUN"
 RECIPE_JOBS_ENV = "NERVIX_PARALLELISM_RECIPE_JOBS"
 INTERPRETER_ENV = "NERVIX_PARALLELISM_PYTHON"
+# An absolute file every decision line is also appended to as it is made, inside a run or outside
+# one, such as a CI job's retained record.
+RECORD_ENV = "NERVIX_PARALLELISM_RECORD"
 CARGO_JOBS_ENV = "CARGO_BUILD_JOBS"
+# The Cargo commands that compile the packages they select, aliases included.
+COMPILING_OPERATIONS = frozenset({"b", "bench", "build", "c", "check", "clippy", "d", "doc", "fix",
+                                  "r", "run", "rustc", "rustdoc", "t", "test"})
 
 # These defaults change build parallelism globally. Changes need the agreement described in
 # AGENTS.md. Cautious reserves a single step and a quarter of the available compiler slots.
@@ -37,6 +47,20 @@ MINIMUM_IDLE_CPUS = 1
 # kache still weighs individual compiles and links. Match its Linux PSI warning threshold.
 MEMORY_FLOOR_BYTES = 1024**3
 MEMORY_PRESSURE_WARNING = 10.0
+# A step whose Cargo command compiles the server holds a share of memory from its start to its end,
+# and another step starts only where its own share, or the floor above, fits beside the growth the
+# held shares may still take. kache weighs a compilation by the peak memory it last measured for
+# that crate name on the same machine: a fresh CI runner has measured nothing, and the server's
+# small binary target overwrites what its library measured, so kache let up to six checks of the
+# server start together and the 32 GB runner ran out of memory in Check 48887704333. Measured on
+# 2026-12-14 with the server recompiling, as a tested merge makes it on nearly every Check run: a
+# step that checks all of the server's targets peaked at 10.80 GiB, its library and its test build
+# side by side, and a step that checks only the library or one test target at 6.32 GiB, the test
+# build. Each share is the smallest whole GiB above its peak. nervix-scenarios is the one package
+# that depends on nervix-server.
+SERVER_PACKAGES = frozenset({"nervix-server", "nervix-scenarios"})
+ALL_TARGETS_SHARE_BYTES = 11 * 1024**3
+LIBRARY_SHARE_BYTES = 7 * 1024**3
 
 # Two nominal /proc/stat ticks on Linux's common USER_HZ=100, plus scheduling margin.
 CPU_SAMPLE_SECONDS = 0.025
@@ -88,9 +112,31 @@ class Decision:
     reason: str
 
 
+@dataclass(frozen=True)
+class HeldShare:
+    """A memory share a running step holds on the host, and what its processes hold now."""
+
+    step: str
+    share: int
+    resident: int | None
+
+    @property
+    def growth(self) -> int:
+        """What the share may still take: all of it when its processes cannot be read."""
+        return max(0, self.share - (self.resident or 0))
+
+
+def memory_left(readings: Readings, held: tuple[HeldShare, ...]) -> int | None:
+    """The memory available once every held share has grown to its size."""
+    if readings.available_memory is None:
+        return None
+    return readings.available_memory - sum(share.growth for share in held)
+
+
 def decide(mode: Mode, readings: Readings, active_steps: int, *,
-           recipe_jobs: int | None = None, cargo_override: str | None = None) -> Decision:
-    """Decide one step and one Cargo job limit using only observations and overrides."""
+           recipe_jobs: int | None = None, cargo_override: str | None = None,
+           share: int | None = None, held: tuple[HeldShare, ...] = ()) -> Decision:
+    """Decide one step and one Cargo job limit using only observations, overrides and shares."""
     cpu_capacity_known = readings.affinity_cpus is not None and readings.quota_available
     usable = readings.usable_cpus
     idle = None
@@ -111,19 +157,33 @@ def decide(mode: Mode, readings: Readings, active_steps: int, *,
         return Decision(True, jobs, recipe_jobs, "explicit recipe jobs")
     if mode == Mode.FULL:
         return Decision(True, jobs, None, "full mode")
+    left = memory_left(readings, held)
+    # A share starts beside held shares only where it fits; with none held it always may, so the
+    # shares of a run, and of several runs on one host, always progress.
+    share_fits = share is None or not held or (left is not None and left >= share)
     if mode == Mode.CAUTIOUS:
-        return Decision(active_steps < CAUTIOUS_STEPS, jobs, CAUTIOUS_STEPS, "cautious mode")
-    if (not cpu_capacity_known or idle is None or readings.available_memory is None
-            or readings.memory_pressure is None):
-        return Decision(active_steps < CAUTIOUS_STEPS, jobs, CAUTIOUS_STEPS, "readings unavailable")
+        if active_steps >= CAUTIOUS_STEPS:
+            return Decision(False, jobs, CAUTIOUS_STEPS, "cautious mode")
+        if not share_fits:
+            return Decision(False, jobs, CAUTIOUS_STEPS, "memory share does not fit")
+        return Decision(True, jobs, CAUTIOUS_STEPS, "cautious mode")
+    if not cpu_capacity_known or idle is None or left is None:
+        start = active_steps < CAUTIOUS_STEPS and share_fits
+        return Decision(start, jobs, CAUTIOUS_STEPS, "readings unavailable")
     if active_steps == 0:
+        if not share_fits:
+            return Decision(False, jobs, None, "memory share does not fit")
         return Decision(True, jobs, None, "first active step")
     if idle < MINIMUM_IDLE_CPUS:
         return Decision(False, jobs, None, "no idle CPU")
-    if readings.available_memory <= MEMORY_FLOOR_BYTES:
+    if left <= MEMORY_FLOOR_BYTES:
         return Decision(False, jobs, None, "low available memory")
-    if readings.memory_pressure >= MEMORY_PRESSURE_WARNING:
+    # A kernel without pressure stall information, as on Blacksmith's runners, leaves the step to
+    # its CPUs, memory and share (the human's decision of 2026-12-14, Build Parallelism 04).
+    if readings.memory_pressure is not None and readings.memory_pressure >= MEMORY_PRESSURE_WARNING:
         return Decision(False, jobs, None, "memory pressure")
+    if share is not None and left < share:
+        return Decision(False, jobs, None, "memory share does not fit")
     # Idle CPUs already account for the running steps, including builds using one CPU to finish.
     return Decision(True, jobs, None, "CPU and memory available")
 
@@ -359,7 +419,8 @@ def read_machine(proc: Path = Path("/proc"), hierarchy: Path = Path("/sys/fs/cgr
 
 
 def report(step: str, mode: Mode, readings: Readings, decision: Decision,
-           directory: Path | None, *, cargo: bool, active: int | None = None) -> None:
+           directory: Path | None, *, cargo: bool, active: int | None = None,
+           share: int | None = None, held: tuple[HeldShare, ...] = ()) -> None:
     def show(value: int | float | None) -> str:
         return UNAVAILABLE if value is None else str(value)
 
@@ -376,14 +437,18 @@ def report(step: str, mode: Mode, readings: Readings, decision: Decision,
     action = "start" if decision.start else "wait"
     step_limit = "none" if decision.step_limit is None else str(decision.step_limit)
     now = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-    line = (f"build parallelism time={now} step={step!r} mode={mode} "
+    memory_share = "none" if share is None else str(share)
+    line = (f"build parallelism time={now} step={step!r} pid={os.getpid()} mode={mode} "
             f"affinity_cpus={show(readings.affinity_cpus)} quota_cpus={quota} "
             f"usable_cpus={readings.usable_cpus} busy_cpus={busy} idle_cpus={idle} "
             f"available_memory_bytes={show(readings.available_memory)} "
             f"memory_psi_some_avg10={show(readings.memory_pressure)} "
+            f"memory_share_bytes={memory_share} shares_held={len(held)} "
+            f"memory_left_bytes={show(memory_left(readings, held))} "
             f"active_steps={show(active)} step_limit={step_limit} "
             f"cargo_jobs={decision.compiler_jobs if cargo else 'n/a'} "
             f"decision={action} reason={decision.reason!r}")
+    record(line)
     if directory is not None:
         # Shell substitutions and Python callers capture Cargo's output. Write to the run's
         # separate stream so their output keeps its original format and decisions stay visible.
@@ -393,6 +458,19 @@ def report(step: str, mode: Mode, readings: Readings, decision: Decision,
                 output.write((line + "\n").encode())
             return
     print(line, file=sys.stderr, flush=True)
+
+
+def record(line: str) -> None:
+    """Append a decision line to the file NERVIX_PARALLELISM_RECORD names, when it names one."""
+    path = os.environ.get(RECORD_ENV)
+    if not path:
+        return
+    if not os.path.isabs(path):
+        raise ValueError(f"{RECORD_ENV} must name an absolute file, got {path!r}")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    # Steps decide side by side; one unbuffered append per line keeps each line whole.
+    with open(path, "ab", buffering=0) as output:
+        output.write((line + "\n").encode())
 
 
 def count_live_steps(directory: Path) -> int:
@@ -409,43 +487,256 @@ def count_live_steps(directory: Path) -> int:
 
 
 @contextmanager
-def admit(step: str, mode: Mode, directory: Path | None, recipe_jobs: int | None,
-          cargo_override: str | None, *, cargo: bool) -> Iterator[Decision]:
-    if directory is None or recipe_jobs is not None or mode == Mode.FULL:
-        readings = read_machine()
-        decision = decide(mode, readings, 0, recipe_jobs=recipe_jobs, cargo_override=cargo_override)
-        report(step, mode, readings, decision, directory, cargo=cargo)
-        yield decision
-        return
+def run_lease(directory: Path) -> Iterator[None]:
+    """Count a started step in its run until its command ends.
 
-    next_report = 0.0
-    descriptor = None
+    The launcher owns the lease. The kernel releases it when the launcher exits, including after
+    SIGKILL, and the run's next admission removes the file.
+    """
+    descriptor, _ = tempfile.mkstemp(prefix="active-", suffix=".lock", dir=directory)
     try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def shares_directory() -> Path:
+    """Where the steps of every run of this user on the host hold their memory shares, as the
+    typed ratchet's analyses share one admission queue per user and host."""
+    return Path(tempfile.gettempdir()) / f"nervix-build-memory-{os.getuid()}"
+
+
+def default_packages(directory: Path) -> frozenset[str] | None:
+    """The packages a Cargo command run in `directory` compiles when it selects none: the package
+    of the nearest manifest, none without a manifest, and None, every member, for a workspace
+    root without a package of its own or a manifest that cannot be read."""
+    for candidate in (directory, *directory.parents):
+        manifest = candidate / "Cargo.toml"
+        if not manifest.is_file():
+            continue
+        try:
+            document = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+            return None
+        package = document.get("package")
+        name = package.get("name") if isinstance(package, dict) else None
+        if isinstance(name, str):
+            return frozenset({name})
+        return None
+    return frozenset()
+
+
+def cargo_share(arguments: list[str], directory: Path) -> int | None:
+    """The memory share of a Cargo command run in `directory`, or None when it compiles neither
+    server package. Cargo's own selection decides: `--package`, `--workspace`, `--manifest-path`,
+    or otherwise the working directory's package. `--all-targets` and `--tests` check the
+    library and its test build side by side."""
+    words = arguments[1:] if arguments and arguments[0].startswith("+") else arguments
+    if not words or words[0] not in COMPILING_OPERATIONS:
+        return None
+    selected: set[str] = set()
+    every_package = all_targets = False
+    manifest_directory = directory
+    options = iter(words[1:])
+    for word in options:
+        if word == "--":
+            break
+        if word in ("-p", "--package"):
+            selected.add(next(options, ""))
+        elif word == "--manifest-path":
+            manifest_directory = (directory / next(options, "")).parent
+        elif word.startswith("--package="):
+            selected.add(word.removeprefix("--package="))
+        elif word.startswith("--manifest-path="):
+            manifest_directory = (directory / word.removeprefix("--manifest-path=")).parent
+        elif word.startswith("-p"):
+            selected.add(word.removeprefix("-p").removeprefix("="))
+        elif word in ("--workspace", "--all"):
+            every_package = True
+        elif word in ("--all-targets", "--tests"):
+            all_targets = True
+    if not selected and not every_package:
+        defaults = default_packages(manifest_directory)
+        if defaults is None:
+            every_package = True
+        else:
+            selected.update(defaults)
+    # A package specification may add a version: name@version, or name:version.
+    names = {re.split(r"[@:]", specification, maxsplit=1)[0] for specification in selected}
+    if not every_package and names.isdisjoint(SERVER_PACKAGES):
+        return None
+    return ALL_TARGETS_SHARE_BYTES if all_targets else LIBRARY_SHARE_BYTES
+
+
+def process_children(pid: int, proc: Path) -> list[int] | None:
+    """A process's children from its threads' lists, or None when a list cannot be read."""
+    try:
+        threads = sorted((proc / str(pid) / "task").iterdir())
+    except OSError:
+        return None
+    children: list[int] = []
+    for thread in threads:
+        text = read_text(thread / "children")
+        if text is None:
+            return None
+        children.extend(int(child) for child in text.split() if child.isdecimal())
+    return children
+
+
+def parent_map(proc: Path) -> dict[int, list[int]]:
+    """Every process's children, from the parent each process names in its stat line."""
+    children: dict[int, list[int]] = {}
+    for entry in proc.iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            stat = (entry / "stat").read_bytes()
+        except OSError:
+            continue
+        # The command name in parentheses may hold spaces; the parent follows the state.
+        fields = stat.rpartition(b")")[2].split()
+        if len(fields) < 2 or not fields[1].isdigit():
+            continue
+        children.setdefault(int(fields[1]), []).append(int(entry.name))
+    return children
+
+
+def tree_resident_bytes(root: int, proc: Path = Path("/proc")) -> int | None:
+    """The resident memory of a process and its descendants, or None once the process has ended."""
+    page_size = os.sysconf("SC_PAGESIZE")
+    parents: dict[int, list[int]] | None = None
+    total = 0
+    pending = [root]
+    seen: set[int] = set()
+    while pending:
+        pid = pending.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        statm = read_text(proc / str(pid) / "statm")
+        fields = statm.split() if statm is not None else []
+        resident = unsigned(fields[1]) if len(fields) > 1 else None
+        if resident is None:
+            if pid == root:
+                return None
+            continue
+        total += resident * page_size
+        children = process_children(pid, proc)
+        if children is None:
+            if parents is None:
+                parents = parent_map(proc)
+            children = parents.get(pid, [])
+        pending.extend(children)
+    return total
+
+
+def held_shares(directory: Path, proc: Path = Path("/proc")) -> tuple[HeldShare, ...]:
+    """The memory shares held on the host now. A lease its step no longer locks is removed."""
+    held = []
+    for path in sorted(directory.glob("share-*.lock")):
+        try:
+            with path.open("rb") as lease:
+                try:
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    text = lease.read().decode("utf-8", "replace")
+                else:
+                    path.unlink(missing_ok=True)
+                    continue
+        except FileNotFoundError:
+            continue
+        fields = text.rstrip("\n").split(" ", 2)
+        if len(fields) != 3:
+            continue
+        holder, share = unsigned(fields[0]), unsigned(fields[1])
+        if holder is None or share is None:
+            continue
+        held.append(HeldShare(fields[2], share, tree_resident_bytes(holder, proc)))
+    return tuple(held)
+
+
+@contextmanager
+def hold_share(directory: Path, step: str, share: int) -> Iterator[None]:
+    """Hold a step's memory share on the host until its command ends. The lease is written and
+    locked under another name and then renamed, so a reader only ever finds it whole and held."""
+    descriptor, pending = tempfile.mkstemp(prefix="pending-", suffix=".lock", dir=directory)
+    pending_path = Path(pending)
+    lease = pending_path.with_name("share-" + pending_path.name.removeprefix("pending-"))
+    try:
+        os.write(descriptor, f"{os.getpid()} {share} {step}\n".encode())
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        os.rename(pending_path, lease)
+        yield
+    finally:
+        lease.unlink(missing_ok=True)
+        pending_path.unlink(missing_ok=True)
+        os.close(descriptor)
+
+
+@contextmanager
+def host_admission(directory: Path) -> Iterator[None]:
+    """Decide one step's share at a time on the host, so two runs never place their shares into
+    the same memory."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (directory / "admission.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def share_decision(directory: Path, share: int | None) -> AbstractContextManager[None]:
+    """What one decision holds: the host's admission when the step has a share to place."""
+    if share is None:
+        return nullcontext()
+    return host_admission(directory)
+
+
+@contextmanager
+def admit(step: str, mode: Mode, directory: Path | None, recipe_jobs: int | None,
+          cargo_override: str | None, *, cargo: bool, share: int | None = None) -> Iterator[Decision]:
+    shares = shares_directory()
+    with ExitStack() as holding:
+        if directory is None or recipe_jobs is not None or mode == Mode.FULL:
+            with share_decision(shares, share):
+                readings = read_machine()
+                held = held_shares(shares)
+                decision = decide(mode, readings, 0, recipe_jobs=recipe_jobs, cargo_override=cargo_override,
+                                  share=share, held=held)
+                if not decision.start:
+                    # A step outside a run waits for nothing, and the runs on the host count its share.
+                    decision = replace(decision, start=True, reason="outside a run")
+                if share is not None:
+                    holding.enter_context(hold_share(shares, step, share))
+            report(step, mode, readings, decision, directory, cargo=cargo, share=share, held=held)
+            yield decision
+            return
+
+        next_report = 0.0
         with (directory / "admission.lock").open("ab") as lock:
             while True:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                active = count_live_steps(directory)
-                readings = read_machine()
-                decision = decide(mode, readings, active, cargo_override=cargo_override)
-                if decision.start:
-                    # The launcher owns the lease. The kernel releases it when the launcher
-                    # exits, including after SIGKILL. The next admission removes the file.
-                    descriptor, _ = tempfile.mkstemp(prefix="active-", suffix=".lock", dir=directory)
-                    fcntl.flock(descriptor, fcntl.LOCK_EX)
+                with share_decision(shares, share):
+                    active = count_live_steps(directory)
+                    readings = read_machine()
+                    held = held_shares(shares)
+                    decision = decide(mode, readings, active, cargo_override=cargo_override,
+                                      share=share, held=held)
+                    if decision.start:
+                        holding.enter_context(run_lease(directory))
+                        if share is not None:
+                            holding.enter_context(hold_share(shares, step, share))
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
                 now = time.monotonic()
                 if decision.start or now >= next_report:
-                    report(step, mode, readings, decision, directory, cargo=cargo, active=active)
+                    report(step, mode, readings, decision, directory, cargo=cargo, active=active,
+                           share=share, held=held)
                     next_report = now + WAIT_REPORT_SECONDS
                 if decision.start:
                     break
                 time.sleep(WAIT_SAMPLE_SECONDS)
+        # If launching fails, leaving this context releases the leases to the waiters.
         yield decision
-    finally:
-        # If launching failed, fall through with the original allocation available to waiters.
-        if descriptor is not None:
-            os.close(descriptor)
 
 
 def cargo_job_override(arguments: list[str], inherited: str | None) -> str | None:
@@ -482,6 +773,7 @@ def prepare_command(name: str, arguments: list[str], *,
     directory_text = environment.get(RUN_ENV)
     directory = Path(directory_text) if directory_text else None
     override = None
+    share = None
     if cargo:
         path = remove_run_shim(environment.get("PATH", os.defpath), directory_text)
         environment["PATH"] = path
@@ -489,6 +781,7 @@ def prepare_command(name: str, arguments: list[str], *,
         if executable is None:
             raise FileNotFoundError("cargo executable not found on PATH")
         override = cargo_job_override(arguments, environment.get(CARGO_JOBS_ENV))
+        share = cargo_share(arguments, Path.cwd())
         arguments = [executable, *arguments]
         if "NERVIX_LINT_ADMISSION" in environment:
             # These analysis invocations belong to the ratchet's existing configuration runner
@@ -502,10 +795,11 @@ def prepare_command(name: str, arguments: list[str], *,
     mode = mode_from_environment()
     recipe_setting = environment.get(RECIPE_JOBS_ENV)
     recipe_jobs = int(recipe_setting) if recipe_setting else None
-    with admit(name, mode, directory, recipe_jobs, override, cargo=cargo) as decision:
+    with admit(name, mode, directory, recipe_jobs, override, cargo=cargo, share=share) as decision:
         if cargo and override is None:
             environment[CARGO_JOBS_ENV] = decision.compiler_jobs
-        leased = directory is not None and recipe_jobs is None and mode != Mode.FULL
+        # A held share stays on the host while the launcher waits for its command.
+        leased = (directory is not None and recipe_jobs is None and mode != Mode.FULL) or share is not None
         yield arguments, environment, leased
 
 
@@ -555,6 +849,113 @@ def run_command(target: Path, jobs: str, arguments: list[str]) -> int:
                 return status
 
 
+def jobs_command(name: str) -> int:
+    """Print how many compiler jobs a build tool other than Cargo may start now, as `make -j` takes.
+
+    The count is the one a Cargo invocation of the same step would get, explicit override included.
+    """
+    mode = mode_from_environment()
+    readings = read_machine()
+    jobs = decide(mode, readings, 0, cargo_override=os.environ.get(CARGO_JOBS_ENV)).compiler_jobs
+    if unsigned(jobs) is None or int(jobs) == 0:
+        raise ValueError(f"{CARGO_JOBS_ENV}={jobs!r}; a build needs a positive number of jobs")
+    directory = os.environ.get(RUN_ENV)
+    decision = Decision(True, jobs, None, "compiler jobs of a build other than Cargo")
+    report(name, mode, readings, decision, Path(directory) if directory else None, cargo=True)
+    print(jobs, flush=True)
+    return 0
+
+
+# A decision line's fields: a quoted Python string, as the step and reason are written, or a word.
+DECISION_FIELD = re.compile(r"""(\w+)=('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|\S+)""")
+
+
+@dataclass(frozen=True)
+class RecordedDecision:
+    time: datetime
+    step: str
+    launcher: str
+    start: bool
+    reason: str
+    share: int | None
+    shares_held: int
+    memory_left: int | None
+
+
+@dataclass(frozen=True)
+class WaitedStep:
+    seconds: float
+    decision: RecordedDecision
+
+
+def recorded_decision(line: str) -> RecordedDecision | None:
+    """One decision line of a record, or None for any other line."""
+    if not line.startswith("build parallelism "):
+        return None
+    fields = dict(DECISION_FIELD.findall(line))
+    try:
+        step = ast.literal_eval(fields["step"])
+        reason = ast.literal_eval(fields["reason"])
+        moment = datetime.fromisoformat(fields["time"])
+    except (KeyError, ValueError, SyntaxError):
+        return None
+    if not isinstance(step, str) or not isinstance(reason, str):
+        return None
+    return RecordedDecision(moment, step, fields.get("pid", step), fields.get("decision") == "start",
+                            reason, unsigned(fields.get("memory_share_bytes", "")),
+                            unsigned(fields.get("shares_held", "")) or 0,
+                            unsigned(fields.get("memory_left_bytes", "")))
+
+
+def gibibytes(count: int) -> str:
+    return f"{count / 1024**3:.1f} GiB"
+
+
+def summarize(record: str) -> str:
+    """A Markdown summary of a decision record, for a CI job's summary."""
+    decisions = [decision for line in record.splitlines()
+                 if (decision := recorded_decision(line)) is not None]
+    if not decisions:
+        return "## Build parallelism\n\nNo step decision was recorded.\n"
+    starts = [decision for decision in decisions if decision.start]
+    waits = Counter(decision.reason for decision in decisions if not decision.start)
+    waiting_since: dict[str, datetime] = {}
+    waited: list[WaitedStep] = []
+    for decision in decisions:
+        if not decision.start:
+            waiting_since.setdefault(decision.launcher, decision.time)
+            continue
+        since = waiting_since.pop(decision.launcher, None)
+        if since is not None:
+            waited.append(WaitedStep((decision.time - since).total_seconds(), decision))
+    shared = Counter(decision.share for decision in starts if decision.share is not None)
+    holding = str(sum(shared.values()))
+    if shared:
+        holding += " (" + ", ".join(f"{count} of {gibibytes(size)}" for size, count in sorted(shared.items())) + ")"
+    lines = ["## Build parallelism", "", "| Steps | |", "| --- | ---: |",
+             f"| Started | {len(starts)} |", f"| Started holding a memory share | {holding} |",
+             f"| Waited before starting | {len(waited)} |"]
+    if starts:
+        lines.append(f"| Most memory shares held at a start | {max(decision.shares_held for decision in starts)} |")
+    lefts = [decision.memory_left for decision in starts if decision.memory_left is not None]
+    if lefts:
+        lines.append(f"| Least memory left at a start, after the held shares' growth | {gibibytes(min(lefts))} |")
+    lines.append("")
+    if waits:
+        lines += ["| Wait reported | Decisions |", "| --- | ---: |"]
+        lines += [f"| {reason} | {count} |" for reason, count in waits.most_common()]
+        lines.append("")
+    longest = sorted(waited, key=lambda step: step.seconds, reverse=True)[:10]
+    if longest:
+        lines += ["| Step that waited longest | Share | Waited | Reason at its start |",
+                  "| --- | ---: | ---: | --- |"]
+        for step in longest:
+            share = "none" if step.decision.share is None else gibibytes(step.decision.share)
+            lines.append(f"| {step.decision.step} | {share} | {step.seconds:.0f} s | {step.decision.reason} |")
+        lines.append("")
+    return "\n".join(lines)
+
+
 def main(arguments: list[str]) -> int:
     if arguments[:1] == ["cargo-shim"]:
         arguments = arguments[1:]
@@ -570,7 +971,18 @@ def main(arguments: list[str]) -> int:
         command = commands.add_parser(operation)
         command.add_argument("name")
         command.add_argument("command", nargs=argparse.REMAINDER)
+    counted = commands.add_parser("jobs", help="print the compiler jobs a build other than Cargo may start now")
+    counted.add_argument("name")
+    summary = commands.add_parser("summary", help="summarize a decision record in Markdown")
+    summary.add_argument("record", type=Path)
     parsed = parser.parse_args(arguments)
+    if parsed.operation == "jobs":
+        return jobs_command(parsed.name)
+    if parsed.operation == "summary":
+        # A job that ended before validation started has recorded nothing; that is not a failure.
+        recorded = parsed.record.read_text(encoding="utf-8") if parsed.record.is_file() else ""
+        print(summarize(recorded), end="")
+        return 0
     remaining = parsed.command
     if remaining and remaining[0] == "--":
         remaining = remaining[1:]

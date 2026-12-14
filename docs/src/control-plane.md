@@ -77,10 +77,10 @@ bound. [Node Settings](node-settings.md#control-plane-and-session-capabilities) 
 declarations, defaults and inspection of these capabilities.
 
 Coordination guarantees use the committed parameter record: forced-recovery budgets, handoff
-reconciliation polling, entity-gate polling, domain-drain polling and readiness propagation.
-An operation captures its applicable values at admission. A polling tick never restarts or
-extends the operation's deadline. An RPC an operation sends waits for its peer for as long as the
-peer lives, bounded only by the operation's remaining budget, as
+reconciliation polling, domain-drain polling and readiness propagation. An operation captures its
+applicable values at admission. A polling tick never restarts or extends the operation's deadline.
+An entity gate asks each participant to reply as soon as it drains. An exchange an operation sends
+waits for its peer for as long as the peer lives, bounded only by the operation's remaining budget, as
 [Liveness And Deadlines](./interconnect.md#liveness-and-deadlines) states. Startup reconciliation
 waits derive from the gossip round and remain cancellable during shutdown.
 

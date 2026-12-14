@@ -7,6 +7,7 @@
 //! - **Must not know.** How the server installs a resource.
 
 use std::{
+    io::Read as _,
     num::{NonZeroU32, NonZeroU64},
     path::{Path, PathBuf},
 };
@@ -24,7 +25,7 @@ use nervix_recovery::Reported as _;
 use tempfile::TempPath;
 use tokio::{
     fs::File,
-    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter},
+    io::{AsyncWrite, AsyncWriteExt, BufReader, BufWriter},
 };
 use tokio_tar::{Builder as AsyncTarBuilder, EntryType, Header, HeaderMode};
 use tonic::{Request, Response, Status, codegen::http::uri::PathAndQuery, transport::Channel};
@@ -129,7 +130,7 @@ impl Client {
                         upload_identity: upload_identity.clone(),
                         total_bytes: archive.total_bytes,
                     };
-                    let reader = File::open(&archive.path)
+                    let reader = ArchiveReader::open(archive.path.to_path_buf())
                         .await
                         .change_context(ClientError::BuildUploadArchive)?;
                     let (channel, session_limits) = {
@@ -444,7 +445,57 @@ struct UploadAttempt {
     channel: Channel,
     limits: SessionLimits,
     start: UploadStart,
-    archive: File,
+    archive: ArchiveReader,
+}
+
+/// One attempt's archive, read from its start to its end.
+///
+/// The client is not a node and has no executor, so it reads on its own process's blocking pool,
+/// one job per chunk, never on an async worker. Each job goes through the primitive boundary rather
+/// than Tokio's file API. Under Turmoil the boundary runs the job on the simulated host, so the read
+/// finishes inside the scheduler step that awaits it. A read that finished on a real thread would
+/// land between the connection's writes at a moment no seed chooses, and so decide how many
+/// simulated TCP segments carry the archive; each segment draws its latency from the seed, so one
+/// more or one fewer moves every later delay of the run.
+struct ArchiveReader {
+    file: std::fs::File,
+}
+
+/// What one read of an archive returns: the reader and buffer it took, and how many bytes of the
+/// buffer it filled, zero at the end of the archive.
+struct ArchiveRead {
+    reader: ArchiveReader,
+    buffer: Vec<u8>,
+    filled: usize,
+}
+
+impl ArchiveReader {
+    async fn open(path: PathBuf) -> std::io::Result<Self> {
+        let opening = nervix_primitives::task::spawn_blocking(move || std::fs::File::open(path));
+        match opening.await {
+            Ok(Ok(file)) => Ok(Self { file }),
+            Ok(Err(error)) => Err(error),
+            Err(error) => Err(std::io::Error::other(error)),
+        }
+    }
+
+    /// Reads the archive's next bytes into `buffer`.
+    async fn read(self, mut buffer: Vec<u8>) -> std::io::Result<ArchiveRead> {
+        let reading =
+            nervix_primitives::task::spawn_blocking(move || -> std::io::Result<ArchiveRead> {
+                let Self { mut file } = self;
+                let filled = file.read(&mut buffer)?;
+                Ok(ArchiveRead {
+                    reader: Self { file },
+                    buffer,
+                    filled,
+                })
+            });
+        match reading.await {
+            Ok(read) => read,
+            Err(error) => Err(std::io::Error::other(error)),
+        }
+    }
 }
 
 enum UploadSendFailure {
@@ -485,7 +536,7 @@ impl UploadAttempt {
             let mut buffer = vec![0_u8; UPLOAD_CHUNK_BYTES.min(limits.frame_bytes() / 2)];
             loop {
                 nervix_primitives::task::consume_budget().await;
-                let read = match archive.read(&mut buffer).await {
+                let read = match archive.read(buffer).await {
                     Ok(read) => read,
                     // Ending the stream early leaves the archive short of its declared size,
                     // which the server answers as a failed upload.
@@ -494,11 +545,13 @@ impl UploadAttempt {
                         return;
                     }
                 };
-                if read == 0 {
+                archive = read.reader;
+                buffer = read.buffer;
+                if read.filled == 0 {
                     break;
                 }
-                on_progress(read.arch_into());
-                let chunk = UploadChunk::encode(&buffer[..read], &limits).assured(
+                on_progress(read.filled.arch_into());
+                let chunk = UploadChunk::encode(&buffer[..read.filled], &limits).assured(
                     "a non-empty chunk of at most half the announced frame limit always encodes",
                 );
                 if frames.send(chunk).await.is_err() {

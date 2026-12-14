@@ -35,7 +35,7 @@ class TurmoilCoverageTests(unittest.TestCase):
         self.assertIn("fetch-depth: 0", job)
         self.assertRegex(step_section(job, "Install cargo tools"), r"tool: [^\n]*\btrunk\b")
         build = step_section(job, "Build the Turmoil simulations")
-        self.assertIn("just build-web-console\n          just coverage-native-extras-build test-turmoil", build)
+        self.assertIn("just sized build-web-console\n          just coverage-native-extras-build test-turmoil", build)
         run = step_section(job, "Turmoil simulations")
         self.assertIn("just coverage-native-extras test-turmoil --output target/turmoil.lcov", run)
         self.assertIn(

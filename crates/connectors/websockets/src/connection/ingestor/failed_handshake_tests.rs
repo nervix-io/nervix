@@ -573,10 +573,10 @@ async fn a_failed_handshake_discards_the_frames_it_accepted() {
     })
     .await
     .assured("the next handshake completes within the budget");
-    assert_eq!(
+    assert!(matches!(
         resumed.assured("the next handshake completes"),
         IngestorResume::Ready
-    );
+    ));
     let batch = ingestor
         .next_batch(
             &host,
@@ -670,10 +670,10 @@ async fn a_signaling_message_of_exactly_max_message_size_is_written() {
     })
     .await
     .assured("the handshake completes within the budget");
-    assert_eq!(
+    assert!(matches!(
         resumed.assured("a message within max_message_size completes the handshake"),
         IngestorResume::Ready
-    );
+    ));
 }
 
 #[test]

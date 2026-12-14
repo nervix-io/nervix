@@ -299,10 +299,8 @@ impl IngestorConnector for FakeIngestor {
         if let Some(retry) = self.status_retry {
             match &resumed {
                 Ok(IngestorResume::Ready) => host.clear_transient_error(),
-                Ok(IngestorResume::Waiting { retry_after }) => host.record_transient_error(
-                    "the scripted transport is waiting".to_string(),
-                    *retry_after,
-                ),
+                // A wait an announcement of the host ends has no retry to announce.
+                Ok(IngestorResume::Waiting { .. }) => {}
                 Err(error) => host.record_transient_error(format!("{error:#}"), retry),
             }
         }

@@ -97,7 +97,8 @@ use nervix_primitives::{
 };
 use nervix_recovery::Discarded as _;
 use nervix_server::{
-    FaultInjection, ModelPublicationRefusalKind, SchedulerMode, WasmStateResetRequestError,
+    FaultInjection, LinkBreakRequest, ModelPublicationRefusalKind, SchedulerMode,
+    WasmStateResetRequestError,
     application::{
         InternalTransportMode, NODE_TAGS_OPTION, SettingOverride, ShutdownMoveOutcome,
         TerminalTeardownStep, run_server_process,
@@ -217,6 +218,7 @@ use crate::common::{
     unit_placement::{ScheduledPlacement, described_owner, described_replicas},
 };
 
+mod assignment_waits;
 mod backup;
 mod cli_outcomes;
 mod cli_reference_completion;
@@ -739,6 +741,10 @@ struct ScenarioWorld {
     /// A scripted peer listening on the ZeroMQ emission endpoint, whose handshake announces more
     /// than the emitter's client admits.
     scripted_zeromq_listener: Option<zeromq_peers::ScriptedZeroMqListener>,
+    /// ZeroMQ PUSH peers connected to the ingest endpoint, in the order they connected.
+    zeromq_pushers: Vec<zeromq::PushSocket>,
+    /// A ZeroMQ PULL peer holding a connection to the listening emission endpoint.
+    zeromq_emission_puller: Option<zeromq_peers::ZeroMqEmissionPuller>,
     /// The address this scenario's nodes bind a syslog listener to.
     syslog_ingest: NodeBoundSlot,
     syslog_emit_addr: String,
@@ -767,9 +773,8 @@ struct ScenarioWorld {
     reported_losses: BTreeMap<String, node_loss::ReportedLoss>,
     /// The schedule records of the active domain every node held when a step captured them.
     captured_schedule_records: Option<schedule_records::AppliedScheduleRecords>,
-    /// When the scenario last released a held application progress path: progress reports or
-    /// revision replies.
-    progress_hold_released_at: Option<Instant>,
+    /// When the scenario released the work a background Plexus command was waiting for.
+    background_plexus_unblocked_at: Option<Instant>,
     /// When a client's background Plexus execution finished, which its task records itself.
     background_plexus_finished_at: Option<StdArc<OnceLock<Instant>>>,
     /// The process incarnation each node answered its application progress under when the
@@ -2622,6 +2627,7 @@ async fn when_http_receiver_releases_held_responses(
         Ok(response) => response,
         Err(error) => panic!("invalid HTTP receiver response: {error}"),
     };
+    world.background_plexus_unblocked_at = Some(Instant::now());
     http_receiver(world, &name).set_held_response(Some(response));
 }
 
@@ -5089,6 +5095,24 @@ async fn start_ready_server_process_with_launch(
         .await
         .unwrap_or_else(|error| panic!("{error}"));
     world.server_process = Some(process);
+}
+
+/// Replaces the server process's interconnect private key with a FIFO that nothing writes to, and
+/// waits until the node's next reread of its interconnect TLS files waits to open it. That read
+/// never returns while the process lives, as a read from storage that stopped answering would.
+#[when("a read of the server process's interconnect TLS files never returns")]
+async fn when_server_process_tls_read_never_returns(world: &mut ScenarioWorld) {
+    let process = world
+        .server_process
+        .as_ref()
+        .verified("the preceding step started a nervix-server process");
+    process
+        .replace_interconnect_private_key_with_fifo()
+        .unwrap_or_else(|error| panic!("the private key could not become a FIFO: {error}"));
+    process
+        .wait_for_a_thread_opening_a_fifo()
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
 }
 
 #[given(expr = "a nervix-server process is started with an open file limit of {int}")]
@@ -7582,6 +7606,7 @@ impl IngestorLogicTransportFixture {
         CONFIG {
           'addr' = '{{zeromq_ingest_addr}}',
           'bind' = 'true',
+          'max_connections' = '16',
           'max_message_size' = '16777216'
         };
 "#
@@ -11976,6 +12001,32 @@ async fn given_entity_gate_deadline_is_configured(world: &mut ScenarioWorld, tim
     world.cluster_config.shutdown_timeout = world.cluster_config.shutdown_timeout.max(timeout);
 }
 
+#[given(expr = "the next entity drain waiting for an emitter in domain {string} is observed")]
+fn given_next_pending_entity_drain_is_observed(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    world
+        .fault_injection
+        .observe_next_pending_entity_drain(domain);
+}
+
+#[then(expr = "the entity drain waiting for an emitter in domain {string} is observed")]
+async fn then_pending_entity_drain_is_observed(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    if nervix_primitives::time::timeout(
+        Duration::from_secs(20),
+        world.fault_injection.wait_for_pending_entity_drain(&domain),
+    )
+    .await
+    .is_err()
+    {
+        panic!("the coordinator did not observe the pending entity drain for {domain}");
+    }
+}
+
 #[given(expr = "the next pending entity drain in domain {string} is forced to time out")]
 async fn given_next_pending_entity_drain_is_forced_to_time_out(
     world: &mut ScenarioWorld,
@@ -14905,7 +14956,7 @@ async fn when_application_revision_responses_are_released(
     node_id: String,
 ) {
     let node_id = expand_placeholders(world, &node_id);
-    world.progress_hold_released_at = Some(Instant::now());
+    world.background_plexus_unblocked_at = Some(Instant::now());
     world
         .cluster()
         .release_application_revision_responses_from(&node_id);
@@ -14948,7 +14999,7 @@ async fn when_application_progress_reports_are_released(
     node_id: String,
 ) {
     let node_id = expand_placeholders(world, &node_id);
-    world.progress_hold_released_at = Some(Instant::now());
+    world.background_plexus_unblocked_at = Some(Instant::now());
     world
         .cluster()
         .release_application_progress_reports_from(&node_id);
@@ -14961,8 +15012,8 @@ async fn then_background_plexus_execution_succeeds_after_the_release(
 ) {
     let bound = parse_duration_text(&duration).expect("step duration must be a valid duration");
     let released_at = world
-        .progress_hold_released_at
-        .verified("a preceding step released a held application progress path");
+        .background_plexus_unblocked_at
+        .verified("a preceding step released work the background execution is waiting for");
     let finished_at = world
         .background_plexus_finished_at
         .take()
@@ -14971,7 +15022,10 @@ async fn then_background_plexus_execution_succeeds_after_the_release(
         .background_plexus
         .take()
         .verified("a preceding step started a background Plexus execution");
-    let output = nervix_primitives::time::timeout(bound, task)
+    let deadline = released_at
+        .checked_add(bound)
+        .assured("the scenario measures a short delay after the release");
+    let output = nervix_primitives::time::timeout_at(deadline, task)
         .await
         .unwrap_or_else(|error| {
             panic!("the background Plexus execution did not finish within {duration}: {error}")
@@ -14983,13 +15037,16 @@ async fn then_background_plexus_execution_succeeds_after_the_release(
         .verified("the background task records when it finished before it returns");
     assert!(
         finished_at >= released_at,
-        "the background Plexus execution finished {:?} before the held progress path was \
-         released, so something other than the released path completed it",
+        "the background Plexus execution finished {:?} before the held work was released",
         released_at.saturating_duration_since(finished_at)
     );
+    let elapsed = finished_at.duration_since(released_at);
+    assert!(
+        elapsed <= bound,
+        "the background Plexus execution finished {elapsed:?} after release, past {bound:?}"
+    );
     append_cucumber_log_line(&format!(
-        "background Plexus execution finished {:?} after the held progress path was released",
-        finished_at.saturating_duration_since(released_at)
+        "background Plexus execution finished {elapsed:?} after the held work was released"
     ));
     world.last_command_output = Some(output);
 }
@@ -15551,6 +15608,44 @@ fn when_every_node_refuses_next_subscription_opening(world: &mut ScenarioWorld) 
             .fault_injection
             .refuse_next_subscription_opening_on(crate::common::cluster::node_name(&node_id));
     }
+}
+
+/// The request kind a scenario names when it breaks the link under one request sent to a node.
+fn link_break_request(request: &str) -> LinkBreakRequest {
+    match request {
+        "subscription interest visibility check" => {
+            LinkBreakRequest::SubscriptionInterestVisibility
+        }
+        "domain clock progress" => LinkBreakRequest::DomainClockProgress,
+        other => panic!("no scenario breaks a link under a request named '{other}'"),
+    }
+}
+
+/// Arms the transport of whichever node next sends `request` to `node_id` to close the connection
+/// that request leased before it is sent, as a link that breaks while the request is on its way.
+#[when(expr = "the link to node {string} breaks under the next {string} sent to it")]
+fn when_link_breaks_under_next_request(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    request: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    world.fault_injection.break_link_under_next(
+        crate::common::cluster::node_name(&node_id),
+        link_break_request(&request),
+    );
+}
+
+#[then(expr = "the link to node {string} broke under a {string}")]
+fn then_link_broke_under_request(world: &mut ScenarioWorld, node_id: String, request: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    assert!(
+        world.fault_injection.link_broke_under(
+            &crate::common::cluster::node_name(&node_id),
+            link_break_request(&request),
+        ),
+        "no node broke its link to node '{node_id}' under a {request}, as the scenario armed"
+    );
 }
 
 #[then(expr = "node {string} refused a subscription interest visibility check")]
@@ -19655,6 +19750,9 @@ async fn when_emitter_enters_stall_mode(world: &mut ScenarioWorld, emitter: Stri
 #[then(expr = "emitter {string} leaves stall mode")]
 async fn when_emitter_leaves_fault_mode(world: &mut ScenarioWorld, emitter: String) {
     let emitter = expand_placeholders(world, &emitter);
+    if world.background_plexus_finished_at.is_some() {
+        world.background_plexus_unblocked_at = Some(Instant::now());
+    }
     world.cluster().clear_emitter_fault_on_all_nodes(&emitter);
 }
 
@@ -25168,6 +25266,28 @@ async fn when_these_plexus_commands_are_executed_on_node(
     world.active_session_has_subscription = commands_update_subscription_state(false, &commands);
 }
 
+/// Runs the commands on `node_id` and records how long they took to complete, for a step that
+/// bounds that duration.
+#[when(expr = "these Plexus commands are executed on node {string} while timing them")]
+async fn when_these_plexus_commands_are_executed_on_node_while_timing_them(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    #[step] step: &Step,
+) {
+    world.last_command_error = None;
+    world.last_command_output = None;
+    let node_id = expand_placeholders(world, &node_id);
+    let commands = expand_placeholders(world, docstring(step));
+    let started = Instant::now();
+    let session = execute_plexus_commands_on_node(world, &node_id, &commands)
+        .await
+        .expect("failed to execute the timed Plexus commands on the requested node");
+    world.last_cluster_operation_elapsed = Some(started.elapsed());
+    world.active_session = Some(session);
+    world.active_session_node = Some(node_id);
+    world.active_session_has_subscription = commands_update_subscription_state(false, &commands);
+}
+
 /// Hold every byte of bulk memory on every node but `room`, and give it all back once `duration`
 /// has passed. The scenario goes on while it is held, so a state write a stopping node makes waits
 /// out the rest of that time, and the release does not depend on the step that stops the node. The
@@ -25872,6 +25992,7 @@ impl UnacknowledgedSourceFixture {
       CREATE ZEROMQ CLIENT unacknowledged_client CONFIG {
         'addr' = '{{zeromq_ingest_addr}}',
         'bind' = 'true',
+        'max_connections' = '16',
         'max_message_size' = '16777216'
       };"#
             }
@@ -43806,6 +43927,8 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 world.zeromq_emit_refusal = None;
                 world.scripted_zeromq_pusher = None;
                 world.scripted_zeromq_listener = None;
+                world.zeromq_pushers.clear();
+                world.zeromq_emission_puller = None;
                 // The ZeroMQ and syslog ports the scenario drew for itself were bound by its nodes
                 // and its observers, and both are gone by now, so the holds on the addresses its
                 // nodes bound let go, and the ports go back to the pool the next scenario draws
