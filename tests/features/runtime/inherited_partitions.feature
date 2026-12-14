@@ -137,7 +137,6 @@ Feature: Parametrizers inherit their external producers' partitions
       | 3            | 16 INHERITED | 16        | 3      | 7               | 12, 13, 14, 15 |
 
   # Relocation is topology-specific: a unit moves onto another node.
-  @inherited_partition_lifecycle
   Scenario: RELOCATE moves the published partitions of an inherited parametrizer with their reader instances
     Given Kafka is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"

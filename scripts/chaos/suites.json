@@ -13,8 +13,7 @@
         {
           "id": "repartition-holder-crash",
           "shard": 4,
-          "budget_minutes": 25,
-          "note": "budget estimated before the first CI measurement",
+          "budget_minutes": 20,
           "run": ["repartition", "--fault", "holder-crash"]
         },
         {
@@ -181,7 +180,7 @@
         {
           "id": "repartition-holder-crash",
           "shard": 15,
-          "budget_minutes": 25,
+          "budget_minutes": 20,
           "note": "budget estimated before the first CI measurement",
           "run": ["repartition", "--fault", "holder-crash"]
         },
@@ -588,7 +587,7 @@
         {
           "id": "repartition-group-claimant-crash",
           "shard": 12,
-          "budget_minutes": 24,
+          "budget_minutes": 21,
           "note": "budget estimated before the first CI measurement",
           "run": ["repartition", "--partitioning", "inherited-group", "--fault", "claimant-crash"]
         },
@@ -613,7 +612,7 @@
         {
           "id": "repartition-inherited-holder-crash",
           "shard": 13,
-          "budget_minutes": 25,
+          "budget_minutes": 20,
           "note": "budget estimated before the first CI measurement",
           "run": ["repartition", "--partitioning", "inherited", "--fault", "holder-crash"]
         },
@@ -669,7 +668,7 @@
         {
           "id": "repartition-claimant-crash",
           "shard": 16,
-          "budget_minutes": 25,
+          "budget_minutes": 21,
           "note": "budget estimated before the first CI measurement",
           "run": ["repartition", "--fault", "claimant-crash"]
         },
@@ -750,7 +749,7 @@
         {
           "id": "repartition-holder-loss",
           "shard": 18,
-          "budget_minutes": 25,
+          "budget_minutes": 24,
           "note": "the holding units lose their state without a replica; budget estimated before the first CI measurement",
           "run": ["repartition", "--fault", "holder-crash", "--state-replicas", "0"]
         }

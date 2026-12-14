@@ -3999,7 +3999,7 @@ The `smoke` suite runs in seven shards:
 | 3 | `window-result` | `window-result --nodes 3` | 8 |
 | 3 | `window-terminal` | `window-terminal --nodes 3` | 20 |
 | 4 | `stateful-partitions-3-owner-crash` | `stateful --nodes 3 --state-partitions 4 --fault owner-crash` | 25 |
-| 4 | `repartition-holder-crash` | `repartition --fault holder-crash` | 25 |
+| 4 | `repartition-holder-crash` | `repartition --fault holder-crash` | 20 |
 | 5 | `binding-endpoints-1` | `binding-endpoints --nodes 1 --fault none` | 10 |
 | 5 | `binding-endpoints-3-owner-stop` | `binding-endpoints --nodes 3 --fault owner-stop` | 12 |
 | 5 | `binding-endpoints-3-owner-crash` | `binding-endpoints --nodes 3 --fault owner-crash` | 12 |
@@ -4045,13 +4045,13 @@ shards:
 | 9 | `stateful-3-owner-pause` 20; `stateful-3-owner-partition` 25; `stateful-3-cluster-restart` 22; `domain-time-3-voter-partition` 25 |
 | 10 | `backup-cycles-1` 10; `backup-cycles-3` 12; `restore-into-fresh-cluster` 12; `backup-under-owner-crash` 14; `restore-under-leader-crash` 12; `restore-under-owner-crash` 11; `restore-staging-volume` 11 |
 | 11 | `backup-under-leader-crash` 14; `backup-under-partition` 15; `rolling-restart-during-backup-stream` 20; `restore-under-leader-partition` 20; `restore-reclamation-under-owner-crash` 19 |
-| 12 | `endpoints-1` 10; `endpoints-1-cluster-restart` 12; `endpoints-3` 10; `endpoints-3-owner-crash`, `endpoints-3-owner-partition`, `endpoints-3-cluster-restart` 12 each; `repartition-group-claimant-crash` (`--partitioning inherited-group --fault claimant-crash`) 24 |
-| 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22; `repartition-inherited-holder-crash` (`--partitioning inherited --fault holder-crash`) 25 |
+| 12 | `endpoints-1` 10; `endpoints-1-cluster-restart` 12; `endpoints-3` 10; `endpoints-3-owner-crash`, `endpoints-3-owner-partition`, `endpoints-3-cluster-restart` 12 each; `repartition-group-claimant-crash` (`--partitioning inherited-group --fault claimant-crash`) 21 |
+| 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22; `repartition-inherited-holder-crash` (`--partitioning inherited --fault holder-crash`) 20 |
 | 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each |
-| 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 25 |
-| 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 25 |
+| 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20 |
+| 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 21 |
 | 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `inspection-3-owner-crash` 30 |
-| 18 | `capability-roll` 10; `parameter-return` 9; `parameter-live` 7; `prerequisite-refusal` 10; `acknowledgements` 15; `inferencer-errors` 8; `repartition-holder-loss` (`--fault holder-crash --state-replicas 0`) 25 |
+| 18 | `capability-roll` 10; `parameter-return` 9; `parameter-live` 7; `prerequisite-refusal` 10; `acknowledgements` 15; `inferencer-errors` 8; `repartition-holder-loss` (`--fault holder-crash --state-replicas 0`) 24 |
 
 A few soak entries need explanation:
 
@@ -4078,13 +4078,14 @@ A few soak entries need explanation:
   image of the base revision took under ten, more than five of them the wait for sources that never
   settle there, so the budget holds either image. The first runs on the CI worker against the image
   of the fix measure it again.
-- **The repartition entries.** The five [repartition](#repartition) runs join shards 12, 13, 15, 16
-  and 18 with 25 minutes each, 24 in shard 12, which keeps every shard within the 92 minutes the
-  largest held before. On a developer worker, the declared runs against a release image of the base
-  revision took 7.6 to 7.9 minutes without the verifier self-check, which a suite runs once for
-  every entry: about a third of the budget, the share of the `stateful-partitions-3-owner-crash`
-  entry beside them. The inherited runs add the topology wait and one administration request. The
-  first runs on the CI worker measure them again.
+- **The repartition entries.** The [repartition](#repartition) runs join smoke shard 4 and soak
+  shards 12, 13, 15, 16 and 18 with about two and a half times their duration.
+  `repartition-holder-crash` first took 7 minutes 58 seconds on the CI worker, so it has 20
+  minutes. On a developer worker, where it took 3 percent less, `repartition-inherited-holder-crash`
+  took as long and has 20 minutes, `repartition-group-claimant-crash` and
+  `repartition-claimant-crash` took up to 8 minutes and have 21, and `repartition-holder-loss`,
+  whose holders come back without a replica, took 9 minutes 19 seconds and has 24. The first soak
+  runs on the CI worker measure them again.
 - **Shard 18.** The [node-settings](#node-setting-changes) entries of smoke shard 7, with the same
   estimated budgets, so the soak still runs every delivered scenario.
 

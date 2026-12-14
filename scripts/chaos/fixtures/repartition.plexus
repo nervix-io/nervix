@@ -9,7 +9,8 @@ CREATE KAFKA TOPIC EMITTER chaos_partitioned_emitter
   ATTACHED
   TO chaos_kafka TOPIC 'chaos_partitioned_output'
     MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
-    ENCODE USING chaos_counted_json PARTITION FROM BRANCH
+    ENCODE USING chaos_counted_json
+    PARTITION FROM BRANCH
   INHERIT ALL
   FLUSH IMMEDIATE;
 
