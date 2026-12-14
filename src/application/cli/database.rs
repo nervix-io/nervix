@@ -22,21 +22,21 @@ use crate::application::cli_values::HumanBytes;
 #[derive(clap::Args, Debug, Clone, PartialEq)]
 #[command(next_help_heading = "Databases")]
 pub struct DatabaseArgs {
-    #[arg(long = DatabaseCacheBytes::<NodeDatabase>::NAME, env = "NERVIX_NODE_DATABASE_CACHE_BYTES", help = super::settings::capability_help::<DatabaseCacheBytes::<NodeDatabase>>("Cache bytes", HumanBytes(DatabaseCacheBytes::<NodeDatabase>::default_value(&()))))]
+    #[arg(value_name = super::value_kind::BYTES, long = DatabaseCacheBytes::<NodeDatabase>::NAME, env = "NERVIX_NODE_DATABASE_CACHE_BYTES", help = super::settings::capability_help::<DatabaseCacheBytes::<NodeDatabase>>("Cache bytes", HumanBytes(DatabaseCacheBytes::<NodeDatabase>::default_value(&()))))]
     pub cache_bytes: Option<HumanBytes>,
-    #[arg(long = DatabaseJournalBytes::<NodeDatabase>::NAME, env = "NERVIX_NODE_DATABASE_JOURNAL_BYTES", help = super::settings::capability_help::<DatabaseJournalBytes::<NodeDatabase>>("Journal bytes", HumanBytes(DatabaseJournalBytes::<NodeDatabase>::default_value(&()))))]
+    #[arg(value_name = super::value_kind::BYTES, long = DatabaseJournalBytes::<NodeDatabase>::NAME, env = "NERVIX_NODE_DATABASE_JOURNAL_BYTES", help = super::settings::capability_help::<DatabaseJournalBytes::<NodeDatabase>>("Journal bytes", HumanBytes(DatabaseJournalBytes::<NodeDatabase>::default_value(&()))))]
     pub journal_bytes: Option<HumanBytes>,
-    #[arg(long = DatabaseWorkers::<NodeDatabase>::NAME, env = "NERVIX_NODE_DATABASE_WORKERS", help = super::settings::capability_help::<DatabaseWorkers::<NodeDatabase>>("Workers", "derived"))]
+    #[arg(value_name = super::value_kind::COUNT, long = DatabaseWorkers::<NodeDatabase>::NAME, env = "NERVIX_NODE_DATABASE_WORKERS", help = super::settings::capability_help::<DatabaseWorkers::<NodeDatabase>>("Workers", "derived"))]
     pub workers: Option<usize>,
-    #[arg(long = DatabaseMaxOpenFiles::<NodeDatabase>::NAME, env = "NERVIX_NODE_DATABASE_MAX_OPEN_FILES", help = super::settings::capability_help::<DatabaseMaxOpenFiles::<NodeDatabase>>("Table files kept open", DatabaseMaxOpenFiles::<NodeDatabase>::default_value(&())))]
+    #[arg(value_name = super::value_kind::COUNT, long = DatabaseMaxOpenFiles::<NodeDatabase>::NAME, env = "NERVIX_NODE_DATABASE_MAX_OPEN_FILES", help = super::settings::capability_help::<DatabaseMaxOpenFiles::<NodeDatabase>>("Table files kept open", DatabaseMaxOpenFiles::<NodeDatabase>::default_value(&())))]
     pub max_open_files: Option<NonZeroU64>,
-    #[arg(long = DatabaseCacheBytes::<ConsensusDatabase>::NAME, env = "NERVIX_RAFT_DATABASE_CACHE_BYTES", help = super::settings::capability_help::<DatabaseCacheBytes::<ConsensusDatabase>>("Raft cache bytes", HumanBytes(DatabaseCacheBytes::<ConsensusDatabase>::default_value(&()))))]
+    #[arg(value_name = super::value_kind::BYTES, long = DatabaseCacheBytes::<ConsensusDatabase>::NAME, env = "NERVIX_RAFT_DATABASE_CACHE_BYTES", help = super::settings::capability_help::<DatabaseCacheBytes::<ConsensusDatabase>>("Raft cache bytes", HumanBytes(DatabaseCacheBytes::<ConsensusDatabase>::default_value(&()))))]
     pub raft_cache_bytes: Option<HumanBytes>,
-    #[arg(long = DatabaseJournalBytes::<ConsensusDatabase>::NAME, env = "NERVIX_RAFT_DATABASE_JOURNAL_BYTES", help = super::settings::capability_help::<DatabaseJournalBytes::<ConsensusDatabase>>("Raft journal bytes", HumanBytes(DatabaseJournalBytes::<ConsensusDatabase>::default_value(&()))))]
+    #[arg(value_name = super::value_kind::BYTES, long = DatabaseJournalBytes::<ConsensusDatabase>::NAME, env = "NERVIX_RAFT_DATABASE_JOURNAL_BYTES", help = super::settings::capability_help::<DatabaseJournalBytes::<ConsensusDatabase>>("Raft journal bytes", HumanBytes(DatabaseJournalBytes::<ConsensusDatabase>::default_value(&()))))]
     pub raft_journal_bytes: Option<HumanBytes>,
-    #[arg(long = DatabaseWorkers::<ConsensusDatabase>::NAME, env = "NERVIX_RAFT_DATABASE_WORKERS", help = super::settings::capability_help::<DatabaseWorkers::<ConsensusDatabase>>("Raft workers", "derived"))]
+    #[arg(value_name = super::value_kind::COUNT, long = DatabaseWorkers::<ConsensusDatabase>::NAME, env = "NERVIX_RAFT_DATABASE_WORKERS", help = super::settings::capability_help::<DatabaseWorkers::<ConsensusDatabase>>("Raft workers", "derived"))]
     pub raft_workers: Option<usize>,
-    #[arg(long = DatabaseMaxOpenFiles::<ConsensusDatabase>::NAME, env = "NERVIX_RAFT_DATABASE_MAX_OPEN_FILES", help = super::settings::capability_help::<DatabaseMaxOpenFiles::<ConsensusDatabase>>("Raft table files kept open", DatabaseMaxOpenFiles::<ConsensusDatabase>::default_value(&())))]
+    #[arg(value_name = super::value_kind::COUNT, long = DatabaseMaxOpenFiles::<ConsensusDatabase>::NAME, env = "NERVIX_RAFT_DATABASE_MAX_OPEN_FILES", help = super::settings::capability_help::<DatabaseMaxOpenFiles::<ConsensusDatabase>>("Raft table files kept open", DatabaseMaxOpenFiles::<ConsensusDatabase>::default_value(&())))]
     pub raft_max_open_files: Option<NonZeroU64>,
 }
 impl DatabaseArgs {

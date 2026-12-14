@@ -283,6 +283,39 @@ fn args_grpc_tls_plaintext_default() -> Result<(), Report<AppError>> {
 }
 
 #[test]
+fn provisioning_refusals_name_the_options_they_refuse() {
+    let args = test_args(&[
+        "--client-session-grpc-server-tls-cert",
+        "/operator/session.pem",
+    ]);
+    let Err(error) = Application::try_from(args) else {
+        panic!("session TLS files require the HTTPS transport mode");
+    };
+    assert!(matches!(
+        error.current_context(),
+        AppError::GrpcTlsRequiresHttps
+    ));
+    assert_eq!(
+        error.current_context().to_string(),
+        "--client-session-grpc-server-tls-cert and --client-session-grpc-server-tls-key require \
+         --client-session-grpc-server-transport-mode https"
+    );
+
+    let args = test_args(&["--web-console-advertise-addr", "not an endpoint"]);
+    let Err(error) = Application::try_from(args) else {
+        panic!("a web console advertise address must parse");
+    };
+    assert!(matches!(
+        error.current_context(),
+        AppError::ParseWebConsoleAdvertiseAddress
+    ));
+    assert_eq!(
+        error.current_context().to_string(),
+        "failed to parse the web console advertise address --web-console-advertise-addr"
+    );
+}
+
+#[test]
 fn args_grpc_tls_requires_https_addresses() {
     let args = test_args(&[
         "--client-session-grpc-server-transport-mode",
