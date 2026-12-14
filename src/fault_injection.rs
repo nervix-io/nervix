@@ -36,7 +36,7 @@ use nervix_models::{
 use nervix_primitives::{
     collections::DashMap,
     sync::{
-        Arc,
+        Arc, Notify,
         atomic::{AtomicBool, Ordering},
         blocking::RwLock,
         broadcast, mpsc, oneshot, watch,
@@ -154,7 +154,7 @@ pub use domain_clock::ClockAuthorityProposalProbe;
 use domain_clock::DomainClockProgressPausePoint;
 pub use domain_resume::DomainResumeBoundary;
 use emitter_mode::EmitterFaultMode;
-use entity_drain::ForcedEntityDrainTimeout;
+use entity_drain::EntityDrainFaults;
 pub(crate) use entity_drain::ObservedEntityDrain;
 use entity_swap::{EntitySwapFaultKey, EntitySwapPauses};
 use execution::NodeExecution;
@@ -312,9 +312,7 @@ struct FaultInjectionState {
     /// One-shot, domain-scoped leader refusals of the next transaction model step publication and
     /// of the pause release after it, each keeping how far it was delivered.
     refused_model_publications: DashMap<DomainName, ModelPublicationRefusal, RandomState>,
-    /// Domain-scoped failures met at the entity drain observation boundary, each refusing the drain
-    /// that met it first whenever the execution owning it observes that drain again.
-    forced_entity_drain_timeouts: DashMap<DomainName, ForcedEntityDrainTimeout, RandomState>,
+    entity_drain: EntityDrainFaults,
     /// A stale drain observation on one node omits already buffered relay-owner batches.
     stale_owner_buffer_drain_reports: DashMap<(DomainName, ClusterNodeName), (), RandomState>,
     /// One-shot, domain-scoped timeouts consumed after the durable domain pause engages.
@@ -699,7 +697,7 @@ impl Default for FaultInjection {
                 lost_handoff_gate_engagements: DashMap::default(),
                 refused_relocation_commits: DashMap::default(),
                 refused_model_publications: DashMap::default(),
-                forced_entity_drain_timeouts: DashMap::default(),
+                entity_drain: EntityDrainFaults::default(),
                 stale_owner_buffer_drain_reports: DashMap::default(),
                 forced_domain_drain_timeouts: DashMap::default(),
                 entity_swap_replacement_failures: DashMap::default(),

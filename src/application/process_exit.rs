@@ -204,7 +204,7 @@ impl ExitOverrun {
     fn report(self) {
         warn!(
             step = %self.step,
-            grace_period = ?self.grace_period,
+            shutdown_task_grace_period = %humantime::format_duration(self.grace_period),
             exit_status = self.status,
             "the process did not exit within the task grace period after its node stopped; \
              exiting now"
@@ -399,7 +399,7 @@ mod tests {
             logs.contains(
                 "the process did not exit within the task grace period after its node stopped; \
                  exiting now step=stopping the native runtime and its blocking threads \
-                 grace_period=3s exit_status=1"
+                 shutdown_task_grace_period=3s exit_status=1"
             ),
             "{logs}"
         );

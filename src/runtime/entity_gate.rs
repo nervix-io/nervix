@@ -19,6 +19,9 @@
 use nervix_primitives::sync::blocking::Mutex;
 
 use super::*;
+use crate::runtime_drain_count::DrainCount;
+
+mod drain;
 
 /// How the owner of a task it stops waits for that task. A task has no time limit of its own: only
 /// the operation that stops it has one, set by whoever started that operation, and the operation
@@ -150,6 +153,7 @@ pub(crate) enum EntityGateOperationError {
     LeaseEnded { coordination: CoordinationIdentity },
     #[error("entity gate coordination identity '{coordination}' is not held")]
     NotHeld { coordination: CoordinationIdentity },
+    #[cfg(test)]
     #[error("entity gate coordination identity '{coordination}' does not own the requested scope")]
     ScopeMismatch { coordination: CoordinationIdentity },
     #[error("entity gate coordination identity '{coordination}' has not completed engagement")]
@@ -177,10 +181,11 @@ impl EntityGateOperationError {
         subject: nervix_interconnect::RemoteOperationSubject,
     ) -> nervix_interconnect::RemoteOperationFailure {
         match self {
-            Self::NotHeld { .. }
-            | Self::ScopeConflict { .. }
-            | Self::ScopeMismatch { .. }
-            | Self::DomainMismatch { .. } => {
+            Self::NotHeld { .. } | Self::ScopeConflict { .. } | Self::DomainMismatch { .. } => {
+                nervix_interconnect::RemoteOperationFailure::Rejected { subject }
+            }
+            #[cfg(test)]
+            Self::ScopeMismatch { .. } => {
                 nervix_interconnect::RemoteOperationFailure::Rejected { subject }
             }
             Self::EngagementIncomplete { .. } => {
@@ -216,6 +221,13 @@ pub(super) struct EntityGateOperation {
     /// How long the hold may last, and who ends it.
     lease: Mutex<EntityGateLeaseState>,
     lease_changed: Notify,
+}
+
+/// The exact local operation identified by a drain question. Retaining it adds no second scope
+/// to the runtime, and it does not keep the hold active after release.
+pub(crate) struct HeldEntityDrain {
+    coordination: CoordinationIdentity,
+    operation: Arc<EntityGateOperation>,
 }
 
 enum EntityGateOperationState {
@@ -550,10 +562,10 @@ pub(super) struct QuiescedIngestorHold {
 )]
 pub(super) struct NodeQuiesceCounters {
     /// Every work item this node holds in memory.
-    outstanding: AtomicUsize,
+    outstanding: DrainCount,
     /// Everything in `outstanding` apart from messages parked on `REQUIRED WAIT` and outstanding
     /// force-flush obligations, which a local drain weighs on their own.
-    admitted: AtomicUsize,
+    admitted: DrainCount,
     /// Messages parked on `REQUIRED WAIT`, which a drain that ran out of time reports separately.
     parked: AtomicUsize,
     /// Force-flush obligations this node has not completed, reported the same way.
@@ -635,47 +647,55 @@ impl NodeQuiesceCounters {
         self.outstanding_work()
     }
 
+    pub(super) fn drain_count(&self, purpose: EntityGatePurpose) -> &DrainCount {
+        if purpose.keeps_parked_work() {
+            &self.admitted
+        } else {
+            &self.outstanding
+        }
+    }
+
     /// Counts `items` of work this node has admitted.
     pub(super) fn admit(&self, items: usize) {
-        self.outstanding.fetch_add(items, Ordering::AcqRel);
-        self.admitted.fetch_add(items, Ordering::AcqRel);
+        self.outstanding.add(items);
+        self.admitted.add(items);
     }
 
     /// Withdraws `items` of admitted work this node has finished.
     pub(super) fn withdraw_admitted(&self, items: usize) {
-        self.admitted.fetch_sub(items, Ordering::AcqRel);
-        self.outstanding.fetch_sub(items, Ordering::AcqRel);
+        self.admitted.subtract(items);
+        self.outstanding.subtract(items);
     }
 
     /// Parks `items` of admitted work on required materialized state, which leaves the node
     /// holding them and a local drain no longer waiting for them.
     fn park(&self, items: usize) {
         self.parked.fetch_add(items, Ordering::AcqRel);
-        self.admitted.fetch_sub(items, Ordering::AcqRel);
+        self.admitted.subtract(items);
     }
 
     /// Returns `items` parked on required materialized state to admitted work.
     fn resume(&self, items: usize) {
-        self.admitted.fetch_add(items, Ordering::AcqRel);
+        self.admitted.add(items);
         self.parked.fetch_sub(items, Ordering::AcqRel);
     }
 
     /// Withdraws `items` this node parked on required materialized state and will not resume.
     fn withdraw_parked(&self, items: usize) {
         self.parked.fetch_sub(items, Ordering::AcqRel);
-        self.outstanding.fetch_sub(items, Ordering::AcqRel);
+        self.outstanding.subtract(items);
     }
 
     /// Counts one force-flush obligation this node has taken on.
     pub(super) fn begin_force_flush_obligation(&self) {
-        self.outstanding.fetch_add(1, Ordering::AcqRel);
+        self.outstanding.add(1);
         self.force_flushes.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Withdraws one force-flush obligation, answering how many this node held before it.
     pub(super) fn complete_force_flush_obligation(&self) -> usize {
         let held = self.force_flushes.fetch_sub(1, Ordering::AcqRel);
-        self.outstanding.fetch_sub(1, Ordering::AcqRel);
+        self.outstanding.complete_flush();
         held
     }
 
@@ -690,12 +710,20 @@ impl NodeQuiesceCounters {
     ) {
         let held = previous.total();
         let holding = next.total();
-        Self::raise(&self.outstanding, held, holding);
-        Self::raise(&self.admitted, previous.admitted, next.admitted);
+        if holding > held {
+            self.outstanding.add(holding - held);
+        }
+        if next.admitted > previous.admitted {
+            self.admitted.add(next.admitted - previous.admitted);
+        }
         Self::raise(&self.parked, previous.parked, next.parked);
-        Self::lower(&self.admitted, previous.admitted, next.admitted);
+        if previous.admitted > next.admitted {
+            self.admitted.subtract(previous.admitted - next.admitted);
+        }
         Self::lower(&self.parked, previous.parked, next.parked);
-        Self::lower(&self.outstanding, held, holding);
+        if held > holding {
+            self.outstanding.subtract(held - holding);
+        }
         Self::raise(&self.held, previous.held, next.held);
         Self::lower(&self.held, previous.held, next.held);
     }
@@ -1554,6 +1582,7 @@ impl Runtime {
         status
     }
 
+    #[cfg(test)]
     pub(crate) fn entity_gate_operation_drain_status(
         &self,
         coordination: &CoordinationIdentity,
@@ -1573,6 +1602,14 @@ impl Runtime {
                 coordination: coordination.clone(),
             }));
         }
+        self.read_held_entity_gate(coordination, operation.value())
+    }
+
+    fn read_held_entity_gate(
+        &self,
+        coordination: &CoordinationIdentity,
+        operation: &EntityGateOperation,
+    ) -> Result<EntityDrainStatus, Report<EntityGateOperationError>> {
         if !operation.is_held() {
             return Err(Report::new(
                 EntityGateOperationError::EngagementIncomplete {
@@ -1581,8 +1618,8 @@ impl Runtime {
             ));
         }
         let scope = operation.scope();
-        // Keep the exact operation registered while publishing its freeze. Its release cannot
-        // remove the hold between this drained observation and capture readiness.
+        // The caller keeps the exact operation registered while publishing its freeze. Its
+        // release cannot remove the hold between this drained observation and capture readiness.
         let status = if scope.purpose == EntityGatePurpose::OwnershipHandoff {
             let status = self.freeze_drained_ownership_handoff(
                 coordination,
