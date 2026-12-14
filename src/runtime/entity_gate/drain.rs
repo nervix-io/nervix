@@ -225,7 +225,10 @@ impl Runtime {
                 nervix_primitives::select! {
                     _ = installed.changed() => break,
                     () = ended => {}
-                    Some(()) = async { Some(flushed?.await) } => {}
+                    Some(()) = async {
+                        flushed?.await;
+                        Some(())
+                    } => {}
                     _ = changed.next(), if !changed.is_empty() => {}
                 }
             }
