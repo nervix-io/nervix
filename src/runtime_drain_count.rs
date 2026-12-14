@@ -42,20 +42,19 @@ struct Observers {
 }
 
 impl DrainCount {
-    /// A read-modify-write for callers that need to order intake or notification registration
-    /// against the publishers. Ordinary readers keep their original acquiring load.
+    /// A read-modify-write for intake observations that must pair with the admission fence.
     pub(crate) fn read(&self) -> usize {
-        self.read_sequence().arch_into()
+        (self.word.fetch_add(0, Ordering::AcqRel) & !OBSERVED).arch_into()
     }
 
     /// Relay sequence numbers remain wide even when the number of simultaneously held batches
     /// is bounded by the size of the process.
-    pub(crate) fn read_sequence(&self) -> u64 {
-        self.word.fetch_add(0, Ordering::AcqRel) & !OBSERVED
+    pub(crate) fn load_sequence(&self, ordering: Ordering) -> u64 {
+        self.word.load(ordering) & !OBSERVED
     }
 
     pub(crate) fn load(&self, ordering: Ordering) -> usize {
-        (self.word.load(ordering) & !OBSERVED).arch_into()
+        self.load_sequence(ordering).arch_into()
     }
 
     pub(crate) fn add(&self, items: usize) {
@@ -118,6 +117,12 @@ pub(crate) struct DrainCountObserver<'a>(&'a DrainCount);
 impl DrainCountObserver<'_> {
     pub(crate) fn signal(&self) -> &Notify {
         &self.0.observers.changed
+    }
+
+    /// After registering for the next wake, acquire any release that came before the wait's
+    /// observation. The following count load can then use the owner's ordinary read order.
+    pub(crate) fn synchronize(&self) {
+        self.0.word.fetch_add(0, Ordering::AcqRel);
     }
 }
 

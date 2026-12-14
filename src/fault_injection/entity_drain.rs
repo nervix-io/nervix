@@ -22,7 +22,7 @@ use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{ClusterNodeName, DomainName, NodeRef, RelayName};
 use nervix_primitives::collections::dash_map::Entry;
 
-use super::{Arc, FaultInjection, TestPause};
+use super::{Arc, FaultInjection, Notify, TestPause};
 
 /// One entity drain a coordinator observes: what it waits for, and the durable execution that owns
 /// its domain's mutation at that observation, if any. An operation that runs again under the same
@@ -206,6 +206,12 @@ impl FaultInjection {
         self.inner
             .forced_entity_drain_timeouts
             .insert(domain, ForcedEntityDrainTimeout::Armed);
+        self.inner.entity_drain_timeout_armed.notify_waiters();
+    }
+
+    /// A scenario can arm the timeout after the affected gate has started draining.
+    pub(crate) fn entity_drain_timeout_armed(&self) -> &Notify {
+        &self.inner.entity_drain_timeout_armed
     }
 
     /// Whether a forced timeout waits for or refuses an entity drain in `domain`, so that a

@@ -609,7 +609,6 @@ impl From<BranchQuiesceDepths> for NodeQuiesceContribution {
 }
 
 impl NodeQuiesceCounters {
-    #[cfg(any(test, feature = "benchmarks"))]
     pub(super) fn outstanding_work(&self) -> usize {
         self.outstanding.load(Ordering::Acquire)
     }
@@ -642,10 +641,10 @@ impl NodeQuiesceCounters {
             // also observes work it resumed from parking.
             return self
                 .force_flush_obligations()
-                .checked_add(self.admitted.read())
+                .checked_add(self.admitted_work())
                 .assured("both counts total work items this node already holds in memory");
         }
-        self.outstanding.read()
+        self.outstanding_work()
     }
 
     pub(super) fn drain_count(&self, purpose: EntityGatePurpose) -> &DrainCount {

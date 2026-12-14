@@ -5419,7 +5419,12 @@ workloads = [
 
 [[owner]]
 path = "src/application/entity_gate/drain_exchange.rs"
-workloads = ["scenario.client-alter-drain", "stress.client-alter-drain"]
+workloads = [
+  "scenario.client-alter-drain",
+  "scenario.shutdown-flush-before-freeze",
+  "stress.client-alter-drain",
+  "stress.shutdown-flush-before-freeze",
+]
 
 [[owner]]
 path = "src/runtime_drain_count.rs"

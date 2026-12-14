@@ -7,7 +7,7 @@ use nervix_model_harness::{
 };
 use nervix_primitives::sync::Arc;
 
-use super::{DrainCount, OBSERVED};
+use super::{DrainCount, OBSERVED, Ordering};
 
 #[test]
 fn loom_a_drain_read_and_a_release_cannot_miss_each_other() {
@@ -18,8 +18,9 @@ fn loom_a_drain_read_and_a_release_cannot_miss_each_other() {
             count.add(1);
             let publisher = count.clone();
             let finishing = spawn(move || publisher.withdraw(1) & OBSERVED != 0);
-            let _observation = count.observe();
-            let read = count.read();
+            let observation = count.observe();
+            observation.synchronize();
+            let read = count.load(Ordering::Acquire);
             let wakes = finishing.join().assured("the publisher completes its work");
             assert!(
                 read == 0 || wakes,

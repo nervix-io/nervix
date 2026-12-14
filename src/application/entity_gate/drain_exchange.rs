@@ -25,7 +25,10 @@ use nervix_interconnect::{
     EntityDrainProgress, EntityDrainQuestion, EntityDrainRequest, HandlerRegistrationError,
     InterconnectDuplexRequest as _, RequestContext, StreamHandlerError, Transport, TransportError,
 };
-use nervix_primitives::sync::{Arc, CancellationToken, Notify, blocking::Mutex, watch};
+use nervix_primitives::{
+    sync::{Arc, CancellationToken, Notify, blocking::Mutex, watch},
+    task::TaskTracker,
+};
 
 use super::*;
 
@@ -78,6 +81,7 @@ struct PeerQuestions {
 #[derive(Default)]
 pub(in crate::application) struct EntityDrainPeers {
     peers: Arc<Mutex<BTreeMap<ClusterNodeName, Arc<PeerQuestions>>>>,
+    exchanges: TaskTracker,
 }
 
 struct RegisteredQuestion {
@@ -96,6 +100,16 @@ impl Drop for RegisteredQuestion {
 }
 
 impl EntityDrainPeers {
+    /// The node can still ask its peers while moving its own work. Reap the exchange tasks after
+    /// the move phase ends and the drain-support signal is cancelled.
+    pub(in crate::application) async fn finish(&self) {
+        {
+            let _peers = self.peers.lock();
+            self.exchanges.close();
+        }
+        self.exchanges.wait().await;
+    }
+
     fn register(
         &self,
         service: &SessionServiceImpl,
@@ -105,6 +119,9 @@ impl EntityDrainPeers {
         use std::collections::btree_map::Entry;
 
         let mut peers = self.peers.lock();
+        if self.exchanges.is_closed() || service.inner.drain_support_shutdown.is_cancelled() {
+            return Err(shutting_down_error(node));
+        }
         let (peer, new) = match peers.entry(node.clone()) {
             Entry::Occupied(entry) => (entry.get().clone(), false),
             Entry::Vacant(entry) => (
@@ -129,16 +146,17 @@ impl EntityDrainPeers {
                 }
             }
         }
-        drop(peers);
-        peer.changed.notify_waiters();
         if new {
-            service.inner.service_tasks.spawn(run_peer_exchange(
+            self.exchanges.spawn(run_peer_exchange(
                 service.inner.interconnect.clone(),
                 node.clone(),
                 self.peers.clone(),
                 peer.clone(),
+                service.inner.drain_support_shutdown.clone(),
             ));
         }
+        drop(peers);
+        peer.changed.notify_waiters();
         Ok(RegisteredQuestion { peer, question })
     }
 
@@ -176,6 +194,9 @@ impl EntityDrainPeers {
             }
             nervix_primitives::select! {
                 biased;
+                () = service.inner.drain_support_shutdown.cancelled() => {
+                    return Err(shutting_down_error(node));
+                }
                 () = &mut target_left => {
                     return Err(target_left_error(node));
                 }
@@ -192,11 +213,19 @@ fn target_left_error(node: &ClusterNodeName) -> Report<RequestError> {
     })
 }
 
+fn shutting_down_error(node: &ClusterNodeName) -> Report<RequestError> {
+    Report::new(RequestError::ShuttingDown {
+        node: node.clone(),
+        request: EntityDrainExchange::NAME,
+    })
+}
+
 async fn run_peer_exchange(
     transport: Transport,
     node: ClusterNodeName,
     peers: Arc<Mutex<BTreeMap<ClusterNodeName, Arc<PeerQuestions>>>>,
     peer: Arc<PeerQuestions>,
+    shutdown: CancellationToken,
 ) {
     loop {
         let idle = async {
@@ -211,6 +240,7 @@ async fn run_peer_exchange(
         };
         let error = nervix_primitives::select! {
             biased;
+            () = shutdown.cancelled() => Some(shutting_down_error(&node)),
             () = idle => None,
             () = transport.target_left(&node) => {
                 Some(target_left_error(&node))

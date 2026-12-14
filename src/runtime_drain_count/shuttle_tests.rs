@@ -34,20 +34,32 @@ fn shuttle_the_last_release_wakes_a_registered_drain() {
 fn shuttle_a_drain_coalesces_a_burst_and_disarms_when_cancelled() {
     explore(|| {
         shuttle::future::block_on(async {
-            let count = DrainCount::default();
+            let count = Arc::new(DrainCount::default());
             count.add(3);
             let observer = count.observe();
-            let changed = observer.signal().notified();
+            let mut changed = Box::pin(observer.signal().notified());
             assert_eq!(count.read(), 3);
-            count.subtract(1);
-            count.subtract(1);
+            assert!(futures_util::poll!(changed.as_mut()).is_pending());
+
+            let publisher = count.clone();
+            let burst = spawn(async move {
+                publisher.subtract(1);
+                publisher.subtract(1);
+            });
+            burst
+                .await
+                .assured("both releases finish before the reread");
             changed.await;
-            let cancelled = observer.signal().notified();
             assert_eq!(count.read(), 1, "one reread sees both releases");
+
+            let mut cancelled = Box::pin(observer.signal().notified());
+            assert!(futures_util::poll!(cancelled.as_mut()).is_pending());
+            let publisher = count.clone();
+            let finishing = spawn(async move { publisher.subtract(1) });
             drop(cancelled);
             drop(observer);
             assert_eq!(count.word.load(Ordering::Acquire) & OBSERVED, 0);
-            count.subtract(1);
+            finishing.await.assured("the final release completes");
             assert_eq!(count.read(), 0);
         })
     });

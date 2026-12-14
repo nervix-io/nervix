@@ -1243,7 +1243,9 @@ impl SessionServiceImpl {
         deadline: nervix_primitives::time::Instant,
     ) -> Result<(), Report<DomainAlterError>> {
         let domain = &gate.domain;
+        #[cfg(feature = "testing")]
         let observed = nervix_primitives::sync::Notify::new();
+        #[cfg(feature = "testing")]
         let observed = &observed;
         let request = EntityDrainRequest {
             coordination: gate.coordination.clone(),
@@ -1253,14 +1255,9 @@ impl SessionServiceImpl {
         let mut pending = BTreeMap::new();
         let mut questions = FuturesUnordered::<BoxFuture<'_, EntityDrainAnswer<'_>>>::new();
         #[cfg(feature = "testing")]
-        let force_timeout = self
-            .forced_entity_drain_timeout(domain, purpose, relays, targets)
-            .await;
+        let mut force_timeout = false;
         #[cfg(not(feature = "testing"))]
-        let force_timeout = {
-            let _ = (relays, targets);
-            false
-        };
+        let _ = (relays, targets);
         for node in &gate.nodes {
             let (progress, last_status) = watch::channel(None);
             pending.insert(node, last_status);
@@ -1268,12 +1265,12 @@ impl SessionServiceImpl {
                 let answer = self
                     .ask_entity_drain(node, request, |status| {
                         progress.send_replace(Some(status));
-                        if force_timeout {
-                            observed.notify_waiters();
-                        }
+                        #[cfg(feature = "testing")]
+                        observed.notify_waiters();
                     })
                     .await;
-                if force_timeout && progress.borrow().is_none() {
+                #[cfg(feature = "testing")]
+                if progress.borrow().is_none() {
                     progress.send_replace(Some(empty_drain_status()));
                     observed.notify_waiters();
                 }
@@ -1291,10 +1288,32 @@ impl SessionServiceImpl {
         tokio::pin!(required_owner_lost);
         loop {
             nervix_primitives::task::consume_budget().await;
-            let first_observation = observed.notified();
-            if force_timeout && pending.values().all(|status| status.borrow().is_some()) {
-                return entity_drain_timeout(domain, purpose, gate.nodes.first(), &pending);
-            }
+            #[cfg(feature = "testing")]
+            let test_observation = {
+                let armed = self
+                    .inner
+                    .runtime
+                    .fault_injection()
+                    .entity_drain_timeout_armed()
+                    .notified();
+                let progress = observed.notified();
+                if !force_timeout {
+                    force_timeout = self
+                        .forced_entity_drain_timeout(domain, purpose, relays, targets)
+                        .await;
+                }
+                if force_timeout && pending.values().all(|status| status.borrow().is_some()) {
+                    return entity_drain_timeout(domain, purpose, gate.nodes.first(), &pending);
+                }
+                async move {
+                    nervix_primitives::select! {
+                        () = armed => {}
+                        () = progress => {}
+                    }
+                }
+            };
+            #[cfg(not(feature = "testing"))]
+            let test_observation = std::future::pending::<()>();
             if pending.is_empty() {
                 if let Some(node) = self
                     .unavailable_drain_participant(required_live_nodes)
@@ -1312,6 +1331,7 @@ impl SessionServiceImpl {
                 error = &mut required_owner_lost => {
                     return Err(error);
                 }
+                () = test_observation => {}
                 Some((node, answer)) = questions.next(), if !questions.is_empty() => {
                     match answer {
                         Ok(_) => {
@@ -1336,7 +1356,6 @@ impl SessionServiceImpl {
                         }
                     }
                 }
-                () = first_observation, if force_timeout => {}
             }
         }
     }

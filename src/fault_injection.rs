@@ -36,7 +36,7 @@ use nervix_models::{
 use nervix_primitives::{
     collections::DashMap,
     sync::{
-        Arc,
+        Arc, Notify,
         atomic::{AtomicBool, Ordering},
         blocking::RwLock,
         broadcast, mpsc, oneshot, watch,
@@ -311,6 +311,7 @@ struct FaultInjectionState {
     /// Domain-scoped failures met at the entity drain observation boundary, each refusing the drain
     /// that met it first whenever the execution owning it observes that drain again.
     forced_entity_drain_timeouts: DashMap<DomainName, ForcedEntityDrainTimeout, RandomState>,
+    entity_drain_timeout_armed: Notify,
     /// A scenario's observation that an entity gate is waiting for an emitter to publish.
     pending_entity_drain_observations: DashMap<DomainName, Arc<TestPause>, RandomState>,
     /// A stale drain observation on one node omits already buffered relay-owner batches.
@@ -698,6 +699,7 @@ impl Default for FaultInjection {
                 refused_relocation_commits: DashMap::default(),
                 refused_model_publications: DashMap::default(),
                 forced_entity_drain_timeouts: DashMap::default(),
+                entity_drain_timeout_armed: Notify::new(),
                 pending_entity_drain_observations: DashMap::default(),
                 stale_owner_buffer_drain_reports: DashMap::default(),
                 forced_domain_drain_timeouts: DashMap::default(),

@@ -92,7 +92,7 @@ impl RelayTransit {
 
     /// Admission and hand-on are independent progress even when the retained total is unchanged.
     pub(super) fn drain_progress(&self) -> (u64, u64) {
-        let handed_on = self.handed_on.read_sequence();
+        let handed_on = self.handed_on.load_sequence(Ordering::Acquire);
         (self.admissions(), handed_on)
     }
 

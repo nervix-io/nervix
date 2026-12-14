@@ -1204,7 +1204,7 @@ impl<T> RelayBroadcast<T> {
     pub(in crate::runtime) fn len(&self) -> usize {
         let mut backlog = 0;
         for consumer in self.fanout.consumers.load().all() {
-            backlog = backlog.max(consumer.admitted.fetch_add(0, Ordering::AcqRel));
+            backlog = backlog.max(consumer.admitted.load(Ordering::Acquire));
         }
         backlog
     }
@@ -1214,8 +1214,6 @@ impl<T> RelayBroadcast<T> {
     }
 
     /// A drain watches the room consumers return through the same signal as waiting publishers.
-    /// It registers before reading the counts, and the read-modify-write reads in the drain
-    /// observations pair with each consumer's return of admission.
     pub(super) fn observe_releases(&self) -> RelayAdmissionWait<'_, T> {
         RelayAdmissionWait::begin(&self.fanout)
     }
@@ -1267,7 +1265,7 @@ impl<T> RelayAudience<T> {
             .verified("the audience remains published")
             .dedicated
             .iter()
-            .map(|consumer| consumer.admitted.fetch_add(0, Ordering::AcqRel))
+            .map(|consumer| consumer.admitted.load(Ordering::Acquire))
             .max()
             .unwrap_or(0)
     }
@@ -1711,6 +1709,18 @@ impl<T: Clone> RelayConsumerQueue<T> {
 impl<'fanout, T> RelayAdmissionWait<'fanout, T> {
     pub(super) fn signal(&self) -> &Notify {
         &self.fanout.admission
+    }
+
+    /// Publish the drain's registration to consumers that return admission after this read,
+    /// and acquire any returns that completed earlier so the following count loads see them.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the published registration iterator visits only relay queues")
+    )]
+    pub(super) fn synchronize(&self) {
+        for consumer in self.fanout.consumers.load().all() {
+            consumer.admitted.fetch_add(0, Ordering::AcqRel);
+        }
     }
 
     /// Counts one publisher as waiting. Relaxed: the publisher's read-modify-write of a consumer's

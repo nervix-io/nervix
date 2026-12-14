@@ -2788,6 +2788,7 @@ impl Application {
         // still tracked, so none outlives the runtime.
         shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::ServiceTasks);
         service.inner.service_tasks.wait_stopped().await;
+        service.inner.entity_drain_peers.finish().await;
         // An installation of the committed state that a background or service task, or a request
         // handler, began still runs in a task of the runtime admission, which holds the
         // installation turn until the installation ends. Taking the turn waits for the last one,

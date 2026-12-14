@@ -1158,16 +1158,18 @@ work counts. When those owners see work leave, they wake the participant to read
 what remains. The participant sends updated counts for timeout diagnostics and publishes its
 ownership freeze when the local scope drains. Capture requires both the held operation and its
 own coordination identity's freeze. The observation retains the operation's registry guard through
-publication, so release cannot
-withdraw its hold between observing drain and publishing capture readiness.
+publication, so release cannot withdraw its hold between observing drain and publishing capture
+readiness.
 
 Relay consumers reuse the notification that wakes publishers when a queue frees room. The relay
 transit, quiesce and acknowledgement counts hold the observer bit in their existing atomic word.
 The same update that counts released work sees that bit, so without an observer it performs no
 extra atomic operation or notification. Only registration and cancellation acquire the observer
-lock. The observer arms the bit and registers for changes before reading the counts. Force-flush
-completion also wakes the observer, and a new generation requires evidence that work moved since
-the last flush. This lets a pending connector retry finish on its own wake.
+lock. Before each snapshot, the drain registers for changes and uses an acquiring read-modify-write
+on each observed word. Work released before that step is visible in the snapshot. Work released
+after it can wake the registered drain. Force-flush completion also wakes the observer, and a new
+generation requires evidence that work moved since the last flush. This lets a pending connector
+retry finish on its own wake.
 
 The force-flush and quiesce checks cover completion visibility. Freeze checks cover publication
 and wakeup order.

@@ -188,6 +188,15 @@ impl Runtime {
                     .collect::<FuturesUnordered<_>>();
 
                 require_authority(purpose, coordination, domain)?;
+                // Pair each notification with its owner's read-modify-write before taking the
+                // ordered snapshot. A release that already happened is visible here, or its
+                // publisher can see the registration and wake the wait.
+                for count in &counts {
+                    count.synchronize();
+                }
+                for releases in &consumer_releases {
+                    releases.synchronize();
+                }
                 let status = {
                     let current = self.inner.entity_gate_holds.get(coordination);
                     let Some(current) = current.filter(|entry| {
@@ -203,6 +212,7 @@ impl Runtime {
                         .map_err(|error| remote_failure(error.current_context().clone()))?
                 };
                 if status.is_drained() {
+                    tracing::trace!(%domain, %coordination, "entity gate drained");
                     return Ok(status);
                 }
                 let motion = owners.motion(&status);
@@ -213,9 +223,17 @@ impl Runtime {
                         .as_ref()
                         .is_some_and(|flushes| flushes.request_for_gate())
                 {
+                    tracing::trace!(%domain, %coordination, "entity gate requested a force flush");
                     last_flush = Some(motion);
                 }
                 if previous.as_ref() != Some(&status) {
+                    tracing::trace!(
+                        %domain, %coordination,
+                        relay_batches = status.buffered_relay_batches,
+                        work_items = status.node_work_items,
+                        outstanding_acks = status.outstanding_acks,
+                        "entity gate drain made progress"
+                    );
                     progress(status.clone());
                     previous = Some(status);
                 }
