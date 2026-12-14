@@ -22,8 +22,7 @@ Feature: Altering ingestors
         FROM ingress_a MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED
-        FLUSH EACH 30s MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 30s MAX BATCH SIZE 1MiB;
 
       ALTER HTTP ENDPOINT INGESTOR event_ingestor
         SET FROM ingress_b MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE,
@@ -34,7 +33,7 @@ Feature: Altering ingestors
           FLUSH IMMEDIATE ON ANY ERROR DROP,
         ADD ROUTE TO audit INHERIT ALL UNPARAMETRIZED
           FLUSH EACH 10ms MAX BATCH SIZE 512KiB,
-        SET GENERAL ERROR IGNORE;
+        ADD ON ANY ERROR DROP;
       SHOW CREATE INGESTOR event_ingestor;
       """
     Then the last command output contains
@@ -44,6 +43,7 @@ Feature: Altering ingestors
         DECODE USING event_codec_v2
         TIMESTAMP NOW
         FILTER WHERE input.seq > 0
+        ON ANY ERROR DROP
         TO outgoing
           SET seq = input.seq + 1
           UNPARAMETRIZED
@@ -52,8 +52,7 @@ Feature: Altering ingestors
         TO audit
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 10ms MAX BATCH SIZE 512KiB
-        ON GENERAL ERROR IGNORE;
+          FLUSH EACH 10ms MAX BATCH SIZE 512KiB;
       """
 
     Examples:
@@ -83,8 +82,7 @@ Feature: Altering ingestors
         FROM ingress_a MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
       START;
       """
@@ -150,11 +148,11 @@ Feature: Altering ingestors
         FROM buffered_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING buffered_event_codec
         TO buffered_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE ZEROMQ PUSH EMITTER buffered_out FROM buffered_events
         TO buffered_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING buffered_event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to node "node-1" with host "http-{{test_id}}-buffered-alter.example.com" path "/buffered-alter"
@@ -212,7 +210,7 @@ Feature: Altering ingestors
         FROM quiesce_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING quiesce_event_codec
         TO quiesce_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       ALTER HTTP ENDPOINT INGESTOR quiesce_ingestor SET QUIESCE REJECT RETRY AFTER 7s;
       """
@@ -293,15 +291,13 @@ Feature: Altering ingestors
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING paced_event_codec
         TIMESTAMP NOW
         TO paced_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE ZEROMQ PUSH EMITTER paced_out
         FROM paced_events
         TO paced_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING paced_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And http payload is posted to node "node-1" with host "http-{{test_id}}-paced-alter.example.com" path "/paced-alter"
       """

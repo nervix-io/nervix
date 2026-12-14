@@ -1,7 +1,7 @@
 //! The native emitter consumers attached to one client session.
 //!
 //! Layer: edges.
-//! - **Owns.** Consumer opens, session and node credit, one read stream per attachment,
+//! - **Owns.** Consumer opens, the session's consumer windows, one read stream per attachment,
 //!   application settlement, and detachment when the session or an attachment ends.
 //! - **Depends on.** The committed emitter schedule, node-local delivery owner and session wire.
 //! - **Must not know.** Arrow batch encoding, graph execution, or transport framing.
@@ -33,9 +33,27 @@ use tracing::debug;
 
 use super::{QueuedReply, SessionShared};
 use crate::{
-    application::client_consumers::{ConsumerDelivery, ConsumerResponder},
-    runtime::{ClientEmitterAnswer, ClientEmitterGrant, ClientEmitterRefusal},
+    application::client_consumers::{ConsumerDelivery, ConsumerOpenFailure, ConsumerResponder},
+    runtime::{ClientEmitterAnswer, ClientEmitterRefusal},
 };
+
+/// Why an open attached no consumer.
+enum AttachFailure {
+    /// The open was refused, with the reason and message its client receives.
+    Refused {
+        refusal: EmitterOpenRefusal,
+        message: String,
+    },
+    /// The session ended while the open waited for the node that executes the emitter to attach
+    /// the consumer, which withdrew it. No consumer was attached, and no one is left to answer.
+    SessionEnded,
+}
+
+impl From<(EmitterOpenRefusal, String)> for AttachFailure {
+    fn from((refusal, message): (EmitterOpenRefusal, String)) -> Self {
+        Self::Refused { refusal, message }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct SessionConsumers {
@@ -51,10 +69,9 @@ struct ConsumerState {
 
 struct AttachedConsumer {
     responder: ConsumerResponder,
-    deliveries: AsyncMutex<mpsc::UnboundedReceiver<ConsumerDelivery>>,
+    deliveries: AsyncMutex<mpsc::Receiver<ConsumerDelivery>>,
     closed: AtomicBool,
     _capacity: ConsumerCapacityReservation,
-    _grant: ClientEmitterGrant,
 }
 
 impl Drop for AttachedConsumer {
@@ -156,7 +173,7 @@ impl SessionConsumers {
                     message: "consumer attached".to_string(),
                 }
             }
-            Err((refusal, message)) => {
+            Err(AttachFailure::Refused { refusal, message }) => {
                 debug!(
                     domain = domain.as_str(),
                     emitter = emitter.as_str(),
@@ -168,6 +185,16 @@ impl SessionConsumers {
                     disposition: OpenEmitterDisposition::Refused(refusal),
                     message,
                 }
+            }
+            Err(AttachFailure::SessionEnded) => {
+                debug!(
+                    domain = domain.as_str(),
+                    emitter = emitter.as_str(),
+                    %consumer,
+                    "a consumer open was withdrawn: its session ended while it waited for the \
+                     node that executes its emitter"
+                );
+                return;
             }
         };
         let announced = shared
@@ -184,8 +211,11 @@ impl SessionConsumers {
         consumer: ConsumerId,
         open: OpenEmitterRequest,
         in_transaction: bool,
-    ) -> Result<EmitterOpened, (EmitterOpenRefusal, String)> {
-        let refuse = |why, message: &str| (why, message.to_string());
+    ) -> Result<EmitterOpened, AttachFailure> {
+        let refuse = |refusal, message: &str| AttachFailure::Refused {
+            refusal,
+            message: message.to_string(),
+        };
         if in_transaction {
             return Err(refuse(
                 EmitterOpenRefusal::InTransaction,
@@ -255,17 +285,6 @@ impl SessionConsumers {
         let capacity = self
             .reserve(open.limits.bytes.get(), maximum_bytes)
             .map_err(|why| (why, "session consumer budget is full".to_string()))?;
-        let Some(grant) = service
-            .inner
-            .runtime
-            .client_emitter_budget()
-            .try_grant(open.limits.bytes)
-        else {
-            return Err(refuse(
-                EmitterOpenRefusal::NodeCapacityExhausted,
-                "node consumer budget is full",
-            ));
-        };
         let attached = service
             .inner
             .client_consumers
@@ -275,11 +294,15 @@ impl SessionConsumers {
                 open.emitter.clone(),
                 open.expected_fields.clone(),
                 open.limits,
+                shared.ended(),
             )
             .await;
         let attached = match attached {
             Ok(value) => value,
-            Err(why) => return Err((why, "consumer could not attach to this emitter".to_string())),
+            Err(ConsumerOpenFailure::Refused(why)) => {
+                return Err(refuse(why, "consumer could not attach to this emitter"));
+            }
+            Err(ConsumerOpenFailure::SessionEnded) => return Err(AttachFailure::SessionEnded),
         };
         let crate::application::client_consumers::OpenedConsumerRoute {
             description,
@@ -291,7 +314,6 @@ impl SessionConsumers {
             deliveries: AsyncMutex::new(deliveries),
             closed: AtomicBool::new(false),
             _capacity: capacity,
-            _grant: grant,
         });
         let replaced = self.state.lock().open.insert(consumer, handle);
         if let Some(previous) = replaced {

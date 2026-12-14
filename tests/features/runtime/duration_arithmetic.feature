@@ -52,7 +52,7 @@ Feature: Duration arithmetic
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING attempt_codec
         TO attempts INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION plan_retries FROM attempts PARAMETRIZED BY by_tenant
         TO attempt_plans
           SET tenant = input.tenant,
@@ -137,7 +137,7 @@ Feature: Duration arithmetic
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING span_codec
         TO span_events INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION measure_spans FROM span_events PARAMETRIZED BY by_tenant
         TO span_results
           SET tenant = input.tenant,

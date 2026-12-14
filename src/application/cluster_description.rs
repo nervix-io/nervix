@@ -105,11 +105,6 @@ impl LocalExecutionDescription<'_> {
                 memory.capacity_bytes
             ));
         }
-        lines.push(format!(
-            "  client byte credit: producer={} consumer={}",
-            runtime.client_endpoint_capacities().0,
-            runtime.client_endpoint_capacities().1
-        ));
         let limits = runtime.executor().limits();
         lines.push(format!(
             "  execution operation limits: relay_encoded={} relay_decoded={} relay_scratch={} \
@@ -432,7 +427,7 @@ fn infrastructure_lines(record: &NodeCapabilityRecord) -> Vec<String> {
         dns.concurrent_lookups
     ));
     for (name, database) in [
-        ("database", claim.node_database),
+        ("node database", claim.node_database),
         ("raft database", claim.consensus_database),
     ] {
         lines.push(format!(
@@ -470,16 +465,8 @@ fn infrastructure_lines(record: &NodeCapabilityRecord) -> Vec<String> {
                 timing_text(consensus.membership_mutation_timeout)
             ),
             format!(
-                "retention-interval={}",
-                timing_text(consensus.retention_interval)
-            ),
-            format!(
                 "retention-admission-timeout={}",
                 timing_text(consensus.retention_admission_timeout)
-            ),
-            format!(
-                "retention-admission-poll={}",
-                timing_text(consensus.retention_admission_poll)
             ),
             format!("purge-batch-entries={}", consensus.purge_batch_entries),
             format!("api-channel-capacity={}", consensus.api_channel_capacity),
@@ -568,10 +555,10 @@ fn capability_line(record: &NodeCapabilityRecord) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     format!(
-        "  capabilities: committed {} cpu-count={cpu} memory-bytes={memory} \
+        "  capabilities: committed {} node-cpu-count={cpu} memory-bytes={memory} \
          database-volume-bytes={} execution-data-path-permits={} execution-password-permits={} \
-         execution-control-permits={} {} {} {} {} shutdown-timeout={} task-grace-period={} \
-         listeners={:?} {operational}",
+         execution-control-permits={} {} {} {} {} shutdown-timeout={} \
+         shutdown-task-grace-period={} listeners={:?} {operational}",
         record.identity,
         capabilities.database_volume_bytes,
         capabilities.cpu_permits.data_path,
@@ -620,21 +607,17 @@ fn engine_capability_line(values: nervix_models::EngineCapabilities) -> String {
 
 fn connector_host_capability_line(values: nervix_models::ConnectorHostCapabilities) -> String {
     format!(
-        "{}={} {}={} {}={} {}={} {}={} {}={} {}={}",
+        "{}={} {}={} {}={} {}={} {}={}",
         nervix_connector::ConnectorRetryMultiplier::NAME,
         values.retry_multiplier,
         nervix_connector::ConnectorRetryJitterPercent::NAME,
         values.retry_jitter_percent,
-        nervix_connector_kafka::KafkaDomainAssignmentRetry::NAME,
-        humantime::format_duration(values.kafka_domain_assignment_retry),
         crate::runtime::PartitionTopologyPollInterval::NAME,
         humantime::format_duration(values.partition_topology_poll_interval),
         nervix_connector_syslog::SyslogIntakeQueueCapacity::NAME,
         values.syslog_intake_queue_capacity,
         nervix_connector_syslog::SyslogReadChunkBytes::NAME,
         values.syslog_read_chunk_bytes,
-        nervix_connector_mqtt::MqttReadAheadHeadroom::NAME,
-        values.mqtt_read_ahead_headroom,
     )
 }
 
@@ -953,7 +936,7 @@ mod tests {
         let lines = description.lines();
         assert!(lines.contains(&capability_line(&first)));
         assert!(capability_line(&first).contains(
-            "cpu-count=unknown memory-bytes=8589934592 database-volume-bytes=1099511627776 "
+            "node-cpu-count=unknown memory-bytes=8589934592 database-volume-bytes=1099511627776 "
         ));
         assert!(lines.contains(&"node: node-4 (departed)".to_string()));
         assert!(lines.contains(&capability_line(&departed)));
@@ -968,11 +951,6 @@ mod tests {
             membership_line(&configured),
             "  membership: gossip-receive-queue-capacity=512 gossip-tombstone-grace-period=1m 30s"
         );
-        configured
-            .capabilities
-            .connector_host
-            .mqtt_read_ahead_headroom = std::num::NonZeroU64::new(32).expect("positive");
-        assert!(capability_line(&configured).contains(" mqtt-read-ahead-headroom=32 "));
         let effective = first
             .capabilities
             .receive

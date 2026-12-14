@@ -77,13 +77,6 @@ impl Runtime {
         self.inner.data_plane
     }
 
-    pub(crate) fn client_endpoint_capacities(&self) -> (u64, u64) {
-        (
-            self.inner.client_producer_budget.capacity(),
-            self.inner.client_emitter_budget.capacity(),
-        )
-    }
-
     pub(crate) fn new() -> Self {
         Self::with_persistence(None, nervix_models::StateSnapshotInterval::DEFAULT)
             .verified("the None persistence path has no fallible step")
@@ -131,7 +124,6 @@ impl Runtime {
     ) -> error_stack::Result<Self, RuntimePersistenceError> {
         let RuntimeEnvironment {
             executor,
-            client_endpoints,
             outward_tls,
             dns,
             db,
@@ -210,6 +202,9 @@ impl Runtime {
                 pool_waits: DashMap::default(),
                 emitter_confirmation_waits: DashMap::default(),
                 executions: DashMap::default(),
+                parametrizer_partitions: DashMap::default(),
+                previous_parametrizer_partitions: DashMap::default(),
+                branch_place_sequence: AtomicU64::new(1),
                 domain_routings: domain_execution::DomainRoutings::default(),
                 message_error_routes: DashMap::default(),
                 compiled_domain_udfs: DashMap::default(),
@@ -242,13 +237,7 @@ impl Runtime {
                 state_identities: DashMap::default(),
                 state_replication_routing: Default::default(),
                 client_ingestors: DashMap::default(),
-                client_producer_budget: client_ingestor::ClientProducerBudget::new(
-                    client_endpoints.producer_node_bytes,
-                ),
                 client_emitters: DashMap::default(),
-                client_emitter_budget: client_emitter::ClientEmitterBudget::new(
-                    client_endpoints.consumer_node_bytes,
-                ),
                 endpoint_intake_routes: EndpointIntakeRoutes::default(),
                 relay_boundary_fanouts: DashMap::default(),
                 events,
@@ -1110,6 +1099,11 @@ impl Runtime {
         for task in execution.tasks {
             Self::await_shutdown_task(task, wait, domain, None, "domain execution").await;
         }
+        // The partition's maintenance task retains the runtime for periodic expiry and
+        // replication. End it with this execution, then write its last activity order before
+        // the domain waits for final checkpoint writes. Otherwise it can keep a stopped node's
+        // database open after every scheduled task has returned.
+        self.stop_parametrizer_partition_services(domain).await;
         // Every task of the execution has ended, having finished its work or at once as an
         // enforced stop ends it, so nothing changes the state of its placements any more: each
         // placement's checkpoint writer is told to write what that state holds now, which is what

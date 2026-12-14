@@ -16,17 +16,17 @@
     nervix::layer(decisions, reason = "owns the decisions boundary declared above")
 )]
 
-use std::{collections::BTreeMap, num::NonZeroUsize, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroU64, time::Duration};
 
 use arrow_schema::Schema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    AckMode, Assignment, CodecName, CreateIngestor, CreateReingestor, Expression, FlushPolicy,
-    GeneralErrorPolicy, IngestorEntityModel, IngestorName, MessageErrorOperation, Model, ModelKind,
-    ModelName, NodeRef, NodeUnitRef, ParametrizerName, ProcessorOutput, ReingestorName, RelayName,
-    ResolvedParametrization, RouteConstruction, RouteParametrization, ScheduledNodes, SchemaName,
-    SignalingProtocolName, Unit, WebsocketsEndpointIngestor,
+    AckMode, Assignment, CodecName, CreateReingestor, Expression, FlushPolicy, IngestorEntityModel,
+    IngestorName, MessageErrorOperation, Model, ModelKind, ModelName, NodeRef, NodeUnitRef,
+    ParametrizerName, ProcessorOutput, ReingestorName, RelayName, ResolvedParametrization,
+    ResolvedParametrizerPartitions, RouteConstruction, RouteParametrization, ScheduledNodes,
+    SchemaName, SignalingProtocolName, Unit, WebsocketsEndpointIngestor,
 };
 use nervix_primitives::sync::Arc;
 use nervix_vm::{
@@ -299,7 +299,6 @@ pub(in crate::registry) struct EntrypointOwner<'a> {
     kind: ModelKind,
     identifier: &'a ModelName,
     ack_boundary: BranchAckBoundary,
-    general_error_policy: GeneralErrorPolicy,
 }
 
 impl<'a> EntrypointOwner<'a> {
@@ -311,22 +310,16 @@ impl<'a> EntrypointOwner<'a> {
         self.identifier
     }
 
-    /// An ingestor's routes keep the ACK of the source message and report general failures through
-    /// the ingestor's own policy.
-    pub(in crate::registry) fn ingestor(
-        identifier: &'a ModelName,
-        ingestor: &CreateIngestor,
-    ) -> Self {
+    /// An ingestor's routes keep the ACK of the source message.
+    pub(in crate::registry) fn ingestor(identifier: &'a ModelName) -> Self {
         Self {
             kind: ModelKind::Ingestor,
             identifier,
             ack_boundary: BranchAckBoundary::Preserve,
-            general_error_policy: ingestor.general_error_policy.clone(),
         }
     }
 
-    /// A reingestor's routes end at the ACK boundary its attachment declares, and it has no general
-    /// error policy of its own.
+    /// A reingestor's routes end at the ACK boundary its attachment declares.
     pub(in crate::registry) fn reingestor(
         identifier: &'a ModelName,
         reingestor: &CreateReingestor,
@@ -335,7 +328,6 @@ impl<'a> EntrypointOwner<'a> {
             kind: ModelKind::Reingestor,
             identifier,
             ack_boundary: BranchAckBoundary::Reingestor(reingestor.mode),
-            general_error_policy: GeneralErrorPolicy::Log,
         }
     }
 }
@@ -347,8 +339,12 @@ pub(crate) struct RouteBranchRetention {
     pub(crate) parametrizer: ParametrizerName,
     /// How long a branch stays without traffic before it expires.
     pub(crate) ttl: Duration,
-    /// How many branches a partition keeps before it evicts one.
-    pub(crate) max_branches: NonZeroUsize,
+    /// The parametrizer's `MAX BRANCHES`, its total across its partitions: each partition keeps
+    /// its share of it before it evicts one of its branches.
+    pub(crate) max_branches: NonZeroU64,
+    /// The layout the relay's partitions follow, which places each key the route constructs in
+    /// its partition; none while an inherited topology is awaited.
+    pub(crate) partitions: Option<ResolvedParametrizerPartitions>,
 }
 
 impl RouteBranchRetention {
@@ -362,6 +358,7 @@ impl RouteBranchRetention {
             parametrizer: parametrizer.clone(),
             ttl: retention.ttl,
             max_branches: retention.max_branches,
+            partitions: relay.parametrization.partitions(),
         }
     }
 }
@@ -414,7 +411,6 @@ pub(crate) struct PlannedEntryRoute {
     pub(crate) parametrization: PlannedRouteParametrization,
     pub(crate) ack_boundary: BranchAckBoundary,
     pub(crate) flush_policy: FlushPolicy,
-    pub(crate) general_error_policy: GeneralErrorPolicy,
 }
 
 /// The relays the routes of one domain revision lower against.
@@ -525,7 +521,6 @@ impl EntrypointRouteContext<'_> {
             parametrization,
             ack_boundary: owner.ack_boundary,
             flush_policy,
-            general_error_policy: owner.general_error_policy.clone(),
         })
     }
 }
@@ -794,7 +789,8 @@ mod tests {
         RouteBranchRetention {
             parametrizer: parametrizer_name_for_relay("by_value"),
             ttl: Duration::from_secs(300),
-            max_branches: nonzero_ext::nonzero!(1024usize),
+            max_branches: nonzero_ext::nonzero!(1024u64),
+            partitions: Some(nervix_models::ResolvedParametrizerPartitions::ONE),
         }
     }
 
@@ -913,7 +909,8 @@ mod tests {
             Some(&RouteBranchRetention {
                 parametrizer: parametrizer_name_for_relay("by_value"),
                 ttl: Duration::from_secs(90),
-                max_branches: nonzero_ext::nonzero!(8usize),
+                max_branches: nonzero_ext::nonzero!(8u64),
+                partitions: Some(nervix_models::ResolvedParametrizerPartitions::ONE),
             })
         );
     }
@@ -1030,6 +1027,7 @@ mod tests {
             mode: nervix_models::AckMode::Attached,
             materialized_state: Vec::new(),
             filter_where: None,
+            error_arms: nervix_models::ErrorArms::NONE,
         }));
 
         let error = planned_entrypoints(models).expect_err("a route is required");

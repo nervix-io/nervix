@@ -56,6 +56,11 @@ configured_client!(Pulsar: unpooled, config CLIENT_CONFIG, CreateClientPulsar =>
 /// The address scheme of a TLS connection to a Pulsar broker.
 const PULSAR_TLS_SCHEME: &str = "pulsar+ssl";
 
+/// The required largest message, in bytes, every connection of a Pulsar client takes from a
+/// broker: a broker announcing a larger maximum message size is refused, and no frame above it and
+/// its frame padding is read.
+pub const PULSAR_MAX_MESSAGE_SIZE_KEY: &str = "max_message_size";
+
 /// The current keys this connector reads, shared by validation, completion and inspection.
 ///
 /// A local topic name is placed in `namespace`, so the namespace is exactly a tenant and a
@@ -68,6 +73,7 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
         &[
             K::required("addr", V::Url(&["pulsar", PULSAR_TLS_SCHEME])),
             K::optional("auth_token", V::String).secret(),
+            K::required(PULSAR_MAX_MESSAGE_SIZE_KEY, V::PositiveInteger),
             K::defaulted("namespace", V::Levels("tenant/namespace"), "public/default"),
             K::optional("tls_allow_insecure_connection", V::Boolean)
                 .only_for_scheme("addr", PULSAR_TLS_SCHEME),
@@ -424,18 +430,27 @@ impl PulsarIngestMode {
     }
 }
 
+/// The frame a Pulsar connection is reading, which every connection of a client bounds the same way:
+/// its consumers' messages, its producers' receipts and its lookups' answers.
+const PULSAR_CONNECTION_RECEIVE_BUFFER: DeclaredBuffer = DeclaredBuffer {
+    holds: "the frame the broker is sending, held whole once its length is read: a message of up \
+            to max_message_size and 10 KiB of room for the frame's command and metadata",
+    bound: BufferBound::Bounded {
+        capacity: BufferCapacity::Setting(PULSAR_MAX_MESSAGE_SIZE_KEY),
+        overflow: BufferOverflow::StopClient,
+    },
+};
+
 /// What the connector of a PULSAR TOPIC ingestor holds and how long it waits.
 const PULSAR_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     // The pulsar driver at the pinned revision: its codec holds a frame whole once it read the
-    // frame's length, the flow-permit window (`batch_size`) lets the broker send that many
-    // messages into unbounded channels ahead of the receiver queue, and the receiver queue
+    // frame's length, and refuses a length above the client's max_message_size and the 10 KiB of
+    // room the Java client also gives a frame's command and metadata, whatever the broker
+    // announced; the flow-permit window (`batch_size`) lets the broker send that many messages
+    // into unbounded channels ahead of the receiver queue, and the receiver queue
     // (`receiver_queue_size`) holds what the host has not read.
     buffers: &[
-        DeclaredBuffer {
-            holds: "the frame the broker is sending, held whole once its length is read; only the \
-                    broker's maxMessageSize bounds it",
-            bound: BufferBound::Unbounded,
-        },
+        PULSAR_CONNECTION_RECEIVE_BUFFER,
         DeclaredBuffer {
             holds: "messages the broker sends each partition consumer under its flow-permit \
                     window, in the driver's channels before the receiver queue; the driver asks \
@@ -472,10 +487,8 @@ const PULSAR_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Driver("one operation timeout per connection or metadata lookup"),
         },
         DeclaredWait {
-            wait: "an idle inherited group with no assigned partition topics",
-            bound: WaitBound::Driver(
-                "the batch timeout or one driver operation timeout; cancellation ends it earlier",
-            ),
+            wait: "the read of an instance dealt no partition topic",
+            bound: WaitBound::HostCancellation,
         },
         DeclaredWait {
             wait: "an acknowledgement under ACK",
@@ -486,8 +499,14 @@ const PULSAR_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Unbounded,
         },
     ],
-    driver_limits: &["Inbound frames have no size limit."],
+    driver_limits: &[PULSAR_ANNOUNCED_LIMIT],
 };
+
+/// What a broker's announcement does to a client whose own maximum message size is smaller.
+const PULSAR_ANNOUNCED_LIMIT: &str =
+    "A broker that announces a larger maximum message size than the client's max_message_size, 5 \
+     MiB when it announces none, is refused whenever a connection opens, and the instance using \
+     the client stops with a client error naming both sizes.";
 
 /// How many messages a PULSAR TOPIC emitter's client queues for its connection, which also bounds
 /// the receipts the emitter holds under NO ACK: one bound sizes both.
@@ -506,6 +525,7 @@ pub const PULSAR_OUTBOUND_CAPACITY: u64 = 100;
 /// What the connector of a PULSAR TOPIC emitter holds and how long it waits.
 const PULSAR_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
+        PULSAR_CONNECTION_RECEIVE_BUFFER,
         DeclaredBuffer {
             holds: "receipts held under NO ACK",
             bound: BufferBound::Bounded {
@@ -551,7 +571,10 @@ const PULSAR_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             ),
         },
     ],
-    driver_limits: &["Messages above the broker's announced maximum are rejected."],
+    driver_limits: &[
+        "Messages above the broker's announced maximum are rejected.",
+        PULSAR_ANNOUNCED_LIMIT,
+    ],
 };
 
 /// The external partition coordinate, filled from the connector's native position.

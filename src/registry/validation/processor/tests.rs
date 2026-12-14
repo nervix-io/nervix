@@ -350,8 +350,7 @@ fn apply_batch_accepts_wasm_output_routes_on_generated_output() {
           TO projected_metrics
             SET value = value,
                 source = source,
-                bucket = lower(bucket)
-          ON GLOBAL ERROR LOG;
+                bucket = lower(bucket);
         "#,
     );
     let path = temp_db_path();
@@ -495,8 +494,7 @@ fn apply_batch_rejects_duplicate_wasm_output_route() {
           MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096
           UNPARAMETRIZED
           TO projected_metrics SET value = value
-          TO projected_metrics SET value = value WHERE value >= 0
-          ON GLOBAL ERROR LOG;
+          TO projected_metrics SET value = value WHERE value >= 0;
         "#,
     );
     let path = temp_db_path();
@@ -545,6 +543,7 @@ fn apply_batch_accepts_unconditional_processor_output_route() {
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             ],
         )
@@ -588,6 +587,7 @@ fn apply_batch_rejects_zero_input_collection_boundaries() {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
         });
 
         let error = registry
@@ -706,6 +706,7 @@ fn apply_batch_rejects_multiple_deduplicator_inputs_with_different_schemas() {
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             ],
         )
@@ -1234,6 +1235,7 @@ fn apply_batch_rejects_output_predicate_missing_from_schema() {
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             ],
         )

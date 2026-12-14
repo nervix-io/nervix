@@ -42,13 +42,16 @@ use rkyv::{Archive, Deserialize, Serialize};
 
 use super::{
     runner::{
-        ClockSkew, HostSupervisor, NetworkParameters, SemanticTrace, SimulatedEntropy,
-        SimulatedUtc, SimulationBounds, SimulationConfig, SimulationError, Topology,
+        HostSupervisor, NetworkParameters, SemanticTrace, SimulatedEntropy, SimulationBounds,
+        SimulationConfig, SimulationError, Topology,
     },
     scenario::{Scenario, ScenarioRun},
+    utc::{ClockSkew, SimulatedUtc},
 };
 
 mod backup;
+#[path = "branch_ownership.rs"]
+mod branch_ownership;
 #[path = "transport/infrastructure.rs"]
 mod infrastructure;
 mod isolation;
@@ -61,6 +64,10 @@ mod capabilities;
 mod connection_replacement;
 #[path = "entity_drop.rs"]
 mod entity_drop;
+#[path = "link_state.rs"]
+mod link_state;
+#[path = "local_credentials.rs"]
+mod local_credentials;
 #[path = "materialized.rs"]
 mod materialized;
 #[path = "node_loss.rs"]

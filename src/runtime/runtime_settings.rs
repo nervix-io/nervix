@@ -145,7 +145,6 @@ impl Default for RuntimeSettings {
 pub(crate) struct RuntimeEnvironment {
     /// The node's bounded execution and transient-memory admission.
     pub(crate) executor: Executor,
-    pub(crate) client_endpoints: super::ClientEndpointSettings,
     pub(crate) outward_tls: nervix_tls::OutwardTlsPolicy,
     /// The node's resolver, which connectors resolve host names through.
     pub(crate) dns: Option<DnsResolver>,
@@ -164,15 +163,20 @@ impl RuntimeEnvironment {
     /// admitted work goes through `executor`. A database a caller adds to it stages up to the
     /// default restore quota, since no volume was measured for it.
     pub(crate) fn transient(executor: Executor) -> Self {
+        // Unit tests may put temporary files on a separate volume. Product construction supplies
+        // its resolved path instead of using this transient fixture.
+        #[cfg(test)]
+        let temp_dir = std::env::temp_dir();
+        #[cfg(not(test))]
+        let temp_dir = PathBuf::from(super::DEFAULT_TEMP_DIR);
         Self {
             executor,
-            client_endpoints: super::ClientEndpointSettings::default(),
             outward_tls: nervix_tls::OutwardTlsPolicy::default(),
             dns: None,
             db: None,
             restore_staging_max_bytes: RestoreStagingMaxBytes::default_value(&()),
             fault_injection: ConfiguredFaultInjection::default(),
-            temp_dir: PathBuf::from(super::DEFAULT_TEMP_DIR),
+            temp_dir,
         }
     }
 }

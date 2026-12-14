@@ -16,7 +16,7 @@
 //! | Thread-blocking synchronization: locks, condition variables, barriers, one-time initialization, channels | `sync::blocking` | `native` |
 //! | Deadlock findings among the thread-blocking locks, and the detector a `deloxide` build installs | [`deadlock`] | Portable findings; the detector is `native` |
 //! | Tasks: spawning, joining, yielding, aborting, tracking, cooperative budgeting, and the mechanism that drains an admitted CPU worker | `task` | `native` |
-//! | Timers and the monotonic clock: sleeps, deadlines, timeouts, intervals and instants | `time` | `native` |
+//! | Timers, monotonic and wall clocks, and time-ordered UUIDs | `time` | `native` |
 //! | Sockets: TCP listeners and streams, UDP and local sockets | `net` | `native` |
 //! | The async runtime, and the attributes and macro that build and drive it | `runtime`, `test`, `main`, `select!` | `native` |
 //! | Streams over channels | `stream` | `native` |
@@ -33,8 +33,9 @@
 //!
 //! Turmoil replaces the network and the clock, not synchronization. A Turmoil build takes the
 //! ordinary primitives, running on the simulated host whose task uses them; its sockets and its
-//! name lookup are Turmoil's, its timers follow the simulated host's clock, and an admitted CPU worker
-//! runs as one task of that host's scheduler, yielding between its bounded job callbacks.
+//! name lookup are Turmoil's, its timers and wall clock follow the simulated host's clock, and an
+//! admitted CPU worker runs as one task of that host's scheduler, yielding between its bounded job
+//! callbacks.
 //!
 //! Deloxide models nothing. A `deloxide` build takes the ordinary primitives except the thread-blocking
 //! locks and their condition variable, which `sync::blocking` selects as adapters over Deloxide's

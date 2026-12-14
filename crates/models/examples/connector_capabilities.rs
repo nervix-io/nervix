@@ -24,7 +24,7 @@ use nervix_models::{
     IngestorReferenceKind, LocatorDeclaration, LocatorName, LostInFlightAction,
     LostInFlightDeclaration, LostInFlightTransports, OmittedDeadline, OptionDeclaration,
     OptionForm, OptionPresence, OptionValue, OtelEmitterEntity, OtelValueField, PollIntakeBatch,
-    RateLimitDeclaration, SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
+    RateLimitDeclaration, RateLimitHandling, SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
 };
 use serde_json::{Value, json};
 use strum::IntoEnumIterator as _;
@@ -193,18 +193,27 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         .map(|field| format!("metadata.{}: {} OPTIONAL", field.name(), field.ty()))
         .collect();
     let options: Vec<_> = declared_options.iter().map(option).collect();
-    let (held, refused): (Vec<_>, Vec<_>) = delivery
-        .iter()
-        .map(|declared| declared.kind)
-        .partition(|mode| rate_limit.holds(*mode));
+    let mut held = Vec::new();
+    let mut throttled = Vec::new();
+    let mut refused = Vec::new();
+    for declared in delivery {
+        match rate_limit.handling(declared.kind) {
+            Some(RateLimitHandling::Hold) => held.push(declared.kind.phrase()),
+            Some(RateLimitHandling::Throttle) => throttled.push(declared.kind.phrase()),
+            None => refused.push(declared.kind.phrase()),
+        }
+    }
     let rate_limit = json!({
         "class": match rate_limit {
-            RateLimitDeclaration::Held | RateLimitDeclaration::HeldIn(_) => "held",
+            RateLimitDeclaration::Held => "held",
+            RateLimitDeclaration::HeldIn(_) => "held_or_throttled",
+            RateLimitDeclaration::Throttled => "throttled",
             RateLimitDeclaration::Unheld => "unheld",
             RateLimitDeclaration::Paced => "paced",
         },
-        "held": held.iter().map(|mode| mode.phrase()).collect::<Vec<_>>(),
-        "refused": refused.iter().map(|mode| mode.phrase()).collect::<Vec<_>>(),
+        "held": held,
+        "throttled": throttled,
+        "refused": refused,
     });
     let mut payload_facts = Vec::new();
     for field in payload.fields() {
@@ -234,7 +243,7 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
     let location = locator_template(&declared_locators);
     let template = format!(
         "CREATE {} INGESTOR <name>\n  FROM {from}{location}{}\n  MODE <mode>\n  ON QUIESCE \
-         <quiesce>{decode}\n  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE\n  ON GENERAL ERROR LOG;",
+         <quiesce>{decode}\n  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE;",
         kind.phrase(),
         option_template(declared_options),
     );
@@ -375,6 +384,9 @@ fn buffer_bound(bound: BufferBound) -> String {
             "when exceeded, fails the read and reconnects on the retry policy"
         }
         BufferOverflow::CloseSession => "when exceeded, closes only that peer's session",
+        BufferOverflow::StopClient => {
+            "when exceeded, stops the instance using the client with a client error"
+        }
     };
     format!("{capacity}; {overflow}")
 }
@@ -399,6 +411,7 @@ fn wait_bound(bound: WaitBound) -> String {
             format!("node setting `--{setting}`; at the bound, {expiry}")
         }
         WaitBound::Driver(default) => format!("driver default, {default}"),
+        WaitBound::HostCancellation => "the host's cancellation of the read".to_owned(),
         WaitBound::Unbounded => "unbounded".to_owned(),
     }
 }
@@ -704,8 +717,7 @@ fn emitter_template(kind: EmitterEntityKind, body: &str) -> String {
     };
     format!(
         "CREATE {} EMITTER <name>\n  FROM <relay>\n  TO {destination}\n    MODE \
-         <mode>{lost_in_flight}{body_clause}\n  <construction>{batch}\n  FLUSH IMMEDIATE\n  ON \
-         GENERAL ERROR LOG;",
+         <mode>{lost_in_flight}{body_clause}\n  <construction>{batch}\n  FLUSH IMMEDIATE;",
         kind.phrase()
     )
 }

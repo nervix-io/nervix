@@ -55,7 +55,7 @@ pub enum RuntimeThreadError {
     StartRuntime,
     #[error("the node CPU capacity cannot be represented on this host")]
     CpuCount,
-    #[error("runtime-worker-threads ({threads}) exceeds the node CPU claim ({cpus})")]
+    #[error("execution-async-worker-threads ({threads}) exceeds the node CPU claim ({cpus})")]
     WorkerCapacity { threads: usize, cpus: usize },
     #[error("the runtime thread capacities do not add up to an addressable total")]
     ThreadTotal,
@@ -63,9 +63,9 @@ pub enum RuntimeThreadError {
     StackTotal,
     #[error("the native runtime cannot represent its derived blocking capacity")]
     BlockingCapacity,
-    #[error("runtime-thread-stack-size ({bytes}) must be positive and addressable")]
+    #[error("execution-thread-stack-bytes ({bytes}) must be positive and addressable")]
     StackSize { bytes: ByteUnit },
-    #[error("runtime-thread-stack-size ({bytes}) exceeds node memory ({memory})")]
+    #[error("execution-thread-stack-bytes ({bytes}) exceeds node memory ({memory})")]
     StackAboveMemory { bytes: ByteUnit, memory: ByteUnit },
 }
 
@@ -97,7 +97,7 @@ impl SettingDefinition for RuntimeWorkerThreads {
     type Value = NonZeroUsize;
     type Context = RuntimeThreadContext;
     type Error = RuntimeThreadError;
-    const NAME: &'static str = "runtime-worker-threads";
+    const NAME: &'static str = "execution-async-worker-threads";
     const DERIVATION: Option<&'static str> =
         Some("the resolved node CPU count, or one when it is unknown");
     fn default_value(context: &Self::Context) -> Self::Value {
@@ -128,7 +128,7 @@ impl SettingDefinition for RuntimeThreadStackSize {
     type Value = ByteUnit;
     type Context = RuntimeThreadContext;
     type Error = RuntimeThreadError;
-    const NAME: &'static str = "runtime-thread-stack-size";
+    const NAME: &'static str = "execution-thread-stack-bytes";
     const DERIVATION: Option<&'static str> = None;
     fn default_value(_: &Self::Context) -> Self::Value {
         ByteUnit::Mebibyte(8)

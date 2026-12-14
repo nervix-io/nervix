@@ -42,7 +42,8 @@ impl SettingDefinition for ShutdownTimeout {
     }
 }
 
-/// How long a listener or background task has to stop cooperatively after shutdown asks it to.
+/// How long a listener or background task has to stop cooperatively after shutdown asks it to, and
+/// how long the process has to exit once its terminal teardown has finished.
 pub struct TaskGracePeriod;
 
 impl SettingDefinition for TaskGracePeriod {
@@ -51,7 +52,7 @@ impl SettingDefinition for TaskGracePeriod {
     type Context = ();
     type Error = Infallible;
 
-    const NAME: &'static str = "task-grace-period";
+    const NAME: &'static str = "shutdown-task-grace-period";
     const DERIVATION: Option<&'static str> = None;
 
     fn default_value(_: &()) -> Duration {
@@ -88,7 +89,8 @@ impl ShutdownSettings {
         *self.shutdown_timeout.value()
     }
 
-    /// The cooperative stop interval each listener or background task is given.
+    /// The cooperative stop interval each listener or background task is given, and the time the
+    /// process has to exit once its terminal teardown has finished.
     pub fn task_grace_period(&self) -> Duration {
         *self.task_grace_period.value()
     }

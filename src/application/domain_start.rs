@@ -367,11 +367,15 @@ impl SessionServiceImpl {
                 Err(error) if error.current_context().waits_for_readiness() => {}
                 Err(error) => return DomainStartError::activation_failure(domain, error),
             }
-            sleep(
-                self.inner
-                    .operational
-                    .control_plane
-                    .transaction_application_retry_interval(),
+            nervix_primitives::expect_lint!(
+                nervix::undeclared_timer,
+                "START re-applies and re-waits for readiness. https://app.clickup.com/t/86bd9gudt",
+                sleep(
+                    self.inner
+                        .operational
+                        .control_plane
+                        .transaction_application_retry_interval(),
+                )
             )
             .await;
         }

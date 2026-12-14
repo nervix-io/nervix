@@ -36,7 +36,7 @@ use nervix_models::{
 use nervix_primitives::{
     collections::DashMap,
     sync::{
-        Arc,
+        Arc, Notify,
         atomic::{AtomicBool, Ordering},
         blocking::RwLock,
         broadcast, mpsc, oneshot, watch,
@@ -80,6 +80,8 @@ mod ingestor_quiesce_hold;
 pub(crate) use ingestor_quiesce_hold::IngestorHoldTurn;
 mod interest_visibility;
 mod licensing;
+mod link_breaks;
+pub use link_breaks::LinkBreakRequest;
 mod listener_accept;
 mod live_targets;
 mod live_view_gap;
@@ -95,10 +97,12 @@ mod orphaned_domain_pause;
 mod ownership_handoff_commit;
 mod ownership_handoff_reads;
 mod ownership_handoff_release;
+mod partition_observation;
 mod pause;
 mod payload_decoding_hold;
 mod processor_branch_restore;
 mod processor_flush;
+mod processor_forward;
 mod relay_memory;
 mod relay_partition_fanout;
 mod relay_slicing;
@@ -109,6 +113,7 @@ mod resource_discovery;
 mod resource_publication;
 #[cfg(test)]
 mod resource_publication_tests;
+mod resource_replication;
 mod resource_upload_reply;
 #[cfg(test)]
 mod resource_upload_reply_tests;
@@ -145,10 +150,11 @@ use cluster_identity::BootstrapProposals;
 use command_pause_point::CommandPausePoint;
 use command_reply::CommandReplyScript;
 pub use command_reply::ForeignExecutionObservation;
+pub use domain_clock::ClockAuthorityProposalProbe;
 use domain_clock::DomainClockProgressPausePoint;
 pub use domain_resume::DomainResumeBoundary;
 use emitter_mode::EmitterFaultMode;
-use entity_drain::ForcedEntityDrainTimeout;
+use entity_drain::EntityDrainFaults;
 pub(crate) use entity_drain::ObservedEntityDrain;
 use entity_swap::{EntitySwapFaultKey, EntitySwapPauses};
 use execution::NodeExecution;
@@ -164,6 +170,7 @@ pub use ownership_handoff_commit::ObservedOwnershipHandoffReconciliations;
 pub use ownership_handoff_release::OwnershipHandoffReleaseEvent;
 use pause::TestPause;
 use payload_decoding_hold::PayloadDecodingHold;
+use processor_forward::{ProcessorForwardFaultKey, ProcessorForwardFaultState};
 use relay_memory::RelayMemoryFill;
 use relocation_commit::RelocationCommitRefusal;
 use resource_publication::ResourcePublicationRefusal;
@@ -255,6 +262,8 @@ struct FaultInjectionState {
     /// One bounded command-reply script per scenario domain, absent from ordinary builds.
     command_reply_scripts: DashMap<DomainName, CommandReplyScript, RandomState>,
     emitter_faults: DashMap<String, EmitterFaultMode, RandomState>,
+    processor_forward_faults:
+        DashMap<ProcessorForwardFaultKey, ProcessorForwardFaultState, RandomState>,
     fake_emitter_topics: DashMap<EmitterName, nervix_connector_fake::ProvisionedTopic, RandomState>,
     /// Construction counts only for emitters explicitly observed by a scenario.
     observed_emitter_opens: DashMap<EmitterName, usize, RandomState>,
@@ -275,6 +284,7 @@ struct FaultInjectionState {
     /// One-shot, node-local refusals of the next subscription interest visibility check a node
     /// answers, each keeping whether it was delivered so a scenario proves the refusal happened.
     refused_interest_visibility: DashMap<ClusterNodeName, InterestVisibilityRefusal, RandomState>,
+    link_breaks: link_breaks::LinkBreaks,
     /// One-shot, node-local refusals of the next subscription a node is asked to open, each removed
     /// when its node delivers it.
     refused_subscription_openings: DashMap<ClusterNodeName, (), RandomState>,
@@ -302,9 +312,7 @@ struct FaultInjectionState {
     /// One-shot, domain-scoped leader refusals of the next transaction model step publication and
     /// of the pause release after it, each keeping how far it was delivered.
     refused_model_publications: DashMap<DomainName, ModelPublicationRefusal, RandomState>,
-    /// Domain-scoped failures met at the entity drain observation boundary, each refusing the drain
-    /// that met it first whenever the execution owning it observes that drain again.
-    forced_entity_drain_timeouts: DashMap<DomainName, ForcedEntityDrainTimeout, RandomState>,
+    entity_drain: EntityDrainFaults,
     /// A stale drain observation on one node omits already buffered relay-owner batches.
     stale_owner_buffer_drain_reports: DashMap<(DomainName, ClusterNodeName), (), RandomState>,
     /// One-shot, domain-scoped timeouts consumed after the durable domain pause engages.
@@ -344,6 +352,18 @@ struct FaultInjectionState {
     materialized_snapshot_fetch_holds: DashMap<ClusterNodeName, Arc<TestPause>, RandomState>,
     /// One-shot installation failures, consumed by the next resource version a node installs.
     failed_resource_installations: DashMap<ClusterNodeName, (), RandomState>,
+    /// A reachable source's fetch is refused until a scenario releases the fault.
+    blocked_resource_fetches: DashMap<ClusterNodeName, (), RandomState>,
+    /// The test-only source visibility gate announces its release to a resource owner.
+    resource_source_discovery_changes: watch::Sender<u64>,
+    /// Testing-only observations of resource owner passes, including idle passes that write no
+    /// status and therefore cannot be counted through the committed resource revision.
+    resource_reconciliation_passes: DashMap<ClusterNodeName, u64, RandomState>,
+    /// Count actual archive fetch attempts so scenarios can distinguish a failed copy's retry
+    /// from unnecessary work on copies that already reached Ready.
+    resource_fetch_attempts: DashMap<ClusterNodeName, u64, RandomState>,
+    /// Failed archive fetches observed by whole-node simulations before repairing a cut source.
+    resource_fetch_failures: DashMap<ClusterNodeName, u64, RandomState>,
     /// Refusals of a node's next uploaded-version publication, each keeping whether a publication
     /// met it and whether the node's reconciliation took the refused upload up.
     refused_resource_publications:
@@ -485,6 +505,8 @@ struct FaultInjectionState {
     /// One-shot, node-scoped refusals of the next domain-clock authority reconciliation the node
     /// proposes as leader, consumed before the proposal reaches Raft.
     domain_clock_authority_proposal_rejections: DashMap<ClusterNodeName, (), RandomState>,
+    clock_authority_proposal_probes:
+        DashMap<ClusterNodeName, Arc<ClockAuthorityProposalProbe>, RandomState>,
     /// A WASM processor branch holds its next guest-state checkpoint at one window, so a scenario
     /// can end the node while the checkpoint is exactly that far.
     wasm_checkpoint_pauses: DashMap<WasmCheckpointPausePoint, Arc<TestPause>, RandomState>,
@@ -549,6 +571,7 @@ pub enum WasmStateResetRequestError {
 
 struct ConsensusProbe {
     observer: nervix_consensus::Observer,
+    proposer: nervix_consensus::Proposer,
 }
 
 #[derive(Debug, Default)]
@@ -653,6 +676,7 @@ impl Default for FaultInjection {
                 orphaned_domain_pauses: orphaned_domain_pause::OrphanedDomainPauses::default(),
                 command_reply_scripts: DashMap::default(),
                 emitter_faults: DashMap::default(),
+                processor_forward_faults: DashMap::default(),
                 fake_emitter_topics: DashMap::default(),
                 observed_emitter_opens: DashMap::default(),
                 failed_ingestors: DashMap::default(),
@@ -662,6 +686,7 @@ impl Default for FaultInjection {
                 refused_runtime_installations: DashMap::default(),
                 background_reconciliation_holds: DashMap::default(),
                 refused_interest_visibility: DashMap::default(),
+                link_breaks: link_breaks::LinkBreaks::default(),
                 refused_subscription_openings: DashMap::default(),
                 withheld_request_progress: DashMap::default(),
                 refused_clock_attachments: DashMap::default(),
@@ -672,7 +697,7 @@ impl Default for FaultInjection {
                 lost_handoff_gate_engagements: DashMap::default(),
                 refused_relocation_commits: DashMap::default(),
                 refused_model_publications: DashMap::default(),
-                forced_entity_drain_timeouts: DashMap::default(),
+                entity_drain: EntityDrainFaults::default(),
                 stale_owner_buffer_drain_reports: DashMap::default(),
                 forced_domain_drain_timeouts: DashMap::default(),
                 entity_swap_replacement_failures: DashMap::default(),
@@ -687,6 +712,11 @@ impl Default for FaultInjection {
                 wasm_state_page_faults: DashMap::default(),
                 materialized_snapshot_fetch_holds: DashMap::default(),
                 failed_resource_installations: DashMap::default(),
+                blocked_resource_fetches: DashMap::default(),
+                resource_source_discovery_changes: watch::channel(0).0,
+                resource_reconciliation_passes: DashMap::default(),
+                resource_fetch_attempts: DashMap::default(),
+                resource_fetch_failures: DashMap::default(),
                 refused_resource_publications: DashMap::default(),
                 lost_resource_upload_replies: DashMap::default(),
                 refused_resource_upload_starts: DashMap::default(),
@@ -740,6 +770,7 @@ impl Default for FaultInjection {
                 forced_recovery_pauses: DashMap::default(),
                 domain_clock_progress_pauses: DashMap::default(),
                 domain_clock_authority_proposal_rejections: DashMap::default(),
+                clock_authority_proposal_probes: DashMap::default(),
                 wasm_checkpoint_pauses: DashMap::default(),
                 domain_clock_initial_elapsed: DashMap::default(),
                 state_replica_polling_paused: AtomicBool::new(false),
@@ -1062,6 +1093,7 @@ impl FaultInjection {
         let mut state = self.inner.consensus_probes.entry(node).or_default();
         state.probe = Some(ConsensusProbe {
             observer: consensus.observer(),
+            proposer: consensus.proposer(),
         });
     }
 
@@ -1099,6 +1131,20 @@ impl FaultInjection {
     pub fn restore_consensus_connectivity(&self, node: &ClusterNodeName) {
         let state = self.inner.consensus_probes.entry(node.clone()).or_default();
         state.test_probe.restore_connectivity();
+    }
+
+    /// The simulated network may cut the exchange after the leader proved the admission read.
+    #[cfg(feature = "turmoil")]
+    pub fn consensus_probe_for_simulation(
+        &self,
+        node: &ClusterNodeName,
+    ) -> nervix_consensus::ConsensusTestProbe {
+        self.inner
+            .consensus_probes
+            .entry(node.clone())
+            .or_default()
+            .test_probe
+            .clone()
     }
 
     /// Makes whichever node proposes `reference`'s next `write` refuse it the way a leader whose
@@ -1142,6 +1188,21 @@ impl FaultInjection {
             .iter()
             .map(|state| state.test_probe.clone())
             .collect()
+    }
+
+    /// What `node`'s log retention has done since the node started: its wakes after the first pass,
+    /// and its measurements of the covered log.
+    pub fn consensus_retention_counts(
+        &self,
+        node: &ClusterNodeName,
+    ) -> nervix_consensus::RetentionCounts {
+        use meticulous::OptionExt as _;
+        let state = self
+            .inner
+            .consensus_probes
+            .get(node)
+            .verified("the harness registered this node before observing its retention");
+        state.test_probe.retention_counts()
     }
 
     pub fn consensus_observer(&self, node: &ClusterNodeName) -> nervix_consensus::Observer {
@@ -1407,13 +1468,6 @@ impl FaultInjection {
         self.inner.delayed_stopped_state_writes.insert(node, delay);
     }
 
-    /// Fails the next resource version `node_id` installs, after the node installed and published
-    /// the version and before the upload is promoted, so a scenario can produce a failed version
-    /// whose archive is present.
-    pub fn fail_next_resource_installation_on(&self, node_id: ClusterNodeName) {
-        self.inner.failed_resource_installations.insert(node_id, ());
-    }
-
     /// Fails the next HTTPS listener configuration `node_id` installs, after it loaded the
     /// certificates and before it replaces the configuration its listener serves.
     pub fn fail_next_https_listener_installation_on(&self, node_id: ClusterNodeName) {
@@ -1516,19 +1570,6 @@ impl FaultInjection {
             pause.release();
         }
         self.inner.command_pauses.clear();
-    }
-
-    pub fn pause_resource_installation_on(&self, node_id: ClusterNodeName) {
-        self.arm_command_pause(CommandPausePoint::ResourceInstallation(node_id));
-    }
-
-    pub async fn wait_for_resource_installation_pause(&self, node_id: &ClusterNodeName) {
-        self.wait_for_command_pause(&CommandPausePoint::ResourceInstallation(node_id.clone()))
-            .await;
-    }
-
-    pub fn release_resource_installation_pause(&self, node_id: &ClusterNodeName) {
-        self.release_command_pause(&CommandPausePoint::ResourceInstallation(node_id.clone()));
     }
 
     /// Holds the next restore on `node_id` just before it applies `step`, once.
@@ -2254,17 +2295,6 @@ impl FaultInjection {
             .is_some()
     }
 
-    /// Consumes an armed installation failure for `node_id` at its next installation.
-    pub(crate) fn take_armed_resource_installation_failure(
-        &self,
-        node_id: &ClusterNodeName,
-    ) -> bool {
-        self.inner
-            .failed_resource_installations
-            .remove(node_id)
-            .is_some()
-    }
-
     /// Consumes an armed listener failure for `node_id` at its next HTTPS listener installation.
     pub(crate) fn take_armed_https_listener_installation_failure(
         &self,
@@ -2370,11 +2400,6 @@ impl FaultInjection {
 
     pub(crate) async fn pause_relocation_publication_if_armed(&self, domain: &DomainName) {
         self.pause_command_if_armed(CommandPausePoint::RelocationPublication(domain.clone()))
-            .await;
-    }
-
-    pub(crate) async fn pause_resource_installation_if_armed(&self, node_id: &ClusterNodeName) {
-        self.pause_command_if_armed(CommandPausePoint::ResourceInstallation(node_id.clone()))
             .await;
     }
 
@@ -2671,7 +2696,12 @@ impl FaultInjection {
             .get(&key)
             .map(|delay| *delay.value());
         if let Some(delay) = delay {
-            nervix_primitives::time::sleep(delay).await;
+            nervix_primitives::declare_timer!(
+                pacing,
+                "Makes the injected delay last for the duration supplied by the test",
+                nervix_primitives::time::sleep(delay)
+            )
+            .await;
         }
         let Some(pause) = self
             .inner

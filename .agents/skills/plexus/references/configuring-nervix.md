@@ -28,7 +28,8 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Domain timing and lifecycle | `Domains And Time` |
 | Detected or overridden node CPU/memory, committed capability rolls, negotiated peer receive bounds and proportional placement | `Node Settings` → `Committed Node Capabilities`, then `Placement` → `Capacity At The Load Tier` |
 | Detected node properties (architecture, CPU model, GPUs, ONNX Runtime and its CUDA provider), the FIPS image's model library policy, operator tags from `--node-tags`, and the node record `DESCRIBE CLUSTER` prints | `Node Settings` → `The Node Record` |
-| Executor CPU semaphore permits, memory ceilings, runtime threads, client node credit and pressure thresholds | `Node Settings` → `Execution Capabilities`, then `Capacity Planning` |
+| Executor CPU semaphore permits, memory ceilings, runtime threads and pressure thresholds | `Node Settings` → `Execution Capabilities`, then `Capacity Planning` |
+| Native client-session gRPC server addresses, TLS files and connection limits | `Client Session Protocol` → `Transports, Endpoints, And Authentication`, then `Node Settings` → `Listener Bounds` |
 | Administrative durability, storage errors, and recovery of uncertain commits | `Control Plane` → `Durability and recovery` |
 | Internal/wire schemas, schema evolution, codecs, JAQ, Protobuf, and type mapping | `Schemas And Codecs` and `Control Plane` |
 | Expressions, operators, casts, built-in functions, window aggregates, and approximate sketches | `Expression Functions` |
@@ -232,20 +233,22 @@ declared reference kind and body; inspection and addressing use the Model kind a
 
 Client CONFIG keys follow the generated schema: lowercase, case-sensitive, present once, required keys supplied and TLS identity files paired. Only declared driver namespaces accept extra property names. Treat SHOW CREATE as a confidential inspection projection, and backups as complete secret-bearing configuration. Offline CREATE checks need no broker; runtime initialization still owns remote checks.
 
-For `ZEROMQ CLIENT`, use a `tcp://host:port` or `ipc://path` address. Set `'bind' = 'true'`
-on a socket that listens for peers and `'bind' = 'false'` on a socket that connects; omission
-also selects connect. The Boolean accepts those two values ignoring letter case. Every ZeroMQ
+For `ZEROMQ CLIENT`, use a `tcp://host:port` or `ipc://path` address. Set `'bind' = 'true'` on a
+socket that listens for peers and `'bind' = 'false'` on a socket that connects; omission also
+selects connect. The Boolean accepts those two values ignoring letter case. A listening client must
+set `max_connections`, without a default: its socket holds at most that many peer connections and
+closes one more at once, before its handshake. A connecting client refuses the key. Every ZeroMQ
 client must set `max_message_size`, in bytes and without a default: a peer announcing a larger
 message, or a larger handshake frame, loses its connection before anything is reserved for it. So
-does a peer that sends a command after its handshake, such as a heartbeat or a second `READY`, or
-a command the socket cannot parse; the socket keeps serving its other peers. `ZEROMQ PULL`
-and `ZEROMQ PUSH` both use `MODE NO ACK`; only the first received frame is ingested, with no
-transport headers or peer metadata. Messages with no frames are skipped, while additional frames
-are discarded. A PUSH publish sends one payload frame and has no receiver delivery receipt. For
-TCP hostnames, the ZeroMQ driver uses the system resolver instead of the node resolver. Prefer a
-bound PULL ingestor with connecting PUSH peers when a peer can restart: a connecting PULL socket
-does not detect or recover a lost peer. Read the ZeroMQ sections of Ingestors and Emitters for the
-current connection, retry and deadline limits.
+does a peer that sends a command after its handshake, such as a heartbeat or a second `READY`, or a
+command the socket cannot parse; the socket keeps serving its other peers. `ZEROMQ PULL` and
+`ZEROMQ PUSH` both use `MODE NO ACK`; only the first received frame is ingested, with no transport
+headers or peer metadata. Messages with no frames are skipped, while additional frames are
+discarded. A PUSH publish sends one payload frame and has no receiver delivery receipt. For TCP
+hostnames, the ZeroMQ driver uses the system resolver instead of the node resolver. Prefer a bound
+PULL ingestor with connecting PUSH peers when a peer can restart: a connecting PULL socket does not
+detect or recover a lost peer. Read the ZeroMQ sections of Ingestors and Emitters for the current
+connection, retry and deadline limits.
 
 - Check [ingestor instancing](../../../../docs/src/ingestors.md#instancing) before adding placement
   rules. Validate connector capability, count addressability, the routes' partition structure and
@@ -265,7 +268,7 @@ current connection, retry and deadline limits.
   TLS trust roots, handshake capacity, message/frame limits, inbound idle bounds, recovery and graceful close,
   read `Ingestors` → `WEBSOCKETS CONNECTION` in the selected documentation index.
   A successful upgrade does not establish data delivery or reset repeated-failure backoff.
-  Committed `http-header-fields` and `http-header-bytes` caps govern literal upgrade headers,
+  Committed `connector-http-request-max-header-fields` and `connector-http-request-max-header-bytes` caps govern literal upgrade headers,
   including the canonical subprotocol offer, at admission and during parameter changes.
   Check the effective idle bound together with the ping cadence and the peer's inbound activity.
   `DESCRIBE INGESTOR` shows a `401` or `403` to the upgrade, a failure of TLS and a Close with `1008`
@@ -315,7 +318,10 @@ current connection, retry and deadline limits.
   additional fixed dispatch slot. `ALTER PARAMETRIZER <parametrizer> SET PARTITIONS <n>` changes the count on a
   running domain and moves each key's state to its new partition; confirm with `DESCRIBE PARAMETRIZER`
   that no previous count is still moving before changing it again; read `Streams And State` →
-  `Changing the partition count`.
+  `Changing the partition count`. `MAX BRANCHES` is the parametrizer's total, which its partitions
+  share, so it must be at least the partition count; `ALTER PARAMETRIZER <parametrizer> SET MAX
+  BRANCHES <n>` changes it, and `DESCRIBE PARAMETRIZER` shows each partition's share; read `Streams
+  And State` → `The Branch Maximum`.
   For automatic or grouped external partition inheritance, source agreement and Kafka/Pulsar
   reader placement, read `Inherited Partitions` before choosing a declaration. Do not invent a
   count while discovery is pending or choose an external partition with a branch key expression.
@@ -338,7 +344,8 @@ current connection, retry and deadline limits.
 - For Pulsar receipt deadlines and the final wait after `NO ACK` acceptance, read
   [Emitters → Pulsar](../../../../docs/src/emitters.md#pulsar) and
   [Finishing an emitter](../../../../docs/src/connector-contract.md#finishing-an-emitter).
-- For RabbitMQ consumer modes, per-instance prefetch, settlement, metadata and sorted headers, read
+- For RabbitMQ consumer modes, per-instance prefetch, the `NO ACK` window the client's `INGESTOR`
+  block sets with `no_ack_buffer_messages`, settlement, metadata and sorted headers, read
   [Ingestors → RabbitMQ](../../../../docs/src/ingestors.md#rabbitmq). For queue/default-exchange
   shorthand, named-exchange routing, `MANDATORY`, persistence, timestamp and typed properties, read
   [Emitters → RabbitMQ](../../../../docs/src/emitters.md#rabbitmq). Keep consumer acknowledgements,
@@ -579,9 +586,9 @@ current connection, retry and deadline limits.
   MQTT wildcards only in an ingestor's `TOPIC`, as whole levels with `#` last and never a leading
   `$share` level, which Nervix forms itself; an emitter's `TOPIC` is one literal topic. Check both
   against the MQTT sections of `Ingestors` and `Emitters`.
-- Redis Pub/Sub separates message read-ahead from the byte-bound quiesce buffer. Check the client
-  required capacity and idle-probe keys against `Ingestors` → `Redis Pub/Sub`; retain the ingestor's explicit
-  `BUFFER` or `DROP` policy in generated Plexus.
+- A Redis Pub/Sub ingestor reads one message at a time, only while the host reads, and its client
+  requires `max_message_size` and `idle_timeout_ms`. Check both keys against `Ingestors` →
+  `Redis Pub/Sub`; retain the ingestor's explicit `BUFFER` or `DROP` policy in generated Plexus.
 - Redis Pub/Sub uses `NO ACK` in both directions. Treat `CHANNEL` as a literal, case-preserving
   name. An ingestor writes exactly one of `CHANNEL` and `PATTERN`; use `PATTERN` only for a Redis
   glob over channel names, and read `metadata.channel` and `metadata.pattern` to tell deliveries
@@ -822,7 +829,7 @@ Choose checks relevant to the configured graph:
   `DESCRIBE EMITTER` inspect runtime state and edge metrics. `SHOW INGESTORS;` lists every ingestor
   with the connector and entity it reads (`from=<CONNECTOR> <ENTITY>`), its owner and state, and a
   client ingestor's admission, producers, outstanding batches and bytes, and admitted batches. A
-  client emitter's description also counts active consumers, forwarded credit and retained output,
+  client emitter's description also counts active and forwarded consumers and retained output,
   incomplete application batches, retries, ACKs and rejections.
 - Read `Ingestors` and `Emitters` for the `SHOW INGESTORS`, `SHOW EMITTERS` and `DESCRIBE`
   inspection contracts, including effective options versus canonical `SHOW CREATE` configuration.
@@ -930,6 +937,9 @@ Choose checks relevant to the configured graph:
   `does not exist` refusal means the cluster has no such domain, not that the node restarted.
 - `nervix-cli --domain <domain> domain-clock` follows that clock from a shell until Ctrl-C, or until
   the server ends the attachment, printing the attach reply, state changes, and tick lines.
+- When a clock loses its owner, first check cluster leadership and the domain's status. A refused
+  clock move waits for the event that lets the leader try again. See
+  [Domain Clock](../../../../docs/src/domain-clock.md) for authority recovery and progress delivery.
 - A host using the shared C binding executes attach and detach through `nx_session_execute`, reads
   the clock the attach reported, generation and paced mapping included, with
   `nx_session_domain_clock` before it uses a tick, and reads later states and ticks with
@@ -971,4 +981,4 @@ Runtime events and report-bearing log fields show the owning operation followed 
 chain. Read the deepest cause together with the node or clock context when diagnosing cadence,
 partition inspection, relay delivery, checkpoint, or error-route failures. A failed error-route
 dispatch includes the same report chain in its runtime event and negative acknowledgement;
-the configured error policy and retry classification still determine recovery.
+the configured error arms and retry classification still determine recovery.

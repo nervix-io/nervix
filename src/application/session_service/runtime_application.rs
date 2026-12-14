@@ -56,7 +56,11 @@ impl ApplicationBound {
         match self {
             Self::ClusterBudget => std::future::pending().await,
             Self::Deadline(deadline) => {
-                let timer = nervix_primitives::time::sleep_until(deadline);
+                let timer = nervix_primitives::declare_timer!(
+                    deadline,
+                    "Bounds the wait by the operation's deadline",
+                    nervix_primitives::time::sleep_until(deadline)
+                );
                 tokio::pin!(timer);
                 std::future::poll_fn(|context| {
                     // The timer rounds up to a millisecond tick. A ready installation must not
@@ -338,7 +342,12 @@ impl SessionServiceImpl {
             .await;
         let Some(state) = inner
             .runtime_admission
-            .runtime_state(consensus, &inner.drain_support_shutdown)
+            .runtime_state(
+                consensus,
+                &inner.cluster,
+                &inner.interconnect,
+                &inner.drain_support_shutdown,
+            )
             .await
         else {
             return Ok(Installation::ShuttingDown);
@@ -464,6 +473,10 @@ impl SessionServiceImpl {
             .change_context(crate::runtime::RuntimeError::StartIngestors {
                 revision: state.revision,
             })?;
+        inner
+            .runtime
+            .retire_previous_parametrizer_partitions(None)
+            .await;
         debug!(
             %local_node_id,
             revision = state.revision,

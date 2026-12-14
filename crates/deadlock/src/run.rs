@@ -316,7 +316,11 @@ impl RecordingDeadline {
         let worker = thread::Builder::new()
             .name(RECORDING_DEADLINE_THREAD.into())
             .spawn(move || {
-                match cancellation.recv_timeout(RECORDING_BUDGET) {
+                match nervix_primitives::declare_timer!(
+                    deadline,
+                    "Ends the diagnostic process if recording a finding outlives its budget",
+                    cancellation.recv_timeout(RECORDING_BUDGET)
+                ) {
                     Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         // The recorder may be blocked writing this very descriptor. The deadline

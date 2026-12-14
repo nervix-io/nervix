@@ -50,8 +50,7 @@ Feature: IP address, network and URL functions
         TO raw_endpoints
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION inspect_endpoints
         FROM raw_endpoints
         UNPARAMETRIZED
@@ -140,8 +139,7 @@ Feature: IP address, network and URL functions
         TO raw_clients
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION select_internal_clients
         FROM raw_clients
         UNPARAMETRIZED
@@ -222,8 +220,7 @@ Feature: IP address, network and URL functions
         TO raw_probes
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION probe_networks
         FROM raw_probes
         UNPARAMETRIZED
@@ -319,8 +316,7 @@ Feature: IP address, network and URL functions
         TO secret_visits
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION summarize_visits
         FROM secret_visits
         UNPARAMETRIZED

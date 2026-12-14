@@ -209,7 +209,9 @@ ownership move in the report: a move of one partition of a partitioned relay nam
 rendered as `unit=partition:<p>` after its node, while a node with one unit names no unit. The
 transaction report folds those identities to their logical node when attributing ownership and its
 affected subgraph, so moving one partition gates its relay. A schedule rebuild can raise a narrower
-model change to `DOMAIN_PAUSE`. `ALTER PARAMETRIZER ... SET PARTITIONS` is a `ParametrizerPartitions` change,
+model change to `DOMAIN_PAUSE`. `ALTER PARAMETRIZER ... SET MAX BRANCHES` is a `ParametrizerLifecycle`
+change, as a changed `TTL` is, and pauses the domain while its execution is rebuilt around the new
+shares. `ALTER PARAMETRIZER ... SET PARTITIONS` is a `ParametrizerPartitions` change,
 which pauses only the entities its parametrizer reaches: the schedule's next partition epoch
 replaces the parametrizer's relays, the processors and generators it divides into partitions and
 every producer into and consumer of those relays in an `ENTITY_PAUSE` swap, and a stopped domain
@@ -360,10 +362,10 @@ engagement reply timeout, or a request whose interconnect stream broke, waits on
 receiver-owned identity, adds no pause attempt and extends no lease. Preparation retains its original deadline, and cleanup releases every attempted
 participant.
 
-Entity-gate and domain-drain polling use the operation's captured committed cluster parameters.
-Changing a polling interval does not alter its scope, begin another attempt, release a held gate
-or renew a lease. Participant RPC attempts use their remaining operation budget and the derived
-transport deadline; local retry cadence and recovery concurrency remain node capabilities.
+Entity-gate drain replies follow work leaving the held nodes. Domain-drain polling uses the
+operation's captured committed cluster parameters. Participant exchanges use their remaining
+operation budget and the applicable transport deadline. Local retry cadence and recovery
+concurrency remain node capabilities.
 [Node Settings](node-settings.md#control-plane-and-session-capabilities) owns these values and
 their change procedures.
 

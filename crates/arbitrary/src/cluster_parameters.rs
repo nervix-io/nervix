@@ -14,9 +14,9 @@ use super::{Arbitrary, Entropy};
 
 impl Arbitrary<'_> {
     pub fn password_credential(&mut self) -> nervix_models::PasswordCredential {
-        let iterations = self
-            .entropy
-            .boundary_biased(1..=nervix_models::PasswordIterations::MAXIMUM);
+        let iterations = self.entropy.boundary_biased(
+            nervix_models::PasswordIterations::MINIMUM..=nervix_models::PasswordIterations::MAXIMUM,
+        );
         let salt = std::array::from_fn(|_| self.entropy.byte());
         let digest = std::array::from_fn(|_| self.entropy.byte());
         nervix_models::PasswordCredential::from_parts(iterations, salt, digest)
@@ -56,7 +56,6 @@ impl Arbitrary<'_> {
         ClusterParameterValues::resolve(ClusterParameterSeedValues {
             forced_recovery_budget: Some(parameter_duration(entropy)),
             ownership_handoff_poll_interval: Some(parameter_duration(entropy)),
-            entity_gate_poll_interval: Some(parameter_duration(entropy)),
             domain_drain_poll_interval: Some(parameter_duration(entropy)),
             runtime_readiness_propagation_bound: Some(parameter_duration(entropy)),
             licensing_request_timeout: Some(parameter_duration(entropy)),
@@ -65,9 +64,10 @@ impl Arbitrary<'_> {
             remote_ack_alive_interval: Some(ack_unit * 1),
             remote_ack_sweep_interval: Some(ack_unit * 1),
             remote_relay_total_timeout: Some(ack_unit * 50),
-            password_iterations: Some(
-                entropy.boundary_biased(1..=nervix_models::PasswordIterations::MAXIMUM),
-            ),
+            password_iterations: Some(entropy.boundary_biased(
+                nervix_models::PasswordIterations::MINIMUM
+                    ..=nervix_models::PasswordIterations::MAXIMUM,
+            )),
             node_unavailability_timeout: Some(parameter_duration(entropy)),
             domain_drain_timeout: Some(parameter_duration(entropy)),
             entity_gate_deadline: Some(parameter_duration(entropy)),

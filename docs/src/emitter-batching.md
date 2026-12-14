@@ -34,7 +34,7 @@ candidate. An empty selection emits nothing. A single member keeps its format's 
 array brackets for `WIRE JSON` or the value alone for `JAQ JSON`. A smaller byte limit can produce
 fewer members than `MAX MESSAGES` allows.
 
-`MAX MESSAGES` is positive and no greater than the committed `MAX_BATCH_MESSAGES` cap, whose default
+`MAX MESSAGES` is positive and no greater than the committed `EMITTER_BATCH_MAX_MESSAGES` cap, whose default
 is 65,536. `MAX SIZE` is a positive whole-byte quantity. Both are required when a batching clause
 is present. Neither derives from the other's value or from an Arrow-memory threshold. The
 vocabulary's entity declaration decides whether the clause is required, optional or unavailable;
@@ -161,8 +161,7 @@ CREATE KAFKA TOPIC EMITTER batched_notifications
     ENCODE USING notification_batch
   INHERIT ALL
   BATCH MAX MESSAGES 500 MAX SIZE 1MiB
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 This configuration can have up to 100 payloads awaiting broker confirmation. Each payload contains

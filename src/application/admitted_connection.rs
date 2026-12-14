@@ -69,7 +69,11 @@ impl AdmittingListener {
         let timeout = self.listener.settings().tls_timeout();
         let (stream, _) = self.listener.accept().await;
         let mut connection = AdmittedConnection::new(stream, &self.cut);
-        connection.setup = Some(Box::pin(nervix_primitives::time::sleep(timeout)));
+        connection.setup = Some(Box::pin(nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::sleep(timeout)
+        )));
         Some((Ok(connection), self))
     }
 }

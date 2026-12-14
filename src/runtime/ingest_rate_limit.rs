@@ -5,8 +5,8 @@
 //! - **Owns.** The compiled form of an ingestor's rate-limit plan; one execution unit's allowance;
 //!   the read budget an on-demand source is asked for; what each payload costs in each clause,
 //!   measured once per read before its codec decodes it; admission; and the rejection of a payload
-//!   no allowance can ever admit or whose measure fails, reported under the ingestor's
-//!   `ON GENERAL ERROR` policy and counted.
+//!   no allowance can ever admit, whose measure fails, or whose push-style source exceeds the
+//!   allowance, offered to the ingestor's own error arms and counted.
 //! - **Depends on.** The typed rate-limit plan, the allowance engine, compiled measure programs,
 //!   the ingest metadata projection, and the node's executor, metrics and runtime events.
 //! - **Must not know.** A connector driver, the codec, how a payload's position is settled, or how
@@ -29,13 +29,16 @@ use std::{
 use arrow_array::RecordBatchOptions;
 use error_stack::ResultExt as _;
 use nervix_connector::{IngestMetadataRow, IngestorReadBudget};
-use nervix_models::IngestorPayloadField;
+use nervix_models::{DurationValue, IngestorPayloadField, RateLimitHandling};
+use nervix_primitives::time::uuid_v7;
 use nervix_rate_limit::{Admission, Charge, Clause, Limiter, Quota, UnitCapacity};
 use uuid::Uuid;
 
 use super::{
     filter_map::{FilterMapBatchInputs, execute_filter_map_program_on_batch},
-    message_error_decode::TransportPosition,
+    message_error_decode::{
+        RefusalContext, TransportPosition, offer_refused_payload, refused_payload_bytes,
+    },
     *,
 };
 use crate::{metrics::IngestorRateLimitCounters, registry::RateLimitCharge};
@@ -44,6 +47,7 @@ use crate::{metrics::IngestorRateLimitCounters, registry::RateLimitCharge};
 /// ingestor on this node shares.
 #[derive(Debug)]
 pub(crate) struct BoundRateLimit {
+    handling: RateLimitHandling,
     clauses: Vec<BoundClause>,
     /// The position of every clause, which a read's hold asks about: no payload is admitted while
     /// one of them has no room for a single unit.
@@ -76,6 +80,7 @@ impl BoundRateLimit {
     /// projection the measures read, built where any clause runs one.
     pub(super) fn bind<E>(
         clauses: &[crate::registry::RateLimitClausePlan],
+        handling: RateLimitHandling,
         measured: Option<Arc<IngestMetadataProjection>>,
         mut compile: impl FnMut(
             &crate::registry::LoweredMeasure,
@@ -100,6 +105,7 @@ impl BoundRateLimit {
             });
         }
         Ok(Self {
+            handling,
             clauses: bound,
             every,
             counting,
@@ -113,10 +119,12 @@ pub(super) struct RateLimitReporting {
     pub(super) runtime: Runtime,
     pub(super) domain: DomainName,
     pub(super) ingestor: IngestorName,
-    pub(super) policy: GeneralErrorPolicy,
+    /// The routing publication of the domain execution the ingestor belongs to, whose ingestor's
+    /// own error arms handle and count each rejection.
+    pub(super) routing: SharedDomainRouting,
+    /// The metadata the ingestor's programs and arms read of each payload.
+    pub(super) metadata: Arc<IngestMetadataProjection>,
     pub(super) counters: IngestorRateLimitCounters,
-    /// The ingestor's error counters, which count every rejection by its class.
-    pub(super) errors: NodeMessageErrors,
 }
 
 /// One execution unit's allowance, owned by the one task that admits the unit's payloads.
@@ -131,7 +139,11 @@ pub(super) struct UnitAllowance {
 pub(super) enum AllowanceDecision {
     Admitted,
     /// No room before this instant: the caller waits on the boundary's timer and asks again.
-    WaitUntil(Instant),
+    WaitUntil {
+        clause: usize,
+        until: Instant,
+        retry_after: Duration,
+    },
     /// The payload costs more than the clause at this position, from 1, can ever hold.
     AboveBurst {
         clause: usize,
@@ -175,6 +187,35 @@ impl UnitAllowance {
             bound,
             reporting,
         }
+    }
+
+    pub(super) fn handling(&self) -> RateLimitHandling {
+        self.bound.handling
+    }
+
+    /// The error of a payload a push-style source already sent when this allowance had no room.
+    pub(super) fn throttled(
+        &self,
+        clause: usize,
+        retry_after: Duration,
+        metadata: &IngestMetadataRow<'_>,
+        occurred_at: Timestamp,
+    ) -> RateLimitRejection {
+        let nanoseconds = i64::try_from(retry_after.as_nanos()).verified(
+            "a quota bounds the complete burst horizon below 2^63 nanoseconds, and the remaining \
+             wait is no longer than that horizon",
+        );
+        let clause = clause
+            .checked_add(1)
+            .verified("a body's clauses are far fewer than usize::MAX");
+        RateLimitRejection::new(
+            clause,
+            RateLimitRejectionCause::Throttled {
+                retry_after: DurationValue::from_nanoseconds(nanoseconds),
+            },
+            metadata,
+            occurred_at,
+        )
     }
 
     /// How many messages the next read may take: the `window` its delivery mode leaves room for,
@@ -423,13 +464,23 @@ impl UnitAllowance {
         &mut self,
         charges: &[Charge],
     ) -> Result<AllowanceDecision, Report<AllowanceError>> {
+        let now = Instant::now();
         match self
             .limiter
-            .admit(charges)
+            .admit_at(charges, now)
             .change_context(AllowanceError::Admission)?
         {
             Admission::Admitted => Ok(AllowanceDecision::Admitted),
-            Admission::WaitUntil(until) => Ok(AllowanceDecision::WaitUntil(until)),
+            Admission::WaitUntil { clause, until } => {
+                let retry_after = until.checked_duration_since(now).verified(
+                    "an exhausted allowance returns an instant after this admission attempt",
+                );
+                Ok(AllowanceDecision::WaitUntil {
+                    clause,
+                    until,
+                    retry_after,
+                })
+            }
             Admission::NeverAdmissible {
                 clause,
                 cost,
@@ -460,59 +511,49 @@ impl UnitAllowance {
             .inc_by(held.as_secs_f64());
     }
 
-    /// Consumes the payload `rejection` stands for: reports it under the ingestor's general error
-    /// policy and counts it.
-    pub(super) fn reject(&self, rejection: &RateLimitRejection) {
+    /// Whether a payload this unit rejects keeps its bytes for its ingestor's own arms.
+    pub(super) fn refused_bytes(&self) -> RefusedPayloadBytes {
+        refused_payload_bytes(
+            &self.reporting.routing,
+            &NodeRef::new(ModelKind::Ingestor, self.reporting.ingestor.clone()),
+        )
+    }
+
+    /// Consumes the payload `rejection` stands for: counts it and offers its error to the
+    /// ingestor's own arms. Whatever the arms do, the payload is consumed, because presenting it
+    /// again would meet the same refusal; `refused.acks` resolves once what they send of it is
+    /// accepted.
+    pub(super) async fn reject(&self, rejection: &RateLimitRejection, refused: RefusedPayload<'_>) {
         match rejection.cause {
             RateLimitRejectionCause::AboveBurst { .. } => self.reporting.counters.rejected.inc(),
             RateLimitRejectionCause::MeasureFailed { .. } => {
                 self.reporting.counters.program_rejections.inc();
             }
+            RateLimitRejectionCause::Throttled { .. } => {
+                self.reporting.counters.throttled.inc();
+            }
         }
-        self.reporting
-            .errors
-            .count(rejection.class(), RateLimitRejection::OPERATION);
         let RateLimitReporting {
             runtime,
             domain,
             ingestor,
-            policy,
+            routing,
+            metadata,
             ..
         } = &self.reporting;
-        match policy {
-            GeneralErrorPolicy::Ignore => {
-                debug!(
-                    domain = domain.as_str(),
-                    ingestor = ingestor.as_str(),
-                    error_reference = %rejection.reference,
-                    "consumed a payload its RATE LIMIT rejected under an IGNORE general error policy"
-                );
-            }
-            GeneralErrorPolicy::Log => {
-                runtime.inner.events.report_node_error(
-                    format!(
-                        "ingestor '{}' general error in domain '{}': rate limit rejection \
-                         {rejection}",
-                        ingestor.as_str(),
-                        domain.as_str(),
-                    ),
-                    ReportedError {
-                        class: rejection.class(),
-                        node: NodeRef::new(ModelKind::Ingestor, ingestor.clone()),
-                    },
-                );
-                warn!(
-                    domain = domain.as_str(),
-                    node_kind = ModelKind::Ingestor.as_str(),
-                    node = ingestor.as_str(),
-                    error_reference = %rejection.reference,
-                    error_class = rejection.class().as_str(),
-                    error_operation = RateLimitRejection::OPERATION.as_ref(),
-                    rejection = %rejection,
-                    "runtime node consumed a payload its RATE LIMIT rejected"
-                );
-            }
-        }
+        let node = NodeRef::new(ModelKind::Ingestor, ingestor.clone());
+        offer_refused_payload(
+            runtime,
+            RefusalContext {
+                routing,
+                domain,
+                node: &node,
+                metadata,
+            },
+            refused,
+            rejection.raised(),
+        )
+        .await;
     }
 }
 
@@ -523,8 +564,8 @@ impl UnitAllowance {
     nervix_lint,
     nervix::error_boundary(
         outcome,
-        reason = "a payload its allowance can never admit, or whose measure fails, is a record \
-                  outcome the ingestor consumes"
+        reason = "a payload its allowance cannot admit, or whose measure fails, is an outcome the \
+                  ingestor consumes"
     )
 )]
 pub(crate) enum RateLimitRejectionCause {
@@ -534,6 +575,9 @@ pub(crate) enum RateLimitRejectionCause {
     /// The clause's measure failed on the payload; `reason` names the failure and no value.
     #[error("the measure failed: {reason}")]
     MeasureFailed { reason: String },
+    /// No clause could admit this payload now; the engine computed when all can admit it.
+    #[error("the allowance has no room for this payload for {retry_after}")]
+    Throttled { retry_after: DurationValue },
 }
 
 /// A payload its ingestor's `RATE LIMIT` rejected, as the message error that remains of it once
@@ -560,6 +604,38 @@ impl RateLimitRejection {
         match self.cause {
             RateLimitRejectionCause::AboveBurst { .. } => MessageErrorClass::LIMIT,
             RateLimitRejectionCause::MeasureFailed { .. } => MessageErrorClass::EVALUATION,
+            RateLimitRejectionCause::Throttled { .. } => MessageErrorClass::THROTTLED,
+        }
+    }
+
+    /// The message error the rejection raises on its ingestor.
+    pub(super) fn raised(&self) -> RaisedMessageError {
+        let retry_after = match self.cause {
+            RateLimitRejectionCause::Throttled { retry_after } => Some(retry_after),
+            RateLimitRejectionCause::AboveBurst { .. }
+            | RateLimitRejectionCause::MeasureFailed { .. } => None,
+        };
+        let operation_index = match self.cause {
+            RateLimitRejectionCause::Throttled { .. } => u32::try_from(self.clause).ok(),
+            RateLimitRejectionCause::AboveBurst { .. }
+            | RateLimitRejectionCause::MeasureFailed { .. } => None,
+        };
+        let message = match (&self.cause, operation_index) {
+            (RateLimitRejectionCause::Throttled { .. }, Some(_)) => {
+                "rate limit rejection: allowance has no room".to_owned()
+            }
+            _ => format!("rate limit rejection {self}"),
+        };
+        RaisedMessageError {
+            reference: self.reference,
+            class: self.class(),
+            message,
+            operation: Self::OPERATION,
+            operation_index,
+            fields: SortedSet::new(),
+            occurred_at: self.occurred_at,
+            external_code: None,
+            retry_after: retry_after.map(Box::new),
         }
     }
 
@@ -572,7 +648,7 @@ impl RateLimitRejection {
         occurred_at: Timestamp,
     ) -> Self {
         Self {
-            reference: Uuid::now_v7(),
+            reference: uuid_v7(),
             clause,
             cause,
             position: metadata.position.map(TransportPosition::retain),
@@ -598,6 +674,11 @@ impl fmt::Display for RateLimitRejection {
             RateLimitRejectionCause::MeasureFailed { .. } => write!(
                 formatter,
                 "the measure of RATE LIMIT clause {} failed for the payload",
+                self.clause
+            )?,
+            RateLimitRejectionCause::Throttled { retry_after } => write!(
+                formatter,
+                "RATE LIMIT clause {} has no room for this payload for {retry_after}",
                 self.clause
             )?,
         }

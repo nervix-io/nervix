@@ -36,8 +36,7 @@ Feature: Client ingestors
           INHERIT region, order_id, card
           SET amount_cents = input.amount * 100
           PARAMETRIZED BY by_region SET region = message.region
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR dedupe_orders
         FROM orders_by_region
         DEDUPLICATE ON input.order_id
@@ -61,8 +60,7 @@ Feature: Client ingestors
           ENCODE USING order_body_codec
         INHERIT order_id, amount_cents
         SET card = leak_sensitive(input.card)
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And <session> is connected to the leader node
@@ -175,8 +173,7 @@ Feature: Client ingestors
           INHERIT ALL
           SET amount = input.amount * 100
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE CLIENT PRODUCER INGESTOR routed_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -189,8 +186,7 @@ Feature: Client ingestors
           FLUSH IMMEDIATE
           ON ANY ERROR SEND TO order_errors
             SET order_id = input.order_id,
-                code = error.class
-        ON GENERAL ERROR LOG;
+                code = error.class;
       CREATE CLIENT PRODUCER INGESTOR lenient_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -201,8 +197,7 @@ Feature: Client ingestors
           SET amount = input.amount * 100
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON ANY ERROR DROP
-        ON GENERAL ERROR LOG;
+          ON ANY ERROR DROP;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
@@ -212,16 +207,14 @@ Feature: Client ingestors
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING order_ref_codec
         INHERIT region, order_id
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER diverted FROM order_errors
         TO sink_api
           METHOD 'POST' PATH '/errors'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING order_error_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And <session> is connected to the leader node
@@ -307,8 +300,7 @@ Feature: Client ingestors
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE WIRE JSON SCHEMA order_wire MODE STRICT (
         region string, order_id string, amount integer, card string
       );
@@ -318,8 +310,7 @@ Feature: Client ingestors
       CREATE HTTP ENDPOINT INGESTOR orders_http
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
@@ -328,16 +319,15 @@ Feature: Client ingestors
           METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And <session> is connected to the leader node
     Then <session> cannot open a producer on ingestor "missing" expecting fields "region STRING, order_id STRING, amount I64, card STRING SENSITIVE" because "ingestor not found"
     And <session> cannot open a producer on ingestor "orders_http" expecting fields "region STRING, order_id STRING, amount I64, card STRING SENSITIVE" because "not a client ingestor"
     And <session> cannot open a producer on ingestor "orders_in" expecting fields "region STRING, order_id STRING" because "schema mismatch"
-    And <session> cannot open a producer on ingestor "orders_in" expecting fields "region STRING, order_id STRING, amount I64, card STRING SENSITIVE" with 1 batch and "33MiB" of credit because "invalid limits"
-    When <session> opens producer "large" on ingestor "orders_in" expecting fields "region STRING, order_id STRING, amount I64, card STRING SENSITIVE" with 1 batch and "32MiB" of credit
+    And <session> cannot open a producer on ingestor "orders_in" expecting fields "region STRING, order_id STRING, amount I64, card STRING SENSITIVE" with a window of 1 batch and "33MiB" because "invalid limits"
+    When <session> opens producer "large" on ingestor "orders_in" expecting fields "region STRING, order_id STRING, amount I64, card STRING SENSITIVE" with a window of 1 batch and "32MiB"
     Then <session> cannot open a producer on ingestor "orders_in" expecting fields "region STRING, order_id STRING, amount I64, card STRING SENSITIVE" because "session capacity exhausted"
     When these Plexus commands are executed on the leader node
       """
@@ -365,6 +355,61 @@ Feature: Client ingestors
       | client "app"            | 3            |
       | WebSocket session "app" | 1            |
 
+  # A node limited to 1 GiB of memory once allowed its producers 32 MiB of windows in total, and
+  # refused every producer beyond that. A window reserves nothing
+  # now: each batch is granted credit once the node has reserved memory for it in its intake pool,
+  # here the 128 MiB pool of a 1 GiB node. The scenario sets that pool rather than the node's
+  # memory, whose memory-pressure watermark in-process nodes would compare with the whole test
+  # process, and would then suspend the ingestor.
+  @client_ingestor
+  Scenario Outline: Producers whose windows together exceed what a small node once allowed all open and deliver
+    Given HTTP receiver "emitter" is running
+    And HTTP receiver "emitter" answers unscripted requests with "respond 200"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And node-1 starts with execution-intake-memory-bytes = 128MiB
+    And node-2 starts with execution-intake-memory-bytes = 128MiB
+    And node-3 starts with execution-intake-memory-bytes = 128MiB
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA order_in (region STRING, order_id STRING, amount I64);
+      CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR orders_in
+        FROM SCHEMA order_in
+          MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+          ON QUIESCE SUSPEND
+        TIMESTAMP NOW
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE HTTP CLIENT sink_api CONFIG {
+        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+      };
+      CREATE HTTP REQUEST EMITTER published FROM orders
+        TO sink_api
+          METHOD 'POST' PATH '/orders'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+          WITHOUT BODY
+        FLUSH IMMEDIATE;
+      START;
+      """
+    And <first> is connected to the leader node
+    And <second> is connected to the leader node
+    When <first> opens producer "whole window" on ingestor "orders_in" expecting fields "region STRING, order_id STRING, amount I64" with a window of 1 batch and "32MiB"
+    And <second> opens producer "beside it" on ingestor "orders_in" expecting fields "region STRING, order_id STRING, amount I64" with a window of 1 batch and "1MiB"
+    And producer "whole window" submits batch "from the first" with rows
+      | region | order_id | amount |
+      | eu     | o-1      | 1      |
+    And producer "beside it" submits batch "from the second" with rows
+      | region | order_id | amount |
+      | us     | o-2      | 2      |
+    Then batch "from the first" completes
+    And batch "from the second" completes
+
+    Examples:
+      | cluster_size | first                     | second                     |
+      | 1            | client "first"            | client "second"            |
+      | 3            | WebSocket session "first" | WebSocket session "second" |
+
   @client_ingestor
   Scenario Outline: Producers of one ingestor share its one acknowledgement window
     Given HTTP receiver "emitter" is running
@@ -383,8 +428,7 @@ Feature: Client ingestors
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
@@ -393,8 +437,7 @@ Feature: Client ingestors
           METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And client "first" is connected to node "node-1"
@@ -449,8 +492,7 @@ Feature: Client ingestors
           MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
@@ -459,12 +501,11 @@ Feature: Client ingestors
           METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START AT '2030-01-01T00:00:00Z' TIME RATE 2.0;
       """
     And client "app" is connected to node "node-1"
-    When client "app" opens producer "orders" on ingestor "orders_in" expecting fields "region STRING, order_id STRING, amount I64, card STRING SENSITIVE" with 2 batches and "1MiB" of credit
+    When client "app" opens producer "orders" on ingestor "orders_in" expecting fields "region STRING, order_id STRING, amount I64, card STRING SENSITIVE" with a window of 2 batches and "1MiB"
     And client "app" executes these Plexus commands
       """
       ATTACH DOMAIN CLOCK;
@@ -551,16 +592,14 @@ Feature: Client ingestors
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
-          FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE CLIENT PRODUCER INGESTOR other_orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
@@ -570,8 +609,7 @@ Feature: Client ingestors
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING order_ref_codec
         INHERIT region, order_id
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And <session> is connected to the leader node
@@ -697,16 +735,14 @@ Feature: Client ingestors
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
-          FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE CLIENT PRODUCER INGESTOR other_orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
@@ -716,8 +752,7 @@ Feature: Client ingestors
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING order_ref_codec
         INHERIT region, order_id
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And <session> is connected to the leader node
@@ -833,8 +868,7 @@ Feature: Client ingestors
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
@@ -843,8 +877,7 @@ Feature: Client ingestors
           METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     # Only the leader serves a console session, so the producer enters through the leader while
@@ -908,8 +941,7 @@ Feature: Client ingestors
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
@@ -918,8 +950,7 @@ Feature: Client ingestors
           METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed on the leader node
@@ -962,8 +993,7 @@ Feature: Client ingestors
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
@@ -972,8 +1002,7 @@ Feature: Client ingestors
           METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -1019,8 +1048,7 @@ Feature: Client ingestors
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
@@ -1029,8 +1057,7 @@ Feature: Client ingestors
           METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -1094,8 +1121,7 @@ Feature: Client ingestors
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
@@ -1104,8 +1130,7 @@ Feature: Client ingestors
           METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And client "app" is connected to node "node-1"
@@ -1147,8 +1172,7 @@ Feature: Client ingestors
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
@@ -1157,8 +1181,7 @@ Feature: Client ingestors
           METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the current leader node is saved as placeholder "entry"
@@ -1169,14 +1192,14 @@ Feature: Client ingestors
       """
     Then within "30s" node "{{entry}}" eventually reports scheduled "ingestor" "orders_in" owner equals placeholder "owner"
     Given client "app" is connected to node "{{entry}}"
-    When client "app" opens producer "orders" on ingestor "orders_in" expecting fields "region STRING, order_id STRING, amount I64, card STRING SENSITIVE" with 1 batch and "1MiB" of credit
+    When client "app" opens producer "orders" on ingestor "orders_in" expecting fields "region STRING, order_id STRING, amount I64, card STRING SENSITIVE" with a window of 1 batch and "1MiB"
     And producer "orders" submits batch "before restart" with rows
       | region | order_id | amount | card   |
       | eu     | o-1      | 1      | 4111-1 |
     Then batch "before restart" completes
     When the cluster is restarted while runtime installation on node "{{owner}}" waits
     Then node "{{owner}}" reaches its runtime installation pause
-    And client "app" cannot open a producer on ingestor "orders_in" expecting fields "region STRING, order_id STRING, amount I64, card STRING SENSITIVE" with 1 batch and "1MiB" of credit because "endpoint unavailable"
+    And client "app" cannot open a producer on ingestor "orders_in" expecting fields "region STRING, order_id STRING, amount I64, card STRING SENSITIVE" with a window of 1 batch and "1MiB" because "endpoint unavailable"
     When producer "orders" submits batch "after restart" with rows
       | region | order_id | amount | card   |
       | us     | o-2      | 2      | 4111-2 |
@@ -1195,8 +1218,7 @@ Feature: Client ingestors
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA order_in
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -1230,8 +1252,7 @@ Feature: Client ingestors
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA order_in
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -1256,8 +1277,11 @@ Feature: Client ingestors
       | us     | o-2      |
     Then batch "after relocation" completes
 
+  # A batch names the granted credit it uses, once, and fits it. Breaking that is a protocol
+  # violation: the batch never reaches the graph, the producer ends, and the batches it already
+  # sent keep their outcomes.
   @client_ingestor @slots_2
-  Scenario Outline: A batch beyond a producer's credit is refused without graph effect and ends the producer
+  Scenario Outline: A batch without granted credit, or larger than its credit, is refused without graph effect and ends the producer
     Given HTTP receiver "emitter" is running
     And HTTP receiver "emitter" answers unscripted requests with "hold response until released"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -1277,8 +1301,7 @@ Feature: Client ingestors
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
@@ -1288,12 +1311,80 @@ Feature: Client ingestors
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING order_ref_codec
         INHERIT region, order_id
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And WebSocket session "app" is connected to the leader node
-    When WebSocket session "app" opens producer "orders" on ingestor "orders_in" expecting fields "region STRING, order_id STRING, amount I64, card STRING SENSITIVE" with 1 batch and "1MiB" of credit
+    When WebSocket session "app" opens producer "orders" on ingestor "orders_in" expecting fields "region STRING, order_id STRING, amount I64, card STRING SENSITIVE" with a window of 2 batches and "1MiB"
+    And producer "orders" submits batch "within" with rows
+      | region | order_id | amount | card   |
+      | eu     | o-1      | 1      | 4111-1 |
+    Then HTTP receiver "emitter" eventually captures one request that is
+      """
+      POST /orders
+
+      {"region": "eu", "order_id": "o-1"}
+      """
+    When producer "orders" submits batch "beyond" <credit> with rows
+      | region | order_id | amount | card   |
+      | us     | o-2      | 2      | 4111-2 |
+    Then batch "beyond" is not admitted because "credit exceeded"
+    When HTTP receiver "emitter" releases its held responses with "respond 200"
+    Then batch "within" completes
+    And producer "orders" eventually ends because "protocol violated"
+    And HTTP receiver "emitter" has captured exactly 1 request
+    And HTTP receiver "emitter" request 1 is
+      """
+      POST /orders
+
+      {"region": "eu", "order_id": "o-1"}
+      """
+
+    Examples:
+      | cluster_size | credit                   |
+      | 1            | naming no granted credit |
+      | 3            | naming no granted credit |
+      | 1            | larger than its credit   |
+      | 3            | larger than its credit   |
+
+  # The window bounds what a producer asks for, as it once bounded what it sent: a credit request
+  # beyond it is not granted and ends the producer, holding nothing.
+  @client_ingestor @slots_2
+  Scenario Outline: A credit request beyond a producer's window is not granted, and ends the producer without graph effect
+    Given HTTP receiver "emitter" is running
+    And HTTP receiver "emitter" answers unscripted requests with "hold response until released"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA order_in (
+        region STRING, order_id STRING, amount I64, card STRING SENSITIVE
+      );
+      CREATE SCHEMA order_ref (region STRING, order_id STRING);
+      CREATE JAQ JSON CODEC order_ref_codec TO SCHEMA order_ref
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.';
+      CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR orders_in
+        FROM SCHEMA order_in
+          MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
+          ON QUIESCE SUSPEND
+        TIMESTAMP NOW
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE HTTP CLIENT sink_api CONFIG {
+        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+      };
+      CREATE HTTP REQUEST EMITTER published FROM orders
+        TO sink_api
+          METHOD 'POST' PATH '/orders'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+          ENCODE USING order_ref_codec
+        INHERIT region, order_id
+        FLUSH IMMEDIATE;
+      START;
+      """
+    And WebSocket session "app" is connected to the leader node
+    When WebSocket session "app" opens producer "orders" on ingestor "orders_in" expecting fields "region STRING, order_id STRING, amount I64, card STRING SENSITIVE" with a window of 1 batch and "1MiB"
     And producer "orders" submits batch "within" with rows
       | region | order_id | amount | card   |
       | eu     | o-1      | 1      | 4111-1 |
@@ -1306,7 +1397,7 @@ Feature: Client ingestors
     When producer "orders" submits batch "beyond" with rows
       | region | order_id | amount | card   |
       | us     | o-2      | 2      | 4111-2 |
-    Then batch "beyond" is not admitted because "credit exceeded"
+    Then batch "beyond" is not admitted because "producer ended"
     When HTTP receiver "emitter" releases its held responses with "respond 200"
     Then batch "within" completes
     And producer "orders" eventually ends because "protocol violated"

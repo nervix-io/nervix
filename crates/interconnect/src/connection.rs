@@ -80,6 +80,7 @@ use crate::{
     },
     peer_resolver::PeerResolver,
     request::RequestAdmission,
+    retry::RetryBackoff,
     wire::{
         AnswerEncoding, ConnectionAccepted, ConnectionAnswer, ConnectionHello,
         RelayAdmissionRequest, RelayAdmissionResponse, RelayGrantDisposition, RelayGrantRequest,
@@ -95,6 +96,7 @@ mod duplex;
 mod inbound_control;
 mod inbound_slots;
 mod join;
+mod links;
 mod published_tls;
 mod receive_window;
 mod relay;
@@ -118,6 +120,9 @@ pub use duplex::{
     ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
     DuplexSender, EncodedMessage,
 };
+pub use links::MemberLink;
+#[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
+pub(crate) use links::MemberLinks;
 pub use relay::RelaySendProgress;
 use relay_owner::{
     PeerRuns, RelayControl, RelayGrantPosition, RelayOwnersPublication, RelayPeerOwner,
@@ -270,12 +275,14 @@ struct SlotControl {
     /// The slot worker publishes each authenticated connection here. A stream lease retains that
     /// exact connection, including its cancellation and peer incarnation, after the load ends.
     connection: ArcSwapOption<ClientConnection>,
-    /// Ends the slot worker's present wait for its next dial, or its next one.
+    /// Ends the slot worker's present wait for its next dial, or its next one, at the first delay
+    /// after that wait began.
     redial: Notify,
 }
 
 impl SlotControl {
-    /// Dials at once instead of waiting out the reconnect delay, unless the slot is connected.
+    /// Dials as soon as the first delay after the slot's previous dial allows, instead of waiting
+    /// out the rest of the back-off, unless the slot is connected.
     fn redial(&self) {
         if self.connection.load().is_none() {
             self.redial.notify_one();
@@ -341,8 +348,37 @@ struct OutboundTarget {
     pool: Arc<OutboundPool>,
 }
 
-type OutboundTargets =
+type OutboundTargetMap =
     GenericHashMap<ClusterNodeName, Arc<OutboundTarget>, RandomState, DefaultSharedPtr>;
+
+/// The targets and the last committed claims share a publication. A target created concurrently
+/// with a claim update is either in the update's preceding table or seeded from the new claims.
+#[derive(Clone, Default)]
+struct OutboundTargets {
+    peers: OutboundTargetMap,
+    claims: StdArc<BTreeMap<ClusterNodeName, nervix_models::NodeCapabilityRecord>>,
+}
+
+impl Deref for OutboundTargets {
+    type Target = OutboundTargetMap;
+
+    fn deref(&self) -> &Self::Target {
+        &self.peers
+    }
+}
+
+impl OutboundTargets {
+    fn new_target(
+        &self,
+        node: &ClusterNodeName,
+        endpoint: NodeEndpoint,
+        dial: OutboundDial,
+    ) -> Arc<OutboundTarget> {
+        let target = OutboundTarget::new(node, endpoint, dial);
+        target.pool.capabilities.publish(self.claims.get(node));
+        Arc::new(target)
+    }
+}
 
 impl OutboundTarget {
     fn new(node_id: &ClusterNodeName, endpoint: NodeEndpoint, dial: OutboundDial) -> Self {
@@ -395,7 +431,8 @@ impl OutboundTarget {
         &self.pool.slots[class.index()]
     }
 
-    /// Dials every slot that is not connected at once instead of waiting out its reconnect delay.
+    /// Dials every slot that is not connected as soon as the first delay after its previous dial
+    /// allows, instead of waiting out the rest of its back-off.
     fn redial(&self) {
         for slots in &self.pool.slots {
             for slot in slots {
@@ -1090,6 +1127,11 @@ pub(crate) struct TransportStateInner {
     peer_runs: PeerRuns,
     relay_progress_changed: Notify,
     pub(crate) _relay_body_faults: RelayBodyFaults,
+    /// A test transport's armed link break; nothing in an ordinary build.
+    pub(crate) _link_faults: links::LinkFaults,
+    /// The link to each member someone waits on, published at every connection a slot
+    /// establishes or loses and at every change of the member's target.
+    links: links::MemberLinks,
     /// The relay channel retention the installed committed parameters give a delivery that starts
     /// now: an owner still awaiting membership ends after it, and the sweep passes at least once a
     /// tenth of it.
@@ -1144,11 +1186,7 @@ impl TransportState {
             })
         })?;
         Self::validate_bulk_receive_window(&peer_receive, &executor)?;
-        tls.certificate
-            .validate_local(&cluster_id, &node_id, &advertised_host)
-            .map_err(|error| TransportError::with_cause(error, TransportError::InvalidHandshake))?;
-        tls.clock
-            .ensure_current(&tls.certificate)
+        tls.validate_local_as(&cluster_id, &node_id, &advertised_host)
             .map_err(|error| TransportError::with_cause(error, TransportError::InvalidHandshake))?;
 
         let listener = TcpListener::bind(listen_addr)
@@ -1190,6 +1228,8 @@ impl TransportState {
                 peer_runs: PeerRuns::default(),
                 relay_progress_changed: Notify::new(),
                 _relay_body_faults: RelayBodyFaults::default(),
+                _link_faults: links::LinkFaults::default(),
+                links: links::MemberLinks::default(),
                 relay_retention: watch::channel(RelayChannelRetention::default()).0,
                 relay_retention_changed: Notify::new(),
                 relay_items: StdArc::new(Semaphore::new(options.incoming_queue_capacity)),
@@ -1228,6 +1268,10 @@ impl TransportState {
 
     pub(crate) fn connection_setup_timeout(&self) -> Duration {
         self.options.connection_setup_timeout
+    }
+
+    pub(crate) fn options(&self) -> &TransportOptions {
+        &self.options
     }
 
     pub(crate) fn node_id(&self) -> &ClusterNodeName {
@@ -1340,6 +1384,10 @@ impl TransportState {
         true
     }
 
+    pub(crate) fn connection_changes(&self) -> impl Future<Output = ()> + '_ {
+        self.connection_changed.notified()
+    }
+
     pub(crate) async fn bootstrap_target(
         &self,
         target: PeerTarget,
@@ -1379,7 +1427,13 @@ impl TransportState {
             self.ensure_preconnected_slots(&outbound);
             Ok::<_, Report<TransportError>>(node_id)
         };
-        let bootstrapped = match timeout(self.options.connection_setup_timeout, setup).await {
+        let bootstrapped = match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(self.options.connection_setup_timeout, setup)
+        )
+        .await
+        {
             Ok(result) => result,
             Err(_) => Err(Report::new(TransportError::ConnectionSetupTimeout {
                 peer: NodeEndpoint::from(peer_addr),
@@ -1461,6 +1515,7 @@ impl TransportState {
         if connection.is_some() {
             self.decrement_peer(&slot.key.node_id);
         }
+        self.publish_link(&slot.key.node_id, None);
         self.connection_changed.notify_waiters();
     }
 
@@ -1475,7 +1530,7 @@ impl TransportState {
     async fn run_slot(self, slot: Arc<SlotControl>) {
         let key = slot.key.clone();
         let slot_cancel = slot.cancel.clone();
-        let mut backoff = self.options.reconnect_backoff;
+        let mut backoff = crate::retry::RetryBackoff::new(&self.options);
         loop {
             nervix_primitives::task::consume_budget().await;
             if slot_cancel.is_cancelled() || self.admission_closed.is_cancelled() {
@@ -1488,7 +1543,7 @@ impl TransportState {
             };
             match connected {
                 Ok(connection) => {
-                    backoff = self.options.reconnect_backoff;
+                    backoff.reset();
                     match self.register_connection(&slot, connection.clone()) {
                         Ok(()) => {
                             self.observations.connection_established(key.class);
@@ -1537,23 +1592,43 @@ impl TransportState {
                     );
                 }
             }
-            nervix_primitives::select! {
-                _ = slot_cancel.cancelled() => break,
-                _ = self.admission_closed.cancelled() => break,
-                _ = sleep(self.options.retry_delay(backoff)) => {}
-                _ = slot.redial.notified() => {}
+            if !self.pause_before_redial(&slot, &mut backoff).await {
+                break;
             }
-            let doubled = nervix_primitives::expect_lint!(
-                nervix::hidden_tunable,
-                "the redial backoff keeps doubling until its repair task decides how it grows \
-                 https://app.clickup.com/t/86bd8j4cq",
-                backoff.checked_mul(2)
-            );
-            backoff = doubled
-                .unwrap_or(self.options.max_reconnect_backoff)
-                .min(self.options.max_reconnect_backoff);
         }
         slot.connection.store(None);
+    }
+
+    /// Waits before the slot dials again: the next pause of `backoff`, which a member reported
+    /// live again ends at the first delay after the pause began, so the first delay stays the
+    /// least spacing between two dials of the slot. Returns `false` once the slot is retired or
+    /// the transport stops admitting.
+    async fn pause_before_redial(&self, slot: &SlotControl, backoff: &mut RetryBackoff) -> bool {
+        let paused_at = Instant::now();
+        let earliest = paused_at
+            .checked_add(backoff.first())
+            .assured("a validated reconnect delay fits the monotonic clock");
+        let mut redial_at = paused_at
+            .checked_add(backoff.next_pause(&self.options))
+            .assured("a validated reconnect delay fits the monotonic clock");
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::select! {
+                _ = slot.cancel.cancelled() => return false,
+                _ = self.admission_closed.cancelled() => return false,
+                () = nervix_primitives::declare_timer!(
+                    retry,
+                    "Waits before a pool slot dials again. A member reported live again ends the \
+                     wait at the first delay after the previous dial",
+                    setting = "interconnect-reconnect-backoff, \
+                               interconnect-max-reconnect-backoff, \
+                               interconnect-reconnect-jitter-permille" => sleep_until(redial_at)
+                ) => return true,
+                () = slot.redial.notified() => {
+                    redial_at = redial_at.min(earliest);
+                }
+            }
+        }
     }
 
     /// End a blackholed HTTP/2 connection without waiting for the kernel's TCP retransmission
@@ -1566,7 +1641,7 @@ impl TransportState {
             nervix_primitives::task::consume_budget().await;
             let interval = policy.borrow_and_update().ping_interval();
             nervix_primitives::select! {
-                _ = sleep(interval) => {},
+                _ = nervix_primitives::declare_timer!(silence, "HTTP/2 ping of every connection, both ends", sleep(interval)) => {},
                 changed = policy.changed() => {
                     if changed.is_err() { return; }
                     continue;
@@ -1588,7 +1663,7 @@ impl TransportState {
                     }
                 };
                 nervix_primitives::select! {
-                    result = timeout(remaining, &mut ping) => {
+                    result = nervix_primitives::declare_timer!(silence, "HTTP/2 ping of every connection, both ends", timeout(remaining, &mut ping)) => {
                         match result {
                             Ok(Ok(_)) => break,
                             Ok(Err(error)) => { debug!(?error, "interconnect HTTP/2 ping failed"); return; }
@@ -1627,6 +1702,7 @@ impl TransportState {
         self.increment_peer(&key.node_id);
         entry.insert(connection.clone());
         slot.connection.store(Some(connection));
+        self.publish_link(&key.node_id, Some(key.class));
         self.connection_changed.notify_waiters();
         Ok(())
     }
@@ -1644,6 +1720,7 @@ impl TransportState {
             return;
         }
         self.decrement_peer(&key.node_id);
+        self.publish_link(&key.node_id, None);
         self.connection_changed.notify_waiters();
     }
 
@@ -1738,7 +1815,7 @@ impl TransportState {
                     () = Self::monitor_http2_connection(ping_pong, liveness) => {}
                     _ = driver_cancel.cancelled() => {}
                     _ = force_close.cancelled() => {}
-                    _ = sleep_until(certificate_expires_at) => {}
+                    _ = nervix_primitives::declare_timer!(deadline, "A connection ends or drains when either certificate expires", sleep_until(certificate_expires_at)) => {}
                 }
                 driver_closed.cancel();
             });
@@ -1836,7 +1913,13 @@ impl TransportState {
             driver_setup_guard.disarm();
             Ok::<_, Report<TransportError>>(connection)
         };
-        match timeout(self.options.connection_setup_timeout, setup).await {
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(self.options.connection_setup_timeout, setup)
+        )
+        .await
+        {
             Ok(result) => result,
             Err(_) => Err(Report::new(TransportError::ConnectionSetupTimeout {
                 peer: key.endpoint.clone(),
@@ -2157,7 +2240,7 @@ impl TransportState {
                     if !crate::is_connection_accept_failure(&error) {
                         nervix_primitives::select! {
                             _ = self.admission_closed.cancelled() => break,
-                            () = sleep(*self.options.accept_retry_delay.value()) => (),
+                            () = nervix_primitives::declare_timer!(retry, "Pause after a node-local accept failure", setting = "listener-accept-retry-delay" => sleep(*self.options.accept_retry_delay.value())) => (),
                         }
                     }
                     continue;
@@ -2226,9 +2309,13 @@ impl TransportState {
         let certificate_expires_at = session.expires_at;
         let mut builder = server::Builder::new();
         configure_server_builder(&mut builder, &self.options)?;
-        let mut connection = timeout(
-            self.options.connection_setup_timeout,
-            builder.handshake(stream),
+        let mut connection = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(
+                self.options.connection_setup_timeout,
+                builder.handshake(stream),
+            )
         )
         .await
         .map_err(|_| TransportError::ConnectionSetupTimeout {
@@ -2236,18 +2323,22 @@ impl TransportState {
             timeout: self.options.connection_setup_timeout,
         })?
         .map_err(TransportError::from)?;
-        let first = timeout(self.options.connection_setup_timeout, connection.accept())
-            .await
-            .map_err(|_| TransportError::ConnectionSetupTimeout {
-                peer: NodeEndpoint::from(peer_addr),
-                timeout: self.options.connection_setup_timeout,
-            })?
-            .ok_or_else(|| {
-                TransportError::InvalidHandshake(
-                    "connection closed before its class binding".to_string(),
-                )
-            })?
-            .map_err(TransportError::from)?;
+        let first = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(self.options.connection_setup_timeout, connection.accept())
+        )
+        .await
+        .map_err(|_| TransportError::ConnectionSetupTimeout {
+            peer: NodeEndpoint::from(peer_addr),
+            timeout: self.options.connection_setup_timeout,
+        })?
+        .ok_or_else(|| {
+            TransportError::InvalidHandshake(
+                "connection closed before its class binding".to_string(),
+            )
+        })?
+        .map_err(TransportError::from)?;
         let (request, respond) = first;
         let bound = self
             .complete_inbound_binding(
@@ -2443,7 +2534,7 @@ impl TransportState {
                     _ = peer.relay_owner.closed.cancelled() => break,
                     _ = self.force_close.cancelled() => break,
                     () = &mut health_probe => break,
-                    _ = sleep_until(certificate_expires_at) => {
+                    _ = nervix_primitives::declare_timer!(deadline, "A connection ends or drains when either certificate expires", sleep_until(certificate_expires_at)) => {
                         connection.graceful_shutdown();
                         draining = true;
                         continue;
@@ -2462,8 +2553,11 @@ impl TransportState {
                 break;
             };
             let (request, mut response) = accepted.map_err(TransportError::from)?;
-            let stream_slot = match StdArc::clone(&stream_slots).try_acquire_owned() {
-                Ok(stream_slot) => stream_slot,
+            let admission = match StdArc::clone(&stream_slots).try_acquire_owned() {
+                Ok(stream_slot) => Ok(stream_slot),
+                Err(_) if control::wants_capacity_notice(&request) => {
+                    Err(StdArc::clone(&stream_slots))
+                }
                 Err(_) => {
                     response.send_reset(Reason::REFUSED_STREAM);
                     continue;
@@ -2474,8 +2568,14 @@ impl TransportState {
             let stream_force_close = connection_force_close.clone();
             let transport_force_close = self.force_close.clone();
             self.tasks.spawn(async move {
-                let _stream_slot = stream_slot;
-                let handled = state.clone().handle_stream(peer.clone(), request, response);
+                let handled = async {
+                    match admission {
+                        Ok(_stream_slot) => {
+                            state.clone().handle_stream(peer.clone(), request, response).await
+                        }
+                        Err(slots) => control::notify_capacity(&slots, request, response).await,
+                    }
+                };
                 nervix_primitives::select! {
                     _ = stream_force_close.cancelled() => {}
                     _ = transport_force_close.cancelled() => {}
@@ -2697,11 +2797,10 @@ impl TransportState {
         &self,
         tls: TlsConfigBundle,
     ) -> Result<(), Report<TransportError>> {
-        tls.certificate
-            .validate_local(&self.cluster_id, &self.node_id, &self.advertised_host)
-            .map_err(|error| TransportError::with_cause(error, TransportError::InvalidHandshake))?;
-        tls.clock
-            .ensure_current(&tls.certificate)
+        // Every fallible check precedes the publication below, which is the only point a
+        // replacement becomes visible: a refused candidate leaves the working credentials, their
+        // connections and the published trust root untouched.
+        tls.validate_local_as(&self.cluster_id, &self.node_id, &self.advertised_host)
             .map_err(|error| TransportError::with_cause(error, TransportError::InvalidHandshake))?;
         // Published before the slots are retired. An outbound connection set up from the replaced
         // credentials checks the generation once it is established: one that checks after this
@@ -2717,13 +2816,9 @@ impl TransportState {
                 current.iter().collect();
             for (node, target) in ordered {
                 self.retire_target(target);
-                next.insert(
+                next.peers.insert(
                     node.clone(),
-                    Arc::new(OutboundTarget::new(
-                        node,
-                        target.endpoint.clone(),
-                        target.dial,
-                    )),
+                    current.new_target(node, target.endpoint.clone(), target.dial),
                 );
             }
             next
@@ -2738,6 +2833,13 @@ impl TransportState {
         for target in self.targets_in_node_order().values() {
             self.retire_target(target);
         }
+    }
+
+    #[cfg(feature = "turmoil")]
+    pub(crate) fn release_host_registrations(&self) {
+        self.requests.release_handlers();
+        self.relay_owners
+            .store(StdArc::new(RelayOwnersPublication::default()));
     }
 
     /// Stop admitting, retire every connection and wait for every task this transport runs to
@@ -2791,3 +2893,7 @@ impl StreamLease {
 #[cfg(test)]
 #[path = "connection/retained_slots_tests.rs"]
 mod retained_slots_tests;
+
+#[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
+#[path = "connection/redial_tests.rs"]
+mod redial_tests;

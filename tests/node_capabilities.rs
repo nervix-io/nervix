@@ -222,7 +222,7 @@ async fn committed_capabilities(world: &mut ScenarioWorld, reader: String, node:
                 .iter()
                 .any(|line| {
                     line.starts_with("  capabilities: committed ")
-                        && line.contains(" cpu-count=")
+                        && line.contains(" node-cpu-count=")
                         && line.contains(" memory-bytes=")
                         && line.contains(" relay-batch-bytes=")
                         && line.contains(" bulk-chunk-bytes=")
@@ -262,6 +262,32 @@ async fn committed_relay_bound(
 }
 
 #[then(
+    expr = "within {string} node {string} describes node {string} accepting relay bodies of \
+            {string}"
+)]
+async fn committed_relay_bound_within(
+    world: &mut ScenarioWorld,
+    duration: String,
+    reader: String,
+    node: String,
+    bound: String,
+) {
+    let duration = crate::parse_duration_text(&duration).expect("valid observation duration");
+    let started = nervix_primitives::time::Instant::now();
+    let observed = nervix_primitives::time::timeout(
+        duration,
+        committed_relay_bound(world, reader, node, bound),
+    )
+    .await;
+    crate::append_cucumber_log_line(&format!(
+        "committed and adopted relay bound observed after {:?}: {}",
+        started.elapsed(),
+        observed.is_ok(),
+    ));
+    observed.expect("the answering transport adopted the bound within the scenario limit");
+}
+
+#[then(
     expr = "node {string} eventually describes node {string} with CPU count {int} and memory \
             {string}"
 )]
@@ -277,7 +303,10 @@ async fn configured_capabilities(
     let memory = memory
         .parse::<ubyte::ByteUnit>()
         .expect("valid memory quantity");
-    let expected = format!(" cpu-count={cpu_count} memory-bytes={}", memory.as_u64());
+    let expected = format!(
+        " node-cpu-count={cpu_count} memory-bytes={}",
+        memory.as_u64()
+    );
     world
         .wait_for_cluster_description(&reader, |description| {
             cluster_description_block(description, &node)

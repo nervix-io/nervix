@@ -21,7 +21,7 @@ Feature: MySQL emission
         FROM intake MODE ACK MAX 32 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE MYSQL CLIENT mysql_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };
       CREATE MYSQL TABLE EMITTER to_mysql FROM readings TO mysql_client TABLE 'native_values_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -32,8 +32,7 @@ Feature: MySQL emission
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON VALIDATION ERROR SEND TO refusals
           SET tenant = input.tenant, id = input.id, error_class = error.class,
-              error_operation = error.operation, error_message = error.message
-        ON GENERAL ERROR LOG;
+              error_operation = error.operation, error_message = error.message;
       CREATE SUBSCRIPTION refusals_subscription TO refusals;
       START;
       """
@@ -113,16 +112,14 @@ Feature: MySQL emission
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE MYSQL CLIENT mysql_client
         POOL SIZE MIN 2 MAX 8
         CONFIG {
           'addr' = '{{mysql_addr}}'
         };
         CREATE MYSQL TABLE EMITTER to_mysql FROM notifications TO mysql_client TABLE 'nervix.Notifications_mysql_out_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "mysql_user_id" = input.user_id, "mysql_now" = NOW() AS STRING, "mysql_action" = CASE WHEN NOW() < ('2001-01-01T00:00:00Z' AS DATETIME) THEN LOWER(input.action) ELSE 'physical-time' END } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START AT '2000-01-01T00:00:00Z' TIME RATE 1.0;
       """
@@ -189,16 +186,14 @@ Feature: MySQL emission
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE MYSQL CLIENT mysql_client
         POOL SIZE MIN 2 MAX 8
         CONFIG {
           'addr' = '{{mysql_addr}}'
         };
         CREATE MYSQL TABLE EMITTER to_mysql FROM notifications TO mysql_client TABLE 'notifications_mysql_conflict_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "mysql_user_id" = input.user_id, "mysql_now" = NOW() AS STRING, "mysql_action" = LOWER(input.action) } ON CONFLICT <conflict_action> BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -277,8 +272,7 @@ Feature: MySQL emission
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE MYSQL CLIENT mysql_client POOL SIZE MIN 2 MAX 8 CONFIG {
         'addr' = '{{mysql_addr}}'
       };
@@ -286,8 +280,7 @@ Feature: MySQL emission
       FROM notifications
       TO mysql_client TABLE 'batch_mysql_{{test_id}}'
       MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { "mysql_user_id" = input.user_id } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-      FLUSH EACH 2s MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 2s MAX BATCH SIZE 1MiB;
       START;
       """
     When 5 JSON messages with user id 42 are rapidly published to "MQTT" input "mysql_batch_in_{{test_id}}"
@@ -339,17 +332,17 @@ Feature: MySQL emission
         FROM poison_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR http_first
         FROM first_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO first_notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR http_second
         FROM second_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO second_notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE MYSQL CLIENT mysql_shared
         POOL SIZE MIN 1 MAX 1
         CONFIG {
@@ -363,16 +356,15 @@ Feature: MySQL emission
         SET error_code = error.class,
             error_message = error.message,
             source_user_id = input.user_id,
-            source_action = input.action
-        ON GENERAL ERROR LOG;
+            source_action = input.action;
       CREATE MYSQL TABLE EMITTER first_writer FROM first_notifications
         TO mysql_shared TABLE 'first_held_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "mysql_user_id" = input.user_id, "mysql_now" = NOW() AS STRING, "mysql_action" = LOWER(input.action) } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE MYSQL TABLE EMITTER second_writer FROM second_notifications
         TO mysql_shared TABLE 'second_held_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "mysql_user_id" = input.user_id, "mysql_now" = NOW() AS STRING, "mysql_action" = LOWER(input.action) } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION emitter_errors_subscription TO emitter_errors;
       START;
       """

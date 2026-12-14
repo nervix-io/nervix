@@ -175,6 +175,75 @@ impl State {
     fn direct_waiting(raw: u64) -> u64 {
         (raw >> WAIT_SHIFT) & WAIT_MASK
     }
+
+    #[inline(always)]
+    fn direct_reserve(raw: u64, weight: NonZeroU64) -> Result<u64, Admission> {
+        let limit = (raw >> SIZE_BITS) & SIZE_MASK;
+        if weight.get() > limit {
+            return Err(Admission::Oversized {
+                limit: NonZeroU64::new(limit).assured("packed capacities are positive"),
+            });
+        }
+        let used = raw & SIZE_MASK;
+        if Self::direct_waiting(raw) != 0 || used > limit - weight.get() {
+            return Err(Admission::Waiting);
+        }
+        // The full charge stays within the low field, so adding it preserves the other fields.
+        let next = raw
+            .checked_add(weight.get())
+            .verified("the full reservation fits the packed limit");
+        Ok(next)
+    }
+
+    #[inline(always)]
+    fn direct_reserve_head(
+        raw: u64,
+        weight: NonZeroU64,
+        returned_weight: u64,
+    ) -> Option<(u64, bool)> {
+        let limit = (raw >> SIZE_BITS) & SIZE_MASK;
+        let used = raw & SIZE_MASK;
+        let remaining = used
+            .checked_sub(returned_weight)
+            .assured("the returned reservation is still charged");
+        let room = limit.checked_sub(remaining)?;
+        if weight.get() > room {
+            return None;
+        }
+        debug_assert_ne!(Self::direct_waiting(raw), 0);
+        // Returning the charge and adding the new one both stay within the used field.
+        // The head has one waiting count to take out of the adjacent field.
+        let after_return = raw
+            .checked_sub(returned_weight)
+            .verified("the returned charge fits within the used field");
+        let after_grant = after_return
+            .checked_add(weight.get())
+            .verified("the head fits within the limit");
+        let next = after_grant
+            .checked_sub(WAIT_UNIT)
+            .verified("the head owns one waiting count");
+        Some((next, weight.get() == limit))
+    }
+
+    #[inline(always)]
+    fn direct_return_charge<const DEFER_WHILE_WAITING: bool>(
+        raw: u64,
+        weight: NonZeroU64,
+    ) -> Option<(u64, bool)> {
+        let waiting = Self::direct_waiting(raw) != 0;
+        if DEFER_WHILE_WAITING && waiting {
+            return None;
+        }
+        let used = raw & SIZE_MASK;
+        assert!(
+            used >= weight.get(),
+            "the full reservation is still charged"
+        );
+        let next = raw
+            .checked_sub(weight.get())
+            .verified("the outstanding charge fits the used field");
+        Some((next, waiting))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -333,20 +402,10 @@ impl Writer {
     pub(super) fn try_reserve(&mut self, weight: NonZeroU64) -> Admission {
         let mut observed = self.budget.current.load(Ordering::Acquire);
         while observed & DIRECT != 0 {
-            let limit = (observed >> SIZE_BITS) & SIZE_MASK;
-            if weight.get() > limit {
-                return Admission::Oversized {
-                    limit: NonZeroU64::new(limit).assured("packed capacities are positive"),
-                };
-            }
-            let used = observed & SIZE_MASK;
-            if State::direct_waiting(observed) != 0 || used > limit - weight.get() {
-                return Admission::Waiting;
-            }
-            // The full charge stays within the low field, so adding it preserves the other fields.
-            let next = observed
-                .checked_add(weight.get())
-                .verified("the full reservation fits the packed limit");
+            let next = match State::direct_reserve(observed, weight) {
+                Ok(next) => next,
+                Err(admission) => return admission,
+            };
             match self.budget.current.compare_exchange_weak(
                 observed,
                 next,
@@ -387,36 +446,18 @@ impl Writer {
         };
         let mut observed = self.budget.current.load(Ordering::Acquire);
         while observed & DIRECT != 0 {
-            let limit = (observed >> SIZE_BITS) & SIZE_MASK;
-            let used = observed & SIZE_MASK;
-            let remaining = used
-                .checked_sub(returned_weight)
-                .assured("the returned reservation is still charged");
-            let Some(room) = limit.checked_sub(remaining) else {
+            let Some((next, takes_whole_limit)) =
+                State::direct_reserve_head(observed, weight, returned_weight)
+            else {
                 break;
             };
-            if weight.get() > room {
-                break;
-            }
-            debug_assert_ne!(State::direct_waiting(observed), 0);
-            // Returning the charge and adding the new one both stay within the used field.
-            // The head has one waiting count to take out of the adjacent field.
-            let after_return = observed
-                .checked_sub(returned_weight)
-                .verified("the returned charge fits within the used field");
-            let after_grant = after_return
-                .checked_add(weight.get())
-                .verified("the head fits within the limit");
-            let next = after_grant
-                .checked_sub(WAIT_UNIT)
-                .verified("the head owns one waiting count");
             match self.budget.current.compare_exchange_weak(
                 observed,
                 next,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return (Admission::Granted, weight.get() == limit),
+                Ok(_) => return (Admission::Granted, takes_whole_limit),
                 Err(actual) => observed = actual,
             }
         }
@@ -459,18 +500,11 @@ impl Writer {
     fn return_charge<const DEFER_WHILE_WAITING: bool>(&mut self, weight: NonZeroU64) -> Returned {
         let mut observed = self.budget.current.load(Ordering::Acquire);
         while observed & DIRECT != 0 {
-            let waiting = State::direct_waiting(observed) != 0;
-            if DEFER_WHILE_WAITING && waiting {
+            let Some((next, waiting)) =
+                State::direct_return_charge::<DEFER_WHILE_WAITING>(observed, weight)
+            else {
                 return Returned::Deferred;
-            }
-            let used = observed & SIZE_MASK;
-            assert!(
-                used >= weight.get(),
-                "the full reservation is still charged"
-            );
-            let next = observed
-                .checked_sub(weight.get())
-                .verified("the outstanding charge fits the used field");
+            };
             match self.budget.current.compare_exchange_weak(
                 observed,
                 next,

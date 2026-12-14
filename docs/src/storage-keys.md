@@ -111,8 +111,10 @@ Kubernetes updates a mounted Secret. A notification only wakes a check. The node
 without them.
 
 A check first compares each watched file's identity, size and modification and change times with
-the previous check, and reads the files only when something changed. Writing a replacement to a
-sibling file and renaming it over the original lets a check see a complete document.
+the previous check, and reads the files only when something changed. It saves what it observed
+before reading so the next check can see a replacement that arrives during the read. Writing a
+replacement to a sibling file and renaming it over the original lets a check see a complete
+document.
 
 ## Replacing The Document
 

@@ -58,6 +58,16 @@ pub(in crate::runtime) enum IngestGroupAdmittedOperation {
     PrepareBranchInput,
 }
 
+/// Whether the bytes of a payload its codec refuses are kept for its ingestor's own error arms,
+/// which read them only where an arm reads `error.payload`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum RefusedPayloadBytes {
+    /// An arm reads `error.payload`, so each refused payload keeps a copy of its bytes.
+    Keep,
+    /// No arm reads `error.payload`, so no refused payload keeps its bytes.
+    Discard,
+}
+
 #[derive(Debug, Error)]
 pub(in crate::runtime) enum IngestGroupError {
     #[error("the route cannot admit an inherited key before its topology resolves")]
@@ -249,6 +259,11 @@ impl BoundIngestorInput {
 /// What every execution of one ingestor dispatches through, whatever input it reads.
 pub(super) struct IngestorDependencies {
     pub(super) handles: IngestTaskHandles,
+    /// The routing publication of the domain execution the ingestor belongs to, whose ingestor's
+    /// own error arms handle what fails before its routes. The execution publishes it once it is
+    /// installed, so it is taken from the execution rather than looked up when the ingestor
+    /// starts, before that.
+    pub(super) routing: SharedDomainRouting,
     pub(super) output_routes: Arc<BoundIngestorRoutes>,
     pub(super) filter_where: Option<CompiledProgramWithMaterializedInterest>,
     /// Its `RATE LIMIT` clauses compiled for this node, which each execution unit's allowance
@@ -784,7 +799,6 @@ pub(super) struct IngestorMessageError<'a> {
     pub(super) routing: &'a DomainRoutingSnapshot,
     pub(super) domain: &'a DomainName,
     pub(super) ingestor: &'a IngestorName,
-    pub(super) output_routes: &'a Arc<BoundIngestorRoutes>,
     pub(super) record: &'a RuntimeRow,
     pub(super) ingest_metadata: Option<IngestFilterMapMetadata>,
     pub(super) acks: AckSet,
@@ -1237,52 +1251,127 @@ impl EntrypointDispatchBatch {
         selection: RoutedBranchSelection,
         ack_boundary: BranchAckBoundary,
     ) -> Result<RelayRecordBatch, IngestGroupFailure<Vec<AckSet>>> {
-        let predicate = match self.branch_predicate(&selection) {
-            Ok(predicate) => predicate,
-            Err(error) => {
-                return Err(IngestGroupFailure::new(error, self.acks.clone()));
-            }
-        };
-        // The filter keeps rows in batch order, so the metadata and ACKs follow the predicate's set
-        // bits rather than the order the selection lists its rows in.
-        let selected_rows = predicate.values().set_indices().collect::<Vec<_>>();
-        let filtered_batch = match self.batch.filter(&predicate) {
-            Ok(batch) => batch,
-            Err(error) => {
+        // Contiguous branch rows can be sliced directly. Interleaved rows use the predicate
+        // path, which preserves their order within one branch batch.
+        let contiguous = selection.rows.first().copied().is_some_and(|start| {
+            selection
+                .rows
+                .iter()
+                .enumerate()
+                .all(|(offset, row)| start.checked_add(offset) == Some(*row))
+        });
+        let (filtered_batch, metadata, selected_rows) = if contiguous {
+            let row_count = self.batch.batch().num_rows();
+            if let Some(&row) = selection.rows.iter().find(|&&row| row >= row_count) {
                 return Err(IngestGroupFailure::new(
+                    Report::new(IngestGroupError::BranchSelectionRowOutOfBounds {
+                        row,
+                        batch_rows: row_count,
+                    }),
+                    selection
+                        .rows
+                        .iter()
+                        .copied()
+                        .filter(|row| *row < self.acks.len())
+                        .map(|row| self.acks[row].clone())
+                        .collect(),
+                ));
+            }
+            let start = selection.rows[0];
+            let length = selection.rows.len();
+            let batch = self.batch.slice(start, length).map_err(|error| {
+                IngestGroupFailure::new(
                     error.change_context(IngestGroupError::RuntimeSchema {
                         operation: IngestGroupRecordOperation::FilterBranchInput,
                     }),
-                    self.acks.clone(),
+                    selection
+                        .rows
+                        .iter()
+                        .map(|row| self.acks[*row].clone())
+                        .collect(),
+                )
+            })?;
+            (
+                batch,
+                self.metadata.slice(start, length),
+                selection.rows.clone(),
+            )
+        } else {
+            let predicate = match self.branch_predicate(&selection) {
+                Ok(predicate) => predicate,
+                Err(error) => {
+                    let mut rows = selection
+                        .rows
+                        .iter()
+                        .copied()
+                        .filter(|row| *row < self.acks.len())
+                        .collect::<Vec<_>>();
+                    rows.sort_unstable();
+                    rows.dedup();
+                    let preserved = rows.into_iter().map(|row| self.acks[row].clone()).collect();
+                    return Err(IngestGroupFailure::new(error, preserved));
+                }
+            };
+            // The filter keeps rows in source order, so metadata and ACKs use its set bits.
+            let selected_rows = predicate.values().set_indices().collect::<Vec<_>>();
+            let batch = match self.batch.filter(&predicate) {
+                Ok(batch) => batch,
+                Err(error) => {
+                    return Err(IngestGroupFailure::new(
+                        error.change_context(IngestGroupError::RuntimeSchema {
+                            operation: IngestGroupRecordOperation::FilterBranchInput,
+                        }),
+                        selected_rows
+                            .iter()
+                            .map(|row| self.acks[*row].clone())
+                            .collect(),
+                    ));
+                }
+            };
+            let metadata = self.metadata.take(&selected_rows).verified(
+                "the selection predicate spans the batch and its metadata has one entry per row",
+            );
+            (batch, metadata, selected_rows)
+        };
+        let acks = selected_rows
+            .iter()
+            .map(|row| match ack_boundary {
+                BranchAckBoundary::Preserve => self.acks[*row].clone(),
+                BranchAckBoundary::Reingestor(_) => AckSet::empty(),
+            })
+            .collect();
+        let mut batch = match RelayRecordBatch::from_filtered_parts(
+            selection.key,
+            filtered_batch,
+            metadata,
+            acks,
+        ) {
+            Ok(batch) => batch,
+            Err(error) => {
+                return Err(IngestGroupFailure::new(
+                    error.change_context(IngestGroupError::FilteredRelayBatch),
+                    selected_rows
+                        .iter()
+                        .map(|row| self.acks[*row].clone())
+                        .collect(),
                 ));
             }
         };
-        let metadata = self.metadata.take(&selected_rows).verified(
-            "the selection predicate spans this batch's rows, and its metadata has one entry for \
-             every row",
-        );
-        let mut acks = Vec::with_capacity(selected_rows.len());
-        for row in selected_rows {
-            acks.push(match ack_boundary {
-                BranchAckBoundary::Preserve => self.acks[row].clone(),
-                BranchAckBoundary::Reingestor(AckMode::Attached) => {
-                    let forwarded = self.acks[row].attached();
-                    self.acks[row].ack_success();
-                    forwarded
+        match ack_boundary {
+            BranchAckBoundary::Preserve => {}
+            BranchAckBoundary::Reingestor(AckMode::Attached) => {
+                for (row, ack) in selected_rows.iter().zip(&mut batch.acks) {
+                    *ack = self.acks[*row].attached();
+                    self.acks[*row].ack_success();
                 }
-                BranchAckBoundary::Reingestor(AckMode::Detached) => {
+            }
+            BranchAckBoundary::Reingestor(AckMode::Detached) => {
+                for row in selected_rows {
                     self.acks[row].ack_success();
-                    AckSet::empty()
                 }
-            });
+            }
         }
-        match RelayRecordBatch::from_filtered_parts(selection.key, filtered_batch, metadata, acks) {
-            Ok(batch) => Ok(batch),
-            Err(error) => Err(IngestGroupFailure::new(
-                error.change_context(IngestGroupError::FilteredRelayBatch),
-                self.acks.clone(),
-            )),
-        }
+        Ok(batch)
     }
 
     /// The branch's rows as a predicate over the batch, with each row's bit set directly from the
@@ -1359,7 +1448,7 @@ impl AcknowledgementKeepalive for BranchInputAcknowledgements {
 /// input's bytes, for the concatenated input and for the branch batches filtered from it, whose
 /// rows together are the input's rows, and never more than one relay batch may decode into. It
 /// checks for cancellation before each branch it filters. A failure that stops the whole input
-/// preserves every acknowledgement it carried; a branch that fails preserves the input's.
+/// preserves every acknowledgement it carried; a branch that fails preserves only its rows.
 pub(super) async fn prepare_parametrized_entrypoint_input(
     executor: &Executor,
     ack_timing: &SharedRemoteAckTiming,
@@ -1466,7 +1555,8 @@ impl Runtime {
                 for ack in batch.acks.iter() {
                     ack.no_ack(reason.clone());
                 }
-                return Err(Box::new(batch.clone()));
+                let cause = refusal.change_context(RelayRefusal::Partition);
+                return Err(RelayRejection::new(batch.clone(), cause));
             }
         };
         let mut rerouted: Option<Box<RelayRecordBatch>> = None;
@@ -1484,7 +1574,7 @@ impl Runtime {
                 .await;
             match delivery {
                 OwnerDelivery::Admitted => return Ok(()),
-                OwnerDelivery::Failed(rows) => return Err(rows),
+                OwnerDelivery::Failed(rejection) => return Err(rejection),
                 OwnerDelivery::Rerouted(rows) => rerouted = Some(rows),
             }
         }
@@ -1498,8 +1588,7 @@ impl Runtime {
     /// node's data-path semaphore the route task would pay per message.
     ///
     /// Every failure below is handled before it is returned: the affected acknowledgements go to
-    /// the ingestor's general error policy, which is what decides whether the messages are logged
-    /// or dropped. The returned error is a second copy of the first such failure, for callers that
+    /// a reported batch failure of the ingestor, which refuses them. The returned error is a second copy of the first such failure, for callers that
     /// need to stop rather than continue collecting. A caller that only continues is therefore
     /// right to discard it, and discarding it loses no report. Such a caller names
     /// [`INGEST_FLUSH_FAILURES_ARE_HANDLED`] as its reason.
@@ -1540,10 +1629,9 @@ impl Runtime {
                 domain: domain.clone(),
             });
             for group in &groups {
-                self.handle_general_error_for_acks(
+                self.handle_batch_failure_for_acks(
                     domain,
                     &NodeRef::new(ModelKind::Ingestor, ingestor),
-                    &GeneralErrorPolicy::Log,
                     group.messages.iter().map(|message| &message.acks),
                     // Nervix stopped the domain or the branch the payload was for: it cut the work.
                     MessageErrorClass::INTERRUPTED,
@@ -1565,10 +1653,9 @@ impl Runtime {
                     domain: domain.clone(),
                     relay: relay.clone(),
                 });
-                self.handle_general_error_for_acks(
+                self.handle_batch_failure_for_acks(
                     domain,
                     &NodeRef::new(ModelKind::Ingestor, ingestor),
-                    &GeneralErrorPolicy::Log,
                     acks.iter(),
                     // The ingestor's own routing failed, which breaks Nervix's contract.
                     MessageErrorClass::INTERNAL,
@@ -1583,10 +1670,9 @@ impl Runtime {
                     let error = error.change_context(IngestGroupError::RelayBatch {
                         relay: relay.clone(),
                     });
-                    self.handle_general_error_for_acks(
+                    self.handle_batch_failure_for_acks(
                         domain,
                         &NodeRef::new(ModelKind::Ingestor, ingestor),
-                        &GeneralErrorPolicy::Log,
                         acks.iter(),
                         // The ingestor's own routing failed, which breaks Nervix's contract.
                         MessageErrorClass::INTERNAL,
@@ -1601,10 +1687,9 @@ impl Runtime {
                     ingestor: ingestor.clone(),
                     relay: relay.clone(),
                 });
-                self.handle_general_error_for_acks(
+                self.handle_batch_failure_for_acks(
                     domain,
                     &NodeRef::new(ModelKind::Ingestor, ingestor),
-                    &GeneralErrorPolicy::Log,
                     batch.acks.iter(),
                     // The ingestor's own routing failed, which breaks Nervix's contract.
                     MessageErrorClass::INTERNAL,
@@ -1619,10 +1704,9 @@ impl Runtime {
                     ingestor: ingestor.clone(),
                     relay: relay.clone(),
                 });
-                self.handle_general_error_for_acks(
+                self.handle_batch_failure_for_acks(
                     domain,
                     &NodeRef::new(ModelKind::Ingestor, ingestor),
-                    &GeneralErrorPolicy::Log,
                     batch.acks.iter(),
                     // Nervix stopped the domain or the branch the payload was for: it cut the work.
                     MessageErrorClass::INTERRUPTED,
@@ -1779,7 +1863,6 @@ impl Runtime {
                                 routing,
                                 domain,
                                 ingestor,
-                                output_routes,
                                 record: &rows.row(row)?,
                                 ingest_metadata: rows.metadata_row(row),
                                 acks,
@@ -1858,7 +1941,6 @@ impl Runtime {
                         routing,
                         domain,
                         ingestor,
-                        output_routes,
                         record: &rows.row(row)?,
                         ingest_metadata: rows.metadata_row(row),
                         acks,
@@ -2209,7 +2291,6 @@ impl Runtime {
         if !rows.ingest_metadata.refuses_any() {
             return Ok(rows);
         }
-        let output_routes = &context.output_routes;
         let mut keep = BooleanBufferBuilder::new(rows.len());
         for row in 0..rows.len() {
             nervix_primitives::task::consume_budget().await;
@@ -2232,7 +2313,6 @@ impl Runtime {
                     routing,
                     domain: &context.domain,
                     ingestor: &context.ingestor,
-                    output_routes,
                     record: &rows.row(row)?,
                     ingest_metadata: rows.metadata_row(row),
                     acks,
@@ -2256,7 +2336,6 @@ impl Runtime {
             routing,
             domain,
             ingestor,
-            output_routes,
             record,
             ingest_metadata,
             acks,
@@ -2264,48 +2343,35 @@ impl Runtime {
             materialized_state,
             execution_now,
         } = handling;
-        let route_count = output_routes.routes.len();
-        if route_count == 0 {
-            acks.no_ack(error.message);
-            return false;
-        }
-        let mut ack_queue = VecDeque::with_capacity(route_count);
-        for _ in 1..route_count {
-            ack_queue.push_back(acks.attached());
-        }
-        ack_queue.push_front(acks);
-        let mut refused = false;
-        for (route, acks) in ack_queue.into_iter().enumerate() {
-            nervix_primitives::task::consume_budget().await;
-            let outcome = self
-                .handle_structured_message_error(MessageErrorHandling {
-                    routing: Some(routing),
-                    domain,
-                    node_kind: ModelKind::Ingestor,
-                    node: &ModelName::from(ingestor),
-                    arms: Some(ErrorArmsSite::Route(route)),
-                    message: RelayMessage {
-                        key: None,
-                        record: record.clone(),
-                        acks,
-                    },
-                    error: error.clone(),
-                    partial_output: None,
-                    materialized_state: materialized_state.clone(),
-                    ingest_metadata: ingest_metadata.clone(),
-                    execution_now,
-                })
-                .await;
-            refused |= outcome == MessageErrorOutcome::Refused;
-        }
-        refused
+        // A failure before the router belongs to no route, so the ingestor's own list handles it,
+        // once.
+        let outcome = self
+            .handle_structured_message_error(MessageErrorHandling {
+                routing: Some(routing),
+                domain,
+                node_kind: ModelKind::Ingestor,
+                node: &ModelName::from(ingestor),
+                arms: Some(ErrorArmsSite::Node),
+                message: RelayMessage {
+                    key: None,
+                    record: record.clone(),
+                    acks,
+                },
+                error,
+                partial_output: None,
+                materialized_state,
+                ingest_metadata,
+                execution_now,
+            })
+            .await;
+        outcome == MessageErrorOutcome::Refused
     }
 
     /// Runs one validated client batch through its ingestor as one ingest group, then forwards
     /// the routed rows to their branch entrypoints.
     ///
     /// Like [`Self::flush_ingest_collector`], every failure after the rows entered the group is
-    /// handled by the ingestor's general error policy or its routes' error arms before it is
+    /// reported as the ingestor's batch failure or handled by its error arms before it is
     /// returned.
     pub(super) async fn dispatch_client_batch(
         &self,

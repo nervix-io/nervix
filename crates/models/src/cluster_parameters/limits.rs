@@ -87,7 +87,7 @@ impl SettingDefinition for CommandExecutionCapacity {
     type Context = ();
     type Error = ClusterParameterError;
 
-    const NAME: &'static str = "command-execution-capacity";
+    const NAME: &'static str = "command-outcome-retention-capacity";
     const DERIVATION: Option<&'static str> = None;
 
     fn default_value(_: &()) -> u64 {
@@ -108,7 +108,7 @@ impl SettingDefinition for ReplicaCount {
     type Context = ();
     type Error = ClusterParameterError;
 
-    const NAME: &'static str = "replica-count";
+    const NAME: &'static str = "runtime-state-replica-count";
     const DERIVATION: Option<&'static str> = None;
 
     fn default_value(_: &()) -> u64 {
@@ -192,7 +192,7 @@ impl SettingDefinition for MaxBatchMessages {
     type Context = ();
     type Error = ClusterParameterError;
 
-    const NAME: &'static str = "max-batch-messages";
+    const NAME: &'static str = "emitter-batch-max-messages";
     const DERIVATION: Option<&'static str> = None;
 
     fn default_value(_: &()) -> u64 {
@@ -276,7 +276,7 @@ impl SettingDefinition for HttpHeaderBytes {
     type Context = ();
     type Error = ClusterParameterError;
 
-    const NAME: &'static str = "http-header-bytes";
+    const NAME: &'static str = "connector-http-request-max-header-bytes";
     const DERIVATION: Option<&'static str> = None;
 
     fn default_value(_: &()) -> u64 {
@@ -297,9 +297,9 @@ impl HttpHeaderFields {
         nervix_lint,
         nervix::constant(
             fixed,
-            reason = "Node Settings caps HTTP_HEADER_FIELDS at 16,384 to leave 8,192 \
-                      distinct-field slots of the native request map for client and transport \
-                      headers"
+            reason = "Node Settings caps CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS at 16,384 to \
+                      leave 8,192 distinct-field slots of the native request map for client and \
+                      transport headers"
         )
     )]
     pub const MAXIMUM: u64 = 16_384;
@@ -310,7 +310,7 @@ impl SettingDefinition for HttpHeaderFields {
     type Value = u64;
     type Context = ();
     type Error = ClusterParameterError;
-    const NAME: &'static str = "http-header-fields";
+    const NAME: &'static str = "connector-http-request-max-header-fields";
     const DERIVATION: Option<&'static str> = None;
     fn default_value(_: &()) -> u64 {
         128
@@ -360,6 +360,18 @@ impl ClientBatchRows {
 pub struct PasswordIterations;
 
 impl PasswordIterations {
+    /// The fewest iterations a credential may request: AWS-LC's FIPS module approves PBKDF2 from
+    /// this count, and every build keeps to it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "AWS-LC's FIPS security policy (certificate #5596, section 2.7) approves \
+                      PBKDF2 from 1,000 iterations, and its service indicator refuses fewer"
+        )
+    )]
+    pub const MINIMUM: u64 = 1_000;
+
     /// Cluster acceptance bounds the work a stored credential may request.
     #[cfg_attr(
         nervix_lint,
@@ -378,12 +390,12 @@ impl SettingDefinition for PasswordIterations {
     type Value = u64;
     type Context = ();
     type Error = ClusterParameterError;
-    const NAME: &'static str = "password-iterations";
+    const NAME: &'static str = "user-password-pbkdf2-iterations";
     const DERIVATION: Option<&'static str> = None;
     fn default_value(_: &()) -> u64 {
         210_000
     }
     fn validate(value: &u64, _: &()) -> Result<(), Report<ClusterParameterError>> {
-        ClusterParameterKey::PasswordIterations.validate_count(*value, 1, Self::MAXIMUM)
+        ClusterParameterKey::PasswordIterations.validate_count(*value, Self::MINIMUM, Self::MAXIMUM)
     }
 }

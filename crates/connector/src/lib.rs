@@ -3,8 +3,9 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** The ingestor and emitter contracts, including the rule a row or row request emitter divides
-//!   mapped rows into requests by, the host handles a connector may call, and the value types that
-//!   cross the boundary: a client's resolved configuration entries and the resource
+//!   mapped rows into requests by, the host handles a connector may call, the registration a host
+//!   service hands a connector for the next announcement of a fact the host keeps, and the value
+//!   types that cross the boundary: a client's resolved configuration entries and the resource
 //!   mounts they read files from, the deadline keys read from them with the one meaning every
 //!   connector gives them, the TLS material and HTTP client settings built from those entries,
 //!   service URL parsing, the parsed retry policy, the back-off hint an outside system states
@@ -47,9 +48,11 @@
 )]
 
 mod backoff_hint;
+mod bounded_body;
 mod client_config;
 mod client_deadline;
 mod client_places;
+mod client_stop;
 mod confirmation_window;
 mod connector_events;
 mod domain_offsets;
@@ -61,6 +64,7 @@ mod ingest_metadata;
 mod emitter;
 mod emitter_observation;
 mod external_entity;
+mod host_announcement;
 mod ingestor;
 mod partition_inspector;
 pub mod physical_time;
@@ -72,6 +76,7 @@ mod session_retirement;
 mod tls;
 
 pub use backoff_hint::{BackoffHint, BackoffHintSource};
+pub use bounded_body::{BodyChunk, BoundedBody, ReadBody};
 pub use client_config::{
     ClientConfigError, ClientConfigResult, ClientResourceMounts, ClientTlsPaths,
     OfflineClientConfigError, ParsedRetryPolicy, ResolvedClientConfig, client_config_value,
@@ -82,6 +87,7 @@ pub use client_deadline::{ConfiguredDeadline, DeadlineElapsed};
 pub use client_places::{
     ClientCapacityWait, ClientPlaces, ClientPlacesUsed, measure_client_capacity_wait,
 };
+pub use client_stop::{ClientReceiveLimitExceeded, ClientReceiveStop};
 pub use confirmation_window::{
     BrokerAnswer, BrokerVerdict, ConfirmationGroup, ConfirmationGroupEnd, ConfirmationReply,
     ConfirmationWindow, ConfirmationWindowError, EmitterConfirmation,
@@ -95,11 +101,11 @@ pub use domain_offsets::{
     DomainOffsetServices, DomainOffsetStart, DomainOffsets,
 };
 pub use emitter::{
-    AckConfirmation, BrokerPublishingMode, EmitterBoundedExecution, EmitterCommitReport,
-    EmitterConnector, EmitterEventReporter, EmitterFinish, EmitterFinishError, EmitterFinishResult,
-    EmitterGeneralErrorHandler, EmitterHost, EmitterHostServices, EmitterHttpRequest,
-    EmitterLifecycle, EmitterLifecycleError, EmitterLifecycleResult, EmitterLifecycleStep,
-    EmitterNameResolution, EmitterOpenError, EmitterOutwardTls, EmitterReadiness, EmitterRecord,
+    AckConfirmation, BrokerPublishingMode, EmitterBatchFailureHandler, EmitterBoundedExecution,
+    EmitterCommitReport, EmitterConnector, EmitterEventReporter, EmitterFinish, EmitterFinishError,
+    EmitterFinishResult, EmitterHost, EmitterHostServices, EmitterHttpRequest, EmitterLifecycle,
+    EmitterLifecycleError, EmitterLifecycleResult, EmitterLifecycleStep, EmitterNameResolution,
+    EmitterOpenError, EmitterOutwardTls, EmitterReadiness, EmitterRecord,
     EmitterRecordAcknowledgementServices, EmitterRecordAcknowledgements, EmitterRecordId,
     EmitterRecordPosition, EmitterResume, EmitterRowRequest, EmitterStagedCommit,
     EmitterStagingDirectory, EmitterStartResult, EmitterTaskEnd, EmitterTransientErrorStatus,
@@ -114,6 +120,7 @@ pub use emitter_observation::{EmitterPayloadMeasurement, EmitterPayloadObserver}
 pub use external_entity::{
     EntityVerification, EntityVerificationError, EntityVerificationResult, MissingExternalEntity,
 };
+pub use host_announcement::HostAnnouncement;
 pub use host_service::HostServiceError;
 pub use http_client::{DeclaredProxy, Http2Windows, HttpClientConfig, HttpClientConfigError};
 pub use ingest_metadata::{
@@ -129,10 +136,10 @@ pub use ingestor::{
     IngestorCapabilities, IngestorConnector, IngestorError, IngestorHost, IngestorHostServices,
     IngestorIntakeError, IngestorIntakeMessage, IngestorIntakeResult, IngestorLoopHost,
     IngestorLoopServices, IngestorMessage, IngestorPlan, IngestorPoll, IngestorPollAnswer,
-    IngestorPollBody, IngestorPollMessage, IngestorReadAheadOverflow, IngestorReadBudget,
-    IngestorReadCancellation, IngestorReadHold, IngestorReadOutcome, IngestorResult,
-    IngestorResume, IngestorResumeOutcome, IngestorSettlement, IngestorSettlementOperation,
-    IngestorSettlementOutcome, IngestorSuspendCause, PacedIngestorConnector,
+    IngestorPollBody, IngestorPollMessage, IngestorReadBudget, IngestorReadCancellation,
+    IngestorReadHold, IngestorReadOutcome, IngestorResult, IngestorResume, IngestorResumeOutcome,
+    IngestorSettlement, IngestorSettlementOperation, IngestorSettlementOutcome,
+    IngestorSuspendCause, PacedIngestorConnector,
 };
 pub use nervix_execution::{HeldBytes, HeldLine};
 pub use nervix_tls::OutwardTlsPolicy;

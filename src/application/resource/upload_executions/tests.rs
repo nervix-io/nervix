@@ -79,6 +79,66 @@ async fn cancelled_waiters_and_failed_try_locks_leave_no_idle_entry() {
 }
 
 #[nervix_primitives::test]
+async fn a_released_execution_notifies_a_reconciliation_that_skipped_it() {
+    let executions = ResourceUploadExecutions::default();
+    let key = key("refused-publication");
+    let mut releases = executions.subscribe_releases();
+    let active = executions.lock(&key).await;
+    assert!(executions.try_lock(&key).is_none());
+    assert!(
+        !releases
+            .has_changed()
+            .assured("the execution owner remains open")
+    );
+
+    // The installation can end after the pass skipped it but before the owner waits.
+    drop(active);
+    releases
+        .changed()
+        .await
+        .assured("the execution owner remains open");
+    assert_eq!(*releases.borrow(), 1);
+    let recovery = executions
+        .try_lock(&key)
+        .assured("the ended installation no longer holds the upload");
+    drop(recovery);
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn shuttle_a_skipped_upload_wakes_when_its_execution_releases() {
+    use nervix_model_harness::shuttle::{check_pct, check_random};
+    use nervix_primitives::task;
+
+    let check = || {
+        shuttle::future::block_on(async {
+            let executions = ResourceUploadExecutions::default();
+            let key = key("racing-release");
+            let mut releases = executions.subscribe_releases();
+            let active = executions.lock(&key).await;
+            assert!(executions.try_lock(&key).is_none());
+            let ending = task::spawn(async move {
+                task::yield_now().await;
+                drop(active);
+            });
+            let _observed = *releases.borrow();
+            task::yield_now().await;
+            releases
+                .changed()
+                .await
+                .assured("the execution owner remains open");
+            ending.await.expect("the installation ended");
+            let recovery = executions
+                .try_lock(&key)
+                .assured("the ended installation released its upload");
+            drop(recovery);
+        });
+    };
+    check_random(check, 1_000);
+    check_pct(check, 1_000, 3);
+}
+
+#[nervix_primitives::test]
 async fn recovery_probe_keeps_an_entry_acquired_between_unlock_and_retirement() {
     let executions = ResourceUploadExecutions::default();
     let key = key("handover-upload");

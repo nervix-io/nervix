@@ -1576,7 +1576,7 @@ impl SessionServiceImpl {
                  Desired Placement 06 deletes the release https://app.clickup.com/t/86bd72dnh",
                 self.inner.raft_timings.heartbeat_interval() / 10
             );
-            sleep(left.min(rejudge)).await;
+            nervix_primitives::expect_lint!(nervix::undeclared_timer, "Stopping node re-judges its cordon-release quorum every 25 ms. https://app.clickup.com/t/86bd72dnh", sleep(left.min(rejudge))).await;
         }
     }
 
@@ -1587,12 +1587,18 @@ impl SessionServiceImpl {
         requests: &mut ShutdownLeaderRequests,
     ) -> ShutdownOwnershipMove {
         let route = self.shutdown_drain_route(local_node_id, &requests.departed);
-        let route = match nervix_primitives::time::timeout(budget.remaining(), route).await {
+        let route = match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout(budget.remaining(), route)
+        )
+        .await
+        {
             Ok(route) => route,
             Err(_) => {
                 warn!(
                     node_id = %local_node_id,
-                    timeout = ?budget.deadline.timeout(),
+                    shutdown_timeout = %humantime::format_duration(budget.deadline.timeout()),
                     "timed out reaching the leader before requesting a graceful shutdown drain"
                 );
                 return ShutdownOwnershipMove::NotRequested;
@@ -1606,12 +1612,18 @@ impl SessionServiceImpl {
         // still counts as requested.
         let drain =
             self.request_shutdown_drain(local_node_id, leader, budget.remaining(), requests);
-        let answer = match nervix_primitives::time::timeout(budget.remaining(), drain).await {
+        let answer = match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout(budget.remaining(), drain)
+        )
+        .await
+        {
             Ok(answer) => answer,
             Err(_) => {
                 warn!(
                     node_id = %local_node_id,
-                    timeout = ?budget.deadline.timeout(),
+                    shutdown_timeout = %humantime::format_duration(budget.deadline.timeout()),
                     "timed out moving scheduled work off the local node before graceful shutdown"
                 );
                 return ShutdownOwnershipMove::Requested(ShutdownMoveOutcome::Disrupted);
@@ -1667,7 +1679,12 @@ impl SessionServiceImpl {
                  deletes its request https://app.clickup.com/t/86bd72dnh",
                 self.inner.raft_timings.heartbeat_interval() / 10
             );
-            sleep(ask_again).await;
+            nervix_primitives::expect_lint!(
+                nervix::undeclared_timer,
+                "Stopping node polls for an observed leader. https://app.clickup.com/t/86bd72dnh",
+                sleep(ask_again)
+            )
+            .await;
         }
     }
 
@@ -1751,11 +1768,11 @@ impl SessionServiceImpl {
                          06 deletes its request https://app.clickup.com/t/86bd72dnh",
                         self.inner.raft_timings.heartbeat_interval() / 10
                     );
-                    sleep(ask_again).await;
+                    nervix_primitives::expect_lint!(nervix::undeclared_timer, "Re-ask after the asked node answered NotLeader. https://app.clickup.com/t/86bd72dnh", sleep(ask_again)).await;
                 }
                 Err(error) => {
                     requests.record_unanswered(local_node_id, &leader, "drain", &error);
-                    sleep(self.inner.raft_timings.heartbeat_interval()).await;
+                    nervix_primitives::expect_lint!(nervix::undeclared_timer, "Re-ask after the leader did not answer. https://app.clickup.com/t/86bd72dnh", sleep(self.inner.raft_timings.heartbeat_interval())).await;
                 }
             }
             leader = match self
@@ -1836,11 +1853,11 @@ impl SessionServiceImpl {
                          06 deletes its request https://app.clickup.com/t/86bd72dnh",
                         self.inner.raft_timings.heartbeat_interval() / 10
                     );
-                    sleep(ask_again).await;
+                    nervix_primitives::expect_lint!(nervix::undeclared_timer, "Re-ask after the asked node answered NotLeader. https://app.clickup.com/t/86bd72dnh", sleep(ask_again)).await;
                 }
                 Err(error) => {
                     requests.record_unanswered(local_node_id, &leader, "cordon release", &error);
-                    sleep(self.inner.raft_timings.heartbeat_interval()).await;
+                    nervix_primitives::expect_lint!(nervix::undeclared_timer, "Re-ask after the leader did not answer. https://app.clickup.com/t/86bd72dnh", sleep(self.inner.raft_timings.heartbeat_interval())).await;
                 }
             }
             leader = self
@@ -1883,7 +1900,7 @@ impl SessionServiceImpl {
                  deletes its request https://app.clickup.com/t/86bd72dnh",
                 self.inner.raft_timings.heartbeat_interval() / 10
             );
-            sleep(ask_again).await;
+            nervix_primitives::expect_lint!(nervix::undeclared_timer, "Stopping node polls for a leader before releasing its cordon. https://app.clickup.com/t/86bd72dnh", sleep(ask_again)).await;
         }
     }
 
@@ -1987,7 +2004,12 @@ impl SessionServiceImpl {
                     .runtime
                     .take_shutdown_cordon_release_delay(&node_id)
                 {
-                    sleep(delay).await;
+                    nervix_primitives::declare_timer!(
+                        pacing,
+                        "Delays the cordon release by the time supplied by the test",
+                        sleep(delay)
+                    )
+                    .await;
                 }
                 let released = self
                     .inner

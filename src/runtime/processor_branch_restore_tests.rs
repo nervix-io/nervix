@@ -6,8 +6,8 @@ use std::{collections::VecDeque, time::Duration};
 use ahash::HashMap;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use nervix_models::{
-    CommandExecutionReference, GeneralErrorPolicy, ModelKind, ModelName, ParametrizerName,
-    ParseAsType, RelayName, WasmStateResetReason, WasmStateResetScope,
+    CommandExecutionReference, ModelKind, ModelName, ParametrizerName, ParseAsType, RelayName,
+    WasmStateResetReason, WasmStateResetScope,
 };
 use nervix_primitives::{
     publication::ArcSwap,
@@ -103,7 +103,6 @@ impl OpenWindowFixture {
             processor: processor.clone(),
             input_relays: vec![input_relay.clone()],
             input_collect_policies: HashMap::default(),
-            general_error_policy: GeneralErrorPolicy::Log,
             from_where: HashMap::default(),
             compiled_from_where: HashMap::default(),
             filter_where: None,
@@ -135,10 +134,12 @@ impl OpenWindowFixture {
                 Unit::SINGLE,
             ),
             root_relay: input_relay.clone(),
-            parametrizer: Some(named::<ParametrizerName>("by_tenant")),
+            // These isolated processor tests feed keyed batches directly, without the
+            // ingestor entry point that would place them with a scheduled parametrizer.
+            // Owner-following is covered by the cluster branch-owner scenarios.
+            parametrizer: None,
             branch_ttl: None,
             branch_max_branches: None,
-            general_error_policy: GeneralErrorPolicy::Log,
             relays: [(
                 output_relay.clone(),
                 RelayProcessorRelayTemplate {

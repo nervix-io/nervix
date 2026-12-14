@@ -336,7 +336,7 @@ checklists.
   the position class and acknowledgement confirmation its transport gives, and `acknowledge` returns
   only once that confirmation arrives, so progress, drains and handoffs wait for the transport. A
   cancelled read returns every message it took, and a payload the codec refuses is consumed as a
-  decode rejection through the ingestor's general error policy, never presented again. Every emitter
+  decode rejection, offered to the ingestor's own error arms, never presented again. Every emitter
   implements `finish` for what its client holds, by the host's deadline, and a brokered `MODE ACK`
   emitter awaits its broker through the shared `ConfirmationWindow`, so a retry never resends a
   confirmed record. An emitter entity whose transfer can break partway declares it with its
@@ -623,6 +623,9 @@ own contract.
   pinned nightly's consumers, declarations and compiler flags.
   [Architecture Rules And The Debt Ratchet](docs/src/architecture-enforcement.md) This file
   summarizes the rules under [Architecture Rules and the Debt Ratchet](#architecture-rules-and-the-debt-ratchet).
+- Timer purposes, event delivery and reconciliation waits.
+  [Event-driven waits](docs/src/data-plane-concurrency.md#event-driven-waits)
+  [Declared timers](docs/src/architecture-enforcement.md#declared-timers)
 - Coverage producers and exports, source mapping and exclusions, ordinary report ownership, merge
   records and integrity verdicts, patch coverage, advisory CRAP, workspace union and mandatory
   complexity count. [Coverage Reports And The Complexity Gate](docs/src/coverage-reports.md)
@@ -859,8 +862,12 @@ precedent.
 
 ### Flush and route errors
 
-- `FLUSH` and error arms are route-local contracts; a general or global error policy is
-  node-wide.
+- `FLUSH` is a route-local contract. Error arms are route-local or the node's own: a node with
+  routes, a generator excepted, writes its own arms once before its first `TO`, and they handle
+  only what fails before its routes, a route's arms only what fails inside that route. Neither
+  level handles the other's errors: an error a route's arms rethrow or leave unmatched never
+  reaches the node's arms. A failure that names no row has no arms and is always reported and
+  refused.
 - Every flush-based route requires either `FLUSH EACH <duration> MAX BATCH SIZE <bytes>` or
   `FLUSH IMMEDIATE`; hidden defaults and optional fallback cadences are forbidden. Emitters always
   require a flush policy, and Iceberg also requires an explicit commit cadence and maximum commit
@@ -875,11 +882,15 @@ precedent.
   a defect to repair or report, and sending early or late never by itself loses or repeats a row.
 - Message errors are structured and carry a stable reference, class, operation, affected fields,
   timestamp and non-sensitive message. Error arms may inspect the original eligible input, the exact
-  captured materialized-state snapshot and an all-optional `partial_output` view.
-- A route, or an emitter, which has none, handles the errors of its rows with the ordered `ON
-  <class> ERROR [WHERE …]` arms it writes, and nothing else handles one: the first arm whose class
-  covers the error and whose condition holds runs, an arm no error can reach is refused before the
-  commit, and a row no arm handles is reported and not acknowledged. `LOG`, an unhandled error and a
+  captured materialized-state snapshot and an all-optional `partial_output` view; an ingestor's
+  own arms also read the sensitive `error.payload` of a payload refused before it became rows,
+  and the registry refuses an arm that reads `input` where its class can arrive without a row.
+- A route, a node's own list, or an emitter, which has no routes, handles the errors that reach it
+  with the ordered `ON <class> ERROR [WHERE …]` arms it writes, and nothing else handles one: the
+  first arm whose class covers the error and whose condition holds runs, an arm no error can reach
+  is refused before the commit, and a row no arm handles is reported and not acknowledged; a
+  payload refused before it became rows is consumed whatever its arms do, since presenting it again
+  would repeat the refusal. `LOG`, an unhandled error and a
   failed arm report; `RETHROW` writes no event and no warning, since rethrowing can be the ordinary
   way to handle data on the hot path. [Message errors](docs/src/processors.md#message-errors) owns
   the outcomes.
@@ -1020,7 +1031,9 @@ in the same change.
   node sets no limit of its own on the largest delivery.
 - **First placement.** The scheduler applies the placement rules to choose a physical server,
   even before runtime measurements exist. Multiply each declared per-instance request by the
-  parametrizer's `MAX BRANCHES` for the partition being placed. Unparametrized work contributes
+  partition's share of the parametrizer's `MAX BRANCHES`, which is the parametrizer's total across
+  its partitions; the parametrizer's total request is the per-instance request times
+  `MAX BRANCHES`, whatever its partition count. Unparametrized work contributes
   one instance, and a shared allocation counts once on its physical target. An omitted optional
   request stays unspecified. The calculation is for placement only. Report the planning request
   with the branch maximum used, alongside the live branch count and measured memory. If the known
@@ -1198,6 +1211,27 @@ or owner shutdown or cancellation.
 
 The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/interconnect.md#liveness-and-deadlines)
 
+### Event-driven waits
+
+- Use a timer when time is an input to the decision. These purposes are silence detection, a
+  deadline or operation budget, a cadence declared in Plexus, periodic measurement, an outside
+  system that cannot notify, deliberate pacing, and retrying a failure whose recovery nothing
+  can announce. Give that retry its own declared setting and arm it only while a retry is owed.
+- Subscribe to every input before reading any of them. Use an event to trigger a fresh read.
+  Run one pass at a time and coalesce changes during it into one more pass. Wait until the
+  exact instant when a time-dependent state will change. Publish only when state changes so a
+  pass that wakes on its own publication converges.
+- Wait for an input that can clear a failed step, and include each child task's completion in
+  the wait. Periodic safety checks alongside these events are reserved for file reloads. Send live
+  events only through committed state or the interconnect, and preserve any announcement the
+  waiter depends on. Declare each channel's capacity and keep the cooperative
+  budget call in every loop.
+- Declare each timer's purpose at its source operation. Existing polls carry a narrow expectation
+  naming the ClickUp task that removes them. Use the event behind an existing poll when new code
+  needs the same fact. Each changed polling loop names the inputs that will wake it. The set of
+  polling expectations can only shrink.
+  [Event-driven waits](docs/src/data-plane-concurrency.md#event-driven-waits)
+
 ### Time limits belong to whole operations
 
 - An operator-requested operation waits for completion, cancellation or a limit the operator
@@ -1275,15 +1309,18 @@ The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/inte
   any order. Full effect follows the last adoption, with rollback in reverse. Other prerequisites
   change only by provisioning. Cluster parameters cannot change in a roll. Only prerequisites
   reject incompatible peers. Mixed values in the current shape add no alternate representation.
-- Name each server option for the service or operation it configures and the property it controls.
-  Include the transport, direction or unit when it distinguishes uses. For example, a gRPC listen
-  address for client sessions names client sessions, gRPC and the listen address. A protocol alone
-  (`grpc`, `http`, `websocket`), the word `protocol`, or a bare property such as `addr` cannot
-  identify the owner. For a shared option, name the common scope and list its consumers in help.
-  Review names against the code that uses the value, including provisioning and diagnostic options.
-- Use the definition's `NAME` for each declared setting. The environment twin uses `NERVIX_` plus
-  the option name in upper snake case. Expose resolved settings with secrets redacted, including
-  per-node capabilities and committed-versus-running drift.
+- Name each option for what reads it and what it is: its consumer (one service or operation, or
+  `node-` for the node itself), then the transport when the consumer has several, the property, and
+  the direction and unit when the value does not show them, such as
+  `--client-session-grpc-server-https-listen-addr` beside `--endpoint-https-listen-addr`. A protocol
+  or library word alone never names a consumer. A control several services read stays one option
+  named for its actual shared scope, such as `--public-listener-*`, and its help names every
+  consumer. The definition's `NAME`, or the provisioning argument, is the one source of every
+  spelling: the environment twin is `NERVIX_` plus the name in upper snake case, and a cluster
+  parameter's `ALTER CLUSTER SET` keyword is that upper case too. A rename replaces every spelling in
+  one delivery, with no alias. [Option Names](docs/src/node-settings.md#option-names)
+- Expose resolved settings with secrets redacted, including per-node capabilities and
+  committed-versus-running drift.
 - Server command-line, startup settings or initialization changes update the operator's generated
   startup command, chart and example in the same delivery, verified by the server image
   deployment check. [Kubernetes operator](docs/src/installation-kubernetes.md#deployment-qualification)
@@ -1628,6 +1665,9 @@ catalog, count allowance or filename exception substitutes for one.
   function reference that reaches a service it does not list, or that no contract covers. Harness
   code, outside the product layer order, declares none. The finite list of services is Rust code
   in the rules.
+- `nervix::timer(<kind>, reason = "...")` classifies one resolved timer operation.
+  `nervix::timer(caller, ...)` gives each caller of a shared timer helper the obligation to classify
+  its call. `nervix::undeclared_timer` enforces the rule across the checked configurations.
 - `nervix::identity(node, ...)` marks the shared vocabulary identity types and every field,
   parameter, alias or return interface whose value is a node identity; a mixed aggregate is not one
   because one member is typed.
@@ -1645,14 +1685,15 @@ catalog, count allowance or filename exception substitutes for one.
   which claims no universal ownership proof).
 
 An exception is a reason-bearing expectation on one operation, `expect_lint!` included, and retained
-debt names its repair task; a blanket `allow` and a broad, undocumented, unfulfilled or widened
-expectation fail, and expectations never form a second allowance catalog. Generated reports are
-outputs under `target/`, never enforcement inputs. A new or changed semantic rule ships with allowed
-and rejected compiler fixtures distinguished by the resolved fact, false-positive and false-negative
-controls, precise diagnostic and span assertions, and invalid, unfulfilled and widened-expectation
-checks; source rules also qualify inactive configuration and authored macro fragments, and bounded
-Bolero properties qualify changed source parsing and lossless tooling representations. A replaced
-detector and its numeric entry go at the same cutover.
+debt names its repair task, which passes to another task only with the approval of the human
+directing the session, recorded on both tasks; a blanket `allow` and a broad, undocumented,
+unfulfilled or widened expectation fail, and expectations never form a second allowance catalog.
+Generated reports are outputs under `target/`, never enforcement inputs. A new or changed semantic
+rule ships with allowed and rejected compiler fixtures distinguished by the resolved fact,
+false-positive and false-negative controls, precise diagnostic and span assertions, and invalid,
+unfulfilled and widened-expectation checks; source rules also qualify inactive configuration and
+authored macro fragments, and bounded Bolero properties qualify changed source parsing and lossless
+tooling representations. A replaced detector and its numeric entry go at the same cutover.
 
 ### Analysis toolchain
 
@@ -1683,6 +1724,10 @@ cast expressions, struct fields whose presence depends on `cfg(feature = "testin
 whose cyclomatic complexity exceeds 30 over tracked and newly authored Rust,
 [`non_aws_lc_crypto`](#cryptography) over the product dependency graph, and
 [`branch_inversions`](#a-branch-owns-its-runtime) over the complete checked compiler matrix.
+`timer_expectations` pins the resolved polling waits from that matrix. Removing an expectation
+updates its set and count together with `just ratchet --update`. A wait that moves with its owner,
+or whose expectation passes to another task, lists its accepted and new identities under
+`timer_expectation_renames`, keeping its operation and its reason apart from the task it names.
 Its stable source parser sees inactive branches and named or tuple fields; raw identifiers, import
 aliases, qualified paths and conditional documentation attributes are not those facts. CI fails
 when a structural count exceeds `debt-baseline.json`. A change may lower a count, never raise one;
@@ -1993,9 +2038,10 @@ text calls CRAP a gate; report integrity is mandatory, and the only complexity v
   `tests/kani-inventory.toml`. Use the pinned verifier through `just install-kani`,
   `just validate-kani` and `just test-kani [proof-id]`; retain typed results and raw logs under
   `target/kani/results`. A timeout, unsupported reachable operation, absent witness or missing
-  compiled harness is a failed claim, never a passing skip. Proofs complement owner unit tests,
-  public scenarios and applicable concurrency checks; they do not assert network delivery or
-  physical durability.
+  compiled harness is a failed claim, never a passing skip. CI verifies the complete inventory for
+  a pull request labeled `kani` and judges its run record for the tested revision; release
+  evidence requires that check. Proofs complement owner unit tests, public scenarios and
+  applicable concurrency checks; they do not assert network delivery or physical durability.
 - Run every Rust build, check, lint and test through host-configured kache. Bypassing it
   recompiles cached work and copies artifacts privately. Never unset, clear or override
   `RUSTC_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER` or `build.rustc-wrapper` (an empty
@@ -2053,7 +2099,8 @@ runs, and adding, removing or renaming one updates that table. Adding or removin
 and restarts a running Check, so set labels before the run you mean to keep.
 
 - Carry the label of each optional check a change affects: `shuttle`, `loom` or `turmoil` for that
-  mode, each running in its own job with its replay check or qualification; `client-conformance` for
+  mode, each running in its own job with its replay check or qualification; `kani` for a registered
+  proof, a decision one proves or the Kani tooling; `client-conformance` for
   the client protocol, a binding, a probe or a host suite; and, for the optional `extra-tests` job,
   which runs only the steps its labels select, `extra-compiler` for a compiler rule or fixture,
   `extra-primitives` for a primitive, `extra-completion-walk` for grammar, `extra-connector-matrix`
@@ -2079,6 +2126,19 @@ and restarts a running Check, so set labels before the run you mean to keep.
   the cache bucket that follows them, in any pull request. When CI malfunctions, it stops, reports
   the evidence to the user and asks for approval; a runner change lands only with the user's
   explicit approval for that change, never inside a feature or a fix.
+- How much work runs at once is policy that only the human directing the session decides, for
+  every local and CI run: the recipe bodies started together, Cargo compiler jobs, test, scenario
+  and runner concurrency, the typed ratchet's configurations and the compiler cache's scheduler
+  settings. An agent never changes or adds a parallelism value or derivation in a workflow, action,
+  Dockerfile, recipe, script, harness default or cache setting on its own initiative, and never
+  inside a change for another purpose. When a run appears to need different parallelism, it stops,
+  reports the evidence (durations, memory peaks, runner-load records, the out-of-memory kill or
+  timeout) to the human and proposes a change to the policy for every run. It proceeds only once the
+  human agrees to that global adjustment; agreement to a temporary, per-job or per-change alignment
+  does not count and is not sought. A concurrency a test's own contract fixes, such as a model
+  checker's serial run, a Turmoil simulation, a Deloxide inventory's declared load or a benchmark's
+  measurement settings, is part of that test, not parallelism policy. [How much runs at
+  once](docs/src/developing-nervix.md#how-much-runs-at-once) lists what each place sets today.
 
 ### Finishing a change
 

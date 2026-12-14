@@ -73,8 +73,7 @@ Feature: Relay correlation
         INHERIT ALL
         PARAMETRIZED BY by_left_profile_ingestor
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
         CREATE HTTP ENDPOINT INGESTOR left_profile_alias_ingestor
         FROM left_alias_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING left_profile_codec
@@ -82,8 +81,7 @@ Feature: Relay correlation
         INHERIT ALL
         PARAMETRIZED BY by_left_profile_ingestor
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
         CREATE HTTP ENDPOINT INGESTOR right_profile_ingestor
         FROM right_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING right_profile_codec
@@ -91,8 +89,7 @@ Feature: Relay correlation
         INHERIT ALL
         PARAMETRIZED BY by_left_profile_ingestor
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
         CREATE HTTP ENDPOINT INGESTOR right_profile_alias_ingestor
         FROM right_alias_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING right_profile_codec
@@ -100,8 +97,7 @@ Feature: Relay correlation
         INHERIT ALL
         PARAMETRIZED BY by_left_profile_ingestor
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
         CREATE CORRELATOR correlate_profiles
         LEFT FROM left_profiles WHERE left.marker > 0,
                   left_profile_aliases WHERE left.marker > 0
@@ -236,13 +232,11 @@ Feature: Relay correlation
       CREATE HTTP ENDPOINT INGESTOR settle_orders_ingestor FROM settle_orders_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING settle_order_codec
         TO settle_orders INHERIT ALL PARAMETRIZED BY settle_by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR settle_payments_ingestor FROM settle_payments_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING settle_payment_codec
         TO settle_payments INHERIT ALL PARAMETRIZED BY settle_by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE CORRELATOR settle_payments_to_orders
         LEFT FROM settle_orders
         RIGHT FROM settle_payments

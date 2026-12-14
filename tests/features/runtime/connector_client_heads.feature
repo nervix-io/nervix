@@ -23,8 +23,8 @@ Feature: Connector names head client definitions
       | cluster_size | connector    | pool                  | config                                                                                                                                  |
       | 1            | KAFKA        |                       | 'bootstrap.servers' = '127.0.0.1:9092'                                                                                                  |
       | 3            | KAFKA        |                       | 'bootstrap.servers' = '127.0.0.1:9092'                                                                                                  |
-      | 1            | PULSAR       |                       | 'addr' = 'pulsar://127.0.0.1:6650'                                                                                                      |
-      | 3            | PULSAR       |                       | 'addr' = 'pulsar://127.0.0.1:6650'                                                                                                      |
+      | 1            | PULSAR       |                       | 'addr' = 'pulsar://127.0.0.1:6650', 'max_message_size' = 1048576                                                                        |
+      | 3            | PULSAR       |                       | 'addr' = 'pulsar://127.0.0.1:6650', 'max_message_size' = 1048576                                                                        |
       | 1            | HTTP         |                       | 'endpoint' = 'http://127.0.0.1:19080', 'timeout_ms' = 5000                                                                              |
       | 3            | HTTP         |                       | 'endpoint' = 'http://127.0.0.1:19080', 'timeout_ms' = 5000                                                                              |
       | 1            | SENTRY       |                       | 'dsn' = 'http://public@127.0.0.1:8000/1', 'timeout_ms' = 5000                                                                           |
@@ -35,8 +35,8 @@ Feature: Connector names head client definitions
       | 3            | PROMETHEUS   |                       | 'addr' = 'http://127.0.0.1:9090', 'timeout_ms' = '5000'                                                                                 |
       | 1            | MQTT         |                       | 'addr' = 'mqtt://127.0.0.1:1883'                                                                                                        |
       | 3            | MQTT         |                       | 'addr' = 'mqtt://127.0.0.1:1883'                                                                                                        |
-      | 1            | NATS         |                       | 'addr' = 'nats://127.0.0.1:4222'                                                                                                        |
-      | 3            | NATS         |                       | 'addr' = 'nats://127.0.0.1:4222'                                                                                                        |
+      | 1            | NATS         |                       | 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576                                                                          |
+      | 3            | NATS         |                       | 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576                                                                          |
       | 1            | RABBITMQ     |                       | 'addr' = 'amqp://127.0.0.1:5672/%2f'                                                                                                    |
       | 3            | RABBITMQ     |                       | 'addr' = 'amqp://127.0.0.1:5672/%2f'                                                                                                    |
       | 1            | REDIS        | POOL SIZE MIN 0 MAX 1 | 'addr' = 'redis://127.0.0.1:6379'                                                                                                       |
@@ -84,11 +84,10 @@ Feature: Connector names head client definitions
       };
       CREATE HTTP REQUEST INGESTOR polling FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER publishing FROM events TO api METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       SHOW CREATE INGESTOR polling;
       """
     Then the last command output contains
@@ -111,7 +110,7 @@ Feature: Connector names head client definitions
       """
       CREATE HTTP REQUEST EMITTER wrong_kind FROM events TO wrong_client METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       """
 
     Examples:

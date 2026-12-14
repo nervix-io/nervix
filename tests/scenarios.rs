@@ -97,7 +97,8 @@ use nervix_primitives::{
 };
 use nervix_recovery::Discarded as _;
 use nervix_server::{
-    FaultInjection, ModelPublicationRefusalKind, SchedulerMode, WasmStateResetRequestError,
+    FaultInjection, LinkBreakRequest, ModelPublicationRefusalKind, SchedulerMode,
+    WasmStateResetRequestError,
     application::{
         InternalTransportMode, NODE_TAGS_OPTION, SettingOverride, ShutdownMoveOutcome,
         TerminalTeardownStep, run_server_process,
@@ -138,14 +139,15 @@ use crate::common::{
     cluster::{
         AcknowledgedHttpPublisher, BrokerMessage, BrokerObserver, BrokerRecordTime, Cluster,
         CommandHold, DOMAIN_CLOCK_AUTHORITY_OBSERVATION_TIMEOUT, HttpsPublishLoopOutcome,
-        InterconnectCredentialFault, JoinAttempt, PulsarMessageTimes, RedisDenial, RejoinAttempt,
-        TEST_AUTH_PASSWORD, TEST_AUTH_USERNAME, TestClusterConfig, TestSession, TypedBrokerHeader,
-        WebsocketExchangeAction, assert_kafka_consumer_group_next_offset_through,
-        bind_rabbitmq_queue, client_connect_options, client_domain, command_connect_options,
-        create_redis_user, delete_rabbitmq_queue, delete_sqs_queue, dev_tls_ca_path,
-        ensure_rabbitmq_exchange, ensure_rabbitmq_queue, ensure_sqs_queue, observe_kafka_through,
-        observe_sqs, observe_sqs_fifo_without_content_deduplication, publish_kafka_record_through,
-        publish_sqs, wait_for_redis_channel_subscribers,
+        InterconnectCredentialFault, InterconnectCredentialShape, JoinAttempt, PulsarMessageTimes,
+        RedisDenial, RejoinAttempt, TEST_AUTH_PASSWORD, TEST_AUTH_USERNAME, TestClusterConfig,
+        TestSession, TypedBrokerHeader, WebsocketExchangeAction,
+        assert_kafka_consumer_group_next_offset_through, bind_rabbitmq_queue,
+        client_connect_options, client_domain, command_connect_options, create_redis_user,
+        delete_rabbitmq_queue, delete_sqs_queue, dev_tls_ca_path, ensure_rabbitmq_exchange,
+        ensure_rabbitmq_queue, ensure_sqs_queue, observe_kafka_through, observe_sqs,
+        observe_sqs_fifo_without_content_deduplication, publish_kafka_record_through, publish_sqs,
+        wait_for_redis_channel_subscribers,
     },
     cluster_teardown::CLUSTER_TEARDOWN_BUDGET,
     command_probe::{CommandPause, CommandProbe, CommandProbes, ProbeReply},
@@ -216,6 +218,7 @@ use crate::common::{
     unit_placement::{ScheduledPlacement, described_owner, described_replicas},
 };
 
+mod assignment_waits;
 mod backup;
 mod cli_outcomes;
 mod cli_reference_completion;
@@ -246,7 +249,7 @@ mod endpoint_intake;
 mod engine_settings;
 mod entity_label_descriptions;
 mod entity_swap_failure;
-mod generated_http_payloads;
+mod generated_payloads;
 mod held_memory;
 mod http_transport;
 mod iceberg_delivery;
@@ -291,6 +294,7 @@ mod process_cluster;
 mod processor_state_inspection;
 mod pulsar_delivery;
 mod pulsar_emission;
+mod pulsar_frame_limit;
 mod pulsar_metadata;
 mod pulsar_outcomes;
 mod pulsar_producers;
@@ -299,6 +303,7 @@ mod pulsar_subscription_types;
 mod pulsar_subscriptions;
 mod rabbitmq_access;
 mod rabbitmq_envelope;
+mod rabbitmq_no_ack_window;
 mod rabbitmq_properties;
 mod redis_tls;
 mod relay_partitions;
@@ -733,6 +738,10 @@ struct ScenarioWorld {
     /// A scripted peer listening on the ZeroMQ emission endpoint, whose handshake announces more
     /// than the emitter's client admits.
     scripted_zeromq_listener: Option<zeromq_peers::ScriptedZeroMqListener>,
+    /// ZeroMQ PUSH peers connected to the ingest endpoint, in the order they connected.
+    zeromq_pushers: Vec<zeromq::PushSocket>,
+    /// A ZeroMQ PULL peer holding a connection to the listening emission endpoint.
+    zeromq_emission_puller: Option<zeromq_peers::ZeroMqEmissionPuller>,
     /// The address this scenario's nodes bind a syslog listener to.
     syslog_ingest: NodeBoundSlot,
     syslog_emit_addr: String,
@@ -761,9 +770,8 @@ struct ScenarioWorld {
     reported_losses: BTreeMap<String, node_loss::ReportedLoss>,
     /// The schedule records of the active domain every node held when a step captured them.
     captured_schedule_records: Option<schedule_records::AppliedScheduleRecords>,
-    /// When the scenario last released a held application progress path: progress reports or
-    /// revision replies.
-    progress_hold_released_at: Option<Instant>,
+    /// When the scenario released the work a background Plexus command was waiting for.
+    background_plexus_unblocked_at: Option<Instant>,
     /// When a client's background Plexus execution finished, which its task records itself.
     background_plexus_finished_at: Option<StdArc<OnceLock<Instant>>>,
     /// The process incarnation each node answered its application progress under when the
@@ -783,7 +791,12 @@ struct ScenarioWorld {
     command_probes: CommandProbes,
     consensus_commit_delays: BTreeMap<String, Duration>,
     burst_raft_retention_peak: Option<nervix_consensus::RaftLogRetention>,
+    refused_domain_creation: Option<RefusedDomainCreation>,
     saved_raft_log_heads: BTreeMap<String, Option<u64>>,
+    saved_raft_log_retentions: BTreeMap<String, nervix_consensus::RaftLogRetention>,
+    saved_resource_revisions: BTreeMap<String, u64>,
+    saved_resource_states: BTreeMap<String, nervix_models::ResourceVersionStatus>,
+    saved_resource_passes: BTreeMap<String, (u64, Instant)>,
     durable_catch_up: Option<DurableCatchUpObservation>,
     append_setup_observation: Option<AppendSetupObservation>,
     moving_catch_up: Option<paced_replication::MovingCatchUp>,
@@ -890,7 +903,7 @@ struct ScenarioWorld {
     /// Native and console consumers and the Arrow attempts they received.
     consumers: client_consumers::ScenarioConsumers,
     /// The distinct-tenant payloads the last generating step posted and no assertion has received.
-    generated_payloads: generated_http_payloads::GeneratedPayloads,
+    generated_payloads: generated_payloads::GeneratedPayloads,
     /// The authentication counts one node exported before a scenario's attempts, which its
     /// assertions compare the node's later counts with.
     client_authentication_baseline: client_traffic::AuthenticationBaseline,
@@ -989,7 +1002,10 @@ impl fmt::Debug for ScenarioWorld {
             )
             .field("avro_http_field_types", &self.avro_http_field_types)
             .field("burst_raft_retention_peak", &self.burst_raft_retention_peak)
+            .field("refused_domain_creation", &self.refused_domain_creation)
             .field("saved_raft_log_heads", &self.saved_raft_log_heads)
+            .field("saved_raft_log_retentions", &self.saved_raft_log_retentions)
+            .field("saved_resource_revisions", &self.saved_resource_revisions)
             .field("transaction_qualification", &self.transaction_qualification)
             .field("temp_root_initialized", &self.temp_root.is_some())
             .field("browser_initialized", &self.browser.is_some())
@@ -1591,6 +1607,20 @@ async fn configure_stallable_tcp_endpoint(
     endpoint_key: &str,
     placeholder: &str,
 ) {
+    configure_stallable_tcp_endpoint_sending_through(world, name, endpoint_key, placeholder, None)
+        .await;
+}
+
+/// A stallable endpoint named `name` in front of `endpoint_key`, whose address replaces the
+/// dependency's in `placeholder`. With `send_buffer`, its connections to its clients send through
+/// a socket buffer of that many bytes.
+async fn configure_stallable_tcp_endpoint_sending_through(
+    world: &mut ScenarioWorld,
+    name: &str,
+    endpoint_key: &str,
+    placeholder: &str,
+    send_buffer: Option<u32>,
+) {
     let endpoint = world
         .dependencies
         .endpoints()
@@ -1605,9 +1635,12 @@ async fn configure_stallable_tcp_endpoint(
     let target_port = endpoint_url
         .port()
         .unwrap_or_else(|| panic!("{name} endpoint '{endpoint}' has no explicit port"));
-    let proxy = match name {
-        "pulsar" => StallableTcpProxy::start_pulsar(target_host, target_port).await,
-        _ => StallableTcpProxy::start(target_host, target_port).await,
+    let proxy = match (name, send_buffer) {
+        ("pulsar", _) => StallableTcpProxy::start_pulsar(target_host, target_port).await,
+        (_, Some(bytes)) => {
+            StallableTcpProxy::start_with_send_buffer(target_host, target_port, bytes).await
+        }
+        (_, None) => StallableTcpProxy::start(target_host, target_port).await,
     }
     .unwrap_or_else(|error| panic!("failed to start {name} stallable TCP endpoint: {error}"));
     endpoint_url
@@ -1711,11 +1744,23 @@ fn when_controlled_nats_endpoint_forwards_everything(world: &mut ScenarioWorld) 
     controlled_nats_endpoint(world).forward_everything();
 }
 
+#[when(expr = "the controlled NATS endpoint forwards with an advertised maximum of {int} bytes")]
+fn when_controlled_nats_endpoint_advertises_maximum(world: &mut ScenarioWorld, bytes: u32) {
+    controlled_nats_endpoint(world).forward_with_max_payload(bytes);
+}
+
 /// Each connection forwards `publishes` more publishes and then stops reading what its client
 /// sends, while what the server sends still reaches the client.
 #[when(expr = "the controlled NATS endpoint holds what each client sends after {int} publishes")]
 fn when_controlled_nats_endpoint_holds_after(world: &mut ScenarioWorld, publishes: usize) {
     controlled_nats_endpoint(world).hold_after(publishes);
+}
+
+/// Each client connected through the endpoint receives one message of `bytes` bytes beside what
+/// the server sends, as a server whose message is larger than the client takes.
+#[when(expr = "the controlled NATS endpoint sends each connected client a message of {int} bytes")]
+fn when_controlled_nats_endpoint_sends_message(world: &mut ScenarioWorld, bytes: usize) {
+    controlled_nats_endpoint(world).send_each_client_a_message(bytes);
 }
 
 #[when("the controlled NATS endpoint drops replies after its next publish")]
@@ -2070,6 +2115,24 @@ async fn then_the_stallable_endpoint_accepted_connection_after(
         humantime::format_duration(measured),
         humantime::format_duration(minimum)
     );
+}
+
+/// A client that stopped opens no other connection through the endpoint: the step holds the
+/// endpoint to the connections it accepted so far. That connection must never arrive, so the window
+/// only strengthens the assertion.
+#[then(expr = "the stallable endpoint {string} accepts no further connection within {string}")]
+async fn then_the_stallable_endpoint_accepts_no_further_connection(
+    world: &mut ScenarioWorld,
+    name: String,
+    window: String,
+) {
+    let accepted = world
+        .stallable_tcp_proxies
+        .get(&name)
+        .unwrap_or_else(|| panic!("no endpoint '{name}' was stood"))
+        .accepted_connections()
+        .len();
+    then_the_stallable_endpoint_accepts_no_connection_beyond(world, name, accepted, window).await;
 }
 
 /// A client that keeps a fixed number of connections to the endpoint opens no other one. That
@@ -2561,6 +2624,7 @@ async fn when_http_receiver_releases_held_responses(
         Ok(response) => response,
         Err(error) => panic!("invalid HTTP receiver response: {error}"),
     };
+    world.background_plexus_unblocked_at = Some(Instant::now());
     http_receiver(world, &name).set_held_response(Some(response));
 }
 
@@ -5030,6 +5094,24 @@ async fn start_ready_server_process_with_launch(
     world.server_process = Some(process);
 }
 
+/// Replaces the server process's interconnect private key with a FIFO that nothing writes to, and
+/// waits until the node's next reread of its interconnect TLS files waits to open it. That read
+/// never returns while the process lives, as a read from storage that stopped answering would.
+#[when("a read of the server process's interconnect TLS files never returns")]
+async fn when_server_process_tls_read_never_returns(world: &mut ScenarioWorld) {
+    let process = world
+        .server_process
+        .as_ref()
+        .verified("the preceding step started a nervix-server process");
+    process
+        .replace_interconnect_private_key_with_fifo()
+        .unwrap_or_else(|error| panic!("the private key could not become a FIFO: {error}"));
+    process
+        .wait_for_a_thread_opening_a_fifo()
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+}
+
 #[given(expr = "a nervix-server process is started with an open file limit of {int}")]
 async fn given_nervix_server_process_is_started_with_open_file_limit(
     world: &mut ScenarioWorld,
@@ -5073,6 +5155,34 @@ async fn given_nervix_server_process_is_started_with_these_options(
         });
     }
     start_ready_server_process(world, &options).await;
+}
+
+/// Starts a real server with an environment value, an option, or both. The table order is the
+/// order in which launch inputs are supplied, so precedence remains the command line's decision.
+#[given("a nervix-server process is started with these launch inputs")]
+async fn given_nervix_server_process_is_started_with_these_launch_inputs(
+    world: &mut ScenarioWorld,
+    #[step] step: &Step,
+) {
+    let table = step.table.as_ref().expect("the step lists launch inputs");
+    let mut inputs = Vec::with_capacity(table.rows.len());
+    for row in table.rows.iter().skip(1) {
+        let [source, name, value] = row.as_slice() else {
+            panic!("each row names its source, name and value, got {row:?}");
+        };
+        inputs.push(match source.as_str() {
+            "option" => ServerProcessOption::Written {
+                option: name.clone(),
+                value: value.clone(),
+            },
+            "environment" => ServerProcessOption::Environment {
+                variable: name.clone(),
+                value: value.clone(),
+            },
+            _ => panic!("unknown launch input source {source}"),
+        });
+    }
+    start_ready_server_process(world, &inputs).await;
 }
 
 #[when(
@@ -7474,7 +7584,7 @@ impl IngestorLogicTransportFixture {
                 r#"
       CREATE NATS CLIENT logic_nats
         CONFIG {
-          'addr' = '{{nats_addr}}'
+          'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
         };
 "#
             }
@@ -7493,6 +7603,7 @@ impl IngestorLogicTransportFixture {
         CONFIG {
           'addr' = '{{zeromq_ingest_addr}}',
           'bind' = 'true',
+          'max_connections' = '16',
           'max_message_size' = '16777216'
         };
 "#
@@ -8246,8 +8357,7 @@ fn build_ingestor_logic_commands(
         {}
         PARAMETRIZED BY by_logic_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       {}
 "#,
         output_schema.schema_name(),
@@ -8912,28 +9022,60 @@ async fn when_domains_are_created_in_a_burst(
     count: usize,
     prefix: String,
 ) {
+    create_domain_burst(world, count, &prefix, None).await;
+}
+
+/// Create the burst with every command answered within `bound`. A command that finds the leader's
+/// retained log above its cap waits for a purge to make room, and that wait counts against the
+/// bound as well.
+#[when(expr = "{int} domains named {string} are created on the leader node, each within {string}")]
+async fn when_domains_are_created_each_within(
+    world: &mut ScenarioWorld,
+    count: usize,
+    prefix: String,
+    bound: String,
+) {
+    let limit = parse_duration_text(&bound).unwrap_or_else(|error| {
+        panic!("the per-command bound {bound:?} must be a duration: {error:#}")
+    });
+    create_domain_burst(
+        world,
+        count,
+        &prefix,
+        Some(CommandBound { limit, text: bound }),
+    )
+    .await;
+}
+
+/// The longest a command of a domain burst may take to be answered, as the scenario wrote it.
+struct CommandBound {
+    limit: Duration,
+    text: String,
+}
+
+/// Create `count` domains through one session on the leader and record the leader's retained-log
+/// peak along the way.
+async fn create_domain_burst(
+    world: &mut ScenarioWorld,
+    count: usize,
+    prefix: &str,
+    bound: Option<CommandBound>,
+) {
     let leader = running_leader_node(world).await;
     let observer = world
         .fault_injection
         .consensus_observer(&crate::common::cluster::node_name(&leader));
     let mut retention_peak = observer.raft_log_retention();
-    let leader_uri = world
-        .cluster()
-        .grpc_uri(&leader)
-        .unwrap_or_else(|error| panic!("failed to resolve burst leader '{leader}': {error}"));
-    let connect_options = client_connect_options(&leader_uri)
-        .unwrap_or_else(|error| panic!("failed to configure burst client: {error}"));
-    let client =
-        Client::connect_with_options(&leader_uri, client_domain(&world.domain), connect_options)
-            .await
-            .unwrap_or_else(|error| panic!("failed to open burst client session: {error:#}"));
+    let client = connect_burst_client(world, &leader).await;
     for index in 0..count {
         nervix_primitives::task::consume_budget().await;
-        let name = burst_domain_name(&prefix, index);
+        let name = burst_domain_name(prefix, index);
+        let started = Instant::now();
         let outcome = client
             .execute(format!("CREATE DOMAIN {name};"))
             .await
             .unwrap_or_else(|error| panic!("creating domain '{name}' failed: {error:#}"));
+        let answered_after = started.elapsed();
         assert!(
             outcome.succeeded(),
             "creating domain '{name}' failed with {:?}: {}; diagnostics: {:?}",
@@ -8941,12 +9083,143 @@ async fn when_domains_are_created_in_a_burst(
             outcome.message,
             outcome.diagnostics,
         );
+        if let Some(bound) = &bound {
+            assert!(
+                answered_after <= bound.limit,
+                "creating domain '{name}' was answered after {answered_after:?}, beyond the {} \
+                 each command of the burst is allowed; leader retention: {:?}",
+                bound.text,
+                observer.raft_log_retention(),
+            );
+        }
         let retention = observer.raft_log_retention();
         if retention.retained_bytes > retention_peak.retained_bytes {
             retention_peak = retention;
         }
     }
     world.burst_raft_retention_peak = Some(retention_peak);
+}
+
+/// Open the session a domain burst runs its commands through, on `leader`.
+async fn connect_burst_client(world: &ScenarioWorld, leader: &str) -> Client {
+    let leader_uri = world
+        .cluster()
+        .grpc_uri(leader)
+        .unwrap_or_else(|error| panic!("failed to resolve burst leader '{leader}': {error}"));
+    let connect_options = client_connect_options(&leader_uri)
+        .unwrap_or_else(|error| panic!("failed to configure burst client: {error}"));
+    Client::connect_with_options(&leader_uri, client_domain(&world.domain), connect_options)
+        .await
+        .unwrap_or_else(|error| panic!("failed to open burst client session: {error:#}"))
+}
+
+/// A domain creation the leader refused, and how long its command waited for that answer.
+#[derive(Debug)]
+struct RefusedDomainCreation {
+    domain: String,
+    message: String,
+    answered_after: Duration,
+}
+
+/// Create domains through one session on the leader, one at a time, until the leader refuses one,
+/// and record that refusal. A scenario whose leader cannot reclaim its retained log uses it: once
+/// the log reaches its cap, the next command waits for the admission timeout and is refused.
+#[when(
+    expr = "at most {int} domains named {string} are created on the leader node until one is \
+            refused"
+)]
+async fn when_domains_are_created_until_one_is_refused(
+    world: &mut ScenarioWorld,
+    limit: usize,
+    prefix: String,
+) {
+    let leader = running_leader_node(world).await;
+    let observer = world
+        .fault_injection
+        .consensus_observer(&crate::common::cluster::node_name(&leader));
+    let client = connect_burst_client(world, &leader).await;
+    for index in 0..limit {
+        nervix_primitives::task::consume_budget().await;
+        let domain = burst_domain_name(&prefix, index);
+        let started = Instant::now();
+        let outcome = client
+            .execute(format!("CREATE DOMAIN {domain};"))
+            .await
+            .unwrap_or_else(|error| panic!("creating domain '{domain}' failed: {error:#}"));
+        let answered_after = started.elapsed();
+        if outcome.succeeded() {
+            continue;
+        }
+        world.refused_domain_creation = Some(RefusedDomainCreation {
+            domain,
+            message: outcome.message,
+            answered_after,
+        });
+        return;
+    }
+    panic!(
+        "the leader created all {limit} domains named '{prefix}' without refusing one; leader \
+         retention: {:?}",
+        observer.raft_log_retention(),
+    );
+}
+
+/// Check that the recorded refusal is the leader's retained raft log staying above `cap` bytes for
+/// the admission timeout `waited`.
+#[then(
+    expr = "the refused domain creation found the retained raft log above its {int}-byte cap for \
+            {string}"
+)]
+async fn then_the_refused_domain_creation_found_the_log_saturated(
+    world: &mut ScenarioWorld,
+    cap: u64,
+    waited: String,
+) {
+    let Some(refusal) = &world.refused_domain_creation else {
+        panic!("no domain creation was refused");
+    };
+    let saturated = format!("against a {cap}-byte cap and did not reclaim within {waited}");
+    assert!(
+        refusal.message.contains("the retained raft log holds")
+            && refusal.message.contains(&saturated),
+        "creating domain '{}' was refused with {:?}, not for a retained raft log above its \
+         {cap}-byte cap for {waited}",
+        refusal.domain,
+        refusal.message,
+    );
+}
+
+/// Check that the recorded refusal came no sooner than `minimum` after its command was sent, and
+/// within `bound`.
+#[then(
+    expr = "the refused domain creation was answered after at least {string} and within {string}"
+)]
+async fn then_the_refused_domain_creation_was_answered_within(
+    world: &mut ScenarioWorld,
+    minimum: String,
+    bound: String,
+) {
+    let earliest = parse_duration_text(&minimum).unwrap_or_else(|error| {
+        panic!("the earliest answer {minimum:?} must be a duration: {error:#}")
+    });
+    let latest = parse_duration_text(&bound)
+        .unwrap_or_else(|error| panic!("the bound {bound:?} must be a duration: {error:#}"));
+    let Some(refusal) = &world.refused_domain_creation else {
+        panic!("no domain creation was refused");
+    };
+    assert!(
+        refusal.answered_after >= earliest,
+        "creating domain '{}' was refused after {:?}, sooner than the {minimum} its command must \
+         wait for room",
+        refusal.domain,
+        refusal.answered_after,
+    );
+    assert!(
+        refusal.answered_after <= latest,
+        "creating domain '{}' was refused after {:?}, beyond {bound}",
+        refusal.domain,
+        refusal.answered_after,
+    );
 }
 
 fn burst_domain_name(prefix: &str, index: usize) -> String {
@@ -9370,6 +9643,99 @@ async fn given_node_raft_log_head_is_saved_before_stop(world: &mut ScenarioWorld
     );
 }
 
+#[given(expr = "node {string} raft log retention is saved")]
+fn given_node_raft_log_retention_is_saved(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    let observer = world
+        .fault_injection
+        .consensus_observer(&crate::common::cluster::node_name(&node_id));
+    let retention = observer.raft_log_retention();
+    world.saved_raft_log_retentions.insert(node_id, retention);
+}
+
+/// Wait until the node both covers more of its log with a snapshot and has purged more of it than
+/// it had when its retention was saved.
+#[then(
+    expr = "within {string} node {string} has snapshotted and purged its raft log beyond its \
+            saved retention"
+)]
+async fn then_node_snapshotted_and_purged_beyond_saved_retention(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let saved = world
+        .saved_raft_log_retentions
+        .get(&node_id)
+        .copied()
+        .verified("the scenario saved this node's raft log retention before the writes");
+    let observer = world
+        .fault_injection
+        .consensus_observer(&crate::common::cluster::node_name(&node_id));
+    let deadline = Instant::now()
+        + parse_duration_text(&duration).expect("step duration must be a valid duration");
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let retention = observer.raft_log_retention();
+        assert!(
+            retention.snapshot_index >= retention.purged_index,
+            "node '{node_id}' purged entries its snapshot does not cover: {retention:?}"
+        );
+        let snapshotted = retention.snapshot_index > saved.snapshot_index;
+        let purged = retention.purged_index > saved.purged_index;
+        if snapshotted && purged {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "within {duration} node '{node_id}' did not both take a new snapshot ({snapshotted}) \
+             and purge its covered log ({purged}): saved={saved:?} last={retention:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Watch the node's log retention through an idle window: with no change to its log, snapshot or
+/// purge, nothing wakes its retention and it measures nothing. A window in which the log changed
+/// was not idle, and the next window is watched instead.
+#[then(expr = "node {string} wakes its raft log retention no more over {string} of idle")]
+async fn then_node_retention_stays_idle(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    window: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let node = crate::common::cluster::node_name(&node_id);
+    let idle = parse_duration_text(&window).expect("the idle window must be a valid duration");
+    let observer = world.fault_injection.consensus_observer(&node);
+    for _ in 0..IDLE_RETENTION_WINDOWS {
+        nervix_primitives::task::consume_budget().await;
+        let log_before = observer.raft_log_retention();
+        let counted_before = world.fault_injection.consensus_retention_counts(&node);
+        nervix_primitives::time::sleep(idle).await;
+        let counted_after = world.fault_injection.consensus_retention_counts(&node);
+        let log_after = observer.raft_log_retention();
+        if log_after != log_before {
+            continue;
+        }
+        assert_eq!(
+            counted_after, counted_before,
+            "node '{node_id}' woke or measured its raft log retention over {window} in which its \
+             log stayed {log_after:?}"
+        );
+        return;
+    }
+    panic!(
+        "node '{node_id}''s raft log changed in each of {IDLE_RETENTION_WINDOWS} windows of \
+         {window}, so none of them was idle"
+    );
+}
+
+/// How many windows the idle retention check watches before it gives up on finding one in which
+/// the node's log stayed unchanged.
+const IDLE_RETENTION_WINDOWS: usize = 5;
+
 #[then(
     expr = "within {string} the leader node has purged its covered raft log beyond stopped node \
             {string}"
@@ -9624,6 +9990,7 @@ async fn given_cluster_is_started(world: &mut ScenarioWorld, node_count: usize) 
     world.last_broker_typed_headers.clear();
     world.last_pulsar_times = None;
     world.burst_raft_retention_peak = None;
+    world.refused_domain_creation = None;
     append_cucumber_log_line(&format!(
         "cluster start requested: nodes={node_count} domain={} test_id={}",
         world.domain, world.test_id
@@ -9967,7 +10334,7 @@ async fn when_wasm_processor_state_is_reset_for_branch(
     let branch = wasm_state_reset_branch(step);
     reset_wasm_processor_branch(world, processor, branch)
         .await
-        .unwrap_or_else(|error| panic!("WASM processor state reset failed: {error}"));
+        .unwrap_or_else(|error| panic!("WASM processor state reset failed: {error:#}"));
 }
 
 #[when(expr = "WASM processor {string} state reset for branch fails")]
@@ -10386,8 +10753,7 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
           {processor_parametrization}
           TO counted_secondary_events
           SET tenant = {tenant_expression},
-              note = coalesce(note, "{output_note}")
-          ON GLOBAL ERROR LOG;
+              note = coalesce(note, "{output_note}");
         "#
         )
     } else {
@@ -10410,8 +10776,7 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
           TO counted_input_events
           INHERIT ALL
           {ingestor_parametrization}
-          FLUSH IMMEDIATE
-          ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
         CREATE WASM PROCESSOR counting_guest FROM counted_input_events
           USING RESOURCE wasm_reset_guest VERSION 1
           FILE 'processors/filter_even.wasm'
@@ -10421,8 +10786,7 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
           {processor_parametrization}
           TO {output_relay}
           SET tenant = {tenant_expression},
-              note = coalesce(note, "{output_note}")
-          ON GLOBAL ERROR LOG;
+              note = coalesce(note, "{output_note}");
         {second_usage_commands}
         CREATE SUBSCRIPTION {subscription} TO {output_relay};
         START;
@@ -11634,6 +11998,32 @@ async fn given_entity_gate_deadline_is_configured(world: &mut ScenarioWorld, tim
     world.cluster_config.shutdown_timeout = world.cluster_config.shutdown_timeout.max(timeout);
 }
 
+#[given(expr = "the next entity drain waiting for an emitter in domain {string} is observed")]
+fn given_next_pending_entity_drain_is_observed(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    world
+        .fault_injection
+        .observe_next_pending_entity_drain(domain);
+}
+
+#[then(expr = "the entity drain waiting for an emitter in domain {string} is observed")]
+async fn then_pending_entity_drain_is_observed(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    if nervix_primitives::time::timeout(
+        Duration::from_secs(20),
+        world.fault_injection.wait_for_pending_entity_drain(&domain),
+    )
+    .await
+    .is_err()
+    {
+        panic!("the coordinator did not observe the pending entity drain for {domain}");
+    }
+}
+
 #[given(expr = "the next pending entity drain in domain {string} is forced to time out")]
 async fn given_next_pending_entity_drain_is_forced_to_time_out(
     world: &mut ScenarioWorld,
@@ -12084,6 +12474,41 @@ fn onnx_fixture_path(fixture: &str) -> PathBuf {
         .join("fixtures")
         .join("onnx")
         .join(fixture)
+}
+
+#[when(
+    expr = "installed model file {string} of resource {string} version {int} on node {string} \
+            becomes {word}"
+)]
+async fn when_installed_model_file_availability_changes(
+    world: &mut ScenarioWorld,
+    file: String,
+    resource: String,
+    version: u64,
+    node: String,
+    availability: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let path = world
+        .cluster()
+        .node_base_dir(&node)
+        .expect("the inferencer owner has a local test directory")
+        .join("db")
+        .join("resources")
+        .join(&world.domain)
+        .join(resource)
+        .join(version.to_string())
+        .join("content")
+        .join(file);
+    let parked = path.with_extension("unavailable");
+    let (from, to) = match availability.as_str() {
+        "unavailable" => (&path, &parked),
+        "available" => (&parked, &path),
+        _ => panic!("expected available or unavailable, got {availability}"),
+    };
+    tokio::fs::rename(from, to).await.unwrap_or_else(|error| {
+        panic!("could not move installed test model from {from:?} to {to:?} on {node}: {error}");
+    });
 }
 
 /// Writes every generated ONNX model into a fresh resource directory for `node_id` and registers
@@ -14299,6 +14724,50 @@ async fn when_interconnect_certificates_are_rotated(world: &mut ScenarioWorld) {
 }
 
 #[when(
+    expr = "a {int} node Nervix cluster attempts to start with classical interconnect credentials"
+)]
+async fn when_cluster_starts_with_classical_interconnect_credentials(
+    world: &mut ScenarioWorld,
+    node_count: usize,
+) {
+    initialize_scenario_identity(world);
+    let mut config = world.cluster_config.clone();
+    config.interconnect_certificate_profile =
+        crate::common::cluster::InterconnectCertificateProfile::Classical;
+    let attempt = Cluster::start_with_config(
+        node_count,
+        world.fault_injection.clone(),
+        config,
+        world.scenario_identity(),
+    )
+    .await;
+    match attempt {
+        Ok(cluster) => world.cluster = Some(cluster),
+        Err(error) => world.last_interconnect_attempt_error = Some(error.to_string()),
+    }
+}
+
+#[then("the classical interconnect credentials are allowed only by the ordinary build")]
+fn then_classical_interconnect_credentials_follow_the_build_policy(world: &mut ScenarioWorld) {
+    if nervix_crypto::provider::module_mode() == nervix_crypto::provider::ModuleMode::Fips {
+        assert!(
+            world
+                .last_interconnect_attempt_error
+                .as_deref()
+                .is_some_and(|error| error.contains("ML-DSA-65")),
+            "the FIPS build must require ML-DSA-65 credentials: {:?}",
+            world.last_interconnect_attempt_error
+        );
+    } else {
+        assert!(
+            world.cluster.is_some(),
+            "the ordinary build must accept the classical credentials: {:?}",
+            world.last_interconnect_attempt_error
+        );
+    }
+}
+
+#[when(
     expr = "an interconnect peer with {string} credentials attempts to connect to node {string}"
 )]
 async fn when_interconnect_peer_with_invalid_credentials_attempts_to_connect(
@@ -14327,6 +14796,89 @@ fn then_interconnect_peer_is_rejected(world: &mut ScenarioWorld) {
         world.last_interconnect_attempt_error.is_some(),
         "the invalid interconnect peer unexpectedly connected"
     );
+}
+
+#[given(expr = "interconnect credentials are issued through {string}")]
+fn given_interconnect_credentials_are_issued_through(world: &mut ScenarioWorld, shape: String) {
+    world.cluster_config.interconnect_credential_shape = match shape.as_str() {
+        "an intermediate authority" => InterconnectCredentialShape::Intermediate,
+        "one of several trust anchors" => InterconnectCredentialShape::SeveralAnchors,
+        other => panic!("unknown interconnect credential shape '{other}'"),
+    };
+}
+
+#[when(
+    expr = "a {int} node Nervix cluster attempts to start with interconnect credentials its \
+            certificate authority file did not issue"
+)]
+async fn when_cluster_starts_with_credentials_its_ca_file_did_not_issue(
+    world: &mut ScenarioWorld,
+    node_count: usize,
+) {
+    initialize_scenario_identity(world);
+    let mut config = world.cluster_config.clone();
+    config.interconnect_credential_shape = InterconnectCredentialShape::UnrelatedAnchor;
+    let attempt = Cluster::start_with_config(
+        node_count,
+        world.fault_injection.clone(),
+        config,
+        world.scenario_identity(),
+    )
+    .await;
+    match attempt {
+        Ok(cluster) => world.cluster = Some(cluster),
+        Err(error) => world.last_interconnect_attempt_error = Some(error.to_string()),
+    }
+}
+
+#[then(
+    "the start is refused because the node certificate does not chain to the certificate \
+     authority file"
+)]
+fn then_start_is_refused_for_a_certificate_its_ca_file_did_not_issue(world: &mut ScenarioWorld) {
+    assert!(
+        world.cluster.is_none(),
+        "a node started with a certificate its CA file did not issue"
+    );
+    let error = world
+        .last_interconnect_attempt_error
+        .as_deref()
+        .unwrap_or_default();
+    assert!(
+        error.contains("cannot authenticate this node as a TLS client"),
+        "the start must name the certificate path its CA file does not complete: {error}"
+    );
+}
+
+#[when(
+    "the interconnect certificate authority file is replaced by an unrelated certificate authority"
+)]
+async fn when_interconnect_ca_file_is_replaced_by_an_unrelated_authority(
+    world: &mut ScenarioWorld,
+) {
+    world
+        .cluster_mut()
+        .replace_interconnect_trust_with_unrelated_authority()
+        .await
+        .expect("failed to replace the interconnect CA file");
+}
+
+#[then(
+    expr = "an interconnect peer with credentials from the original certificate authority \
+            connects to node {string}"
+)]
+async fn then_peer_with_original_credentials_connects(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .cluster()
+        .attempt_interconnect_with_valid_credentials(&node_id)
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "node '{node_id}' refused credentials from the authority it trusted before: \
+                 {error}"
+            )
+        });
 }
 
 #[when(expr = "a silent peer starts an interconnect handshake with node {string}")]
@@ -14401,7 +14953,7 @@ async fn when_application_revision_responses_are_released(
     node_id: String,
 ) {
     let node_id = expand_placeholders(world, &node_id);
-    world.progress_hold_released_at = Some(Instant::now());
+    world.background_plexus_unblocked_at = Some(Instant::now());
     world
         .cluster()
         .release_application_revision_responses_from(&node_id);
@@ -14444,7 +14996,7 @@ async fn when_application_progress_reports_are_released(
     node_id: String,
 ) {
     let node_id = expand_placeholders(world, &node_id);
-    world.progress_hold_released_at = Some(Instant::now());
+    world.background_plexus_unblocked_at = Some(Instant::now());
     world
         .cluster()
         .release_application_progress_reports_from(&node_id);
@@ -14457,8 +15009,8 @@ async fn then_background_plexus_execution_succeeds_after_the_release(
 ) {
     let bound = parse_duration_text(&duration).expect("step duration must be a valid duration");
     let released_at = world
-        .progress_hold_released_at
-        .verified("a preceding step released a held application progress path");
+        .background_plexus_unblocked_at
+        .verified("a preceding step released work the background execution is waiting for");
     let finished_at = world
         .background_plexus_finished_at
         .take()
@@ -14467,7 +15019,10 @@ async fn then_background_plexus_execution_succeeds_after_the_release(
         .background_plexus
         .take()
         .verified("a preceding step started a background Plexus execution");
-    let output = nervix_primitives::time::timeout(bound, task)
+    let deadline = released_at
+        .checked_add(bound)
+        .assured("the scenario measures a short delay after the release");
+    let output = nervix_primitives::time::timeout_at(deadline, task)
         .await
         .unwrap_or_else(|error| {
             panic!("the background Plexus execution did not finish within {duration}: {error}")
@@ -14479,13 +15034,16 @@ async fn then_background_plexus_execution_succeeds_after_the_release(
         .verified("the background task records when it finished before it returns");
     assert!(
         finished_at >= released_at,
-        "the background Plexus execution finished {:?} before the held progress path was \
-         released, so something other than the released path completed it",
+        "the background Plexus execution finished {:?} before the held work was released",
         released_at.saturating_duration_since(finished_at)
     );
+    let elapsed = finished_at.duration_since(released_at);
+    assert!(
+        elapsed <= bound,
+        "the background Plexus execution finished {elapsed:?} after release, past {bound:?}"
+    );
     append_cucumber_log_line(&format!(
-        "background Plexus execution finished {:?} after the held progress path was released",
-        finished_at.saturating_duration_since(released_at)
+        "background Plexus execution finished {elapsed:?} after the held work was released"
     ));
     world.last_command_output = Some(output);
 }
@@ -15047,6 +15605,44 @@ fn when_every_node_refuses_next_subscription_opening(world: &mut ScenarioWorld) 
             .fault_injection
             .refuse_next_subscription_opening_on(crate::common::cluster::node_name(&node_id));
     }
+}
+
+/// The request kind a scenario names when it breaks the link under one request sent to a node.
+fn link_break_request(request: &str) -> LinkBreakRequest {
+    match request {
+        "subscription interest visibility check" => {
+            LinkBreakRequest::SubscriptionInterestVisibility
+        }
+        "domain clock progress" => LinkBreakRequest::DomainClockProgress,
+        other => panic!("no scenario breaks a link under a request named '{other}'"),
+    }
+}
+
+/// Arms the transport of whichever node next sends `request` to `node_id` to close the connection
+/// that request leased before it is sent, as a link that breaks while the request is on its way.
+#[when(expr = "the link to node {string} breaks under the next {string} sent to it")]
+fn when_link_breaks_under_next_request(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    request: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    world.fault_injection.break_link_under_next(
+        crate::common::cluster::node_name(&node_id),
+        link_break_request(&request),
+    );
+}
+
+#[then(expr = "the link to node {string} broke under a {string}")]
+fn then_link_broke_under_request(world: &mut ScenarioWorld, node_id: String, request: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    assert!(
+        world.fault_injection.link_broke_under(
+            &crate::common::cluster::node_name(&node_id),
+            link_break_request(&request),
+        ),
+        "no node broke its link to node '{node_id}' under a {request}, as the scenario armed"
+    );
 }
 
 #[then(expr = "node {string} refused a subscription interest visibility check")]
@@ -16773,6 +17369,185 @@ async fn given_resource_installation_failure(world: &mut ScenarioWorld, node_id:
         .fail_next_resource_installation_on(crate::common::cluster::node_name(&node_id));
 }
 
+#[given(expr = "resource fetches on node {string} fail until released")]
+fn given_resource_fetches_fail_until_released(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .block_resource_fetches_on(crate::common::cluster::node_name(&node_id));
+}
+
+#[when(expr = "resource fetches on node {string} resume")]
+fn when_resource_fetches_resume(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .allow_resource_fetches_on(&crate::common::cluster::node_name(&node_id));
+}
+
+#[then(expr = "within {string} node {string} has at least {int} failed resource fetches")]
+async fn then_node_has_failed_resource_fetches(
+    world: &mut ScenarioWorld,
+    within: String,
+    node_id: String,
+    expected: usize,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let within = parse_duration_text(&within).expect("the observation budget is valid");
+    let node = crate::common::cluster::node_name(&node_id);
+    let deadline = Instant::now() + within;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let failures = world.fault_injection.resource_fetch_failures(&node);
+        if failures >= u64::try_from(expected).expect("the expected count fits in u64") {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node '{node_id}' recorded only {failures} failed fetches before {within:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[then(expr = "node {string} resource fetch attempt count is {int}")]
+fn then_node_resource_fetch_attempt_count(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    expected: usize,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let attempts = world
+        .fault_injection
+        .resource_fetch_attempts(&crate::common::cluster::node_name(&node_id));
+    assert_eq!(
+        attempts,
+        u64::try_from(expected).expect("the expected count fits in u64"),
+        "node '{node_id}' fetched an unexpected number of resource archives"
+    );
+}
+
+#[given(expr = "node {string} resource revision is saved")]
+async fn given_node_resource_revision_is_saved(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    let observer = world
+        .fault_injection
+        .consensus_observer(&crate::common::cluster::node_name(&node_id));
+    let resources = observer.subscribe_resources();
+    let revision = *resources.borrow();
+    let state = observer.current_resources().await;
+    world.saved_resource_states.insert(node_id.clone(), state);
+    world.saved_resource_revisions.insert(node_id, revision);
+}
+
+#[given(expr = "node {string} resource replication pass count is saved")]
+fn given_node_resource_replication_pass_count_is_saved(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    let node = crate::common::cluster::node_name(&node_id);
+    let count = world.fault_injection.resource_reconciliation_passes(&node);
+    world
+        .saved_resource_passes
+        .insert(node_id, (count, Instant::now()));
+}
+
+#[then(expr = "node {string} resource replication pass rate is reported for the upload burst")]
+fn then_node_resource_replication_pass_rate_is_reported(
+    world: &mut ScenarioWorld,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let (before, started_at) = world
+        .saved_resource_passes
+        .remove(&node_id)
+        .expect("the scenario saved this node's resource pass count");
+    let after = world
+        .fault_injection
+        .resource_reconciliation_passes(&crate::common::cluster::node_name(&node_id));
+    let passes = after
+        .checked_sub(before)
+        .expect("the pass count only increases");
+    let seconds = started_at.elapsed().as_secs_f64();
+    assert!(passes > 0, "the uploads must wake resource replication");
+    println!(
+        "RESOURCE_BURST_PASSES node={node_id} passes={passes} elapsed_s={seconds:.3} \
+         passes_per_s={:.2}",
+        f64::from(u32::try_from(passes).expect("the scenario pass count fits in u32")) / seconds
+    );
+}
+
+#[then(expr = "within {string} node {string} resource replication makes no new pass for {string}")]
+async fn then_node_resource_replication_becomes_idle(
+    world: &mut ScenarioWorld,
+    within: String,
+    node_id: String,
+    quiet: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let within = parse_duration_text(&within).expect("the observation budget is valid");
+    let quiet = parse_duration_text(&quiet).expect("the quiet interval is valid");
+    let node = crate::common::cluster::node_name(&node_id);
+    let deadline = Instant::now() + within;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let before = world.fault_injection.resource_reconciliation_passes(&node);
+        nervix_primitives::time::sleep(quiet).await;
+        let after = world.fault_injection.resource_reconciliation_passes(&node);
+        if after == before {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node '{node_id}' kept checking idle resources: {before} to {after} passes"
+        );
+    }
+}
+
+#[then(expr = "node {string} resource revision remains unchanged for {string}")]
+async fn then_node_resource_revision_remains_unchanged(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    duration: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let duration = parse_duration_text(&duration).expect("the observation duration is valid");
+    let mut expected = *world
+        .saved_resource_revisions
+        .get(&node_id)
+        .expect("the scenario saved this node's resource revision");
+    let mut expected_state = world
+        .saved_resource_states
+        .get(&node_id)
+        .cloned()
+        .expect("the scenario saved this node's resource state");
+    let observer = world
+        .fault_injection
+        .consensus_observer(&crate::common::cluster::node_name(&node_id));
+    let deadline = Instant::now() + duration;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let resources = observer.subscribe_resources();
+        let revision = *resources.borrow();
+        if revision != expected {
+            let state = observer.current_resources().await;
+            assert_eq!(
+                state.replicas, expected_state.replicas,
+                "node '{node_id}' changed a replica status while its failed copy was retrying"
+            );
+            assert_ne!(
+                state, expected_state,
+                "node '{node_id}' committed the same resource state again without changing an \
+                 outcome"
+            );
+            expected = revision;
+            expected_state = state;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[given(
     expr = "node {string} refuses its next uploaded resource version publication as a lost \
             leadership"
@@ -18343,6 +19118,56 @@ async fn given_next_domain_clock_authority_proposal_is_rejected(
         ));
 }
 
+#[when(expr = "node {string} records a departed clock owner for domain {string}")]
+async fn when_a_departed_clock_owner_is_recorded(
+    world: &mut ScenarioWorld,
+    node: String,
+    domain: String,
+) {
+    let node = crate::common::cluster::node_name(&expand_placeholders(world, &node));
+    let domain = nervix_models::DomainName::parse(&expand_placeholders(world, &domain))
+        .assured("the scenario domain is a valid name");
+    world
+        .fault_injection
+        .assign_clock_to_departed_node(&node, domain)
+        .await
+        .unwrap_or_else(|error| panic!("could not record the departed clock owner: {error:#}"));
+}
+
+#[then(
+    expr = "within {string} node {string} records a live clock owner for domain {string} after \
+            its refused proposal"
+)]
+async fn then_refused_clock_owner_is_replaced(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node: String,
+    domain: String,
+) {
+    let limit = parse_duration_text(&duration).assured("the scenario duration is valid");
+    let node = crate::common::cluster::node_name(&expand_placeholders(world, &node));
+    let domain = nervix_models::DomainName::parse(&expand_placeholders(world, &domain))
+        .assured("the scenario domain is a valid name");
+    let replacement = nervix_primitives::time::timeout(
+        limit,
+        world
+            .fault_injection
+            .wait_for_live_clock_owner(&node, &domain),
+    )
+    .await;
+    assert!(
+        !world
+            .fault_injection
+            .domain_clock_authority_proposal_rejection_is_armed(&node),
+        "the clock move did not exercise its armed refusal"
+    );
+    assert!(
+        replacement.is_ok(),
+        "node '{node}' did not commit a live clock owner for '{domain}' within {limit:?} after \
+         the refusal"
+    );
+}
+
 #[then(
     expr = "within {string} domain clock progress for domain {string} reaches the delivery pause"
 )]
@@ -18859,6 +19684,57 @@ async fn when_emitter_enters_fault_mode(world: &mut ScenarioWorld, emitter: Stri
     world.cluster().fail_emitter_on_all_nodes(&emitter);
 }
 
+#[given(
+    expr = "the next forward from processor {string} to relay {string} in domain {string} is \
+            refused"
+)]
+#[when(
+    expr = "the next forward from processor {string} to relay {string} in domain {string} is \
+            refused"
+)]
+fn given_processor_forward_refused(
+    world: &mut ScenarioWorld,
+    processor: String,
+    relay: String,
+    domain: String,
+) {
+    let processor = expand_placeholders(world, &processor);
+    let relay = expand_placeholders(world, &relay);
+    let domain = expand_placeholders(world, &domain);
+    world
+        .cluster()
+        .refuse_next_processor_forward(&domain, &processor, &relay);
+}
+
+#[then(
+    expr = "the forward from processor {string} to relay {string} in domain {string} was refused"
+)]
+async fn then_processor_forward_was_refused(
+    world: &mut ScenarioWorld,
+    processor: String,
+    relay: String,
+    domain: String,
+) {
+    let processor = expand_placeholders(world, &processor);
+    let relay = expand_placeholders(world, &relay);
+    let domain = expand_placeholders(world, &domain);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        if world
+            .cluster()
+            .processor_forward_refusal_fired(&domain, &processor, &relay)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the named processor route did not reach its injected forward refusal in 30s"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[when(expr = "emitter {string} enters stall mode")]
 async fn when_emitter_enters_stall_mode(world: &mut ScenarioWorld, emitter: String) {
     let emitter = expand_placeholders(world, &emitter);
@@ -18871,6 +19747,9 @@ async fn when_emitter_enters_stall_mode(world: &mut ScenarioWorld, emitter: Stri
 #[then(expr = "emitter {string} leaves stall mode")]
 async fn when_emitter_leaves_fault_mode(world: &mut ScenarioWorld, emitter: String) {
     let emitter = expand_placeholders(world, &emitter);
+    if world.background_plexus_finished_at.is_some() {
+        world.background_plexus_unblocked_at = Some(Instant::now());
+    }
     world.cluster().clear_emitter_fault_on_all_nodes(&emitter);
 }
 
@@ -24384,6 +25263,28 @@ async fn when_these_plexus_commands_are_executed_on_node(
     world.active_session_has_subscription = commands_update_subscription_state(false, &commands);
 }
 
+/// Runs the commands on `node_id` and records how long they took to complete, for a step that
+/// bounds that duration.
+#[when(expr = "these Plexus commands are executed on node {string} while timing them")]
+async fn when_these_plexus_commands_are_executed_on_node_while_timing_them(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    #[step] step: &Step,
+) {
+    world.last_command_error = None;
+    world.last_command_output = None;
+    let node_id = expand_placeholders(world, &node_id);
+    let commands = expand_placeholders(world, docstring(step));
+    let started = Instant::now();
+    let session = execute_plexus_commands_on_node(world, &node_id, &commands)
+        .await
+        .expect("failed to execute the timed Plexus commands on the requested node");
+    world.last_cluster_operation_elapsed = Some(started.elapsed());
+    world.active_session = Some(session);
+    world.active_session_node = Some(node_id);
+    world.active_session_has_subscription = commands_update_subscription_state(false, &commands);
+}
+
 /// Hold every byte of bulk memory on every node but `room`, and give it all back once `duration`
 /// has passed. The scenario goes on while it is held, so a state write a stopping node makes waits
 /// out the rest of that time, and the release does not depend on the step that stops the node. The
@@ -25047,13 +25948,13 @@ impl UnacknowledgedSourceFixture {
             Self::Nats => {
                 r#"
       CREATE NATS CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{nats_addr}}'
+        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
       };"#
             }
             Self::Pulsar => {
                 r#"
       CREATE PULSAR CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{pulsar_addr}}'
+        'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576
       };"#
             }
             Self::RabbitMq => {
@@ -25066,7 +25967,7 @@ impl UnacknowledgedSourceFixture {
                 r#"
       CREATE REDIS CLIENT unacknowledged_client POOL SIZE MIN 1 MAX 4 CONFIG {
         'addr' = '{{redis_addr}}',
-        'subscription_buffer_messages' = '1024',
+        'max_message_size' = '1048576',
         'idle_timeout_ms' = '30000'
       };"#
             }
@@ -25088,6 +25989,7 @@ impl UnacknowledgedSourceFixture {
       CREATE ZEROMQ CLIENT unacknowledged_client CONFIG {
         'addr' = '{{zeromq_ingest_addr}}',
         'bind' = 'true',
+        'max_connections' = '16',
         'max_message_size' = '16777216'
       };"#
             }
@@ -25171,7 +26073,7 @@ impl UnacknowledgedSourceFixture {
         {source}
         DECODE USING unacknowledged_codec
         TO unacknowledged_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION unacknowledged_subscription TO unacknowledged_events;
 "#,
             client = self.client_fragment(),
@@ -31142,6 +32044,70 @@ async fn then_cluster_observability_metric_eventually_totals(
     );
 }
 
+/// Count a branch owner's existing metric without requiring a public way to name that owner.
+/// A stopped node is excluded because its metrics endpoint has closed.
+#[then(
+    expr = "cluster observability metric {string} across nodes except {string} with labels \
+            eventually totals {int}"
+)]
+async fn then_surviving_cluster_observability_metric_eventually_totals(
+    world: &mut ScenarioWorld,
+    metric_name: String,
+    excluded_node: String,
+    expected: i64,
+    #[step] step: &Step,
+) {
+    let excluded_node = expand_placeholders(world, &excluded_node);
+    let expanded = expand_placeholders(world, docstring(step));
+    let labels = expanded
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let expected: f64 = expected.approx_into();
+    let mut observed = BTreeMap::new();
+    let outcome =
+        nervix_primitives::time::timeout(common::status_request::STATUS_WAIT_BUDGET, async {
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                observed.clear();
+                let mut total = 0.0;
+                let mut exposed = false;
+                for node in world
+                    .cluster()
+                    .node_ids()
+                    .into_iter()
+                    .filter(|node| node != &excluded_node)
+                {
+                    nervix_primitives::task::consume_budget().await;
+                    let value = world
+                        .cluster()
+                        .sum_declared_observability_metric(&node, &metric_name, &labels)
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!("node '{node}' did not report '{metric_name}': {error}")
+                        });
+                    if let Some(value) = value {
+                        exposed = true;
+                        total += value;
+                    }
+                    observed.insert(node, value);
+                }
+                if exposed && total == expected {
+                    break;
+                }
+                nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+    assert!(
+        outcome.is_ok(),
+        "metric '{metric_name}' with labels {labels:?} across nodes except '{excluded_node}' did \
+         not total {expected}: {observed:?}"
+    );
+}
+
 /// Like the step above, for a family whose series a node exposes only once it has counted one,
 /// such as `nervix_message_errors_total`: a node that declares no such family has counted nothing
 /// and contributes zero, while the total still has to come from the nodes that do.
@@ -33898,6 +34864,49 @@ async fn when_nats_message_is_published(
         .publish_nats(&subject, &payload)
         .await
         .expect("failed to publish nats message");
+}
+
+#[when(expr = "One NATS message is published to subject {string}")]
+async fn when_one_nats_message_is_published(
+    world: &mut ScenarioWorld,
+    subject: String,
+    #[step] step: &Step,
+) {
+    let subject = expand_placeholders(world, &subject);
+    let payload = expand_placeholders(world, docstring(step));
+    world
+        .cluster()
+        .publish_nats_payloads(&subject, &[payload])
+        .await
+        .expect("failed to publish one NATS message");
+}
+
+#[when(expr = "NATS message with headers {string} is published to subject {string}")]
+async fn when_nats_message_with_headers_is_published(
+    world: &mut ScenarioWorld,
+    headers: String,
+    subject: String,
+    #[step] step: &Step,
+) {
+    let subject = expand_placeholders(world, &subject);
+    let payload = expand_placeholders(world, docstring(step));
+    let headers = headers
+        .split(',')
+        .map(str::trim)
+        .filter(|header| !header.is_empty())
+        .map(|header| {
+            header
+                .split_once('=')
+                .assured("the scenario writes each NATS header as name=value")
+        })
+        .collect::<Vec<_>>();
+    if let Err(error) = world
+        .cluster()
+        .publish_nats_with_headers(&subject, &payload, &headers)
+        .await
+    {
+        panic!("failed to publish NATS message with headers: {error:#}");
+    }
 }
 
 #[when(expr = "NATS message with reply {string} is published to subject {string}")]
@@ -36678,6 +37687,70 @@ async fn then_node_eventually_accepts_http_traffic(
             }
         }
     }
+}
+
+/// Start with the announcement held so the runtime has to wait for a new committed record.
+/// Observe admission through the restarted server's persisted HTTP endpoint.
+#[when(
+    expr = "node {string} restarts and resumes HTTP intake within {string} for host {string} path \
+            {string}"
+)]
+async fn when_node_restarts_and_resumes_intake(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    limit: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let payload = expand_placeholders(world, docstring(step));
+    let limit = parse_duration_text(&limit).expect("step duration must be valid");
+    let started = Instant::now();
+    world
+        .cluster_mut()
+        .start_node_until_observable(&node_id)
+        .await
+        .expect("failed to restart observable node");
+    assert!(
+        world
+            .cluster()
+            .publish_http(&node_id, &host, &path, &payload)
+            .await
+            .is_err(),
+        "the held record must keep the restarted HTTP intake closed"
+    );
+    world
+        .fault_injection
+        .release_node_record_announcement(&crate::common::cluster::node_name(&node_id));
+    let released = Instant::now();
+    let admitted = nervix_primitives::time::timeout_at(started + limit, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if world
+                .cluster()
+                .publish_http(&node_id, &host, &path, &payload)
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            nervix_primitives::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    append_cucumber_log_line(&format!(
+        "node '{node_id}' HTTP intake after {:?} from restart, {:?} from announcement release: {}",
+        started.elapsed(),
+        released.elapsed(),
+        admitted.is_ok(),
+    ));
+    assert!(
+        admitted.is_ok(),
+        "node '{node_id}' did not resume HTTP intake within {limit:?} after restart"
+    );
 }
 
 #[then(
@@ -42419,7 +43492,7 @@ fn run_scenario_process(helper_scope: Option<OsString>) {
 /// The environment variable naming the directory a diagnostic scenario binary records its deadlock
 /// evidence in, the same one a diagnostic server reads.
 #[cfg(feature = "deloxide")]
-const DEADLOCK_EVIDENCE_ENV: &str = "NERVIX_DEADLOCK_EVIDENCE";
+const DEADLOCK_EVIDENCE_ENV: &str = "NERVIX_DEADLOCK_EVIDENCE_DIRECTORY";
 
 /// Start this process's deadlock diagnostics, or end the process: its tracked locks refuse to run
 /// without them.
@@ -42851,6 +43924,8 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 world.zeromq_emit_refusal = None;
                 world.scripted_zeromq_pusher = None;
                 world.scripted_zeromq_listener = None;
+                world.zeromq_pushers.clear();
+                world.zeromq_emission_puller = None;
                 // The ZeroMQ and syslog ports the scenario drew for itself were bound by its nodes
                 // and its observers, and both are gone by now, so the holds on the addresses its
                 // nodes bound let go, and the ports go back to the pool the next scenario draws

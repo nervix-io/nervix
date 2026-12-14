@@ -127,7 +127,7 @@ impl BackupCutGate {
                         return;
                     };
                     nervix_primitives::select! {
-                        () = nervix_primitives::time::sleep(remaining) => return,
+                        () = nervix_primitives::declare_timer!(pacing, "Makes the injected delay last for the duration supplied by the test", nervix_primitives::time::sleep(remaining)) => return,
                         changed = held.changed() => {
                             changed.assured("the gate owns its state sender while a cut waits at it");
                         }

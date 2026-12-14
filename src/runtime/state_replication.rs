@@ -144,7 +144,12 @@ impl Runtime {
         if let Some(store) = self.inner.state_store.as_ref() {
             store.persist_latest_snapshot(&placement, lsm, &snapshot.payload)?;
         }
-        let lifecycle = self.replicated_branch_lifecycle(&placement);
+        let lifecycle = nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "a changed partition registry publishes one lifecycle checkpoint to its retained \
+             replicas",
+            self.replicated_branch_lifecycle(&placement),
+        );
         lifecycle.publish(snapshot);
         self.announce_checkpoint(&placement, lifecycle.replication(), lsm);
         Ok(())
@@ -711,7 +716,7 @@ impl Runtime {
                     changed.is_ok() && !*shutdown_rx.borrow()
                 }
                 _ = replication.next_announcement() => true,
-                _ = sleep(poll_interval) => true,
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Replica sync trigger (hybrid). https://app.clickup.com/t/86bd9gucu", sleep(poll_interval)) => true,
             }
         }
     }
@@ -941,7 +946,11 @@ impl Runtime {
     }
 
     pub(super) fn node_has_branch_lifecycle(kind: ModelKind) -> bool {
-        kind.is_processor() || matches!(kind, ModelKind::Ingestor | ModelKind::Reingestor)
+        kind.is_processor()
+            || matches!(
+                kind,
+                ModelKind::Ingestor | ModelKind::Reingestor | ModelKind::Parametrizer
+            )
     }
 
     fn expected_ownership_handoff_placements(

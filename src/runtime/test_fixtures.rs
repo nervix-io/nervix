@@ -27,10 +27,10 @@ use arrow_schema::Schema as ArrowSchema;
 use nervix_models::{
     Assignment, AssignmentTarget, AssignmentTargetScope, ClusterNodeIncarnation, ClusterNodeName,
     CreateParametrizer, CreateSchema, DomainConfig, DomainName, DomainPace, DomainState,
-    DomainStatus, ErrorArms, Expression, FieldName, FieldReference, FieldScope, GeneralErrorPolicy,
-    IngestQuiesceMode, IngestorName, ModelKind, ModelName, NodeParametrization, ParametrizerName,
-    ParseAsType, ProcessorOutput, ProcessorOutputs, RelayName, ResolvedParametrization,
-    RouteParametrization, SchemaField, SchemaFingerprint, SchemaName, Timestamp,
+    DomainStatus, ErrorArms, Expression, FieldName, FieldReference, FieldScope, IngestQuiesceMode,
+    IngestorName, ModelKind, ModelName, NodeParametrization, ParametrizerName, ParseAsType,
+    ProcessorOutput, ProcessorOutputs, RelayName, ResolvedParametrization, RouteParametrization,
+    SchemaField, SchemaFingerprint, SchemaName, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, watch},
@@ -1334,8 +1334,35 @@ pub(super) fn install_test_domain_execution(
     nodes: Vec<NodeSchedule>,
     routing: DomainRoutingSnapshot,
 ) {
+    install_test_domain_revision(
+        runtime,
+        domain,
+        test_execution_revision(domain, nodes),
+        routing,
+    );
+}
+
+/// The revision of `domain` that schedules no node and commits `topology`, as the cluster commits
+/// the partitions it observed for the domain's ingestors.
+pub(super) fn test_topology_revision(
+    domain: &DomainName,
+    topology: nervix_models::PartitionTopology,
+) -> Arc<ExecutionRevision> {
+    let mut scheduled = ScheduledDomain::new(domain.clone(), Vec::new(), Vec::new());
+    scheduled.schedule.partition_topology = topology;
+    ExecutionRevision::from_scheduled(&scheduled)
+        .assured("the test fixture schedules a complete domain revision")
+}
+
+/// Installs `revision` as the execution of `domain` through the path that installs every rebuilt
+/// execution, which announces it to the waits on what it commits.
+pub(super) fn install_test_domain_revision(
+    runtime: &Runtime,
+    domain: &DomainName,
+    revision: Arc<ExecutionRevision>,
+    routing: DomainRoutingSnapshot,
+) {
     let (shutdown, _) = watch::channel(false);
-    let revision = test_execution_revision(domain, nodes);
     runtime.install_domain_execution(
         domain,
         DomainExecution {
@@ -1398,7 +1425,6 @@ pub(super) fn junction_branch_template(
         parametrizer: None,
         branch_ttl: None,
         branch_max_branches: None,
-        general_error_policy: GeneralErrorPolicy::Log,
         relays: HashMap::default(),
         processors: [(
             processor.clone(),
@@ -1407,7 +1433,6 @@ pub(super) fn junction_branch_template(
                 processor,
                 input_relays: vec![input_relay],
                 input_collect_policies: HashMap::default(),
-                general_error_policy: GeneralErrorPolicy::Log,
                 from_where: HashMap::default(),
                 compiled_from_where: HashMap::default(),
                 filter_where: None,
@@ -1531,13 +1556,13 @@ pub(super) fn emitter_context() -> EmitterConnectorContext {
         ),
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         task_end: nervix_primitives::sync::CancellationToken::new(),
+        client_stop: nervix_connector::ClientReceiveStop::default(),
         lost_in_flight: None,
         runtime,
         clock: test_domain_clock(&domain),
         domain,
         emitter,
         unit: Unit::SINGLE,
-        general_error_policy: GeneralErrorPolicy::Log,
         udfs: None,
     }
 }

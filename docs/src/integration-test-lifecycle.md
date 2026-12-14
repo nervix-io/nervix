@@ -753,7 +753,7 @@ A scenario binary built for the `deloxide` mode, which `just test-deloxide`, `ju
 deadlock diagnostics in `main`, right after it configures the lifecycle of its test dependencies and
 before it builds its runtime, so its one detector is installed before any tracked lock or runtime
 worker exists and every in-process node shares it; the helper process that holds a dependency
-container open starts its own. It records its evidence in `NERVIX_DEADLOCK_EVIDENCE` when that is
+container open starts its own. It records its evidence in `NERVIX_DEADLOCK_EVIDENCE_DIRECTORY` when that is
 set. A binary whose diagnostics cannot start exits with status `4` before any scenario runs, and the
 first active deadlock any of its tracked locks reports ends the whole run with status `3`, its
 description on standard error. A server child started with the fixture's deadlock evidence option
@@ -3338,6 +3338,21 @@ the fixture kills the process, so cleanup never waits for a graceful stop and a 
 never leaves a server running. What the process does between a signal and its exit is product
 behavior; see [Shutdown And Recovery](./shutdown.md#exit-status).
 
+**A process that does not exit.** A process still running when its exit wait ends describes itself
+before the fixture's drop kills it. The failure quotes the observation of the process and its host
+that a failed startup quotes, described below, and the stack of every thread, which `gdb` reads from
+outside the process. The observation says what each thread waits in; the stacks say which code
+waits, which the observation cannot: a server's runtime threads share one name, and a blocking call
+that never returns sleeps in the same futex as an idle worker. Every launch names the harness as the
+process's tracer before it executes (`prctl(PR_SET_PTRACER)`), so the debugger, a child of the
+harness and therefore the process's sibling, may attach under the Yama `ptrace_scope` of one that
+most hosts run with. The debugger loads the executable with its debug information, which it needs
+both to name the executable's frames and to unwind through them; for the debug test build that
+takes about a minute. Threads whose stacks are the same are listed once with their count and names,
+so a server's idle runtime workers take one entry. The read has 180 seconds and its description at
+most 64 KiB. A host without `gdb` gets the observation alone, and the failure says why the stacks
+are missing. A startup that fails is described with the same stacks.
+
 A whole-cluster restart polls every persisted voter's executable read, launch and readiness
 concurrently, then checks convergence through public status endpoints. Each voter retains its own
 120-second startup deadline, including its executable read. This lets a started voter probe while
@@ -3377,8 +3392,10 @@ lets any other socket bind a drawn port: an outbound connection's ephemeral port
 container, or a node of a sibling worktree. The retained case is a launch of the instrumented server
 on 19 October 2026 that spent 8.4 seconds reading its executable and then found its web console port
 taken. A process that cannot bind a listener exits with status 1 after writing its report on
-standard error, such as `Error: failed to bind web console listen address`. When the readiness wait
-sees the process exit, it reads the outermost context of that report, without the escape sequences
+standard error, such as
+`Error: failed to bind the web console listen address --web-console-listen-addr`. When the
+readiness wait sees the process exit, it reads the outermost context of that report, without the
+escape sequences
 that emphasise it, and classifies it with the same table as a [node startup](#node-startup): a gRPC,
 HTTP, HTTPS, observability or web console listener, or the interconnect transport's listener, that
 another process bound first is transient and selects that listener alone. Every other ending, and an
@@ -3710,7 +3727,7 @@ goes back with the scenario's other fixture ports at the end of cleanup.
 ## gRPC Receivers
 
 The node trace-export scenarios start one or three real server processes with a collector
-endpoint, given as `--otel-otlp-endpoint` or as its environment twin, separate service names and
+endpoint, given as `--node-trace-export-otlp-endpoint` or as its environment twin, separate service names and
 the scenario's DNS configuration. One scenario also sets every OpenTelemetry environment variable
 and requires that none of them reaches the export. A local gRPC collector captures their
 OTLP trace requests; the steps decode the current trace schema and require spans from every node
@@ -4618,7 +4635,7 @@ Cucumber's relative input glob walks the entire working directory, including bui
 before starting any scenario. The absolute input glob matches the exact file in its containing
 directory. Argument boundaries, including a scenario name with spaces, are preserved. Each attempt
 retains its output under `target/deloxide/focused/<selection>/run.*` and rejects an empty scenario
-selection. It records detector evidence there unless `NERVIX_DEADLOCK_EVIDENCE` names another
+selection. It records detector evidence there unless `NERVIX_DEADLOCK_EVIDENCE_DIRECTORY` names another
 directory. Use a fresh evidence directory for each run and retain the standard output, scenario
 log and suite summary together. The complete lane remains the entry point for inventory accounting
 and diagnostic evidence qualification.
@@ -5065,7 +5082,7 @@ CLI, formatter and paced-simulation tool builds. The full scenario entry point r
 
 ### Password Policy In Fixtures
 
-Fresh in-process scenario clusters explicitly seed `PASSWORD_ITERATIONS=1` through the real
+Fresh in-process scenario clusters explicitly seed `USER_PASSWORD_PBKDF2_ITERATIONS=1` through the real
 bootstrap setting. Joining and returning nodes use the committed record. Service unit fixtures
 seed the same explicit low cost. Product builds retain the setting definition's 210,000 default;
 there is no algorithm-cost branch selected by the testing feature. The password-credential

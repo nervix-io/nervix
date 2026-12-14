@@ -13,6 +13,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use meticulous::ResultExt as _;
 use nervix_models::{
     AlterIngestorOperation, AlterTransportIngestorOperation, Expression, FieldScope,
     IngestorAlteration, IngestorEntity, IngestorInput, KafkaIngestor, KafkaTopicIngestor,
@@ -30,7 +31,7 @@ fn kafka(clauses: &str) -> String {
     format!(
         "CREATE KAFKA TOPIC INGESTOR limited FROM broker TOPIC 'orders' OFFSET BY DOMAIN MODE NO \
          ACK {clauses} ON QUIESCE SUSPEND DECODE USING codec TO events UNPARAMETRIZED FLUSH \
-         IMMEDIATE ON GENERAL ERROR LOG;"
+         IMMEDIATE;"
     )
 }
 
@@ -99,6 +100,65 @@ fn clauses_keep_their_written_order_and_read_back_canonically() {
         ),
         "{canonical}"
     );
+}
+
+#[test]
+fn push_style_sources_keep_their_written_rate_limits() {
+    for (kind, body) in [
+        (
+            "NATS SUBJECT",
+            "FROM broker SUBJECT 'events' QUEUE GROUP 'workers' INSTANCES 1",
+        ),
+        ("REDIS PUBSUB", "FROM broker CHANNEL 'events'"),
+        ("WEBSOCKETS CONNECTION", "FROM broker"),
+    ] {
+        let statement = format!(
+            "CREATE {kind} INGESTOR limited {body} MODE NO ACK RATE LIMIT 1 PER 1h BURST 1 ON \
+             QUIESCE DROP DECODE USING codec TO events UNPARAMETRIZED FLUSH IMMEDIATE;"
+        );
+        let limits = rate_limits(&statement);
+        assert_eq!(limits.clauses().len(), 1, "{kind}");
+        let parsed = parse_statement(&statement)
+            .assured("the clause is supported by this entity's NO ACK declaration");
+        assert_reads_back_canonically(&parsed);
+    }
+}
+
+#[test]
+fn push_style_sources_replace_and_drop_their_rate_limits() {
+    for (kind, body) in [
+        (
+            "NATS SUBJECT",
+            "FROM broker SUBJECT 'events' QUEUE GROUP 'workers' INSTANCES 1",
+        ),
+        ("REDIS PUBSUB", "FROM broker CHANNEL 'events'"),
+        ("WEBSOCKETS CONNECTION", "FROM broker"),
+    ] {
+        let statement = format!(
+            "CREATE {kind} INGESTOR limited {body} MODE NO ACK ON QUIESCE DROP DECODE USING codec \
+             TO events UNPARAMETRIZED FLUSH IMMEDIATE;"
+        );
+        let Some(Model::Ingestor(mut ingestor)) = created_model(&statement) else {
+            panic!("the grammar accepts the push-style ingestor");
+        };
+        let set = format!("ALTER {kind} INGESTOR limited SET RATE LIMIT 2 PER 1s BURST 2;");
+        let Ok(Statement::AlterIngestor(set)) = parse_statement(&set) else {
+            panic!("the grammar accepts SET RATE LIMIT for the push-style ingestor");
+        };
+        ingestor
+            .apply_alter(&set)
+            .assured("the created ingestor declares RATE LIMIT for this mode");
+        assert_eq!(ingestor.input.rate_limits().clauses().len(), 1, "{kind}");
+
+        let drop = format!("ALTER {kind} INGESTOR limited DROP RATE LIMIT;");
+        let Ok(Statement::AlterIngestor(drop)) = parse_statement(&drop) else {
+            panic!("the grammar accepts DROP RATE LIMIT for the push-style ingestor");
+        };
+        ingestor
+            .apply_alter(&drop)
+            .assured("the created ingestor declares RATE LIMIT for this mode");
+        assert!(ingestor.input.rate_limits().is_empty(), "{kind}");
+    }
 }
 
 #[test]
@@ -231,22 +291,17 @@ fn the_alterations_read_back_canonically() {
         "DROP RATE LIMIT",
     ] {
         let statement = format!("ALTER KAFKA TOPIC INGESTOR limited {operations};");
-        let parsed = parse_statement(&statement).expect("the alteration parses");
+        let parsed = match parse_statement(&statement) {
+            Ok(parsed) => parsed,
+            Err(error) => panic!("the alteration should parse: {error:#}"),
+        };
         assert_reads_back_canonically(&parsed);
     }
 }
 
 #[test]
-fn an_entity_that_cannot_hold_its_source_back_refuses_the_alterations_by_name() {
+fn a_paced_entity_refuses_the_alterations_by_name() {
     for operation in ["SET RATE LIMIT 10 PER 1s BURST 10", "DROP RATE LIMIT"] {
-        let statement = format!("ALTER NATS SUBJECT INGESTOR intake {operation};");
-        let messages = refusal_messages(&statement);
-        assert!(
-            messages.iter().any(|message| message
-                == "NATS SUBJECT ingestors cannot hold their source back, so they take no RATE \
-                    LIMIT"),
-            "{statement}: {messages:?}"
-        );
         let statement = format!("ALTER PROMETHEUS QUERY INGESTOR intake {operation};");
         let messages = refusal_messages(&statement);
         assert!(
@@ -259,18 +314,32 @@ fn an_entity_that_cannot_hold_its_source_back_refuses_the_alterations_by_name() 
 }
 
 #[test]
-fn completion_offers_the_alterations_only_where_the_entity_holds_its_source_back() {
+fn push_style_ingestors_can_set_and_drop_a_rate_limit() {
+    for entity in ["NATS SUBJECT", "REDIS PUBSUB", "WEBSOCKETS CONNECTION"] {
+        for operation in ["SET RATE LIMIT 10 PER 1s BURST 10", "DROP RATE LIMIT"] {
+            let statement = format!("ALTER {entity} INGESTOR intake {operation};");
+            let parsed = match parse_statement(&statement) {
+                Ok(parsed) => parsed,
+                Err(error) => panic!("{entity} should accept the alteration: {error:#}"),
+            };
+            assert_reads_back_canonically(&parsed);
+        }
+    }
+}
+
+#[test]
+fn completion_offers_the_alterations_for_held_and_throttled_entities() {
     let held = crate::statement::suggest_statement(
         "ALTER RABBITMQ QUEUE INGESTOR intake SET ",
         "ALTER RABBITMQ QUEUE INGESTOR intake SET ".len(),
     );
     assert!(held.iter().any(|item| item == "RATE LIMIT"), "{held:?}");
-    let unheld = crate::statement::suggest_statement(
+    let throttled = crate::statement::suggest_statement(
         "ALTER NATS SUBJECT INGESTOR intake SET ",
         "ALTER NATS SUBJECT INGESTOR intake SET ".len(),
     );
     assert!(
-        !unheld.iter().any(|item| item == "RATE LIMIT"),
-        "{unheld:?}"
+        throttled.iter().any(|item| item == "RATE LIMIT"),
+        "{throttled:?}"
     );
 }

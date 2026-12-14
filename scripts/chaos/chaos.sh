@@ -34,6 +34,7 @@ Usage:
   just chaos run alteration-handover --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run key-failures --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run correlator-comparison --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run inferencer-errors --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run window-result --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run window-terminal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run mixed-instability --image IMAGE [--seed N] [--duration 30m] [--policy POLICY]
@@ -70,6 +71,8 @@ EOF
 
 list_scenarios() {
     cat <<'EOF'
+acknowledgements  A remote relay refuses an oversized row while a separate small row still reaches Kafka
+                  topology: three-node (--nodes 3)
 baseline  Kafka-to-Kafka delivery baseline using the supplied Nervix image
           topologies: one-node (--nodes 1), three-node (--nodes 3, default)
 rolling-restart  Graceful Pumba stops and Docker restarts under Kafka traffic
@@ -183,6 +186,8 @@ correlator-comparison  Burst loads of orders from an acknowledged and an unackno
                        topologies: one-node (--nodes 1), three-node (--nodes 3, default)
 window-result  A failed window calculation beside a good result, with exact output ledgers
                and source replay checks for acknowledged and unacknowledged Kafka input (three-node)
+inferencer-errors  Good and invalid model inputs from two Kafka sources on three nodes.
+                   Both score destinations and the inferencer's own error ledger are exact.
 window-terminal  Burst loads from an acknowledged and an unacknowledged Kafka source into an
                  attached window through RELOCATE, DRAIN NODE, a graceful restart, a quiesced
                  backup and restore, and failing results, judged by an exact result ledger
@@ -235,7 +240,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal)
+            stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | acknowledgements | inferencer-errors)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal)

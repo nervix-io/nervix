@@ -360,7 +360,7 @@ impl Runtime {
             self.inner.ingestors.insert(
                 ingestor.runtime_key(),
                 IngestorRuntime {
-                    shutdown,
+                    shutdown: StdArc::new(shutdown),
                     parametrized: Vec::new(),
                     tasks: Vec::new(),
                     domain_offsets: None,
@@ -443,7 +443,7 @@ mod tests {
                 codec: named("json"),
             }),
             timestamp_source: None,
-            general_error_policy: GeneralErrorPolicy::Log,
+            error_arms: nervix_models::ErrorArms::NONE,
             filter_where: None,
         };
         vec![
@@ -708,10 +708,16 @@ mod tests {
             labels: Default::default(),
             name: client_name.clone(),
             mount: None,
-            config: vec![nervix_models::ClientConfigEntry {
-                key: "addr".to_string(),
-                value: addr.to_string(),
-            }]
+            config: vec![
+                nervix_models::ClientConfigEntry {
+                    key: "addr".to_string(),
+                    value: addr.to_string(),
+                },
+                nervix_models::ClientConfigEntry {
+                    key: nervix_models::PULSAR_MAX_MESSAGE_SIZE_KEY.to_string(),
+                    value: "5242880".to_string(),
+                },
+            ]
             .into(),
         });
         let entity = IngestorEntity::Pulsar(PulsarIngestor::Topic(PulsarTopicIngestor {
@@ -967,6 +973,7 @@ mod tests {
                     client: client_name.clone(),
                     subscription: nervix_models::RedisSubscriptionTarget::Channel(named("events")),
                     mode: RedisPubSubIngestMode::NoAck,
+                    rate_limits: nervix_models::RateLimits::NONE,
                     quiesce: IngestQuiesceMode::Drop,
                 })),
                 Model::ClientRedis(CreateClientRedis {
@@ -1003,6 +1010,7 @@ mod tests {
                         client: client_name.clone(),
                         headers: Vec::new(),
                         mode: WebsocketsIngestMode::NoAck,
+                        rate_limits: nervix_models::RateLimits::NONE,
                         quiesce: IngestQuiesceMode::Drop,
                     },
                 )),

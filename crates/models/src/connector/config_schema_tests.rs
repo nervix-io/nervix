@@ -28,13 +28,18 @@ fn an_exclusion_group_accepts_absence_or_one_key_and_refuses_every_pair() {
         .client()
         .assured("NATS declares its client")
         .config;
-    let address = entry("addr", "nats://127.0.0.1:4222");
+    let required = [
+        entry("addr", "nats://127.0.0.1:4222"),
+        entry("max_message_size", "1048576"),
+    ];
     schema
-        .validate(std::slice::from_ref(&address))
+        .validate(&required)
         .assured("authentication may be absent");
     for key in ["credentials_file", "nkey_seed", "token"] {
+        let mut config = required.to_vec();
+        config.push(entry(key, "secret"));
         schema
-            .validate(&[address.clone(), entry(key, "secret")])
+            .validate(&config)
             .assured("one declared authentication method is accepted");
     }
     for (first, second) in [
@@ -46,15 +51,11 @@ fn an_exclusion_group_accepts_absence_or_one_key_and_refuses_every_pair() {
             ClientConfigSchema::validate,
             ClientConfigSchema::validate_rendered,
         ] {
-            let report = validate(
-                schema,
-                &[
-                    address.clone(),
-                    entry(second, "second-secret"),
-                    entry(first, "first-secret"),
-                ],
-            )
-            .expect_err("the exclusion is independent of entry order and rendering stage");
+            let mut config = required.to_vec();
+            config.push(entry(second, "second-secret"));
+            config.push(entry(first, "first-secret"));
+            let report = validate(schema, &config)
+                .expect_err("the exclusion is independent of entry order and rendering stage");
             assert_eq!(
                 report.current_context(),
                 &ClientConfigSchemaError::MutuallyExclusive { first, second }
@@ -343,12 +344,17 @@ fn a_declared_boolean_is_checked_without_exposing_its_value() {
     let address = entry("addr", "tcp://127.0.0.1:5555");
     let max_message_size = entry("max_message_size", "16777216");
     for value in ["true", "false", "TRUE", "FALSE"] {
+        let mut config = vec![
+            address.clone(),
+            max_message_size.clone(),
+            entry("bind", value),
+        ];
+        // A listening client states how many connections its sockets hold.
+        if value.eq_ignore_ascii_case("true") {
+            config.push(entry("max_connections", "16"));
+        }
         schema
-            .validate(&[
-                address.clone(),
-                max_message_size.clone(),
-                entry("bind", value),
-            ])
+            .validate(&config)
             .assured("the declared boolean accepts the connector's boolean spellings");
     }
     let report = schema
@@ -979,6 +985,85 @@ fn a_schema_refuses_a_key_conditioned_on_a_choice_its_selector_does_not_offer() 
     ClientConfigSchema::new(&UNOFFERED, &[], &[]);
 }
 
+/// A key that a Boolean conditions: required while the Boolean is true and refused otherwise, as a
+/// listening socket's connection limit is.
+const BOOLEAN_SELECTOR_SCHEMA: ClientConfigSchema = ClientConfigSchema::new(
+    &[
+        ClientConfigKey::optional("listen", ClientConfigValue::Boolean),
+        ClientConfigKey::required("max_peers", ClientConfigValue::PositiveInteger)
+            .only_for_choice("listen", &["true"]),
+    ],
+    &[],
+    &[],
+);
+
+#[test]
+fn a_key_conditioned_on_a_boolean_is_required_while_it_is_true_in_any_case() {
+    for listen in ["true", "TRUE", "True"] {
+        BOOLEAN_SELECTOR_SCHEMA
+            .validate(&[entry("listen", listen), entry("max_peers", "4")])
+            .expect("a Boolean is true in any case");
+        let missing = BOOLEAN_SELECTOR_SCHEMA
+            .validate(&[entry("listen", listen)])
+            .expect_err("the key is required while its Boolean is true");
+        assert_eq!(
+            missing.current_context(),
+            &ClientConfigSchemaError::MissingRequired { key: "max_peers" }
+        );
+    }
+}
+
+#[test]
+fn a_key_conditioned_on_a_boolean_is_refused_while_it_is_false_or_absent() {
+    for listen in [Some("false"), Some("FALSE"), None] {
+        let mut entries: Vec<_> = listen
+            .map(|listen| entry("listen", listen))
+            .into_iter()
+            .collect();
+        BOOLEAN_SELECTOR_SCHEMA
+            .validate(&entries)
+            .expect("the key is not required while its Boolean is false or absent");
+        entries.push(entry("max_peers", "4"));
+        let refused = BOOLEAN_SELECTOR_SCHEMA
+            .validate(&entries)
+            .expect_err("the key is refused while its Boolean is false or absent");
+        assert_eq!(
+            refused.current_context(),
+            &ClientConfigSchemaError::RequiresChoice {
+                key: "max_peers",
+                selector: "listen",
+                choices: &["true"],
+            }
+        );
+        assert_eq!(
+            refused.current_context().to_string(),
+            "client config key 'max_peers' requires 'listen' to be true"
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "selects_choices")]
+fn a_schema_refuses_a_key_conditioned_on_a_boolean_value_that_is_no_boolean() {
+    const NOT_A_BOOLEAN: [ClientConfigKey; 2] = [
+        ClientConfigKey::optional("listen", ClientConfigValue::Boolean),
+        ClientConfigKey::required("max_peers", ClientConfigValue::PositiveInteger)
+            .only_for_choice("listen", &["yes"]),
+    ];
+    ClientConfigSchema::new(&NOT_A_BOOLEAN, &[], &[]);
+}
+
+#[test]
+#[should_panic(expected = "selects_choices")]
+fn a_schema_refuses_a_key_conditioned_on_a_key_that_is_neither_a_choice_nor_a_boolean() {
+    const NO_SELECTOR: [ClientConfigKey; 2] = [
+        ClientConfigKey::optional("listen", ClientConfigValue::PositiveInteger),
+        ClientConfigKey::required("max_peers", ClientConfigValue::PositiveInteger)
+            .only_for_choice("listen", &["1"]),
+    ];
+    ClientConfigSchema::new(&NO_SELECTOR, &[], &[]);
+}
+
 #[test]
 fn a_templated_selector_waits_for_its_rendered_value() {
     let declared = [
@@ -1390,7 +1475,32 @@ fn bolero_schema_checked_client_entries_round_trip() {
                             percent_encoding::NON_ALPHANUMERIC
                         )
                     ),
-                    ClientConfigValue::Boolean => arbitrary.entropy().flag().to_string(),
+                    ClientConfigValue::Boolean => match conditioned_choices.get(key.name) {
+                        // Every key is generated, so a key conditioned on a Boolean fixes it.
+                        Some(conditions) => {
+                            let mut permitted = Vec::new();
+                            for boolean in ["false", "true"] {
+                                let held =
+                                    conditions.iter().all(|allowed| allowed.contains(&boolean));
+                                if held {
+                                    permitted.push(boolean);
+                                }
+                            }
+                            let index = arbitrary.entropy().index(
+                                NonZeroUsize::new(permitted.len()).assured(
+                                    "the keys a schema conditions on a Boolean agree on one value",
+                                ),
+                            );
+                            let boolean = permitted[index];
+                            // A Boolean is written in any case.
+                            if arbitrary.entropy().flag() {
+                                boolean.to_ascii_uppercase()
+                            } else {
+                                boolean.to_string()
+                            }
+                        }
+                        None => arbitrary.entropy().flag().to_string(),
+                    },
                     ClientConfigValue::UnsignedInteger => arbitrary
                         .entropy()
                         .boundary_biased(0..=u64::MAX)

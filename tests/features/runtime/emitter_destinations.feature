@@ -24,14 +24,14 @@ Feature: Explicit emitter record keys and destination partitions
       CREATE HTTP ENDPOINT INGESTOR source FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE <connector> CLIENT destination CONFIG { <config> };
       CREATE <connector> TOPIC EMITTER keyed FROM events
         TO destination TOPIC 'explicit_keys_{{test_id}}'
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING event_codec <key_clause>
         <construction> BATCH MAX MESSAGES 4 MAX SIZE 64KiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
       """
     When http payload is posted to host "explicit-keys-{{test_id}}.example.com" path "/events"
@@ -43,32 +43,32 @@ Feature: Explicit emitter record keys and destination partitions
       | [{"tenant":"<published_tenant>","value":7}] | <key>      |
 
     Examples:
-      | broker | connector | config                                 | cluster_size | key_clause               | key      | construction | published_tenant |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 1            | KEY branch.tenant        | YWNtZQ== | INHERIT ALL  | acme             |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 1            | KEY hex_decode('00ff10') | AP8Q     | INHERIT ALL  | acme             |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 1            |                          | none     | INHERIT ALL  | acme             |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 3            | KEY branch.tenant        | YWNtZQ== | INHERIT ALL  | acme             |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 3            | KEY hex_decode('00ff10') | AP8Q     | INHERIT ALL  | acme             |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 3            |                          | none     | INHERIT ALL  | acme             |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 1            | KEY branch.tenant        | YWNtZQ== | INHERIT ALL  | acme             |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 1            | KEY hex_decode('00ff10') | AP8Q     | INHERIT ALL  | acme             |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 1            |                          | none     | INHERIT ALL  | acme             |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 3            | KEY branch.tenant        | YWNtZQ== | INHERIT ALL  | acme             |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 3            | KEY hex_decode('00ff10') | AP8Q     | INHERIT ALL  | acme             |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 3            |                          | none     | INHERIT ALL  | acme             |
+      | broker | connector | config                                                   | cluster_size | key_clause               | key      | construction | published_tenant |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 1            | KEY branch.tenant        | YWNtZQ== | INHERIT ALL  | acme             |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 1            | KEY hex_decode('00ff10') | AP8Q     | INHERIT ALL  | acme             |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 1            |                          | none     | INHERIT ALL  | acme             |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 3            | KEY branch.tenant        | YWNtZQ== | INHERIT ALL  | acme             |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 3            | KEY hex_decode('00ff10') | AP8Q     | INHERIT ALL  | acme             |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 3            |                          | none     | INHERIT ALL  | acme             |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 1            | KEY branch.tenant        | YWNtZQ== | INHERIT ALL  | acme             |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 1            | KEY hex_decode('00ff10') | AP8Q     | INHERIT ALL  | acme             |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 1            |                          | none     | INHERIT ALL  | acme             |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 3            | KEY branch.tenant        | YWNtZQ== | INHERIT ALL  | acme             |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 3            | KEY hex_decode('00ff10') | AP8Q     | INHERIT ALL  | acme             |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 3            |                          | none     | INHERIT ALL  | acme             |
 
-      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}' | 1 | KEY 'café'         | Y2Fmw6k= | INHERIT ALL                     | acme |
-      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}' | 1 | KEY ''             |          | INHERIT ALL                     | acme |
-      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}' | 3 | KEY 'café'         | Y2Fmw6k= | INHERIT ALL                     | acme |
-      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}' | 3 | KEY ''             |          | INHERIT ALL                     | acme |
-      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}'             | 1 | KEY 'café'         | Y2Fmw6k= | INHERIT ALL                     | acme |
-      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}'             | 1 | KEY ''             |          | INHERIT ALL                     | acme |
-      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}'             | 3 | KEY 'café'         | Y2Fmw6k= | INHERIT ALL                     | acme |
-      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}'             | 3 | KEY ''             |          | INHERIT ALL                     | acme |
-      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}' | 1 | KEY message.tenant | d2lyZQ== | INHERIT ALL SET tenant = 'wire' | wire |
-      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}' | 3 | KEY message.tenant | d2lyZQ== | INHERIT ALL SET tenant = 'wire' | wire |
-      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}'             | 1 | KEY message.tenant | d2lyZQ== | INHERIT ALL SET tenant = 'wire' | wire |
-      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}'             | 3 | KEY message.tenant | d2lyZQ== | INHERIT ALL SET tenant = 'wire' | wire |
+      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}'                   | 1 | KEY 'café'         | Y2Fmw6k= | INHERIT ALL                     | acme |
+      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}'                   | 1 | KEY ''             |          | INHERIT ALL                     | acme |
+      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}'                   | 3 | KEY 'café'         | Y2Fmw6k= | INHERIT ALL                     | acme |
+      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}'                   | 3 | KEY ''             |          | INHERIT ALL                     | acme |
+      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 1 | KEY 'café'         | Y2Fmw6k= | INHERIT ALL                     | acme |
+      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 1 | KEY ''             |          | INHERIT ALL                     | acme |
+      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 3 | KEY 'café'         | Y2Fmw6k= | INHERIT ALL                     | acme |
+      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 3 | KEY ''             |          | INHERIT ALL                     | acme |
+      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}'                   | 1 | KEY message.tenant | d2lyZQ== | INHERIT ALL SET tenant = 'wire' | wire |
+      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}'                   | 3 | KEY message.tenant | d2lyZQ== | INHERIT ALL SET tenant = 'wire' | wire |
+      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 1 | KEY message.tenant | d2lyZQ== | INHERIT ALL SET tenant = 'wire' | wire |
+      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 3 | KEY message.tenant | d2lyZQ== | INHERIT ALL SET tenant = 'wire' | wire |
 
   @emitter_destinations
   Scenario Outline: Different record keys keep separate payload batches on the same branch on <broker>
@@ -95,14 +95,14 @@ Feature: Explicit emitter record keys and destination partitions
       CREATE HTTP ENDPOINT INGESTOR source FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE <connector> CLIENT destination CONFIG { <config> };
       CREATE <connector> TOPIC EMITTER keyed FROM events
         TO destination TOPIC 'keyed_batches_{{test_id}}'
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING event_codec KEY message.wire_key
         INHERIT ALL BATCH MAX MESSAGES 4 MAX SIZE 64KiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
       """
     When http payload is posted to host "keyed-batches-{{test_id}}.example.com" path "/events"
@@ -115,11 +115,11 @@ Feature: Explicit emitter record keys and destination partitions
       | [{"tenant":"acme","value":2,"wire_key":"two"}] | dHdv       |
 
     Examples:
-      | broker | connector | config                                 | cluster_size |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 1            |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 3            |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 1            |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 3            |
+      | broker | connector | config                                                   | cluster_size |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 1            |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 3            |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 1            |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 3            |
 
   @emitter_destinations
   Scenario Outline: A broker destination follows each parametrizer partition modulo its own count on <broker>
@@ -147,13 +147,13 @@ Feature: Explicit emitter record keys and destination partitions
       CREATE HTTP ENDPOINT INGESTOR source FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE <connector> CLIENT destination CONFIG { <config> };
       CREATE <connector> TOPIC EMITTER partitioned FROM events
         TO destination TOPIC 'partition_destination_{{test_id}}'
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING event_codec <key_clause> PARTITION FROM BRANCH
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to host "explicit-partitions-{{test_id}}.example.com" path "/events"
@@ -168,15 +168,15 @@ Feature: Explicit emitter record keys and destination partitions
       | {"tenant":"acme","value":3}   | <wire_key> | 0         |
 
     Examples:
-      | broker | connector | config                                 | cluster_size | key_clause     | wire_key     |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 1            | KEY 'wire-key' | d2lyZS1rZXk= |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 3            | KEY 'wire-key' | d2lyZS1rZXk= |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 1            | KEY 'wire-key' | d2lyZS1rZXk= |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 3            | KEY 'wire-key' | d2lyZS1rZXk= |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 1            |                | none         |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 3            |                | none         |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 1            |                | none         |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 3            |                | none         |
+      | broker | connector | config                                                   | cluster_size | key_clause     | wire_key     |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 1            | KEY 'wire-key' | d2lyZS1rZXk= |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 3            | KEY 'wire-key' | d2lyZS1rZXk= |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 1            | KEY 'wire-key' | d2lyZS1rZXk= |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 3            | KEY 'wire-key' | d2lyZS1rZXk= |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 1            |                | none         |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 3            |                | none         |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 1            |                | none         |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 3            |                | none         |
 
   @emitter_destinations
   Scenario Outline: A Pulsar key routes records through the producer policy without a branch override
@@ -202,13 +202,13 @@ Feature: Explicit emitter record keys and destination partitions
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR source FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
-      CREATE PULSAR CLIENT destination CONFIG { 'addr' = '{{pulsar_addr}}' };
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE PULSAR CLIENT destination CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
       CREATE PULSAR TOPIC EMITTER keyed FROM events
         TO destination TOPIC 'key_routing_{{test_id}}'
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING event_codec KEY 'wire-key'
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to host "key-routing-{{test_id}}.example.com" path "/events"
@@ -255,19 +255,19 @@ Feature: Explicit emitter record keys and destination partitions
       CREATE HTTP ENDPOINT INGESTOR first_source FROM first_intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO first_events INHERIT ALL PARAMETRIZED BY tenant_source SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR second_source FROM second_intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO second_events INHERIT ALL PARAMETRIZED BY location_source
         SET zone = message.zone, tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE <connector> CLIENT destination CONFIG { <config> };
       CREATE <connector> TOPIC EMITTER partitioned FROM first_events, second_events
         COLLECT FOR 20ms MAX BATCH SIZE 1MiB
         TO destination TOPIC 'source_destinations_{{test_id}}'
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING event_codec KEY branch.tenant PARTITION FROM BRANCH
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to host "source-destinations-{{test_id}}.example.com" path "/a"
@@ -284,11 +284,11 @@ Feature: Explicit emitter record keys and destination partitions
       | {"tenant":"beta","value":2,"zone":9} | YmV0YQ==   | 0         |
 
     Examples:
-      | broker | connector | config                                 | cluster_size |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 1            |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 3            |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 1            |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 3            |
+      | broker | connector | config                                                   | cluster_size |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 1            |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 3            |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 1            |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 3            |
 
   @emitter_destinations
   Scenario Outline: A key is checked for exact type nullability and sensitivity on <broker>
@@ -312,7 +312,7 @@ Feature: Explicit emitter record keys and destination partitions
         TO destination TOPIC 'typed_keys_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING public_codec KEY input.value
-        SET value = input.value FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        SET value = input.value FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "envelope KEY requires"
       """
@@ -320,7 +320,7 @@ Feature: Explicit emitter record keys and destination partitions
         TO destination TOPIC 'typed_keys_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING public_codec KEY input.label
-        SET value = input.value FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        SET value = input.value FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "envelope KEY requires"
       """
@@ -328,7 +328,7 @@ Feature: Explicit emitter record keys and destination partitions
         TO destination TOPIC 'typed_keys_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING public_codec KEY branch.tenant
-        SET value = input.value FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        SET value = input.value FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed
       """
@@ -336,7 +336,7 @@ Feature: Explicit emitter record keys and destination partitions
         TO destination TOPIC 'typed_keys_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING public_codec KEY leak_sensitive(branch.tenant)
-        SET value = input.value FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        SET value = input.value FLUSH IMMEDIATE;
       ALTER <connector> TOPIC EMITTER keyed SET KEY hex_decode('00ff10');
       SHOW CREATE EMITTER keyed;
       """
@@ -372,15 +372,15 @@ Feature: Explicit emitter record keys and destination partitions
       CREATE <connector> TOPIC EMITTER plain FROM events
         TO destination TOPIC 'typed_keys_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING public_codec
-        SET value = input.value FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        SET value = input.value FLUSH IMMEDIATE;
       """
 
     Examples:
-      | broker | connector | config                                 | cluster_size |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 1            |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 3            |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 1            |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 3            |
+      | broker | connector | config                                                   | cluster_size |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 1            |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 3            |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 1            |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 3            |
 
   @emitter_destinations
   Scenario Outline: An SQS FIFO group expression reads the exact branch field
@@ -409,12 +409,12 @@ Feature: Explicit emitter record keys and destination partitions
       CREATE HTTP ENDPOINT INGESTOR first_source FROM first_intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO first_events INHERIT ALL PARAMETRIZED BY tenant_source SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR second_source FROM second_intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO second_events INHERIT ALL PARAMETRIZED BY location_source
         SET zone = message.zone, tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SQS CLIENT destination CONFIG {
         'endpoint' = '{{sqs_endpoint}}', 'region' = 'us-east-1',
         'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret'
@@ -423,7 +423,7 @@ Feature: Explicit emitter record keys and destination partitions
         COLLECT FOR 20ms MAX BATCH SIZE 1MiB
         TO destination QUEUE 'branch_group_{{test_id}}.fifo' FIFO GROUP branch.tenant
         SEND BATCH MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to host "explicit-group-{{test_id}}.example.com" path "/a"

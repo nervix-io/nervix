@@ -126,6 +126,7 @@ pub(crate) struct ScenarioConsumers {
     open: BTreeMap<String, ScenarioConsumer>,
     received: BTreeMap<String, Received>,
     pending_reads: BTreeMap<String, AbortOnDropHandle<EmitterDelivery>>,
+    pending_opens: BTreeMap<String, AbortOnDropHandle<EmitterConsumer>>,
 }
 
 impl ScenarioConsumers {
@@ -321,6 +322,93 @@ async fn when_console_opens_consumer(
     open(world, &session, &consumer, &emitter, &fields, true).await;
 }
 
+/// Starts a native consumer's open without waiting for its answer, so the scenario can act while
+/// the open is in flight; `consumer {string} finishes opening` completes it.
+#[when(
+    expr = "client {string} starts opening consumer {string} on emitter {string} expecting fields \
+            {string}"
+)]
+async fn when_client_starts_opening_consumer(
+    world: &mut ScenarioWorld,
+    session: String,
+    consumer: String,
+    emitter: String,
+    fields: String,
+) {
+    let emitter = EmitterName::parse(&expand_placeholders(world, &emitter))
+        .expect("scenario emitter is a name");
+    let fields = expected_fields(&expand_placeholders(world, &fields));
+    let domain = scenario_domain(world);
+    let client = world
+        .transaction_clients
+        .get(&session)
+        .unwrap_or_else(|| panic!("client '{session}' is not connected"))
+        .clone();
+    let opening = nervix_primitives::task::spawn(async move {
+        let opened = nervix_primitives::time::timeout(
+            OPEN_WAIT,
+            client.subscribe_emitter(domain, emitter, fields, limits()),
+        )
+        .await
+        .expect("the consumer opens before its scenario deadline");
+        match opened {
+            Ok(consumer) => consumer,
+            Err(report) => panic!("consumer open failed: {report:?}"),
+        }
+    });
+    assert!(
+        world
+            .consumers
+            .pending_opens
+            .insert(consumer, AbortOnDropHandle::new(opening))
+            .is_none(),
+        "a consumer name starts one open"
+    );
+}
+
+#[when(expr = "consumer {string} finishes opening")]
+async fn when_consumer_finishes_opening(world: &mut ScenarioWorld, consumer: String) {
+    let opening = world
+        .consumers
+        .pending_opens
+        .remove(&consumer)
+        .unwrap_or_else(|| panic!("no open was started for consumer '{consumer}'"));
+    let opened = opening.await.expect("the consumer's open task completes");
+    assert!(
+        world
+            .consumers
+            .open
+            .insert(
+                consumer.clone(),
+                ScenarioConsumer::Native(StdArc::new(opened))
+            )
+            .is_none(),
+        "consumer '{consumer}' already exists"
+    );
+}
+
+/// Drops an application's client right after it started a consumer open, as an application that
+/// goes away does: the scenario keeps no handle to the client or to the open, so nothing it holds
+/// keeps the session.
+#[when(expr = "client {string} goes away without waiting for consumer {string} to open")]
+async fn when_client_goes_away_while_consumer_opens(
+    world: &mut ScenarioWorld,
+    session: String,
+    consumer: String,
+) {
+    let opening = world
+        .consumers
+        .pending_opens
+        .remove(&consumer)
+        .unwrap_or_else(|| panic!("no open was started for consumer '{consumer}'"));
+    drop(opening);
+    let client = world
+        .transaction_clients
+        .remove(&session)
+        .unwrap_or_else(|| panic!("client '{session}' is not connected"));
+    drop(client);
+}
+
 #[then(
     expr = "client {string} cannot open a consumer on emitter {string} expecting fields {string} \
             because {string}"
@@ -409,7 +497,6 @@ async fn open_refused(
         "invalid limits" => EmitterOpenRefusal::InvalidLimits,
         "domain stopped" => EmitterOpenRefusal::DomainStopped,
         "session capacity exhausted" => EmitterOpenRefusal::SessionCapacityExhausted,
-        "node capacity exhausted" => EmitterOpenRefusal::NodeCapacityExhausted,
         other => panic!("undeclared consumer refusal expectation '{other}'"),
     };
     assert_eq!(refusal, expected);

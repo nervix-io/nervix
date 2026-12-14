@@ -63,8 +63,7 @@ CREATE HTTP ENDPOINT INGESTOR replay_source
   TO replay_orders
     INHERIT ALL
     UNPARAMETRIZED
-    FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+    FLUSH IMMEDIATE;
 ```
 
 `TIMESTAMP AT occurred_at` is not optional style here: in a paced domain every ingestor **must**

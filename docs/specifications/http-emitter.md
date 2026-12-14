@@ -46,7 +46,7 @@ attempt.
 
 The ordinary emitter clauses surround this emitter: source relays and their predicates, optional
 `COLLECT FOR` and materialized dependencies, route construction where a codec is used, optional
-route `WHERE`, required `FLUSH`, optional error arms, and a general error policy. A record writes
+route `WHERE`, required `FLUSH`, and optional error arms. A record writes
 no header of its own, so `INVOKE` takes no call: `write_header` is refused with
 `HTTP REQUEST emitters do not support write_header`. The optional `ATTACHED | DETACHED` input
 acknowledgement clause follows the complete `FROM` inputs and any `COLLECT FOR`, before
@@ -95,8 +95,7 @@ CREATE HTTP REQUEST EMITTER deliver_event
     MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING event_body_codec
   INHERIT event_id, payload
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 Every record of `outgoing` reaches the destination as `POST /v1/events?source=nervix` with the two
@@ -116,8 +115,7 @@ CREATE HTTP REQUEST EMITTER notify_north
     HEADERS { 'authorization' = CLIENT SECRET 'secret.api_token' }
     MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
     WITHOUT BODY
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Each record of the tenant `north` sends one `POST` without a body to that tenant's path, and a
@@ -262,8 +260,8 @@ The transport owns `Host`, HTTP/2 pseudoheaders, `Content-Length`, `Transfer-Enc
 `Cookie`, and application headers are ordinary declared headers. A declared `Cookie` is independent
 of response cookies, which are not retained.
 
-A request carries at most `HTTP_HEADER_FIELDS` application headers, 128 by default, totalling at
-most `HTTP_HEADER_BYTES` of UTF-8 name and value bytes, 32 KiB by default; each field is also held
+A request carries at most `CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS` application headers, 128 by default, totalling at
+most `CONNECTOR_HTTP_REQUEST_MAX_HEADER_BYTES` of UTF-8 name and value bytes, 32 KiB by default; each field is also held
 to the byte bound alone. These limits exclude transport-generated framing fields. `CREATE`, `ALTER`
 and `ALTER CLUSTER SET` hold the declared literals, and the secret values the client states, to the
 committed limits. `CREATE` and `ALTER` refuse a reference to a key the client does not hold, to a
@@ -377,9 +375,9 @@ routes preserve the source branch and use the emitter's declared flush policy. E
 cannot re-enter the same policy if constructing its error record fails.
 
 Infrastructure failures appear in emitter status and runtime events while pending requests retain
-their acknowledgement leases. Normal retryable failures stay pending; `ON GENERAL ERROR` does
-not silently convert a non-successful HTTP response into delivery success. Existing general-error
-semantics govern initialization failures and work abandoned when execution cannot continue.
+their acknowledgement leases. Normal retryable failures stay pending; no error arm silently converts
+a non-successful HTTP response into delivery success. Work abandoned when execution cannot continue
+is a batch failure, which is always reported and refuses the work it held.
 
 ### Configuration changes
 

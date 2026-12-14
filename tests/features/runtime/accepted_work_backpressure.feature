@@ -20,8 +20,8 @@ Feature: Accepted work waits for internal CPU room
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO accepted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR IGNORE;
+        ON ANY ERROR DROP
+        TO accepted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE JUNCTION transform FROM accepted UNPARAMETRIZED
         TO delivered SET id = input.id, value = <expression>
         FLUSH IMMEDIATE;
@@ -86,8 +86,8 @@ Feature: Accepted work waits for internal CPU room
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO delivered INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR IGNORE;
+        ON ANY ERROR DROP
+        TO delivered INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       DESCRIBE RELAY delivered;
       """
@@ -139,8 +139,8 @@ Feature: Accepted work waits for internal CPU room
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO accepted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR IGNORE;
+        ON ANY ERROR DROP
+        TO accepted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE JUNCTION transform FROM accepted UNPARAMETRIZED
         TO delivered SET id = input.id, value = udf::add_one(input.value)
         FLUSH IMMEDIATE;
@@ -193,8 +193,8 @@ Feature: Accepted work waits for internal CPU room
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO accepted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR IGNORE;
+        ON ANY ERROR DROP
+        TO accepted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE JUNCTION transform FROM accepted UNPARAMETRIZED
         TO delivered SET id = input.id, value = udf::add_one(input.value)
         FLUSH IMMEDIATE;
@@ -244,8 +244,7 @@ Feature: Accepted work waits for internal CPU room
       CREATE HTTP ENDPOINT INGESTOR source FROM ingress
         MODE ACK MAX 8 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO accepted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO accepted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION output TO accepted;
       START;
       """
@@ -295,8 +294,9 @@ Feature: Accepted work waits for internal CPU room
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        ON ANY ERROR DROP
         TO accepted INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR IGNORE;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR unique_events FROM accepted DEDUPLICATE ON input.id MAX TIME 5m
         PARAMETRIZED BY tenants TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE REORDERER ordered_events FROM unique_events BY input.value MAX TIME 1ms
@@ -412,8 +412,9 @@ Feature: Accepted work waits for internal CPU room
       CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
       CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
+        ON ANY ERROR DROP
         TO features INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR IGNORE;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS {'features' <tensor_type>[2] = input.vector}

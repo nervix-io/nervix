@@ -35,8 +35,28 @@ async fn when_stallable_endpoint_resets_and_observes_replacement(
 /// missing provisioned subscription is checked again.
 const SCENARIO_MODE: &str = "MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 2s";
 
+/// The receive limit of the scenario graph's client, as its statement writes it: the scenario
+/// broker's own maximum message size, which every connection it opens announces.
+const SCENARIO_MAX_MESSAGE_SIZE: &str = "1048576";
+
 #[given(expr = "a Pulsar domain graph reads through {string}")]
 async fn given_pulsar_domain_graph(world: &mut ScenarioWorld, addr: String) {
+    create_pulsar_domain_graph(world, SCENARIO_MAX_MESSAGE_SIZE, &addr).await;
+}
+
+/// A graph whose client receives messages of at most `max_message_size` bytes.
+#[given(
+    expr = "a Pulsar domain graph whose client receives at most {int} bytes reads through {string}"
+)]
+async fn given_pulsar_domain_graph_receiving_at_most(
+    world: &mut ScenarioWorld,
+    max_message_size: u32,
+    addr: String,
+) {
+    create_pulsar_domain_graph(world, &max_message_size.to_string(), &addr).await;
+}
+
+async fn create_pulsar_domain_graph(world: &mut ScenarioWorld, max_message_size: &str, addr: &str) {
     let commands = expand_placeholders(
         world,
         &format!(
@@ -46,7 +66,8 @@ async fn given_pulsar_domain_graph(world: &mut ScenarioWorld, addr: String) {
             CREATE WIRE JSON SCHEMA item_wire MODE STRICT (user_id integer);
             CREATE WIRE JSON CODEC item_codec FROM WIRE SCHEMA item_wire TO SCHEMA item;
             CREATE RELAY output SCHEMA item UNPARAMETRIZED;
-            CREATE PULSAR CLIENT broker CONFIG {{ 'addr' = '{addr}' }};
+            CREATE PULSAR CLIENT broker
+              CONFIG {{ 'addr' = '{addr}', 'max_message_size' = {max_message_size} }};
             START;
             "#
         ),
@@ -80,7 +101,7 @@ async fn pulsar_ingestor_reads_subscription(
               FROM broker TOPIC '{topic}' SUBSCRIPTION '{subscription}' {ownership}
               {SCENARIO_MODE}
               ON QUIESCE SUSPEND DECODE USING item_codec
-              TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+              TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
             "#
         ),
     );

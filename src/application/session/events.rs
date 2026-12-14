@@ -53,15 +53,19 @@ pub(super) async fn run_session_events(shared: Arc<SessionShared>) {
     let mut runtime_events = service.inner.runtime.subscribe_events();
     let mut domains = service.inner.consensus.subscribe_domains();
     let mut selection = shared.selection.subscribe();
-    let mut leadership_check = interval(
+    let mut leadership_check = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Every session polls the Raft leader and its gossip endpoints four times a second. https://app.clickup.com/t/86bd9guuy", interval(
         service
             .inner
             .operational
             .session
             .leadership_check_interval(),
-    );
+    ));
     leadership_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut snapshots = interval(service.inner.operational.session.snapshot_interval());
+    let mut snapshots = nervix_primitives::declare_timer!(
+        measurement,
+        "Periodic statistics snapshot of the selected domain; also the console feed's liveness",
+        interval(service.inner.operational.session.snapshot_interval())
+    );
     snapshots.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     let mut leadership = service.observed_leadership().await;

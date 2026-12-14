@@ -3,8 +3,9 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Coverage of the preflight's refusals: a memory-pressure watermark above the memory
-//!   limit, a directory the node cannot create or write, a quota its volume cannot hold, and a
-//!   selected unavailability timeout its health probes cannot fit.
+//!   limit, a directory the node cannot create or write, a quota its volume cannot hold, relay
+//!   bounds that cannot carry a client link frame, and a selected unavailability timeout its health
+//!   probes cannot fit.
 //! - **Depends on.** The preflight, the settings groups it checks and temporary directories.
 //! - **Must not know.** What the node runs once it has started.
 
@@ -16,7 +17,7 @@
 use std::{path::Path, time::Duration};
 
 use error_stack::Report;
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_dns::DnsConfiguration;
 use nervix_models::SettingDefinition as _;
 use tempfile::TempDir;
@@ -24,7 +25,10 @@ use ubyte::ByteUnit;
 
 use super::{Preflight, PreflightError, StagingDirectory};
 use crate::{
-    application::{NodeDetection, NodeSettings},
+    application::{
+        NodeDetection, NodeSettings,
+        client_link_bounds::{ClientLinkBounds, ClientLinkBoundsError},
+    },
     capacity::{CapacitySettings, NodeMemory},
     memory_pressure::MemoryPressureSettings,
     resource::{ResourceMaxArchiveBytes, ResourceSettings},
@@ -98,7 +102,7 @@ async fn a_high_watermark_above_the_memory_limit_refuses_the_node_naming_both() 
     assert_eq!(*memory, NodeMemory::Configured(ByteUnit::Gibibyte(4)));
     assert_eq!(
         refused.current_context().to_string(),
-        "memory-high-watermark (8GiB) exceeds memory-limit (4GiB)"
+        "memory-high-watermark (8GiB) exceeds node-memory-limit (4GiB)"
     );
 }
 
@@ -256,22 +260,18 @@ async fn the_committed_claim_carries_the_database_volume_the_preflight_measured(
 }
 
 #[nervix_primitives::test]
-async fn the_complete_startup_total_includes_client_node_windows_and_database_caches() {
+async fn the_complete_startup_total_includes_every_pool_and_both_database_caches() {
     let scratch = scratch();
     let settings = NodeSettings {
         capacity: CapacitySettings::resolve(Some(ByteUnit::Gibibyte(1)), None, None)
             .assured("one GiB is a memory limit"),
-        client_endpoints: crate::runtime::ClientEndpointOverrides {
-            producer_node_bytes: Some(ByteUnit::Mebibyte(800)),
-            ..Default::default()
-        },
         node_database: nervix_models::DatabaseSettings::resolve(
             nervix_models::DatabaseSettingValues {
-                cache_bytes: Some(ByteUnit::Mebibyte(1)),
+                cache_bytes: Some(ByteUnit::Mebibyte(600)),
                 ..Default::default()
             },
         )
-        .assured("one MiB is a valid node database cache"),
+        .assured("600 MiB is a valid node database cache"),
         consensus_database: nervix_models::DatabaseSettings::resolve(
             nervix_models::DatabaseSettingValues {
                 cache_bytes: Some(ByteUnit::Mebibyte(2)),
@@ -283,10 +283,29 @@ async fn the_complete_startup_total_includes_client_node_windows_and_database_ca
     };
     let refused = refusal(&settings, &scratch.path().join("db"), scratch.path()).await;
     let PreflightError::MemoryBelowBudgets { budgets, .. } = refused.current_context() else {
-        panic!("all pools and client credit must fit together: {refused:?}");
+        panic!("all pools and both caches must fit together: {refused:?}");
     };
-    // The total includes the independent 128 MiB Intake pool as well as the existing pools.
-    assert_eq!(*budgets, ByteUnit::Mebibyte(1390));
+    // The ten pools of a 1 GiB node, 555 MiB including the 128 MiB intake pool, and both caches.
+    // Client producers and consumers add nothing: their memory is charged to those pools.
+    assert_eq!(*budgets, ByteUnit::Mebibyte(1157));
+    assert!(!scratch.path().join("db").exists());
+}
+
+/// The refusal Sizing A Node quotes: with every default, a 384 MiB node's ten pools come to
+/// 342 MiB, and both database caches, 32 MiB each, bring the total to 406 MiB.
+#[nervix_primitives::test]
+async fn a_memory_limit_below_the_default_total_is_refused_naming_both_values() {
+    let scratch = scratch();
+    let settings = NodeSettings {
+        capacity: CapacitySettings::resolve(Some(ByteUnit::Mebibyte(384)), None, None)
+            .assured("384 MiB is a memory limit"),
+        ..Default::default()
+    };
+    let refused = refusal(&settings, &scratch.path().join("db"), scratch.path()).await;
+    assert_eq!(
+        refused.current_context().to_string(),
+        "node-memory-limit (384MiB) cannot hold the node's memory budgets of 406MiB"
+    );
     assert!(!scratch.path().join("db").exists());
 }
 
@@ -369,5 +388,110 @@ async fn the_selected_policy_must_leave_this_node_time_for_its_health_probes() {
              control-plane-health-probe-interval (9s) plus probe-timeout (1s)"
         ),
         "the startup refusal renders its context above the cause: {rendered}"
+    );
+}
+
+/// The settings of a node whose relay encoded limit and committed relay batch bound are `encoded`
+/// and `batch`, the other settings left at their defaults.
+fn relay_bounds(encoded: Option<ByteUnit>, batch: Option<ByteUnit>) -> NodeSettings {
+    NodeSettings {
+        execution: nervix_execution::ExecutionOverrides {
+            relay_encoded_bytes: encoded,
+            ..nervix_execution::ExecutionOverrides::default()
+        },
+        peer_receive: nervix_interconnect::PeerReceiveOverrides {
+            relay_batch_bytes: batch,
+            ..nervix_interconnect::PeerReceiveOverrides::default()
+        },
+        ..NodeSettings::default()
+    }
+}
+
+/// The smallest relay bound that carries a client link frame, one byte less.
+fn below_the_smallest_frame() -> ByteUnit {
+    let smallest = ClientLinkBounds::smallest_bound().as_u64();
+    ByteUnit::Byte(
+        smallest
+            .checked_sub(1)
+            .assured("the smallest bound holds an envelope and a byte beside it"),
+    )
+}
+
+#[nervix_primitives::test]
+async fn a_relay_batch_bound_that_carries_no_client_link_frame_refuses_the_node_naming_it() {
+    let scratch = scratch();
+    let below = below_the_smallest_frame();
+
+    let refused = refusal(
+        &relay_bounds(None, Some(below)),
+        &scratch.path().join("db"),
+        scratch.path(),
+    )
+    .await;
+
+    let PreflightError::ClientLinkFrames = refused.current_context() else {
+        panic!("a relay batch bound below one frame must refuse as one: {refused:?}");
+    };
+    assert_eq!(
+        refused.downcast_ref::<ClientLinkBoundsError>(),
+        Some(&ClientLinkBoundsError::BelowSmallestFrame {
+            setting: nervix_interconnect::RelayBatchBytes::NAME,
+            bound: below,
+            smallest: ClientLinkBounds::smallest_bound(),
+        }),
+        "the refusal names the setting, its value and the smallest value beneath its context"
+    );
+}
+
+#[nervix_primitives::test]
+async fn a_relay_encoded_limit_that_carries_no_client_link_frame_refuses_the_node_naming_it() {
+    let scratch = scratch();
+    let below = below_the_smallest_frame();
+
+    let refused = refusal(
+        &relay_bounds(Some(below), None),
+        &scratch.path().join("db"),
+        scratch.path(),
+    )
+    .await;
+
+    let PreflightError::ClientLinkFrames = refused.current_context() else {
+        panic!("a relay encoded limit below one frame must refuse as one: {refused:?}");
+    };
+    assert_eq!(
+        refused.downcast_ref::<ClientLinkBoundsError>(),
+        Some(&ClientLinkBoundsError::BelowSmallestFrame {
+            setting: nervix_execution::RelayEncodedBytes::NAME,
+            bound: below,
+            smallest: ClientLinkBounds::smallest_bound(),
+        }),
+        "the limit is judged before the relay batch bound that defaults to it"
+    );
+}
+
+#[nervix_primitives::test]
+async fn a_node_whose_relay_bounds_are_the_smallest_that_carry_a_client_link_frame_starts() {
+    let scratch = scratch();
+    let smallest = ClientLinkBounds::smallest_bound();
+    let settings = relay_bounds(Some(smallest), Some(smallest));
+    let detection = supplied_properties();
+
+    let checked = Preflight {
+        settings: &settings,
+        db_path: &scratch.path().join("db"),
+        temp_dir: scratch.path(),
+        dns: &DnsConfiguration::system(),
+        cpu_detection: crate::capacity::CpuDetection::Pending,
+        detection: &detection,
+    }
+    .run(None)
+    .await
+    .assured("relay bounds that carry one client link frame pass the preflight");
+
+    assert_eq!(
+        checked.client_links,
+        ClientLinkBounds::new(smallest, smallest)
+            .assured("the smallest bound carries a frame of each kind"),
+        "the node starts with the client link frames its checked bounds carry"
     );
 }

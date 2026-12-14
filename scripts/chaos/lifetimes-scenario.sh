@@ -438,7 +438,7 @@ lifetimes_force_flush() {
     held_offset="$(topic_end_offset chaos_life_buffered_output)" || held_offset=null
     local started_ms
     started_ms="$(epoch_ms)"
-    domain_cli_command 'ALTER KAFKA TOPIC INGESTOR chaos_life_flush_ingestor SET GENERAL ERROR IGNORE;' \
+    domain_cli_command 'ALTER KAFKA TOPIC INGESTOR chaos_life_flush_ingestor ADD ON ANY ERROR DROP;' \
         >"${case_dir}/alter-flush-requested.txt" 2>&1 \
         || lifetimes_fail product 'the force-flushing alteration was not acknowledged'
     local completed_ms
@@ -446,7 +446,7 @@ lifetimes_force_flush() {
     wait_for 'buffered output force-flushed' "${lifetimes_flush_bound}" \
         lifetimes_topic_reached_at chaos_life_buffered_output "${lifetimes_flush_records}" "${case_dir}/flush-arrived-ms.txt" \
         || recovery_finding "${case_dir}" "the alteration did not force-flush the buffered records within ${lifetimes_flush_bound}s"
-    domain_cli_command 'ALTER KAFKA TOPIC INGESTOR chaos_life_flush_ingestor SET GENERAL ERROR LOG;' \
+    domain_cli_command 'ALTER KAFKA TOPIC INGESTOR chaos_life_flush_ingestor DROP ON ERROR;' \
         >"${case_dir}/alter-flush-idle.txt" 2>&1 \
         || lifetimes_fail product 'the alteration of the idle buffered pipeline was not acknowledged'
     jq -n --argjson produced "${lifetimes_flush_produced_ms}" --argjson started "${started_ms}" \
@@ -799,12 +799,16 @@ run_lifetimes() {
         local leader
         leader="$(<"${case_dir}/leader.txt")"
         local node
-        for node in node-3 node-2 node-1; do
-            if [[ "${node}" != "${leader}" ]]; then
-                state_owner="${node}"
-                break
-            fi
-        done
+        if [[ -n "${fault_node}" ]]; then
+            state_owner="${fault_node}"
+        else
+            for node in node-3 node-2 node-1; do
+                if [[ "${node}" != "${leader}" ]]; then
+                    state_owner="${node}"
+                    break
+                fi
+            done
+        fi
         for node in node-1 node-2 node-3; do
             if [[ "${node}" != "${state_owner}" ]]; then
                 ingest_node="${node}"

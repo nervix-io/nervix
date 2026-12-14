@@ -173,7 +173,7 @@ Feature: Committed cluster parameters
     And the leader refuses the finalization of execution reference "parameter-change" as a leader whose lease lapsed
     When the active session begins this Plexus command request with execution reference "parameter-change" in the background
       """
-      ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, STATE_SNAPSHOT_INTERVAL = 250ms;
+      ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, RUNTIME_STATE_SNAPSHOT_INTERVAL = 250ms;
       """
     Then the background command request reports an unknown outcome because the leader could not confirm its lease
     And the leader refused the finalization of execution reference "parameter-change" as a leader whose lease lapsed
@@ -185,7 +185,7 @@ Feature: Committed cluster parameters
     And node "node-3" observability path "/readyz" eventually responds with 503 and "waiting for live cluster parameters"
     When this Plexus command request with execution reference "parameter-change" is sent once to node "node-3"
       """
-      ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, STATE_SNAPSHOT_INTERVAL = 250ms;
+      ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, RUNTIME_STATE_SNAPSHOT_INTERVAL = 250ms;
       """
     Then the last command request reports that its outcome is not yet authoritative
     When these Plexus commands fail through the client on node "node-3" with "waiting for a live cluster parameter publication"
@@ -194,13 +194,13 @@ Feature: Committed cluster parameters
       """
     And live parameter discovery on node "node-3" is released
     Then node "node-3" eventually reports status containing "node=node-3 node-unavailability-timeout running=15s revision=2"
-    And node "node-3" eventually reports status containing "node=node-3 state-snapshot-interval running=250ms revision=2"
+    And node "node-3" eventually reports status containing "node=node-3 runtime-state-snapshot-interval running=250ms revision=2"
     And node "node-3" eventually reports status containing "node.initialization=ready"
     And node "node-3" observability path "/readyz" eventually responds with 200 and "ready"
 
     When this Plexus command request with execution reference "parameter-change" is executed on the leader node
       """
-      ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, STATE_SNAPSHOT_INTERVAL = 250ms;
+      ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, RUNTIME_STATE_SNAPSHOT_INTERVAL = 250ms;
       """
     Then the last command request succeeded
     And node "node-1" eventually reports status containing "node-unavailability-timeout committed=15s revision=2"
@@ -309,9 +309,9 @@ Feature: Committed cluster parameters
 
   Scenario Outline: A parameter change refuses a nonpositive snapshot interval on a cluster of <cluster_size>
     Given a <cluster_size> node nervix cluster is started
-    When these Plexus statements fail with "state-snapshot-interval must be greater than zero"
+    When these Plexus statements fail with "runtime-state-snapshot-interval must be greater than zero"
       """
-      ALTER CLUSTER SET STATE_SNAPSHOT_INTERVAL = 0s;
+      ALTER CLUSTER SET RUNTIME_STATE_SNAPSHOT_INTERVAL = 0s;
       """
 
     Examples:
@@ -426,31 +426,31 @@ Feature: Committed cluster parameters
       """
       CREATE UNPACED DOMAIN {{domain}};
       """
-    When the active session collects completion pages for "ALTER CLUSTER SET domain_drain_timeout = 13m 49s, Replica_Count = 2, UDF_CODE_BYTES = 1KiB, " at byte 92 with page size 8
+    When the active session collects completion pages for "ALTER CLUSTER SET domain_drain_timeout = 13m 49s, Runtime_State_Replica_Count = 2, UDF_CODE_BYTES = 1KiB, " at byte 106 with page size 8
     Then the collected completion candidates are
       """
       CLIENT_BATCH_ROWS
       CLIENT_CONSUMER_SESSION_BYTES
       CLIENT_PRODUCER_SESSION_BYTES
-      COMMAND_EXECUTION_CAPACITY
+      COMMAND_OUTCOME_RETENTION_CAPACITY
       COMMAND_RETRY_VALIDITY
+      CONNECTOR_HTTP_REQUEST_MAX_HEADER_BYTES
+      CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS
       DOMAIN_DRAIN_POLL_INTERVAL
+      EMITTER_BATCH_MAX_MESSAGES
       ENTITY_GATE_DEADLINE
-      ENTITY_GATE_POLL_INTERVAL
       ENTITY_LABELS_MAX_BYTES
       ENTITY_LABELS_MAX_COUNT
       ENTITY_LABELS_MAX_KEY_BYTES
       ENTITY_LABELS_MAX_VALUE_BYTES
-      FORCED_RECOVERY_BUDGET
-      HTTP_HEADER_BYTES
-      HTTP_HEADER_FIELDS
       LICENSING_REQUEST_TIMEOUT
       LICENSING_RETRY_BACKOFF_MAX
       LICENSING_STREAM_IDLE_TIMEOUT
-      MAX_BATCH_MESSAGES
       NODE_UNAVAILABILITY_TIMEOUT
+      OUTWARD_TLS_CIPHER_SUITES
+      OUTWARD_TLS_KEY_EXCHANGE_GROUPS
+      OWNERSHIP_FORCED_RECOVERY_BUDGET
       OWNERSHIP_HANDOFF_POLL_INTERVAL
-      PASSWORD_ITERATIONS
       REMOTE_ACK_ALIVE_INTERVAL
       REMOTE_ACK_SWEEP_INTERVAL
       REMOTE_RELAY_TOTAL_TIMEOUT
@@ -458,20 +458,19 @@ Feature: Committed cluster parameters
       RESOURCE_MAX_EXTRACTED_BYTES
       RESOURCE_MAX_FILE_COUNT
       RUNTIME_READINESS_PROPAGATION_BOUND
-      STATE_SNAPSHOT_INTERVAL
-      TLS_CIPHER_SUITES
-      TLS_KEY_EXCHANGE_GROUPS
+      RUNTIME_STATE_SNAPSHOT_INTERVAL
       TRANSACTION_IDLE_TIMEOUT
       TRANSACTION_MAX_OPEN
       TRANSACTION_MAX_SOURCE_BYTES
       TRANSACTION_MAX_STATEMENTS
       TRANSACTION_TOMBSTONE_RETENTION
       UDF_COMPILE_BUDGET
+      USER_PASSWORD_PBKDF2_ITERATIONS
       """
-    When the active session collects completion pages for "ALTER CLUSTER SET HTTP_HEADER_BYTES = 8KiB, http_header_" at byte 56 with page size 8
+    When the active session collects completion pages for "ALTER CLUSTER SET CONNECTOR_HTTP_REQUEST_MAX_HEADER_BYTES = 8KiB, connector_http_request_max_header_" at byte 100 with page size 8
     Then the collected completion candidates are
       """
-      HTTP_HEADER_FIELDS
+      CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS
       """
 
     Examples:
@@ -489,9 +488,9 @@ Feature: Committed cluster parameters
     And client "administration" is connected to the leader node
     When client "administration" submits this Plexus command request
       """
-      ALTER CLUSTER SET DOMAIN_DRAIN_TIMEOUT = 13m 49s, REPLICA_COUNT = 2, domain_drain_timeout = 100ms;
+      ALTER CLUSTER SET DOMAIN_DRAIN_TIMEOUT = 13m 49s, RUNTIME_STATE_REPLICA_COUNT = 2, domain_drain_timeout = 100ms;
       """
-    Then the last client request failed with one diagnostic spanning bytes 70 to 90
+    Then the last client request failed with one diagnostic spanning bytes 84 to 104
     And the last client request diagnostic underlines "domain_drain_timeout"
     And the last client request diagnostic message contains "ALTER CLUSTER SET assigns domain-drain-timeout more than once"
 
@@ -512,24 +511,23 @@ Feature: Committed cluster parameters
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO input_relay INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO input_relay INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     And client "policy" is connected to the leader node
-    Then client "policy" cannot open a producer on ingestor "input_in" expecting fields "id I64" with 1 batch and "48MiB" of credit because "invalid limits"
+    Then client "policy" cannot open a producer on ingestor "input_in" expecting fields "id I64" with a window of 1 batch and "48MiB" because "invalid limits"
     When these Plexus statements are executed on the leader node
       """
       ALTER CLUSTER SET CLIENT_PRODUCER_SESSION_BYTES = 64MiB;
       """
-    And client "policy" opens producer "retained" on ingestor "input_in" expecting fields "id I64" with 1 batch and "48MiB" of credit
+    And client "policy" opens producer "retained" on ingestor "input_in" expecting fields "id I64" with a window of 1 batch and "48MiB"
     Then producer "retained" eventually reports admission "open"
     When these Plexus statements are executed on the leader node
       """
       ALTER CLUSTER SET CLIENT_PRODUCER_SESSION_BYTES = 32MiB;
       """
     Then producer "retained" eventually reports admission "open"
-    And client "policy" cannot open a producer on ingestor "input_in" expecting fields "id I64" with 1 batch and "33MiB" of credit because "invalid limits"
+    And client "policy" cannot open a producer on ingestor "input_in" expecting fields "id I64" with a window of 1 batch and "33MiB" because "invalid limits"
 
     Examples:
       | cluster_size |
@@ -550,7 +548,7 @@ Feature: Committed cluster parameters
         TO api METHOD 'POST' PATH '/events' HEADERS { 'x-first' = '1', 'x-second' = '2' }
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "<refusal>"
       """
@@ -572,7 +570,7 @@ Feature: Committed cluster parameters
         TO api METHOD 'POST' PATH '/events' HEADERS { 'x-first' = '1', 'x-second' = '2' }
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     # An emitter within the lower cap is held to it when ALTER changes its HEADERS.
     When these Plexus statements are executed on the leader node
@@ -581,7 +579,7 @@ Feature: Committed cluster parameters
         TO api METHOD 'POST' PATH '/events' HEADERS { 'x-first' = '1' }
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus statements fail with "<refusal>"
       """
@@ -589,11 +587,11 @@ Feature: Committed cluster parameters
       """
 
     Examples:
-      | cluster_size | parameter          | limit | refusal            | initial |
-      | 1            | HTTP_HEADER_FIELDS | 1     | http-header-fields | 128     |
-      | 3            | HTTP_HEADER_FIELDS | 1     | http-header-fields | 128     |
-      | 1            | HTTP_HEADER_BYTES  | 16B   | http-header-bytes  | 32768B  |
-      | 3            | HTTP_HEADER_BYTES  | 16B   | http-header-bytes  | 32768B  |
+      | cluster_size | parameter                                | limit | refusal                                  | initial |
+      | 1            | CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS | 1     | connector-http-request-max-header-fields | 128     |
+      | 3            | CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS | 1     | connector-http-request-max-header-fields | 128     |
+      | 1            | CONNECTOR_HTTP_REQUEST_MAX_HEADER_BYTES  | 16B   | connector-http-request-max-header-bytes  | 32768B  |
+      | 3            | CONNECTOR_HTTP_REQUEST_MAX_HEADER_BYTES  | 16B   | connector-http-request-max-header-bytes  | 32768B  |
 
   Scenario Outline: A lower HTTP request header <parameter> cap protects stored and new ingestors on a cluster of <cluster_size>
     Given a <cluster_size> node nervix cluster is started
@@ -611,7 +609,7 @@ Feature: Committed cluster parameters
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "<refusal>"
       """
@@ -633,27 +631,27 @@ Feature: Committed cluster parameters
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
-      | cluster_size | parameter          | limit | refusal            | initial |
-      | 1            | HTTP_HEADER_FIELDS | 1     | http-header-fields | 128     |
-      | 3            | HTTP_HEADER_FIELDS | 1     | http-header-fields | 128     |
-      | 1            | HTTP_HEADER_BYTES  | 16B   | http-header-bytes  | 32768B  |
-      | 3            | HTTP_HEADER_BYTES  | 16B   | http-header-bytes  | 32768B  |
+      | cluster_size | parameter                                | limit | refusal                                  | initial |
+      | 1            | CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS | 1     | connector-http-request-max-header-fields | 128     |
+      | 3            | CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS | 1     | connector-http-request-max-header-fields | 128     |
+      | 1            | CONNECTOR_HTTP_REQUEST_MAX_HEADER_BYTES  | 16B   | connector-http-request-max-header-bytes  | 32768B  |
+      | 3            | CONNECTOR_HTTP_REQUEST_MAX_HEADER_BYTES  | 16B   | connector-http-request-max-header-bytes  | 32768B  |
 
   Scenario Outline: A parameter change reserves transport capacity in the HTTP header count on a cluster of <cluster_size>
     Given a <cluster_size> node nervix cluster is started
-    When these Plexus statements fail with "http-header-fields"
+    When these Plexus statements fail with "connector-http-request-max-header-fields"
       """
-      ALTER CLUSTER SET HTTP_HEADER_FIELDS = 16385;
+      ALTER CLUSTER SET CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS = 16385;
       """
     Then the last command error contains
       """
       16384
       """
-    And node "node-1" eventually reports status containing "http-header-fields committed=128"
+    And node "node-1" eventually reports status containing "connector-http-request-max-header-fields committed=128"
 
     Examples:
       | cluster_size |
@@ -676,7 +674,7 @@ Feature: Committed cluster parameters
         HEADERS { 'x-first' = '1', 'x-second' = '2' }
         MODE NO ACK ON QUIESCE DROP
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "<refusal>"
       """
@@ -698,15 +696,15 @@ Feature: Committed cluster parameters
         HEADERS { 'x-first' = '1', 'x-second' = '2' }
         MODE NO ACK ON QUIESCE DROP
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
-      | cluster_size | parameter          | limit | refusal            | initial |
-      | 1            | HTTP_HEADER_FIELDS | 1     | http-header-fields | 128     |
-      | 3            | HTTP_HEADER_FIELDS | 1     | http-header-fields | 128     |
-      | 1            | HTTP_HEADER_BYTES  | 16B   | http-header-bytes  | 32768B  |
-      | 3            | HTTP_HEADER_BYTES  | 16B   | http-header-bytes  | 32768B  |
+      | cluster_size | parameter                                | limit | refusal                                  | initial |
+      | 1            | CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS | 1     | connector-http-request-max-header-fields | 128     |
+      | 3            | CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS | 1     | connector-http-request-max-header-fields | 128     |
+      | 1            | CONNECTOR_HTTP_REQUEST_MAX_HEADER_BYTES  | 16B   | connector-http-request-max-header-bytes  | 32768B  |
+      | 3            | CONNECTOR_HTTP_REQUEST_MAX_HEADER_BYTES  | 16B   | connector-http-request-max-header-bytes  | 32768B  |
 
   @restore_parameter_fence
   Scenario Outline: A restore refuses models above a cap committed while runtime installation waits on a cluster of <cluster_size>
@@ -726,7 +724,7 @@ Feature: Committed cluster parameters
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the current leader node is saved as placeholder "leader"
     When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "parameter-capture.nvxb" reporting JSON
@@ -739,16 +737,16 @@ Feature: Committed cluster parameters
     When runtime installation on node "{{leader}}" is paused
     And this Plexus command request begins executing in the background on the leader node
       """
-      ALTER CLUSTER SET HTTP_HEADER_FIELDS = 1;
+      ALTER CLUSTER SET CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS = 1;
       """
     Then node "{{leader}}" reaches its runtime installation pause
-    And node "{{leader}}" eventually reports status containing "http-header-fields committed=1 revision=2"
-    And node "{{leader}}" eventually reports status containing "node={{leader}} http-header-fields running=128 revision=1"
+    And node "{{leader}}" eventually reports status containing "connector-http-request-max-header-fields committed=1 revision=2"
+    And node "{{leader}}" eventually reports status containing "node={{leader}} connector-http-request-max-header-fields running=128 revision=1"
     When the restore step pause on node "{{leader}}" is released
     Then node "{{leader}}" records the restore's lower header cap refusal before publishing ingestor "two_headers" in domain "{{domain}}_copy"
     And the background command request succeeds
     And the background restore stream's outcome is "failed" as "executed"
-    And the restore stream's outcome message contains "http-header-fields"
+    And the restore stream's outcome message contains "connector-http-request-max-header-fields"
     And the restore stream's outcome message contains "two_headers"
     Given the active domain is "{{domain}}_copy"
     When these Plexus commands fail with "ingestor 'two_headers' does not exist"

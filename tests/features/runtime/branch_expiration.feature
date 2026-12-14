@@ -37,8 +37,7 @@ Feature: Parametrized branch expiration
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE REINGESTOR reproject_notifications FROM notifications
         TO reingested_notifications
         INHERIT ALL
@@ -132,8 +131,7 @@ Feature: Parametrized branch expiration
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE DEDUPLICATOR passthrough FROM notifications
         DEDUPLICATE ON input.user_id
@@ -212,8 +210,7 @@ Feature: Parametrized branch expiration
         INHERIT ALL
         PARAMETRIZED BY by_correlated_users
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE HTTP ENDPOINT INGESTOR right_ingestor
         FROM right_endpoint MODE NO ACK
@@ -222,8 +219,7 @@ Feature: Parametrized branch expiration
         INHERIT ALL
         PARAMETRIZED BY by_correlated_users
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE CORRELATOR match_users
         LEFT FROM left_events
@@ -241,11 +237,6 @@ Feature: Parametrized branch expiration
 
       START;
       """
-    And these Plexus commands are executed on the leader node
-      """
-      SHOW CLUSTER STATUS;
-      """
-    Then the last cluster status owner for scheduled "correlator" "match_users" is saved as placeholder "correlator_owner"
     When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/left"
       """
       {"user_id":42}
@@ -254,21 +245,19 @@ Feature: Parametrized branch expiration
       """
       DESCRIBE RELAY left_events WHERE (user_id = 42);
       """
-    And node "{{correlator_owner}}" observability metric "nervix_branches" with labels eventually equals 1
+    And cluster observability metric "nervix_branches" with labels eventually totals 1
       """
       domain="{{domain}}"
       parametrizer="by_correlated_users"
-      physical_node_id="{{correlator_owner}}"
       """
     And within "30s" node "node-1" eventually reports describe relay as "not exists"
       """
       DESCRIBE RELAY left_events WHERE (user_id = 42);
       """
-    And node "{{correlator_owner}}" observability metric "nervix_branches" with labels eventually equals 0
+    And cluster observability metric "nervix_branches" with labels eventually totals 0
       """
       domain="{{domain}}"
       parametrizer="by_correlated_users"
-      physical_node_id="{{correlator_owner}}"
       """
     Then the relay subscription does not receive a payload within "500ms"
     When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/right"
@@ -337,8 +326,7 @@ Feature: Parametrized branch expiration
         INHERIT ALL
         PARAMETRIZED BY by_suppressed_users
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE DEDUPLICATOR suppress_users FROM notifications
         DEDUPLICATE ON input.user_id
@@ -429,8 +417,7 @@ Feature: Parametrized branch expiration
         INHERIT ALL
         PARAMETRIZED BY by_limited_users
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE REORDERER order_users
         FROM notifications

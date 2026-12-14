@@ -31,6 +31,7 @@ use crate::application::{
 #[command(next_help_heading = "Transactions and commands")]
 pub struct TransactionArgs {
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = TransactionIdleTimeout::NAME,
         env = "NERVIX_TRANSACTION_IDLE_TIMEOUT",
         help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::TransactionIdleTimeout, "How long an open transaction may wait for its next statement before the cluster \
@@ -38,12 +39,14 @@ pub struct TransactionArgs {
     )]
     pub transaction_idle_timeout: Option<HumanDuration>,
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = TransactionTombstoneRetention::NAME,
         env = "NERVIX_TRANSACTION_TOMBSTONE_RETENTION",
         help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::TransactionTombstoneRetention, "How long the cluster remembers how a finished transaction ended")
     )]
     pub transaction_tombstone_retention: Option<HumanDuration>,
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = CommandRetryValidity::NAME,
         env = "NERVIX_COMMAND_RETRY_VALIDITY",
         help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::CommandRetryValidity, "How long the cluster recognizes a command reference, so a retried command finds \
@@ -51,24 +54,28 @@ pub struct TransactionArgs {
     )]
     pub command_retry_validity: Option<HumanDuration>,
     #[arg(
+        value_name = super::value_kind::COUNT,
         long = CommandExecutionCapacity::NAME,
-        env = "NERVIX_COMMAND_EXECUTION_CAPACITY",
+        env = "NERVIX_COMMAND_OUTCOME_RETENTION_CAPACITY",
         help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::CommandExecutionCapacity, "The most command executions the cluster retains outcomes for at once")
     )]
     pub command_execution_capacity: Option<usize>,
     #[arg(
+        value_name = super::value_kind::COUNT,
         long = TransactionMaxStatements::NAME,
         env = "NERVIX_TRANSACTION_MAX_STATEMENTS",
         help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::TransactionMaxStatements, "The most statements one transaction may queue")
     )]
     pub transaction_max_statements: Option<usize>,
     #[arg(
+        value_name = super::value_kind::COUNT,
         long = TransactionMaxSourceBytes::NAME,
         env = "NERVIX_TRANSACTION_MAX_SOURCE_BYTES",
         help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::TransactionMaxSourceBytes, "The most statement source bytes one transaction may queue")
     )]
     pub transaction_max_source_bytes: Option<u64>,
     #[arg(
+        value_name = super::value_kind::COUNT,
         long = TransactionMaxOpen::NAME,
         env = "NERVIX_TRANSACTION_MAX_OPEN",
         help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::TransactionMaxOpen, "The most transactions the cluster keeps open at once")

@@ -73,7 +73,7 @@ Feature: Endpoint kinds select their Plexus heads and bodies
       CREATE <ingestor_kind> ENDPOINT INGESTOR rejected
         FROM intake MODE NO ACK ON QUIESCE REJECT RETRY AFTER 1s
         DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """

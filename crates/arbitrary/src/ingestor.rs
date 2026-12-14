@@ -52,6 +52,7 @@ impl Arbitrary<'_> {
             _ => Some(IngestTimestampSource::AtMetadata(self.name())),
         };
         CreateIngestor {
+            error_arms: self.error_arms(),
             labels: Default::default(),
             name: self.name(),
             output_routes: self.processor_outputs(
@@ -61,7 +62,6 @@ impl Arbitrary<'_> {
             ),
             input,
             timestamp_source,
-            general_error_policy: self.general_error_policy(),
             filter_where: self.optional_expression(),
         }
     }
@@ -356,6 +356,7 @@ impl Arbitrary<'_> {
             queue_group: self.nats_queue_group_name(),
             instances: self.ingestor_instance_count(),
             mode: NatsIngestMode::NoAck,
+            rate_limits: self.rate_limits(),
             quiesce: IngestQuiesceMode::Suspend,
         };
         self.quiescing_as_supported(source)
@@ -393,6 +394,7 @@ impl Arbitrary<'_> {
             client: self.name(),
             subscription: self.redis_subscription_target(),
             mode: RedisPubSubIngestMode::NoAck,
+            rate_limits: self.rate_limits(),
             quiesce: IngestQuiesceMode::Suspend,
         };
         self.quiescing_as_supported(source)
@@ -464,6 +466,7 @@ impl Arbitrary<'_> {
             client: self.name(),
             headers,
             mode: WebsocketsIngestMode::NoAck,
+            rate_limits: self.rate_limits(),
             quiesce: IngestQuiesceMode::Suspend,
         };
         self.quiescing_as_supported(source)
@@ -491,7 +494,7 @@ impl Arbitrary<'_> {
     }
 
     /// `source` quiescing in one of the modes it supports, and writing `RATE LIMIT` clauses where
-    /// its entity holds its source back in its delivery mode.
+    /// its entity holds its source back or throttles in its delivery mode.
     fn quiescing_as_supported<Source: IngestorEntityBody + IngestorDeclaration>(
         &mut self,
         mut source: Source,
@@ -499,10 +502,10 @@ impl Arbitrary<'_> {
         let quiesce = self.supported_quiesce(&source);
         *source.quiesce_mut() = quiesce;
         let delivery = source.acknowledgement().kind();
-        if Source::CAPABILITIES.rate_limit.holds(delivery) {
+        if Source::CAPABILITIES.rate_limit.handling(delivery).is_some() {
             let limits = self.rate_limits();
-            if let Some(held) = source.rate_limits_mut() {
-                *held = limits;
+            if let Some(written) = source.rate_limits_mut() {
+                *written = limits;
             }
         }
         source

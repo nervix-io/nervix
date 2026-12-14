@@ -29,13 +29,15 @@
     nervix_lint,
     nervix::host_services(
         tls_policy,
+        cancellation,
         reason = "the Pulsar topic ingestor connects its client under its node's outward TLS \
-                  policy"
+                  policy and stops its instance on a receive-limit refusal"
     )
 )]
 
 use std::{
-    borrow::Cow, collections::BTreeMap, fmt, future::Future, io, num::NonZeroUsize, time::Duration,
+    borrow::Cow, collections::BTreeMap, convert::Infallible, fmt, future::Future, io,
+    num::NonZeroUsize, time::Duration,
 };
 
 use async_trait::async_trait;
@@ -729,21 +731,34 @@ impl PulsarSubscriptionRemoval {
         host: &IngestorHost,
     ) -> PulsarTopicIngestorResult<Self> {
         let budget = PulsarConnectionRetryOptions::default().connection_timeout;
-        Self::connect_within(settings, budget, &host.tls_policy()).await
+        Self::connect_within(
+            settings,
+            budget,
+            &host.tls_policy(),
+            host.client_receive_stop(),
+        )
+        .await
     }
 
     async fn connect_within(
         settings: PulsarTopicIngestorSettings<'_>,
         budget: Duration,
         tls_policy: &nervix_connector::OutwardTlsPolicy,
+        receive_stop: nervix_connector::ClientReceiveStop,
     ) -> PulsarTopicIngestorResult<Self> {
         let time = PulsarRemovalBudget {
             subscription: settings.owned_subscription(),
             budget,
             deadline: Instant::now() + budget,
         };
-        let connection = PulsarClientConnection::new(&settings.config, None, tls_policy);
-        let connected = timeout_at(time.deadline, connection.open()).await;
+        let connection =
+            PulsarClientConnection::new(&settings.config, None, tls_policy, receive_stop);
+        let connected = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout_at(time.deadline, connection.open())
+        )
+        .await;
         let Ok(connected) = connected else {
             return Err(time.deadline_passed());
         };
@@ -816,9 +831,13 @@ impl PulsarSubscriptionRemoval {
     /// Joins the subscription with a durable consumer and unsubscribes it, within what is left of
     /// this removal's time.
     async fn attempt(self) -> PulsarTopicIngestorResult<RemovalAttempt> {
-        let attempted = timeout_at(
-            self.time.deadline,
-            self.subscription.unsubscribe(&self.client),
+        let attempted = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout_at(
+                self.time.deadline,
+                self.subscription.unsubscribe(&self.client),
+            )
         )
         .await;
         let Ok(attempted) = attempted else {
@@ -1114,13 +1133,15 @@ impl PulsarTopicIngestor {
     fn prepare(
         plan: PulsarTopicIngestorPlan,
         tls_policy: &nervix_connector::OutwardTlsPolicy,
+        receive_stop: nervix_connector::ClientReceiveStop,
         instance_index: u64,
         operation_timeout: Option<Duration>,
     ) -> IngestorResult<Self> {
         let connector = PULSAR.keyword();
-        let client = PulsarClientConnection::new(&plan.config, operation_timeout, tls_policy)
-            .prepare()
-            .change_context(IngestorError::Open { connector })?;
+        let client =
+            PulsarClientConnection::new(&plan.config, operation_timeout, tls_policy, receive_stop)
+                .prepare()
+                .change_context(IngestorError::Open { connector })?;
         Ok(Self {
             subscription: plan.subscription,
             instance_index,
@@ -1197,6 +1218,7 @@ impl IngestorConnector for PulsarTopicIngestor {
         std::future::ready(Self::prepare(
             plan,
             &host.tls_policy(),
+            host.client_receive_stop(),
             instance_index,
             None,
         ))
@@ -1267,21 +1289,18 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
     ) -> IngestorResult<IngestorBatch<Self::Message>> {
         let connector = PULSAR.keyword();
         if let PulsarIngestorConnection::Idle = self.connection {
-            return Ok(
-                match cancellation
-                    .unless_cancelled(nervix_primitives::time::sleep(
-                        request.batch_timeout.unwrap_or_else(|| {
-                            pulsar::OperationRetryOptions::default().operation_timeout
-                        }),
-                    ))
-                    .await
-                {
-                    Some(()) => IngestorBatch::Messages(Vec::new()),
-                    None => IngestorBatch::Interrupted {
-                        gathered: Vec::new(),
-                    },
-                },
-            );
+            // An instance dealt no partition topic reads nothing until its host replaces it with
+            // one that is dealt some, so its read waits for the host to cancel it, at a stop, a
+            // pause, a quiesce change or that replacement, and hands back nothing.
+            if let Some(never) = cancellation
+                .unless_cancelled(std::future::pending::<Infallible>())
+                .await
+            {
+                match never {}
+            }
+            return Ok(IngestorBatch::Interrupted {
+                gathered: Vec::new(),
+            });
         }
         if self.pending_read_error.is_some() && cancellation.is_cancelled() {
             return Ok(IngestorBatch::Interrupted {
@@ -1330,7 +1349,7 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
         while messages.len() < request.max_messages.get() {
             nervix_primitives::task::consume_budget().await;
             nervix_primitives::select! {
-                _ = sleep_until(deadline) => break,
+                _ = nervix_primitives::declare_timer!(cadence, "Batch gather window", sleep_until(deadline)) => break,
                 next = consumer.next() => {
                     match next {
                         Some(Ok(message)) => match PulsarTopicIngestorMessage::try_from(message) {

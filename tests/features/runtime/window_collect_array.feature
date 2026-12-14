@@ -20,7 +20,7 @@ Feature: Fixed arrays of retained window values
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR history_window FROM readings
         COLLECT FOR 100ms MAX BATCH SIZE 1MiB
         WIDTH 3 MESSAGES STEP 1 MESSAGES PARAMETRIZED BY by_tenant
@@ -71,7 +71,7 @@ Feature: Fixed arrays of retained window values
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec TIMESTAMP AT occurred_at
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR history_window FROM readings
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO histories SET tenant = FIRST(input.tenant), pairs = COLLECT_ARRAY([input.value, input.value + 1]),
@@ -170,8 +170,7 @@ Feature: Fixed arrays of retained window values
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR restart_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
@@ -255,7 +254,7 @@ Feature: Fixed arrays of retained window values
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE GENERATOR sampler USING MATERIALIZED STATE readings EACH 100ms
         PARAMETRIZED BY by_tenant TO samples
         SET tenant = relay_state.readings.tenant, value = relay_state.readings.value,
@@ -324,7 +323,7 @@ Feature: Fixed arrays of retained window values
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING window_codec
         TO window_inputs INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR moving_window FROM window_inputs
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO window_outputs

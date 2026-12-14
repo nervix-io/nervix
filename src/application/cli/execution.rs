@@ -22,65 +22,54 @@ use nervix_execution::{
 use nervix_models::SettingDefinition;
 
 use super::settings::CommandLine;
-use crate::{
-    application::{
-        RuntimeThreadOverrides, RuntimeThreadStackSize, RuntimeWorkerThreads,
-        cli_values::HumanBytes,
-    },
-    runtime::{
-        ClientConsumerNodeBytes, ClientEndpointCapacityError, ClientEndpointOverrides,
-        ClientEndpointSettings, ClientProducerNodeBytes,
-    },
+use crate::application::{
+    RuntimeThreadOverrides, RuntimeThreadStackSize, RuntimeWorkerThreads, cli_values::HumanBytes,
 };
 
 #[derive(clap::Args, Debug, Clone, Default, PartialEq)]
 #[command(next_help_heading = "Execution")]
 pub struct ExecutionArgs {
-    #[arg(id = RuntimeWorkerThreads::NAME, long = RuntimeWorkerThreads::NAME, env = "NERVIX_RUNTIME_WORKER_THREADS", help = "Native runtime worker threads; defaults to resolved CPU count")]
+    #[arg(value_name = super::value_kind::COUNT, id = RuntimeWorkerThreads::NAME, long = RuntimeWorkerThreads::NAME, env = "NERVIX_EXECUTION_ASYNC_WORKER_THREADS", help = "Native runtime worker threads; defaults to resolved CPU count")]
     pub runtime_worker_threads: Option<NonZeroUsize>,
-    #[arg(id = RuntimeThreadStackSize::NAME, long = RuntimeThreadStackSize::NAME, env = "NERVIX_RUNTIME_THREAD_STACK_SIZE", help = format!("Stack capacity per native runtime worker; defaults to {}", RuntimeThreadStackSize::default_bytes()))]
+    #[arg(value_name = super::value_kind::BYTES, id = RuntimeThreadStackSize::NAME, long = RuntimeThreadStackSize::NAME, env = "NERVIX_EXECUTION_THREAD_STACK_BYTES", help = format!("Stack capacity per native runtime worker; defaults to {}", RuntimeThreadStackSize::default_bytes()))]
     pub runtime_thread_stack_size: Option<HumanBytes>,
-    #[arg(id = ClientProducerNodeBytes::NAME, long = ClientProducerNodeBytes::NAME, env = "NERVIX_CLIENT_PRODUCER_NODE_BYTES", help = "Node-wide producer byte credit; defaults to a share of node memory")]
-    pub client_producer_node_bytes: Option<HumanBytes>,
-    #[arg(id = ClientConsumerNodeBytes::NAME, long = ClientConsumerNodeBytes::NAME, env = "NERVIX_CLIENT_CONSUMER_NODE_BYTES", help = "Node-wide consumer byte credit; defaults to a share of node memory")]
-    pub client_consumer_node_bytes: Option<HumanBytes>,
-    #[arg(id = DataPathPermits::NAME, long = DataPathPermits::NAME, env = "NERVIX_EXECUTION_DATA_PATH_PERMITS", help = "Simultaneous data-path jobs that consume CPU and cannot yield, such as user-defined functions, JAQ transformations and model runs; defaults to one for each resolved CPU")]
+    #[arg(value_name = super::value_kind::COUNT, id = DataPathPermits::NAME, long = DataPathPermits::NAME, env = "NERVIX_EXECUTION_DATA_PATH_PERMITS", help = "Simultaneous data-path jobs that consume CPU and cannot yield, such as user-defined functions, JAQ transformations and model runs; defaults to one for each resolved CPU")]
     pub data_path_permits: Option<NonZeroUsize>,
-    #[arg(id = PasswordPermits::NAME, long = PasswordPermits::NAME, env = "NERVIX_EXECUTION_PASSWORD_PERMITS", help = "Simultaneous password hashes and verifications; defaults to one")]
+    #[arg(value_name = super::value_kind::COUNT, id = PasswordPermits::NAME, long = PasswordPermits::NAME, env = "NERVIX_EXECUTION_PASSWORD_PERMITS", help = "Simultaneous password hashes and verifications; defaults to one")]
     pub password_permits: Option<NonZeroUsize>,
-    #[arg(id = ControlPermits::NAME, long = ControlPermits::NAME, env = "NERVIX_EXECUTION_CONTROL_PERMITS", help = "Simultaneous heavy control-plane jobs that consume CPU and cannot yield, such as compiling a user-defined function, a WASM module, a protobuf descriptor or an ONNX model for a statement; defaults to one")]
+    #[arg(value_name = super::value_kind::COUNT, id = ControlPermits::NAME, long = ControlPermits::NAME, env = "NERVIX_EXECUTION_CONTROL_PERMITS", help = "Simultaneous heavy control-plane jobs that consume CPU and cannot yield, such as compiling a user-defined function, a WASM module, a protobuf descriptor or an ONNX model for a statement; defaults to one")]
     pub control_permits: Option<NonZeroUsize>,
-    #[arg(id = ConnectorBlockingPermits::NAME, long = ConnectorBlockingPermits::NAME, env = "NERVIX_EXECUTION_CONNECTOR_BLOCKING_PERMITS", help = "Simultaneous synchronous connector calls; defaults to half of the derived blocking-thread ceiling")]
+    #[arg(value_name = super::value_kind::COUNT, id = ConnectorBlockingPermits::NAME, long = ConnectorBlockingPermits::NAME, env = "NERVIX_EXECUTION_CONNECTOR_BLOCKING_PERMITS", help = "Simultaneous synchronous connector calls; defaults to half of the derived blocking-thread ceiling")]
     pub connector_blocking_permits: Option<NonZeroUsize>,
-    #[arg(id = ManagementMemory::NAME, long = ManagementMemory::NAME, env = "NERVIX_EXECUTION_MANAGEMENT_MEMORY_BYTES", help = "Reserved management capacity; omitted values derive from node memory")]
+    #[arg(value_name = super::value_kind::BYTES, id = ManagementMemory::NAME, long = ManagementMemory::NAME, env = "NERVIX_EXECUTION_MANAGEMENT_MEMORY_BYTES", help = "Reserved management capacity; omitted values derive from node memory")]
     pub management_memory_bytes: Option<HumanBytes>,
-    #[arg(id = CommandsMemory::NAME, long = CommandsMemory::NAME, env = "NERVIX_EXECUTION_COMMANDS_MEMORY_BYTES", help = "Reserved commands capacity; omitted values derive from node memory")]
+    #[arg(value_name = super::value_kind::BYTES, id = CommandsMemory::NAME, long = CommandsMemory::NAME, env = "NERVIX_EXECUTION_COMMANDS_MEMORY_BYTES", help = "Reserved commands capacity; omitted values derive from node memory")]
     pub commands_memory_bytes: Option<HumanBytes>,
-    #[arg(id = RelayMemory::NAME, long = RelayMemory::NAME, env = "NERVIX_EXECUTION_RELAY_MEMORY_BYTES", help = "Reserved relay capacity; omitted values derive from node memory")]
+    #[arg(value_name = super::value_kind::BYTES, id = RelayMemory::NAME, long = RelayMemory::NAME, env = "NERVIX_EXECUTION_RELAY_MEMORY_BYTES", help = "Reserved relay capacity; omitted values derive from node memory")]
     pub relay_memory_bytes: Option<HumanBytes>,
-    #[arg(id = StateReadMemory::NAME, long = StateReadMemory::NAME, env = "NERVIX_EXECUTION_STATE_READ_MEMORY_BYTES", help = "Reserved state read capacity; omitted values derive from node memory")]
+    #[arg(value_name = super::value_kind::BYTES, id = StateReadMemory::NAME, long = StateReadMemory::NAME, env = "NERVIX_EXECUTION_STATE_READ_MEMORY_BYTES", help = "Reserved state read capacity; omitted values derive from node memory")]
     pub state_read_memory_bytes: Option<HumanBytes>,
-    #[arg(id = StateReadCacheMemory::NAME, long = StateReadCacheMemory::NAME, env = "NERVIX_EXECUTION_STATE_READ_CACHE_MEMORY_BYTES", help = "Reserved state read cache capacity; omitted values derive from node memory")]
+    #[arg(value_name = super::value_kind::BYTES, id = StateReadCacheMemory::NAME, long = StateReadCacheMemory::NAME, env = "NERVIX_EXECUTION_STATE_READ_CACHE_MEMORY_BYTES", help = "Reserved state read cache capacity; omitted values derive from node memory")]
     pub state_read_cache_memory_bytes: Option<HumanBytes>,
-    #[arg(id = BulkMemory::NAME, long = BulkMemory::NAME, env = "NERVIX_EXECUTION_BULK_MEMORY_BYTES", help = "Reserved bulk capacity; omitted values derive from node memory")]
+    #[arg(value_name = super::value_kind::BYTES, id = BulkMemory::NAME, long = BulkMemory::NAME, env = "NERVIX_EXECUTION_BULK_MEMORY_BYTES", help = "Reserved bulk capacity; omitted values derive from node memory")]
     pub bulk_memory_bytes: Option<HumanBytes>,
-    #[arg(id = BulkWindowMemory::NAME, long = BulkWindowMemory::NAME, env = "NERVIX_EXECUTION_BULK_WINDOW_MEMORY_BYTES", help = "Reserved bulk window capacity; omitted values derive from node memory")]
+    #[arg(value_name = super::value_kind::BYTES, id = BulkWindowMemory::NAME, long = BulkWindowMemory::NAME, env = "NERVIX_EXECUTION_BULK_WINDOW_MEMORY_BYTES", help = "Reserved bulk window capacity; omitted values derive from node memory")]
     pub bulk_window_memory_bytes: Option<HumanBytes>,
-    #[arg(id = RestoreMetadataMemory::NAME, long = RestoreMetadataMemory::NAME, env = "NERVIX_EXECUTION_RESTORE_METADATA_MEMORY_BYTES", help = "Reserved restore metadata capacity; omitted values derive from node memory")]
+    #[arg(value_name = super::value_kind::BYTES, id = RestoreMetadataMemory::NAME, long = RestoreMetadataMemory::NAME, env = "NERVIX_EXECUTION_RESTORE_METADATA_MEMORY_BYTES", help = "Reserved restore metadata capacity; omitted values derive from node memory")]
     pub restore_metadata_memory_bytes: Option<HumanBytes>,
-    #[arg(id = CredentialsMemory::NAME, long = CredentialsMemory::NAME, env = "NERVIX_EXECUTION_CREDENTIALS_MEMORY_BYTES", help = "Reserved credentials capacity; omitted values derive from node memory")]
+    #[arg(value_name = super::value_kind::BYTES, id = CredentialsMemory::NAME, long = CredentialsMemory::NAME, env = "NERVIX_EXECUTION_CREDENTIALS_MEMORY_BYTES", help = "Reserved credentials capacity; omitted values derive from node memory")]
     pub credentials_memory_bytes: Option<HumanBytes>,
-    #[arg(id = IntakeMemory::NAME, long = IntakeMemory::NAME, env = "NERVIX_EXECUTION_INTAKE_MEMORY_BYTES", help = "Retained public input capacity, separate from decode workers; defaults to a share of node memory")]
+    #[arg(value_name = super::value_kind::BYTES, id = IntakeMemory::NAME, long = IntakeMemory::NAME, env = "NERVIX_EXECUTION_INTAKE_MEMORY_BYTES", help = "Retained public input capacity, separate from decode workers; defaults to a share of node memory")]
     pub intake_memory_bytes: Option<HumanBytes>,
-    #[arg(id = RelayEncodedBytes::NAME, long = RelayEncodedBytes::NAME, env = "NERVIX_EXECUTION_RELAY_ENCODED_BYTES", help = "Local relay encoded bytes bound; omitted values fit the resolved class budget")]
+    #[arg(value_name = super::value_kind::BYTES, id = RelayEncodedBytes::NAME, long = RelayEncodedBytes::NAME, env = "NERVIX_EXECUTION_RELAY_ENCODED_BYTES", help = "Local relay encoded bytes bound; omitted values fit the resolved class budget")]
     pub relay_encoded_bytes: Option<HumanBytes>,
-    #[arg(id = RelayDecodedBytes::NAME, long = RelayDecodedBytes::NAME, env = "NERVIX_EXECUTION_RELAY_DECODED_BYTES", help = "Local relay decoded bytes bound; omitted values fit the resolved class budget")]
+    #[arg(value_name = super::value_kind::BYTES, id = RelayDecodedBytes::NAME, long = RelayDecodedBytes::NAME, env = "NERVIX_EXECUTION_RELAY_DECODED_BYTES", help = "Local relay decoded bytes bound; omitted values fit the resolved class budget")]
     pub relay_decoded_bytes: Option<HumanBytes>,
-    #[arg(id = RelayScratchBytes::NAME, long = RelayScratchBytes::NAME, env = "NERVIX_EXECUTION_RELAY_SCRATCH_BYTES", help = "Local relay scratch bytes bound; omitted values fit the resolved class budget")]
+    #[arg(value_name = super::value_kind::BYTES, id = RelayScratchBytes::NAME, long = RelayScratchBytes::NAME, env = "NERVIX_EXECUTION_RELAY_SCRATCH_BYTES", help = "Local relay scratch bytes bound; omitted values fit the resolved class budget")]
     pub relay_scratch_bytes: Option<HumanBytes>,
-    #[arg(id = ResidentReplicationBatches::NAME, long = ResidentReplicationBatches::NAME, env = "NERVIX_EXECUTION_RESIDENT_REPLICATION_BATCHES", help = "Local resident replication batches bound; omitted values fit the resolved class budget")]
+    #[arg(value_name = super::value_kind::COUNT, id = ResidentReplicationBatches::NAME, long = ResidentReplicationBatches::NAME, env = "NERVIX_EXECUTION_RESIDENT_REPLICATION_BATCHES", help = "Local resident replication batches bound; omitted values fit the resolved class budget")]
     pub resident_replication_batches: Option<NonZeroU32>,
-    #[arg(id = BulkChunkBytes::NAME, long = BulkChunkBytes::NAME, env = "NERVIX_EXECUTION_BULK_CHUNK_BYTES", help = "Local bulk chunk bytes bound; omitted values fit the resolved class budget")]
+    #[arg(value_name = super::value_kind::BYTES, id = BulkChunkBytes::NAME, long = BulkChunkBytes::NAME, env = "NERVIX_EXECUTION_BULK_CHUNK_BYTES", help = "Local bulk chunk bytes bound; omitted values fit the resolved class budget")]
     pub bulk_chunk_bytes: Option<HumanBytes>,
 }
 
@@ -90,16 +79,6 @@ impl ExecutionArgs {
             worker_threads: self.runtime_worker_threads,
             thread_stack_size: self.runtime_thread_stack_size.map(|bytes| bytes.0),
         }
-    }
-    pub(super) fn client_endpoints(
-        &self,
-    ) -> Result<ClientEndpointOverrides, error_stack::Report<ClientEndpointCapacityError>> {
-        let overrides = ClientEndpointOverrides {
-            producer_node_bytes: self.client_producer_node_bytes.map(|bytes| bytes.0),
-            consumer_node_bytes: self.client_consumer_node_bytes.map(|bytes| bytes.0),
-        };
-        ClientEndpointSettings::resolve(overrides, None)?;
-        Ok(overrides)
     }
     pub(super) fn overrides(&self) -> ExecutionOverrides {
         ExecutionOverrides {
@@ -127,14 +106,11 @@ impl ExecutionArgs {
 
     pub(super) fn from_overrides(
         settings: &ExecutionOverrides,
-        clients: &ClientEndpointOverrides,
         runtime: &RuntimeThreadOverrides,
     ) -> Self {
         Self {
             runtime_worker_threads: runtime.worker_threads,
             runtime_thread_stack_size: runtime.thread_stack_size.map(HumanBytes),
-            client_producer_node_bytes: clients.producer_node_bytes.map(HumanBytes),
-            client_consumer_node_bytes: clients.consumer_node_bytes.map(HumanBytes),
             data_path_permits: settings.data_path_permits,
             password_permits: settings.password_permits,
             control_permits: settings.control_permits,
@@ -160,14 +136,6 @@ impl ExecutionArgs {
     pub(super) fn render(&self, command_line: &mut CommandLine) {
         command_line.optional(RuntimeWorkerThreads::NAME, self.runtime_worker_threads);
         command_line.optional(RuntimeThreadStackSize::NAME, self.runtime_thread_stack_size);
-        command_line.optional(
-            ClientProducerNodeBytes::NAME,
-            self.client_producer_node_bytes,
-        );
-        command_line.optional(
-            ClientConsumerNodeBytes::NAME,
-            self.client_consumer_node_bytes,
-        );
         command_line.optional(DataPathPermits::NAME, self.data_path_permits);
         command_line.optional(PasswordPermits::NAME, self.password_permits);
         command_line.optional(ControlPermits::NAME, self.control_permits);

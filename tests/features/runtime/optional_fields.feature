@@ -37,8 +37,7 @@ Feature: Optional fields
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -103,8 +102,7 @@ Feature: Optional fields
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -169,8 +167,7 @@ Feature: Optional fields
         INHERIT ALL
         PARAMETRIZED BY by_ws_notifications
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -227,6 +224,7 @@ Feature: Optional fields
         CONFIG {
           'addr' = '{{zeromq_ingest_addr}}',
           'bind' = 'true',
+          'max_connections' = '16',
           'max_message_size' = '16777216'
         };
         CREATE ZEROMQ PULL INGESTOR zeromq_notifications
@@ -236,8 +234,7 @@ Feature: Optional fields
         INHERIT ALL
         PARAMETRIZED BY by_zeromq_notifications
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """

@@ -3,7 +3,9 @@
 //! Layer: edges.
 //! - **Owns.** The local attachment or authenticated interconnect stream for one consumer,
 //!   forwarding its Arrow attempts in chunks one frame within both nodes' relay bounds carries,
-//!   its settlement, and detaching it when either peer disappears.
+//!   which each node's startup preflight checked carry a chunk, asking the executing node for each
+//!   attempt only once the client took the one before, its settlement, and detaching it when
+//!   either peer disappears.
 //! - **Depends on.** The node's volatile emitter endpoint and the interconnect duplex contract.
 //! - **Must not know.** Session request frames, Plexus text, or graph processing.
 
@@ -41,6 +43,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tracing::debug;
 use uuid::Uuid;
 
+use super::client_link_bounds::ClientLinkBounds;
 use crate::runtime::{
     ClientEmitterAnswer, ClientEmitterDelivery, ClientEmitterDescription, ClientEmitterRefusal,
     ClientEmitterResponder, Runtime,
@@ -57,6 +60,20 @@ use crate::runtime::{
     )
 )]
 const CHUNK_BYTES: usize = 1024 * 1024;
+
+/// How many deliveries a consumer holds that its client has not read. A serving node asks the
+/// executing node for the next delivery as soon as its client takes this one, so a client that
+/// reads at a steady pace finds the next delivery waiting, and the serving node holds one delivery
+/// per consumer, never the consumer's window.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "a serving node relays one delivery ahead of its client's reads, the consumer \
+                  stream contract Cluster Interconnect states"
+    )
+)]
+const DELIVERIES_AHEAD: usize = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 struct OpenConsumerStream {
@@ -88,6 +105,9 @@ enum ConsumerItem {
         reference: [u8; 16],
         answer: ClientEmitterAnswer,
     },
+    /// Asks for the next delivery. The serving node asks again only once its client took the
+    /// delivery this one brought, so at most one is asked for and not yet sent whole.
+    Fetch,
     Heartbeat,
     Close,
 }
@@ -145,6 +165,30 @@ impl ConsumerEvent {
         let chunk = u32::try_from(room.min(most)).assured("a chunk of at most one MiB fits u32");
         NonZeroU32::new(chunk)
     }
+
+    /// The smallest frame bound that carries a chunk: a `DeliveryChunk` frame's envelope and one
+    /// byte beside it.
+    fn smallest_chunk_frame() -> NonZeroU64 {
+        let envelope: u64 = Self::CHUNK_ENVELOPE_BYTES.arch_into();
+        NonZeroU64::MIN
+            .checked_add(envelope)
+            .assured("a frame's envelope is the size of one archived frame, far below u64::MAX")
+    }
+}
+
+/// The largest delivery chunk one `DeliveryChunk` frame carries within a frame bound of
+/// `frame_bytes`, never more than one MiB, or `None` when the bound cannot hold the frame's
+/// envelope and a byte beside it.
+pub(in crate::application) fn largest_delivery_chunk_within(
+    frame_bytes: u64,
+) -> Option<NonZeroU32> {
+    ConsumerEvent::largest_chunk_within(frame_bytes)
+}
+
+/// The smallest frame bound that carries a delivery chunk: a `DeliveryChunk` frame's envelope and
+/// one byte beside it.
+pub(in crate::application) fn smallest_delivery_chunk_frame() -> NonZeroU64 {
+    ConsumerEvent::smallest_chunk_frame()
 }
 
 pub(in crate::application) struct ConsumerDelivery {
@@ -160,7 +204,18 @@ pub(in crate::application) struct ConsumerDelivery {
 pub(in crate::application) struct OpenedConsumerRoute {
     pub(in crate::application) description: ClientEmitterDescription,
     pub(in crate::application) responder: ConsumerResponder,
-    pub(in crate::application) deliveries: mpsc::UnboundedReceiver<ConsumerDelivery>,
+    /// The deliveries the client reads, at most [`DELIVERIES_AHEAD`] waiting at a time.
+    pub(in crate::application) deliveries: mpsc::Receiver<ConsumerDelivery>,
+}
+
+/// Why [`ClientConsumerRouter::open`] attached no consumer.
+pub(in crate::application) enum ConsumerOpenFailure {
+    /// The consumer was refused, for the reason its client receives.
+    Refused(EmitterOpenRefusal),
+    /// The session that asked ended while the open waited for the node that executes the emitter
+    /// to open the consumer's stream or answer it. The open was put down there, holding nothing,
+    /// and no one is left to answer it.
+    SessionEnded,
 }
 
 pub(in crate::application) enum ConsumerResponder {
@@ -194,20 +249,25 @@ pub(in crate::application) struct ClientConsumerRouter {
     runtime: Runtime,
     interconnect: Transport,
     local_node: ClusterNodeName,
+    /// What delivery chunk frames carry within this node's relay bounds.
+    bounds: ClientLinkBounds,
 }
 
 impl ClientConsumerRouter {
+    /// The router of a node whose stream frames carry what `bounds` says within its relay bounds.
     pub(in crate::application) fn new(
         runtime: Runtime,
         interconnect: Transport,
         local_node: ClusterNodeName,
         settings: ClientLinkCapabilities,
+        bounds: ClientLinkBounds,
     ) -> Self {
         Self {
             settings,
             runtime,
             interconnect,
             local_node,
+            bounds,
         }
     }
 
@@ -217,6 +277,8 @@ impl ClientConsumerRouter {
     ) -> error_stack::Result<(), HandlerRegistrationError> {
         let runtime = self.runtime.clone();
         let settings = self.settings;
+        // This node encodes every chunk it sends within its relay encoded limit.
+        let largest_sent = self.bounds.largest_sent_chunk();
         interconnect.register_duplex_handler::<OpenConsumerStream, _, _>(
             move |context, request, items| {
                 let runtime = runtime.clone();
@@ -232,7 +294,12 @@ impl ClientConsumerRouter {
                             .assured("validated native channel capacity"),
                     );
                     nervix_primitives::task::spawn(serve_owner(
-                        runtime, request, items, answers, settings,
+                        runtime,
+                        request,
+                        items,
+                        answers,
+                        settings,
+                        largest_sent,
                     ));
                     Ok(DuplexResponses::new(ReceiverStream::new(received).map(Ok)))
                 }
@@ -240,6 +307,9 @@ impl ClientConsumerRouter {
         )
     }
 
+    /// Attaches a consumer to `emitter` on `owner`, the node that executes it. A consumer this node
+    /// serves for another one sets nothing aside here and waits only for that node; `session_ended`
+    /// resolves once the session that asked has ended, which withdraws the open from that wait.
     pub(in crate::application) async fn open(
         &self,
         owner: &ClusterNodeName,
@@ -247,7 +317,8 @@ impl ClientConsumerRouter {
         emitter: EmitterName,
         expected_fields: Vec<SchemaField>,
         limits: ClientConsumerLimits,
-    ) -> Result<OpenedConsumerRoute, EmitterOpenRefusal> {
+        session_ended: impl Future<Output = ()>,
+    ) -> Result<OpenedConsumerRoute, ConsumerOpenFailure> {
         if *owner == self.local_node {
             let (description, consumer) = self
                 .runtime
@@ -260,9 +331,9 @@ impl ClientConsumerRouter {
                     false,
                 )
                 .await
-                .map_err(refusal_for)?;
+                .map_err(|refusal| ConsumerOpenFailure::Refused(refusal_for(refusal)))?;
             let (responder, mut local) = consumer.split();
-            let (deliveries, received) = mpsc::unbounded_channel();
+            let (deliveries, received) = mpsc::channel(DELIVERIES_AHEAD);
             nervix_primitives::task::spawn(async move {
                 while let Some(delivery) = local.recv().await {
                     let payload = delivery.payload;
@@ -278,7 +349,7 @@ impl ClientConsumerRouter {
                             .assured("client batch maximum is at most 65536"),
                         execution_now: payload.execution_now,
                     };
-                    if deliveries.send(forwarded).is_err() {
+                    if deliveries.send(forwarded).await.is_err() {
                         break;
                     }
                 }
@@ -291,15 +362,7 @@ impl ClientConsumerRouter {
         }
         // Peers rely on this node's committed relay batch bound, so the executing node splits a
         // delivery into chunks that a frame within it carries.
-        let committed_bound = self
-            .interconnect
-            .local_receive_bounds()
-            .relay_batch_bytes
-            .get();
-        let Some(largest_chunk) = ConsumerEvent::largest_chunk_within(committed_bound) else {
-            debug!(%owner, "this node's relay batch bound cannot carry a delivery chunk");
-            return Err(EmitterOpenRefusal::NodeCapacityExhausted);
-        };
+        let largest_chunk = self.bounds.largest_received_chunk();
         let opening = OpenConsumerStream {
             serving_node: self.local_node.clone(),
             heartbeat: self.settings.announced_heartbeat(),
@@ -309,11 +372,73 @@ impl ClientConsumerRouter {
             limits,
             largest_chunk,
         };
+        // The open sets nothing aside on this node and waits only for the executing node. When the
+        // session that asked ends meanwhile, the open is put down there, holding nothing, so the
+        // session's end waits for no other node.
+        let attaching = self.attach_forwarded(owner, opening);
+        let attached = nervix_primitives::select! {
+            biased;
+            () = session_ended => {
+                debug!(
+                    %owner,
+                    "the session ended while its forwarded consumer's open waited for the executing \
+                     node"
+                );
+                return Err(ConsumerOpenFailure::SessionEnded);
+            }
+            attached = attaching => attached,
+        };
+        let AttachedStream {
+            sender,
+            receiver,
+            description,
+            peer_heartbeat,
+        } = attached.map_err(ConsumerOpenFailure::Refused)?;
+        let (commands, incoming) = mpsc::unbounded_channel();
+        let (deliveries, received) = mpsc::channel(DELIVERIES_AHEAD);
+        // The executing node retains no delivery larger than its batch maximum, and the window the
+        // consumer was granted holds that maximum.
+        let bounds = DeliveryBounds {
+            largest_delivery: limits.bytes.get().min(description.maximum_payload_bytes),
+            largest_chunk,
+        };
+        nervix_primitives::task::spawn(serve_forwarded(
+            sender,
+            receiver,
+            incoming,
+            DeliveryRelay::new(deliveries, bounds),
+            self.settings,
+            peer_heartbeat,
+        ));
+        let responder = ConsumerResponder::Forwarded(ForwardedResponder {
+            inner: Arc::new(ForwardedInner {
+                commands,
+                closed: AtomicBool::new(false),
+            }),
+        });
+        Ok(OpenedConsumerRoute {
+            description,
+            responder,
+            deliveries: received,
+        })
+    }
+
+    /// Opens the consumer's stream to `owner`, the node that executes its emitter, and waits for
+    /// that node to attach the consumer, both within the consumer open timeout.
+    async fn attach_forwarded(
+        &self,
+        owner: &ClusterNodeName,
+        opening: OpenConsumerStream,
+    ) -> Result<AttachedStream, EmitterOpenRefusal> {
         let started = Instant::now();
         let deadline = started + self.settings.consumer_open_timeout();
-        let stream = nervix_primitives::time::timeout_at(
+        let stream = nervix_primitives::declare_timer!(
             deadline,
-            self.interconnect.open_duplex_stream(owner, opening),
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout_at(
+                deadline,
+                self.interconnect.open_duplex_stream(owner, opening),
+            )
         )
         .await;
         let stream = match stream {
@@ -333,7 +458,12 @@ impl ClientConsumerRouter {
             }
         };
         let (sender, mut receiver) = stream;
-        let first = nervix_primitives::time::timeout_at(deadline, receiver.next()).await;
+        let first = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout_at(deadline, receiver.next())
+        )
+        .await;
         let first = match first {
             Ok(Ok(Some(first))) => first,
             Ok(Ok(None)) => {
@@ -374,40 +504,27 @@ impl ClientConsumerRouter {
             elapsed = ?started.elapsed(),
             "a forwarded consumer attached on its executing node"
         );
-        let (commands, incoming) = mpsc::unbounded_channel();
-        let (deliveries, received) = mpsc::unbounded_channel();
-        let bounds = DeliveryBounds {
-            grant: limits.bytes,
-            largest_chunk,
-        };
-        nervix_primitives::task::spawn(serve_forwarded(
+        Ok(AttachedStream {
             sender,
             receiver,
-            incoming,
-            deliveries,
-            bounds,
-            self.settings,
-            peer_heartbeat,
-        ));
-        let responder = ConsumerResponder::Forwarded(ForwardedResponder {
-            inner: Arc::new(ForwardedInner {
-                commands,
-                closed: AtomicBool::new(false),
-            }),
-        });
-        Ok(OpenedConsumerRoute {
             description,
-            responder,
-            deliveries: received,
+            peer_heartbeat,
         })
     }
+}
+
+/// A forwarded consumer's stream once the node that executes its emitter attached it.
+struct AttachedStream {
+    sender: nervix_interconnect::DuplexSender<OpenConsumerStream>,
+    receiver: nervix_interconnect::DuplexReceiver<OpenConsumerStream>,
+    description: ClientEmitterDescription,
+    peer_heartbeat: AnnouncedLinkHeartbeat,
 }
 
 fn refusal_for(refusal: ClientEmitterRefusal) -> EmitterOpenRefusal {
     match refusal {
         ClientEmitterRefusal::SchemaMismatch => EmitterOpenRefusal::SchemaMismatch,
         ClientEmitterRefusal::InvalidWindow => EmitterOpenRefusal::InvalidLimits,
-        ClientEmitterRefusal::NodeBudgetFull => EmitterOpenRefusal::NodeCapacityExhausted,
         _ => EmitterOpenRefusal::EndpointUnavailable,
     }
 }
@@ -471,50 +588,31 @@ impl ForwardedResponder {
     }
 }
 
+/// Serves one consumer another node forwarded. This node sends chunks of at most `largest_sent`
+/// bytes, what a frame within its relay encoded limit carries, and the serving node announced the
+/// largest chunk a frame within its committed relay batch bound carries.
 async fn serve_owner(
     runtime: Runtime,
     request: OpenConsumerStream,
     mut items: DuplexItems<ConsumerItem>,
     answers: mpsc::Sender<ConsumerEvent>,
     settings: ClientLinkCapabilities,
+    largest_sent: NonZeroU32,
 ) {
-    // This node encodes every chunk within its relay encoded limit, and the serving node announced
-    // the largest chunk a frame within its committed relay batch bound carries.
-    let relay_encoded_bytes = PoolClass::Relay.payload_limit(runtime.executor());
-    let Some(largest_sent) = ConsumerEvent::largest_chunk_within(relay_encoded_bytes) else {
-        debug!(
-            domain = request.domain.as_str(),
-            emitter = request.emitter.as_str(),
-            serving_node = %request.serving_node,
-            "refused a consumer another node forwarded: this node's relay encoded limit cannot \
-             carry a delivery chunk"
-        );
-        answers
-            .send(ConsumerEvent::Refused(ClientEmitterRefusal::NodeBudgetFull))
-            .await
-            .means_peer_left("consumer stream opener");
-        return;
-    };
     let largest_chunk = request.largest_chunk.min(largest_sent);
-    let opened = async {
-        let grant = runtime
-            .client_emitter_budget()
-            .try_grant(request.limits.bytes)
-            .ok_or(ClientEmitterRefusal::NodeBudgetFull)?;
-        let (description, consumer) = runtime
-            .open_client_consumer(
-                &request.domain,
-                &request.emitter,
-                &request.expected_fields,
-                request.limits.batches.get(),
-                request.limits.bytes,
-                true,
-            )
-            .await?;
-        Ok::<_, ClientEmitterRefusal>((description, consumer, grant))
-    }
-    .await;
-    let (description, consumer, _grant) = match opened {
+    // The window reserves nothing here: each delivery is charged to this node's bulk pool when the
+    // emitter prepares it, until the application settles it.
+    let opened = runtime
+        .open_client_consumer(
+            &request.domain,
+            &request.emitter,
+            &request.expected_fields,
+            request.limits.batches.get(),
+            request.limits.bytes,
+            true,
+        )
+        .await;
+    let (description, consumer) = match opened {
         Ok(opened) => opened,
         Err(refusal) => {
             debug!(
@@ -548,12 +646,20 @@ async fn serve_owner(
         "attached a consumer another node forwarded"
     );
     let (responder, deliveries) = consumer.split();
+    // The serving node asks for one delivery at a time, and for the next only once its client took
+    // the last one.
+    let (fetches, fetched) = mpsc::channel(DELIVERIES_AHEAD);
     let mut forward = nervix_primitives::task::spawn(forward_deliveries(
         deliveries,
+        fetched,
         answers.clone(),
         largest_chunk,
     ));
-    let mut heartbeat = nervix_primitives::time::interval(settings.heartbeat_interval());
+    let mut heartbeat = nervix_primitives::declare_timer!(
+        silence,
+        "Executing node's heartbeat on a consumer stream",
+        nervix_primitives::time::interval(settings.heartbeat_interval())
+    );
     heartbeat.set_missed_tick_behavior(nervix_primitives::time::MissedTickBehavior::Skip);
     let mut last_heard = Instant::now();
     let ended = loop {
@@ -563,6 +669,16 @@ async fn serve_owner(
                     last_heard = Instant::now();
                     let outcome = responder.answer(Uuid::from_bytes(reference), answer).await;
                     if answers.send(ConsumerEvent::Settled { key, outcome }).await.is_err() { break "the serving node stopped reading"; }
+                }
+                Ok(Some(ChargedItem { item: ConsumerItem::Fetch, .. })) => {
+                    last_heard = Instant::now();
+                    match fetches.try_send(()) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(())) => {
+                            break "the serving node asked for a delivery before it took the last one";
+                        }
+                        Err(mpsc::error::TrySendError::Closed(())) => break "the emitter endpoint ended",
+                    }
                 }
                 Ok(Some(ChargedItem { item: ConsumerItem::Heartbeat, .. })) => last_heard = Instant::now(),
                 Ok(Some(ChargedItem { item: ConsumerItem::Close, .. })) => break "the serving node closed the consumer",
@@ -574,7 +690,7 @@ async fn serve_owner(
                     break "the serving node stopped reading";
                 }
             }
-            () = nervix_primitives::time::sleep_until(last_heard + request.heartbeat.silence_limit()) => break "the serving node fell silent",
+            () = nervix_primitives::declare_timer!(silence, "Ends the stream when the serving node is silent", nervix_primitives::time::sleep_until(last_heard + request.heartbeat.silence_limit())) => break "the serving node fell silent",
             _ = &mut forward => break "the emitter endpoint ended",
         }
     };
@@ -589,14 +705,25 @@ async fn serve_owner(
     responder.close();
 }
 
-/// Sends each delivery's header and then its bytes in chunks of at most `largest_chunk` bytes.
+/// Sends each delivery the serving node asks for: its header and then its bytes in chunks of at
+/// most `largest_chunk` bytes. Until it is asked for, a delivery stays on this node, retained by
+/// its emitter as every attempt is until the application settles it.
 async fn forward_deliveries(
     mut deliveries: mpsc::UnboundedReceiver<ClientEmitterDelivery>,
+    mut fetches: mpsc::Receiver<()>,
     answers: mpsc::Sender<ConsumerEvent>,
     largest_chunk: NonZeroU32,
 ) {
     let chunk_bytes: usize = largest_chunk.get().arch_into();
-    while let Some(delivery) = deliveries.recv().await {
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        if fetches.recv().await.is_none() {
+            // The stream ended, and nothing will be asked for again.
+            return;
+        }
+        let Some(delivery) = deliveries.recv().await else {
+            break;
+        };
         let payload = delivery.payload;
         let Ok(bytes) = u32::try_from(payload.body.len()) else {
             break;
@@ -636,6 +763,17 @@ async fn forward_deliveries(
         .means_peer_left("consumer stream receiver");
 }
 
+/// What the head of a delivery announces before its chunks.
+struct DeliveryHead {
+    identity: Uuid,
+    reference: Uuid,
+    source: RelayName,
+    branch_fingerprint: Option<[u8; 32]>,
+    members: u32,
+    execution_now: Timestamp,
+    bytes: u32,
+}
+
 struct Assembly {
     identity: Uuid,
     reference: Uuid,
@@ -647,25 +785,189 @@ struct Assembly {
     bytes: Vec<u8>,
 }
 
+impl Assembly {
+    fn into_delivery(self) -> ConsumerDelivery {
+        ConsumerDelivery {
+            identity: self.identity,
+            reference: self.reference,
+            source: self.source,
+            branch_fingerprint: self.branch_fingerprint,
+            body: Bytes::from(self.bytes),
+            members: self.members,
+            execution_now: self.execution_now,
+        }
+    }
+}
+
 /// What the serving node holds a forwarded consumer's deliveries to.
 #[derive(Debug, Clone, Copy)]
 struct DeliveryBounds {
-    /// The consumer's granted bytes, which no delivery exceeds.
-    grant: NonZeroU64,
+    /// The largest delivery the executing node sends: its emitter's batch maximum, which the
+    /// window the consumer was granted holds.
+    largest_delivery: u64,
     /// The largest chunk the serving node announced it takes in one frame.
     largest_chunk: NonZeroU32,
+}
+
+/// The deliveries a serving node relays for one forwarded consumer: the one it puts together from
+/// the stream's chunks, and the one its client has not read yet.
+///
+/// It asks the executing node for one delivery at a time, and for the next only once the client
+/// took the last one, with the place that delivery takes reserved meanwhile. So it holds at most
+/// [`DELIVERIES_AHEAD`] delivery its client has not read, never the consumer's window, and it never
+/// stops reading the stream while its client is slow: the stream also carries the answers to the
+/// client's settlements, and its unread bytes would hold up the other streams of its connection.
+struct DeliveryRelay {
+    /// Where the session reads the consumer's deliveries, with room for [`DELIVERIES_AHEAD`].
+    session: mpsc::Sender<ConsumerDelivery>,
+    bounds: DeliveryBounds,
+    /// The place reserved for the delivery asked for, until that delivery arrives whole.
+    asked: Option<mpsc::OwnedPermit<ConsumerDelivery>>,
+    assembly: Option<Assembly>,
+}
+
+/// Why a [`DeliveryRelay`] stops relaying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayEnd {
+    /// The executing node sent a delivery its stream does not allow: one not asked for, larger
+    /// than its bounds, or cut short.
+    BrokenContract,
+    /// The session stopped reading the consumer's deliveries.
+    SessionGone,
+}
+
+impl RelayEnd {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::BrokenContract => "a delivery broke the stream contract",
+            Self::SessionGone => "the session stopped reading",
+        }
+    }
+}
+
+impl DeliveryRelay {
+    fn new(session: mpsc::Sender<ConsumerDelivery>, bounds: DeliveryBounds) -> Self {
+        Self {
+            session,
+            bounds,
+            asked: None,
+            assembly: None,
+        }
+    }
+
+    /// Whether the relay waits for a place to ask for the next delivery.
+    fn waits_to_ask(&self) -> bool {
+        self.asked.is_none()
+    }
+
+    /// A place for the next delivery: at once while nothing waits for the client to read it,
+    /// otherwise once the client takes what waits. It borrows nothing of the relay, so the relay's
+    /// owner can wait for it beside the stream, and putting the wait down, as the owner does
+    /// whenever something else comes first, leaves nothing behind.
+    ///
+    /// It waits with a borrowed reservation and takes the owned one only once the place is free,
+    /// without waiting. Shuttle's modeled channel counts the sender of an owned reservation from
+    /// the moment its wait starts and keeps that count when the wait is put down, so a channel the
+    /// relay once waited on that way would never close for its client.
+    fn place(
+        &self,
+    ) -> impl Future<Output = Result<mpsc::OwnedPermit<ConsumerDelivery>, RelayEnd>> + use<> {
+        let session = self.session.clone();
+        async move {
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                match session.clone().try_reserve_owned() {
+                    Ok(place) => return Ok(place),
+                    Err(mpsc::error::TrySendError::Closed(_)) => return Err(RelayEnd::SessionGone),
+                    Err(mpsc::error::TrySendError::Full(_)) => {}
+                }
+                // The client has not taken what waits there yet. The relay is the only sender, so
+                // the place this wait sees free is still free when the loop takes it.
+                match session.reserve().await {
+                    Ok(free) => drop(free),
+                    Err(_) => return Err(RelayEnd::SessionGone),
+                }
+            }
+        }
+    }
+
+    /// Records that the next delivery is asked for, to arrive into `place`.
+    fn ask(&mut self, place: mpsc::OwnedPermit<ConsumerDelivery>) {
+        self.asked = Some(place);
+    }
+
+    /// Starts putting together the delivery `head` announces, which must be the one asked for.
+    fn start(&mut self, head: DeliveryHead) -> Result<(), RelayEnd> {
+        if self.asked.is_none()
+            || self.assembly.is_some()
+            || head.bytes == 0
+            || u64::from(head.bytes) > self.bounds.largest_delivery
+        {
+            return Err(RelayEnd::BrokenContract);
+        }
+        let expected =
+            usize::try_from(head.bytes).assured("a u32 IPC payload length fits in server usize");
+        self.assembly = Some(Assembly {
+            identity: head.identity,
+            reference: head.reference,
+            source: head.source,
+            branch_fingerprint: head.branch_fingerprint,
+            members: head.members,
+            execution_now: head.execution_now,
+            expected,
+            bytes: Vec::with_capacity(expected),
+        });
+        Ok(())
+    }
+
+    /// Adds a chunk to the delivery being put together. Its last chunk hands the delivery to the
+    /// client, into the place reserved when it was asked for.
+    fn chunk(&mut self, bytes: Vec<u8>, last: bool) -> Result<(), RelayEnd> {
+        let largest_chunk: usize = self.bounds.largest_chunk.get().arch_into();
+        let Some(current) = self.assembly.as_mut() else {
+            return Err(RelayEnd::BrokenContract);
+        };
+        if bytes.is_empty()
+            || bytes.len() > largest_chunk
+            || current
+                .bytes
+                .len()
+                .checked_add(bytes.len())
+                .is_none_or(|total| total > current.expected)
+        {
+            return Err(RelayEnd::BrokenContract);
+        }
+        current.bytes.extend_from_slice(&bytes);
+        if !last {
+            return Ok(());
+        }
+        let complete = self
+            .assembly
+            .take()
+            .verified("the chunk above extended the delivery being put together");
+        if complete.bytes.len() != complete.expected {
+            return Err(RelayEnd::BrokenContract);
+        }
+        let place = self
+            .asked
+            .take()
+            .verified("a delivery is put together only once it was asked for");
+        if self.session.is_closed() {
+            return Err(RelayEnd::SessionGone);
+        }
+        drop(place.send(complete.into_delivery()));
+        Ok(())
+    }
 }
 
 async fn serve_forwarded(
     sender: nervix_interconnect::DuplexSender<OpenConsumerStream>,
     mut receiver: nervix_interconnect::DuplexReceiver<OpenConsumerStream>,
     mut commands: mpsc::UnboundedReceiver<ForwardedCommand>,
-    deliveries: mpsc::UnboundedSender<ConsumerDelivery>,
-    bounds: DeliveryBounds,
+    mut relay: DeliveryRelay,
     settings: ClientLinkCapabilities,
     peer_heartbeat: AnnouncedLinkHeartbeat,
 ) {
-    let largest_chunk: usize = bounds.largest_chunk.get().arch_into();
     let (outbound, mut queued) = mpsc::channel::<ConsumerItem>(
         usize::try_from(settings.consumer_writer_capacity().get())
             .assured("validated native writer capacity"),
@@ -681,8 +983,11 @@ async fn serve_forwarded(
     let mut pending =
         ahash::HashMap::<u64, oneshot::Sender<Result<(), ClientEmitterRefusal>>>::default();
     let mut next_key = 1_u64;
-    let mut assembly: Option<Assembly> = None;
-    let mut heartbeat = nervix_primitives::time::interval(settings.heartbeat_interval());
+    let mut heartbeat = nervix_primitives::declare_timer!(
+        silence,
+        "Serving node's heartbeat on a consumer stream",
+        nervix_primitives::time::interval(settings.heartbeat_interval())
+    );
     heartbeat.set_missed_tick_behavior(nervix_primitives::time::MissedTickBehavior::Skip);
     let mut last_heard = Instant::now();
     let ended = loop {
@@ -697,33 +1002,14 @@ async fn serve_forwarded(
                 match event {
                     ConsumerEvent::DeliveryStart { identity, reference, source, branch_fingerprint,
                         members, execution_now, bytes } => {
-                        if assembly.is_some() || bytes == 0 || u64::from(bytes) > bounds.grant.get() { break "a delivery broke the stream contract"; }
-                        assembly = Some(Assembly {
+                        let head = DeliveryHead {
                             identity: Uuid::from_bytes(identity), reference: Uuid::from_bytes(reference),
-                            source, branch_fingerprint, members, execution_now,
-                            expected: usize::try_from(bytes)
-                                .assured("a u32 IPC payload length fits in server usize"),
-                            bytes: Vec::with_capacity(usize::try_from(bytes)
-                                .assured("a u32 IPC payload length fits in server usize")),
-                        });
+                            source, branch_fingerprint, members, execution_now, bytes,
+                        };
+                        if let Err(end) = relay.start(head) { break end.reason(); }
                     }
                     ConsumerEvent::DeliveryChunk { bytes, last } => {
-                        let Some(current) = assembly.as_mut() else { break "a delivery broke the stream contract"; };
-                        if bytes.is_empty() || bytes.len() > largest_chunk
-                            || current.bytes.len().checked_add(bytes.len())
-                                .is_none_or(|total| total > current.expected)
-                        { break "a delivery broke the stream contract"; }
-                        current.bytes.extend_from_slice(&bytes);
-                        if last {
-                            let Some(current) = assembly.take() else { break "a delivery broke the stream contract"; };
-                            if current.bytes.len() != current.expected { break "a delivery broke the stream contract"; }
-                            if deliveries.send(ConsumerDelivery {
-                                identity: current.identity, reference: current.reference,
-                                source: current.source, branch_fingerprint: current.branch_fingerprint,
-                                body: Bytes::from(current.bytes), members: current.members,
-                                execution_now: current.execution_now,
-                            }).is_err() { break "the session stopped reading"; }
-                        }
+                        if let Err(end) = relay.chunk(bytes, last) { break end.reason(); }
                     }
                     ConsumerEvent::Settled { key, outcome } => {
                         if let Some(reply) = pending.remove(&key) {
@@ -735,6 +1021,15 @@ async fn serve_forwarded(
                     ConsumerEvent::Opened { .. } | ConsumerEvent::Refused(_) => break "the executing node broke the stream contract",
                 }
             }
+            place = relay.place(), if relay.waits_to_ask() => match place {
+                Ok(place) => {
+                    if outbound.try_send(ConsumerItem::Fetch).is_err() {
+                        break "the stream stopped taking items";
+                    }
+                    relay.ask(place);
+                }
+                Err(end) => break end.reason(),
+            },
             command = commands.recv() => match command {
                 Some(ForwardedCommand::Settle { reference, answer, reply }) => {
                     let key = next_key;
@@ -762,16 +1057,31 @@ async fn serve_forwarded(
                 outbound.try_send(ConsumerItem::Heartbeat)
                     .discarded("a missed best-effort heartbeat is detected by peer silence");
             }
-            () = nervix_primitives::time::sleep_until(last_heard + peer_heartbeat.silence_limit()) => break "the executing node fell silent",
+            () = nervix_primitives::declare_timer!(silence, "Ends the stream when the executing node is silent", nervix_primitives::time::sleep_until(last_heard + peer_heartbeat.silence_limit())) => break "the executing node fell silent",
             _ = &mut writer => break "the stream stopped taking items",
         }
     };
     debug!(ended, "a forwarded consumer stream ended");
     writer.abort();
-    // Dropping the delivery sender ends the session's reads. The owner detaches the consumer and
-    // reassigns every unsettled attempt when this duplex stream ends.
+    // Dropping the relay ends the session's reads once it has read what it was handed. The owner
+    // detaches the consumer and reassigns every unsettled attempt when this duplex stream ends.
 }
+
+#[cfg(test)]
+#[path = "client_consumers_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "client_consumers_properties.rs"]
 mod properties;
+
+#[cfg(all(test, feature = "shuttle"))]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(
+        harness,
+        reason = "checks the production relay of a forwarded consumer's deliveries"
+    )
+)]
+#[path = "client_consumers_shuttle_tests.rs"]
+mod shuttle_tests;

@@ -120,7 +120,7 @@ impl<'src> OfferedAssignments<'src> {
         Self(vec![
             assignment(
                 ClusterParameterKey::ForcedRecoveryBudget,
-                Identifier::ForcedRecoveryBudget,
+                Identifier::OwnershipForcedRecoveryBudget,
                 duration_value(),
                 ClusterParameterChange::ForcedRecoveryBudget,
             ),
@@ -129,12 +129,6 @@ impl<'src> OfferedAssignments<'src> {
                 Identifier::OwnershipHandoffPollInterval,
                 duration_value(),
                 ClusterParameterChange::OwnershipHandoffPollInterval,
-            ),
-            assignment(
-                ClusterParameterKey::EntityGatePollInterval,
-                Identifier::EntityGatePollInterval,
-                duration_value(),
-                ClusterParameterChange::EntityGatePollInterval,
             ),
             assignment(
                 ClusterParameterKey::DomainDrainPollInterval,
@@ -168,7 +162,7 @@ impl<'src> OfferedAssignments<'src> {
             ),
             assignment(
                 ClusterParameterKey::PasswordIterations,
-                Identifier::PasswordIterations,
+                Identifier::UserPasswordPbkdf2Iterations,
                 u64_value("integer_literal"),
                 ClusterParameterChange::PasswordIterations,
             ),
@@ -228,7 +222,7 @@ impl<'src> OfferedAssignments<'src> {
             ),
             assignment(
                 ClusterParameterKey::StateSnapshotInterval,
-                Identifier::StateSnapshotInterval,
+                Identifier::RuntimeStateSnapshotInterval,
                 duration_value(),
                 ClusterParameterChange::StateSnapshotInterval,
             ),
@@ -252,13 +246,13 @@ impl<'src> OfferedAssignments<'src> {
             ),
             assignment(
                 ClusterParameterKey::CommandExecutionCapacity,
-                Identifier::CommandExecutionCapacity,
+                Identifier::CommandOutcomeRetentionCapacity,
                 u64_value("integer_literal"),
                 ClusterParameterChange::CommandExecutionCapacity,
             ),
             assignment(
                 ClusterParameterKey::ReplicaCount,
-                Identifier::ReplicaCount,
+                Identifier::RuntimeStateReplicaCount,
                 u64_value("integer_literal"),
                 ClusterParameterChange::ReplicaCount,
             ),
@@ -282,7 +276,7 @@ impl<'src> OfferedAssignments<'src> {
             ),
             assignment(
                 ClusterParameterKey::MaxBatchMessages,
-                Identifier::MaxBatchMessages,
+                Identifier::EmitterBatchMaxMessages,
                 u64_value("integer_literal"),
                 ClusterParameterChange::MaxBatchMessages,
             ),
@@ -336,13 +330,13 @@ impl<'src> OfferedAssignments<'src> {
             ),
             assignment(
                 ClusterParameterKey::HttpHeaderBytes,
-                Identifier::HttpHeaderBytes,
+                Identifier::ConnectorHttpRequestMaxHeaderBytes,
                 byte_value(),
                 ClusterParameterChange::HttpHeaderBytes,
             ),
             assignment(
                 ClusterParameterKey::HttpHeaderFields,
-                Identifier::HttpHeaderFields,
+                Identifier::ConnectorHttpRequestMaxHeaderFields,
                 u64_value("integer_literal"),
                 ClusterParameterChange::HttpHeaderFields,
             ),
@@ -354,7 +348,7 @@ impl<'src> OfferedAssignments<'src> {
             ),
             assignment(
                 ClusterParameterKey::TlsCipherSuites,
-                Identifier::TlsCipherSuites,
+                Identifier::OutwardTlsCipherSuites,
                 algorithm_names(nervix_models::TlsCipherSuites::names()).try_map(|names, span| {
                     nervix_models::TlsCipherSuites::parse_names(names)
                         .map_err(|error| Rich::custom(span, format!("{error:#}")))
@@ -363,7 +357,7 @@ impl<'src> OfferedAssignments<'src> {
             ),
             assignment(
                 ClusterParameterKey::TlsKeyExchangeGroups,
-                Identifier::TlsKeyExchangeGroups,
+                Identifier::OutwardTlsKeyExchangeGroups,
                 algorithm_names(nervix_models::TlsKeyExchangeGroups::names()).try_map(
                     |names, span| {
                         nervix_models::TlsKeyExchangeGroups::parse_names(names)

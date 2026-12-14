@@ -18,6 +18,7 @@ tests = [
 marker = "simulation_checks"
 name = "execution"
 tests = [
+  "tests::simulation_checks::a_held_connector_permit_leaves_file_io_and_consensus_available",
   "workers::simulation_checks::cancelled_running_job_keeps_its_charge_until_exit",
   "workers::simulation_checks::dropped_waiting_jobs_return_their_charges_and_leave_no_waiting_job",
   "workers::simulation_checks::waiting_jobs_take_the_worker_in_the_order_they_asked",
@@ -32,6 +33,7 @@ tests = [
   "authentication::simulation_tests::certificate_validity_and_expiry_deadlines_follow_simulated_time_on_both_peers",
   "authentication::simulation_tests::client_rustls_verification_reads_the_bundle_clock",
   "authentication::simulation_tests::clock_skew_behind_the_unix_epoch_has_no_time",
+  "authentication::simulation_tests::local_credentials_follow_the_simulated_certificate_clock",
   "authentication::simulation_tests::outcome_names_the_failure_without_payload",
   "authentication::simulation_tests::semantic_trace_replays_in_fresh_processes",
   "authentication::simulation_tests::semantic_trace_replays_within_one_process",
@@ -79,6 +81,7 @@ tests = [
   "transport::backup::backup_section_fetch_is_fenced_and_recovers_after_partition",
   "transport::backup::restart_during_backup_transfer_discards_the_process_stage",
   "transport::backup::window_sections_larger_than_the_bulk_budget_stream_across_a_partition",
+  "transport::branch_ownership::a_lost_branch_decision_and_delayed_report_hold_only_the_first_source_record",
   "transport::isolation::stalled_peer_cannot_consume_unrelated_capacity_or_leak_reservations",
   "transport::multiple_peers_keep_remote_failure_classes_and_reject_invalid_authentication",
   "transport::network_disruption_respects_deadlines_and_repairs_authenticated_service",
@@ -97,6 +100,12 @@ tests = [
   "transport::node_loss::a_new_leader_withdraws_a_verdict_its_probes_refute_and_keeps_one_they_bear_out",
   "transport::node_loss::a_restarted_cluster_loses_only_a_node_that_stays_silent_for_the_interval",
   "transport::entity_drop::a_drop_report_reaches_a_node_partitioned_across_the_drop_after_repair",
+  "transport::link_state::a_flapping_peer_is_dialled_no_sooner_than_the_least_spacing",
+  "transport::link_state::a_member_leaving_ends_a_request_waiting_for_its_link",
+  "transport::link_state::a_peer_restarted_as_a_new_run_ends_a_request_addressed_to_its_earlier_run",
+  "transport::link_state::a_refused_peer_is_dialled_on_the_back_off_and_at_the_least_spacing_when_reported_live_again",
+  "transport::link_state::a_request_whose_link_breaks_is_sent_again_when_the_link_returns",
+  "transport::local_credentials::a_refused_replacement_leaves_peers_authenticating_the_working_credentials",
   "transport::connection_replacement::a_replacement_carries_new_exchanges_while_its_predecessor_drains",
   "transport::process_target::a_process_bound_request_cannot_reach_a_replacement_transport",
   "transport::production_transport_exchanges_typed_arrow_batch_and_state_frames_over_simulated_tcp",
@@ -108,4 +117,17 @@ tests = [
   "transport::materialized::inferencer_branch_state_transfers_reconnect_to_the_replacement_owner",
   "transport::materialized::collected_window_sequences_survive_partition_and_owner_replacement",
   "transport::materialized::materialized_inspection_pages_recover_after_partition_and_lost_stream_chunks",
+]
+
+[[invocation]]
+name = "whole-nodes"
+tests = [
+  "whole_nodes_end_drain_questions_through_membership_leadership_or_the_ceiling",
+  "whole_nodes_forward_consumers_both_ways_between_two_full_nodes",
+  "whole_nodes_join_after_resource_upload_fetches_the_committed_version",
+  "whole_nodes_reassign_a_clock_when_a_lease_recovers_or_a_new_leader_wins",
+  "whole_nodes_replay_partition_restart_and_leader_loss_during_relocation",
+  "whole_nodes_replicate_a_resource_after_source_loss_leader_change_and_rejoin",
+  "whole_nodes_resume_placement_work_after_a_partition_and_election",
+  "whole_nodes_run_the_graph_through_client_sessions",
 ]

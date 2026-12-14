@@ -13,24 +13,24 @@ Feature: Declared endpoint surfaces
       CREATE CLIENT PRODUCER INGESTOR candidate_producer
         FROM SCHEMA event MODE ACK SEQUENTIAL ACK TIMEOUT 5s
         RETRY POLICY BACKOFF 1s MAX 30s ON QUIESCE SUSPEND
-        TO candidate_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO candidate_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE VHOST edge endpoints-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT http_intake ON edge PATH '/http';
       CREATE WEBSOCKETS ENDPOINT websocket_intake ON edge PATH '/ws';
       CREATE HTTP ENDPOINT INGESTOR candidate_http
         FROM http_intake MODE NO ACK ON QUIESCE REJECT RETRY AFTER 1s
         DECODE USING event_codec
-        TO candidate_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO candidate_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE WEBSOCKETS ENDPOINT INGESTOR candidate_websocket
         FROM websocket_intake MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE
         DECODE USING event_codec
-        TO candidate_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO candidate_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG { 'protocol' = 'udp', 'addr' = '127.0.0.1:5514' };
       CREATE SYSLOG LISTENER INGESTOR candidate_syslog
         FROM syslog_listener MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING event_codec
-        TO candidate_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO candidate_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     When the active session collects completion pages for "CREATE PLACEMENT p FROM candidate_" at byte 34 with page size 2
     Then the collected completion candidates are
@@ -61,7 +61,7 @@ Feature: Declared endpoint surfaces
       CREATE WEBSOCKETS ENDPOINT INGESTOR incoming
         FROM intake MODE ACK MAX 8 ACK TIMEOUT 20s
         ON QUIESCE BUFFER MAX SIZE 64B RESPOND AFTER RESUME DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -84,14 +84,14 @@ Feature: Declared endpoint surfaces
       CREATE <protocol> ENDPOINT INGESTOR rejected
         FROM intake MODE NO ACK ON QUIESCE REJECT RETRY AFTER 1s
         DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     When these Plexus statements fail
       """
       <operation> <protocol> ENDPOINT INGESTOR rejected
         FROM intake <clauses>
         DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """

@@ -24,7 +24,7 @@
 use std::{
     collections::BTreeMap,
     fmt,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, UNIX_EPOCH},
 };
 
 use chitchat::{ChitchatId, NodeState};
@@ -256,7 +256,7 @@ pub enum ClockProbeError {
 
 /// This node's physical clock as time since the Unix epoch.
 fn time_since_unix_epoch() -> Result<Duration, Report<ClockProbeError>> {
-    SystemTime::now()
+    nervix_primitives::time::system_time()
         .duration_since(UNIX_EPOCH)
         .map_err(|error| Report::new(error).change_context(ClockProbeError::LocalClockBeforeEpoch))
 }
@@ -348,9 +348,24 @@ impl ClusterHandle {
         newest.verdict_of(run).cloned()
     }
 
-    /// Bounds how far `peer`'s physical clock is from this node's with one probe over the
-    /// management pool.
+    /// Bounds how far `peer`'s physical clock is from this node's with one answered probe over
+    /// the management pool. A probe that fails on the way is sent again until the peer answers
+    /// it: as soon as a connection to the peer can carry it, or after the retry back-off while
+    /// the connection that carried the failure stays. Each send reads this node's clock around
+    /// its own exchange.
     pub async fn probe_clock_skew(
+        &self,
+        peer: &ClusterNodeName,
+    ) -> Result<ClockSkew, Report<ClockProbeError>> {
+        self.gossip_transport
+            .inner
+            .interconnect
+            .retry::<PeerClockProbe>(peer)
+            .until_answered(|| self.probe_clock_skew_once(peer))
+            .await
+    }
+
+    async fn probe_clock_skew_once(
         &self,
         peer: &ClusterNodeName,
     ) -> Result<ClockSkew, Report<ClockProbeError>> {

@@ -540,16 +540,17 @@ pub(super) async fn flush_generator_groups(
             Ok(()) => batch.acks.len(),
             Err(unadmitted) => {
                 task_events.report_error(format!(
-                    "failed to flush generator '{}' into relay '{}' in domain '{}'",
+                    "failed to flush generator '{}' into relay '{}' in domain '{}': {:#}",
                     generator.as_str(),
                     output_relay.as_str(),
                     domain.as_str(),
+                    unadmitted.cause,
                 ));
                 // A remote owner can take a prefix before the remaining rows fail admission.
                 batch
                     .acks
                     .len()
-                    .checked_sub(unadmitted.acks.len())
+                    .checked_sub(unadmitted.rows.acks.len())
                     .assured("a relay refusal returns a suffix of the submitted batch")
             }
         };
@@ -898,6 +899,42 @@ impl Runtime {
                                 .entry(branch_key)
                                 .or_default()
                                 .push(row);
+                        }
+                        if let Some(parametrizer) = source_parametrization.parametrizer() {
+                            // The source map remains stable while each missing owner's view is
+                            // refreshed. A second list of branch keys would duplicate lifetime
+                            // bookkeeping outside the partition owner.
+                            for key in source_state_by_branch.keys().filter_map(Option::as_ref) {
+                                if runtime
+                                    .entrypoint_branch_incarnation(&task_domain, parametrizer, key)
+                                    .is_ok_and(|incarnation| incarnation.is_some())
+                                {
+                                    continue;
+                                }
+                                if let Err(error) = runtime
+                                    .refresh_branch_partition_view(&task_domain, parametrizer, key)
+                                    .await
+                                {
+                                    runtime.events().report_error(format!(
+                                        "generator branch table refresh in domain '{}' will \
+                                         retry: {error:#}",
+                                        task_domain.as_str(),
+                                    ));
+                                }
+                            }
+                            source_state_by_branch.retain(|branch_key, _| {
+                                let Some(key) = branch_key.as_ref() else {
+                                    return false;
+                                };
+                                !matches!(
+                                    runtime.entrypoint_branch_incarnation(
+                                        &task_domain,
+                                        parametrizer,
+                                        key,
+                                    ),
+                                    Ok(None)
+                                )
+                            });
                         }
                     }
 

@@ -27,6 +27,7 @@ REPORTS = {
     "operations": "operations.toml",
 }
 OUTCOMES = ("approved", "refused", "non-security", "unreachable")
+CUSTOMER_MANAGED = "customer-managed"
 TYPED_REFUSAL = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*(?:::[a-zA-Z_][a-zA-Z0-9_]*)+")
 
 
@@ -41,6 +42,9 @@ class Operation:
     service: str | None
     parameters: tuple[str, ...]
     indicator_unavailable: str | None
+    qualification_blocker: str | None
+    # The module manifest's assumptions an approved operation's coverage rests on.
+    assumptions: tuple[str, ...]
 
 
 def parse_inventory(text: str) -> dict[str, Operation]:
@@ -48,7 +52,7 @@ def parse_inventory(text: str) -> dict[str, Operation]:
     inventory: dict[str, Operation] = {}
     for row in fields.tables("operation", "operation"):
         identifier = row.text("id", IDENTIFIER, "a service identifier")
-        outcome = row.choice("outcome", OUTCOMES)
+        outcome = row.choice("outcome", (*OUTCOMES, CUSTOMER_MANAGED))
         owner = row.text("owner")
         sources = row.texts("sources", empty=False)
         scope = row.text("scope")
@@ -56,17 +60,22 @@ def parse_inventory(text: str) -> dict[str, Operation]:
         service = None
         parameters = ()
         indicator_unavailable = None
+        qualification_blocker = None
+        assumptions: tuple[str, ...] = ()
         if outcome == "approved":
             service = row.text("service")
             parameters = row.texts("parameters", empty=False)
             indicator_unavailable = row.text("indicator_unavailable", required=False)
+            qualification_blocker = row.text("qualification_blocker", required=False)
+            assumptions = row.texts("assumptions", required=False, empty=False)
         row.finish()
         assert identifier is not None and outcome is not None and owner is not None
         assert scope is not None and reason is not None
         if identifier in inventory:
             raise FipsError(f"the service inventory declares {identifier} twice")
         inventory[identifier] = Operation(
-            identifier, outcome, owner, sources, scope, reason, service, parameters, indicator_unavailable
+            identifier, outcome, owner, sources, scope, reason, service, parameters,
+            indicator_unavailable, qualification_blocker, assumptions,
         )
     fields.finish()
     return inventory
@@ -78,6 +87,23 @@ def check_sources(inventory: Mapping[str, Operation], root: Path) -> None:
             path = PurePosixPath(source)
             if path.is_absolute() or ".." in path.parts or not path.parts or not (root / path).exists():
                 raise FipsError(f"{operation.identifier}: {source!r} does not name a repository source")
+
+
+def check_assumptions(inventory: Mapping[str, Operation], manifest: fips_module.Manifest) -> None:
+    """Hold each operation's assumptions to the module manifest, which declares every one and
+    names it in every claim the module's evidence supports."""
+
+    declared = {assumption.id for assumption in manifest.assumptions}
+    for operation in inventory.values():
+        for identifier in operation.assumptions:
+            if identifier not in declared:
+                raise FipsError(
+                    f"{operation.identifier}: rests on assumption {identifier!r}, which the module manifest does not declare"
+                )
+            if identifier not in manifest.module.assumptions:
+                raise FipsError(
+                    f"{operation.identifier}: rests on assumption {identifier!r}, which the module's claims do not name"
+                )
 
 
 @dataclass(frozen=True)
@@ -170,6 +196,9 @@ def _check_observations(
         if operation is None:
             observation.fail(f"{identifier}: unaccounted security operation or configuration")
             continue
+        if operation.outcome == CUSTOMER_MANAGED:
+            observation.fail(f"{identifier}: customer connector use belongs in the source review")
+            continue
         outcome = observation.choice("outcome", OUTCOMES)
         fips_service_artifacts.evidence_file(observation, files)
         if outcome != operation.outcome:
@@ -182,7 +211,9 @@ def _check_observations(
                 observation.fail(f"{identifier}: refusal happened after a security effect")
         observation.finish()
     for missing in sorted(inventory.keys() - seen):
-        fields.fail(f"{missing}: no evidence for the required {inventory[missing].outcome} outcome")
+        operation = inventory[missing]
+        if operation.outcome != CUSTOMER_MANAGED:
+            fields.fail(f"{missing}: no evidence for the required {operation.outcome} outcome")
     fields.finish()
 
 
@@ -255,7 +286,11 @@ def judge(
 ) -> list[str]:
     """Return every failed condition for the named candidate. A missing input refuses the release."""
 
-    problems: list[str] = []
+    problems = [
+        f"{operation.identifier}: qualification pending. {operation.qualification_blocker}"
+        for operation in inventory.values()
+        if operation.qualification_blocker is not None
+    ]
     try:
         image, image_digest = _record(directory / REPORTS["image"])
         verdict = fips_module.judge_release(module, identity.target, as_of, image)
@@ -300,9 +335,10 @@ def _release_images(images: Sequence[str], targets: Sequence[str]) -> dict[str, 
     return selected
 
 
-def _run_release(options: argparse.Namespace, inventory: Mapping[str, Operation], inventory_digest: str) -> int:
-    module_path = options.root / fips_module.MANIFEST
-    manifest = fips_module.parse_manifest(module_path.read_text(encoding="utf-8"))
+def _run_release(
+    options: argparse.Namespace, manifest: fips_module.Manifest, inventory: Mapping[str, Operation],
+    inventory_digest: str,
+) -> int:
     as_of = date.fromisoformat(options.as_of)
     targets = options.target or [target.id for target in manifest.targets]
     if not COMMIT.fullmatch(options.revision):
@@ -347,6 +383,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
         inventory_bytes = inventory_path.read_bytes()
         inventory = parse_inventory(inventory_bytes.decode("utf-8"))
         check_sources(inventory, options.root)
+        manifest = fips_module.parse_manifest((options.root / fips_module.MANIFEST).read_text(encoding="utf-8"))
+        check_assumptions(inventory, manifest)
         if options.command == "check":
             print(f"{len(inventory)} security-service operations are mapped to repository sources")
             return 0
@@ -356,7 +394,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             for report, digest in fingerprints.items():
                 print(f'{report} = "{digest}"')
             return 0
-        return _run_release(options, inventory, hashlib.sha256(inventory_bytes).hexdigest())
+        return _run_release(options, manifest, inventory, hashlib.sha256(inventory_bytes).hexdigest())
     except (FipsError, OSError, ValueError) as error:
         print(f"fips service error: {error}", file=sys.stderr)
         return 2

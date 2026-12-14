@@ -212,6 +212,19 @@ impl ThreadWaits {
             .assured("a process has far fewer than u64::MAX threads");
     }
 
+    /// How many of the counted threads wait in the kernel function `channel`.
+    fn waiting_in(&self, channel: &str) -> u64 {
+        let mut waiting: u64 = 0;
+        for (wait, names) in &self.groups {
+            if wait.channel == WaitChannel::Named(channel.to_string()) {
+                waiting = waiting
+                    .checked_add(names.threads)
+                    .assured("a process has far fewer than u64::MAX threads");
+            }
+        }
+        waiting
+    }
+
     /// Adds one thread's run-queue wait to the total.
     pub(crate) fn add_run_queue_wait(&mut self, wait: Duration) {
         self.run_queue_wait = self.run_queue_wait.checked_add(wait).assured(
@@ -516,6 +529,15 @@ impl ProcessObservation {
     /// Observes process `pid` and its host, off the runner task.
     pub(crate) async fn of(pid: u32) -> Self {
         off_the_runner(move || Self::read(pid)).await
+    }
+
+    /// How many of the process's threads wait in the kernel function `channel`, as `wchan` names
+    /// it; none when the process could not be read.
+    pub(crate) fn threads_waiting_in(&self, channel: &str) -> u64 {
+        let ProcessReading::Read { threads, .. } = &self.process else {
+            return 0;
+        };
+        threads.waiting_in(channel)
     }
 
     fn read(pid: u32) -> Self {

@@ -84,6 +84,11 @@ impl DomainOffsetServices for ScriptedOffsets {
         Some(self.generation)
     }
 
+    /// The fixture's domain never changes the partitions it committed, so nothing announces one.
+    fn assignment_change(&self) -> HostAnnouncement {
+        HostAnnouncement::new(std::future::pending())
+    }
+
     async fn initialization(
         &self,
         _partitions: &[i32],
@@ -179,10 +184,6 @@ async fn an_ingestor_keeps_the_handle_it_was_opened_with_and_reaches_every_servi
     fixture.end_instance();
     assert!(instance_end.is_cancelled());
 
-    let overflow = host.read_ahead_overflow();
-    overflow.record_dropped_payload();
-    overflow.clone().record_dropped_payload();
-    assert_eq!(fixture.observations().dropped_payloads, 2);
     host.event_counter(DECLARED)
         .assured("the entity declares the event")
         .increment();
@@ -306,13 +307,13 @@ async fn an_ingestor_publishes_its_failures_through_the_handle_it_is_driven_with
         fixture.observations().transient_error.as_deref(),
         Some("failed to resume fake ingestor")
     );
-    assert_eq!(
+    assert!(matches!(
         connector
             .resume(&handle)
             .await
             .assured("the next scripted resume succeeds"),
         IngestorResume::Ready
-    );
+    ));
     assert_eq!(fixture.observations().transient_error, None);
     assert_eq!(fixture.observations().transient_clears, 1);
 
@@ -333,7 +334,7 @@ async fn an_ingestor_publishes_its_failures_through_the_handle_it_is_driven_with
     );
 }
 
-/// Acknowledgements that record how the node's general error policy settled them.
+/// Acknowledgements that record how a reported batch failure settled them.
 #[derive(Default)]
 struct RecordedAcknowledgements {
     rejected: Arc<Mutex<Vec<String>>>,
@@ -384,7 +385,7 @@ async fn an_emitter_keeps_the_handle_it_was_opened_with_and_reaches_every_servic
     host.record_prepared_payload(EmitterPayloadMeasurement::sized(2, 64));
     host.record_payload_subdivisions(3);
     host.report_error("session replaced".to_string());
-    host.handle_general_error(
+    host.handle_batch_failure(
         &EmitterRecordAcknowledgements::new(RecordedAcknowledgements::default()),
         MessageErrorClass::INTERNAL,
         "the destination refused the write".to_string(),
@@ -398,7 +399,7 @@ async fn an_emitter_keeps_the_handle_it_was_opened_with_and_reaches_every_servic
     assert_eq!(observed.subdivisions, 3);
     assert_eq!(observed.reported_errors, ["session replaced"]);
     assert_eq!(
-        observed.general_errors,
+        observed.batch_failures,
         [(
             MessageErrorClass::INTERNAL,
             "the destination refused the write".to_string()

@@ -19,14 +19,14 @@ Feature: Pulsar subscription start position
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE PULSAR CLIENT pulsar_main CONFIG {'addr' = '{{pulsar_addr}}'};
+      CREATE PULSAR CLIENT pulsar_main CONFIG {'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576};
       CREATE PULSAR TOPIC INGESTOR pulsar_notifications
         FROM pulsar_main TOPIC 'start_latest_{{test_id}}'
         SUBSCRIPTION 'start_latest_{{test_id}}' OWNED BY INGESTOR START AT LATEST TYPE SHARED
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -60,11 +60,11 @@ Feature: Pulsar subscription start position
       CREATE WIRE JSON SCHEMA item_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC item_codec FROM WIRE SCHEMA item_wire TO SCHEMA item;
       CREATE RELAY output SCHEMA item UNPARAMETRIZED;
-      CREATE PULSAR CLIENT broker CONFIG {'addr' = 'pulsar://127.0.0.1:1'};
+      CREATE PULSAR CLIENT broker CONFIG {'addr' = 'pulsar://127.0.0.1:1', 'max_message_size' = 1048576};
       CREATE PULSAR TOPIC INGESTOR events FROM broker TOPIC 'events'
         SUBSCRIPTION 'readers' PROVISIONED TYPE SHARED MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING item_codec TO output INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail
       """

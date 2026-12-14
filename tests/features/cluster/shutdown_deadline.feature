@@ -14,12 +14,41 @@ Feature: Process shutdown and its timeout
     And the held resource upload ended with status "Unavailable"
     And the server process log contains "shutdown admission phase finished outcome=Completed"
     And the server process log contains "shutdown terminal-teardown phase finished outcome=Completed"
+    And the server process log does not contain "the process did not exit within the task grace period"
 
     Examples:
       | progress                      |
       | waiting for its first message |
       | waiting for its next chunk    |
       | sending chunks slowly         |
+
+  Scenario: A node exits once its teardown has finished, though a read of its files never returned
+    # The node rereads its interconnect TLS files on an interval. Its private key becomes a FIFO
+    # that nothing writes to, so the read that opens it waits for as long as the process lives.
+    # That read's task cannot stop within its grace period, so the teardown abandons it, and the
+    # native runtime's blocking thread that runs the read is still waiting when the process exits.
+    Given a nervix-server process is started
+    When a read of the server process's interconnect TLS files never returns
+    And the server process receives SIGTERM
+    Then the server process exits with status 0 within "30s" of the last signal
+    And the server process log contains "shutdown terminal-teardown phase finished outcome=Abandoned"
+    And the server process log contains "the process did not exit within the task grace period after its node stopped; exiting now"
+    And the server process log contains "step=stopping the native runtime and its blocking threads shutdown_task_grace_period=2s exit_status=0"
+
+  Scenario: A node exits within its task grace period once its teardown has finished, though an exit handler never returns
+    # Every node loads ONNX Runtime to detect what it can run. Once, the exit handler that library
+    # registers, which the C library runs after main returns, waited for a thread of the library
+    # that was stuck, and kept a stopped node alive. This process registers an exit handler that
+    # never returns in its place.
+    Given a nervix-server process is started with these launch inputs
+      | source      | name                                   | value |
+      | environment | NERVIX_TEST_EXIT_HANDLER_NEVER_RETURNS | 1     |
+      | option      | --shutdown-task-grace-period           | 3s    |
+    When the server process receives SIGTERM
+    Then the server process exits with status 0 within "30s" of the last signal
+    And the server process log contains "shutdown terminal-teardown phase finished outcome=Completed"
+    And the server process log contains "the process did not exit within the task grace period after its node stopped; exiting now"
+    And the server process log contains "step=running the exit handlers of the libraries the process loaded shutdown_task_grace_period=3s exit_status=0"
 
   Scenario Outline: A node with nowhere to move saves what it holds and stops in a <pace> domain
     Given a nervix-server process is started with shutdown timeout "5s"
@@ -44,8 +73,7 @@ Feature: Process shutdown and its timeout
         TO held_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT unreachable_sink CONFIG {
         'protocol' = 'tcp',
         'addr' = '{{syslog_emit_addr}}'
@@ -54,8 +82,7 @@ Feature: Process shutdown and its timeout
         TO unreachable_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         ENCODE USING held_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       <start>
       """
     When http payload is posted to the server process with host "held-{{test_id}}.example.com" path "/events"

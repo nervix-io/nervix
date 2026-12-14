@@ -8,7 +8,7 @@
 //!   and reports transient connection status through the host handle. The emitter owns publication
 //!   quality of service, retain flags and MQTT 5 properties, rejection at the broker's Maximum
 //!   Packet Size, QoS 0 publishes the client still holds, and classification of broker confirmations.
-//!   The ingestor submodule owns subscriptions, read-ahead and acknowledgements on its connection.
+//!   The ingestor submodule owns subscriptions, demand-driven reads and acknowledgements on its connection.
 //! - **Depends on.** The connector contract, DNS and status services supplied by its host handles,
 //!   typed vocabulary values, `error-stack`, Tokio and `rumqttc`.
 //! - **Must not know.** Runtime batches, relays, branches, placement, registry state, host record
@@ -76,9 +76,9 @@ pub use connection::MqttConnectionError;
 use error_stack::{Report, ResultExt as _};
 use futures_util::FutureExt as _;
 pub use ingestor::{
-    MqttClientIdError, MqttReadAheadHeadroom, MqttReadAheadSettings, MqttReadAheadSettingsError,
-    MqttTopicIngestor, MqttTopicIngestorError, MqttTopicIngestorMessage, MqttTopicIngestorPlan,
-    MqttTopicIngestorPosition, MqttTopicIngestorSessions, MqttTopicIngestorSettings,
+    MqttClientIdError, MqttTopicIngestor, MqttTopicIngestorError, MqttTopicIngestorMessage,
+    MqttTopicIngestorPlan, MqttTopicIngestorPosition, MqttTopicIngestorSessions,
+    MqttTopicIngestorSettings,
 };
 use meticulous::{OptionExt as _, ResultExt as _};
 #[cfg(test)]
@@ -466,7 +466,12 @@ impl MqttUnsentPublishes {
         let mut failure = None;
         while let Some(flush) = self.flushes.front_mut() {
             nervix_primitives::task::consume_budget().await;
-            let waited = timeout_at(deadline, flush).await;
+            let waited = nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout_at(deadline, flush)
+            )
+            .await;
             let Ok(ended) = waited else {
                 let failed = self.drop_ended();
                 if failure.is_none() {
@@ -615,7 +620,7 @@ impl MqttEventLoopStart {
                                     break;
                                 }
                             }
-                            _ = sleep(wait) => {}
+                            _ = nervix_primitives::declare_timer!(retry, "Emitter event loop sleeps between reconnect attempts to the broker", setting = "RETRY POLICY BACKOFF, MAX" => sleep(wait)) => {}
                         }
                     }
                 }

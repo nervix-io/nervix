@@ -20,28 +20,29 @@ nervix-server \
   --interconnect-tls-cert tls/dev/node.pem \
   --interconnect-tls-key tls/dev/node-key.pem \
   --allow-bootstrap \
-  --init-default-user-password nervix
+  --initial-user-password nervix-local-password
 ```
 
 - `--node-id` names this node inside the cluster.
 - The interconnect address and TLS files configure the mandatory authenticated HTTP/2 listener; a
   single local node points its listener and advertised address at the same local port.
 - `--allow-bootstrap` lets this node form a brand-new cluster instead of joining an existing one.
-- `--init-default-user-password` seeds the `default` user's password on the very first startup.
-  Once the user exists, remove the flag from normal startup.
+- `--initial-user-password` seeds the `default` user's password on the very first startup.
+  A password needs at least 15 characters and at most 128 bytes. Once the user exists, remove the
+  flag from normal startup.
 
 Every flag has a `NERVIX_*` environment variable twin, such as `NERVIX_NODE_ID`.
 `nervix-server --help` lists every option by area, with its default and environment variable, and
 the [nervix-server Reference](nervix-server-reference.md) is that same output for this release. A
 node checks every setting, and the relationships between settings, before it opens a store or binds
 a listener, and refuses to start with an error that names the settings involved. Control-plane
-state is persisted under `./.nervix-db` by default; use `--db-path` to relocate it. The directory
+state is persisted under `./.nervix-db` by default; use `--node-data-directory` to relocate it. The directory
 contains the node database for registry and runtime state and a separate `consensus` database whose
 journal carries only Raft state.
 
 The server exposes:
 
-- the session gRPC API on `127.0.0.1:47391` (`--addr`), used by `nervix-cli` and the
+- the session gRPC API on `127.0.0.1:47391` (`--client-session-grpc-server-http-listen-addr`), used by `nervix-cli` and the
   [Rust client library](client-library.md)
 - the [web console](client-tools-web-console.md) at `http://127.0.0.1:47420/console/`, which
   combines a command line with a live graph view

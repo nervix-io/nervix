@@ -39,16 +39,14 @@ Feature: Syslog support
         TO syslog_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward
         FROM syslog_events
         TO syslog_forwarder
           MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING syslog_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
       """
@@ -82,7 +80,6 @@ Feature: Syslog support
       batch container: SYSLOG record
       flush: FLUSH IMMEDIATE
       error arms: none
-      errors: ON GENERAL ERROR LOG
       from: syslog_events
       codec: syslog_codec
       body: codec
@@ -138,8 +135,7 @@ Feature: Syslog support
         TO syslog_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
       """
@@ -207,16 +203,14 @@ Feature: Syslog support
         TO syslog_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward
         FROM syslog_events
         TO syslog_forwarder
           MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING syslog_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then node "node-1" eventually forwards Syslog UDP message "initial-node-1" at "{{syslog_ingest_addr}}" to the observed endpoint
@@ -274,8 +268,7 @@ Feature: Syslog support
         TO syslog_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "failed to initialize ingestor 'invalid_syslog_intake' in domain '{{domain}}'"
       """
@@ -320,7 +313,7 @@ Feature: Syslog support
         FROM syslog_events
         TO invalid_syslog_forwarder
           MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
-        ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "invalid_syslog_forward" on the leader node contains
@@ -372,8 +365,7 @@ Feature: Syslog support
         TO syslog_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
       """
@@ -421,8 +413,7 @@ Feature: Syslog support
         TO syslog_events
           INHERIT message
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
       """
@@ -486,8 +477,7 @@ Feature: Syslog support
           INHERIT message
           SET peer_addr = metadata.peer_addr
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
       """
@@ -543,8 +533,7 @@ Feature: Syslog support
         TO syslog_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
       """
@@ -598,8 +587,7 @@ Feature: Syslog support
         TO syslog_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
       """
@@ -654,8 +642,7 @@ Feature: Syslog support
         TO syslog_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
       """
@@ -712,8 +699,7 @@ Feature: Syslog support
         TO syslog_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
       """
@@ -771,8 +757,7 @@ Feature: Syslog support
         TO syslog_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
       """
@@ -826,8 +811,7 @@ Feature: Syslog support
         TO syslog_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
       """
@@ -877,8 +861,7 @@ Feature: Syslog support
         TO syslog_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
       """
@@ -943,8 +926,7 @@ Feature: Syslog support
         TO syslog_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
       """
@@ -1009,8 +991,7 @@ Feature: Syslog support
         TO syslog_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
       """
@@ -1070,8 +1051,7 @@ Feature: Syslog support
         TO syslog_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
       """
@@ -1139,8 +1119,7 @@ Feature: Syslog support
         TO syslog_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
       """
@@ -1198,8 +1177,7 @@ Feature: Syslog support
         TO syslog_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
       """
@@ -1254,8 +1232,7 @@ Feature: Syslog support
         TO syslog_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
       """
@@ -1316,8 +1293,7 @@ Feature: Syslog support
         TO syslog_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
       """

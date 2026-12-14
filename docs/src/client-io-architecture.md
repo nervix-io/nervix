@@ -119,7 +119,7 @@ through an endpoint of the matching `TYPE` under a VHOST. They expose request or
 the request's headers. `MODE NO ACK` confirms HTTP admission with 202; `MODE ACK MAX <n> ACK TIMEOUT
 <duration>` waits for graph completion and projects the shared submission outcome labels into an
 HTTP JSON response or a WebSocket signaling frame. Its per-node response window, absolute physical
-deadline and reject-only quiesce policy are separate from native producer credit, progress timeouts
+deadline and reject-only quiesce policy are separate from native producer windows, progress timeouts
 and session recovery. Endpoint senders own retry and may duplicate admitted effects. See
 [endpoint ingestion](ingestors.md#http-endpoint-and-websockets-endpoint) for the complete status
 mapping, metadata fields, header contract, buffering and intake-ending behavior.
@@ -162,8 +162,7 @@ CREATE CLIENT PRODUCER INGESTOR submit_events
   TO application_events
     INHERIT ALL
     PARAMETRIZED BY by_tenant SET tenant = input.tenant
-    FLUSH EACH 10ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+    FLUSH EACH 10ms MAX BATCH SIZE 1MiB;
 
 CREATE CLIENT CONSUMER EMITTER receive_events
   FROM application_events
@@ -174,8 +173,7 @@ CREATE CLIENT CONSUMER EMITTER receive_events
   INHERIT event_id, tenant, value
   SET private_note = leak_sensitive(input.private_note)
   BATCH MAX MESSAGES 256 MAX SIZE 256KiB
-  FLUSH EACH 10ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 10ms MAX BATCH SIZE 1MiB;
 COMMIT;
 ```
 
@@ -256,8 +254,7 @@ CREATE CLIENT CONSUMER EMITTER receive_bounded_events
   SET private_note = leak_sensitive(input.private_note)
   WHERE input.value <= relay_state.tenant_limits.maximum
   BATCH MAX MESSAGES 256 MAX SIZE 256KiB
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 COMMIT;
 ```
 
@@ -275,7 +272,8 @@ value, offset and validity bytes, excluding spare buffer capacity. `FLUSH EACH` 
 domain time. `FLUSH IMMEDIATE` is the physical 100 microsecond minimum batching window, with the
 normal forced-flush exceptions; it is not a guarantee of one-row output. Optional input collection
 has its own per-source/per-branch logical cadence. Each ingestor route also requires `FLUSH` and
-handles the errors of its rows with its own arms; general errors remain node-wide.
+handles the errors of its rows with its own arms, while the ingestor's own arms, written before its
+first `TO`, handle the failures before any route.
 
 A malformed native input is refused as a whole before any row enters the graph. After admission,
 row errors follow their route policy and do not make the batch an atomic transaction. On an
@@ -455,13 +453,13 @@ Producer and consumer reservations are separate and cannot borrow from each othe
 | --- | --- |
 | Attachments | 32 producers and independently 32 consumers per session |
 | Requested outstanding batch count | 1 through 1,024 per handle |
-| Session credit bytes | Committed producer and consumer caps, independently 32 MiB by default; node credit remains a separate bound |
-| Node credit bytes | Independently resolved producer/consumer capacities, charged at every serving/owning node retaining forwarded work; [Execution Capabilities](node-settings.md#execution-capabilities) owns defaults and overrides |
-| Retained emitter IPC | Independent work admission with the resolved consumer byte capacity, including output waiting for a consumer |
+| Session window bytes | Committed producer and consumer caps, independently 32 MiB by default |
+| Node memory | No client budget of its own: each producer batch's credit is reserved in the `intake` pool of every node that holds it, before the client may send it, and credit waits while a pool is full |
+| Retained emitter IPC | Each prepared delivery is charged to the executing node's `bulk` pool until the application settles it, and the emitter waits while the pool is full; a consumer attached through another node holds at most one delivery its client has not read on that serving node, outside every pool, at most the emitter's batch maximum |
 | Native batch rows | The producer grant captures the committed client-row cap (65,536 by default); emitter `BATCH` has its own committed count cap |
 | Session frame | 4 MiB by default, including the complete FlatBuffers envelope |
 | Reassembled reply | 64 MiB by default, with each transfer part fitting the frame limit |
-| Producer IPC submission | One frame; the grant's `max_batch_bytes` is the smaller of byte credit and frame payload allowance, and for a forwarded producer also of what one frame between the two nodes carries within their relay bounds |
+| Producer IPC submission | One frame under granted credit; the grant's `max_batch_bytes` is the smallest of the window's bytes, the frame payload allowance and the `intake` pool of every node the batch reaches, and for a forwarded producer also of what one frame between the two nodes carries within their relay bounds |
 | Emitter IPC batch | Its declared `BATCH MAX SIZE`, within the committed consumer cap and the consumer's grant; replies above one frame use bounded transfer parts |
 
 These are scoped credit and retained-IPC budgets, not a bound on whole-process memory. Relay,
@@ -493,9 +491,10 @@ The SDK continues reading while application credit is exhausted.
 
 Priority applies before handing frames to an ordered transport. Frames already handed to HTTP/2
 or WebSocket remain ordered, and a peer that stops reading can stall its connection until physical
-liveness ends it. Separate sessions may isolate throughput. Sending beyond producer credit is a
-protocol violation: the new batch is refused without graph admission and the offending attachment
-ends; preceding batches still receive their outcomes.
+liveness ends it. Separate sessions may isolate throughput. Sending a batch without granted credit,
+or asking for credit beyond the producer's window, is a protocol violation: the new batch is
+refused without graph admission and the offending attachment ends; preceding batches still receive
+their outcomes.
 
 ## Domain Time And Fencing
 
@@ -730,8 +729,8 @@ and interpretation. Transaction inspection separately exposes intake/full engage
 | ALTER cannot drain | Continue admitted outcome reads and application ACKs; inspect its actual scope/failure and shared physical deadline before accepting a replacement |
 | Unknown outcome after loss | Preserve application input and ID, establish current generation/contract and deliberately reconcile/replay |
 
-Choose producer credit for the largest canonical input and required overlap, within session/node
-budgets. Choose consumer bytes to fit the declared maximum IPC stream and account for all other
+Choose a producer window for the largest canonical input and required overlap, within the session
+cap. Choose consumer bytes to fit the declared maximum IPC stream and account for all other
 handles on that session. Set `BATCH MAX SIZE` with headroom for schema/IPC overhead and unusually
 large rows; `FLUSH MAX BATCH SIZE` measures a different size. A larger ACK window permits more
 unresolved work and out-of-order effects; a sequential stream or one outstanding producer batch

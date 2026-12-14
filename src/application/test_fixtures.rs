@@ -358,10 +358,6 @@ fn test_node_name(id: impl std::fmt::Display) -> ClusterNodeName {
 /// Builds the service the way `run` does, with test defaults for everything the caller does
 /// not supply. Every scenario in this module needs the same shape, so they share one builder
 /// rather than repeating the field list.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is a part of the service that its one caller prepared"
-)]
 fn test_session_service(
     cluster: Arc<cluster::ClusterHandle>,
     consensus: &Consensus,
@@ -370,7 +366,6 @@ fn test_session_service(
     interconnect: Transport,
     application_progress: super::completion::ApplicationProgressState,
     runtime: Runtime,
-    settings: TestServiceSettings,
 ) -> SessionServiceImpl {
     let https_certificates = HttpsListenerCertificates::new(
         &resource_store,
@@ -386,26 +381,33 @@ fn test_session_service(
     registry.install_cluster_parameters(parameters.values);
     runtime.set_construction_parameters(parameters);
     let subscription_interests = SubscriptionInterests::new(cluster.clone(), runtime.metrics());
+    let client_links = super::client_link_bounds::ClientLinkBounds::new(
+        runtime.executor().limits().relay_encoded_bytes,
+        ubyte::ByteUnit::Byte(interconnect.local_receive_bounds().relay_batch_bytes.get()),
+    )
+    .assured("the fixture's relay bounds are the declared defaults, megabytes of room per frame");
     let client_producers = super::client_producers::ClientProducerRouter::new(
         runtime.clone(),
         interconnect.clone(),
         consensus.proposer().local_node_id().clone(),
         nervix_models::ClientLinkCapabilities::default(),
+        client_links,
     );
     let client_consumers = super::client_consumers::ClientConsumerRouter::new(
         runtime.clone(),
         interconnect.clone(),
         consensus.proposer().local_node_id().clone(),
         nervix_models::ClientLinkCapabilities::default(),
+        client_links,
     );
     let traffic = super::client_traffic::ClientTraffic::new(runtime.metrics().client_traffic());
     let licensing = crate::licensing::PolicyHandle::new(&consensus.observer());
     SessionServiceImpl {
         inner: Arc::new(SessionServiceInner {
             licensing,
-            raft_timings: settings.raft_timings,
+            raft_timings: RaftTimings::default(),
             gossip_interval: crate::cluster::MembershipSettings::default().gossip_interval(),
-            operational: settings.operational,
+            operational: nervix_models::NodeOperationalCapabilities::default(),
             session_limits: nervix_client_wire::SessionLimits::from(
                 nervix_models::SessionCapabilities::default().bounds(),
             ),
@@ -440,6 +442,7 @@ fn test_session_service(
             client_producers,
             client_consumers,
             interconnect,
+            entity_drain_peers: Default::default(),
             domain_clock_attachments: super::domain_clock::DomainClockAttachments::new(
                 application_progress.identity(),
             )
@@ -449,6 +452,7 @@ fn test_session_service(
             authentication_pacing: SessionServiceImpl::new_authentication_pacing(
                 &nervix_models::ControlPlaneCapabilities::default(),
             ),
+            authentication_salts: super::authentication::AuthenticationSalts::generate(),
             traffic,
             transaction_bindings: DashMap::with_hasher(RandomState::new()),
             command_executions: super::command_execution::CommandExecutionOwners::default(),
@@ -522,7 +526,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
                 codec: named("events_codec"),
             }),
             timestamp_source: None,
-            general_error_policy: nervix_models::GeneralErrorPolicy::Log,
+            error_arms: nervix_models::ErrorArms::NONE,
             filter_where: None,
         }),
         ModelKind::Emitter => Model::Emitter(CreateEmitter {
@@ -550,7 +554,6 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
             batch: None,
             flush_policy: nervix_models::FlushPolicy::Immediate,
             error_arms: nervix_models::ErrorArms::NONE,
-            general_error_policy: nervix_models::GeneralErrorPolicy::Log,
             mode: AckMode::Attached,
             construction: nervix_models::RouteConstruction::default(),
             materialized_state: Vec::new(),
@@ -564,6 +567,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
         }),
         ModelKind::Deduplicator => Model::Deduplicator(CreateDeduplicator {
             labels: Default::default(),
@@ -576,6 +580,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
         }),
         ModelKind::WasmProcessor => Model::WasmProcessor(CreateWasmProcessor {
             labels: Default::default(),
@@ -591,7 +596,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
                 max_memory_bytes: nonzero!(67_108_864u64),
                 max_table_elements: 4_096,
             },
-            global_error_policy: nervix_models::GeneralErrorPolicy::Log,
+            error_arms: nervix_models::ErrorArms::NONE,
             rejected_state_policy: Default::default(),
             mode: AckMode::Attached,
             filter_where: None,
@@ -755,55 +760,11 @@ pub(in crate::application) async fn build_test_service_with_probe(
         .0
 }
 
-/// A service whose own Raft timings and operational capabilities are `settings`, so a test can
-/// tell a wait its node settings declare from one derived from another setting.
-#[cfg(feature = "testing")]
-pub(in crate::application) async fn build_test_service_with_settings(
-    create_default_domain_flag: bool,
-    fault_injection: crate::FaultInjection,
-    settings: TestServiceSettings,
-) -> TestService {
-    build_test_service_configured(
-        create_default_domain_flag,
-        None,
-        Runtime::with_fault_injection(fault_injection),
-        settings,
-    )
-    .await
-    .0
-}
-
-/// The node settings a test service runs with, beside the fixture's own consensus timings.
-#[derive(Debug, Clone, Copy, Default)]
-pub(in crate::application) struct TestServiceSettings {
-    /// The Raft timings the service reads; the fixture's consensus keeps its own short heartbeat.
-    pub(in crate::application) raft_timings: RaftTimings,
-    /// The operational capabilities the service reads and its node record claims.
-    pub(in crate::application) operational: nervix_models::NodeOperationalCapabilities,
-}
-
 /// Returns the running consensus owner so a test can join its storage work before removing files.
 pub(in crate::application) async fn build_test_service_inner(
     create_default_domain_flag: bool,
     #[cfg(feature = "testing")] probe: Option<ConsensusTestProbe>,
     runtime: Runtime,
-) -> (TestService, Consensus) {
-    build_test_service_configured(
-        create_default_domain_flag,
-        #[cfg(feature = "testing")]
-        probe,
-        runtime,
-        TestServiceSettings::default(),
-    )
-    .await
-}
-
-/// [`build_test_service_inner`] with the node settings the service runs with.
-async fn build_test_service_configured(
-    create_default_domain_flag: bool,
-    #[cfg(feature = "testing")] probe: Option<ConsensusTestProbe>,
-    runtime: Runtime,
-    service_settings: TestServiceSettings,
 ) -> (TestService, Consensus) {
     let path = test_db_path();
     let _ = std::fs::remove_dir_all(&path);
@@ -876,7 +837,7 @@ async fn build_test_service_configured(
         .seed_cluster_parameters(
             nervix_models::ClusterParameterValues::resolve(
                 nervix_models::ClusterParameterSeedValues {
-                    password_iterations: Some(1),
+                    password_iterations: Some(nervix_models::PasswordIterations::MINIMUM),
                     ..Default::default()
                 },
             )
@@ -914,7 +875,7 @@ async fn build_test_service_configured(
         .proposer()
         .announce_node_record(nervix_models::NodeRecord {
             claim: nervix_models::NodeCapabilityRecord {
-                operational: StdArc::new(service_settings.operational),
+                operational: StdArc::new(nervix_models::NodeOperationalCapabilities::default()),
                 identity: cluster.local_node_identity().await,
                 capabilities: nervix_models::NodeCapabilities {
                     runtime: nervix_models::DataPlaneSettings::default().capabilities(),
@@ -1004,7 +965,6 @@ async fn build_test_service_configured(
         interconnect,
         application_progress.clone(),
         runtime,
-        service_settings,
     );
     // The node's authoritative writer: the service's barriers read this incarnation's applied
     // revision from its progress record.

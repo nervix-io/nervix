@@ -46,7 +46,7 @@ module RubySuite
       assert_equal 1, staged.position
       # ANCHOR_END: entity_labels
 
-      completed("CREATE USER #{name} WITH PASSWORD 'probe-password' LABELS { 'owner' = ' Δ ' };")
+      completed("CREATE USER #{name} WITH PASSWORD 'probe-sign-in-password' LABELS { 'owner' = ' Δ ' };")
       user = execute("SHOW LABELS ON USER #{name} FORMAT JSON;").entity_labels
       assert_instance_of NX::EntityLabelsInspection, user
       assert_equal [nil, 'USER', name], [user.domain, user.entity_kind, user.entity_name]

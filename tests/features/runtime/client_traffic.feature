@@ -2,8 +2,9 @@ Feature: Client traffic
 
   Each node records the traffic its client listeners carry: the calls they authenticate or refuse,
   the sessions they serve, and the requests those sessions send and how the requests end. A name
-  that names no user costs the node the credentials work a wrong password costs, and a public
-  listener keeps serving after one of its accepts fails.
+  that names no user costs the node the credentials work a wrong password costs, a password outside
+  the password profile costs none, and a public listener keeps serving after one of its accepts
+  fails.
 
   Scenario Outline: A node counts the calls its client listeners authenticate and refuse
     Given a <cluster_size> node nervix cluster is started
@@ -43,6 +44,8 @@ Feature: Client traffic
     Then the current leader node is saved as placeholder "leader"
     And a native session opened on node "{{leader}}" as an unknown user is refused after one credentials verification
     And a native session opened on node "{{leader}}" with a wrong password is refused after one credentials verification
+    And a native session opened on node "{{leader}}" with a password outside the password profile is refused without a credentials verification
+    And a native session opened on node "{{leader}}" as an unknown user with a password outside the password profile is refused without a credentials verification
 
     Examples:
       | cluster_size |

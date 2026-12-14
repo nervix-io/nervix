@@ -26,6 +26,7 @@ use error_stack::{Report, ResultExt as _};
 use nervix_interconnect::{
     HandlerRegistrationError, HttpsListenerInstallation, HttpsListenerInstallationRequest,
     HttpsListenerInstallationResponse, TlsConfigBundle, Transport, TransportClock,
+    TransportIdentity,
 };
 #[cfg(not(feature = "testing"))]
 use nervix_models::ClusterNodeName;
@@ -66,9 +67,19 @@ pub(in crate::application) struct InterconnectTlsMaterial {
 
 impl InterconnectTlsPaths {
     pub(in crate::application) async fn read(&self) -> io::Result<InterconnectTlsMaterial> {
-        let ca = tokio::fs::read(&self.ca).await?;
-        let certificate = tokio::fs::read(&self.certificate).await?;
-        let private_key = tokio::fs::read(&self.private_key).await?;
+        async fn read_material(path: &Path) -> io::Result<Vec<u8>> {
+            #[cfg(not(feature = "turmoil"))]
+            {
+                tokio::fs::read(path).await
+            }
+            #[cfg(feature = "turmoil")]
+            {
+                std::fs::read(path)
+            }
+        }
+        let ca = read_material(&self.ca).await?;
+        let certificate = read_material(&self.certificate).await?;
+        let private_key = read_material(&self.private_key).await?;
         Ok(InterconnectTlsMaterial {
             ca,
             certificate,
@@ -90,15 +101,21 @@ impl InterconnectTlsMaterial {
         hasher.finalize()
     }
 
+    /// The candidate these exact bytes form for the node `identity` names, refused unless it can
+    /// serve as that node's credentials now. Startup and every replacement build their candidate
+    /// here, so both accept and refuse the same material.
     pub(in crate::application) fn tls_bundle(
         &self,
+        identity: &TransportIdentity,
     ) -> Result<TlsConfigBundle, Report<nervix_interconnect::TlsConfigError>> {
-        TlsConfigBundle::from_pem(
+        let candidate = TlsConfigBundle::from_pem(
             &self.ca,
             &self.certificate,
             &self.private_key,
             TransportClock::system(),
-        )
+        )?;
+        candidate.validate_local(identity)?;
+        Ok(candidate)
     }
 }
 
@@ -106,6 +123,7 @@ impl InterconnectTlsMaterial {
 pub(in crate::application) async fn reload_interconnect_tls(
     transport: Transport,
     cluster: Arc<ClusterHandle>,
+    identity: TransportIdentity,
     paths: InterconnectTlsPaths,
     initial_fingerprint: blake3::Hash,
     shutdown: CancellationToken,
@@ -114,7 +132,7 @@ pub(in crate::application) async fn reload_interconnect_tls(
     let mut applied_fingerprint = initial_fingerprint;
     let mut pending_fingerprint = None;
     let mut reported_failure = None;
-    let mut ticker = interval(reload_interval);
+    let mut ticker = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Re-reads and hashes the three interconnect TLS files each second to find replacements. https://app.clickup.com/t/86bd9gvm9", interval(reload_interval));
     ticker.set_missed_tick_behavior(nervix_primitives::time::MissedTickBehavior::Skip);
 
     loop {
@@ -148,7 +166,7 @@ pub(in crate::application) async fn reload_interconnect_tls(
             continue;
         }
 
-        let replacement = match material.tls_bundle() {
+        let replacement = match material.tls_bundle(&identity) {
             Ok(replacement) => replacement,
             Err(error) => {
                 let failure = error.to_string();

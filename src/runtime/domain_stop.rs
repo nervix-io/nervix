@@ -464,7 +464,12 @@ impl Runtime {
             if !on_the_wire {
                 return;
             }
-            sleep(self.cluster_parameters().domain_drain_poll_interval()).await;
+            nervix_primitives::expect_lint!(
+                nervix::undeclared_timer,
+                "Poll until no publish is on the wire. https://app.clickup.com/t/86bd9gqbz",
+                sleep(self.cluster_parameters().domain_drain_poll_interval())
+            )
+            .await;
         }
     }
 

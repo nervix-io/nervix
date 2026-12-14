@@ -17,39 +17,37 @@ use crate::application::cli_values::{HumanBytes, HumanDuration};
 #[derive(clap::Args, Debug, Clone, PartialEq)]
 #[command(next_help_heading = "Consensus capacities")]
 pub struct ConsensusOperationArgs {
-    #[arg(long = nervix_consensus::ConsensusEventCapacity::NAME, env = "NERVIX_RAFT_EVENT_CAPACITY", help = super::settings::capability_help::<nervix_consensus::ConsensusEventCapacity>("Event capacity", nervix_consensus::ConsensusEventCapacity::default_value(&())))]
+    #[arg(value_name = super::value_kind::COUNT, long = nervix_consensus::ConsensusEventCapacity::NAME, env = "NERVIX_RAFT_EVENT_CAPACITY", help = super::settings::capability_help::<nervix_consensus::ConsensusEventCapacity>("Event capacity", nervix_consensus::ConsensusEventCapacity::default_value(&())))]
     pub event_capacity: Option<usize>,
-    #[arg(long = nervix_consensus::AppendBatchEntries::NAME, env = "NERVIX_RAFT_APPEND_BATCH_ENTRIES", help = super::settings::capability_help::<nervix_consensus::AppendBatchEntries>("Append batch entries", nervix_consensus::AppendBatchEntries::default_value(&())))]
+    #[arg(value_name = super::value_kind::COUNT, long = nervix_consensus::AppendBatchEntries::NAME, env = "NERVIX_RAFT_APPEND_BATCH_ENTRIES", help = super::settings::capability_help::<nervix_consensus::AppendBatchEntries>("Append batch entries", nervix_consensus::AppendBatchEntries::default_value(&())))]
     pub append_batch_entries: Option<u64>,
-    #[arg(long = nervix_consensus::OutstandingAppendBatches::NAME, env = "NERVIX_RAFT_OUTSTANDING_APPEND_BATCHES", help = super::settings::capability_help::<nervix_consensus::OutstandingAppendBatches>("Outstanding append batches", nervix_consensus::OutstandingAppendBatches::default_value(&())))]
+    #[arg(value_name = super::value_kind::COUNT, long = nervix_consensus::OutstandingAppendBatches::NAME, env = "NERVIX_RAFT_OUTSTANDING_APPEND_BATCHES", help = super::settings::capability_help::<nervix_consensus::OutstandingAppendBatches>("Outstanding append batches", nervix_consensus::OutstandingAppendBatches::default_value(&())))]
     pub outstanding_append_batches: Option<usize>,
-    #[arg(long = nervix_consensus::OutstandingAppendBytes::NAME, env = "NERVIX_RAFT_OUTSTANDING_APPEND_BYTES", help = super::settings::capability_help::<nervix_consensus::OutstandingAppendBytes>("Outstanding append bytes", HumanBytes(nervix_consensus::OutstandingAppendBytes::default_value(&()))))]
+    #[arg(value_name = super::value_kind::BYTES, long = nervix_consensus::OutstandingAppendBytes::NAME, env = "NERVIX_RAFT_OUTSTANDING_APPEND_BYTES", help = super::settings::capability_help::<nervix_consensus::OutstandingAppendBytes>("Outstanding append bytes", HumanBytes(nervix_consensus::OutstandingAppendBytes::default_value(&()))))]
     pub outstanding_append_bytes: Option<HumanBytes>,
-    #[arg(long = nervix_consensus::AppendIdleBound::NAME, env = "NERVIX_RAFT_APPEND_IDLE_BOUND", help = super::settings::capability_help::<nervix_consensus::AppendIdleBound>("Append idle bound", HumanDuration(nervix_consensus::AppendIdleBound::default_value(&()))))]
+    #[arg(value_name = super::value_kind::DURATION, long = nervix_consensus::AppendIdleBound::NAME, env = "NERVIX_RAFT_APPEND_IDLE_BOUND", help = super::settings::capability_help::<nervix_consensus::AppendIdleBound>("Append idle bound", HumanDuration(nervix_consensus::AppendIdleBound::default_value(&()))))]
     pub append_idle_bound: Option<HumanDuration>,
-    #[arg(long = nervix_consensus::SnapshotTransferTimeout::NAME, env = "NERVIX_RAFT_SNAPSHOT_TRANSFER_TIMEOUT", help = super::settings::capability_help::<nervix_consensus::SnapshotTransferTimeout>("Snapshot transfer timeout", HumanDuration(nervix_consensus::SnapshotTransferTimeout::default_value(&()))))]
+    #[arg(value_name = super::value_kind::DURATION, long = nervix_consensus::SnapshotTransferTimeout::NAME, env = "NERVIX_RAFT_SNAPSHOT_TRANSFER_TIMEOUT", help = super::settings::capability_help::<nervix_consensus::SnapshotTransferTimeout>("Snapshot transfer timeout", HumanDuration(nervix_consensus::SnapshotTransferTimeout::default_value(&()))))]
     pub snapshot_transfer_timeout: Option<HumanDuration>,
-    #[arg(long = nervix_consensus::MembershipMutationTimeout::NAME, env = "NERVIX_RAFT_MEMBERSHIP_MUTATION_TIMEOUT", help = super::settings::capability_help::<nervix_consensus::MembershipMutationTimeout>("Membership mutation timeout", HumanDuration(nervix_consensus::MembershipMutationTimeout::default_value(&()))))]
+    #[arg(value_name = super::value_kind::DURATION, long = nervix_consensus::MembershipMutationTimeout::NAME, env = "NERVIX_RAFT_MEMBERSHIP_MUTATION_TIMEOUT", help = super::settings::capability_help::<nervix_consensus::MembershipMutationTimeout>("Membership mutation timeout", HumanDuration(nervix_consensus::MembershipMutationTimeout::default_value(&()))))]
     pub membership_mutation_timeout: Option<HumanDuration>,
-    #[arg(long = nervix_consensus::RetentionInterval::NAME, env = "NERVIX_RAFT_RETENTION_INTERVAL", help = super::settings::capability_help::<nervix_consensus::RetentionInterval>("Retention interval", HumanDuration(nervix_consensus::RetentionInterval::default_value(&()))))]
-    pub retention_interval: Option<HumanDuration>,
-    #[arg(long = nervix_consensus::RetentionAdmissionTimeout::NAME, env = "NERVIX_RAFT_RETENTION_ADMISSION_TIMEOUT", help = super::settings::capability_help::<nervix_consensus::RetentionAdmissionTimeout>("Retention admission timeout", HumanDuration(nervix_consensus::RetentionAdmissionTimeout::default_value(&()))))]
+    #[arg(value_name = super::value_kind::DURATION, long = nervix_consensus::RetentionAdmissionTimeout::NAME, env = "NERVIX_RAFT_RETENTION_ADMISSION_TIMEOUT", help = super::settings::capability_help::<nervix_consensus::RetentionAdmissionTimeout>("Retention admission timeout", HumanDuration(nervix_consensus::RetentionAdmissionTimeout::default_value(&()))))]
     pub retention_admission_timeout: Option<HumanDuration>,
-    #[arg(long = nervix_consensus::PurgeBatchEntries::NAME, env = "NERVIX_RAFT_PURGE_BATCH_ENTRIES", help = super::settings::capability_help::<nervix_consensus::PurgeBatchEntries>("Purge batch entries", nervix_consensus::PurgeBatchEntries::default_value(&())))]
+    #[arg(value_name = super::value_kind::COUNT, long = nervix_consensus::PurgeBatchEntries::NAME, env = "NERVIX_RAFT_PURGE_BATCH_ENTRIES", help = super::settings::capability_help::<nervix_consensus::PurgeBatchEntries>("Purge batch entries", nervix_consensus::PurgeBatchEntries::default_value(&())))]
     pub purge_batch_entries: Option<u64>,
-    #[arg(long = nervix_consensus::ApiChannelCapacity::NAME, env = "NERVIX_RAFT_API_CHANNEL_CAPACITY", help = super::settings::capability_help::<nervix_consensus::ApiChannelCapacity>("Api channel capacity", nervix_consensus::ApiChannelCapacity::default_value(&())))]
+    #[arg(value_name = super::value_kind::COUNT, long = nervix_consensus::ApiChannelCapacity::NAME, env = "NERVIX_RAFT_API_CHANNEL_CAPACITY", help = super::settings::capability_help::<nervix_consensus::ApiChannelCapacity>("Api channel capacity", nervix_consensus::ApiChannelCapacity::default_value(&())))]
     pub api_channel_capacity: Option<u64>,
-    #[arg(long = nervix_consensus::NotificationChannelCapacity::NAME, env = "NERVIX_RAFT_NOTIFICATION_CHANNEL_CAPACITY", help = super::settings::capability_help::<nervix_consensus::NotificationChannelCapacity>("Notification channel capacity", nervix_consensus::NotificationChannelCapacity::default_value(&())))]
+    #[arg(value_name = super::value_kind::COUNT, long = nervix_consensus::NotificationChannelCapacity::NAME, env = "NERVIX_RAFT_NOTIFICATION_CHANNEL_CAPACITY", help = super::settings::capability_help::<nervix_consensus::NotificationChannelCapacity>("Notification channel capacity", nervix_consensus::NotificationChannelCapacity::default_value(&())))]
     pub notification_channel_capacity: Option<u64>,
-    #[arg(long = nervix_consensus::StateMachineChannelCapacity::NAME, env = "NERVIX_RAFT_STATE_MACHINE_CHANNEL_CAPACITY", help = super::settings::capability_help::<nervix_consensus::StateMachineChannelCapacity>("State machine channel capacity", nervix_consensus::StateMachineChannelCapacity::default_value(&())))]
+    #[arg(value_name = super::value_kind::COUNT, long = nervix_consensus::StateMachineChannelCapacity::NAME, env = "NERVIX_RAFT_STATE_MACHINE_CHANNEL_CAPACITY", help = super::settings::capability_help::<nervix_consensus::StateMachineChannelCapacity>("State machine channel capacity", nervix_consensus::StateMachineChannelCapacity::default_value(&())))]
     pub state_machine_channel_capacity: Option<u64>,
-    #[arg(long = nervix_consensus::ApiBatchCapacity::NAME, env = "NERVIX_RAFT_API_BATCH_CAPACITY", help = super::settings::capability_help::<nervix_consensus::ApiBatchCapacity>("Api batch capacity", nervix_consensus::ApiBatchCapacity::default_value(&())))]
+    #[arg(value_name = super::value_kind::COUNT, long = nervix_consensus::ApiBatchCapacity::NAME, env = "NERVIX_RAFT_API_BATCH_CAPACITY", help = super::settings::capability_help::<nervix_consensus::ApiBatchCapacity>("Api batch capacity", nervix_consensus::ApiBatchCapacity::default_value(&())))]
     pub api_batch_capacity: Option<u64>,
-    #[arg(long = nervix_consensus::ReplicationBackoff::NAME, env = "NERVIX_RAFT_REPLICATION_BACKOFF", help = super::settings::capability_help::<nervix_consensus::ReplicationBackoff>("Replication backoff", HumanDuration(nervix_consensus::ReplicationBackoff::default_value(&()))))]
+    #[arg(value_name = super::value_kind::DURATION, long = nervix_consensus::ReplicationBackoff::NAME, env = "NERVIX_RAFT_REPLICATION_BACKOFF", help = super::settings::capability_help::<nervix_consensus::ReplicationBackoff>("Replication backoff", HumanDuration(nervix_consensus::ReplicationBackoff::default_value(&()))))]
     pub replication_backoff: Option<HumanDuration>,
-    #[arg(long = nervix_consensus::ReplicationBackoffMaximum::NAME, env = "NERVIX_RAFT_REPLICATION_BACKOFF_MAXIMUM", help = super::settings::capability_help::<nervix_consensus::ReplicationBackoffMaximum>("Replication backoff maximum", HumanDuration(nervix_consensus::ReplicationBackoffMaximum::default_value(&()))))]
+    #[arg(value_name = super::value_kind::DURATION, long = nervix_consensus::ReplicationBackoffMaximum::NAME, env = "NERVIX_RAFT_REPLICATION_BACKOFF_MAXIMUM", help = super::settings::capability_help::<nervix_consensus::ReplicationBackoffMaximum>("Replication backoff maximum", HumanDuration(nervix_consensus::ReplicationBackoffMaximum::default_value(&()))))]
     pub replication_backoff_maximum: Option<HumanDuration>,
-    #[arg(long = nervix_consensus::MembershipStepDownDelay::NAME, env = "NERVIX_RAFT_MEMBERSHIP_STEP_DOWN_DELAY", help = super::settings::capability_help::<nervix_consensus::MembershipStepDownDelay>("Membership step down delay", HumanDuration(nervix_consensus::MembershipStepDownDelay::default_value(&()))))]
+    #[arg(value_name = super::value_kind::DURATION, long = nervix_consensus::MembershipStepDownDelay::NAME, env = "NERVIX_RAFT_MEMBERSHIP_STEP_DOWN_DELAY", help = super::settings::capability_help::<nervix_consensus::MembershipStepDownDelay>("Membership step down delay", HumanDuration(nervix_consensus::MembershipStepDownDelay::default_value(&()))))]
     pub membership_step_down_delay: Option<HumanDuration>,
 }
 impl ConsensusOperationArgs {
@@ -62,7 +60,6 @@ impl ConsensusOperationArgs {
             append_idle_bound: self.append_idle_bound.map(|value| value.0),
             snapshot_transfer_timeout: self.snapshot_transfer_timeout.map(|value| value.0),
             membership_mutation_timeout: self.membership_mutation_timeout.map(|value| value.0),
-            retention_interval: self.retention_interval.map(|value| value.0),
             retention_admission_timeout: self.retention_admission_timeout.map(|value| value.0),
             purge_batch_entries: self.purge_batch_entries,
             api_channel_capacity: self.api_channel_capacity,
@@ -87,7 +84,6 @@ impl ConsensusOperationArgs {
             membership_mutation_timeout: Some(HumanDuration(
                 *settings.membership_mutation_timeout.value(),
             )),
-            retention_interval: Some(HumanDuration(*settings.retention_interval.value())),
             retention_admission_timeout: Some(HumanDuration(
                 *settings.retention_admission_timeout.value(),
             )),
@@ -133,10 +129,6 @@ impl ConsensusOperationArgs {
         command_line.optional(
             nervix_consensus::MembershipMutationTimeout::NAME,
             self.membership_mutation_timeout,
-        );
-        command_line.optional(
-            nervix_consensus::RetentionInterval::NAME,
-            self.retention_interval,
         );
         command_line.optional(
             nervix_consensus::RetentionAdmissionTimeout::NAME,

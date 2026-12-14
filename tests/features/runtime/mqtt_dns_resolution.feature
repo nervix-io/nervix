@@ -44,15 +44,13 @@ Feature: MQTT name resolution
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       ATTACHED
       TO mqtt_out TOPIC 'dns_out_{{test_id}}' QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 200ms MAX 1s
       ENCODE USING notification_codec
       INHERIT ALL
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "mqtt_in" on the leader node contains
@@ -116,14 +114,12 @@ Feature: MQTT name resolution
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       TO mqtt_out TOPIC 'dns_out_{{test_id}}' QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 200ms MAX 1s
       ENCODE USING notification_codec
       INHERIT ALL
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "mqtt_in" on the leader node contains
@@ -172,15 +168,13 @@ Feature: MQTT name resolution
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       ATTACHED
       TO mqtt_out TOPIC 'dns_out_{{test_id}}' QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 200ms MAX 1s
       ENCODE USING notification_codec
       INHERIT ALL
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "mqtt_in" on the leader node contains
@@ -253,8 +247,7 @@ Feature: MQTT name resolution
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE MQTT CLIENT mqtt_sink CONFIG {
         'addr' = '{{mqtt_forwarded_addr}}',
         'client_id' = 'nervix-mqtt-dns-boundary-{{test_id}}'
@@ -266,8 +259,7 @@ Feature: MQTT name resolution
             RETRY POLICY BACKOFF 100ms MAX 200ms
           ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "mqtt_dns_boundary_group_{{test_id}}" eventually has 1 consumers
@@ -326,15 +318,13 @@ Feature: MQTT name resolution
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       ATTACHED
       TO mqtt_out TOPIC 'dns_out_{{test_id}}' QOS 0 MODE NO ACK RETRY POLICY BACKOFF 200ms MAX 1s
       ENCODE USING notification_codec
       INHERIT ALL
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "mqtt_in" on the leader node contains

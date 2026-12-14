@@ -91,7 +91,7 @@ impl Fixture {
         let source_statement = format!(
             "CREATE KAFKA TOPIC INGESTOR source FROM broker TOPIC 'events' OFFSET BY DOMAIN \
              INSTANCES {instances} MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec TO \
-             events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG"
+             events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE"
         );
         for source in [
             "CREATE SCHEMA event (value I64)",
@@ -351,7 +351,7 @@ async fn a_failed_swap_refuses_no_commit_of_a_unit_it_kept_running() {
     runtime.inner.ingestors.insert(
         unit_ref.clone(),
         IngestorRuntime {
-            shutdown,
+            shutdown: StdArc::new(shutdown),
             parametrized: Vec::new(),
             tasks: Vec::new(),
             domain_offsets: Some(kept.clone()),

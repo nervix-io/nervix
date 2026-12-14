@@ -5,8 +5,8 @@
 //! - **Owns.** SIGINT and SIGTERM for the whole life of the process: registering them, turning the
 //!   first one into a graceful stop request, and turning every later one into an immediate forced
 //!   exit whose status names the signal that forced it.
-//! - **Depends on.** `signal-hook` for registration and delivery, and the shutdown coordinator's
-//!   stop request and phase.
+//! - **Depends on.** `signal-hook` for registration and delivery, the shutdown coordinator's stop
+//!   request and phase, and the bounded record and immediate exit of a forced exit.
 //! - **Must not know.** Which services observe a shutdown phase, how long a phase may take, or what
 //!   work a forced exit abandons.
 //!
@@ -24,7 +24,7 @@
     nervix::layer(edge, reason = "owns the edges boundary declared above")
 )]
 
-use std::{ffi::c_int, time::Duration};
+use std::ffi::c_int;
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
@@ -32,12 +32,12 @@ use nervix_primitives::thread;
 use signal_hook::{
     consts::{SIGINT, SIGTERM},
     iterator::Signals,
-    low_level,
 };
 use tracing::{info, warn};
 
 use super::{
     error::AppError,
+    process_exit::{ProcessExit, ServerProcess},
     shutdown::{ShutdownCoordinator, ShutdownPhase, ShutdownRequestOutcome},
 };
 
@@ -68,20 +68,7 @@ const INTERRUPT_EXIT_STATUS: c_int = SIGNALLED_EXIT_STATUS_BASE + SIGINT;
 )]
 const TERMINATE_EXIT_STATUS: c_int = SIGNALLED_EXIT_STATUS_BASE + SIGTERM;
 
-/// How long a forced exit waits for its log record before exiting without it. Writing the record
-/// normally takes microseconds; the bound matters only when standard output has stopped draining.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the shutdown chapter bounds a forced exit's wait for its log record at one \
-                  second"
-    )
-)]
-const FORCED_EXIT_REPORT_BUDGET: Duration = Duration::from_secs(1);
-
 const SIGNAL_SUPERVISOR_THREAD: &str = "nervix-termination-signals";
-const FORCED_EXIT_WATCHDOG_THREAD: &str = "nervix-forced-exit";
 
 /// A signal that asks the process to terminate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, strum::Display, strum::FromRepr)]
@@ -143,7 +130,7 @@ impl TerminationSignals {
         Ok(())
     }
 
-    fn deliver_to<P: ProcessExit + Clone>(mut self, mut supervision: SignalSupervision<P>) {
+    fn deliver_to<P: ProcessExit>(mut self, mut supervision: SignalSupervision<P>) {
         for number in self.signals.forever() {
             let signal = TerminationSignal::from_repr(number)
                 .assured("signal-hook delivers only the signals this registration named");
@@ -156,27 +143,6 @@ impl TerminationSignals {
     }
 }
 
-/// How a forced exit ends the process it runs in.
-///
-/// Supervision reaches the process only through this boundary, and the server names
-/// [`ServerProcess`] once, where supervision starts. A test supervises a process that records how
-/// it ended instead, so the forced exit it checks is the one the server runs.
-trait ProcessExit: Send + Sync + 'static {
-    /// Ends the process at once with `status`. No destructor, exit handler, or other thread runs
-    /// afterwards.
-    fn exit(&self, status: c_int) -> !;
-}
-
-/// The operating-system process the server runs as.
-#[derive(Clone, Copy)]
-struct ServerProcess;
-
-impl ProcessExit for ServerProcess {
-    fn exit(&self, status: c_int) -> ! {
-        low_level::exit(status)
-    }
-}
-
 /// The termination signals one process has received so far, and the coordinator they stop.
 struct SignalSupervision<P> {
     shutdown: ShutdownCoordinator,
@@ -184,7 +150,7 @@ struct SignalSupervision<P> {
     process: P,
 }
 
-impl<P: ProcessExit + Clone> SignalSupervision<P> {
+impl<P: ProcessExit> SignalSupervision<P> {
     fn new(shutdown: ShutdownCoordinator, process: P) -> Self {
         Self {
             shutdown,
@@ -271,23 +237,11 @@ impl ForcedExit {
     }
 
     /// Ends the process at once. No destructor, exit handler, or remaining shutdown phase runs, so
-    /// work still in progress is abandoned exactly as a crash would abandon it.
-    ///
-    /// The exit is logged first, within a bound: a watchdog thread exits with the same status once
-    /// the budget passes, so standard output that has stopped draining cannot keep the process
-    /// alive.
-    fn exit<P: ProcessExit + Clone>(self, process: &P) -> ! {
+    /// work still in progress is abandoned exactly as a crash would abandon it. The exit is logged
+    /// first, within the bound of a forced exit's record.
+    fn exit<P: ProcessExit>(self, process: &P) -> ! {
         let status = self.status();
-        let watchdog_process = process.clone();
-        let watchdog = thread::spawn_detached(FORCED_EXIT_WATCHDOG_THREAD, move || {
-            Self::exit_after_report_budget(status, &watchdog_process);
-        });
-        let Ok(()) = watchdog else {
-            // Nothing could bound the log record, and the exit itself must stay bounded.
-            process.exit(status)
-        };
-        self.report(status);
-        process.exit(status)
+        process.exit_after_report(status, || self.report(status))
     }
 
     fn report(self, status: c_int) {
@@ -299,66 +253,14 @@ impl ForcedExit {
             "repeated termination signal received; abandoning graceful shutdown"
         );
     }
-
-    fn exit_after_report_budget<P: ProcessExit>(status: c_int, process: &P) {
-        thread::sleep(FORCED_EXIT_REPORT_BUDGET);
-        process.exit(status);
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use nervix_primitives::{sync::blocking::mpsc, time::Instant};
-    use nervix_recovery::NoReceiver as _;
     use signal_hook::consts::SIGHUP;
 
     use super::*;
-
-    /// How long a test waits for a forced exit to report how its thread stopped. Only a stalled
-    /// test waits it out, because every wait ends as soon as the report arrives.
-    const FORCED_EXIT_WAIT: Duration = Duration::from_secs(60);
-
-    /// How one thread that went through a forced exit stopped: it ended the process with this
-    /// status.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    struct Exited(c_int);
-
-    /// A process whose exits stop only the calling thread: each reports how the thread stopped,
-    /// then unwinds it, so a forced exit runs to its end without ending the test binary.
-    #[derive(Clone)]
-    struct UnwindingProcess {
-        endings: mpsc::Sender<Exited>,
-    }
-
-    impl UnwindingProcess {
-        fn with_endings() -> (Self, mpsc::Receiver<Exited>) {
-            let (endings, reported) = mpsc::channel();
-            (Self { endings }, reported)
-        }
-    }
-
-    impl ProcessExit for UnwindingProcess {
-        fn exit(&self, status: c_int) -> ! {
-            let ending = Exited(status);
-            // A watchdog can fire after the test that started its forced exit has returned.
-            self.endings
-                .send(ending)
-                .means_peer_left("the test that already observed the endings it asserts on");
-            std::panic::resume_unwind(Box::new(ending))
-        }
-    }
-
-    /// Runs `forced_exit` on a thread of its own, which the forced exit stops, and returns how that
-    /// thread stopped.
-    fn ending_of(forced_exit: impl FnOnce() + Send + 'static) -> Exited {
-        let joined = nervix_primitives::thread::spawn(forced_exit).join();
-        let Err(unwound) = joined else {
-            panic!("a forced exit must not return to its thread");
-        };
-        *unwound
-            .downcast::<Exited>()
-            .expect("an unwinding process stops a thread with how it stopped")
-    }
+    use crate::application::process_exit::unwinding::{Exited, UnwindingProcess, ending_of};
 
     #[test]
     fn the_first_signal_requests_graceful_shutdown() {
@@ -441,35 +343,6 @@ mod tests {
             assert_eq!(TerminationSignal::from_repr(signal.number()), Some(signal));
         }
         assert_eq!(TerminationSignal::from_repr(SIGHUP), None);
-    }
-
-    #[test]
-    fn the_forced_exit_watchdog_exits_with_the_same_status_once_the_report_budget_passes() {
-        let (process, endings) = UnwindingProcess::with_endings();
-        let forced_exit = ForcedExit {
-            first: TerminationSignal::Terminate,
-            repeated: TerminationSignal::Interrupt,
-            phase: ShutdownPhase::StopRequested,
-        };
-        let started = Instant::now();
-
-        let exiting = ending_of(move || {
-            forced_exit.exit(&process);
-        });
-        let first_report = endings
-            .recv_timeout(FORCED_EXIT_WAIT)
-            .expect("the forced exit and its watchdog both report their exit");
-        let second_report = endings
-            .recv_timeout(FORCED_EXIT_WAIT)
-            .expect("the forced exit and its watchdog both report their exit");
-
-        assert_eq!(exiting, Exited(INTERRUPT_EXIT_STATUS));
-        assert_eq!(first_report, Exited(INTERRUPT_EXIT_STATUS));
-        assert_eq!(second_report, Exited(INTERRUPT_EXIT_STATUS));
-        assert!(
-            started.elapsed() >= FORCED_EXIT_REPORT_BUDGET,
-            "the watchdog must wait out the report budget before it exits"
-        );
     }
 
     #[test]

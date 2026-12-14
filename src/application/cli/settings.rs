@@ -63,10 +63,6 @@ impl SettingsArgs {
                 .cluster_parameters
                 .ownership_handoff_poll_interval
                 .map(|value| value.0),
-            entity_gate_poll_interval: self
-                .cluster_parameters
-                .entity_gate_poll_interval
-                .map(|value| value.0),
             domain_drain_poll_interval: self
                 .cluster_parameters
                 .domain_drain_poll_interval
@@ -366,10 +362,6 @@ impl TryFrom<SettingsArgs> for NodeSettings {
             peer_receive,
             execution: args.execution.overrides(),
             runtime_threads,
-            client_endpoints: args
-                .execution
-                .client_endpoints()
-                .change_context(AppError::InvalidClientEndpointCapacity)?,
         })
     }
 }
@@ -422,7 +414,6 @@ impl From<&NodeSettings> for SettingsArgs {
             ),
             execution: ExecutionArgs::from_overrides(
                 &settings.execution,
-                &settings.client_endpoints,
                 &settings.runtime_threads,
             ),
         }

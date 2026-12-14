@@ -3,13 +3,14 @@
 //! Layer: edges.
 //!
 //! - **Owns.** The startup preflight: building the executor from limits validated together, the
-//!   node's memory limit against its memory budgets and its memory-pressure watermark, its database
-//!   and temporary directories, the quotas their volume must hold and the restore staging quota it
-//!   resolves against that volume, loading its resolver, and, once every check passed, detecting
-//!   the node's properties, which never refuses the start; then the checks of the selected
-//!   bootstrap or committed policy against this run's claim and health-probe interval.
-//! - **Depends on.** The executor's configuration, the settings groups it checks, the capacity
-//!   detection, the node's detection input, and the resolver's loader.
+//!   node's relay bounds against the smallest client link frame, its memory limit against its
+//!   memory budgets and its memory-pressure watermark, its database and temporary directories, the
+//!   quotas their volume must hold and the restore staging quota it resolves against that volume,
+//!   loading its resolver, and, once every check passed, detecting the node's properties, which
+//!   never refuses the start; then the checks of the selected bootstrap or committed policy
+//!   against this run's claim and health-probe interval.
+//! - **Depends on.** The executor's configuration, the settings groups it checks, the client link
+//!   bounds, the capacity detection, the node's detection input, and the resolver's loader.
 //! - **Must not know.** What the node runs once it has started.
 
 #![cfg_attr(
@@ -33,7 +34,10 @@ use thiserror::Error;
 use tracing::{Instrument as _, info};
 use ubyte::ByteUnit;
 
-use super::{NodeDetection, NodeSettings, startup::STORAGE_JOB_RESERVATION_BYTES};
+use super::{
+    NodeDetection, NodeSettings, client_link_bounds::ClientLinkBounds,
+    startup::STORAGE_JOB_RESERVATION_BYTES,
+};
 use crate::{
     capacity::{DetectedMemory, NodeMemory, VolumeCapacityError, volume_capacity},
     memory_pressure::MemoryHighWatermark,
@@ -70,8 +74,8 @@ pub enum PreflightError {
     ListenerLimits,
     #[error("the peer receive bounds do not fit the resolved executor")]
     PeerReceiveLimits,
-    #[error("the client endpoint capacities do not fit the node memory")]
-    ClientEndpointCapacity,
+    #[error("the relay bounds cannot carry the frames of a forwarded producer or consumer")]
+    ClientLinkFrames,
     #[error("the native runtime capacities do not fit the node")]
     RuntimeCapacity,
     #[error("the committed runtime deadlines exceed this node’s shutdown timeout")]
@@ -140,7 +144,8 @@ pub(in crate::application) struct PreflightOutcome {
     pub(in crate::application) data_plane: nervix_models::DataPlaneSettings,
     pub(in crate::application) properties: nervix_models::NodeProperties,
     pub(in crate::application) peer_receive: nervix_interconnect::PeerReceiveSettings,
-    pub(in crate::application) client_endpoints: crate::runtime::ClientEndpointSettings,
+    /// What the node's client link frames carry within its relay bounds.
+    pub(in crate::application) client_links: ClientLinkBounds,
     pub(in crate::application) memory_pressure: crate::memory_pressure::MemoryPressureSettings,
     /// The restore staging the node's state store may hold, resolved against the database volume.
     pub(in crate::application) restore_staging_max_bytes: ByteUnit,
@@ -254,12 +259,10 @@ impl Preflight<'_> {
             memory_bytes,
         )
         .change_context(PreflightError::RuntimeCapacity)?;
-        let client_endpoints = crate::runtime::ClientEndpointSettings::resolve(
-            self.settings.client_endpoints,
-            memory_bytes,
-        )
-        .change_context(PreflightError::ClientEndpointCapacity)?;
-        let budgets = initial_execution_budget(&config, &client_endpoints)?;
+        let budgets = config
+            .budgets
+            .total()
+            .ok_or_else(|| Report::new(PreflightError::UnaddressableBudgets))?;
         drop(executor);
         let executor = start_node_executor(config, &runtime_threads, protected_blocking)?;
         self.settings
@@ -271,6 +274,11 @@ impl Preflight<'_> {
             .peer_receive
             .resolve(executor.limits())
             .change_context(PreflightError::PeerReceiveLimits)?;
+        let client_links = ClientLinkBounds::new(
+            executor.limits().relay_encoded_bytes,
+            *peer_receive.relay_batch_bytes.value(),
+        )
+        .change_context(PreflightError::ClientLinkFrames)?;
         let node_database = self.settings.node_database.capabilities(cpu_count);
         let consensus_database = self.settings.consensus_database.capabilities(cpu_count);
         let mut budget_bytes = budgets.as_u64();
@@ -367,7 +375,7 @@ impl Preflight<'_> {
             crypto_module = ?crypto_module,
             capabilities = ?capabilities,
             properties = ?properties,
-            memory = %memory,
+            node_memory_limit = %memory,
             memory_budgets = %budgets,
             database_volume = %database.capacity,
             temporary_volume = %temporary.capacity,
@@ -382,24 +390,11 @@ impl Preflight<'_> {
             data_plane,
             properties,
             peer_receive,
-            client_endpoints,
+            client_links,
             memory_pressure,
             restore_staging_max_bytes,
         })
     }
-}
-
-fn initial_execution_budget(
-    config: &ExecutionConfig,
-    client_endpoints: &crate::runtime::ClientEndpointSettings,
-) -> Result<ByteUnit, Report<PreflightError>> {
-    let unaddressable = || Report::new(PreflightError::UnaddressableBudgets);
-    let execution_bytes = config.budgets.total().ok_or_else(unaddressable)?.as_u64();
-    let endpoint_bytes = client_endpoints.total_bytes().ok_or_else(unaddressable)?;
-    let bytes = execution_bytes
-        .checked_add(endpoint_bytes)
-        .ok_or_else(unaddressable)?;
-    Ok(ByteUnit::Byte(bytes))
 }
 
 fn start_node_executor(

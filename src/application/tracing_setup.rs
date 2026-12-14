@@ -5,7 +5,8 @@
 //! - **Owns.** The subscriber the process installs and the filter that decides what it records,
 //!   including the dependency events no filter may select, the provisioned trace collector, the
 //!   OTLP span exporter the node adds for it, configured only by that collector and the trace
-//!   export capabilities, and the guard that flushes them on shutdown.
+//!   export capabilities, and the guard that flushes them on shutdown within a bound it is given,
+//!   or within one export's timeout when nothing gave it one.
 //! - **Depends on.** The node's provisioned collector and trace export capabilities, the node
 //!   resolver, the telemetry SDK and the OpenTelemetry protocol crate's generated client.
 //! - **Must not know.** What any other module records, or any `OTEL_*` environment variable.
@@ -245,6 +246,7 @@ impl super::Application {
     /// The node's own trace export, when the node is provisioned with a collector. Only the
     /// process entry point installs it, and a Shuttle build has no process entry point.
     #[cfg(not(feature = "shuttle"))]
+    #[cfg(not(feature = "turmoil"))]
     pub(in crate::application) fn trace_export(&self) -> Option<NodeTraceExport<'_>> {
         let collector = self.identity.trace_collector.as_ref()?;
         Some(NodeTraceExport {
@@ -261,6 +263,8 @@ pub struct TracingGuard {
 struct TraceExportGuard {
     tracer_provider: SdkTracerProvider,
     dns: watch::Sender<Option<DnsResolver>>,
+    /// The bound of a flush nothing else bounds: one export request's timeout.
+    export_timeout: Duration,
 }
 
 impl TracingGuard {
@@ -269,18 +273,36 @@ impl TracingGuard {
             traces.dns.send_replace(Some(dns.clone()));
         }
     }
+
+    /// Flushes the node's trace export, waiting at most `bound` for its collector to take the spans
+    /// still queued. Spans it has not taken by then are lost.
+    pub fn flush_within(mut self, bound: Duration) {
+        if let Some(traces) = self.traces.take() {
+            traces
+                .shut_down_within(bound)
+                .reported("flushing the tracer provider on shutdown");
+        }
+    }
 }
 
 impl Drop for TracingGuard {
+    /// A guard nothing flushed, as when the process unwinds, flushes within one export request's
+    /// timeout.
     fn drop(&mut self) {
         if let Some(traces) = self.traces.take() {
-            // Startup may fail before publishing DNS. Release that wait before flushing the SDK.
-            drop(traces.dns);
+            let bound = traces.export_timeout;
             traces
-                .tracer_provider
-                .shutdown()
+                .shut_down_within(bound)
                 .reported("flushing the tracer provider on shutdown");
         }
+    }
+}
+
+impl TraceExportGuard {
+    fn shut_down_within(self, bound: Duration) -> OTelSdkResult {
+        // Startup may fail before publishing DNS. Release that wait before flushing the SDK.
+        drop(self.dns);
+        self.tracer_provider.shutdown_with_timeout(bound)
     }
 }
 
@@ -348,7 +370,13 @@ impl Service<http::Uri> for NodeTraceConnector {
             connector.enforce_http(false);
             connector.set_nodelay(true);
             connector.set_connect_timeout(Some(connection_timeout));
-            match timeout(connection_timeout, connector.call(uri)).await {
+            match nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout(connection_timeout, connector.call(uri))
+            )
+            .await
+            {
                 Ok(connection) => connection.change_context(TraceConnectError::Connect),
                 Err(_) => Err(Report::new(TraceConnectError::Timeout {
                     timeout: connection_timeout,
@@ -491,6 +519,7 @@ pub fn init_tracing(export: Option<NodeTraceExport<'_>>) -> Result<TracingGuard,
         traces: Some(TraceExportGuard {
             tracer_provider,
             dns: trace.dns,
+            export_timeout: capabilities.export_timeout(),
         }),
     })
 }

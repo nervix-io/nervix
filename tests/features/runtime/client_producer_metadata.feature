@@ -9,8 +9,8 @@ Feature: Authenticated client producer metadata
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
-      CREATE USER metadata_alice WITH PASSWORD 'alice-password';
-      CREATE USER metadata_bob WITH PASSWORD 'bob-password';
+      CREATE USER metadata_alice WITH PASSWORD 'alice-sign-in-password';
+      CREATE USER metadata_bob WITH PASSWORD 'bob-sign-in-password';
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (seq I64, user STRING);
       CREATE SCHEMA observed (seq I64, user STRING, who STRING OPTIONAL, path STRING);
@@ -19,22 +19,20 @@ Feature: Authenticated client producer metadata
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
         TO observations INHERIT ALL SET who = metadata.user, path = 'all'
-          UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLIENT PRODUCER INGESTOR alice_only FROM SCHEMA event
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
         FILTER WHERE metadata.user = 'metadata_alice'
         TO observations INHERIT ALL SET who = 'metadata_alice', path = 'filtered'
-          UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observed TO observations;
       START;
       RELOCATE INGESTOR all_users ONTO NODE node-1 IGNORE PREFERENCES;
       RELOCATE INGESTOR alice_only ONTO NODE node-1 IGNORE PREFERENCES;
       """
-    And client "alice" is connected to node "<entry_node>" as user "METADATA_ALICE" with password "alice-password"
-    And client "bob" is connected to node "<entry_node>" as user "metadata_bob" with password "bob-password"
+    And client "alice" is connected to node "<entry_node>" as user "METADATA_ALICE" with password "alice-sign-in-password"
+    And client "bob" is connected to node "<entry_node>" as user "metadata_bob" with password "bob-sign-in-password"
     When within "30s" client "alice" opens producer "all alice" on ingestor "all_users" expecting fields "seq I64, user STRING"
     And within "30s" client "bob" opens producer "all bob" on ingestor "all_users" expecting fields "seq I64, user STRING"
     And within "30s" client "alice" opens producer "filtered alice" on ingestor "alice_only" expecting fields "seq I64, user STRING"
@@ -97,8 +95,7 @@ Feature: Authenticated client producer metadata
       CREATE HTTP ENDPOINT INGESTOR transport_user FROM intake
         MODE NO ACK ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO observations INHERIT ALL SET who = metadata.user
-          UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       """
 
     Examples:

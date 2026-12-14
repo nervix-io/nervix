@@ -10,8 +10,9 @@
 //! - **Depends on.** This test executable, which a launch runs again under the server's name, and
 //!   the read of it before each launch, the shared test port reservations, the test interconnect
 //!   certificate authority,
-//!   the session client, the readiness history, the observation of a running process, the report a
-//!   process writes when its startup fails, and the node-startup classification and launch limit.
+//!   the session client, the readiness history, the observation of a running process and the
+//!   debugger's reading of its thread stacks, the report a process writes when its startup fails,
+//!   and the node-startup classification and launch limit.
 //! - **Must not know.** Server internals. Everything it observes crosses the process boundary: the
 //!   gRPC API, HTTP/2 frames, the files the process writes, the log the process writes, and how
 //!   the process exits.
@@ -48,7 +49,10 @@ use nervix_primitives::{
 };
 use nervix_recovery::Discarded as _;
 use nix::{
-    sys::signal::{Signal, kill},
+    sys::{
+        signal::{Signal, kill},
+        stat::Mode,
+    },
     unistd::Pid,
 };
 use tempfile::TempDir;
@@ -71,6 +75,7 @@ use super::{
     status_request::{
         STATUS_REQUEST_TIMEOUT, STATUS_REQUESTS_PER_STARTUP, StatusEndpoint, StatusTransport,
     },
+    thread_stacks::ThreadStacks,
 };
 
 /// The identity the process runs as and its certificate names. Each process forms its own
@@ -165,7 +170,7 @@ pub(crate) enum ServerProcessOption {
     DomainDrainTimeout(Duration),
     /// The first bootstrap's `--entity-gate-deadline` seed.
     EntityGateDeadline(Duration),
-    /// The first bootstrap's `--state-snapshot-interval` seed.
+    /// The first bootstrap's `--runtime-state-snapshot-interval` seed.
     StateSnapshotInterval(Duration),
     /// `--shutdown-timeout`.
     ShutdownTimeout(Duration),
@@ -179,21 +184,30 @@ pub(crate) enum ServerProcessOption {
     /// An environment variable set exactly as the scenario gives it, whether or not the server
     /// can read it.
     Environment { variable: String, value: String },
-    /// `--grpc-mode https`, with the session listener on the port a plaintext one would use. The
-    /// explicitly provisioned development certificate is trusted by the suite's clients.
+    /// `--client-session-grpc-server-transport-mode https`, with the session listener on the port
+    /// a plaintext one would use. The development certificate is trusted by the suite's clients.
     GrpcTls,
 }
 
 /// Where a process reads its trace collector endpoint from.
 #[derive(Clone, Debug)]
 pub(crate) enum TraceCollectorEndpoint {
-    /// `--otel-otlp-endpoint`.
+    /// `--node-trace-export-otlp-endpoint`.
     Option(String),
-    /// `NERVIX_OTEL_OTLP_ENDPOINT`, the option's environment twin.
+    /// `NERVIX_NODE_TRACE_EXPORT_OTLP_ENDPOINT`, the option's environment twin.
     EnvironmentTwin(String),
 }
 
+/// The option that provisions the default user's initial password, which the fixture writes
+/// unless a scenario writes it itself.
+const INITIAL_USER_PASSWORD_OPTION: &str = "--initial-user-password";
+
 impl ServerProcessOption {
+    /// Whether this option writes the default user's initial password in place of the fixture's.
+    fn writes_initial_password(&self) -> bool {
+        matches!(self, Self::Written { option, .. } if option == INITIAL_USER_PASSWORD_OPTION)
+    }
+
     fn is_parameter_seed(&self) -> bool {
         matches!(
             self,
@@ -222,14 +236,16 @@ impl ServerProcessOption {
             Self::TraceExport { endpoint, service } => {
                 match endpoint {
                     TraceCollectorEndpoint::Option(endpoint) => {
-                        command.arg("--otel-otlp-endpoint").arg(endpoint);
+                        command
+                            .arg("--node-trace-export-otlp-endpoint")
+                            .arg(endpoint);
                     }
                     TraceCollectorEndpoint::EnvironmentTwin(endpoint) => {
-                        command.env("NERVIX_OTEL_OTLP_ENDPOINT", endpoint);
+                        command.env("NERVIX_NODE_TRACE_EXPORT_OTLP_ENDPOINT", endpoint);
                     }
                 }
                 command
-                    .arg("--otel-service-name")
+                    .arg("--node-trace-export-service-name")
                     .arg(format!("{service}-{node_id}"));
             }
             Self::DomainDrainTimeout(timeout) => {
@@ -244,7 +260,7 @@ impl ServerProcessOption {
             }
             Self::StateSnapshotInterval(interval) => {
                 command
-                    .arg("--state-snapshot-interval")
+                    .arg("--runtime-state-snapshot-interval")
                     .arg(humantime::format_duration(*interval).to_string());
             }
             Self::ShutdownTimeout(timeout) => {
@@ -271,15 +287,15 @@ impl ServerProcessOption {
             Self::GrpcTls => {
                 let tls_directory = crate::workspace_root().join("tls/dev");
                 command
-                    .arg("--grpc-mode")
+                    .arg("--client-session-grpc-server-transport-mode")
                     .arg("https")
-                    .arg("--grpc-https-listen-addr")
+                    .arg("--client-session-grpc-server-https-listen-addr")
                     .arg(loopback(grpc_port))
-                    .arg("--grpc-https-advertise-addr")
+                    .arg("--client-session-grpc-server-https-advertise-addr")
                     .arg(loopback(grpc_port))
-                    .arg("--grpc-tls-cert")
+                    .arg("--client-session-grpc-server-tls-cert")
                     .arg(tls_directory.join("node.pem"))
-                    .arg("--grpc-tls-key")
+                    .arg("--client-session-grpc-server-tls-key")
                     .arg(tls_directory.join("node-key.pem"));
             }
         }
@@ -498,13 +514,13 @@ impl ServerProcessConfiguration {
 
         let mut command = self.launch.command();
         command
-            .arg("--addr")
+            .arg("--client-session-grpc-server-http-listen-addr")
             .arg(loopback(self.ports.grpc))
-            .arg("--grpc-advertise-addr")
+            .arg("--client-session-grpc-server-http-advertise-addr")
             .arg(loopback(self.ports.grpc))
-            .arg("--http-listen-addr")
+            .arg("--endpoint-http-listen-addr")
             .arg(loopback(self.ports.http))
-            .arg("--https-listen-addr")
+            .arg("--endpoint-https-listen-addr")
             .arg(loopback(self.ports.https))
             .arg("--observability-listen-addr")
             .arg(loopback(self.ports.observability))
@@ -524,18 +540,25 @@ impl ServerProcessConfiguration {
             .arg(&self.certificate)
             .arg("--interconnect-tls-key")
             .arg(&self.private_key)
-            .arg("--default-user")
+            .arg("--initial-user-name")
             .arg(TEST_AUTH_USERNAME)
-            .arg("--init-default-user-password")
-            .arg(TEST_AUTH_PASSWORD)
-            .arg("--db-path")
+            .arg("--node-data-directory")
             .arg(root.join("db"))
-            .arg("--temp-dir")
+            .arg("--node-temp-directory")
             .arg(&self.temp_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(error_log))
             .kill_on_drop(true);
+        if !self
+            .options
+            .iter()
+            .any(ServerProcessOption::writes_initial_password)
+        {
+            command
+                .arg(INITIAL_USER_PASSWORD_OPTION)
+                .arg(TEST_AUTH_PASSWORD);
+        }
         if let Some(bootstrap_host) = &self.bootstrap_host {
             command.arg("--cluster-bootstrap-host").arg(bootstrap_host);
         } else {
@@ -555,6 +578,7 @@ impl ServerProcessConfiguration {
                 option.apply_to(&mut command, &self.node_id, self.ports.grpc);
             }
         }
+        ThreadStacks::permit_attach(&mut command);
         command.spawn()
     }
 
@@ -882,7 +906,7 @@ impl ServerProcess {
     }
 
     /// Waits until the server answers an authenticated command, which also proves that its
-    /// configured default user exists. The wait ends at the startup deadline, which started
+    /// configured initial user exists. The wait ends at the startup deadline, which started
     /// before the first launch read its executable, and every readiness probe receives only the
     /// time left before it, so a server that never answers ends the wait there.
     ///
@@ -943,11 +967,13 @@ impl ServerProcess {
                 }));
             }
             if deadline.has_passed() {
-                let observation = ProcessObservation::of(self.process_id()?).await;
+                let pid = self.process_id()?;
+                let observation = ProcessObservation::of(pid).await;
+                let stacks = ThreadStacks::of(pid).await;
                 return Err(io::Error::other(format!(
                     "nervix-server did not accept commands within {}; last readiness outcome: \
                      {}\nbefore the process was spawned, the launch {}\nreadiness probes since \
-                     the launch began: {readiness}\n{observation}\n{}{}",
+                     the launch began: {readiness}\n{observation}\n{stacks}\n{}{}",
                     humantime::format_duration(STARTUP_TIMEOUT),
                     readiness.last(),
                     self.startup.executable,
@@ -1180,6 +1206,37 @@ impl ServerProcess {
         })
     }
 
+    /// Replaces the node's interconnect private key with a FIFO that nothing ever opens for
+    /// writing, at the path the node reads it from. The node rereads its interconnect TLS files on
+    /// its reload interval, and that read then waits in `open` for as long as the process lives,
+    /// as a read from storage that stopped answering would.
+    pub(crate) fn replace_interconnect_private_key_with_fifo(&self) -> io::Result<()> {
+        let key = &self.configuration.private_key;
+        std::fs::remove_file(key)?;
+        nix::unistd::mkfifo(key, Mode::S_IRUSR | Mode::S_IWUSR).map_err(io::Error::from)
+    }
+
+    /// Waits until a thread of the process waits to open a FIFO that nothing writes to, in the
+    /// kernel's `wait_for_partner`, for at most the log budget.
+    pub(crate) async fn wait_for_a_thread_opening_a_fifo(&self) -> io::Result<()> {
+        let deadline = PhaseDeadline::after(LOG_TIMEOUT);
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let observation = ProcessObservation::of(self.process_id()?).await;
+            if observation.threads_waiting_in("wait_for_partner") > 0 {
+                return Ok(());
+            }
+            if deadline.has_passed() {
+                return Err(io::Error::other(format!(
+                    "no thread of nervix-server waited to open a FIFO within {}\n{observation}\n{}",
+                    humantime::format_duration(LOG_TIMEOUT),
+                    self.log_tail()
+                )));
+            }
+            deadline.pause(POLL_INTERVAL).await;
+        }
+    }
+
     pub(crate) fn send_signal(&self, signal: Signal) -> io::Result<()> {
         let Some(pid) = self.child.id() else {
             return Err(io::Error::other(format!(
@@ -1198,8 +1255,13 @@ impl ServerProcess {
         let status = match waited {
             Ok(status) => status?,
             Err(_) => {
+                // Read before the fixture's drop kills the process: what each thread waits in,
+                // and the code it waits in.
+                let pid = self.process_id()?;
+                let observation = ProcessObservation::of(pid).await;
+                let stacks = ThreadStacks::of(pid).await;
                 return Err(io::Error::other(format!(
-                    "nervix-server did not exit within {}\n{}",
+                    "nervix-server did not exit within {}\n{observation}\n{stacks}\n{}",
                     humantime::format_duration(EXIT_TIMEOUT),
                     self.log_tail()
                 )));

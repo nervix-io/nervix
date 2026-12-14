@@ -58,7 +58,7 @@ Feature: Pulsar subscriptions belong to their declared owner
     Then within "30s" Pulsar subscription "retained_{{test_id}}" of topic "retained_{{test_id}}" holds 1 unacknowledged message
     When these Plexus statements are executed
       """
-      CREATE PULSAR CLIENT equivalent CONFIG { 'addr' = '{{pulsar_addr}}', 'namespace' = 'public/default' };
+      CREATE PULSAR CLIENT equivalent CONFIG { 'addr' = '{{pulsar_addr}}', 'namespace' = 'public/default', 'max_message_size' = 1048576 };
       ALTER PULSAR TOPIC INGESTOR events
         SET FROM equivalent TOPIC 'persistent://public/default/retained_{{test_id}}' SUBSCRIPTION 'retained_{{test_id}}' <ownership> TYPE SHARED INSTANCES <instances>
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 2s ON QUIESCE SUSPEND;
@@ -166,8 +166,8 @@ Feature: Pulsar subscriptions belong to their declared owner
       CREATE WIRE JSON SCHEMA item_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC item_codec FROM WIRE SCHEMA item_wire TO SCHEMA item;
       CREATE RELAY output SCHEMA item UNPARAMETRIZED;
-      CREATE PULSAR CLIENT broker CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
-      CREATE PULSAR CLIENT direct CONFIG { 'addr' = '{{pulsar_addr}}' };
+      CREATE PULSAR CLIENT broker CONFIG { 'addr' = '{{pulsar_stallable_addr}}', 'max_message_size' = 1048576 };
+      CREATE PULSAR CLIENT direct CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
       CREATE PLACEMENT runner_only DOMAIN WIDE REQUIRE NODES WHERE node.name = '{{runner}}';
       START;
       """
@@ -184,8 +184,7 @@ Feature: Pulsar subscriptions belong to their declared owner
       CREATE HTTP ENDPOINT ingress ON edge PATH '/items';
       CREATE HTTP ENDPOINT INGESTOR posted FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING item_codec
-        TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION moved_output TO output;
       """
     And http payload is accepted within "30s" by node "node-1" with host "moved-{{test_id}}.example.com" path "/items"
@@ -276,7 +275,7 @@ Feature: Pulsar subscriptions belong to their declared owner
       CREATE WIRE JSON SCHEMA item_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC item_codec FROM WIRE SCHEMA item_wire TO SCHEMA item;
       CREATE RELAY output SCHEMA item UNPARAMETRIZED;
-      CREATE PULSAR CLIENT broker CONFIG { 'addr' = '{{pulsar_addr}}' };
+      CREATE PULSAR CLIENT broker CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
       CREATE PLACEMENT runner_only DOMAIN WIDE REQUIRE NODES WHERE node.name = '{{runner}}';
       START;
       CREATE SUBSCRIPTION shared_output TO output;

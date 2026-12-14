@@ -40,7 +40,8 @@ Feature: ZeroMQ client declarations
       """
       CREATE ZEROMQ CLIENT checked CONFIG {
         'addr' = 'tcp://127.0.0.1:5555',
-        'bind' = 'true'
+        'bind' = 'true',
+        'max_connections' = '16'
       };
       """
     And these Plexus commands fail with "<refusal>"
@@ -60,6 +61,55 @@ Feature: ZeroMQ client declarations
       | 1            | 9223372036854775808 | invalid client config key 'max_message_size'                            |
       | 3            | 9223372036854775808 | invalid client config key 'max_message_size'                            |
 
+  # A listening client's sockets hold at most max_connections connections from the peers that
+  # connect to them, so a listening client states it, with no default. A connecting client opens
+  # its one connection itself, so it refuses the key.
+  Scenario Outline: ZeroMQ clients require max_connections exactly when they listen
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands fail with "missing required client config key 'max_connections'"
+      """
+      CREATE ZEROMQ CLIENT checked CONFIG {
+        'addr' = 'tcp://127.0.0.1:5555',
+        'bind' = 'TRUE',
+        'max_message_size' = '16777216'
+      };
+      """
+    And these Plexus commands fail with "client config key 'max_connections' requires 'bind' to be true"
+      """
+      CREATE ZEROMQ CLIENT checked CONFIG {
+        'addr' = 'tcp://127.0.0.1:5555',
+        'bind' = 'false',
+        'max_connections' = '16',
+        'max_message_size' = '16777216'
+      };
+      """
+    And these Plexus commands fail with "client config key 'max_connections' requires 'bind' to be true"
+      """
+      CREATE ZEROMQ CLIENT checked CONFIG {
+        'addr' = 'tcp://127.0.0.1:5555',
+        'max_connections' = '16',
+        'max_message_size' = '16777216'
+      };
+      """
+    And these Plexus commands fail with "invalid client config key 'max_connections': expected positive integer"
+      """
+      CREATE ZEROMQ CLIENT checked CONFIG {
+        'addr' = 'tcp://127.0.0.1:5555',
+        'bind' = 'true',
+        'max_connections' = '0',
+        'max_message_size' = '16777216'
+      };
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   Scenario Outline: ZeroMQ clients preserve their socket settings through SHOW CREATE
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -70,7 +120,13 @@ Feature: ZeroMQ client declarations
       """
       CREATE ZEROMQ CLIENT checked CONFIG {
         'addr' = '<address>',
-        'bind' = '<bind>',
+        'bind' = 'false',
+        'max_message_size' = '16777216'
+      };
+      CREATE ZEROMQ CLIENT listening CONFIG {
+        'addr' = '<address>',
+        'bind' = 'true',
+        'max_connections' = '64',
         'max_message_size' = '16777216'
       };
       SHOW CREATE CLIENT checked;
@@ -81,19 +137,29 @@ Feature: ZeroMQ client declarations
       """
     And the last command output contains
       """
-      'bind' = '<bind>'
+      'bind' = 'false'
       """
     And the last command output contains
       """
       'max_message_size' = '16777216'
       """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE CLIENT listening;
+      """
+    Then the last command output contains
+      """
+      'bind' = 'true'
+      """
+    And the last command output contains
+      """
+      'max_connections' = '64'
+      """
 
     Examples:
-      | cluster_size | address                 | bind  |
-      | 1            | tcp://127.0.0.1:5555    | true  |
-      | 3            | tcp://127.0.0.1:5555    | false |
-      | 1            | ipc:///tmp/checked.sock | false |
-      | 3            | ipc:///tmp/checked.sock | true  |
+      | cluster_size | address                 |
+      | 1            | tcp://127.0.0.1:5555    |
+      | 3            | ipc:///tmp/checked.sock |
 
   Scenario Outline: Typed ZeroMQ bind and connect clients round-trip and deliver through PULL and PUSH
     Given a <cluster_size> node nervix cluster is started
@@ -111,11 +177,12 @@ Feature: ZeroMQ client declarations
       CREATE ZEROMQ CLIENT incoming CONFIG {
         'addr' = '{{zeromq_ingest_addr}}',
         'bind' = 'true',
+        'max_connections' = '16',
         'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PULL INGESTOR receive FROM incoming MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT outgoing CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false',
@@ -123,7 +190,7 @@ Feature: ZeroMQ client declarations
       };
       CREATE ZEROMQ PUSH EMITTER send FROM notifications TO outgoing
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-        ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And ZeroMQ message is published

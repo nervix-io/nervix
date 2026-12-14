@@ -13,7 +13,6 @@ fn parameters(input: &[u8; 384]) -> ClusterParameterValues {
     ClusterParameterValues::resolve(ClusterParameterSeedValues {
         forced_recovery_budget: Some(generated.forced_recovery_budget()),
         ownership_handoff_poll_interval: Some(generated.ownership_handoff_poll_interval()),
-        entity_gate_poll_interval: Some(generated.entity_gate_poll_interval()),
         domain_drain_poll_interval: Some(generated.domain_drain_poll_interval()),
         runtime_readiness_propagation_bound: Some(generated.runtime_readiness_propagation_bound()),
         licensing_request_timeout: Some(generated.licensing_request_timeout()),
@@ -119,7 +118,6 @@ fn every_duration_refuses_zero_at_its_definition_boundary() {
         ClusterParameterChange::RemoteRelayTotalTimeout(Duration::ZERO),
         ClusterParameterChange::ForcedRecoveryBudget(Duration::ZERO),
         ClusterParameterChange::OwnershipHandoffPollInterval(Duration::ZERO),
-        ClusterParameterChange::EntityGatePollInterval(Duration::ZERO),
         ClusterParameterChange::DomainDrainPollInterval(Duration::ZERO),
         ClusterParameterChange::RuntimeReadinessPropagationBound(Duration::ZERO),
         ClusterParameterChange::NodeUnavailabilityTimeout(Duration::ZERO),
@@ -238,7 +236,7 @@ fn decoded_duration_values_cross_the_same_positive_boundary() {
     assert!(
         error
             .to_string()
-            .contains("state-snapshot-interval must be greater than zero")
+            .contains("runtime-state-snapshot-interval must be greater than zero")
     );
 }
 
@@ -517,13 +515,12 @@ fn the_unavailability_timeout_exceeds_each_node_health_probe_round() {
 
 #[test]
 fn bounded_durations_preserve_nanoseconds_at_both_ends_of_their_domain() {
-    let definitions: [fn(Duration) -> ClusterParameterChange; 16] = [
+    let definitions: [fn(Duration) -> ClusterParameterChange; 15] = [
         ClusterParameterChange::LicensingRequestTimeout,
         ClusterParameterChange::LicensingRetryBackoffMax,
         ClusterParameterChange::LicensingStreamIdleTimeout,
         ClusterParameterChange::ForcedRecoveryBudget,
         ClusterParameterChange::OwnershipHandoffPollInterval,
-        ClusterParameterChange::EntityGatePollInterval,
         ClusterParameterChange::DomainDrainPollInterval,
         ClusterParameterChange::RuntimeReadinessPropagationBound,
         ClusterParameterChange::NodeUnavailabilityTimeout,
@@ -586,46 +583,72 @@ fn a_compact_duration_refusal_keeps_its_integer_conversion_cause() {
 
 #[test]
 fn bounded_counts_preserve_their_complete_public_and_stored_value_domains() {
-    type CountDefinition = (fn(u64) -> ClusterParameterChange, u64, u64);
-    let definitions: [CountDefinition; 8] = [
-        (
-            ClusterParameterChange::TransactionMaxStatements,
-            0,
-            u64::from(u32::MAX),
-        ),
-        (
-            ClusterParameterChange::TransactionMaxOpen,
-            0,
-            u64::from(u32::MAX),
-        ),
-        (
-            ClusterParameterChange::CommandExecutionCapacity,
-            1,
-            u64::from(u32::MAX),
-        ),
-        (ClusterParameterChange::ReplicaCount, 0, u64::from(u32::MAX)),
-        (
-            ClusterParameterChange::MaxBatchMessages,
-            1,
-            u64::from(u32::MAX),
-        ),
-        (
-            ClusterParameterChange::HttpHeaderFields,
-            1,
-            HttpHeaderFields::MAXIMUM,
-        ),
-        (
-            ClusterParameterChange::ClientBatchRows,
-            1,
-            u64::from(u32::MAX),
-        ),
-        (
-            ClusterParameterChange::PasswordIterations,
-            1,
-            PasswordIterations::MAXIMUM,
-        ),
+    /// A count parameter, the field its public form stores it under and its admitted domain. The
+    /// stored field is the value's identity in the published policy, independent of the option
+    /// name an operator writes, so a renamed option keeps it.
+    struct CountDefinition {
+        change: fn(u64) -> ClusterParameterChange,
+        stored_field: &'static str,
+        minimum: u64,
+        maximum: u64,
+    }
+    let definitions = [
+        CountDefinition {
+            change: ClusterParameterChange::TransactionMaxStatements,
+            stored_field: "transaction_max_statements",
+            minimum: 0,
+            maximum: u64::from(u32::MAX),
+        },
+        CountDefinition {
+            change: ClusterParameterChange::TransactionMaxOpen,
+            stored_field: "transaction_max_open",
+            minimum: 0,
+            maximum: u64::from(u32::MAX),
+        },
+        CountDefinition {
+            change: ClusterParameterChange::CommandExecutionCapacity,
+            stored_field: "command_execution_capacity",
+            minimum: 1,
+            maximum: u64::from(u32::MAX),
+        },
+        CountDefinition {
+            change: ClusterParameterChange::ReplicaCount,
+            stored_field: "replica_count",
+            minimum: 0,
+            maximum: u64::from(u32::MAX),
+        },
+        CountDefinition {
+            change: ClusterParameterChange::MaxBatchMessages,
+            stored_field: "max_batch_messages",
+            minimum: 1,
+            maximum: u64::from(u32::MAX),
+        },
+        CountDefinition {
+            change: ClusterParameterChange::HttpHeaderFields,
+            stored_field: "http_header_fields",
+            minimum: 1,
+            maximum: HttpHeaderFields::MAXIMUM,
+        },
+        CountDefinition {
+            change: ClusterParameterChange::ClientBatchRows,
+            stored_field: "client_batch_rows",
+            minimum: 1,
+            maximum: u64::from(u32::MAX),
+        },
+        CountDefinition {
+            change: ClusterParameterChange::PasswordIterations,
+            stored_field: "password_iterations",
+            minimum: PasswordIterations::MINIMUM,
+            maximum: PasswordIterations::MAXIMUM,
+        },
     ];
-    for (definition, minimum, maximum) in definitions {
+    for CountDefinition {
+        change: definition,
+        stored_field,
+        minimum,
+        maximum,
+    } in definitions
+    {
         for value in [minimum, minimum + (maximum - minimum) / 2, maximum] {
             let change = definition(value);
             let parameter = change.parameter();
@@ -635,7 +658,7 @@ fn bounded_counts_preserve_their_complete_public_and_stored_value_domains() {
                 .changed(&updates)
                 .assured("the complete admitted count domain remains representable");
             let json = serde_json::to_value(original).assured("current policy has a JSON form");
-            assert_eq!(json[parameter.setting_name().replace('-', "_")], value);
+            assert_eq!(json[stored_field], value);
             assert_eq!(
                 serde_json::from_value::<ClusterParameterValues>(json)
                     .assured("the public boundary accepts every admitted count"),

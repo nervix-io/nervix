@@ -29,10 +29,10 @@ Feature: Interconnect relay admission
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TIMESTAMP NOW
-        TO input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ PUSH EMITTER emitter_output FROM input
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       START AT '2000-01-01T00:00:00Z' TIME RATE 0.0001;
       """
     Given the active domain is "runnable_{{test_id}}"
@@ -53,10 +53,10 @@ Feature: Interconnect relay admission
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TIMESTAMP NOW
-        TO input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ PUSH EMITTER emitter_output FROM input
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       START AT '2000-01-01T00:00:00Z' TIME RATE 100.0;
       """
     When these Plexus commands are executed through the client on node "node-1"
@@ -123,16 +123,16 @@ Feature: Interconnect relay admission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO input INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR runnable_ingestor
         FROM runnable_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO input INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE ZEROMQ PUSH EMITTER emitter_output FROM input
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed through the client on node "node-1"
@@ -198,10 +198,10 @@ Feature: Interconnect relay admission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO input INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE ZEROMQ PUSH EMITTER emitter_output FROM input
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed through the client on node "node-1"
@@ -276,19 +276,19 @@ Feature: Interconnect relay admission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO active_events INHERIT ALL PARAMETRIZED BY by_active_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR idle_ingestor
         FROM idle_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO idle_events INHERIT ALL PARAMETRIZED BY by_idle_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE ZEROMQ PUSH EMITTER active_output FROM active_events
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ PUSH EMITTER idle_output FROM idle_events
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed through the client on node "node-1"
@@ -310,11 +310,10 @@ Feature: Interconnect relay admission
       """
       {"tenant":"shared","seq":2}
       """
-    Then node "node-3" observability metric "nervix_branch_evictions_total" with labels eventually equals 1
+    Then cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 1
       """
       domain="expiry_{{test_id}}"
       parametrizer="by_idle_tenant"
-      physical_node_id="node-3"
       reason="ttl"
       """
     When the remote relay admission pause for branch '{"tenant":"shared"}' in domain "expiry_{{test_id}}" is released
@@ -324,9 +323,10 @@ Feature: Interconnect relay admission
       """
     And the background http publish succeeds
 
-  Scenario: An idle producer expires while another producer delivers the same relay branch
-    Given branch expiration scan interval is configured as "100ms"
-    And the production sticky scheduler is configured
+  # Both ingestors use one owner for this key. A paused relay admission from one ingestor must not
+  # make the other ingestor create a second live branch or lose the first one's accepted record.
+  Scenario: Two producers on different nodes share one live relay branch
+    Given the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     And ZeroMQ emission endpoint "{{zeromq_emit_addr}}" is observed
     When these Plexus commands are executed through the client on node "node-1"
@@ -343,7 +343,7 @@ Feature: Interconnect relay admission
         seq I64
       );
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 10s MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (
         tenant string,
         seq integer
@@ -363,16 +363,16 @@ Feature: Interconnect relay admission
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR idle_ingestor
         FROM idle_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE ZEROMQ PUSH EMITTER emitter_output FROM events
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING event_codec INHERIT ALL FLUSH EACH 8s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH EACH 8s MAX BATCH SIZE 1MiB;
       START;
       """
     When these Plexus commands are executed through the client on node "node-1"
@@ -384,8 +384,8 @@ Feature: Interconnect relay admission
       """
       {"tenant":"shared","seq":1}
       """
-    # Waiting for the emitter's flush ages the idle producer's branch. The active producer
-    # binds the same key on node-3 just before the idle producer's TTL expires.
+    # The idle producer's flush leaves its branch present. The active producer then uses the
+    # same owner and key while its relay admission is paused.
     Then within "20s" the observed broker receives payloads
       """
       {"tenant":"shared","seq":1}
@@ -396,18 +396,10 @@ Feature: Interconnect relay admission
       {"tenant":"shared","seq":2}
       """
     Then the remote relay admission pause for branch '{"tenant":"shared"}' in domain "shared_expiry_{{test_id}}" is reached
-    And node "node-3" observability metric "nervix_branch_evictions_total" with labels eventually equals 1
+    And cluster observability metric "nervix_branches" with labels eventually totals 1
       """
       domain="shared_expiry_{{test_id}}"
       parametrizer="by_tenant"
-      physical_node_id="node-3"
-      reason="ttl"
-      """
-    And node "node-3" observability metric "nervix_branches" with labels eventually equals 1
-      """
-      domain="shared_expiry_{{test_id}}"
-      parametrizer="by_tenant"
-      physical_node_id="node-3"
       """
     When the remote relay admission pause for branch '{"tenant":"shared"}' in domain "shared_expiry_{{test_id}}" is released
     Then within "30s" the observed broker receives payloads
@@ -461,10 +453,10 @@ Feature: Interconnect relay admission
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE ZEROMQ PUSH EMITTER output FROM events
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     When these Plexus statements are executed through the client on node "node-1"
@@ -483,11 +475,10 @@ Feature: Interconnect relay admission
       """
     When 600 http payloads with distinct tenants and sequence 1 are acknowledged by node "node-3" with host "turnover-{{test_id}}.example.com" path "/events"
     Then within "120s" the observed broker receives every generated payload exactly once
-    And within "120s" node "node-3" observability metric "nervix_branch_evictions_total" with labels eventually equals 601
+    Then cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 601
       """
       domain="turnover_{{test_id}}"
       parametrizer="by_tenant"
-      physical_node_id="node-3"
       reason="ttl"
       """
     When 600 http payloads with distinct tenants and sequence 2 are acknowledged by node "node-3" with host "turnover-{{test_id}}.example.com" path "/events"
@@ -540,10 +531,10 @@ Feature: Interconnect relay admission
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE ZEROMQ PUSH EMITTER output FROM events
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     When these Plexus statements are executed through the client on node "node-1"
@@ -610,10 +601,10 @@ Feature: Interconnect relay admission
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE ZEROMQ PUSH EMITTER output FROM events
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     When these Plexus statements are executed through the client on node "node-1"
@@ -677,12 +668,11 @@ Feature: Interconnect relay admission
           OFFSET BY CONSUMER GROUP 'held_admission_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 500ms RETRY POLICY BACKOFF 100ms MAX 200ms
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications
         TO kafka_main TOPIC 'held_admission_out_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed on the leader node
@@ -744,10 +734,10 @@ Feature: Interconnect relay admission
       CREATE HTTP ENDPOINT INGESTOR ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ PUSH EMITTER emitter_output FROM input
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed through the client on node "node-1"

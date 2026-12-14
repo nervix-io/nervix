@@ -28,7 +28,7 @@ Feature: Postgres emission
       CREATE HTTP ENDPOINT INGESTOR reading_source FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT postgres_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };
       CREATE POSTGRES TABLE EMITTER to_pg FROM readings TO postgres_client TABLE 'native_arrays_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -38,8 +38,7 @@ Feature: Postgres emission
         }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON VALIDATION ERROR SEND TO refusals
-          SET tenant = input.tenant, id = input.id, error_message = error.message
-        ON GENERAL ERROR LOG;
+          SET tenant = input.tenant, id = input.id, error_message = error.message;
       CREATE SUBSCRIPTION errors TO refusals;
       START;
       """
@@ -99,14 +98,13 @@ Feature: Postgres emission
       CREATE RELAY refusals SCHEMA refusal UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR events_in FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
         RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };
       CREATE POSTGRES TABLE EMITTER list_sink FROM events TO db TABLE 'list_destination_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "seq" = input.seq, "items" = [input.seq, 10] }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON VALIDATION ERROR SEND TO refusals SET seq = input.seq, detail = error.message
-        ON GENERAL ERROR LOG;
+        ON VALIDATION ERROR SEND TO refusals SET seq = input.seq, detail = error.message;
       CREATE SUBSCRIPTION errors TO refusals;
       START;
       """
@@ -175,16 +173,14 @@ Feature: Postgres emission
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE POSTGRES CLIENT postgres_client
         POOL SIZE MIN 2 MAX 8
         CONFIG {
           'addr' = '{{postgres_addr}}'
         };
         CREATE POSTGRES TABLE EMITTER to_pg FROM notifications TO postgres_client TABLE 'Sales_{{test_id}}.Notifications_pg_out_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = NOW() AS STRING, "postgres_action" = CASE WHEN NOW() < ('2001-01-01T00:00:00Z' AS DATETIME) THEN LOWER(input.action) ELSE 'physical-time' END } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START AT '2000-01-01T00:00:00Z' TIME RATE 1.0;
       """
@@ -251,16 +247,14 @@ Feature: Postgres emission
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE POSTGRES CLIENT postgres_client
         POOL SIZE MIN 2 MAX 8
         CONFIG {
           'addr' = '{{postgres_addr}}'
         };
         CREATE POSTGRES TABLE EMITTER to_pg FROM notifications TO postgres_client TABLE 'notifications_pg_conflict_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = NOW() AS STRING, "postgres_action" = LOWER(input.action) } ON CONFLICT <conflict_target> <conflict_action> BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -334,8 +328,7 @@ Feature: Postgres emission
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE POSTGRES CLIENT postgres_client
       POOL SIZE MIN 2 MAX 8
       CONFIG {
@@ -357,8 +350,7 @@ Feature: Postgres emission
           external_code = error.external_code,
           error_message = error.message,
           source_user_id = input.user_id,
-          source_action = input.action
-      ON GENERAL ERROR LOG;
+          source_action = input.action;
       CREATE SUBSCRIPTION emitter_errors_subscription TO emitter_errors;
       START;
       """
@@ -448,17 +440,17 @@ Feature: Postgres emission
         FROM poison_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR http_first
         FROM first_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO first_notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR http_second
         FROM second_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO second_notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT postgres_shared
         POOL SIZE MIN 1 MAX 1
         CONFIG {
@@ -472,16 +464,15 @@ Feature: Postgres emission
         SET error_code = error.class,
             error_message = error.message,
             source_user_id = input.user_id,
-            source_action = input.action
-        ON GENERAL ERROR LOG;
+            source_action = input.action;
       CREATE POSTGRES TABLE EMITTER first_writer FROM first_notifications
         TO postgres_shared TABLE 'first_held_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = NOW() AS STRING, "postgres_action" = LOWER(input.action) } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE POSTGRES TABLE EMITTER second_writer FROM second_notifications
         TO postgres_shared TABLE 'second_held_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = NOW() AS STRING, "postgres_action" = LOWER(input.action) } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION emitter_errors_subscription TO emitter_errors;
       START;
       """
@@ -582,8 +573,7 @@ Feature: Postgres emission
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE POSTGRES CLIENT postgres_client
       POOL SIZE MIN 2 MAX 8
       CONFIG {
@@ -601,8 +591,7 @@ Feature: Postgres emission
       ON ANY ERROR SEND TO emitter_errors
       SET error_code = error.class,
           error_operation = error.operation,
-          source_user_id = input.user_id
-      ON GENERAL ERROR LOG;
+          source_user_id = input.user_id;
       CREATE SUBSCRIPTION emitter_errors_subscription TO emitter_errors;
       START;
       """
@@ -661,8 +650,7 @@ Feature: Postgres emission
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE POSTGRES CLIENT postgres_client POOL SIZE MIN 2 MAX 8 CONFIG {
         'addr' = '{{postgres_addr}}'
       };
@@ -670,8 +658,7 @@ Feature: Postgres emission
       FROM notifications
       TO postgres_client TABLE 'batch_pg_{{test_id}}'
       MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { "postgres_user_id" = input.user_id } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-      FLUSH EACH 2s MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 2s MAX BATCH SIZE 1MiB;
       START;
       """
     When 5 JSON messages with user id 42 are rapidly published to "MQTT" input "postgres_batch_in_{{test_id}}"

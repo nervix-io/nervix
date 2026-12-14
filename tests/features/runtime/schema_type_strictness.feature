@@ -18,8 +18,7 @@ Feature: Schema type strictness
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     Then the last command error contains
       """

@@ -23,7 +23,7 @@ Feature: Pulsar batch member metadata
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA observed UNPARAMETRIZED;
-      CREATE PULSAR CLIENT source CONFIG { 'addr' = '{{pulsar_addr}}' };
+      CREATE PULSAR CLIENT source CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
       CREATE PULSAR TOPIC INGESTOR records FROM source TOPIC 'batch_{{test_id}}'
         SUBSCRIPTION 'batch_{{test_id}}' PROVISIONED TYPE SHARED MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING event_codec TIMESTAMP AT metadata.publish_time
@@ -35,7 +35,7 @@ Feature: Pulsar batch member metadata
               key = metadata.key, ordering_hex = coalesce(hex_encode(metadata.ordering_key), 'absent'),
               producer = metadata.producer_name, sequence_id = metadata.sequence_id,
               redelivery_count = metadata.redelivery_count, property = read_header('Case')
-          UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       """
     And a Pulsar batch with distinct member metadata is published to topic "batch_{{test_id}}"

@@ -5,14 +5,14 @@
 //! - **Owns.** Simulation configuration, host supervision, the real-time escape bound around a run
 //!   and its cleanup, the first panic of each thread, the simulated UTC clock and entropy each
 //!   simulated host is given, and the semantic event trace a replay is compared by.
-//! - **Depends on.** Turmoil and Tokio test runtimes, and the Rustls clock contract.
+//! - **Depends on.** Turmoil and Tokio test runtimes, the Rustls clock contract, and the stack a
+//!   node declares for each of its runtime workers.
 //! - **Must not know.** Product graph state, connector drivers, or persisted cluster state.
 
 use std::{
     any::Any,
     cell::RefCell,
     fmt,
-    fmt::Write as _,
     future::Future,
     io,
     num::NonZeroUsize,
@@ -22,6 +22,7 @@ use std::{
 };
 
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_model_harness::turmoil;
 use nervix_primitives::{
     sync::{
         StdArc,
@@ -34,7 +35,6 @@ use nervix_primitives::{
     unmodeled::time::Instant,
 };
 use nervix_recovery::Discarded as _;
-use rustls::{pki_types::UnixTime, time_provider::TimeProvider};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -307,6 +307,14 @@ impl ProgressCell {
 }
 
 impl SimulationConfig {
+    /// The stack of the scheduler thread. It polls every simulated host's tasks, so it gets the
+    /// stack a node gives each of its own runtime workers, and a simulated node's deepest task fits
+    /// as it does on a real one.
+    fn scheduler_stack_bytes() -> usize {
+        usize::try_from(nervix_execution::RuntimeThreadStackSize::default_bytes().as_u64())
+            .assured("the declared worker stack fits the address space")
+    }
+
     pub fn run<F>(self, scenario: &'static str, setup: F) -> Result<(), SimulationError>
     where
         F: for<'a> FnOnce(&mut turmoil::Sim<'a>) + Send + 'static,
@@ -339,6 +347,7 @@ impl SimulationConfig {
         let scheduler_progress = StdArc::clone(&progress);
         let scheduler = nervix_primitives::thread::Builder::new()
             .name(format!("turmoil scheduler: {scenario} seed {}", self.seed))
+            .stack_size(Self::scheduler_stack_bytes())
             .spawn(move || self.schedule(scenario, setup, control, &scheduler_progress, channels))
             .map_err(|source| SimulationError::SchedulerUnavailable {
                 scenario,
@@ -615,41 +624,6 @@ impl HostSupervisor {
     }
 }
 
-/// How far one host's UTC clock reads from the simulation's UTC.
-#[derive(Debug, Clone, Copy)]
-pub(super) enum ClockSkew {
-    Exact,
-    Ahead(Duration),
-    Behind(Duration),
-}
-
-/// The simulated UTC clock: the configured epoch plus simulated elapsed time, skewed per host.
-///
-/// It reads nothing outside the simulation. Outside a simulated host it has no current time, so
-/// a check that reaches it there fails instead of consulting the host's wall clock.
-#[derive(Debug)]
-pub(super) struct SimulatedUtc {
-    skew: ClockSkew,
-}
-
-impl SimulatedUtc {
-    pub fn new(skew: ClockSkew) -> Self {
-        Self { skew }
-    }
-}
-
-impl TimeProvider for SimulatedUtc {
-    fn current_time(&self) -> Option<UnixTime> {
-        let since_epoch = turmoil::since_epoch()?;
-        let skewed = match self.skew {
-            ClockSkew::Exact => Some(since_epoch),
-            ClockSkew::Ahead(offset) => since_epoch.checked_add(offset),
-            ClockSkew::Behind(offset) => since_epoch.checked_sub(offset),
-        }?;
-        Some(UnixTime::since_unix_epoch(skewed))
-    }
-}
-
 /// A seeded source of the values a production transport draws from the operating system.
 ///
 /// Each named stream of one seed yields the same sequence in every process, so a scenario that
@@ -718,20 +692,20 @@ impl SemanticTrace {
     pub fn events(&self) -> Vec<TraceEvent> {
         self.events.lock().clone()
     }
+}
 
+impl fmt::Display for SemanticTrace {
     /// One line per event, in the order they were recorded.
-    pub fn render(&self) -> String {
-        let mut rendered = String::new();
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         for event in self.events.lock().iter() {
             writeln!(
-                rendered,
+                formatter,
                 "{:>10.3}s {:<8} {}",
                 event.at.as_secs_f64(),
                 event.host,
                 event.event
-            )
-            .assured("writing to a String cannot fail");
+            )?;
         }
-        rendered
+        Ok(())
     }
 }

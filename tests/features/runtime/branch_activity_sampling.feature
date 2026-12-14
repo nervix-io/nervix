@@ -61,8 +61,7 @@ Feature: Branch activity sampling
         INHERIT ALL
         PARAMETRIZED BY by_correlated_users
         SET user_id = message.user_id
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE HTTP ENDPOINT INGESTOR right_ingestor
         FROM right_endpoint MODE NO ACK
@@ -72,8 +71,7 @@ Feature: Branch activity sampling
         INHERIT ALL
         PARAMETRIZED BY by_correlated_users
         SET user_id = message.user_id
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE CORRELATOR match_users
         LEFT FROM left_events
@@ -116,17 +114,10 @@ Feature: Branch activity sampling
       """
       DESCRIBE RELAY left_events WHERE (user_id = 42);
       """
-    And within "30s" node "node-1" observability metric "nervix_branches" with labels eventually equals 0
+    And cluster observability metric "nervix_branches" with labels eventually totals 0
       """
       domain="{{domain}}"
       parametrizer="by_correlated_users"
-      physical_node_id="node-1"
-      """
-    And within "30s" node "{{correlator_owner}}" observability metric "nervix_branches" with labels eventually equals 0
-      """
-      domain="{{domain}}"
-      parametrizer="by_correlated_users"
-      physical_node_id="{{correlator_owner}}"
       """
     # Stagger the initial arrivals across a scan: one branch's expiration cannot establish the
     # other branch's lifetime. Both initial records must expire before the fresh records arrive.
@@ -150,17 +141,10 @@ Feature: Branch activity sampling
       """
       DESCRIBE RELAY left_events WHERE (user_id = 7);
       """
-    And within "30s" node "node-1" observability metric "nervix_branches" with labels eventually equals 0
+    And cluster observability metric "nervix_branches" with labels eventually totals 0
       """
       domain="{{domain}}"
       parametrizer="by_correlated_users"
-      physical_node_id="node-1"
-      """
-    And within "30s" node "{{correlator_owner}}" observability metric "nervix_branches" with labels eventually equals 0
-      """
-      domain="{{domain}}"
-      parametrizer="by_correlated_users"
-      physical_node_id="{{correlator_owner}}"
       """
     # All initial branch owners have retired before either fresh left record is posted.
     # Logical retention and physical scan latency remain separate from input readiness.
@@ -184,17 +168,10 @@ Feature: Branch activity sampling
       """
 
     When physical time passes for "3s"
-    Then within "30s" node "node-1" observability metric "nervix_branches" with labels eventually equals 0
+    Then cluster observability metric "nervix_branches" with labels eventually totals 0
       """
       domain="{{domain}}"
       parametrizer="by_correlated_users"
-      physical_node_id="node-1"
-      """
-    And within "30s" node "{{correlator_owner}}" observability metric "nervix_branches" with labels eventually equals 0
-      """
-      domain="{{domain}}"
-      parametrizer="by_correlated_users"
-      physical_node_id="{{correlator_owner}}"
       """
 
     Examples:

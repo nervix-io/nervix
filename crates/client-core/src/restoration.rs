@@ -531,7 +531,7 @@ impl ConsumerFollower {
             );
             let mut changed = self.handle.watch();
             nervix_primitives::select! {
-                () = sleep(retry_after) => {}
+                () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Re-sends a refused consumer (OpenEmitter) restoration. https://app.clickup.com/t/86bd9gqqp", sleep(retry_after)) => {}
                 _ = changed.changed() => {}
             }
             if !self.handle.is_restoring(&self.generation) {
@@ -650,7 +650,7 @@ impl ProducerFollower {
             );
             let mut changed = self.handle.watch();
             nervix_primitives::select! {
-                () = sleep(retry_after) => {}
+                () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Re-sends a refused producer (OpenIngestor) restoration. https://app.clickup.com/t/86bd9gqqp", sleep(retry_after)) => {}
                 _ = changed.changed() => {}
             }
             if !self.handle.is_restoring(&self.generation) {
@@ -686,7 +686,12 @@ impl ClockFollower {
             let Some(retry_after) = self.refusal(sent, &mut delay).await else {
                 return;
             };
-            sleep(retry_after).await;
+            nervix_primitives::expect_lint!(
+                nervix::undeclared_timer,
+                "Re-sends a refused domain-clock attach. https://app.clickup.com/t/86bd9gqqp",
+                sleep(retry_after)
+            )
+            .await;
             let Some(next) = self.attach_again().await else {
                 return;
             };
@@ -867,7 +872,12 @@ impl SubscriptionFollower {
             ) {
                 return;
             }
-            sleep(retry_after).await;
+            nervix_primitives::expect_lint!(
+                nervix::undeclared_timer,
+                "Re-sends a refused subscription restoration. https://app.clickup.com/t/86bd9gqqp",
+                sleep(retry_after)
+            )
+            .await;
             let Some(next) = self.desired.retry(&name, &self.generation) else {
                 return;
             };

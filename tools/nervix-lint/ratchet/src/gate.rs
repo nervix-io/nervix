@@ -6,6 +6,7 @@
 
 mod branches;
 mod graph;
+mod timers;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -24,7 +25,9 @@ const BASELINE: &str = "debt-baseline.json";
 const LARGE_FILE_LINES: usize = 3000;
 const COMPLEXITY_LIMIT: f64 = 30.0;
 const BRANCH_INVERSIONS: &str = "branch_inversions";
-const COUNTS: [(&str, &str); 6] = [
+const TIMER_EXPECTATIONS: &str = "timer_expectations";
+const COUNTS: [(&str, &str); 7] = [
+    (TIMER_EXPECTATIONS, "retained polling timer expectations"),
     ("files_over_3000_lines", "Rust files longer than 3000 lines"),
     ("as_casts", "Rust cast expressions"),
     (
@@ -50,10 +53,14 @@ struct Baseline {
     #[serde(flatten)]
     counts: BTreeMap<String, usize>,
     branch_inversion_sites: BTreeSet<String>,
+    timer_expectation_sites: BTreeSet<String>,
     /// Pinned declarations a change renamed: each accepted identity and the one that replaces it.
     /// The previous-baseline check applies them; see `branches::renamed`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     branch_inversion_renames: BTreeMap<String, String>,
+    /// Existing timer expectations moved with their owning code. Each old site is replaced once.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    timer_expectation_renames: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, clap::Args)]
@@ -285,6 +292,12 @@ fn refuse_authored_cryptography(sites: &[Site]) -> Result<()> {
     );
 }
 
+#[derive(Default)]
+struct CompilerSites {
+    branches: BTreeMap<String, Site>,
+    timers: BTreeMap<String, Site>,
+}
+
 fn read_baseline(path: &Path) -> Result<Baseline> {
     ensure!(
         path.exists(),
@@ -316,6 +329,10 @@ fn read_baseline(path: &Path) -> Result<Baseline> {
         baseline.counts[BRANCH_INVERSIONS] == baseline.branch_inversion_sites.len(),
         "the branch ownership baseline count must match its pinned declarations"
     );
+    ensure!(
+        baseline.counts[TIMER_EXPECTATIONS] == baseline.timer_expectation_sites.len(),
+        "the timer expectation count must match its pinned sites"
+    );
     let mut renamed_to = BTreeSet::new();
     for (old, new) in &baseline.branch_inversion_renames {
         ensure!(old != new, "the debt baseline renames {old} to itself");
@@ -328,6 +345,25 @@ fn read_baseline(path: &Path) -> Result<Baseline> {
             "the debt baseline renames {old}, which it still pins"
         );
     }
+    let mut renamed_timers = BTreeSet::new();
+    for (old, new) in &baseline.timer_expectation_renames {
+        ensure!(
+            old != new,
+            "the debt baseline renames timer {old} to itself"
+        );
+        ensure!(
+            renamed_timers.insert(new),
+            "the debt baseline renames two timer expectations to {new}"
+        );
+        ensure!(
+            !baseline.timer_expectation_sites.contains(old),
+            "the debt baseline renames timer {old}, which it still pins"
+        );
+        ensure!(
+            baseline.timer_expectation_sites.contains(new),
+            "the debt baseline renames timer {old} to {new}, which it does not pin"
+        );
+    }
     Ok(baseline)
 }
 
@@ -335,6 +371,7 @@ fn report(
     sites: &BTreeMap<String, Vec<Site>>,
     baseline: &Baseline,
     branch_declarations: BTreeSet<String>,
+    timer_declarations: BTreeSet<String>,
     update: bool,
     path: &Path,
 ) -> Result<i32> {
@@ -400,6 +437,10 @@ fn report(
         "branch ownership sites were retired; run `just ratchet --update` and commit their removal"
     );
     ensure!(
+        update || timer_declarations == baseline.timer_expectation_sites,
+        "remove retired timer expectations from the baseline with `just ratchet --update`"
+    );
+    ensure!(
         update
             || baseline
                 .branch_inversion_renames
@@ -420,12 +461,20 @@ fn report(
             .filter(|(_, new)| branch_declarations.contains(*new))
             .map(|(old, new)| (old.clone(), new.clone()))
             .collect();
+        let timer_expectation_renames = baseline
+            .timer_expectation_renames
+            .iter()
+            .filter(|(_, new)| timer_declarations.contains(*new))
+            .map(|(old, new)| (old.clone(), new.clone()))
+            .collect();
         crate::io::atomic_pretty_json(
             path,
             &Baseline {
                 counts,
                 branch_inversion_sites: branch_declarations,
+                timer_expectation_sites: timer_declarations,
                 branch_inversion_renames,
+                timer_expectation_renames,
             },
         )
         .map_err(|error| anyhow::anyhow!("cannot write the debt baseline: {error:?}"))?;
@@ -447,11 +496,18 @@ impl Options {
             self.show,
             || {
                 let baseline = read_baseline(&root.join(BASELINE))?;
-                branches::verify_previous_baseline(
-                    &root,
-                    &baseline.branch_inversion_sites,
-                    &baseline.branch_inversion_renames,
-                )?;
+                if let Some(accepted) = branches::accepted_baseline(&root)? {
+                    branches::verify_accepted(
+                        &baseline.branch_inversion_sites,
+                        &baseline.branch_inversion_renames,
+                        &accepted,
+                    )?;
+                    timers::verify_accepted(
+                        &baseline.timer_expectation_sites,
+                        &baseline.timer_expectation_renames,
+                        &accepted,
+                    )?;
+                }
                 let problems = source::provenance::check(&root)?;
                 ensure!(
                     problems.is_empty(),
@@ -477,7 +533,10 @@ impl Options {
                 let report = compiler.run().map_err(|error| {
                     anyhow::anyhow!("compiler synchronization diagnostics failed: {error:?}")
                 })?;
-                branches::collect(&report)
+                Ok(CompilerSites {
+                    branches: branches::collect(&report)?,
+                    timers: timers::collect(&report)?,
+                })
             },
             || source_sites(&root, &target),
         )
@@ -489,19 +548,26 @@ fn execute(
     update: bool,
     show: Option<String>,
     provenance: impl FnOnce() -> Result<()>,
-    compiler: impl FnOnce() -> Result<BTreeMap<String, Site>>,
+    compiler: impl FnOnce() -> Result<CompilerSites>,
     measure: impl FnOnce() -> Result<BTreeMap<String, Vec<Site>>>,
 ) -> Result<i32> {
     provenance()?;
-    let branch_sites = compiler()?;
+    let compiled = compiler()?;
     let path = root.join(BASELINE);
     let baseline = read_baseline(&path)?;
-    branches::verify(&branch_sites, &baseline.branch_inversion_sites)?;
-    let branch_declarations = branch_sites.keys().cloned().collect();
+    branches::verify(&compiled.branches, &baseline.branch_inversion_sites)?;
+    timers::verify(&compiled.timers, &baseline.timer_expectation_sites)?;
+    let branch_declarations = compiled.branches.keys().cloned().collect();
+    let timer_declarations = compiled.timers.keys().cloned().collect();
     let mut sites = measure()?;
-    let mut branch_locations: Vec<_> = branch_sites.into_values().collect();
-    branch_locations.sort_by(|left, right| (&left.path, left.line).cmp(&(&right.path, right.line)));
-    sites.insert(BRANCH_INVERSIONS.into(), branch_locations);
+    for (name, locations) in [
+        (BRANCH_INVERSIONS, compiled.branches),
+        (TIMER_EXPECTATIONS, compiled.timers),
+    ] {
+        let mut locations: Vec<_> = locations.into_values().collect();
+        locations.sort_by(|left, right| (&left.path, left.line).cmp(&(&right.path, right.line)));
+        sites.insert(name.into(), locations);
+    }
     if let Some(name) = show {
         if let Some(found) = sites.get(&name) {
             for site in found {
@@ -520,7 +586,14 @@ fn execute(
         );
         return Ok(2);
     }
-    report(&sites, &baseline, branch_declarations, update, &path)
+    report(
+        &sites,
+        &baseline,
+        branch_declarations,
+        timer_declarations,
+        update,
+        &path,
+    )
 }
 
 #[cfg(test)]
@@ -547,6 +620,21 @@ mod tests {
             .collect()
     }
 
+    fn timer_fixture_sites(count: usize) -> BTreeMap<String, Site> {
+        (0..count)
+            .map(|index| {
+                (
+                    format!("owner::wait_{index}"),
+                    Site {
+                        path: "src/lib.rs".into(),
+                        line: index + 1,
+                        detail: "a timer used by the fixture".into(),
+                    },
+                )
+            })
+            .collect()
+    }
+
     fn baseline(count: usize) -> Baseline {
         Baseline {
             counts: COUNTS
@@ -556,7 +644,11 @@ mod tests {
             branch_inversion_sites: (0..count)
                 .map(|index| format!("owner::field_{index}"))
                 .collect(),
+            timer_expectation_sites: (0..count)
+                .map(|index| format!("owner::wait_{index}"))
+                .collect(),
             branch_inversion_renames: BTreeMap::new(),
+            timer_expectation_renames: BTreeMap::new(),
         }
     }
 
@@ -628,6 +720,7 @@ mod tests {
                 &counts(2),
                 &read_baseline(&path).unwrap(),
                 baseline(2).branch_inversion_sites,
+                baseline(2).timer_expectation_sites,
                 true,
                 &path
             )
@@ -640,6 +733,7 @@ mod tests {
                 &counts(1),
                 &read_baseline(&path).unwrap(),
                 baseline(1).branch_inversion_sites,
+                baseline(1).timer_expectation_sites,
                 false,
                 &path
             )
@@ -650,6 +744,7 @@ mod tests {
             report(
                 &counts(0),
                 &read_baseline(&path).unwrap(),
+                BTreeSet::new(),
                 BTreeSet::new(),
                 true,
                 &path
@@ -715,10 +810,10 @@ mod tests {
             None,
             || Ok(()),
             || {
-                Ok(BTreeMap::from([(
-                    "Processor::per_branch".into(),
-                    replacement,
-                )]))
+                Ok(CompilerSites {
+                    branches: BTreeMap::from([("Processor::per_branch".into(), replacement)]),
+                    timers: timer_fixture_sites(1),
+                })
             },
             || Ok(counts(1)),
         );
@@ -747,10 +842,10 @@ mod tests {
             None,
             || Ok(()),
             || {
-                Ok(BTreeMap::from([(
-                    "owner::{impl#13}::routed".into(),
-                    renumbered,
-                )]))
+                Ok(CompilerSites {
+                    branches: BTreeMap::from([("owner::{impl#13}::routed".into(), renumbered)]),
+                    timers: timer_fixture_sites(1),
+                })
             },
             || Ok(counts(1)),
         );
@@ -782,16 +877,19 @@ mod tests {
             None,
             || Ok(()),
             || {
-                Ok(BTreeMap::from([
-                    (
-                        "owner::{impl#3}::routed".into(),
-                        site(7, "owner::{impl#3}::routed"),
-                    ),
-                    (
-                        "owner::{impl#4}::routed".into(),
-                        site(19, "owner::{impl#4}::routed"),
-                    ),
-                ]))
+                Ok(CompilerSites {
+                    branches: BTreeMap::from([
+                        (
+                            "owner::{impl#3}::routed".into(),
+                            site(7, "owner::{impl#3}::routed"),
+                        ),
+                        (
+                            "owner::{impl#4}::routed".into(),
+                            site(19, "owner::{impl#4}::routed"),
+                        ),
+                    ]),
+                    timers: timer_fixture_sites(1),
+                })
             },
             || Ok(counts(1)),
         );
@@ -830,14 +928,30 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(BASELINE);
         let previous = baseline(1);
-        let error = report(&counts(0), &previous, BTreeSet::new(), false, &path).unwrap_err();
+        let error = report(
+            &counts(0),
+            &previous,
+            BTreeSet::new(),
+            BTreeSet::new(),
+            false,
+            &path,
+        )
+        .unwrap_err();
         assert!(
             error
                 .to_string()
                 .contains("branch ownership sites were retired")
         );
         assert_eq!(
-            report(&counts(0), &previous, BTreeSet::new(), true, &path).unwrap(),
+            report(
+                &counts(0),
+                &previous,
+                BTreeSet::new(),
+                BTreeSet::new(),
+                true,
+                &path
+            )
+            .unwrap(),
             0
         );
         assert!(
@@ -924,7 +1038,7 @@ mod tests {
             true,
             None,
             || Ok(()),
-            || Ok(BTreeMap::new()),
+            || Ok(CompilerSites::default()),
             || measure_sources(root, &target, &files, &[]),
         );
         assert!(result.unwrap_err().to_string().contains("is refused"));
@@ -967,12 +1081,18 @@ mod tests {
                 .collect();
             let branch_count = usize::from(seed[20] % 8);
             counts.insert(BRANCH_INVERSIONS.into(), branch_count);
+            let timer_count = usize::from(seed[19] % 8);
+            counts.insert(TIMER_EXPECTATIONS.into(), timer_count);
             let values = Baseline {
                 counts,
                 branch_inversion_sites: (0..branch_count)
                     .map(|index| format!("owner::field_{index}_{}", seed[21 + index]))
                     .collect(),
+                timer_expectation_sites: (0..timer_count)
+                    .map(|index| format!("owner::wait_{index}_{}", seed[16 + index]))
+                    .collect(),
                 branch_inversion_renames: BTreeMap::new(),
+                timer_expectation_renames: BTreeMap::new(),
             };
             fs::write(
                 &path,
@@ -1095,6 +1215,7 @@ mod tests {
             &counts(2),
             &read_baseline(&path).unwrap(),
             pinned.branch_inversion_sites.clone(),
+            pinned.timer_expectation_sites.clone(),
             false,
             &path,
         );
@@ -1108,6 +1229,7 @@ mod tests {
             &retired,
             &read_baseline(&path).unwrap(),
             identities(&["owner::field_0"]),
+            pinned.timer_expectation_sites.clone(),
             true,
             &path,
         );

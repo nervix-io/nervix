@@ -778,11 +778,11 @@ branch once its domain-clock TTL has elapsed.
 
 Physical monotonic time is measured with the timers and instants of the
 [primitive boundary](./execution-primitives.md),
-`nervix_primitives::time`, which selects them for the build's execution mode and grants no clock
-permission: it reads no actual UTC, arms no physical deadline on a caller's behalf, and a logical
-deadline armed on its timer stays logical, as described above. Its timers follow the clock of the
-runtime that polls them, so an ordinary test on a paused runtime checks a physical deadline's
-elapsed behavior exactly, and a simulated interconnect host waits in simulated time. Shuttle does
+`nervix_primitives::time`, which selects them for the build's execution mode. The domain clock
+retains ownership of its logical deadlines, and the declared UTC owners read the selected wall
+clock. Timers follow the clock of the runtime that polls them. An ordinary test on a paused runtime
+checks a physical deadline's elapsed behavior, and a simulated host waits in simulated time. Its
+physical UTC observation uses the configured epoch and the host's simulated elapsed time. Shuttle does
 not model time: under Shuttle a timeout never measures its deadline, and a check decides whether it
 wins. HTTP request deadlines and `Retry-After` therefore stay physical, flush cadence keeps the
 domain clock, and no check establishes progress by waiting.
@@ -891,11 +891,18 @@ request deliberately skips them, and a skip supplies no evidence of its mode.
 [Property Testing And Fuzzing](./property-testing-and-fuzzing.md#commands-and-enforcement) owns
 that policy.
 
-Clock-progress retry cadence is a local control-plane capability, 200ms by default. A leader
-whose proposal to reassign a clock authority Raft refused, for example because it could not yet
-confirm its lease, proposes it again after its own local control-plane capability,
-`--control-plane-domain-clock-authority-retry-interval`, also 200ms by default. A refusal changes
-nothing the reconciliation observes, so this cadence alone brings the next attempt; any topology,
-domain or cluster change brings one sooner. The Raft heartbeat does not set it.
-These waits retain their existing cancellation, authority-fencing and progress-ordering owners;
-a cadence changes no logical deadline, attachment identity or delivery guarantee.
+A clock-progress delivery that fails on the way is sent again with the newest progress: as soon
+as a connection to its receiver can carry it, or after the interconnect's retry back-off, 200ms at
+first and doubling to 5s by default, while the connection that carried the failure stays. The end
+of the receiver's run ends it ([Sending A Request
+Again](./interconnect.md#sending-a-request-again)). A receiver sends its attachment again every
+`--control-plane-domain-clock-progress-retry-interval`, 200ms by default. Moving a clock
+authority follows cluster events. If the leader has lost contact with too many voters to
+record a move, it waits for enough voters to answer again. If the consensus log is full, it
+waits for the store to reclaim room. A domain change in progress can also hold the clock
+move until it releases the domain. Each wake starts a fresh check of the committed clock
+and the nodes that can run it.
+
+The committed clock mapping and authority revision fence progress. Delivery follows the
+attachment identity and logical tick order, and ends on cancellation. See the events
+that let a refused write proceed. [Waiting to write](./consensus-storage-and-replication.md#waiting-to-write)

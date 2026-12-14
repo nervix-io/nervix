@@ -46,8 +46,10 @@ Provision a PEM certificate chain and matching private key for each node. Its le
 must cover the host in the advertised address, and clients need the issuing CA. Add these options
 to the node's normal identity, storage and interconnect configuration:
 
-On a fresh node, set `NERVIX_INIT_DEFAULT_USER_PASSWORD` to provision the `default` user. The CLI
-prompts for this password when connecting.
+On a fresh node, set `NERVIX_INITIAL_USER_PASSWORD` to provision the `default` user. The CLI
+prompts for this password when connecting. The password needs at least 15 characters and at most 128 bytes
+([The Password Profile](cryptography.md#the-password-profile)), and a node refuses to start with
+any other.
 
 ```bash
 nervix-server \
@@ -56,15 +58,15 @@ nervix-server \
   --interconnect-tls-ca /etc/nervix/cluster/ca.pem \
   --interconnect-tls-cert /etc/nervix/cluster/node-1.pem \
   --interconnect-tls-key /etc/nervix/cluster/node-1-key.pem \
-  --grpc-mode https \
-  --grpc-https-listen-addr 0.0.0.0:47390 \
-  --grpc-https-advertise-addr nervix.example.com:47390 \
-  --grpc-tls-cert /etc/nervix/session/node-1.pem \
-  --grpc-tls-key /etc/nervix/session/node-1-key.pem
+  --client-session-grpc-server-transport-mode https \
+  --client-session-grpc-server-https-listen-addr 0.0.0.0:47390 \
+  --client-session-grpc-server-https-advertise-addr nervix.example.com:47390 \
+  --client-session-grpc-server-tls-cert /etc/nervix/session/node-1.pem \
+  --client-session-grpc-server-tls-key /etc/nervix/session/node-1-key.pem
 ```
 
-The corresponding variables are `NERVIX_GRPC_MODE`, `NERVIX_GRPC_HTTPS_LISTEN_ADDR`,
-`NERVIX_GRPC_HTTPS_ADVERTISE_ADDR`, `NERVIX_GRPC_TLS_CERT`, and `NERVIX_GRPC_TLS_KEY`. The server
+The corresponding variables are `NERVIX_CLIENT_SESSION_GRPC_SERVER_TRANSPORT_MODE`, `NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTPS_LISTEN_ADDR`,
+`NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTPS_ADVERTISE_ADDR`, `NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_CERT`, and `NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_KEY`. The server
 requires explicit material for HTTPS and refuses TLS files in HTTP mode. Unreadable, malformed or
 mismatched material fails startup. To rotate the certificate, replace its files and restart the
 node; neither the native listener nor the console watches certificate files.

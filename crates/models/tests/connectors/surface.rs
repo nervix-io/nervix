@@ -880,6 +880,11 @@ fn assert_generated_ingestor_states_what_its_entity_declares(bytes: &[u8]) {
         "{entity_kind} quiesces in a mode it does not honor: {:?}",
         ingestor.input.quiesce()
     );
+    assert_eq!(
+        ingestor.input.rate_limit_refusal(),
+        None,
+        "{entity_kind} writes a RATE LIMIT its delivery mode cannot honor"
+    );
 }
 
 /// Checks that a generated emitter names a declared publishing mode, writes a body of the

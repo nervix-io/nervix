@@ -7,6 +7,7 @@ mod keyspace_name_tests;
 mod licensing_tests;
 mod log_read_charge_tests;
 mod management_working_set_tests;
+mod placement_tests;
 mod schedule_record_tests;
 
 use std::{
@@ -19,9 +20,9 @@ use nervix_execution::{ExecutionConfig, MemoryBudgets, OperationLimits};
 use nervix_models::{
     AckMode, BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
     CreateWasmProcessor, DomainConfig, DomainName, DomainPace, DomainStartPoint, DomainState,
-    DomainStatus, DomainWrites, GeneralErrorPolicy, Model, NodeParametrization, NodeSchedule,
-    ProcessorInputs, ProcessorOutputs, RelayName, ResourceName, ResourceNodeState,
-    ResourceNodeStatus, ResourceReplicaKey, ScheduledDomain, SchemaFingerprint,
+    DomainStatus, DomainWrites, Model, NodeParametrization, NodeSchedule, PasswordCredential,
+    PasswordIterations, ProcessorInputs, ProcessorOutputs, RelayName, ResourceName,
+    ResourceNodeState, ResourceNodeStatus, ResourceReplicaKey, ScheduledDomain, SchemaFingerprint,
     WasmProcessorLimits, WasmProcessorName, WasmStateGeneration,
 };
 use openraft::{
@@ -44,7 +45,7 @@ async fn password_work_and_complete_credentials_survive_recovery() -> TestResult
     let mut harness = Harness::new().await?;
     let parameters = nervix_models::ClusterParameterValues::resolve(
         nervix_models::ClusterParameterSeedValues {
-            password_iterations: Some(1),
+            password_iterations: Some(PasswordIterations::MINIMUM),
             ..Default::default()
         },
     )?;
@@ -57,11 +58,11 @@ async fn password_work_and_complete_credentials_survive_recovery() -> TestResult
         )
         .await?;
     let mut expected = BTreeMap::new();
-    for (index, name, iterations, seed) in [(2, "first", 10, 1), (3, "second", 20, 2)] {
+    for (index, name, iterations, seed) in [(2, "first", 1000, 1), (3, "second", 2000, 2)] {
         let user = crate::UserRecord {
             labels: nervix_models::EntityLabels::default(),
             name: nervix_models::UserName::parse(name)?,
-            password_credential: nervix_models::PasswordCredential::from_parts(
+            password_credential: PasswordCredential::from_parts(
                 iterations, [seed; 16], [seed; 64],
             )?,
         };
@@ -78,7 +79,7 @@ async fn password_work_and_complete_credentials_survive_recovery() -> TestResult
     let unchanged = crate::UserRecord {
         labels: nervix_models::EntityLabels::default(),
         name: nervix_models::UserName::parse("first")?,
-        password_credential: nervix_models::PasswordCredential::from_parts(30, [3; 16], [3; 64])?,
+        password_credential: PasswordCredential::from_parts(3000, [3; 16], [3; 64])?,
     };
     harness
         .apply(
@@ -90,7 +91,7 @@ async fn password_work_and_complete_credentials_survive_recovery() -> TestResult
         .await?;
     let harness = harness.reopen().await?;
     let state = harness.store.inner.state();
-    assert_eq!(state.password_work.map(|cost| cost.get().get()), Some(20));
+    assert_eq!(state.password_work.map(|cost| cost.get().get()), Some(2000));
     assert_eq!(BTreeMap::from(&state.users), expected);
     assert_eq!(
         state.parameters.map(|record| record.values),
@@ -346,6 +347,7 @@ impl Harness {
             Database::builder(directory.path()).open()?,
             executor.clone(),
             crate::RaftOperationSettings::default(),
+            crate::RaftRetentionSettings::default(),
             licensing.clone(),
         )
         .await?;
@@ -368,6 +370,7 @@ impl Harness {
             Database::builder(directory.path()).open()?,
             executor.clone(),
             crate::RaftOperationSettings::default(),
+            crate::RaftRetentionSettings::default(),
             licensing.clone(),
         )
         .await?;
@@ -547,7 +550,7 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
                 max_memory_bytes: NonZeroU64::MIN,
                 max_table_elements: 4_096,
             },
-            global_error_policy: GeneralErrorPolicy::Log,
+            error_arms: nervix_models::ErrorArms::NONE,
             rejected_state_policy: Default::default(),
             mode: AckMode::Attached,
             filter_where: None,
@@ -592,7 +595,7 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
                         labels: nervix_models::EntityLabels::default(),
                         if_not_exists: false,
                         name: owner,
-                        password_credential: nervix_models::PasswordCredential::from_parts(
+                        password_credential: PasswordCredential::from_parts(
                             210000, [51; 16], [51; 64],
                         )
                         .assured("the fixed credential has a bounded iteration count"),
@@ -1602,12 +1605,24 @@ async fn purge_and_truncation_recover_with_their_position_metadata() -> TestResu
 #[nervix_primitives::test]
 async fn retained_log_bytes_follow_purge_truncation_and_reopen_without_flushing() -> TestResult {
     let mut harness = Harness::new().await?;
+    let mut removals = harness.store.retained_log_size().subscribe_removals();
     harness.append(6).await?;
     let appended_bytes = harness.store.retained_log_bytes();
     assert!(appended_bytes > 0, "the appended log must occupy bytes");
+    assert_eq!(
+        removals.has_changed().ok(),
+        Some(false),
+        "appends need no removal notification"
+    );
 
     harness.store.purge(Harness::log_id(2)).await?;
     let purged_bytes = harness.store.retained_log_bytes();
+    assert_eq!(
+        removals.has_changed().ok(),
+        Some(true),
+        "a durable purge wakes subscribers"
+    );
+    removals.mark_unchanged();
     assert!(
         purged_bytes < appended_bytes,
         "purging entries must reduce retained bytes before a memtable flush"
@@ -1618,6 +1633,11 @@ async fn retained_log_bytes_follow_purge_truncation_and_reopen_without_flushing(
         .truncate_after(Some(Harness::log_id(4)))
         .await?;
     let truncated_bytes = harness.store.retained_log_bytes();
+    assert_eq!(
+        removals.has_changed().ok(),
+        Some(true),
+        "a durable truncation wakes subscribers"
+    );
     assert!(
         truncated_bytes < purged_bytes,
         "truncating entries must reduce retained bytes before a memtable flush"
@@ -1625,6 +1645,11 @@ async fn retained_log_bytes_follow_purge_truncation_and_reopen_without_flushing(
 
     let harness = harness.reopen().await?;
     assert_eq!(harness.store.retained_log_bytes(), truncated_bytes);
+    harness
+        .store
+        .retained_log_size()
+        .wait_for_room(truncated_bytes)
+        .await;
     Ok(())
 }
 
@@ -1639,7 +1664,7 @@ async fn snapshots_recover_state_and_snapshot_metadata_atomically() -> TestResul
     domain.labels = labels.clone();
     let user = crate::UserRecord {
         name: nervix_models::UserName::parse("operator")?,
-        password_credential: nervix_models::PasswordCredential::from_parts(10, [11; 16], [17; 64])?,
+        password_credential: PasswordCredential::from_parts(1000, [11; 16], [17; 64])?,
         labels: labels.clone(),
     };
     let commands = [
@@ -1868,7 +1893,7 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
             .await?;
     }
     source.append(RECORDS).await?;
-    let log_bytes_at_open = source.store.log_bytes_since_snapshot();
+    let log_bytes_at_open = source.store.snapshot_threshold().since_snapshot();
 
     let pause = source
         .store
@@ -1964,7 +1989,8 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
         .map_err(|_| "the snapshot did not reach its following section within 10 seconds")?;
     let concurrent_log_bytes = source
         .store
-        .log_bytes_since_snapshot()
+        .snapshot_threshold()
+        .since_snapshot()
         .checked_sub(log_bytes_at_open)
         .ok_or("the appended-byte counter must include its value at snapshot open")?;
     assert_eq!(
@@ -1993,7 +2019,7 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
         "the complete generation must exceed the memory available to one node"
     );
     assert_eq!(
-        source.store.log_bytes_since_snapshot(),
+        source.store.snapshot_threshold().since_snapshot(),
         concurrent_log_bytes,
         "entries appended while the generation seals must count toward the next snapshot"
     );
@@ -2895,6 +2921,7 @@ async fn current_record_storage_requires_its_metadata() -> TestResult {
         Database::builder(directory.path()).open()?,
         executor,
         crate::RaftOperationSettings::default(),
+        crate::RaftRetentionSettings::default(),
         crate::LicensingEnvironment::default(),
     )
     .await;
@@ -2911,6 +2938,7 @@ async fn current_consensus_storage_rejects_an_unknown_keyspace() -> TestResult {
         database,
         Executor::default(),
         crate::RaftOperationSettings::default(),
+        crate::RaftRetentionSettings::default(),
         crate::LicensingEnvironment::default(),
     )
     .await;

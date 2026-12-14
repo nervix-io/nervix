@@ -36,6 +36,12 @@ use strum::IntoStaticStr;
 use thiserror::Error;
 
 mod authentication;
+mod branch_ownership;
+pub use branch_ownership::{
+    BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchOwnershipAnswer,
+    BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject, BranchPlaceMode,
+    BranchTableEntryWire, BranchTablePageRequest, BranchTablePublication,
+};
 pub mod backup;
 mod capability_publication;
 pub mod domain_stop;
@@ -61,19 +67,23 @@ mod peer_resolver;
 mod peer_target;
 mod pool;
 mod request;
+mod retry;
 mod runtime_state;
 mod settings;
 #[cfg(all(test, feature = "turmoil"))]
 #[path = "../tests/simulation/runner.rs"]
 mod simulation_runner;
+#[cfg(all(test, feature = "turmoil"))]
+#[path = "../tests/simulation/utc.rs"]
+mod simulation_utc;
 mod wasm_state;
 mod wire;
 
 pub use authentication::TransportClock;
 pub use connection::{
     ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
-    DuplexSender, EncodedMessage, IncomingByteStream, RelayAdmission, RelayCancellationGuard,
-    RelaySendProgress,
+    DuplexSender, EncodedMessage, IncomingByteStream, MemberLink, RelayAdmission,
+    RelayCancellationGuard, RelaySendProgress,
 };
 pub use entropy::TransportEntropy;
 pub use health::{
@@ -121,6 +131,7 @@ pub use request::{
     StreamingResponse,
 };
 use request::{RequestEnvelope, RequestState, ResponseEnvelope};
+pub use retry::{LinkState, PeerRetry, RetryEnd};
 pub use runtime_state::{
     BranchCheckpointCursor, BranchCheckpointListing, BranchCheckpointListingRequest,
     BranchCheckpointListingResponse, BranchCheckpointPage, BranchCheckpointRevision,
@@ -777,6 +788,8 @@ pub enum TransportPositionEnvelope {
 pub struct IngestorRateLimitDescribeEnvelope {
     /// How many times the unit held its source back.
     pub held_total: u64,
+    /// Payloads consumed because an allowance had no room at arrival.
+    pub throttled_total: u64,
     /// How long it held its source back, in milliseconds of the physical clock.
     pub hold_millis_total: u64,
     /// Payloads consumed because they cost more than a clause's burst.
@@ -926,19 +939,33 @@ pub struct EntityDrainStatusEnvelope {
     pub emitter_publishing: Vec<EmitterPublishingDrainStatusEnvelope>,
 }
 
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct EntityDrainStatusRequest {
-    pub coordination: CoordinationIdentity,
-    pub domain: DomainName,
-    pub relays: Vec<RelayName>,
-    pub targets: nervix_models::EntityGateTargets,
-    pub purpose: EntityGatePurpose,
+impl EntityDrainStatusEnvelope {
+    pub fn is_drained(&self) -> bool {
+        self.buffered_relay_batches == 0 && self.node_work_items == 0 && self.outstanding_acks == 0
+    }
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct EntityDrainStatusResponse {
+pub struct EntityDrainRequest {
+    pub coordination: CoordinationIdentity,
+    pub domain: DomainName,
+}
+
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EntityDrainProgress {
+    pub coordination: CoordinationIdentity,
     pub result: Result<EntityDrainStatusEnvelope, RemoteOperationFailure>,
 }
+
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum EntityDrainQuestion {
+    Watch(EntityDrainRequest),
+    Cancel(CoordinationIdentity),
+}
+
+/// Carries independent entity drains to one peer in a single flow-controlled exchange.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EntityDrainExchange;
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EntityGateReleaseRequest {
@@ -1053,16 +1080,14 @@ impl InterconnectRequest for EntityGateRequest {
     }
 }
 
-impl InterconnectRequest for EntityDrainStatusRequest {
-    type Response = EntityDrainStatusResponse;
+impl InterconnectDuplexRequest for EntityDrainExchange {
+    type Item = EntityDrainQuestion;
+    type Response = EntityDrainProgress;
 
-    const NAME: &'static str = "entity_drain_status";
+    const NAME: &'static str = "entity_drain";
     const CLASS: PoolClass = PoolClass::Management;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Liveness;
-
-    fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
-        Some(&self.coordination)
-    }
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Progress;
+    const SETUP_DEADLINE: DuplexSetupDeadline = DuplexSetupDeadline::Liveness;
 }
 
 impl InterconnectRequest for EntityGateReleaseRequest {
@@ -1159,11 +1184,30 @@ pub struct Transport {
     pub(crate) inner: connection::TransportState,
 }
 
+/// Owns the registrations of a transport running on one simulated host.
+#[cfg(feature = "turmoil")]
+#[must_use = "hold the binding for the lifetime of the simulated host"]
+pub struct SimulatedHostBinding(connection::TransportState);
+
+#[cfg(feature = "turmoil")]
+impl Drop for SimulatedHostBinding {
+    fn drop(&mut self) {
+        self.0.release_host_registrations();
+    }
+}
+
 #[derive(Debug, Error)]
 #[error("this process exhausted its coordination identity sequence")]
 pub struct CoordinationIdentityAllocationError;
 
 impl Transport {
+    /// Give a simulated host's future ownership of its transport registrations. When Turmoil
+    /// drops the host, release callbacks that hold its services and those services' store handles.
+    #[cfg(feature = "turmoil")]
+    pub fn bind_to_simulated_host(&self) -> SimulatedHostBinding {
+        SimulatedHostBinding(self.inner.clone())
+    }
+
     /// Arm one test transport to reset its next nonempty relay body after the receiver grants it.
     #[cfg(feature = "testing")]
     #[cfg_attr(
@@ -1210,6 +1254,19 @@ impl Transport {
             ._relay_body_faults
             .cancellations
             .load(nervix_primitives::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Arm one test transport to close the connection the next request `M` to `node` leases,
+    /// before the request is sent, as a link that breaks while the request is on its way.
+    /// `broken` is cancelled once that connection has closed.
+    #[cfg(feature = "testing")]
+    pub fn break_link_on_next_request_for_test<M: InterconnectRequest>(
+        &self,
+        node: ClusterNodeName,
+        broken: nervix_primitives::sync::CancellationToken,
+    ) {
+        self.inner
+            .break_link_on_next_request_for_test(node, M::NAME, broken);
     }
 
     /// Listen on `listen_addr` as `identity`. Peers' advertised endpoints are resolved through
@@ -1402,6 +1459,12 @@ impl Transport {
     /// Reports whether every outbound pool except bulk is ready for node traffic.
     pub fn is_connected_to(&self, node_id: &ClusterNodeName) -> bool {
         self.inner.is_connected_to(node_id)
+    }
+
+    /// Register before sending a request. Connection changes during the attempt already count
+    /// if the request fails and its caller has to wait for a usable link again.
+    pub fn connection_changes(&self) -> impl Future<Output = ()> + '_ {
+        self.inner.connection_changes()
     }
 
     pub async fn active_outbound_connections(&self) -> usize {
@@ -1738,10 +1801,58 @@ pub enum TlsPemFailureKind {
     Unclassified,
 }
 
+/// The side of a TLS session a node certificate serves. Every interconnect connection
+/// authenticates both of its ends, so a node certificate must serve both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
+pub enum TlsRole {
+    #[strum(serialize = "client")]
+    Client,
+    #[strum(serialize = "server")]
+    Server,
+}
+
+/// Why a node certificate's path to its trust anchors does not verify, by category and never with
+/// the certificates' contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum CertificatePathFailure {
+    #[error(
+        "no trust anchor in the cluster CA certificate file issued it or an intermediate that \
+         follows it in the node certificate file"
+    )]
+    UnknownIssuer,
+    #[error("a certificate on its path has expired")]
+    Expired,
+    #[error("a certificate on its path is not valid yet")]
+    NotValidYet,
+    #[error("its extended key usage does not permit this role")]
+    InvalidPurpose,
+    #[error(
+        "a signature on its path does not verify, as when the cluster CA certificate file holds \
+         another key under its issuer's name"
+    )]
+    BadSignature,
+    #[error(
+        "a certificate on its path uses a signature algorithm the interconnect does not permit"
+    )]
+    UnsupportedSignatureAlgorithm,
+    #[error("a certificate on its path is malformed or breaks its constraints")]
+    Invalid,
+}
+
 #[derive(Debug, Error)]
 pub enum TlsConfigError {
     #[error("interconnect TLS algorithm policy is invalid")]
     AlgorithmPolicy,
+    #[error("every certificate in {file} must use ML-DSA-65 for its key and signature")]
+    FipsCertificateAlgorithm { file: TlsPemFileKind },
+    #[error(
+        "the node certificate cannot authenticate this node as a TLS {role} to peers that trust \
+         the cluster CA certificate file: {failure}"
+    )]
+    LocalCertificatePath {
+        role: TlsRole,
+        failure: CertificatePathFailure,
+    },
     #[error("io error: {0}")]
     Io(#[from] io::Error),
     #[error("tls error: {0}")]

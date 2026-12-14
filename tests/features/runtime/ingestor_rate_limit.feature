@@ -5,12 +5,421 @@ Feature: Ingestor rate limits
   holds at most its BURST and refills at its count per period, starting full when the ingestor's
   execution starts. An ingestor whose entity and mode can hold its source back stops taking
   payloads while an allowance is spent and loses none of them; an on-demand source is asked for no
-  more than the allowance admits now. A payload whose cost exceeds a clause's BURST, or whose
-  measure fails, is consumed as a rejection with operation rate_limit through ON GENERAL ERROR.
+  more than the allowance admits now. An ingestor whose source cannot wait consumes a payload that
+  cannot be admitted now as a THROTTLED error. A payload whose cost exceeds a clause's BURST, or
+  whose measure fails, is consumed as a rejection with operation rate_limit, offered to the
+  ingestor's own error arms.
 
   Every timing check records an instant before the ingestor could admit its first payload and
   requires the n-th arrival no sooner than the allowance permits after it, which a loaded host can
   only make later.
+
+  Scenario Outline: A NATS subject consumes excess payloads through its own THROTTLED arm
+    Given NATS is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (seq I64);
+      CREATE SCHEMA throttled_event (class STRING, operation STRING, clause U32 OPTIONAL, subject STRING OPTIONAL,
+        tenant STRING OPTIONAL, wait_is_bounded BOOL OPTIONAL, body BYTES OPTIONAL);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY throttled SCHEMA throttled_event UNPARAMETRIZED;
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
+      CREATE NATS SUBJECT INGESTOR limited
+        FROM nats_main SUBJECT 'rate_throttled_{{test_id}}' QUEUE GROUP 'rate_throttled_{{test_id}}'
+        INSTANCES 1 MODE NO ACK
+        RATE LIMIT 1 PER 1h BURST 1
+        ON QUIESCE DROP DECODE USING event_codec
+        ON THROTTLED ERROR WHERE error.retry_after > 10s SEND TO throttled
+          SET class = error.class, operation = error.operation, clause = error.operation_index,
+              subject = metadata.subject, tenant = read_header('tenant'),
+              wait_is_bounded = error.retry_after <= 1h,
+              body = leak_sensitive(error.payload)
+        ON THROTTLED ERROR DROP
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION admitted TO events;
+      CREATE SUBSCRIPTION rejected TO throttled;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "limited" on the leader node contains
+      """
+      ready: true
+      """
+    And within "30s" DESCRIBE INGESTOR "limited" on the leader node contains
+      """
+      rate limit: 1 PER 1h BURST 1 (throttles excess payloads)
+      """
+    When One NATS message is published to subject "rate_throttled_{{test_id}}"
+      """
+      {"seq":1}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "seq":1
+      """
+    When NATS message with headers "tenant=gold" is published to subject "rate_throttled_{{test_id}}"
+      """
+      {"seq":2}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "class":"throttled" | "operation":"rate_limit" | "clause":1 | "subject":"rate_throttled_{{test_id}}" | "tenant":"gold" | "wait_is_bounded":true | "body":"Cnsic2VxIjoyfQo="
+      """
+    And within "30s" DESCRIBE INGESTOR "limited" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_throttled_total: 1
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario: A NATS throttle arm cannot expose payload bytes without an explicit leak
+    Given NATS is running
+    And a 1 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (seq I64);
+      CREATE SCHEMA exposed (body BYTES OPTIONAL);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY exposed SCHEMA exposed UNPARAMETRIZED;
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
+      """
+    When these Plexus commands fail with "ingestor 'limited' in domain '{{domain}}' has an invalid SEND TO 'exposed' in error arm 1"
+      """
+      CREATE NATS SUBJECT INGESTOR limited
+        FROM nats_main SUBJECT 'rate_sensitive_{{test_id}}' QUEUE GROUP 'rate_sensitive_{{test_id}}'
+        INSTANCES 1 MODE NO ACK
+        RATE LIMIT 1 PER 1h BURST 1
+        ON QUIESCE DROP DECODE USING event_codec
+        ON THROTTLED ERROR SEND TO exposed SET body = error.payload
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      """
+    And these Plexus commands fail with "error arm 1 reads input"
+      """
+      CREATE NATS SUBJECT INGESTOR limited
+        FROM nats_main SUBJECT 'rate_sensitive_{{test_id}}' QUEUE GROUP 'rate_sensitive_{{test_id}}'
+        INSTANCES 1 MODE NO ACK
+        RATE LIMIT 1 PER 1h BURST 1
+        ON QUIESCE DROP DECODE USING event_codec
+        ON THROTTLED ERROR WHERE input.seq = 1
+          SEND TO exposed SET body = leak_sensitive(error.payload)
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      """
+
+  Scenario Outline: A NATS subject flood admits only its burst and counts every dropped payload
+    Given NATS is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
+      CREATE NATS SUBJECT INGESTOR limited
+        FROM nats_main SUBJECT 'rate_flood_{{test_id}}' QUEUE GROUP 'rate_flood_{{test_id}}'
+        INSTANCES 1 MODE NO ACK
+        RATE LIMIT 1 PER 1h BURST 1
+        ON QUIESCE DROP DECODE USING event_codec
+        ON THROTTLED ERROR DROP
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION admitted TO events;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "limited" on the leader node contains
+      """
+      ready: true
+      """
+    When 20 sequential NATS messages are published to subject "rate_flood_{{test_id}}"
+      """
+      {"seq":{{sequence}}}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "seq":1
+      """
+    And within "30s" DESCRIBE INGESTOR "limited" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_throttled_total: 19
+      """
+    And cluster observability metric "nervix_message_errors_total" with labels eventually totals 19 across the nodes that count it
+      """
+      domain="{{domain}}"
+      node_kind="ingestor"
+      node="limited"
+      class="throttled"
+      operation="rate_limit"
+      """
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A NATS subject reports an over-burst payload as LIMIT with its bytes
+    Given NATS is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (seq I64);
+      CREATE SCHEMA exceeded_event (class STRING, body BYTES OPTIONAL);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY exceeded SCHEMA exceeded_event UNPARAMETRIZED;
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
+      CREATE NATS SUBJECT INGESTOR limited
+        FROM nats_main SUBJECT 'rate_overburst_{{test_id}}' QUEUE GROUP 'rate_overburst_{{test_id}}'
+        INSTANCES 1 MODE NO ACK
+        RATE LIMIT 1 OF payload.bytes PER 1h BURST 32
+        ON QUIESCE DROP DECODE USING event_codec
+        ON LIMIT ERROR SEND TO exceeded SET class = error.class, body = leak_sensitive(error.payload)
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION admitted TO events;
+      CREATE SUBSCRIPTION rejected TO exceeded;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "limited" on the leader node contains
+      """
+      ready: true
+      """
+    When One NATS message is published to subject "rate_overburst_{{test_id}}"
+      """
+      {"seq":1}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "seq":1
+      """
+    When One NATS message is published to subject "rate_overburst_{{test_id}}"
+      """
+      {"seq":2,"padding":"abcdefghijklmnopqrstuvwxyz"}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "class":"limit" | "body":"Cnsic2VxIjoyLCJwYWRkaW5nIjoiYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXoifQo="
+      """
+    And within "30s" DESCRIBE INGESTOR "limited" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_rejected_total: 1
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A buffered NATS payload is replayed without a second rate-limit charge
+    Given NATS is running
+    And a <cluster_size> node nervix cluster is started
+    And ZeroMQ emission endpoint "{{zeromq_emit_addr}}" is observed
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON SCHEMA event_wire_next MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
+      CREATE NATS SUBJECT INGESTOR limited
+        FROM nats_main SUBJECT 'rate_buffered_{{test_id}}' QUEUE GROUP 'rate_buffered_{{test_id}}'
+        INSTANCES 1 MODE NO ACK RATE LIMIT 1 PER 1h BURST 1
+        ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST DECODE USING event_codec
+        ON THROTTLED ERROR DROP
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE NATS SUBJECT INGESTOR trigger
+        FROM nats_main SUBJECT 'rate_trigger_{{test_id}}' QUEUE GROUP 'rate_trigger_{{test_id}}'
+        INSTANCES 1 MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE ZEROMQ CLIENT sink CONFIG {
+        'addr' = '{{zeromq_emit_addr}}', 'bind' = 'false', 'max_message_size' = '16777216'
+      };
+      CREATE ZEROMQ PUSH EMITTER output FROM events
+        TO sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    When emitter "output" enters stall mode
+    And One NATS message is published to subject "rate_trigger_{{test_id}}"
+      """
+      {"seq":0}
+      """
+    And these Plexus commands begin executing in the background
+      """
+      BEGIN;
+      DROP CODEC event_codec;
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire_next TO SCHEMA event;
+      COMMIT;
+      """
+    Then node "node-1" eventually reports status containing "{{domain}} status=Paused"
+    When One NATS message is published to subject "rate_buffered_{{test_id}}"
+      """
+      {"seq":1}
+      """
+    And emitter "output" leaves stall mode
+    Then the background Plexus execution succeeds
+    And the observed broker receives a payload
+      """
+      "seq":0
+      """
+    And the observed broker receives a payload
+      """
+      "seq":1
+      """
+    And within "30s" DESCRIBE INGESTOR "limited" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_throttled_total: 0
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # RabbitMQ sends a NO ACK consumer every message the moment it is queued, but the driver stops
+  # reading the connection once it holds the client's no_ack_buffer_messages, so a held payload
+  # holds the broker back and NO ACK takes a RATE LIMIT like the acknowledged modes.
+  Scenario Outline: A RabbitMQ NO ACK ingestor admits its payloads no faster than its allowance and loses none
+    Given RabbitMQ is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And RabbitMQ queue "rate_no_ack_{{test_id}}" exists
+    When RabbitMQ messages are published to queue "rate_no_ack_{{test_id}}"
+      """
+      [{"seq":1},{"seq":2},{"seq":3}]
+      """
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' };
+      CREATE RABBITMQ QUEUE INGESTOR no_ack_limited
+        FROM rabbit_main QUEUE 'rate_no_ack_{{test_id}}' MODE NO ACK
+        RATE LIMIT 1 PER 5s BURST 1
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      """
+    And the rate limit start is recorded
+    And these Plexus commands are executed
+      """
+      START;
+      """
+    # The first payload spends the burst, and each next one waits five seconds for it to refill.
+    Then within "90s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":1
+      "seq":2
+      "seq":3
+      """
+    And arrival 2 came no sooner than "5s" after the recorded rate limit start
+    And arrival 3 came no sooner than "10s" after the recorded rate limit start
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR no_ack_limited;
+      """
+    Then the last command output contains
+      """
+      rate limit: 1 PER 5s BURST 1 (holds source)
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: An MQTT topic in NO ACK consumes an unhandled throttled payload
+    Given MQTT is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE MQTT CLIENT mqtt_main CONFIG {
+        'addr' = '{{mqtt_addr}}', 'client_id' = 'rate-throttle-{{test_id}}'
+      };
+      CREATE MQTT TOPIC INGESTOR limited
+        FROM mqtt_main TOPIC 'rate_mqtt_throttle_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
+        RATE LIMIT 1 PER 5s BURST 1
+        ON QUIESCE DROP DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION admitted TO events;
+      START;
+      """
+    When MQTT message is published to topic "rate_mqtt_throttle_{{test_id}}"
+      """
+      {"seq":1}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "seq":1
+      """
+    When MQTT message is published to topic "rate_mqtt_throttle_{{test_id}}"
+      """
+      {"seq":2}
+      """
+    Then within "30s" DESCRIBE INGESTOR "limited" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_throttled_total: 1
+      """
+    And within "30s" the active session observes a server error containing
+      """
+      rate limit rejection
+      """
+    And cluster observability metric "nervix_message_errors_total" with labels eventually totals 1 across the nodes that count it
+      """
+      domain="{{domain}}"
+      node_kind="ingestor"
+      node="limited"
+      class="throttled"
+      operation="rate_limit"
+      """
+    And the relay subscription does not receive a payload within "6s"
+    When MQTT message is published to topic "rate_mqtt_throttle_{{test_id}}"
+      """
+      {"seq":3}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "seq":3
+      """
+    When these Plexus commands are executed
+      """
+      ALTER MQTT TOPIC INGESTOR limited DROP RATE LIMIT;
+      """
+    And MQTT message is published to topic "rate_mqtt_throttle_{{test_id}}"
+      """
+      {"seq":4}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "seq":4
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
 
   Scenario Outline: A Kafka <mode_name> ingestor admits its payloads no faster than its allowance and loses none
     Given Kafka is running
@@ -43,8 +452,7 @@ Feature: Ingestor rate limits
         MODE <mode>
         RATE LIMIT 2 PER 1s BURST 2
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       """
     And the rate limit start is recorded
@@ -70,7 +478,7 @@ Feature: Ingestor rate limits
       """
     Then the last command output contains
       """
-      rate limit: 2 PER 1s BURST 2
+      rate limit: 2 PER 1s BURST 2 (holds source)
       """
     And the last command output owner is saved as placeholder "ingestor_owner"
     And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_held_total" with labels eventually reaches at least 1
@@ -113,8 +521,7 @@ Feature: Ingestor rate limits
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         RATE LIMIT <allowance>
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
       """
@@ -172,8 +579,7 @@ Feature: Ingestor rate limits
         MODE NO ACK
         RATE LIMIT 2 PER 15s BURST 1
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
       """
@@ -229,8 +635,7 @@ Feature: Ingestor rate limits
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         RATE LIMIT 1 PER 30s BURST 1
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
       """
@@ -294,8 +699,7 @@ Feature: Ingestor rate limits
         RATE LIMIT 4 PER 1s BURST 1
         RATE LIMIT 60 PER 1m BURST 3
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       """
     And the rate limit start is recorded
@@ -360,7 +764,7 @@ Feature: Ingestor rate limits
         MODE ACK SEQUENTIAL ACK TIMEOUT 3s RETRY POLICY BACKOFF 200ms MAX 1s
         RATE LIMIT 9 OF payload.bytes PER 5s BURST 9
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL SET bytes = payload.bytes UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL SET bytes = payload.bytes UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       """
     And the rate limit start is recorded
@@ -440,8 +844,7 @@ Feature: Ingestor rate limits
         MODE ACK PARALLEL MAX 10 BATCH TIMEOUT 100ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         RATE LIMIT 2 PER 1h BURST 2
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
       """
@@ -488,8 +891,7 @@ Feature: Ingestor rate limits
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         RATE LIMIT 2 OF payload.rows PER 1s BURST 4
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
       """
@@ -552,8 +954,7 @@ Feature: Ingestor rate limits
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         RATE LIMIT 2 OF payload.rows PER 1s BURST 2
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
       """
@@ -607,8 +1008,7 @@ Feature: Ingestor rate limits
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         RATE LIMIT 1KiB OF payload.bytes PER 1s BURST 16
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       """
     And these Kafka messages are rapidly published to topic "rate_oversized_{{test_id}}"
@@ -628,7 +1028,7 @@ Feature: Ingestor rate limits
       """
     And within "30s" the active session observes a server error containing
       """
-      ingestor 'oversized_in' general error in domain '{{domain}}': rate limit rejection
+      ingestor 'oversized_in' message error in domain '{{domain}}': rate limit rejection
       """
     And the last server error contains
       """
@@ -667,8 +1067,7 @@ Feature: Ingestor rate limits
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         RATE LIMIT 1KiB OF payload.bytes - (10 AS U64) PER 1s BURST 1KiB
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       """
     And these Kafka messages are rapidly published to topic "rate_measure_{{test_id}}"
@@ -688,7 +1087,7 @@ Feature: Ingestor rate limits
       """
     And within "30s" the active session observes a server error containing
       """
-      ingestor 'measured_in' general error in domain '{{domain}}': rate limit rejection
+      ingestor 'measured_in' message error in domain '{{domain}}': rate limit rejection
       """
     And the last server error contains
       """
@@ -725,8 +1124,7 @@ Feature: Ingestor rate limits
         OFFSET BY CONSUMER GROUP 'rate_altered_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
       """
@@ -819,7 +1217,7 @@ Feature: Ingestor rate limits
       | 1            |
       | 3            |
 
-  Scenario Outline: An entity or mode that cannot hold its source back refuses RATE LIMIT where it is written
+  Scenario Outline: An endpoint or paced ingestor refuses RATE LIMIT where it is written
     Given a 1 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -833,9 +1231,9 @@ Feature: Ingestor rate limits
       CREATE WEBSOCKETS ENDPOINT ws_ingress ON edge PATH '/stream';
       CREATE HTTP CLIENT http_main CONFIG { 'endpoint' = 'http://127.0.0.1:9', 'timeout_ms' = 5000 };
       CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = 'amqp://127.0.0.1:5672' };
-      CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = 'redis://127.0.0.1:6379', 'subscription_buffer_messages' = '1024', 'idle_timeout_ms' = '30000' };
+      CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = 'redis://127.0.0.1:6379', 'max_message_size' = '1048576', 'idle_timeout_ms' = '30000' };
       CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1883' };
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222' };
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576 };
       CREATE PROMETHEUS CLIENT prom_main CONFIG { 'addr' = 'http://127.0.0.1:9090', 'timeout_ms' = 5000 };
       CREATE WEBSOCKETS CLIENT ws_main CONFIG { 'endpoint' = 'ws://127.0.0.1:9/stream' };
       """
@@ -843,23 +1241,18 @@ Feature: Ingestor rate limits
       """
       CREATE <entity> INGESTOR refused FROM <body> RATE LIMIT 10 PER 1s BURST 10 ON QUIESCE <quiesce>
         DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
 
     Examples:
-      | entity                | body                                                                       | quiesce                                | refusal                                                                                                  |
-      | NATS SUBJECT          | nats_main SUBJECT 'orders.*' QUEUE GROUP 'readers' INSTANCES 1 MODE NO ACK | DROP                                   | NATS SUBJECT ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT          |
-      | REDIS PUBSUB          | redis_main CHANNEL 'orders' MODE NO ACK                                    | DROP                                   | REDIS PUBSUB ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT          |
-      | WEBSOCKETS CONNECTION | ws_main MODE NO ACK                                                        | DROP                                   | WEBSOCKETS CONNECTION ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT |
-      | HTTP ENDPOINT         | http_ingress MODE NO ACK                                                   | BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE | HTTP ENDPOINT ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT         |
-      | HTTP ENDPOINT         | http_ingress MODE ACK MAX 8 ACK TIMEOUT 5s                                 | REJECT RETRY AFTER 5s                  | HTTP ENDPOINT ingestors in MODE ACK cannot hold their source back, so they take no RATE LIMIT            |
-      | WEBSOCKETS ENDPOINT   | ws_ingress MODE NO ACK                                                     | REJECT RETRY AFTER 5s                  | WEBSOCKETS ENDPOINT ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT   |
-      | RABBITMQ QUEUE        | rabbit_main QUEUE 'orders' MODE NO ACK                                     | SUSPEND                                | RABBITMQ QUEUE ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT        |
-      | MQTT TOPIC            | mqtt_main TOPIC 'devices/+/orders' SESSION PERSISTENT QOS 1 MODE NO ACK    | DROP                                   | MQTT TOPIC ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT            |
-      | HTTP REQUEST          | http_main METHOD 'GET' EVERY 1s MODE NO ACK                                | SUSPEND                                | HTTP REQUEST ingestors read on their EVERY cadence, so they take no RATE LIMIT                           |
-      | PROMETHEUS QUERY      | prom_main QUERY 'up' EVERY 15s MODE NO ACK                                 | SUSPEND                                | PROMETHEUS QUERY ingestors read on their EVERY cadence, so they take no RATE LIMIT                       |
+      | entity              | body                                        | quiesce                                | refusal                                                                                                |
+      | HTTP ENDPOINT       | http_ingress MODE NO ACK                    | BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE | HTTP ENDPOINT ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT       |
+      | HTTP ENDPOINT       | http_ingress MODE ACK MAX 8 ACK TIMEOUT 5s  | REJECT RETRY AFTER 5s                  | HTTP ENDPOINT ingestors in MODE ACK cannot hold their source back, so they take no RATE LIMIT          |
+      | WEBSOCKETS ENDPOINT | ws_ingress MODE NO ACK                      | REJECT RETRY AFTER 5s                  | WEBSOCKETS ENDPOINT ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT |
+      | HTTP REQUEST        | http_main METHOD 'GET' EVERY 1s MODE NO ACK | SUSPEND                                | HTTP REQUEST ingestors read on their EVERY cadence, so they take no RATE LIMIT                         |
+      | PROMETHEUS QUERY    | prom_main QUERY 'up' EVERY 15s MODE NO ACK  | SUSPEND                                | PROMETHEUS QUERY ingestors read on their EVERY cadence, so they take no RATE LIMIT                     |
 
-  Scenario: An alteration that leaves a RATE LIMIT under a mode that cannot hold its source back is refused
+  Scenario: An alteration keeps a RATE LIMIT when RabbitMQ switches to MODE NO ACK
     Given a 1 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -873,13 +1266,18 @@ Feature: Ingestor rate limits
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 200ms MAX 1s
         RATE LIMIT 10 PER 1s BURST 10
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
-    When these Plexus commands fail with "RABBITMQ QUEUE ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT"
+    When these Plexus commands are executed
       """
       ALTER RABBITMQ QUEUE INGESTOR held_queue SET MODE NO ACK;
+      SHOW CREATE INGESTOR held_queue;
       """
-    And these Plexus commands are executed
+    Then the last command output contains
+      """
+      RATE LIMIT 10 PER 1s BURST 10
+      """
+    When these Plexus commands are executed
       """
       ALTER RABBITMQ QUEUE INGESTOR held_queue DROP RATE LIMIT, SET MODE NO ACK;
       SHOW CREATE INGESTOR held_queue;

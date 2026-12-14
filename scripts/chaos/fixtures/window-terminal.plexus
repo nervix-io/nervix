@@ -64,8 +64,7 @@ CREATE KAFKA TOPIC INGESTOR terminal_ack
   TO terminal_input
     INHERIT ALL
     PARAMETRIZED BY by_terminal_key SET branch_name = message.branch_name
-    FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE KAFKA TOPIC INGESTOR terminal_no_ack
   FROM terminal_source TOPIC 'chaos_terminal_no_ack_input' OFFSET BY CONSUMER GROUP 'chaos_terminal_no_ack' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND
@@ -73,8 +72,7 @@ CREATE KAFKA TOPIC INGESTOR terminal_no_ack
   TO terminal_input
     INHERIT ALL
     PARAMETRIZED BY by_terminal_key SET branch_name = message.branch_name
-    FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE WINDOW PROCESSOR terminal_window
   FROM terminal_input
@@ -106,7 +104,6 @@ CREATE KAFKA TOPIC EMITTER terminal_totals_out
     MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
     ENCODE USING terminal_total_json
   INHERIT ALL
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 
 COMMIT;

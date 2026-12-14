@@ -7,7 +7,7 @@
 //!   through, and the emitter's failure semantics.
 //! - **Depends on.** The emitter's execution and emitter start plans and compiled programs, the relay interaction that
 //!   delivers its input, its buffer, retry schedule and publishing, and the node's metrics, events,
-//!   error arms and general error policy.
+//!   error arms and batch failure reports.
 //! - **Must not know.** Which emitter crate the emitter publishes through, how its records are
 //!   encoded or mapped, or how the registry validated it.
 
@@ -79,7 +79,6 @@ pub(in crate::runtime) struct EmitterConnectorContext {
     pub(super) emitter: EmitterName,
     /// The unit of the emitter this task runs: its `Single` unit, or one of its instances.
     pub(super) unit: Unit,
-    pub(super) general_error_policy: GeneralErrorPolicy,
     pub(super) udfs: Option<UdfExecutor>,
     /// The bound clock that resolves this emitter's explicit `FLUSH EACH` and `COMMIT EACH`
     /// cadences. Publish attempts, retry backoff, acknowledgement keepalive and stop deadlines
@@ -93,6 +92,8 @@ pub(in crate::runtime) struct EmitterConnectorContext {
     /// connector. The task holds the guard that cancels it; every clone of this context only
     /// observes it.
     pub(super) task_end: CancellationToken,
+    /// A terminal client failure ends transport work at its owning task.
+    pub(super) client_stop: nervix_connector::ClientReceiveStop,
     /// What the host does with the records a transfer that broke had already written, as the
     /// emitter's `ON LOST IN FLIGHT` declares it; absent where no transfer can break partway.
     pub(super) lost_in_flight: Option<nervix_models::LostInFlightAction>,
@@ -127,7 +128,6 @@ struct EmitterBatchContext<'a> {
     interactions: &'a EmitterInteractionMetrics,
     /// Whether handling an error with the emitter's arms can read the row it names.
     error_arms_read_rows: bool,
-    general_error_policy: &'a GeneralErrorPolicy,
     source_filters: &'a HashMap<RelayName, CompiledProgramWithMaterializedInterest>,
     filter_map: Option<&'a CompiledEmitterFilterMapProgram>,
     ordering_group: Option<&'a CompiledOrderingGroup>,
@@ -736,6 +736,8 @@ enum EmitterEnding {
     InteractionStopped,
     /// Terminal teardown ended the loop wherever it was, possibly in the middle of a publish.
     Teardown,
+    /// A receive-limit violation ended the transport while the entity was running.
+    ClientStopped,
     /// The drop that destroys the emitter ended the loop wherever it was, possibly in the middle
     /// of a publish: everything the emitter holds is released as done and nothing is finished.
     Discard,
@@ -1160,7 +1162,6 @@ impl EmitterTask {
         let (flush_policy, mut flush_policy_updates) = watch::channel(emitter.flush_policy.clone());
         let error_arms_read_rows = emitter.error_arms_read_rows;
         let without_body = emitter.without_body;
-        let task_general_error_policy = emitter.general_error_policy.clone();
         let task_materialized_state = emitter.materialized_state.clone();
         let retention = EmitterBranchRetention::new(
             &emitter.inputs,
@@ -1197,6 +1198,8 @@ impl EmitterTask {
         let (stop_signal, mut stop_rx) = watch::channel(None);
         let (discard, task_discard) = super::emitter_supervision::emitter_discard_channel();
         let task_stop_signal = stop_signal.clone();
+        let client_stop = nervix_connector::ClientReceiveStop::default();
+        let task_client_stop = client_stop.clone();
 
         let task = nervix_primitives::task::spawn(async move {
             // The installation that started this emitter publishes its domain's routing once the
@@ -1301,6 +1304,7 @@ impl EmitterTask {
             let _task_end = task_end.clone().drop_guard();
             let context = EmitterConnectorContext {
                 task_end,
+                client_stop: task_client_stop,
                 readiness: runtime.register_emitter_readiness(&emitter_key),
                 routing: shared_routing,
                 metrics_dirty: runtime.unit_branch_metrics_mark(
@@ -1314,7 +1318,6 @@ impl EmitterTask {
                 domain: task_domain.clone(),
                 emitter: task_emitter.clone(),
                 unit,
-                general_error_policy: task_general_error_policy.clone(),
                 udfs,
                 clock: domain_clock.clone(),
                 remote_ack_timing: runtime.remote_ack_timing().clone(),
@@ -1364,7 +1367,6 @@ impl EmitterTask {
                 output_metrics: &task_output_metrics,
                 interactions: &context.interactions,
                 error_arms_read_rows,
-                general_error_policy: &task_general_error_policy,
                 source_filters: &programs.source_filters,
                 filter_map: programs.filter_map.as_ref(),
                 ordering_group: programs.ordering_group.as_ref(),
@@ -1402,6 +1404,7 @@ impl EmitterTask {
             drop(work_cancel_forwarder);
         });
         Ok(ScheduledEmitterTask {
+            client_stop,
             commands,
             flush_policy,
             stop_signal,
@@ -1427,8 +1430,14 @@ impl EmitterTaskLoop<'_> {
         discard: super::emitter_supervision::EmitterDiscardSignal,
         mut flush_policy_updates: watch::Receiver<FlushPolicy>,
     ) {
+        let client_stop = self.context.client_stop.clone();
         let ending = nervix_primitives::select! {
             biased;
+            failure = client_stop.wait() => {
+                nervix_connector::EmitterReadiness::mark_unready(self.context);
+                nervix_connector::EmitterEventReporter::report_error(self.context, failure.to_string());
+                EmitterEnding::ClientStopped
+            }
             _ = super::emitter_publishing::wait_for_emitter_work_cancel(terminal_shutdown_rx) => {
                 EmitterEnding::Teardown
             }
@@ -1438,6 +1447,7 @@ impl EmitterTaskLoop<'_> {
         drop(flush_policy_updates);
         match ending {
             EmitterEnding::Stop => {}
+            EmitterEnding::ClientStopped => self.state.connector.record_unfinished_ending(),
             EmitterEnding::Discard => {
                 let released = self.release_held_work_as_done();
                 discard.answer(released);
@@ -1537,10 +1547,14 @@ impl EmitterTaskLoop<'_> {
                 Err(failure) if failure.error.current_context().is_wake_timing() => {
                     self.context.record_failure(format!("{:#}", failure.error));
                     let acks = self.state.connector.pending_acks(&self.state.buffer);
-                    RuntimeReconnectBackoff::wait_ack_alive_interval(
-                        &self.context.remote_ack_timing,
-                        &mut *self.shutdown_rx,
-                        &acks,
+                    nervix_primitives::expect_lint!(
+                        nervix::undeclared_timer,
+                        "Rechecks whether the emitter can read the domain clock at the next acknowledgement beat. https://app.clickup.com/t/86bd9gn3y",
+                        RuntimeReconnectBackoff::wait_ack_alive_interval(
+                            &self.context.remote_ack_timing,
+                            &mut *self.shutdown_rx,
+                            &acks,
+                        )
                     )
                     .await;
                     continue;
@@ -1554,7 +1568,6 @@ impl EmitterTaskLoop<'_> {
                             &self.context.domain,
                             ModelKind::Emitter,
                             &self.context.emitter,
-                            &self.context.general_error_policy,
                             [&failure.acks],
                             &failure.error,
                         );
@@ -2180,7 +2193,7 @@ impl EmitterBatchContext<'_> {
 
     /// Fails what the emitter gave up: every unresolved row of a given-up batch with an
     /// `unavailable` message error naming the latest failure, and the rows a connector staged for a
-    /// commit it gave up through the node's general error policy, since the host no longer holds
+    /// commit it gave up as a batch failure, since the host no longer holds
     /// those rows and the failure names none of them.
     async fn fail_given_up(&self, given_up: GivenUpWork) {
         let GivenUpWork {
@@ -2207,10 +2220,9 @@ impl EmitterBatchContext<'_> {
         }
         if !staged.is_empty() {
             let error = Report::new(EmitterRuntimeError::CommitGivenUp).attach_printable(message);
-            self.runtime.handle_general_error_for_staged_acks(
+            self.runtime.handle_batch_failure_for_staged_acks(
                 self.domain,
                 &NodeRef::new(ModelKind::Emitter, self.emitter),
-                self.general_error_policy,
                 &staged,
                 MessageErrorClass::UNAVAILABLE,
                 &error,
@@ -2218,9 +2230,11 @@ impl EmitterBatchContext<'_> {
         }
     }
 
-    /// Sends every row of `batch` an earlier attempt left unresolved to the emitter's message-error
-    /// policy, each with the class and operation of `failure`, `reason` as its message and
-    /// `external_code` as the outside system's code.
+    /// Sends every row of `batch` an earlier attempt left unresolved to the emitter's error arms,
+    /// each with the class and operation of `failure`, `reason` as its message and `external_code`
+    /// as the outside system's code. A batch that can no longer name those rows fails as a whole,
+    /// refusing only the acknowledgements it still owes: a row an earlier attempt resolved keeps
+    /// its answer.
     async fn fail_unresolved_rows(
         &self,
         batch: EmitterPublishBatch,
@@ -2239,8 +2253,8 @@ impl EmitterBatchContext<'_> {
         let inputs = match batch.unresolved_row_inputs() {
             Ok(inputs) => inputs,
             Err(error) => {
-                self.report_general_error(
-                    batch.relay_batch().acks.iter(),
+                self.report_batch_failure(
+                    batch.owed_acks(),
                     MessageErrorClass::INTERNAL,
                     &error.change_context(EmitterRuntimeError::SplitFailedBatch {
                         publish_failure: reason,
@@ -2249,12 +2263,11 @@ impl EmitterBatchContext<'_> {
                 return;
             }
         };
-        let messages = match batch.into_relay_batch().try_into_messages() {
+        let messages = match batch.into_failed_messages() {
             Ok(messages) => messages,
-            Err(error) => {
-                let failure = *error;
-                self.report_general_error(
-                    failure.preserved.acks.iter(),
+            Err(failure) => {
+                self.report_batch_failure(
+                    failure.owed.iter(),
                     MessageErrorClass::INTERNAL,
                     &failure
                         .error
@@ -2291,7 +2304,7 @@ impl EmitterBatchContext<'_> {
                     domain: self.domain,
                     node_kind: ModelKind::Emitter,
                     node: self.node,
-                    arms: Some(ErrorArmsSite::Emitter),
+                    arms: Some(ErrorArmsSite::Node),
                     message: RelayMessage { record, ..message },
                     error,
                     partial_output,
@@ -2304,18 +2317,17 @@ impl EmitterBatchContext<'_> {
         }
     }
 
-    /// Report a failure that no single message owns, so the node-wide general error policy
-    /// decides what happens to the acknowledgments the failed work was holding.
-    fn report_general_error<'a, C: error_stack::Context>(
+    /// Report a failure that no single message owns, and refuse the acknowledgments the failed
+    /// work was holding with it.
+    fn report_batch_failure<'a, C: error_stack::Context>(
         &self,
         acks: impl IntoIterator<Item = &'a AckSet>,
         class: MessageErrorClass,
         error: &Report<C>,
     ) {
-        self.runtime.handle_general_error_for_acks(
+        self.runtime.handle_batch_failure_for_acks(
             self.domain,
             &NodeRef::new(ModelKind::Emitter, self.emitter),
-            self.general_error_policy,
             acks,
             class,
             error,
@@ -2329,7 +2341,7 @@ impl EmitterBatchContext<'_> {
                 Some(&self.error_routing.load()),
                 self.domain,
                 NodeRef::new(ModelKind::Emitter, self.emitter),
-                Some(ErrorArmsSite::Emitter),
+                Some(ErrorArmsSite::Node),
                 errors,
             )
             .await;
@@ -2371,7 +2383,6 @@ impl EmitterBatchContext<'_> {
                     self.domain,
                     ModelKind::Emitter,
                     self.emitter,
-                    self.general_error_policy,
                     dependency_error_acks.iter(),
                     &error,
                 );
@@ -2438,7 +2449,7 @@ impl EmitterBatchContext<'_> {
                 match evaluated {
                     Ok(groups) => Some(groups),
                     Err(failure) => {
-                        self.report_general_error(
+                        self.report_batch_failure(
                             failure.acks.iter(),
                             failure.class(),
                             &failure.error,
@@ -2491,7 +2502,7 @@ impl EmitterBatchContext<'_> {
         let plan = match planned {
             Ok(plan) => plan,
             Err(failure) => {
-                self.report_general_error(failure.acks.iter(), failure.class(), &failure.error);
+                self.report_batch_failure(failure.acks.iter(), failure.class(), &failure.error);
                 return None;
             }
         };
@@ -2631,7 +2642,7 @@ impl EmitterBatchContext<'_> {
         match enveloped {
             Ok(publish_batch) => Some(publish_batch),
             Err(failure) => {
-                self.report_general_error(failure.acks.iter(), failure.class(), &failure.error);
+                self.report_batch_failure(failure.acks.iter(), failure.class(), &failure.error);
                 None
             }
         }
@@ -2658,7 +2669,7 @@ impl EmitterBatchContext<'_> {
     /// Report a batch whose rows, headers, and ordering groups stopped agreeing. They are checked
     /// while building the same batch, so any one of them failing is the same failure to report.
     fn report_publish_batch_error(&self, error: Report<EmitterRuntimeError>) {
-        self.report_general_error(
+        self.report_batch_failure(
             std::iter::empty::<&AckSet>(),
             MessageErrorClass::INTERNAL,
             &error.change_context(EmitterRuntimeError::BuildPublishBatch),
@@ -2693,7 +2704,7 @@ impl EmitterBatchContext<'_> {
             Ok(plan) => plan,
             Err(failure) => {
                 let class = failure.class();
-                self.report_general_error(
+                self.report_batch_failure(
                     failure.acks.iter(),
                     class,
                     &failure

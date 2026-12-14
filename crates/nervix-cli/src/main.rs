@@ -143,7 +143,8 @@ struct Args {
     /// Name server addresses with ports, replacing those in the resolver configuration
     #[arg(
         long = "dns-name-server",
-        env = "NERVIX_DNS_NAME_SERVERS",
+        env = "NERVIX_DNS_NAME_SERVER",
+        value_name = "DNS_NAME_SERVER",
         value_delimiter = ','
     )]
     dns_name_servers: Vec<SocketAddr>,

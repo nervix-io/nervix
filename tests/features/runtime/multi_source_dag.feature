@@ -53,8 +53,7 @@ Feature: Multi-source DAG routing
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
         FROM rabbit_main QUEUE 'dag_rabbit_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING notification_codec
@@ -62,8 +61,7 @@ Feature: Multi-source DAG routing
         INHERIT ALL
         PARAMETRIZED BY by_rabbit_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR kafka_branch FROM kafka_ingress
         DEDUPLICATE ON input.user_id
         MAX TIME 10m
@@ -93,16 +91,13 @@ Feature: Multi-source DAG routing
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE REDIS PUBSUB EMITTER kafka_out FROM kafka_projected TO redis_main CHANNEL 'dag_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE REDIS PUBSUB EMITTER rabbit_out FROM rabbit_projected TO redis_main CHANNEL 'dag_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE REDIS PUBSUB EMITTER shared_out FROM shared_dispatch TO redis_main CHANNEL 'dag_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION kafka_projected_subscription TO kafka_projected;
         CREATE SUBSCRIPTION rabbit_projected_subscription TO rabbit_projected;
         CREATE SUBSCRIPTION shared_dispatch_subscription TO shared_dispatch;

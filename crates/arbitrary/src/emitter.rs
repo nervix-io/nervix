@@ -98,7 +98,6 @@ impl Arbitrary<'_> {
             batch,
             flush_policy: self.flush_policy(),
             error_arms: self.error_arms(),
-            general_error_policy: self.general_error_policy(),
             mode: self.ack_mode(),
             construction: self.route_construction(construction_shape),
             materialized_state: self.materialized_state(),

@@ -78,10 +78,10 @@ use nervix_primitives::{
         oneshot,
     },
     task::JoinHandle,
+    time::uuid_v7,
 };
 use nervix_recovery::Discarded as _;
 use sorted_vec::SortedSet;
-use tracing::debug;
 
 use self::delivery::SubscriptionDelivery;
 pub(in crate::application) use self::interest::SubscriptionInterests;
@@ -425,7 +425,7 @@ impl SessionSubscriptions {
         Self {
             subscriptions: HashMap::new(),
             user,
-            session_id: uuid::Uuid::now_v7().to_string(),
+            session_id: uuid_v7().to_string(),
             transaction_id: None,
             next_generation: NonZeroU64::MIN,
         }
@@ -1135,10 +1135,10 @@ impl SessionServiceImpl {
 
     /// Waits until `target_node_id` sees the subscriber's interest at `minimum_version`.
     ///
-    /// A request that fails in transport, because liveness or a planned change closed the
-    /// connection it was sent on, is asked again at the membership cadence for as long as
-    /// membership keeps the node: only the node leaving, this node stopping, or a failure no
-    /// later request avoids, ends the wait unanswered.
+    /// A check that fails on the way is sent again until the node answers it: as soon as a
+    /// connection to the node can carry it, or after the retry back-off while the connection that
+    /// carried the failure stays. Only the node leaving, this node stopping, or a failure no later
+    /// check avoids ends the wait unanswered. An answer ends it, whatever it says.
     async fn wait_for_subscription_interest_visibility_on_node(
         &self,
         target_node_id: &ClusterNodeName,
@@ -1147,66 +1147,44 @@ impl SessionServiceImpl {
         relay: &RelayName,
         minimum_version: u64,
     ) -> error_stack::Result<(), SubscriptionError> {
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let response = self
-                .inner
-                .interconnect
-                .request(
+        let interconnect = &self.inner.interconnect;
+        let request = RemoteSubscriptionInterestVisibilityRequest {
+            subscriber: subscriber.clone(),
+            domain: domain.clone(),
+            relay: relay.clone(),
+            minimum_version,
+        };
+        // A stopping node no longer follows membership, so its stop ends the wait as the node
+        // leaving would.
+        let response = interconnect
+            .retry::<RemoteSubscriptionInterestVisibilityRequest>(target_node_id)
+            .ended_by(&self.inner.drain_support_shutdown)
+            .until_answered(|| {
+                #[cfg(feature = "testing")]
+                if let Some(broken) = self.inner.runtime.fault_injection().take_link_break(
                     target_node_id,
-                    RemoteSubscriptionInterestVisibilityRequest {
-                        subscriber: subscriber.clone(),
-                        domain: domain.clone(),
-                        relay: relay.clone(),
-                        minimum_version,
-                    },
-                )
-                .await;
-            let error = match response {
-                Ok(response) => {
-                    return response.result.map_err(|failure| {
-                        Report::new(SubscriptionError::InterestRemoteFailure {
-                            node: target_node_id.clone(),
-                            failure,
-                        })
-                    });
+                    crate::fault_injection::LinkBreakRequest::SubscriptionInterestVisibility,
+                ) {
+                    interconnect
+                        .break_link_on_next_request_for_test::<RemoteSubscriptionInterestVisibilityRequest>(
+                            target_node_id.clone(),
+                            broken,
+                        );
                 }
-                Err(error) => error,
-            };
-            let transient = error
-                .downcast_ref::<nervix_interconnect::TransportError>()
-                .is_some_and(nervix_interconnect::TransportError::is_transient);
-            if !transient || !self.inner.interconnect.target_is_live(target_node_id) {
-                return Err(error.change_context(SubscriptionError::InterestRequest {
-                    domain: domain.clone(),
-                    relay: relay.clone(),
-                    node: target_node_id.clone(),
-                }));
-            }
-            debug!(
-                domain = domain.as_str(),
-                relay = relay.as_str(),
-                target_node = %target_node_id,
-                error = %format_args!("{error:#}"),
-                "a subscription interest check is asked again while its node stays live"
-            );
-            nervix_primitives::select! {
-                biased;
-                () = self.inner.interconnect.target_left(target_node_id) => {}
-                // A stopping node no longer follows membership, so its stop ends the wait as the
-                // node leaving would.
-                () = self.inner.drain_support_shutdown.cancelled() => {
-                    return Err(error.change_context(SubscriptionError::InterestRequest {
-                        domain: domain.clone(),
-                        relay: relay.clone(),
-                        node: target_node_id.clone(),
-                    }));
-                }
-                () = nervix_primitives::time::sleep(
-                    self.inner.operational.control_plane.membership_interval(),
-                ) => {}
-            }
-        }
+                interconnect.request(target_node_id, request.clone())
+            })
+            .await
+            .change_context_lazy(|| SubscriptionError::InterestRequest {
+                domain: domain.clone(),
+                relay: relay.clone(),
+                node: target_node_id.clone(),
+            })?;
+        response.result.map_err(|failure| {
+            Report::new(SubscriptionError::InterestRemoteFailure {
+                node: target_node_id.clone(),
+                failure,
+            })
+        })
     }
 
     /// The node the committed schedule places the owner of `unit` of `relay` on, if it places one.
@@ -1782,7 +1760,7 @@ impl SessionServiceImpl {
                     match self.resolve_transaction_domain(domain.as_ref()).await {
                         Err(error) => command_error(error.to_string()),
                         Ok(domain) => {
-                            let id = uuid::Uuid::now_v7().to_string();
+                            let id = uuid_v7().to_string();
                             let transaction = ReplicatedTransaction::open(
                                 id.clone(),
                                 domain,

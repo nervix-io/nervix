@@ -89,6 +89,9 @@ stop request                                                    exit 0, or exit 
          (the remaining phases do not run)
 ```
 
+Once terminal teardown has finished, the process exits within the task grace period, as [Process
+Exit](#process-exit) describes.
+
 Stop admission, the save and terminal teardown each report one of two outcomes:
 
 - **Completed.** The phase finished its work.
@@ -131,7 +134,7 @@ Periods](#deployment-grace-periods) describes.
 Every other wait of a shutdown has a bound of its own:
 
 - The public listeners, their client connections, and every background task each have the task
-  grace period, `--task-grace-period` (`NERVIX_TASK_GRACE_PERIOD`, default `2s`), to stop
+  grace period, `--shutdown-task-grace-period` (`NERVIX_SHUTDOWN_TASK_GRACE_PERIOD`, default `2s`), to stop
   cooperatively.
 - A publish on the wire ends when its destination answers or its client's own request deadline
   passes.
@@ -154,6 +157,10 @@ Every other wait of a shutdown has a bound of its own:
   node's blocking runtime; a node that cannot take that job reports teardown `Abandoned`.
   A background worker whose flush or compaction failed never holds that close open; see [Terminal
   Teardown](#terminal-teardown).
+- Once terminal teardown has finished, the process has the task grace period to exit: the jobs its
+  protected blocking threads still run, the last flush of its trace export, the native runtime's
+  blocking threads and the exit handlers of the libraries it loaded all wait within that one bound,
+  as [Process Exit](#process-exit) describes.
 
 Domain pacing never changes the physical length of any of them: a domain running a million times
 slower or faster than real time reaches the same physical limits. The shutdown timeout is a node
@@ -189,9 +196,13 @@ started the shutdown. No destructor, exit handler, or remaining phase runs. A re
 therefore how an operator ends a save or a teardown that does not finish, as a supervisor's
 `SIGKILL` does.
 
-A forced exit writes its record before it exits, which normally takes microseconds. When standard
-output has stopped draining, it waits at most one second for that record and then exits with the
-same status without it, so a stalled log consumer cannot keep the process alive.
+A process that has not exited within the task grace period once its node stopped exits at once
+with the status its shutdown chose, `0` or `1`, as [Process Exit](#process-exit) describes.
+
+A forced exit, by a repeated signal or by that bound, writes its record before it exits, which
+normally takes microseconds. When standard output has stopped draining, it waits at most one second
+for that record and then exits with the same status without it, so a stalled log consumer cannot
+keep the process alive.
 
 A diagnostic node that reports an active deadlock ends the same way, immediately, whatever phase it
 is in: its blocked threads hold work it can no longer finish. It describes the cycle on standard
@@ -355,7 +366,7 @@ accepted to take no new call, and each connection closes once the calls it carri
 call that reaches the server even so ends at once as above. A connection can outlive its calls only
 when its client reads nothing, so that an ending or a status cannot be sent. Shutdown therefore
 gives the listeners the cooperative task-stop grace and then cuts
-every connection still open, which its client sees as a transport loss. `--task-grace-period`
+every connection still open, which its client sees as a transport loss. `--shutdown-task-grace-period`
 sets that grace, two seconds by default. Listeners that have not closed one more grace period after
 their connections were cut are aborted, and stop admission reports `Abandoned`. No client can hold
 the save or the process open for longer than those two grace periods. [Node Stop And Restart As A Client Observes
@@ -590,6 +601,12 @@ report names.
 stop's teardown stops it: each emitter finishes what its client holds within the domain drain
 timeout, every task ends, and every placement writes its final checkpoint.
 
+Each scheduled parametrizer partition has a background task that expires idle branches and
+publishes its branch table to follower nodes. After the graph's tasks end, the stop ends this
+background task and writes the partition registry's last membership and activity order. It does
+this before waiting for the domain's final checkpoint writes. The task cannot keep a stopped node's
+database open, and a restart or promoted replica reads the last completed branch registry.
+
 A WASM processor branch keeps the acknowledgements of its latest guest callback open until that
 callback's checkpoint reaches stable storage and every assigned replica, and its callback holds the
 work it took until then, so the save waits for that checkpoint as work in motion. The checkpoint has
@@ -724,8 +741,11 @@ unfinished drain. The stopping node's shutdown timeout bounds its wait for a lea
 leader continues cleanup after the node stops waiting.
 
 A leader that is itself turning off acts for no other stopping node: it answers that it does not
-lead. A request the leader does not answer, as when it stops or leaves the cluster while it handles
-the request, is asked again of the leader the node observes next. Before each new request the node
+lead. It can still use peer drain exchanges while moving its own work. Terminal teardown ends any
+remaining exchanges.
+
+A request the leader does not answer, as when it stops or leaves the cluster while it handles the
+request, is asked again of the leader the node observes next. Before each new request the node
 checks again whether another live, schedulable node that is not terminating exists, and once none
 does it stops asking, logs `every node that could take this node's units began stopping or left, so
 it stopped asking the leader to move them`, and its moves report `NowhereToMove`. A leader's own stop
@@ -798,19 +818,18 @@ activate the destination only once every live node has prepared the revision and
 which is their completion barrier and has no stopping node's budget to keep.
 
 Each participant closes intake and boundary gates, requests a force flush and confirms its
-admission hold. The coordinator polls the exact operation's drain status while installed routes
-and processors finish the admitted work. Returning a drained ownership status publishes that
-participant's capture freeze under its retained hold. Capture verifies both the held operation and
-its exact freeze identity, so a pending flush cannot make mutable state ready for capture.
+admission hold. The coordinator asks all participants at once when their part of the hold drains.
+Each participant tracks its own admitted work and keeps flushing it as it moves. It publishes its
+capture freeze under the retained hold when it answers that the hold has drained. Capture verifies
+both the held operation and its exact freeze identity, so a pending flush cannot make mutable state
+ready for capture.
 Frozen owners retain state until capture and activation finish. Preparation retains its original
 deadline, which bounds neither the hold nor the activation. A pending-drain timeout reports its node
 and counts,
 releases every attempted hold, and leaves independent schedule units available for later moves.
-An engagement or drain-status request waits for its participant's answer until the gate's own
-deadline; a participant that is slow while it lives costs the unit latency and creates no
-additional flush. A request whose interconnect stream broke is retried with the same identity and
-scope within the preparation deadline, so one lost connection to any participant does not fail the
-unit while preparation time remains.
+Engagement and the drain wait share the gate's deadline. A live participant that drains slowly
+costs the unit latency. If the connection breaks, a replacement stream can carry outstanding drain
+questions with their original coordination identities within the preparation deadline.
 
 Every step of the handoff carries one coordination identity, composed of the coordinating node, its
 process incarnation, and a sequence. The receiver verifies that identity against the authenticated
@@ -894,7 +913,7 @@ reset of every component. State is recreated only when the accepted decision eit
 recreated inventory or reports a reset for every state component the entity owns.
 
 The destination first waits for the execution schedule it validates to finish installing, within
-the recovery's budget, the committed `FORCED_RECOVERY_BUDGET` (five seconds by default). Lifecycle
+the recovery's budget, the committed `OWNERSHIP_FORCED_RECOVERY_BUDGET` (five seconds by default). Lifecycle
 state can be published before the graph, so recovery also orders its schedule read after local
 application completes. A missing startup execution is a wait for installation, rather than evidence
 that the replica lacks checkpoints. An installed schedule with a different fingerprint still
@@ -972,7 +991,7 @@ with the `stopping_node_drain` request over the
 [cluster interconnect](./interconnect.md#peer-identity-and-authentication). The request names no
 node: the leader acts for the node whose certificate authenticated the connection, so a node can
 drain only itself, and no user credential takes part. A follower started without
-`--init-default-user-password`, as every node but the bootstrap node is in the documented
+`--initial-user-password`, as every node but the bootstrap node is in the documented
 [Docker deployments](./installation-docker.md), therefore drains through the leader like any other.
 A node that receives the request without leading changes nothing and says so. A leader that loses
 leadership before it completes the drain also answers as not leading, including when a participant
@@ -1006,10 +1025,10 @@ both follow.
 
 ### Ingestors
 
-A Redis Pub/Sub ingestor stops its dedicated reader and joins it before close or suspend returns.
-Its bounded read-ahead queue is volatile, unadmitted input and is discarded when that subscription
-ends. Redis Pub/Sub provides no acknowledgement or replay for those messages; an idle probe does
-not change that delivery contract.
+A Redis Pub/Sub ingestor reads its subscription only while the host reads, so close and suspend
+have no reader to stop: they close the subscription's connection. Messages Redis had already sent
+that the ingestor had not read are lost with it. Redis Pub/Sub provides no acknowledgement or
+replay for those messages; an idle probe does not change that delivery contract.
 
 An MQTT execution stop or ownership move retains its persistent broker sessions for resume.
 Removing or changing the declared input retires its external state separately, after its exact
@@ -1073,9 +1092,10 @@ Ingestors without an acknowledged mode lose a record admitted but not yet emitte
 it or the process is forced to end. Endpoints never redeliver input themselves: an
 application handles a refusal, interrupted reply or broken transport and decides whether to retry.
 
-A general failure handled by `ON GENERAL ERROR IGNORE` acknowledges the record, while
-`ON GENERAL ERROR LOG` negatively acknowledges it. During a save that choice decides whether an
-acknowledged ingestor redelivers the record after the restart.
+A record whose error an ingestor's error arm handles and ends normally is acknowledged, while a
+record whose error the arms rethrow or do not handle is negatively acknowledged; a payload its codec
+or its `RATE LIMIT` refused is consumed whatever the arms do. During a save those arms decide
+whether an acknowledged ingestor redelivers the record after the restart.
 
 ### Emitters
 
@@ -1191,7 +1211,8 @@ installation turn. Terminal teardown takes that turn and keeps it before it stop
 first waits for the installation still under way and no other begins afterwards
 ([Installation And Publication](./execution-plans.md#installation-and-publication)). It then stops
 the runtime, failure detection, consensus, cluster membership, and the interconnect in that order,
-and finally releases the node's storage.
+and finally releases the node's storage. The process then exits within the task grace period, as
+[Process Exit](#process-exit) describes.
 
 Gossip is the last of these a node gives up. A node with a live peer keeps gossiping until two
 gossip intervals, 1 second at the default gossip interval, have passed since it advertised that it
@@ -1380,7 +1401,7 @@ sweep, like the resolution that follows, visits only the correlation positions t
 and admissions have claimed, never its fixed capacity, which is what keeps it inside that second. No
 ACK owner state is stored for restart. The interconnect also retires the pool
 connections the node opened, giving their leased streams up to the task grace period,
-`--task-grace-period`, before closing whatever remains. Connections that peers opened to the node close at once, together with the handlers still
+`--shutdown-task-grace-period`, before closing whatever remains. Connections that peers opened to the node close at once, together with the handlers still
 serving their streams, so a peer's request the node has not answered fails instead of completing.
 A forced ending skips this entirely, so peers observe the connections ending exactly as they do
 when a process crashes.
@@ -1422,6 +1443,37 @@ exists. The terminating node is still a Raft member and does not transfer leader
 shutdown, so peers otherwise react to its silence through the ordinary heartbeat and election
 rules. Interconnect shutdown follows and records any remaining reset with `reason="shutdown"`.
 A forced ending skips the protocol close; peers see an abrupt stream or connection loss.
+
+### Process Exit
+
+Once terminal teardown has finished, the process has the task grace period,
+`--shutdown-task-grace-period` (`NERVIX_SHUTDOWN_TASK_GRACE_PERIOD`, default `2s`), to exit. In
+that time it waits for the jobs its protected blocking threads still run, flushes its trace export
+when it has a collector, stops the native runtime, which waits for the blocking calls its blocking
+threads still run, and returns from `main`. The C library then runs the exit handlers of the
+libraries the process loaded, such as ONNX Runtime's, which every node loads to detect what it can
+run. These steps normally take milliseconds, and the process exits as soon as they end.
+
+All of them share that one bound, counted from the moment terminal teardown finished. The trace
+flush waits at most what is left of it for the collector to take the spans still queued, so the
+spans a collector slower than that has not taken are lost. When the bound passes before the process
+has exited, as when a blocking call never returns or an exit handler waits forever, the process
+records `the process did not exit within the task grace period after its node stopped; exiting now`
+at `warn`, with the `step` it is on, the `shutdown_task_grace_period` and the `exit_status`, and
+exits at once with the status its shutdown chose, as a forced exit does: no further wait,
+destructor or exit handler runs. It abandons nothing the node still needs, because terminal
+teardown has already released the node's tasks, connections and storage. The steps are, in order:
+
+| `step` | What the process waits for |
+| --- | --- |
+| `finishing the jobs on the protected blocking threads` | The CPU jobs its protected blocking threads still run |
+| `flushing the trace export` | Its collector to take the spans still queued, when it has a collector |
+| `stopping the native runtime and its blocking threads` | The blocking calls the native runtime's blocking threads still run, such as a read of a file |
+| `running the exit handlers of the libraries the process loaded` | The exit handlers the C library runs once `main` has returned |
+
+A node whose run ends before its shutdown begins, such as one the [startup
+preflight](./node-settings.md#the-startup-preflight) refuses, exits within the same bound, counted
+from the end of its run.
 
 ## What Survives
 
@@ -1518,6 +1570,12 @@ own branch. A route's flush bounds the hold from above only; see
 [Incremental Changes And Rebuilds](execution-plans.md#incremental-changes-and-rebuilds).
 
 ## Restart And Recovery
+
+In [whole-node Turmoil scenarios](./interconnect-simulation.md#whole-node-scenarios), a host's
+tasks end together and ordinary destructors run. Its replacement uses the same node identity and
+opens its own stores through the normal startup path. These scenarios exercise rejoining and
+runtime recovery under the recorded network faults. Real-process chaos covers SIGKILL and
+durability when destructors have no opportunity to run.
 
 ### Recovered Ownership Is Fenced
 
@@ -1777,6 +1835,7 @@ The phase records are the primary signal:
 | `info` | `shutdown move phase finished` |
 | `warn` | `terminal teardown is still running past the shutdown timeout` |
 | `info` | `shutdown terminal-teardown phase finished` |
+| `warn` | `the process did not exit within the task grace period after its node stopped; exiting now` |
 | `warn` | `repeated termination signal received; abandoning graceful shutdown` |
 
 An interrupted stopping-node drain logs at `info` with the stopping node's `node_id` and the
@@ -1801,13 +1860,13 @@ node itself when it leads, and carry the leader's account of each moved unit as 
 `timed out clearing shutdown drain cordon` carries the `timeout` the release waited. Each phase
 record carries its outcome, so `outcome=Completed` distinguishes a finished phase from an abandoned
 or forced one. The record that the public listeners' connections are cut carries the
-`grace_period` they had; it appears only when a client still held a connection open, and the stop
-admission phase still finishes `Completed` when the cut lets the listeners close before the
-deadline.
+`shutdown_task_grace_period` they had; it appears only when a client still held a connection open,
+and the stop admission phase still finishes `Completed` when the cut lets the listeners close
+before the deadline.
 
 A terminal teardown still running once the shutdown timeout has passed records `terminal teardown is
 still running past the shutdown timeout` at `warn` for each step it stays on for the task grace
-period, with the `step`, the shutdown `timeout` and, while it stops the runtime, the runtime's own
+period, with the `step`, the `shutdown_timeout` and, while it stops the runtime, the runtime's own
 step as `runtime`. The record ends nothing and delays nothing: the teardown goes on. A teardown that
 begins only after the moves used the whole timeout, and goes on from step to step, records nothing.
 The steps are, in order:
@@ -1894,6 +1953,16 @@ Start from the outcome on each phase record.
   peer gone, within about `NODE_UNAVAILABILITY_TIMEOUT` of the peer's last answer. A step that lasts
   longer than that waits for something else, such as storage that stopped answering or a peer that
   is live and does not answer. The supervisor's grace period is what ends it.
+- **`the process did not exit within the task grace period after its node stopped; exiting now`.**
+  The node had finished stopping, and the process ended without what its `step` waited for, with the
+  exit status its shutdown chose. `finishing the jobs on the protected blocking threads` or
+  `stopping the native runtime and its blocking threads` names a job or a blocking call that had not
+  returned, such as a startup probe stuck in a driver or a read from storage that stopped answering.
+  `flushing the trace export` names a collector that did not take the node's last spans in time,
+  and those spans are lost. `running the exit handlers of the libraries the process loaded` names
+  an exit handler of a library the process loaded, such as ONNX Runtime's, that did not return.
+  Raise `--shutdown-task-grace-period` only when the wait legitimately needs longer, such as a
+  collector that needs longer to take the last spans.
 - **`graceful shutdown cut held work that has no saved form yet`.** Expected for work that only a
   timer or further input could move, such as records an emitter holds for a retry because its
   destination is down. An ingestor with external acknowledgements redelivers the cut work after the
@@ -1924,9 +1993,9 @@ Start from the outcome on each phase record.
 ## Deployment Grace Periods
 
 A supervisor must allow a node to finish its own shutdown: its save, its moves within the shutdown
-timeout, and its teardown. Every deployment should set its grace period longer than the node's
-shutdown timeout by the time the save and the teardown take, so the supervisor does not kill a node
-partway through a normal shutdown.
+timeout, its teardown, and its exit within the task grace period. Every deployment should set its
+grace period longer than the node's shutdown timeout by the time the save, the teardown and the exit
+take, so the supervisor does not kill a node partway through a normal shutdown.
 
 | Deployment | Setting | Value alongside the `10m` default |
 | --- | --- | --- |

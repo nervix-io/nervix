@@ -770,11 +770,11 @@ fn endpoints_declare_the_node_settings_that_bound_their_input() {
         .bounds;
 
     let request_head = BufferBound::Bounded {
-        capacity: BufferCapacity::NodeSetting("listener-header-bytes"),
+        capacity: BufferCapacity::NodeSetting("public-listener-http1-max-header-bytes"),
         overflow: BufferOverflow::RefuseOversized,
     };
     let header_lines = BufferBound::Bounded {
-        capacity: BufferCapacity::NodeSetting("listener-max-headers"),
+        capacity: BufferCapacity::NodeSetting("public-listener-http1-max-headers"),
         overflow: BufferOverflow::RefuseOversized,
     };
     for bounds in [http, websocket] {
@@ -793,12 +793,15 @@ fn endpoints_declare_the_node_settings_that_bound_their_input() {
         assert!(bounds.waits.iter().any(|wait| matches!(
             wait.bound,
             WaitBound::NodeSetting {
-                setting: "listener-header-timeout",
+                setting: "public-listener-http1-request-head-timeout",
                 ..
             }
         )));
     }
-    for setting in ["websocket-message-bytes", "websocket-frame-bytes"] {
+    for setting in [
+        "endpoint-websocket-max-message-bytes",
+        "endpoint-websocket-max-frame-bytes",
+    ] {
         let limit = BufferBound::Bounded {
             capacity: BufferCapacity::NodeSetting(setting),
             overflow: BufferOverflow::CloseSession,
@@ -809,7 +812,7 @@ fn endpoints_declare_the_node_settings_that_bound_their_input() {
         );
     }
     let write_buffer = BufferBound::Bounded {
-        capacity: BufferCapacity::NodeSetting("websocket-write-buffer-bytes"),
+        capacity: BufferCapacity::NodeSetting("public-listener-websocket-write-buffer-bytes"),
         overflow: BufferOverflow::Backpressure,
     };
     assert!(
@@ -824,7 +827,7 @@ fn endpoints_declare_the_node_settings_that_bound_their_input() {
             && matches!(
                 wait.bound,
                 WaitBound::NodeSetting {
-                    setting: "listener-idle-timeout",
+                    setting: "public-listener-io-idle-timeout",
                     ..
                 }
             )
@@ -1607,6 +1610,7 @@ fn an_entity_model_converts_into_every_enum_that_holds_it() {
         client: named("cache"),
         subscription: nervix_models::RedisSubscriptionTarget::Channel(named("orders")),
         mode: RedisPubSubIngestMode::NoAck,
+        rate_limits: nervix_models::RateLimits::NONE,
         quiesce: IngestQuiesceMode::Drop,
     };
     let nested = RedisIngestor::from(source.clone());

@@ -54,12 +54,12 @@ impl SessionServiceImpl {
                         })
                         .is_err()
                     {
-                        sleep(
+                        nervix_primitives::expect_lint!(nervix::undeclared_timer, "Catalog step. waits again for every node to see the revision. https://app.clickup.com/t/86bd9gudt", sleep(
                             self.inner
                                 .operational
                                 .control_plane
                                 .transaction_application_retry_interval(),
-                        )
+                        ))
                         .await;
                         return Ok(TransactionApplicationAttempt::Retry);
                     }
@@ -107,24 +107,24 @@ impl SessionServiceImpl {
                                     })
                                     .is_err()
                                 {
-                                    sleep(
+                                    nervix_primitives::expect_lint!(nervix::undeclared_timer, "After the committed model is reapplied, checks again whether the runtime has its revision. https://app.clickup.com/t/86bd9gudt", sleep(
                                         self.inner
                                             .operational
                                             .control_plane
                                             .transaction_application_retry_interval(),
-                                    )
+                                    ))
                                     .await;
                                     return Ok(TransactionApplicationAttempt::Retry);
                                 }
                                 None
                             }
                             Err(error) if error.current_context().waits_for_readiness() => {
-                                sleep(
+                                nervix_primitives::expect_lint!(nervix::undeclared_timer, "When model reapplication is refused while the runtime starts, checks readiness again. https://app.clickup.com/t/86bd9gudt", sleep(
                                     self.inner
                                         .operational
                                         .control_plane
                                         .transaction_application_retry_interval(),
-                                )
+                                ))
                                 .await;
                                 return Ok(TransactionApplicationAttempt::Retry);
                             }
@@ -376,12 +376,12 @@ impl SessionServiceImpl {
                     .change_context(ConsensusTransactionError::Consensus)
                     .change_context(TransactionCommitError::Proposal));
                 }
-                sleep(
+                nervix_primitives::expect_lint!(nervix::undeclared_timer, "Waits again for the finished outcome to be visible. https://app.clickup.com/t/86bd9gudt", sleep(
                     self.inner
                         .operational
                         .control_plane
                         .transaction_application_retry_interval(),
-                )
+                ))
                 .await;
             }
         }

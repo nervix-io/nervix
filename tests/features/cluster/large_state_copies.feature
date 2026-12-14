@@ -37,7 +37,7 @@ Feature: State copies larger than a node's restore pool
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE ACK MAX 8 ACK TIMEOUT 60s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR unique_events FROM events DEDUPLICATE ON input.seq, input.note
         MAX TIME 30m PARAMETRIZED BY by_tenant
         TO accepted SET tenant = input.tenant, seq = input.seq, note_bytes = octet_length(input.note)
@@ -116,7 +116,7 @@ Feature: State copies larger than a node's restore pool
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE ACK MAX 8 ACK TIMEOUT 60s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR unique_events FROM events DEDUPLICATE ON input.seq, input.note
         MAX TIME 30m PARAMETRIZED BY by_tenant
         TO accepted SET tenant = input.tenant, seq = input.seq, note_bytes = octet_length(input.note)
@@ -218,7 +218,7 @@ Feature: State copies larger than a node's restore pool
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE ACK MAX 8 ACK TIMEOUT 60s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR unique_events FROM events DEDUPLICATE ON input.seq, input.note
         MAX TIME 30m PARAMETRIZED BY by_tenant
         TO accepted SET tenant = input.tenant, seq = input.seq, note_bytes = octet_length(input.note)
@@ -307,7 +307,7 @@ Feature: State copies larger than a node's restore pool
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE ACK MAX 8 ACK TIMEOUT 60s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR unique_events FROM events DEDUPLICATE ON input.seq, input.note
         MAX TIME 30m PARAMETRIZED BY by_tenant
         TO accepted SET tenant = input.tenant, seq = input.seq, note_bytes = octet_length(input.note)

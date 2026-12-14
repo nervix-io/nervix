@@ -71,6 +71,9 @@ The `<avro_type>` in a declared AVRO wire schema is one of `boolean`, `int`, `lo
 or CBOR `array` is bare; the codec's `ENCODE <field> AS ...` rule on a list field governs its
 innermost elements.
 
+A `CREATE USER` password needs at least 15 characters, each Unicode code point counted once, and at
+most 128 bytes ([The Password Profile](cryptography.md#the-password-profile)).
+
 The `<cbor_type>` in a declared CBOR wire schema is one of `integer`, `float`, `boolean`, `text`,
 `bytes`, or `array`. `DATETIME` uses `text` with an `RFC3339` codec rule, and `BYTES` uses native
 CBOR byte strings. A `DURATION` uses `text` with an `ISO8601` rule, or `integer` or `float` with a
@@ -150,7 +153,8 @@ Core alter statements:
   REQUIRE COLOCATION|PREFER COLOCATION|NEUTRAL|SUGGEST SEPARATION;
 
 ALTER PARAMETRIZER <name>
-  SET PARTITIONS <n>;
+  SET PARTITIONS <n> |
+  SET MAX BRANCHES <n>;
 
 ALTER RELAY <name>
   SET CAPACITY <n> |
@@ -173,7 +177,9 @@ ALTER JUNCTION <name>
   SET ATTACHED | SET DETACHED |
   SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
-  ADD|DROP|REPLACE ROUTE ...
+  ADD|DROP|REPLACE ROUTE ... |
+  ALTER ROUTE TO <relay> <error arm change> |
+  <error arm change>
   [, ...];
 
 ALTER DEDUPLICATOR <name>
@@ -185,7 +191,9 @@ ALTER DEDUPLICATOR <name>
   SET ATTACHED | SET DETACHED |
   SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
-  ADD|DROP|REPLACE ROUTE ...
+  ADD|DROP|REPLACE ROUTE ... |
+  ALTER ROUTE TO <relay> <error arm change> |
+  <error arm change>
   [, ...];
 
 ALTER REORDERER <name>
@@ -198,7 +206,28 @@ ALTER REORDERER <name>
   SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
   ADD|DROP|REPLACE ROUTE ... |
-  ALTER ROUTE TO <relay> <error arm change>
+  ALTER ROUTE TO <relay> <error arm change> |
+  <error arm change>
+  [, ...];
+
+ALTER WINDOW PROCESSOR <name>
+  ALTER ROUTE TO <relay> <error arm change> |
+  <error arm change>
+  [, ...];
+
+ALTER CORRELATOR <name>
+  ALTER ROUTE TO <relay> <error arm change> |
+  <error arm change>
+  [, ...];
+
+ALTER INFERENCER <name>
+  ALTER ROUTE TO <relay> <error arm change> |
+  <error arm change>
+  [, ...];
+
+ALTER WASM PROCESSOR <name>
+  ALTER ROUTE TO <relay> <error arm change> |
+  <error arm change>
   [, ...];
 
 ALTER <CONNECTOR> <ENTITY> EMITTER <name>
@@ -222,8 +251,7 @@ ALTER <CONNECTOR> <ENTITY> EMITTER <name>
   SET INSTANCES <count> | SET INSTANCES PER PARTITION |
   SET BATCH MAX MESSAGES <n> MAX SIZE <bytes> | DROP BATCH |
   SET FLUSH EACH <duration> MAX BATCH SIZE <bytes> | SET FLUSH IMMEDIATE |
-  <error arm change> |
-  SET GENERAL ERROR IGNORE|LOG
+  <error arm change>
   [, ...];
 
 ALTER <CONNECTOR> <ENTITY> INGESTOR <name>
@@ -240,7 +268,7 @@ ALTER <CONNECTOR> <ENTITY> INGESTOR <name>
   ADD|DROP|REPLACE ROUTE ... |
   ALTER ROUTE TO <relay> <construction change> |
   ALTER ROUTE TO <relay> <error arm change> |
-  SET GENERAL ERROR IGNORE|LOG
+  <error arm change>
   [, ...];
 
 ALTER REINGESTOR <name>
@@ -250,7 +278,8 @@ ALTER REINGESTOR <name>
   SET ATTACHED | SET DETACHED |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
   ADD|DROP|REPLACE ROUTE TO <relay> <construction> PARAMETRIZED BY <parametrizer>|UNPARAMETRIZED ... |
-  ALTER ROUTE TO <relay> <error arm change>
+  ALTER ROUTE TO <relay> <error arm change> |
+  <error arm change>
   [, ...];
 
 ALTER GENERATOR <name>
@@ -290,19 +319,20 @@ ALTER WIRE JSON|CBOR|AVRO SCHEMA <name>
 ```
 
 Operations in one `ALTER RELAY`, `ALTER JUNCTION`, `ALTER DEDUPLICATOR`, `ALTER REORDERER`,
-`ALTER <CONNECTOR> <ENTITY> EMITTER`, `ALTER <CONNECTOR> <ENTITY> INGESTOR`, `ALTER REINGESTOR`, `ALTER GENERATOR`, or
-`ALTER PLACEMENT` execute in written order. An ingestor or emitter `ALTER` repeats its stored
-connector and entity, such as `ALTER KAFKA TOPIC INGESTOR` or `ALTER OTEL METRICS EMITTER`, and
-preserves that pair. Its replacement body uses the same entity's grammar. See
-[Streams And State](relay.md#altering-relays) for relay operations and
-[Relay Partitions](relay.md#changing-the-partition-count) for `ALTER PARAMETRIZER ... SET PARTITIONS`,
-which moves each key's state to its new partition on a running domain,
-[Processors](processors.md) for the full processor operation shapes, and
-[Emitters](emitters.md#altering-emitters) and
-[Ingestors](ingestors.md#altering-ingestors) for boundary-node operations. See
-[Schemas And Codecs](schemas-and-codecs.md#altering-schemas) for ordered schema changes and atomic
-migrations, and [Placement Policies](placement.md) for placement rank, path coverage, and
-enforcement.
+`ALTER WINDOW PROCESSOR`, `ALTER CORRELATOR`, `ALTER INFERENCER`, `ALTER WASM PROCESSOR`,
+`ALTER <CONNECTOR> <ENTITY> EMITTER`, `ALTER <CONNECTOR> <ENTITY> INGESTOR`, `ALTER REINGESTOR`,
+`ALTER GENERATOR`, or `ALTER PLACEMENT` execute in written order. `ALTER WINDOW PROCESSOR`,
+`ALTER CORRELATOR`, `ALTER INFERENCER` and `ALTER WASM PROCESSOR` change only error arms: the
+processor's own list directly, and a route's inside `ALTER ROUTE TO <relay>`. An ingestor or emitter
+`ALTER` repeats its stored connector and entity, such as `ALTER KAFKA TOPIC INGESTOR` or `ALTER OTEL
+METRICS EMITTER`, and preserves that pair. Its replacement body uses the same entity's grammar. See
+[Streams And State](relay.md#altering-relays) for relay operations and [Relay
+Partitions](relay.md#changing-the-partition-count) for `ALTER PARAMETRIZER ... SET PARTITIONS`,
+which moves each key's state to its new partition on a running domain, [Processors](processors.md)
+for the full processor operation shapes, and [Emitters](emitters.md#altering-emitters) and
+[Ingestors](ingestors.md#altering-ingestors) for boundary-node operations. See [Schemas And
+Codecs](schemas-and-codecs.md#altering-schemas) for ordered schema changes and atomic migrations,
+and [Placement Policies](placement.md) for placement rank, path coverage, and enforcement.
 
 All `CREATE` statements may optionally insert `IF NOT EXISTS` immediately after `CREATE`.
 
@@ -334,8 +364,9 @@ The generated [Connector Capabilities](./connector-capabilities.md) catalog list
 and the [Ingestors](./ingestors.md) and [Emitters](./emitters.md) manuals give each complete body.
 Completion offers each composed head as one item. Inspection and addressing use the named Model
 kind: `DESCRIBE INGESTOR`, `SHOW CREATE EMITTER` and `DROP CLIENT`. An ingestor body whose entity
-holds its source back may write repeatable `RATE LIMIT <count> [OF <measure>] PER <duration> BURST
-<count>` clauses between its `MODE` and `ON QUIESCE`; see [Rate Limits](./ingestors.md#rate-limits).
+holds its source back or throttles excess payloads may write repeatable
+`RATE LIMIT <count> [OF <measure>] PER <duration> BURST <count>` clauses between its `MODE` and `ON QUIESCE`; see
+[Rate Limits](./ingestors.md#rate-limits).
 
 An endpoint ingestor's pause buffer writes when to respond after its size, using
 `RESPOND IMMEDIATE` or `RESPOND AFTER RESUME` where its delivery mode supports that choice.
@@ -725,8 +756,7 @@ CREATE HTTP ENDPOINT INGESTOR notifications_in
     SET amount = message.amount + 1,
         normalized = lower(input.raw)
     PARAMETRIZED BY by_tenant SET tenant = message.tenant
-    FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+    FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 Another example showing nested conditions and chained calls:
@@ -742,8 +772,7 @@ CREATE KAFKA TOPIC EMITTER outbound
   SET normalized = lower(trim(input.raw)), magnitude = abs(input.amount)
   WHERE (output.active AND output.amount > 5) OR contains(lower(trim(input.raw)), 'urgent')
   INVOKE write_header('tenant', input.tenant)
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 The leader parses and validates these structured expressions immediately when the statement is
@@ -773,14 +802,16 @@ Generator-specific rules:
   unpaced domains receive actual UTC through the same domain capability, with no missing-clock
   fallback
 
-## Runtime Node Error Policies
+## Runtime Node Error Arms
 
 The [Errors And Diagnostics](./errors-and-diagnostics.md) chapter explains how failures are
-classified before these policies receive them.
+classified before error arms receive them.
 
-A route of an ingestor, a reingestor, a processor or a generator handles the errors of its rows with
-the error arms it writes after its construction and flush, and an emitter with the arms it writes
-after its flush:
+A route of an ingestor, a reingestor, a processor or a generator handles the errors of its rows
+inside that route with the error arms it writes after its construction and flush. Every node with
+routes except a generator may also write its own arms, once, among its node-wide clauses before its
+first `TO`, for the failures that happen before any route. An emitter, which has no routes, writes
+one list after its flush:
 
 ```plexus,ignore
 ON <class> ERROR [WHERE <condition>] <action> ... [RETHROW]
@@ -803,12 +834,20 @@ ON REFUSED ERROR WHERE error.external_code = '23505' DROP
 ON REJECTED ERROR LOG RETHROW
 ```
 
+The `error` scope holds `reference`, `class`, `node`, `node_kind`, `external_code`, `message`,
+`operation`, `operation_index`, `fields`, `occurred_at` and `payload`. `error.payload` is an
+optional `SENSITIVE` `BYTES` value: the bytes a transport payload's codec refused (the value that
+failed, for a payload read value by value) or of a payload its `RATE LIMIT` refused, which only an
+ingestor's own arms receive, and null otherwise.
+
 The `SET` of a `SEND TO` sets every required field of the error relay's schema, and a statement that
 leaves one unset is refused. The first arm, from top to bottom, whose class covers the error and
 whose `WHERE` holds handles it, and no other runs. A row whose arm ends normally is acknowledged. A
 row whose arm ends with `RETHROW` is not, and neither is a row that no arm handles, which is
-reported as `LOG` reports it. A route that writes no arm is valid. An `ALTER` changes a list by
-position:
+reported as `LOG` reports it. A route or a node that writes no arm is valid. The node's own list
+and its routes' lists are independent: an error a route's arms rethrow or do not handle never
+reaches the node's own arms. An `ALTER` changes a list by position, written directly for the node's
+own list and inside `ALTER ROUTE TO <relay>` for a route's:
 
 ```plexus,ignore
 <error arm change> ::=
@@ -820,22 +859,16 @@ position:
 ```
 
 [Message errors](processors.md#message-errors) defines matching, the scopes an arm reads, every
-outcome and [altering error arms](processors.md#altering-error-arms).
+outcome, [errors before the routes](processors.md#errors-before-the-routes) and
+[altering error arms](processors.md#altering-error-arms).
 
-An ingestor additionally declares its node-level general policy after the ingestor configuration:
-
-```plexus,ignore
-ON GENERAL ERROR IGNORE | LOG
-```
-
-An ingestor's general policy also reports the decode rejection that replaces every payload its
-codec refuses. Either form consumes the payload rather than having its ingestor present it again:
-`LOG` reports the rejection and `IGNORE` does not. See
-[When The Codec Refuses A Payload](ingestors.md#when-the-codec-refuses-a-payload).
-
-Emitters write their error arms for their single external route and retain `ON GENERAL ERROR` at
-node level. WASM processors keep `ON GLOBAL ERROR` at node level for guest failures that are not
-tied to a message.
+An ingestor's own arms also receive the decode rejection that replaces every payload its codec
+refuses, and the rejection of a payload its `RATE LIMIT` refuses. Such a payload is consumed
+whatever the arms do, rather than presented again; the arms keep only what they send. See
+[Errors Before The Routes](ingestors.md#errors-before-the-routes). A WASM processor's own arms
+receive its guest failures, once for each input the guest held; see
+[Guest Failures](wasm-processor-guests.md#guest-failures). A failure that names no row, such as an
+emitter's batch failure, reaches no arm: it is always reported, and the work it held is refused.
 
 Message errors carry a stable UUIDv7 reference, class, operation, optional operation index, sorted
 affected field paths, timestamp, and a non-sensitive message. Error construction can read the
@@ -844,8 +877,8 @@ and the structured `error` scope. The error route preserves the branch in which 
 occurred. On flush-based nodes, `SEND TO` records are buffered independently for the owning `TO`
 route and branch, then emitted when that route's `FLUSH` interval or maximum batch size fires. They
 are not dispatched immediately. An arm that fails while it handles an error is reported, and its row
-is not acknowledged; no arm is tried for that second failure. General and global errors remain
-node-wide and do not inherit a route-local `FLUSH` policy.
+is not acknowledged; no arm is tried for that second failure. What a node's own arms send does not
+belong to a route and is delivered at once, without a route-local `FLUSH` policy.
 
 Plexus names a client's connector in its head, such as `CREATE KAFKA CLIENT` or
 `CREATE HTTP CLIENT`. Put the settings every use shares in `CONFIG`. Put settings that apply
@@ -1189,14 +1222,14 @@ cluster created: 2026-11-08T12:00:00Z
 timing drift: node-2
 node: node-1 (leader)
   incarnation: 3
-  capabilities: committed node-1#3 cpu-count=8 memory-bytes=17179869184 database-volume-bytes=536870912000 relay-batch-bytes=33554432 relay-decoded-bytes=33554432 bulk-chunk-bytes=65536 bulk-window-bytes=1048576 vm-inline-row-limit=1024 vm-regex-search-cache-bytes=2097152 vm-dynamic-pattern-cache-capacity=64 vm-pattern-sets-per-batch=64 wasm-stack-bytes=524288 wasm-memory-reservation-bytes=4294967296 wasm-memory-guard-bytes=33554432 wasm-memory-growth-reservation-bytes=2147483648 wasm-parallel-compilation=false udf-watchdog=5s connector-retry-multiplier=2 connector-retry-jitter-percent=0 kafka-domain-assignment-retry=100ms syslog-intake-queue-capacity=64 syslog-read-chunk-bytes=8192 mqtt-read-ahead-headroom=64 listeners=ListenerBounds { max_connections: 1024, buffer_bytes: 417792, header_bytes: 16384, header_timeout: 30s, tls_timeout: 10s, idle_timeout: 60s, accept_retry_delay: 100ms, http_keepalive: true, http_body_bytes: 33554432, http_body_copy_bytes: 65536, http_body_timeout: 30s, http_refusal_drain_timeout: 5s, websocket_message_bytes: 67108864, websocket_frame_bytes: 16777216, grpc_header_bytes: 16384, grpc_concurrency: 128, grpc_request_timeout: 120s, grpc_max_streams: 256, grpc_keepalive_interval: 30s, grpc_keepalive_timeout: 20s, tcp_keepalive_time: 60s, tcp_keepalive_interval: 10s, tcp_keepalive_retries: 3 } <control-plane, session and client-link capabilities as name=value pairs>
+  capabilities: committed node-1#3 node-cpu-count=8 memory-bytes=17179869184 database-volume-bytes=536870912000 relay-batch-bytes=33554432 relay-decoded-bytes=33554432 bulk-chunk-bytes=65536 bulk-window-bytes=1048576 vm-inline-row-limit=1024 vm-regex-search-cache-bytes=2097152 vm-dynamic-pattern-cache-capacity=64 vm-pattern-sets-per-batch=64 wasm-stack-bytes=524288 wasm-memory-reservation-bytes=4294967296 wasm-memory-guard-bytes=33554432 wasm-memory-growth-reservation-bytes=2147483648 wasm-parallel-compilation=false udf-watchdog=5s connector-retry-multiplier=2 connector-retry-jitter-percent=0 syslog-intake-queue-capacity=64 syslog-read-chunk-bytes=8192 listeners=ListenerBounds { max_connections: 1024, buffer_bytes: 417792, header_bytes: 16384, header_timeout: 30s, tls_timeout: 10s, idle_timeout: 60s, accept_retry_delay: 100ms, http_keepalive: true, http_body_bytes: 33554432, http_body_copy_bytes: 65536, http_body_timeout: 30s, http_refusal_drain_timeout: 5s, websocket_message_bytes: 67108864, websocket_frame_bytes: 16777216, grpc_header_bytes: 16384, grpc_concurrency: 128, grpc_request_timeout: 120s, grpc_max_streams: 256, grpc_keepalive_interval: 30s, grpc_keepalive_timeout: 20s, tcp_keepalive_time: 60s, tcp_keepalive_interval: 10s, tcp_keepalive_retries: 3 } <control-plane, session and client-link capabilities as name=value pairs>
   interconnect: handshakes=32 queue=1024 stream-window=65536 connection-window=262144 setup=5s request=10s progress=5s backoff=200ms max-backoff=5s jitter-permille=0
   membership: gossip-receive-queue-capacity=1024 gossip-tombstone-grace-period=1m
   dns: cache-entries=4096 positive-max-ttl=1h negative-max-ttl=30s hook-budget=30s families=dual-stack trust-negative=true concurrent-lookups=64
-  database: cache-bytes=33554432 journal-bytes=536870912 workers=4 max-open-files=900
+  node database: cache-bytes=33554432 journal-bytes=536870912 workers=4 max-open-files=900
   raft database: cache-bytes=33554432 journal-bytes=536870912 workers=4 max-open-files=900
   consensus events: capacity=256
-  consensus: append-batch-entries=256 outstanding-append-batches=16 outstanding-append-bytes=16777216 append-idle-bound=5s snapshot-transfer-timeout=30s membership-mutation-timeout=10s retention-interval=5s retention-admission-timeout=30s retention-admission-poll=50ms purge-batch-entries=1 api-channel-capacity=65536 notification-channel-capacity=65536 state-machine-channel-capacity=1024 api-batch-capacity=4096 snapshot-chunk-bytes=65536 replication-backoff=200ms replication-backoff-maximum=1s membership-step-down-delay=150ms replication-lag-threshold=20000
+  consensus: append-batch-entries=256 outstanding-append-batches=16 outstanding-append-bytes=16777216 append-idle-bound=5s snapshot-transfer-timeout=30s membership-mutation-timeout=10s retention-admission-timeout=30s purge-batch-entries=1 api-channel-capacity=65536 notification-channel-capacity=65536 state-machine-channel-capacity=1024 api-batch-capacity=4096 snapshot-chunk-bytes=65536 replication-backoff=200ms replication-backoff-maximum=1s membership-step-down-delay=150ms replication-lag-threshold=20000
   interconnect liveness: ping-interval=5s ping-timeout=2s 500ms probe-timeout=1s
   cluster identity: production
   trust root: <64 hexadecimal digits>
@@ -1262,5 +1295,6 @@ General notes:
 - materialized state adds scheduler-selected state replicas to the relay rather than a separate
   runtime-node kind; ordinary relays report no replicas
 - ingestors and reingestors construct branch keys, and a relay owner applies branch TTL and
-  `MAX BRANCHES` across all producers for that relay, each partition owner on its own keys
+  `MAX BRANCHES` across all producers for that relay, each partition owner on its own keys within
+  its partition's share
 - `DESCRIBE INGESTOR` exposes runtime-facing ingestor state, including memory-backpressure state and committed Kafka `OFFSET BY DOMAIN` partition assignment

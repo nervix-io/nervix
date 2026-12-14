@@ -12,12 +12,16 @@ use nervix_client_core::split_query_statements;
 
 const LANES: u32 = 16;
 
-fn load(slug: &str) -> LoadedBenchmark {
+fn repository_catalog() -> BenchmarkCatalog {
     let repository_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
         .expect("benchmark crate should be under the repository crates directory");
     BenchmarkCatalog::from_repository_root(repository_root)
+}
+
+fn load(slug: &str) -> LoadedBenchmark {
+    repository_catalog()
         .load(slug)
         .expect("repository benchmark should load")
 }
@@ -28,6 +32,18 @@ fn statements_starting_with(source: &str, prefix: &str) -> usize {
         .iter()
         .filter(|statement| statement.starts_with(prefix))
         .count()
+}
+
+/// Splits rendered Nervix statements as a run does before it submits them. A run stops without a
+/// measurement when the statement grammar refuses them or they hold no statement.
+fn assert_run_accepts(slug: &str, part: &str, source: &str) {
+    let statements = split_query_statements(source).unwrap_or_else(|error| {
+        panic!("{slug}: the rendered Nervix {part} should parse: {error:#}")
+    });
+    assert!(
+        !statements.is_empty(),
+        "{slug}: the rendered Nervix {part} holds no statement"
+    );
 }
 
 /// Vector refuses a configuration with a top-level table it does not define, and its container
@@ -56,15 +72,10 @@ fn vector_tables(rendered: &str) -> BTreeSet<&str> {
 
 #[test]
 fn every_end_to_end_workload_renders_all_three_implementations() {
-    let repository_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("benchmark crate should be under the repository crates directory");
-    let catalog = BenchmarkCatalog::from_repository_root(repository_root);
-    let benchmarks = catalog
+    let benchmarks = repository_catalog()
         .discover()
         .expect("repository benchmark catalog should load");
-    assert_eq!(benchmarks.len(), 6);
+    assert_eq!(benchmarks.len(), 7);
     let dependency_endpoints = BTreeMap::new();
     let inputs = KafkaRenderInputs {
         kafka_bootstrap_servers: "kafka-benchmark:9093",
@@ -113,6 +124,46 @@ fn every_end_to_end_workload_renders_all_three_implementations() {
                     "{slug}: Vector reads no sources"
                 );
                 assert!(tables.contains("sinks"), "{slug}: Vector writes no sinks");
+            }
+        }
+    }
+}
+
+/// Every workload's Nervix graph, and the statements it submits after the start, pass the
+/// statement grammar, not only those of the workloads a focused test names. A grammar change that
+/// leaves a catalog graph behind then fails in the pull request that makes it, not in the next
+/// benchmark run.
+#[test]
+fn every_workload_submits_nervix_statements_the_grammar_accepts() {
+    let dependency_endpoints = BTreeMap::new();
+    let inputs = KafkaRenderInputs {
+        kafka_bootstrap_servers: "kafka-benchmark:9093",
+        input_topic: "benchmark_input",
+        output_topic: "benchmark_output",
+        consumer_group: "benchmark_consumer",
+        lane_count: LANES,
+        dependency_endpoints: &dependency_endpoints,
+    };
+    let benchmarks = repository_catalog()
+        .discover()
+        .expect("repository benchmark catalog should load");
+    for benchmark in benchmarks {
+        let slug = benchmark.slug();
+        let settings = RunSettings::resolve(benchmark.definition(), &[], Some(1))
+            .expect("repository workload settings should resolve");
+        for (name, implementation) in &benchmark.definition().implementations {
+            if !matches!(implementation, Implementation::Nervix(_)) {
+                continue;
+            }
+            let graph = benchmark
+                .render_implementation_with_parameters(name, inputs, &settings.parameters)
+                .expect("repository Nervix graph should render");
+            assert_run_accepts(slug, "graph", &graph);
+            let after_start = benchmark
+                .render_after_start_with_parameters(name, inputs, &settings.parameters)
+                .expect("repository Nervix post-start statements should render");
+            if let Some(after_start) = after_start {
+                assert_run_accepts(slug, "post-start statements", &after_start);
             }
         }
     }

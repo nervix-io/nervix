@@ -42,7 +42,7 @@ impl TeardownPosition {
         warn!(
             step = %self.step,
             runtime,
-            timeout = %humantime::format_duration(deadline.timeout()),
+            shutdown_timeout = %humantime::format_duration(deadline.timeout()),
             "terminal teardown is still running past the shutdown timeout"
         );
     }
@@ -79,7 +79,7 @@ impl TerminalTeardownReport {
             let stays = nervix_primitives::select! {
                 biased;
                 () = self.leaves(&position) => false,
-                () = sleep(due_in) => true,
+                () = nervix_primitives::declare_timer!(deadline, "Names a teardown step that outstays the shutdown timeout", sleep(due_in)) => true,
             };
             if stays {
                 position.report(deadline);

@@ -849,7 +849,7 @@ impl DomainClock {
                 },
             )?;
             nervix_primitives::select! {
-                _ = physical_time.wait_until(physical) => {}
+                _ = nervix_primitives::declare_timer!(deadline, "Wakes when the domain clock reaches the caller's logical deadline", physical_time.wait_until(physical)) => {}
                 changed = changes.changed() => {
                     changed.assured(
                         "the bound clock holds its lifecycle notification sender for every waiter",
@@ -1156,6 +1156,16 @@ impl Runtime {
             .fault_injection
             .pause_domain_clock_progress_if_armed(domain, node, shutdown)
             .await
+    }
+
+    #[cfg(feature = "testing")]
+    pub(crate) fn clock_authority_proposal_probe(
+        &self,
+        node: &nervix_models::ClusterNodeName,
+    ) -> Option<Arc<crate::ClockAuthorityProposalProbe>> {
+        self.inner
+            .fault_injection
+            .clock_authority_proposal_probe(node)
     }
 
     #[cfg(feature = "testing")]

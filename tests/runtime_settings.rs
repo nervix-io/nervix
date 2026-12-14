@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use cucumber::when;
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_primitives::time::Instant;
 
 use crate::{ScenarioWorld, expand_placeholders};
 
@@ -32,6 +33,7 @@ async fn distinct_materialized_rows(
         &path,
         Duration::from_secs(180),
     );
+    let started = Instant::now();
     let mut next = 0_u32;
     while next < count {
         nervix_primitives::task::consume_budget().await;
@@ -54,5 +56,11 @@ async fn distinct_materialized_rows(
                 panic!("materialized fixture batch {next}..{end} was not acknowledged: {error}")
             });
         next = end;
+        if next.is_multiple_of(1024) || next == count {
+            eprintln!(
+                "materialized fixture acknowledged {next}/{count} rows after {:?}",
+                started.elapsed()
+            );
+        }
     }
 }

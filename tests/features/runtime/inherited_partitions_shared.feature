@@ -22,7 +22,7 @@ Feature: Fixed reader counts retain native partition routing
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
-      CREATE <connector> CLIENT upstream CONFIG { '<address_key>' = '<address>' };
+      CREATE <connector> CLIENT upstream CONFIG { <config> };
       CREATE KAFKA CLIENT downstream CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE <connector> TOPIC INGESTOR inherited_reader
         FROM upstream TOPIC 'fixed_input_{{test_id}}'
@@ -30,12 +30,12 @@ Feature: Fixed reader counts retain native partition routing
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER inherited_writer FROM events INSTANCES PER PARTITION
         TO downstream TOPIC 'fixed_output_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING event_codec PARTITION FROM BRANCH INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
@@ -65,8 +65,8 @@ Feature: Fixed reader counts retain native partition routing
     And the cluster reports at least <hops> admitted relay hops
 
     Examples:
-      | cluster_size | broker | connector | address_key       | address         | delivery                                                                         | owners | hops |
-      | 1            | Kafka  | KAFKA     | bootstrap.servers | {{kafka_addr}}  | OFFSET BY CONSUMER GROUP 'fixed_{{test_id}}' START AT EARLIEST                   | 1      | 0    |
-      | 3            | Kafka  | KAFKA     | bootstrap.servers | {{kafka_addr}}  | OFFSET BY CONSUMER GROUP 'fixed_{{test_id}}' START AT EARLIEST                   | 3      | 1    |
-      | 1            | Pulsar | PULSAR    | addr              | {{pulsar_addr}} | SUBSCRIPTION 'fixed_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED | 1      | 0    |
-      | 3            | Pulsar | PULSAR    | addr              | {{pulsar_addr}} | SUBSCRIPTION 'fixed_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED | 3      | 1    |
+      | cluster_size | broker | connector | config                                                   | delivery                                                                         | owners | hops |
+      | 1            | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | OFFSET BY CONSUMER GROUP 'fixed_{{test_id}}' START AT EARLIEST                   | 1      | 0    |
+      | 3            | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | OFFSET BY CONSUMER GROUP 'fixed_{{test_id}}' START AT EARLIEST                   | 3      | 1    |
+      | 1            | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | SUBSCRIPTION 'fixed_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED | 1      | 0    |
+      | 3            | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | SUBSCRIPTION 'fixed_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED | 3      | 1    |

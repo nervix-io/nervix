@@ -71,7 +71,7 @@ mod tests {
         format!(
             "CREATE SYSLOG LISTENER INGESTOR intake FROM syslog_main {options}MODE {mode} ON \
              QUIESCE {quiesce} DECODE USING syslog_codec TO events INHERIT ALL UNPARAMETRIZED \
-             FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             FLUSH IMMEDIATE;"
         )
     }
 

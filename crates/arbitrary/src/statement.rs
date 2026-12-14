@@ -134,6 +134,10 @@ pub enum StatementVariant {
     AlterIngestor,
     AlterReingestor,
     AlterGenerator,
+    AlterWindowProcessor,
+    AlterCorrelator,
+    AlterInferencer,
+    AlterWasmProcessor,
     AlterPlacement,
     Drop,
     DropNode,
@@ -222,6 +226,10 @@ impl StatementVariant {
             Statement::AlterIngestor(_) => Self::AlterIngestor,
             Statement::AlterReingestor(_) => Self::AlterReingestor,
             Statement::AlterGenerator(_) => Self::AlterGenerator,
+            Statement::AlterWindowProcessor(_) => Self::AlterWindowProcessor,
+            Statement::AlterCorrelator(_) => Self::AlterCorrelator,
+            Statement::AlterInferencer(_) => Self::AlterInferencer,
+            Statement::AlterWasmProcessor(_) => Self::AlterWasmProcessor,
             Statement::AlterClient(_) => Self::AlterClient,
             Statement::AlterPlacement(_) => Self::AlterPlacement,
             Statement::AlterParametrizer(_) => Self::AlterParametrizer,
@@ -298,7 +306,6 @@ enum EmitterOperationForm {
     DropBatch,
     SetFlush,
     ErrorArms,
-    SetGeneralError,
     Envelope,
     SetInstances,
     SetLostInFlight,
@@ -333,9 +340,6 @@ impl Arbitrary<'_> {
                 std::time::Duration::from_millis(self.entropy.between(1..=1000)),
             ),
             nervix_models::ClusterParameterChange::OwnershipHandoffPollInterval(
-                std::time::Duration::from_millis(self.entropy.between(1..=1000)),
-            ),
-            nervix_models::ClusterParameterChange::EntityGatePollInterval(
                 std::time::Duration::from_millis(self.entropy.between(1..=1000)),
             ),
             nervix_models::ClusterParameterChange::DomainDrainPollInterval(
@@ -608,10 +612,7 @@ impl Arbitrary<'_> {
                 })
             }
             StatementVariant::AlterParametrizer => {
-                let operations =
-                    self.operations(|arbitrary| AlterParametrizerOperation::SetPartitions {
-                        partitions: arbitrary.parametrizer_partitions(),
-                    });
+                let operations = self.operations(Self::alter_parametrizer_operation);
                 Statement::AlterParametrizer(AlterParametrizer {
                     parametrizer: self.name(),
                     operations,
@@ -719,6 +720,30 @@ impl Arbitrary<'_> {
                 Statement::AlterGenerator(AlterGenerator {
                     generator: self.name(),
                     operations,
+                })
+            }
+            StatementVariant::AlterWindowProcessor => {
+                Statement::AlterWindowProcessor(nervix_models::AlterWindowProcessor {
+                    window_processor: self.name(),
+                    operations: self.operations(Self::alter_error_arms_operation),
+                })
+            }
+            StatementVariant::AlterCorrelator => {
+                Statement::AlterCorrelator(nervix_models::AlterCorrelator {
+                    correlator: self.name(),
+                    operations: self.operations(Self::alter_error_arms_operation),
+                })
+            }
+            StatementVariant::AlterInferencer => {
+                Statement::AlterInferencer(nervix_models::AlterInferencer {
+                    inferencer: self.name(),
+                    operations: self.operations(Self::alter_error_arms_operation),
+                })
+            }
+            StatementVariant::AlterWasmProcessor => {
+                Statement::AlterWasmProcessor(nervix_models::AlterWasmProcessor {
+                    wasm_processor: self.name(),
+                    operations: self.operations(Self::alter_error_arms_operation),
                 })
             }
             StatementVariant::AlterPlacement => {
@@ -1310,6 +1335,19 @@ impl Arbitrary<'_> {
         }
     }
 
+    /// A change of a parametrizer's partition count or of its maximum, each as likely.
+    fn alter_parametrizer_operation(&mut self) -> AlterParametrizerOperation {
+        if self.entropy.flag() {
+            AlterParametrizerOperation::SetPartitions {
+                partitions: self.parametrizer_partitions(),
+            }
+        } else {
+            AlterParametrizerOperation::SetMaxBranches {
+                max_branches: self.positive_u64(),
+            }
+        }
+    }
+
     fn alter_relay_operation(&mut self) -> AlterRelayOperation {
         let relay = self.create_relay();
         match self.entropy.byte() % 5 {
@@ -1346,7 +1384,7 @@ impl Arbitrary<'_> {
         } else {
             ParametrizationScope::PerRoute
         };
-        let choices = if parametrization { 17 } else { 16 };
+        let choices = if parametrization { 18 } else { 17 };
         match self.entropy.byte() % choices {
             0 => AlterProcessorOperation::AddFrom {
                 relay: self.name(),
@@ -1395,9 +1433,26 @@ impl Arbitrary<'_> {
                 relay: self.name(),
                 alteration: self.error_arms_alteration(),
             },
+            16 => AlterProcessorOperation::AlterErrorArms {
+                alteration: self.error_arms_alteration(),
+            },
             _ => AlterProcessorOperation::SetParametrization {
                 parametrization: self.node_parametrization(),
             },
+        }
+    }
+
+    /// One operation of an `ALTER` that changes only a processor's error arms.
+    fn alter_error_arms_operation(&mut self) -> nervix_models::AlterErrorArmsOperation {
+        if self.entropy.flag() {
+            nervix_models::AlterErrorArmsOperation::AlterErrorArms {
+                alteration: self.error_arms_alteration(),
+            }
+        } else {
+            nervix_models::AlterErrorArmsOperation::AlterRouteErrorArms {
+                relay: self.name(),
+                alteration: self.error_arms_alteration(),
+            }
         }
     }
 
@@ -1430,7 +1485,6 @@ impl Arbitrary<'_> {
             EmitterOperationForm::SetAttachment,
             EmitterOperationForm::SetFlush,
             EmitterOperationForm::ErrorArms,
-            EmitterOperationForm::SetGeneralError,
         ];
         let capabilities = kind.capabilities();
         if let EmitterReferenceKind::Client(_) | EmitterReferenceKind::StorageClient(_) =
@@ -1530,9 +1584,6 @@ impl Arbitrary<'_> {
             },
             EmitterOperationForm::ErrorArms => AlterEmitterOperation::AlterErrorArms {
                 alteration: self.error_arms_alteration(),
-            },
-            EmitterOperationForm::SetGeneralError => AlterEmitterOperation::SetGeneralError {
-                policy: self.general_error_policy(),
             },
             EmitterOperationForm::Envelope => AlterEmitterOperation::AlterEnvelope {
                 alteration: Box::new(self.envelope_alteration(kind)),
@@ -1696,8 +1747,8 @@ impl Arbitrary<'_> {
 
     /// One operation every ingestor accepts, whose `SET FROM` states a source `source` builds and
     /// whose changes `change` builds. Plexus writes `SET CLIENT` only for an entity that reads
-    /// through a client, and `SET RATE LIMIT` and `DROP RATE LIMIT` only for an entity that holds
-    /// its source back in some delivery mode.
+    /// through a client, and `SET RATE LIMIT` and `DROP RATE LIMIT` only for an entity that accepts
+    /// an allowance in some delivery mode.
     fn alter_ingestor_operation<Source: IngestorEntityModel>(
         &mut self,
         source: impl Fn(&mut Self) -> Source,
@@ -1707,7 +1758,10 @@ impl Arbitrary<'_> {
             Source::KIND.capabilities().reference,
             IngestorReferenceKind::Client(_)
         );
-        let holds_its_source_back = Source::KIND.capabilities().rate_limit.holds_in_some_mode();
+        let accepts_rate_limit = Source::KIND
+            .capabilities()
+            .rate_limit
+            .accepts_in_some_mode();
         match self.entropy.byte() % 16 {
             0 => AlterIngestorOperation::SetSource {
                 source: source(self),
@@ -1754,20 +1808,20 @@ impl Arbitrary<'_> {
                 relay: self.name(),
                 alteration: self.construction_alteration(RouteShape::Transforming),
             },
-            12 if holds_its_source_back || self.domain != Domain::Plexus => {
+            12 if accepts_rate_limit || self.domain != Domain::Plexus => {
                 AlterIngestorOperation::SetRateLimit {
                     limits: self.written_rate_limits(),
                 }
             }
-            13 if holds_its_source_back || self.domain != Domain::Plexus => {
+            13 if accepts_rate_limit || self.domain != Domain::Plexus => {
                 AlterIngestorOperation::DropRateLimit
             }
             14 => AlterIngestorOperation::AlterRouteErrorArms {
                 relay: self.name(),
                 alteration: self.error_arms_alteration(),
             },
-            _ => AlterIngestorOperation::SetGeneralError {
-                policy: self.general_error_policy(),
+            _ => AlterIngestorOperation::AlterErrorArms {
+                alteration: self.error_arms_alteration(),
             },
         }
     }

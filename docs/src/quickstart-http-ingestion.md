@@ -4,7 +4,7 @@ Orders do not have to come through a broker. Nervix hosts its own inbound HTTP e
 declare a virtual host and a path, attach an ingestor, and POST records straight at the server.
 See [`HTTP ENDPOINT` And `WEBSOCKETS ENDPOINT`](ingestors.md#http-endpoint-and-websockets-endpoint).
 
-Inbound endpoints are served by the node itself on its HTTP listener — `--http-listen-addr`,
+Inbound endpoints are served by the node itself on its HTTP listener — `--endpoint-http-listen-addr`,
 `0.0.0.0:8080` by default (TLS-enabled vhosts use the separate HTTPS listener instead).
 
 ## Declare The Endpoint
@@ -31,8 +31,7 @@ CREATE HTTP ENDPOINT INGESTOR http_orders
   TO orders_http
     INHERIT ALL
     UNPARAMETRIZED
-    FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+    FLUSH IMMEDIATE;
 
 COMMIT;
 ```
@@ -65,8 +64,8 @@ The server answers `202 Accepted` and the record appears in the subscription. Re
 unknown host or path get `404`, and anything other than `POST` gets `405`.
 
 One thing `202` does **not** mean: that the payload decoded. Dispatch is fire-and-forget — a body
-that fails the codec is reported by the ingestor's `ON GENERAL ERROR` policy, not back to the HTTP
-client. Verify through the subscription, not the status code.
+that fails the codec goes to the ingestor's own error arms, and is reported when none handles it,
+not back to the HTTP client. Verify through the subscription, not the status code.
 
 Next: reshape foreign JSON at the boundary in
 [JAQ Transformations](./quickstart-jaq-transformations.md).

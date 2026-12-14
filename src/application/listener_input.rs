@@ -228,9 +228,13 @@ impl InputAccounting {
         let charge = initial
             .checked_add(body_share)
             .ok_or_else(|| Report::new(InputRefusal::MemoryCapacity))?;
-        let reservation = timeout(
-            deadline.remaining(),
-            executor.reserve(MemoryClass::Intake, charge),
+        let reservation = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(
+                deadline.remaining(),
+                executor.reserve(MemoryClass::Intake, charge),
+            )
         )
         .await
         .map_err(Report::new)
@@ -579,9 +583,13 @@ impl BodyBuffer {
             share => {
                 drop(share);
                 within_the_class(executor, held, charge)?;
-                timeout(
-                    deadline.remaining(),
-                    executor.reserve(MemoryClass::Intake, charge),
+                nervix_primitives::declare_timer!(
+                    deadline,
+                    "Bounds the wait by the operation's deadline",
+                    timeout(
+                        deadline.remaining(),
+                        executor.reserve(MemoryClass::Intake, charge),
+                    )
                 )
                 .await
                 .map_err(Report::new)
@@ -658,9 +666,13 @@ impl BodyBuffer {
                 .checked_sub(reservation.bytes())
                 .assured("a charge that could not grow holds less than its target");
             within_the_class(executor, input, overlap)?;
-            let granted = timeout(
-                deadline.remaining(),
-                executor.reserve(MemoryClass::Intake, extra),
+            let granted = nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout(
+                    deadline.remaining(),
+                    executor.reserve(MemoryClass::Intake, extra),
+                )
             )
             .await
             .map_err(Report::new)
@@ -804,10 +816,14 @@ pub(super) async fn collect(
     let mut total = 0_u64;
     loop {
         nervix_primitives::task::consume_budget().await;
-        let next = timeout(deadline.remaining(), body.frame())
-            .await
-            .map_err(Report::new)
-            .change_context(InputRefusal::BodyTimeout)?;
+        let next = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(deadline.remaining(), body.frame())
+        )
+        .await
+        .map_err(Report::new)
+        .change_context(InputRefusal::BodyTimeout)?;
         let Some(frame) = next else {
             break;
         };

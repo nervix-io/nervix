@@ -7,8 +7,10 @@
 //!   connection, the budget and order of the address attempts, the TLS handshake against the
 //!   configured host with the client's identity, telling a broker's refusal of the TLS session
 //!   from a failed handshake, handing the established transport to Lapin for the AMQP handshake,
-//!   the budget its owner opens a channel within, keeping the broker's answer to a step it refused
-//!   beneath its owner's context, and ending a connection that does not open within that budget.
+//!   the budget its owner opens a channel within, the bound its owner puts on the deliveries a
+//!   consumer of the connection buffers before Lapin stops reading it, keeping the broker's answer
+//!   to a step it refused beneath its owner's context, and ending a connection that does not open
+//!   within that budget.
 //! - **Depends on.** The connector contract's client configuration helpers and deadlines, the
 //!   crate's address and answer owners, `nervix-dns`, `error-stack`, the recovery classes, Rustls's
 //!   PEM and alert types, Lapin's transport hook and its async runtime, `socket2` for the second
@@ -78,6 +80,7 @@
 use std::{
     io,
     net::{Shutdown, SocketAddr},
+    num::NonZeroUsize,
     path::PathBuf,
     time::Duration,
 };
@@ -329,7 +332,13 @@ impl OpeningBudget {
         operation: &'static str,
         step: impl Future<Output = lapin::Result<T>>,
     ) -> Result<T, OpeningStepFailure> {
-        match timeout(self.deadline.remaining(), step).await {
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(self.deadline.remaining(), step)
+        )
+        .await
+        {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) => Err(OpeningStepFailure::Failed(error)),
             Err(_) => Err(OpeningStepFailure::Elapsed(
@@ -446,6 +455,9 @@ pub(crate) struct RabbitMqBroker {
     /// How long one connection may take, from resolving the host until its owner's channel is
     /// open.
     connect_timeout: ConfiguredDeadline,
+    /// How many deliveries a consumer of each connection may buffer before Lapin stops reading the
+    /// connection, so that TCP holds the broker back; unbounded where the owner sets none.
+    consumer_buffer: Option<NonZeroUsize>,
 }
 
 /// How a connection to the broker is carried, as the scheme of its address says.
@@ -550,7 +562,26 @@ impl RabbitMqBroker {
             transport,
             dns,
             connect_timeout,
+            consumer_buffer: None,
         })
+    }
+
+    /// The broker whose connections stop being read while a consumer of them buffers `capacity`
+    /// deliveries its owner has not taken, or, without a capacity, whose consumers buffer what the
+    /// broker sends.
+    pub(crate) fn with_consumer_buffer(mut self, capacity: Option<NonZeroUsize>) -> Self {
+        self.consumer_buffer = capacity;
+        self
+    }
+
+    /// What Lapin is told about a connection: the bound on what a consumer of it buffers, where its
+    /// owner sets one.
+    fn connection_properties(&self) -> ConnectionProperties {
+        let properties = ConnectionProperties::default();
+        match self.consumer_buffer {
+            Some(capacity) => properties.with_max_buffered_deliveries(capacity),
+            None => properties,
+        }
     }
 
     /// The PEM CA chain of the client's `tls_ca_file`, when it names one.
@@ -656,7 +687,13 @@ impl RabbitMqBroker {
             nervix_primitives::task::consume_budget().await;
             let address = attempt.address;
             let share = attempt.budget;
-            match timeout(share, runtime.tcp_connect_addr(address)).await {
+            match nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout(share, runtime.tcp_connect_addr(address))
+            )
+            .await
+            {
                 Ok(Ok(stream)) => {
                     let socket = OpeningSocket::hold(&stream, self.host())?;
                     return Ok(DialledBroker {
@@ -702,7 +739,13 @@ impl RabbitMqBroker {
             cert_chain: ca_chain.as_deref(),
         };
         let remaining = deadline.remaining();
-        match timeout(remaining, stream.into_tls(self.host(), config)).await {
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(remaining, stream.into_tls(self.host(), config))
+        )
+        .await
+        {
             Ok(Ok(secured)) => Ok(secured),
             Ok(Err(error)) => Err(self.tls_failure(error)),
             Err(_) => Err(Report::new(
@@ -763,7 +806,7 @@ impl RabbitMqBroker {
                     Err(_) => Err(lapin::Error::from(io::Error::other(TransportTakenTwice))),
                 }
             },
-            ConnectionProperties::default(),
+            self.connection_properties(),
         );
         let handshake = budget
             .within("the AMQP handshake with the broker", connected)

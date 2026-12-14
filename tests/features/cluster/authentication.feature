@@ -15,7 +15,7 @@ Feature: Authentication
       """
       raft.current_leader:
       """
-    When the client connects to the leader node as user "auth_user" with password "wrong-password"
+    When the client connects to the leader node as user "auth_user" with password "wrong-sign-in-password"
     Then the last command error contains
       """
       authentication failed
@@ -28,7 +28,7 @@ Feature: Authentication
 
   Scenario: Web console rejects an invalid password
     Given a 1 node nervix cluster is started
-    When the web console is opened on the leader node with password "wrong-password"
+    When the web console is opened on the leader node with password "wrong-sign-in-password"
     Then selector ".auth-panel" contains "Authentication failed"
 
   Scenario: Web console accepts the configured password
@@ -42,7 +42,7 @@ Feature: Authentication
       """
       CREATE USER throttled_user WITH PASSWORD 'created-password';
       """
-    And the client attempts to connect to the leader node as user "throttled_user" with password "wrong-password" 18 times
+    And the client attempts to connect to the leader node as user "throttled_user" with password "wrong-sign-in-password" 18 times
     Then the last command error contains
       """
       authentication failed

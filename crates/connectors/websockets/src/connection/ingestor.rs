@@ -384,9 +384,13 @@ impl WebsocketsConnectionIngestor {
             .connection
             .as_mut()
             .verified("the installed connection requested its ping above");
-        let write = timeout(
-            WEBSOCKETS_CONTROL_FRAME_BUDGET,
-            connection.relay.send_own(Message::Ping(Vec::new())),
+        let write = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(
+                WEBSOCKETS_CONTROL_FRAME_BUDGET,
+                connection.relay.send_own(Message::Ping(Vec::new())),
+            )
         );
         let Some(outcome) = cancellation.unless_cancelled(write).await else {
             return Ok(WebsocketPingOutcome::Interrupted);
@@ -460,14 +464,18 @@ impl WebsocketsConnectionIngestor {
                 }
             }
         };
-        timeout(WEBSOCKETS_CONTROL_FRAME_BUDGET, closing)
-            .await
-            .map_err(|elapsed| {
-                WebsocketsConnectionIngestorFailure::CloseTimeout {
-                    budget: WEBSOCKETS_CONTROL_FRAME_BUDGET,
-                }
-                .expired(elapsed)
-            })?
+        nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(WEBSOCKETS_CONTROL_FRAME_BUDGET, closing)
+        )
+        .await
+        .map_err(|elapsed| {
+            WebsocketsConnectionIngestorFailure::CloseTimeout {
+                budget: WEBSOCKETS_CONTROL_FRAME_BUDGET,
+            }
+            .expired(elapsed)
+        })?
     }
 
     /// The read failure of a connection whose peer sent Close, after the reply the transport
@@ -485,9 +493,13 @@ impl WebsocketsConnectionIngestor {
             .connection
             .take()
             .verified("the installed transport yielded the Close");
-        let answered = timeout(
-            WEBSOCKETS_CONTROL_FRAME_BUDGET,
-            connection.relay.flush_reply(),
+        let answered = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(
+                WEBSOCKETS_CONTROL_FRAME_BUDGET,
+                connection.relay.flush_reply(),
+            )
         )
         .await;
         let report = Report::new(failure);
@@ -673,18 +685,22 @@ impl IngestorConnector for WebsocketsConnectionIngestor {
         let mut connected = None;
         for attempt in budget.attempts(&addresses) {
             nervix_primitives::task::consume_budget().await;
-            let result = timeout(attempt.budget, async {
-                let stream = TcpStream::connect(attempt.address)
+            let result = nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout(attempt.budget, async {
+                    let stream = TcpStream::connect(attempt.address)
+                        .await
+                        .map_err(tokio_tungstenite::tungstenite::Error::Io)?;
+                    client_async_tls_with_config(
+                        request.clone(),
+                        stream,
+                        Some(self.transport_config),
+                        self.tls_connector.clone(),
+                    )
                     .await
-                    .map_err(tokio_tungstenite::tungstenite::Error::Io)?;
-                client_async_tls_with_config(
-                    request.clone(),
-                    stream,
-                    Some(self.transport_config),
-                    self.tls_connector.clone(),
-                )
-                .await
-            })
+                })
+            )
             .await;
             match result {
                 Ok(Ok(connection)) => {
@@ -734,8 +750,12 @@ impl IngestorConnector for WebsocketsConnectionIngestor {
                     | WebsocketSignalingError::PeerClosedWithoutStatus =
                         failure.current_context()
                     {
-                        let answered =
-                            timeout(WEBSOCKETS_CONTROL_FRAME_BUDGET, relay.flush_reply()).await;
+                        let answered = nervix_primitives::declare_timer!(
+                            deadline,
+                            "Bounds the wait by the operation's deadline",
+                            timeout(WEBSOCKETS_CONTROL_FRAME_BUDGET, relay.flush_reply())
+                        )
+                        .await;
                         failure = match answered {
                             Ok(Ok(())) => failure,
                             Ok(Err(error)) => failure.attach_printable(error),
@@ -1111,10 +1131,10 @@ mod tests {
                 .assured("the upgrade succeeds")
         };
         let (resumed, peer) = tokio::join!(ingestor.resume(&host), server);
-        assert_eq!(
+        assert!(matches!(
             resumed.assured("the ingestor resumes"),
             IngestorResume::Ready
-        );
+        ));
         (ingestor, peer)
     }
 
@@ -1707,13 +1727,13 @@ mod tests {
         let mut ingestor = WebsocketsConnectionIngestor::open(plan, &host, 0)
             .await
             .assured("the ingestor can open");
-        assert_eq!(
+        assert!(matches!(
             ingestor
                 .resume(&host)
                 .await
                 .assured("the second address is reachable"),
             IngestorResume::Ready
-        );
+        ));
         let (authority, path) = server.await.assured("the server task completes");
         assert_eq!(authority, format!("websocket.nervix.test:{port}"));
         assert_eq!(path, "/socket/path?item=42");
@@ -1784,10 +1804,10 @@ mod tests {
             ingestor.resume(&host),
             answer_subprotocol(&listener, Some("v1.events"))
         );
-        assert_eq!(
+        assert!(matches!(
             resumed.assured("the peer selected an offered subprotocol"),
             IngestorResume::Ready
-        );
+        ));
         // The offer is written as its tokens joined by commas alone.
         assert_eq!(offer.as_deref(), Some("v2.events,v1.events"));
         let mut peer = upgraded.assured("the upgrade succeeds");
@@ -1967,13 +1987,13 @@ mod tests {
         let mut ingestor = WebsocketsConnectionIngestor::open(plan, &host, 0)
             .await
             .assured("the ingestor can open");
-        assert_eq!(
+        assert!(matches!(
             ingestor
                 .resume(&host)
                 .await
                 .assured("the IPv6 endpoint is reachable"),
             IngestorResume::Ready
-        );
+        ));
         server.await.assured("the server task completes");
         assert_eq!(fixture.authority.total_questions(), 0);
     }

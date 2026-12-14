@@ -37,13 +37,13 @@ Feature: HTTP client transport contract
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
@@ -53,8 +53,7 @@ Feature: HTTP client transport contract
         INHERIT ALL
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_requests
-          SET event_id = input.event_id, message = error.message
-        ON GENERAL ERROR LOG;
+          SET event_id = input.event_id, message = error.message;
       CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
       START;
       """
@@ -110,13 +109,13 @@ Feature: HTTP client transport contract
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000, 'follow_redirects' = true
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
@@ -125,7 +124,7 @@ Feature: HTTP client transport contract
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING event_body_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION polled_subscription TO polled;
       START;
       """
@@ -196,13 +195,13 @@ Feature: HTTP client transport contract
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000, 'follow_redirects' = true
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
@@ -212,8 +211,7 @@ Feature: HTTP client transport contract
         INHERIT ALL
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_requests
-          SET event_id = input.event_id, message = error.message
-        ON GENERAL ERROR LOG;
+          SET event_id = input.event_id, message = error.message;
       CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
       START;
       """
@@ -267,13 +265,13 @@ Feature: HTTP client transport contract
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000, 'follow_redirects' = true
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO observed INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO observed INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
@@ -283,8 +281,7 @@ Feature: HTTP client transport contract
         INHERIT ALL
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO observed
-          SET user_id = 0, event_id = input.event_id, message = error.message
-        ON GENERAL ERROR LOG;
+          SET user_id = 0, event_id = input.event_id, message = error.message;
       CREATE SUBSCRIPTION observed_subscription TO observed;
       START;
       """
@@ -334,7 +331,7 @@ Feature: HTTP client transport contract
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000, 'follow_redirects' = true
       };
@@ -347,8 +344,7 @@ Feature: HTTP client transport contract
         INHERIT ALL
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_requests
-          SET event_id = input.event_id, message = error.message
-        ON GENERAL ERROR LOG;
+          SET event_id = input.event_id, message = error.message;
       CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
       START;
       """
@@ -396,7 +392,7 @@ Feature: HTTP client transport contract
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = 'http://receiver-{{test_id}}.invalid:{{http_receiver_port.api}}',
         'timeout_ms' = 5000,
@@ -404,7 +400,7 @@ Feature: HTTP client transport contract
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
@@ -412,7 +408,7 @@ Feature: HTTP client transport contract
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING event_body_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION polled_subscription TO polled;
       START;
       """
@@ -477,7 +473,7 @@ Feature: HTTP client transport contract
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api MOUNT receiver_tls VERSION 1 CONFIG {
         'endpoint' = 'https://receiver-{{test_id}}.invalid:{{http_receiver_port.secure}}',
         'timeout_ms' = 5000,
@@ -486,7 +482,7 @@ Feature: HTTP client transport contract
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
@@ -494,7 +490,7 @@ Feature: HTTP client transport contract
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING event_body_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION polled_subscription TO polled;
       START;
       """
@@ -557,7 +553,7 @@ Feature: HTTP client transport contract
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api MOUNT receiver_tls VERSION 1 CONFIG {
         'endpoint' = 'https://127.0.0.1:{{http_receiver_port.secure}}',
         'timeout_ms' = 5000,
@@ -567,7 +563,7 @@ Feature: HTTP client transport contract
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
@@ -575,7 +571,7 @@ Feature: HTTP client transport contract
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING event_body_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION polled_subscription TO polled;
       START;
       """
@@ -633,7 +629,7 @@ Feature: HTTP client transport contract
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api MOUNT receiver_tls VERSION 1 CONFIG {
         'endpoint' = 'https://receiver-{{test_id}}.invalid:{{http_receiver_port.secure}}',
         'timeout_ms' = 5000,
@@ -642,7 +638,7 @@ Feature: HTTP client transport contract
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
@@ -650,7 +646,7 @@ Feature: HTTP client transport contract
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING event_body_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION polled_subscription TO polled;
       START;
       """
@@ -689,11 +685,11 @@ Feature: HTTP client transport contract
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER published FROM polled
         TO api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING polled_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then HTTP receiver "api" eventually captures a request with request line "GET /"
@@ -723,7 +719,7 @@ Feature: HTTP client transport contract
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER published FROM polled
         TO api
           METHOD 'POST'
@@ -731,7 +727,7 @@ Feature: HTTP client transport contract
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING polled_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then HTTP receiver "api" eventually captures a request with request line "GET /"
@@ -765,7 +761,7 @@ Feature: HTTP client transport contract
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     Then within "20s" DESCRIBE INGESTOR "poller" on the leader node contains

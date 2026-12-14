@@ -24,6 +24,7 @@ Feature: ZeroMQ ingestion
         CONFIG {
           'addr' = '{{zeromq_ingest_addr}}',
           'bind' = 'true',
+          'max_connections' = '16',
           'max_message_size' = '16777216'
         };
         CREATE ZEROMQ PULL INGESTOR zeromq_notifications
@@ -34,8 +35,7 @@ Feature: ZeroMQ ingestion
         INHERIT ALL
         PARAMETRIZED BY by_zeromq_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -81,6 +81,7 @@ Feature: ZeroMQ ingestion
         CONFIG {
           'addr' = '{{zeromq_ingest_addr}}',
           'bind' = 'true',
+          'max_connections' = '16',
           'max_message_size' = '16777216'
         };
         CREATE ZEROMQ PULL INGESTOR zeromq_notifications
@@ -90,8 +91,7 @@ Feature: ZeroMQ ingestion
         INHERIT ALL
         PARAMETRIZED BY by_zeromq_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -161,6 +161,7 @@ Feature: ZeroMQ ingestion
         CONFIG {
           'addr' = '{% if zeromq_feed %}{{zeromq_ingest_addr}}{% endif %}',
           'bind' = 'true',
+          'max_connections' = '16',
           'max_message_size' = '16777216'
         };
         CREATE ZEROMQ PULL INGESTOR zeromq_notifications
@@ -170,8 +171,7 @@ Feature: ZeroMQ ingestion
         INHERIT ALL
         PARAMETRIZED BY by_zeromq_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -232,6 +232,7 @@ Feature: ZeroMQ ingestion
         CONFIG {
           'addr' = '{{zeromq_ingest_addr}}',
           'bind' = 'true',
+          'max_connections' = '16',
           'max_message_size' = '16777216'
         };
         CREATE ZEROMQ PULL INGESTOR zeromq_notifications
@@ -241,8 +242,7 @@ Feature: ZeroMQ ingestion
         INHERIT ALL
         PARAMETRIZED BY by_zeromq_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -284,14 +284,14 @@ Feature: ZeroMQ ingestion
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
         'addr' = 'ipc:///nonexistent-{{test_id}}/pull.sock',
         'bind' = 'true',
+        'max_connections' = '16',
         'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PULL INGESTOR zeromq_notifications
         FROM zeromq_main MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "20s" DESCRIBE INGESTOR "zeromq_notifications" on the leader node contains
@@ -323,11 +323,12 @@ Feature: ZeroMQ ingestion
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
         'addr' = '{{zeromq_ingest_addr}}',
         'bind' = 'true',
+        'max_connections' = '16',
         'max_message_size' = '1024'
       };
       CREATE ZEROMQ PULL INGESTOR zeromq_notifications FROM zeromq_main MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -366,11 +367,12 @@ Feature: ZeroMQ ingestion
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
         'addr' = '{{zeromq_ingest_addr}}',
         'bind' = 'true',
+        'max_connections' = '16',
         'max_message_size' = '262144'
       };
       CREATE ZEROMQ PULL INGESTOR zeromq_notifications FROM zeromq_main MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -393,3 +395,55 @@ Feature: ZeroMQ ingestion
       | 3            | a second READY                  |
       | 3            | an empty command                |
       | 3            | 16384 empty frames in one write |
+
+  # A listening ZeroMQ ingestor's socket holds at most its client's max_connections connections.
+  # One more is closed before the node sends it anything, and the peers it holds keep delivering.
+  Scenario Outline: A listening ZeroMQ ingestor closes a connection beyond max_connections and keeps receiving from the peers it holds
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE ZEROMQ CLIENT zeromq_main CONFIG {
+        'addr' = '{{zeromq_ingest_addr}}',
+        'bind' = 'true',
+        'max_connections' = '2',
+        'max_message_size' = '16777216'
+      };
+      CREATE ZEROMQ PULL INGESTOR zeromq_notifications
+        FROM zeromq_main MODE NO ACK
+        ON QUIESCE SUSPEND DECODE USING notification_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      CREATE SUBSCRIPTION notifications_subscription TO notifications;
+      START;
+      """
+    And 2 ZeroMQ PUSH peers connect to the ingest endpoint
+    Then a ZeroMQ peer connecting to the ingest endpoint is closed before the node sends anything within "10s"
+    When ZeroMQ PUSH peer 1 publishes
+      """
+      {"user_id":41}
+      """
+    Then the relay subscription receives a payload
+      """
+      "user_id":41
+      """
+    When ZeroMQ PUSH peer 2 publishes
+      """
+      {"user_id":42}
+      """
+    Then the relay subscription receives a payload
+      """
+      "user_id":42
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

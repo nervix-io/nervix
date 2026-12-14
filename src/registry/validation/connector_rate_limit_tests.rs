@@ -1,8 +1,8 @@
 //! `RATE LIMIT` admission through the production registry validators.
 //!
 //! Layer: test harness.
-//! - **Owns.** The refusals of a clause written where its entity cannot hold its source back, of a
-//!   clause that declares no allowance, and of a measure the host cannot run before decoding.
+//! - **Owns.** Admission of a clause a held source honors, refusals of a clause that declares no
+//!   allowance, and refusals of a measure the host cannot run before decoding.
 //! - **Depends on.** Typed Models and pure registry validation inputs.
 //! - **Must not know.** Connector drivers, runtime execution, storage or scheduling.
 
@@ -182,7 +182,7 @@ fn a_clause_that_declares_no_allowance_is_refused_by_its_position() {
 }
 
 #[test]
-fn a_clause_under_a_mode_that_cannot_hold_its_source_back_is_refused_naming_the_mode() {
+fn a_rabbitmq_no_ack_ingestor_admits_a_clause_its_held_source_honors() {
     let bytes = vec![3; 1024];
     let kind = IngestorEntityKind::RabbitMq(RabbitMqIngestorEntity::Queue);
     let mut ingestor = Arbitrary::new(&bytes, Domain::Plexus).create_ingestor_from(kind);
@@ -194,22 +194,5 @@ fn a_clause_under_a_mode_that_cannot_hold_its_source_back_is_refused_naming_the_
     };
     entity.mode = RabbitMqIngestMode::NoAck;
     entity.rate_limits = RateLimits::from(vec![clause("10", None, "1s")]);
-    let error = clauses(&ingestor).expect_err("RABBITMQ QUEUE pushes every delivery under NO ACK");
-    assert!(
-        matches!(
-            error.current_context(),
-            RegistryError::InvalidConnectorDeclaration {
-                issue: ConnectorDeclarationIssue::RateLimit(_),
-                ..
-            }
-        ),
-        "{error:?}"
-    );
-    assert!(
-        error.to_string().contains(
-            "RABBITMQ QUEUE ingestors in MODE NO ACK cannot hold their source back, so they take \
-             no RATE LIMIT"
-        ),
-        "{error}"
-    );
+    clauses(&ingestor).assured("RABBITMQ QUEUE in MODE NO ACK accepts this rate limit");
 }

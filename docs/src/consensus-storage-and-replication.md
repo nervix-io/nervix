@@ -124,6 +124,29 @@ the tenure and with the node's consensus. A leader cut off before its first entr
 waits until it reaches a quorum or its tenure ends. Reads through an `Observer` keep their contract:
 they return what their node applied, and wait for nothing.
 
+### Waiting To Write
+
+The leader can accept a new write while its lease is confirmed. A lease is the period during
+which the leader can record changes after a majority of voters acknowledged it.
+The consensus crate reads the most recent majority acknowledgement from Raft and uses Raft's
+configured lease length. The sole voter in a one-node cluster can write as soon as it leads.
+Unrelated log and heartbeat metrics leave a waiting writer asleep.
+
+The wait returns once the leader has a usable lease in the term the writer was waiting for.
+A writer that was refused can require an acknowledgement newer than the one it used. Raft
+checks again when a write reaches it. The wait ends with loss of the term, Raft shutdown,
+or caller cancellation.
+
+| Why a proposal was refused | What lets the operation continue |
+| --- | --- |
+| Another node leads, a transfer forwards the write, or an election has left the leader unknown | The topology publication reports the next election. A clock move is reconsidered by the node that leads. |
+| The same leader has an unconfirmed lease | A majority replies and confirms its lease in the same term. |
+| The domain is held for a mutation | The committed-state publication lets the clock reconciler see the hold's release. It can keep reconciling other domains. |
+| The retained log stays above its cap for the admission deadline | The store announces a successful removal after recording the new byte count. The same event covers purges and truncations. The waiter reads the current size and retries when it fits. |
+| A voter promotion or another membership change times out | Membership reconciliation follows Raft's progress for the learner. |
+| Raft stops after a storage failure or a fatal write failure | The local wait ends. A new leader or restarted node needs its usual readiness before it proposes. |
+| The state machine returns a response that does not belong to the command | The operation ends with a diagnostic because its outcome is unknown. |
+
 ### Storage Working Sets
 
 Every storage operation charged to the Commands class reserves the same 16 MiB working set: an
@@ -259,6 +282,16 @@ acknowledged early. See [Coordinated Reset](./wasm-state.md#coordinated-reset).
 The leader keeps one ordered append stream to each follower. That stream uses the replication pool;
 heartbeats and leadership probes use a separate management connection so a slow or flow-controlled
 log transfer cannot consume the path that maintains the leader lease.
+
+When the leader cannot reach a follower, OpenRaft pauses before it replicates to that follower
+again: 200 milliseconds at first, doubling to one second, set by `--raft-replication-backoff` and
+`--raft-replication-backoff-maximum`. OpenRaft sleeps that pause itself, and only the end of the
+replication stream cuts it short: the adapter supplies the series of pauses and cannot end one
+that has started. The return of the follower's link therefore does not end the pause, unlike a
+request the interconnect sends again ([Sending A Request
+Again](./interconnect.md#sending-a-request-again)), and copying to a follower whose connection
+returns resumes at most one pause later. It is the one retry towards another node that keeps its own
+settings, a declared retry of the library.
 
 Before opening an append stream, the network adapter consumes the caller's first request. OpenRaft
 applies its retry delay and cancellation while producing that input; even an immediate local
@@ -496,13 +529,28 @@ A node starts one snapshot after either of these thresholds is crossed:
 Only a completed snapshot permits covered log entries to be purged. By default the node retains the
 newest 1,000 covered entries or 64 MiB of covered suffix, whichever bound is reached first. Entries
 newer than the snapshot remain regardless of those settings. A failed or unfinished build therefore
-does not remove the log needed to recover. On every retention pass, the retention boundary scan
-walks back from the snapshot index until it reaches either bound, reading each covered entry it
-passes, as Commands work ([Storage Working Sets](#storage-working-sets)).
+does not remove the log needed to recover. The retention boundary scan walks back from the snapshot
+index until it reaches either bound, reading each covered entry it passes, as Commands work
+([Storage Working Sets](#storage-working-sets)).
+
+Retention acts when the log changes and never on a schedule. The ordered storage operation that
+changes a counter announces the change: the append whose bytes take the count since the completed
+snapshot from below the byte threshold to it announces the crossing, and every purge and truncation
+that removes entries announces the removal once it has recorded the bytes the log retains. Other
+appends announce nothing and take no lock. The retention task waits for the crossing, for a removal
+and for Raft's snapshot progress, which changes only when a snapshot completes, and ends when Raft
+stops. It asks for a snapshot once the byte threshold is reached, at most once per completed
+snapshot, and runs the boundary scan only after a snapshot completed or a removal finished, because
+nothing else changes the covered suffix; an idle node runs none. Announcements that arrive while a
+pass runs cost one more pass. A snapshot or purge request fails only once Raft has stopped, and Raft
+defers a purge that a replication stream still reads and performs it itself. A scan that cannot read
+the log, which only a device error or corrupt data causes, is reported and runs again at the next
+snapshot or removal.
 
 When `retained_bytes` is already above the 1 GiB admission cap, a new control-plane mutation waits
-up to 30 seconds for snapshotting and purge to reclaim space. If it remains above the cap, the write
-fails with:
+up to 30 seconds for snapshotting and purge to reclaim space. It subscribes to the store's removal
+announcements before it reads the retained bytes, and proposes as soon as a removal leaves them at
+or under the cap. If it remains above the cap, the write fails with:
 
 ```text
 the retained raft log holds <retained> bytes against a <cap>-byte cap and did not reclaim within 30s
@@ -571,8 +619,8 @@ the replacement and current-shape validation succeed.
 
 | Path | Contents and ownership |
 | --- | --- |
-| `<db-path>` | Registry records and runtime-state checkpoints in the node database. |
-| `<db-path>/consensus` | The dedicated consensus database and journal: log entries, votes and log metadata, applied state-machine records, snapshot manifests, installation markers, and snapshot sections. |
+| `<node-data-directory>` | Registry records and runtime-state checkpoints in the node database. |
+| `<node-data-directory>/consensus` | The dedicated consensus database and journal: log entries, votes and log metadata, applied state-machine records, snapshot manifests, installation markers, and snapshot sections. |
 
 The databases have independent journals, memtables, rotation, and synchronization. A consensus
 `SyncAll` neither flushes runtime journal bytes nor waits behind a runtime journal write. Both
@@ -611,10 +659,16 @@ withdrawing one that does not stand changes nothing. A verdict ends in the same 
 that replaces its run's record with a new run's, or that removes the record when the node's
 admission is fenced.
 
+The store's placement-input watch keeps one applied index. After the durable write, the store
+publishes its final index if an entry in that range changed a cordon, node record or loss verdict.
+It also publishes the index on store open and snapshot installation. Callers subscribe before
+reading the current state. A burst coalesces into the latest published index, and a no-op command
+or a write to an unrelated record does not notify this watch.
+
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_6e6e05bd028746df_logs`, `raft_6e6e05bd028746df_meta`, `raft_6e6e05bd028746df_state` and
-`raft_6e6e05bd028746df_snapshots`, named by the stored-shape marker `6e6e05bd028746df` ([Keyspace
+`raft_ac34e22655ba6477_logs`, `raft_ac34e22655ba6477_meta`, `raft_ac34e22655ba6477_state` and
+`raft_ac34e22655ba6477_snapshots`, named by the stored-shape marker `ac34e22655ba6477` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -622,8 +676,7 @@ validates their complete pair before returning the record. The parameters also c
 group, payload unfold policy and UDF compile budget. Their durations use validated, lossless seconds
 and nanoseconds projections so ordinary Raft records keep their inline footprint bound. Admitted node
 capabilities carry runtime capacities, the local relay and replica cadences and the threshold at
-which a stop still under way is reported. They also carry the control-plane cadences, among
-them the domain clock's authority retry, the UDF watchdog among the engine capabilities, local shutdown budgets, listener bounds and the
+which a stop still under way is reported. They also carry the control-plane cadences and the UDF watchdog among the engine capabilities, local shutdown budgets, listener bounds and the
 size of the volume that holds the node's database directory.
 This namespace also includes durable cluster identity rotation and activation release operations.
 It identifies the current Model and stored transaction statement layouts, including
@@ -661,7 +714,7 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 82. The state carries the outcome a `CANCEL` or
+requires the current `ClusterState` encoding, 87. The state carries the outcome a `CANCEL` or
 `ENFORCE` by id records with its command and the withdrawal a `STOP` records with its own, the runtime publication
 revision and effective targets of a completed drop step, the drop report and the stop report a
 command's stored result keeps, the endpoint pause response
@@ -852,6 +905,13 @@ bootstrap leader can use surviving peers as authenticated gossip seeds. The stor
 contact hints; current peer identity, incarnation, and endpoint still come from discovery. See
 [Cluster Interconnect](./interconnect.md#listener-and-peer-topology).
 
+The [whole-node Turmoil scenarios](./interconnect-simulation.md#whole-node-scenarios) start the
+normal Raft members with seeded election draws and simulated time. A member also supplies its
+seed when an inbound append stream starts a Raft worker. Each replacement host opens the files
+of the member it replaces. Replayed scenarios establish the observed election,
+replication and application progress under the named faults. The real-process recovery suites
+establish behavior across the durability boundaries and forced process endings above.
+
 ## Observability
 
 The command-history observer projects the applying, finished and expired index lengths and the
@@ -907,7 +967,8 @@ follower's applied log and the public catch-up samples to distinguish repeated c
 from a stream that stalled. Invalid or foreign batches appear at `debug`; a stalled generation
 reports that the stream neither answered nor accepted bytes for its idle bound, five seconds by
 default. Snapshot requests
-caused by the byte threshold appear at `info`, and byte-retention purge requests appear at `debug`.
+caused by the byte threshold appear at `info`, byte-retention purge requests appear at `debug`, and
+a covered-suffix scan that cannot read the log appears at `warn`.
 
 ## Tuning
 
