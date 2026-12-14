@@ -283,6 +283,16 @@ The leader keeps one ordered append stream to each follower. That stream uses th
 heartbeats and leadership probes use a separate management connection so a slow or flow-controlled
 log transfer cannot consume the path that maintains the leader lease.
 
+When the leader cannot reach a follower, OpenRaft pauses before it replicates to that follower
+again: 200 milliseconds at first, doubling to one second, set by `--raft-replication-backoff` and
+`--raft-replication-backoff-maximum`. OpenRaft sleeps that pause itself, and only the end of the
+replication stream cuts it short: the adapter supplies the series of pauses and cannot end one
+that has started. The return of the follower's link therefore does not end the pause, unlike a
+request the interconnect sends again ([Sending A Request
+Again](./interconnect.md#sending-a-request-again)), and copying to a follower whose connection
+returns resumes at most one pause later. It is the one retry towards another node that keeps its own
+settings, a declared retry of the library.
+
 Before opening an append stream, the network adapter consumes the caller's first request. OpenRaft
 applies its retry delay and cancellation while producing that input; even an immediate local
 admission rejection therefore passes through the caller's gate. An ended input opens no transport.
