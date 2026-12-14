@@ -44,7 +44,6 @@ mod delivery;
 mod ingestor;
 mod outcomes;
 mod retirement;
-mod settings;
 use std::{
     convert::Infallible,
     future::Future,
@@ -92,9 +91,6 @@ use rdkafka::{
     producer::{BaseRecord, Producer, PurgeConfig, ThreadedProducer},
 };
 use retirement::{NativeClient, RetirementCharge, Retiring};
-pub use settings::{
-    KafkaDomainAssignmentRetry, KafkaTopicIngestorSettings, KafkaTopicSettingsError,
-};
 use thiserror::Error;
 use tracing::warn;
 

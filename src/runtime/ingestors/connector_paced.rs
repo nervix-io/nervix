@@ -162,16 +162,10 @@ where
                 host.mark_ready();
                 host.clear_transient_error();
             }
-            Ok(IngestorResume::Waiting { retry_after }) => {
+            Ok(IngestorResume::Waiting { until }) => {
                 *ready = false;
                 host.mark_unready();
-                return if nervix_primitives::expect_lint!(
-                    nervix::undeclared_timer,
-                    "Rechecks whether a paced ingestor waiting to resume has its assignment. https://app.clickup.com/t/86bd9gv0y",
-                    wait_for_paced_retry(host, shutdown, retry_after)
-                )
-                .await
-                {
+                return if wait_for_paced_announcement(host, shutdown, until).await {
                     PacedIngestorAction::Restart
                 } else {
                     PacedIngestorAction::Stop

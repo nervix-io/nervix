@@ -5294,10 +5294,11 @@ validate-dns-dependencies:
 
 # Check formatting and validate with the same concurrency default as local validation. The checks run
 # beside each other, each Cargo build in a target directory of its own, so a check never waits for
-# another's directory lock. This uses local build sizing unless given explicit job counts. The
-# ratchet's tools build beside the checks. The ratchet then runs before
-# `validate-deloxide-applicability` reads its gate. The ratchet owns memory admission for its
-# analyses. Overlapping its server analysis with the lints caused an OOM kill in Check 41066649586.
+# another's directory lock. This uses local build sizing, which holds memory for the steps that
+# compile the server, unless given an explicit job count. The ratchet's tools build beside the
+# checks. The ratchet then runs before `validate-deloxide-applicability` reads its gate. The ratchet
+# owns memory admission for its analyses. Overlapping its server analysis with the lints caused an
+# OOM kill in Check 41066649586.
 #
 # `shard`, `1/2` or `2/2`, runs one of the two parts the checks job's matrix divides them into, on a
 # runner of its own; without it every check runs. The first part checks formatting, the ordinary,
@@ -5305,7 +5306,7 @@ validate-dns-dependencies:
 # lints the Shuttle and Loom modes and the compiler tooling, builds the ratchet's tools and runs the
 # ratchet once its own lints have finished. Together the two parts are every check `validate` runs,
 # which scripts/tests/test_validation_entrypoint.py holds the checks job's matrix to.
-validate-ci jobs=explicit_recipe_jobs shard="": (run-with-jobs validate_ci_recipe(shard) jobs "adaptive")
+validate-ci shard="" jobs=explicit_recipe_jobs: (run-with-jobs validate_ci_recipe(shard) jobs "adaptive")
 
 validate_ci_recipe(shard) := if shard == "" { "validate-ci-targets" } else if shard == "1/2" { "validate-ci-shard-1" } else if shard == "2/2" { "validate-ci-shard-2" } else { error("validate-ci takes shard 1/2 or 2/2, or none for every check, not " + shard) }
 

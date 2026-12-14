@@ -233,20 +233,22 @@ declared reference kind and body; inspection and addressing use the Model kind a
 
 Client CONFIG keys follow the generated schema: lowercase, case-sensitive, present once, required keys supplied and TLS identity files paired. Only declared driver namespaces accept extra property names. Treat SHOW CREATE as a confidential inspection projection, and backups as complete secret-bearing configuration. Offline CREATE checks need no broker; runtime initialization still owns remote checks.
 
-For `ZEROMQ CLIENT`, use a `tcp://host:port` or `ipc://path` address. Set `'bind' = 'true'`
-on a socket that listens for peers and `'bind' = 'false'` on a socket that connects; omission
-also selects connect. The Boolean accepts those two values ignoring letter case. Every ZeroMQ
+For `ZEROMQ CLIENT`, use a `tcp://host:port` or `ipc://path` address. Set `'bind' = 'true'` on a
+socket that listens for peers and `'bind' = 'false'` on a socket that connects; omission also
+selects connect. The Boolean accepts those two values ignoring letter case. A listening client must
+set `max_connections`, without a default: its socket holds at most that many peer connections and
+closes one more at once, before its handshake. A connecting client refuses the key. Every ZeroMQ
 client must set `max_message_size`, in bytes and without a default: a peer announcing a larger
 message, or a larger handshake frame, loses its connection before anything is reserved for it. So
-does a peer that sends a command after its handshake, such as a heartbeat or a second `READY`, or
-a command the socket cannot parse; the socket keeps serving its other peers. `ZEROMQ PULL`
-and `ZEROMQ PUSH` both use `MODE NO ACK`; only the first received frame is ingested, with no
-transport headers or peer metadata. Messages with no frames are skipped, while additional frames
-are discarded. A PUSH publish sends one payload frame and has no receiver delivery receipt. For
-TCP hostnames, the ZeroMQ driver uses the system resolver instead of the node resolver. Prefer a
-bound PULL ingestor with connecting PUSH peers when a peer can restart: a connecting PULL socket
-does not detect or recover a lost peer. Read the ZeroMQ sections of Ingestors and Emitters for the
-current connection, retry and deadline limits.
+does a peer that sends a command after its handshake, such as a heartbeat or a second `READY`, or a
+command the socket cannot parse; the socket keeps serving its other peers. `ZEROMQ PULL` and
+`ZEROMQ PUSH` both use `MODE NO ACK`; only the first received frame is ingested, with no transport
+headers or peer metadata. Messages with no frames are skipped, while additional frames are
+discarded. A PUSH publish sends one payload frame and has no receiver delivery receipt. For TCP
+hostnames, the ZeroMQ driver uses the system resolver instead of the node resolver. Prefer a bound
+PULL ingestor with connecting PUSH peers when a peer can restart: a connecting PULL socket does not
+detect or recover a lost peer. Read the ZeroMQ sections of Ingestors and Emitters for the current
+connection, retry and deadline limits.
 
 - Check [ingestor instancing](../../../../docs/src/ingestors.md#instancing) before adding placement
   rules. Validate connector capability, count addressability, the routes' partition structure and

@@ -1598,7 +1598,7 @@ impl SessionServiceImpl {
             Err(_) => {
                 warn!(
                     node_id = %local_node_id,
-                    timeout = ?budget.deadline.timeout(),
+                    shutdown_timeout = %humantime::format_duration(budget.deadline.timeout()),
                     "timed out reaching the leader before requesting a graceful shutdown drain"
                 );
                 return ShutdownOwnershipMove::NotRequested;
@@ -1623,7 +1623,7 @@ impl SessionServiceImpl {
             Err(_) => {
                 warn!(
                     node_id = %local_node_id,
-                    timeout = ?budget.deadline.timeout(),
+                    shutdown_timeout = %humantime::format_duration(budget.deadline.timeout()),
                     "timed out moving scheduled work off the local node before graceful shutdown"
                 );
                 return ShutdownOwnershipMove::Requested(ShutdownMoveOutcome::Disrupted);

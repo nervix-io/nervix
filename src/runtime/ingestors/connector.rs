@@ -32,7 +32,7 @@ use async_trait::async_trait;
 use error_stack::{FrameKind, Report, ResultExt as _};
 use nervix_connector::{
     BackoffHint, BrokerIngestorConnector, ClientResourceMounts, EntityVerificationError,
-    IngestMetadataRow, IngestorAckPolicy, IngestorAcknowledgementOutcome,
+    HostAnnouncement, IngestMetadataRow, IngestorAckPolicy, IngestorAcknowledgementOutcome,
     IngestorAcknowledgementSupport, IngestorBatch, IngestorBatchAcknowledgement,
     IngestorBatchRequest, IngestorCapabilities, IngestorConnector, IngestorError, IngestorHost,
     IngestorIntakeError, IngestorIntakeMessage, IngestorIntakeResult, IngestorLoopHost,
@@ -103,7 +103,8 @@ use paced::{PacedIngestorLoopServices, run_paced_ingestor};
 #[path = "connector_paced_wait.rs"]
 mod paced_wait;
 use paced_wait::{
-    DeferredPoll, PacedIngestorCadence, defer_paced_poll, paced_poll_deferral, wait_for_paced_retry,
+    DeferredPoll, PacedIngestorCadence, defer_paced_poll, paced_poll_deferral,
+    wait_for_paced_announcement, wait_for_paced_retry,
 };
 
 impl IngestorSpec {
@@ -2406,16 +2407,10 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                     // before the loop blocks on the next batch.
                     continue;
                 }
-                Ok(IngestorResume::Waiting { retry_after }) => {
+                Ok(IngestorResume::Waiting { until }) => {
                     ready = false;
                     host.mark_unready();
-                    if !nervix_primitives::expect_lint!(
-                        nervix::undeclared_timer,
-                        "Rechecks whether the Kafka ingestor has a domain offset assignment. https://app.clickup.com/t/86bd9gv0y",
-                        wait_for_retry(&mut host, &mut shutdown, retry_after)
-                    )
-                    .await
-                    {
+                    if !wait_for_announcement(&mut host, &mut shutdown, until).await {
                         break;
                     }
                     continue;
@@ -2654,6 +2649,20 @@ async fn wait_for_retry(
         changed = shutdown.changed() => !(changed.is_err() || *shutdown.borrow()),
         _ = host.wait_for_quiesce_change() => true,
         _ = sleep(delay) => true,
+    }
+}
+
+/// Waits until the announcement a waiting resume registered for arrives, a quiesce change or the
+/// stop, and answers whether the ingestor keeps running. No timer ends it.
+async fn wait_for_announcement(
+    host: &mut IngestorLoopHost,
+    shutdown: &mut watch::Receiver<bool>,
+    until: HostAnnouncement,
+) -> bool {
+    nervix_primitives::select! {
+        changed = shutdown.changed() => !(changed.is_err() || *shutdown.borrow()),
+        _ = host.wait_for_quiesce_change() => true,
+        () = until.arrived() => true,
     }
 }
 

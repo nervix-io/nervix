@@ -13,7 +13,7 @@
 
 use std::{net::SocketAddr, time::Duration};
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::{
     net::{TcpListener, TcpStream},
     time::timeout,
@@ -158,6 +158,29 @@ impl ScriptedPeer {
             }
         };
         timeout(bound, read_to_the_end).await.is_ok()
+    }
+
+    /// Reads what the socket under test sends until it closes the connection, and returns how
+    /// many bytes it sent before, or `None` when it keeps the connection open past `bound`.
+    pub(crate) async fn bytes_until_closed(&mut self, bound: Duration) -> Option<usize> {
+        let mut buffer = [0u8; 1024];
+        let mut received = 0usize;
+        let read_to_the_end = async {
+            loop {
+                match self.stream.read(&mut buffer).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(read) => {
+                        received = received
+                            .checked_add(read)
+                            .assured("a test peer reads less than usize::MAX bytes");
+                    }
+                }
+            }
+        };
+        match timeout(bound, read_to_the_end).await {
+            Ok(()) => Some(received),
+            Err(_) => None,
+        }
     }
 
     async fn write(&mut self, bytes: &[u8]) {

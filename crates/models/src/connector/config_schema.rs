@@ -82,7 +82,9 @@ pub enum ClientConfigPresence {
     },
 }
 
-/// A setting is available only while another key selects one of these values.
+/// A setting is available only while another key selects one of these values. The selector is a
+/// choice key, or a Boolean key whose `true` or `false` it selects in any case, as a Boolean is
+/// written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientConfigChoice {
     pub selector: &'static str,
@@ -654,9 +656,15 @@ impl ClientConfigKey {
         self.block == ClientConfigBlock::Global && self.readers == ClientConfigReaders::All
     }
 
-    fn required_by<'a>(self, written: impl Fn(&str) -> Option<&'a str>) -> bool {
+    /// Whether the written settings require this key. `selects` says whether a written selector
+    /// value selects one of the key's choices.
+    fn required_by<'a>(
+        self,
+        written: impl Fn(&str) -> Option<&'a str>,
+        selects: impl Fn(ClientConfigChoice, &str) -> bool,
+    ) -> bool {
         if let Some(choice) = self.choice
-            && !written(choice.selector).is_some_and(|value| choice.choices.contains(&value))
+            && !written(choice.selector).is_some_and(|value| selects(choice, value))
         {
             return false;
         }
@@ -1147,18 +1155,23 @@ impl ClientConfigSchema {
         false
     }
 
-    /// Whether `selector` is a choice key that offers every one of `choices`, which a key
-    /// conditioned on them requires of its declaration.
+    /// Whether `selector` is a choice key that offers every one of `choices`, or a Boolean key and
+    /// every one of `choices` is `true` or `false`, which a key conditioned on them requires of its
+    /// declaration.
     const fn selects_choices(
         keys: &'static [ClientConfigKey],
         selector: &str,
         choices: &[&str],
     ) -> bool {
+        const BOOLEANS: &[&str] = &["false", "true"];
         let mut key = 0;
         while key < keys.len() {
-            if let ClientConfigValue::Choice(offered) = keys[key].value
-                && Self::same_name(keys[key].name, selector)
-            {
+            if Self::same_name(keys[key].name, selector) {
+                let offered = match keys[key].value {
+                    ClientConfigValue::Choice(offered) => offered,
+                    ClientConfigValue::Boolean => BOOLEANS,
+                    _ => return false,
+                };
                 let mut choice = 0;
                 while choice < choices.len() {
                     if !Self::holds_name(offered, choices[choice]) {
@@ -1292,6 +1305,23 @@ impl ClientConfigSchema {
         }
     }
 
+    /// Whether `value`, written for `choice`'s selector, selects one of its choices. A Boolean
+    /// selector selects its `true` or `false` in any case, as a Boolean value is written; a choice
+    /// key selects a choice as it is spelled.
+    fn selects(self, choice: ClientConfigChoice, value: &str) -> bool {
+        let selector = self.key(choice.selector).assured(
+            "`new` refuses a key conditioned on a selector this schema does not declare as a \
+             choice or Boolean key",
+        );
+        match selector.value {
+            ClientConfigValue::Boolean => choice
+                .choices
+                .iter()
+                .any(|boolean| boolean.eq_ignore_ascii_case(value)),
+            _ => choice.choices.contains(&value),
+        }
+    }
+
     /// Whether `key` lies in one of the driver-delegated property namespaces of this schema.
     pub fn delegates(self, key: &str) -> bool {
         self.namespaces
@@ -1413,7 +1443,10 @@ impl ClientConfigSchema {
                 .map(|entry| entry.value.as_str())
         };
         for key in self.keys {
-            if key.visible_to(entity) && written(key.name).is_none() && key.required_by(written) {
+            if key.visible_to(entity)
+                && written(key.name).is_none()
+                && key.required_by(written, |choice, value| self.selects(choice, value))
+            {
                 return Err(Report::new(ClientConfigSchemaError::MissingEntityKey {
                     key: key.name,
                     block: key.block,
@@ -1471,7 +1504,10 @@ impl ClientConfigSchema {
             if key.presence == ClientConfigPresence::Required
                 && key.required_without_entity()
                 && !values.contains_key(key.name)
-                && key.required_by(|name| values.get(name).copied())
+                && key.required_by(
+                    |name| values.get(name).copied(),
+                    |choice, value| self.selects(choice, value),
+                )
             {
                 return Err(Report::new(ClientConfigSchemaError::MissingRequired {
                     key: key.name,
@@ -1511,7 +1547,7 @@ impl ClientConfigSchema {
             if matches!(stage, ConfigValueStage::Declared) && selected.contains("{{") {
                 continue;
             }
-            if !choices.contains(selected) {
+            if !self.selects(ClientConfigChoice { selector, choices }, selected) {
                 return Err(refused());
             }
         }
