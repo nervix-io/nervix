@@ -343,10 +343,10 @@ async fn an_address_that_accepts_ends_an_opening_an_earlier_address_refused() {
             .assured("the upgrade succeeds")
     };
     let (resumed, _peer) = tokio::join!(ingestor.resume(&host), server);
-    assert_eq!(
+    assert!(matches!(
         resumed.assured("the second address accepts the connection"),
         IngestorResume::Ready
-    );
+    ));
 }
 
 /// A TLS listener with the certificate `identity` holds, for the fixture's server name.

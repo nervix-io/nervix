@@ -1198,6 +1198,9 @@ impl Runtime {
             execution.routing.publish();
             routing_published = true;
         }
+        if routing_published {
+            self.announce_installed_revision(domain);
+        }
         if routing_published && materialized_routing_changed {
             // Readers must refresh only after the owner map is published. Waking them while the
             // replacement is staged lets a waiter consume the signal against the previous owner.
@@ -1567,6 +1570,7 @@ impl Runtime {
             })
             .change_context(build()));
         }
+        self.announce_installed_revision(domain);
         // A reset fences only its selected inputs, and a retired transition changes no route, so
         // neither flushes what the domain's routes buffer.
         if updates.iter().any(|update| {

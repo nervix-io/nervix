@@ -20,6 +20,7 @@ pub struct DiagnosticArgs {
     /// Where a diagnostic node records its deadlock evidence. Without it, a deadlock the detector
     /// reports is described on standard error only.
     #[arg(
+        value_name = super::value_kind::PATH,
         long = "deadlock-evidence-directory",
         env = "NERVIX_DEADLOCK_EVIDENCE_DIRECTORY",
         help = "Existing directory a diagnostic node records its deadlock evidence in"

@@ -108,6 +108,7 @@ impl TransportState {
             );
             self.ensure_preconnected_slots(&outbound);
         }
+        self.prune_links();
     }
 
     /// Makes `kept` the nodes whose target stays although membership does not hold them live. Each
@@ -144,6 +145,18 @@ impl TransportState {
         for node in departed {
             self.remove_target(&node);
         }
+        self.prune_links();
+    }
+
+    /// Dials every slot of `nodes` that waits to dial again as soon as the first delay after its
+    /// previous dial allows: membership reports each of them live again.
+    pub(crate) fn redial_returned_members(&self, nodes: &BTreeSet<ClusterNodeName>) {
+        let targets = self.targets.load();
+        for node in nodes {
+            if let Some(target) = targets.get(node) {
+                target.redial();
+            }
+        }
     }
 
     pub(crate) fn register_outbound_target(
@@ -179,6 +192,7 @@ impl TransportState {
             next.peers.insert(node_id.clone(), outbound.clone());
             let observed = self.targets.compare_and_swap(&current, StdArc::new(next));
             if StdArc::ptr_eq(&current, &observed) {
+                self.publish_link(&node_id, None);
                 self.connection_changed.notify_waiters();
                 self.ensure_preconnected_slots(&outbound);
                 return endpoint;
@@ -234,6 +248,7 @@ impl TransportState {
             next.peers.insert(node_id.clone(), outbound.clone());
             let observed = self.targets.compare_and_swap(&current, StdArc::new(next));
             if StdArc::ptr_eq(&current, &observed) {
+                self.publish_link(&node_id, None);
                 self.connection_changed.notify_waiters();
                 return outbound;
             }
@@ -264,6 +279,7 @@ impl TransportState {
             next.peers.remove(node_id);
             let observed = self.targets.compare_and_swap(&current, StdArc::new(next));
             if StdArc::ptr_eq(&current, &observed) {
+                self.publish_link(node_id, None);
                 return;
             }
             current = StdArc::clone(&observed);

@@ -392,7 +392,7 @@ impl Preflight<'_> {
             crypto_module = ?crypto_module,
             capabilities = ?capabilities,
             properties = ?properties,
-            memory = %memory,
+            node_memory_limit = %memory,
             memory_budgets = %budgets,
             database_volume = %database.capacity,
             temporary_volume = %temporary.capacity,

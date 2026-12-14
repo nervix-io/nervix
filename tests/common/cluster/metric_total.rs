@@ -66,4 +66,44 @@ impl Cluster {
         }
         if present { Ok(Some(total)) } else { Ok(None) }
     }
+
+    /// The samples of `metric_name` on the node that carry every one of `label_fragments`: how
+    /// many series match, and their total.
+    pub(crate) async fn matching_observability_samples(
+        &self,
+        node_id: &str,
+        metric_name: &str,
+        label_fragments: &[String],
+    ) -> io::Result<MatchingSamples> {
+        let response = self.observability_metric_text(node_id).await?;
+        let mut matching = MatchingSamples::default();
+        for line in response.lines() {
+            if line.starts_with('#') || !line_starts_with_metric(line, metric_name) {
+                continue;
+            }
+            if !label_fragments
+                .iter()
+                .all(|fragment| line.contains(fragment))
+            {
+                continue;
+            }
+            let Some(value) = parse_prometheus_sample_value(line) else {
+                continue;
+            };
+            matching.series = matching.series.checked_add(1).ok_or_else(|| {
+                io::Error::other("a node exposes fewer series than a usize counts")
+            })?;
+            matching.total += value;
+        }
+        Ok(matching)
+    }
+}
+
+/// The samples of one metric family on one node that carry a scenario's labels.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct MatchingSamples {
+    /// How many series carry every label.
+    pub(crate) series: usize,
+    /// Their values added together.
+    pub(crate) total: f64,
 }

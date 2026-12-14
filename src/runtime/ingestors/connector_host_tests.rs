@@ -15,7 +15,7 @@
 
 use nervix_connector::{
     DomainOffsetInitialization, DomainOffsetPosition, DomainOffsetResult, DomainOffsetServices,
-    DomainOffsetStart, DomainOffsets, HostServiceError,
+    DomainOffsetStart, DomainOffsets, HostAnnouncement, HostServiceError,
 };
 use nervix_execution::MemoryClass;
 
@@ -182,6 +182,11 @@ struct ScriptedOffsets;
 impl DomainOffsetServices for ScriptedOffsets {
     fn generation(&self) -> Option<u64> {
         Some(7)
+    }
+
+    /// Nothing here announces a change of the partitions the cluster committed.
+    fn assignment_change(&self) -> HostAnnouncement {
+        HostAnnouncement::new(std::future::pending())
     }
 
     async fn initialization(
