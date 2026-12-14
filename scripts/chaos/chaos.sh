@@ -137,6 +137,13 @@ stateful  Interleaved branches through a deduplicator, a window, materialized re
           topologies: one-node (--nodes 1: none, cluster-restart), three-node (--nodes 3, default)
           --inspect-state with --fault owner-crash also reads every state inspection family,
           beside a reorderer and a correlator, before, during and after the owner crash
+repartition  The stateful graph's partition count changes while every moving key still lies in its
+             previous partition, then the node holding those keys or the node claiming them is
+             killed and restarted before the change retires; judged by the processor verdicts, a
+             per-partition emitter's order, the recovery report and the retirement (three-node)
+             faults: none (default), holder-crash, claimant-crash
+             --partitioning declared (default, 4 to 8), inherited or inherited-group (12 to 16 Kafka
+             partitions); --state-replicas 0 with a declared holder-crash loses the holders' state
 endpoints  HTTP intake under MODE ACK through every node's listener into two domains that share one
            host and path, one domain withdrawn and bound again, a WebSocket kept open across the
            replacement of its source, then one fault while intake continues
@@ -240,7 +247,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | acknowledgements | inferencer-errors)
+            stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | acknowledgements | inferencer-errors)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal)

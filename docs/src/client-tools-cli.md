@@ -98,6 +98,8 @@ name with underscores. The typed native client definitions supply both help and 
 | `--max-error-reset-streams` | 1024 | calls reset for the node's protocol errors before the CLI ends the connection |
 | `--remembered-reset-streams` | 50 | cancelled calls remembered at once, so that frames the node sent for them are ignored |
 | `--reset-stream-duration` | 1 s | how long each cancelled call is remembered |
+| `--data-frame-budget-permille` | 500 | framing overhead of small unread DATA frames one connection may hold before the CLI ends it, in thousandths of the connection window |
+| `--max-empty-data-frames` | 100 | empty DATA frames that end no call, beyond each call's allowance, the node may send over one connection's life before the CLI ends it |
 | `--connection-attempt-delay` | 300 ms | how long an attempt to one address family of a node's host name runs before the other family is tried too |
 
 The server reports every request the CLI sends while it still serves it, four times per the shorter

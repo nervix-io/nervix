@@ -12,12 +12,22 @@ set -euo pipefail
 # recovery, the permitted volatile interval; later ones were produced after recovery. An output is
 # "before the fault" when its offset is below the processor's entry in `pre_fault_outputs`. With
 # fault `none`, the run had no fault and every deviation is a violation.
+#
+# The optional `resets` names, by state component (`deduplicator`, `window_processor`,
+# `materialized_relay`, `wasm_processor`, `inferencer`), the branches whose state the run saw
+# reported as reset: the unit that held the branch's state when the fault began came back through
+# forced recovery with `state_recovery=reset` for that component. `fault_records`, the source end
+# when the fault began, is then required. A reported branch may lose the state it held when the
+# fault began and must then behave as a new branch from its first record after the fault; every
+# other branch must keep its state, and a loss there is silent. Each verdict reports the branches
+# that lost state as `state_loss.reported` or `state_loss.silent`, and fails a reported reset that
+# its output does not show, since such a run did not exercise a genuine loss.
 
 usage() {
     cat >&2 <<'EOF'
 usage:
-  verify-state-evidence.sh dedup|window|enrich|counter|inferencer --input FILE --output FILE
-      --boundaries FILE --result FILE
+  verify-state-evidence.sh dedup|window|enrich|counter|inferencer|partitioned --input FILE
+      --output FILE --boundaries FILE --result FILE
 
 dedup requires every first occurrence of a key in its branch to be emitted, a later occurrence to
 pass only when its key was first seen in the volatile interval, and identical replays only after a
@@ -37,6 +47,20 @@ counter requires each record's guest count to equal its branch index before the 
 fall below it, and to advance by one per record after recovery. Volatile inputs may be replayed
 repeatedly, including when the restored checkpoint already reflects them; the output ledger does
 not bound the resulting count excess.
+
+partitioned reads the counted records an INSTANCES PER PARTITION emitter published with PARTITION FROM
+BRANCH, one {"partition", "offset", "record"} line each, against the boundaries' partitioned_output:
+each branch's destination partitions, the one its previous partition count places it in first, and
+each partition's end offset when the fault began. Every accepted record must be published, only to
+its branch's partitions, a moving branch through both, and each branch's first occurrences must
+follow its source order across them. Replays are permitted only after a fault.
+
+A branch reported as reset, through --boundaries resets, may lose what it held when the fault began:
+dedup lets a key first seen before the milestone pass once more after the fault, window loses the
+rows still open then, enrich enriches with the default or an older version after the fault, counter
+counts again from one at the first record after the fault and never fewer than the records since,
+and inferencer continues from a count of zero. Every other rule still holds, and the reset must
+show in the output.
 
 inferencer reads each branch's running count, the one-element score the stateful inferencer emits
 per admitted record, in output order. An output equal to its branch's previous output is a replay
@@ -96,6 +120,14 @@ jq -e '
     and (.pre_fault_outputs | type == "object")
     and (.profiles.milestone | type == "number")
     and (.profiles.volatile | type == "number")
+    and ((.resets // {}) | type == "object"
+         and all(to_entries[]; (.key | IN("deduplicator", "window_processor", "materialized_relay",
+                                          "wasm_processor", "inferencer"))
+                               and (.value | type == "array" and all(.[]; type == "string"))))
+    and (if ([(.resets // {})[][]] | length) > 0
+         then .fault != "none" and (.fault_records | type == "number")
+              and .fault_records >= .milestone_records and .fault_records <= .recovered_records
+         else true end)
 ' "${boundaries}" >/dev/null 2>&1 || fail_usage "the boundaries do not match their contract: ${boundaries}"
 jq -e -s 'all(.[]; (.event_id | type == "string") and (.branch_name | type == "string")
     and (.sequence | type == "number") and (.branch_index | type == "number")
@@ -109,10 +141,22 @@ mkdir -p "$(dirname "${result}")"
 common='
     ($bounds[0]) as $b
     | ($b.fault == "none") as $strict
+    | ($b.resets // {}) as $resets
+    | ($input | map(.branch_name) | unique) as $branches
     | def class($sequence):
         if $sequence < $b.milestone_records then "milestone"
         elif $sequence < $b.recovered_records then "volatile"
         else "recovered" end;
+      # True when the run saw the state of COMPONENT reported as reset for BRANCH.
+      def reset($component; $branch): any(($resets[$component] // [])[]; . == $branch);
+      # The branches of COMPONENT reported as reset, and every other branch.
+      def reset_branches($component): [$branches[] | select(reset($component; .))];
+      def kept_branches($component): [$branches[] | select(reset($component; .) | not)];
+      # Sorts the branches that lost state by whether a reset of COMPONENT was reported for them.
+      def state_loss($component; $lost):
+        ($lost | unique) as $names
+        | {reported: [$names[] | select(reset($component; .))],
+           silent: [$names[] | select(reset($component; .) | not)]};
       ($input | map({key: .event_id, value: .}) | from_entries) as $by_id
 '
 
@@ -131,6 +175,13 @@ dedup() {
            | map({key: (.[0].branch_name + "/" + .[0].dedup_key), value: (map(.sequence) | min)})
            | from_entries) as $first
         | def first_sequence($record): $first[$record.branch_name + "/" + $record.dedup_key];
+          # The first occurrence of each key at or after the fault: the one a reset deduplicator,
+          # which forgot every key it saw before the fault, lets pass and learns the key from.
+          (if $b.fault_records == null then {} else
+             ($input | map(select(.sequence >= $b.fault_records)) | group_by([.branch_name, .dedup_key])
+              | map({key: (.[0].branch_name + "/" + .[0].dedup_key), value: (map(.sequence) | min)})
+              | from_entries) end) as $after_fault
+        | def first_after_fault($record): $after_fault[$record.branch_name + "/" + $record.dedup_key];
           [$input[] | select(.sequence == first_sequence(.)) | .event_id] as $expected
         | [$output | to_entries[] | {offset: .key, record: .value}] as $rows
         | ([$output[].event_id] | unique) as $observed
@@ -145,6 +196,9 @@ dedup() {
            | {offset, event_id: $record.event_id, branch_name: $record.branch_name,
               dedup_key: $record.dedup_key, sequence: $record.sequence, first_sequence: $first_sequence,
               class: (if $strict or .offset < $pre then "passed_without_a_fault"
+                      elif reset("deduplicator"; $record.branch_name) and $first_sequence < $b.fault_records then
+                        (if $record.sequence == first_after_fault($record) then "reset_key_forgotten"
+                         else "reset_key_passed_twice" end)
                       elif class($first_sequence) == "milestone" then "milestone_key_forgotten"
                       elif class($first_sequence) == "volatile" then "volatile"
                       else "recovered_key_forgotten" end)}] as $passed
@@ -154,8 +208,23 @@ dedup() {
         | [$input[] | select(.sequence >= $b.recovered_records)
            | select(.sequence != first_sequence(.) and class(first_sequence(.)) == "milestone")] as $probes
         | [$probes[] | select(.event_id as $id | $observed | bsearch($id) >= 0)] as $probes_passed
-        | ([$passed[] | select(.class != "volatile")]) as $violating_passes
+        | ([$passed[] | select(.class == "milestone_key_forgotten" or .class == "recovered_key_forgotten"
+                                or .class == "passed_without_a_fault")]) as $violating_passes
         | ([$replays[] | select($strict or .before_fault > 1)]) as $violating_replays
+        # A reset branch forgets the keys it saw before the fault once: the first later occurrence
+        # of such a key passes and teaches the new state the key again, so no later one may pass.
+        | [[$passed[] | select(.class == "reset_key_passed_twice")]
+           | group_by([.branch_name, .dedup_key])[]
+           | {branch_name: .[0].branch_name, dedup_key: .[0].dedup_key,
+              event_ids: (map(.event_id) | unique)}] as $forgotten_twice
+        # Every key a reset branch saw before the fault must pass on its first occurrence after it.
+        | [$input[] | select(reset("deduplicator"; .branch_name) and first_sequence(.) < $b.fault_records
+                             and .sequence == first_after_fault(.))] as $reset_probes
+        | [reset_branches("deduplicator")[] as $branch
+           | {branch_name: $branch,
+              probes: ([$reset_probes[] | select(.branch_name == $branch)] | length),
+              passed: ([$reset_probes[] | select(.branch_name == $branch)
+                        | select(.event_id as $id | $observed | bsearch($id) >= 0)] | length)}] as $reset_evidence
         | {
             missing_first_occurrences: ($missing | length),
             unexpected_records: ($unexpected | length),
@@ -176,7 +245,15 @@ dedup() {
              then "a duplicate key passed while no fault had occurred" else empty end),
             (if ($violating_replays | length) > 0 then "records were emitted twice while no fault had occurred" else empty end),
             (if ($strict | not) and ($probes | length) == 0
-             then "no duplicate of a pre-milestone key arrived after recovery, so durability is unverified" else empty end)
+             then "no duplicate of a pre-milestone key arrived after recovery, so durability is unverified" else empty end),
+            (if ($forgotten_twice | length) > 0
+             then "a key forgotten at the reported reset passed again after the deduplicator had seen it once more" else empty end),
+            (if ($reset_evidence | map(select(.probes == 0)) | length) > 0
+             then "no key seen before the reported reset arrived again after the fault, so the reset is unverified" else empty end),
+            (if ($reset_evidence | map(select(.probes > 0 and .passed == 0)) | length) > 0
+             then "a reset was reported but the deduplicator still remembered the keys it saw before the fault" else empty end),
+            (if ($reset_evidence | map(select(.passed > 0 and .passed < .probes)) | length) > 0
+             then "a reset was reported but the deduplicator still remembered some of the keys it saw before the fault" else empty end)
           ] as $failures
         | {
             processor: "deduplicator",
@@ -185,7 +262,7 @@ dedup() {
             input_records: ($input | length),
             output_records: ($output | length),
             expected_first_occurrences: ($expected | length),
-            checks: $counts,
+            checks: ($counts + {forgotten_twice_after_reset: ($forgotten_twice | length)}),
             replay_duplicates: {records: ([$replays[].count - 1] | add // 0), events: ($replays | length)},
             volatile_reemissions: ([$passed[] | select(.class == "volatile")] | length),
             durability: (if $strict then null else
@@ -193,6 +270,11 @@ dedup() {
                milestone_records: $b.milestone_records,
                later_occurrences_of_milestone_keys_after_recovery: ($probes | length),
                of_which_passed: ($probes_passed | length)} end),
+            reported_reset: {branches: reset_branches("deduplicator"), evidence: $reset_evidence,
+                             keys_passed_again: ([$passed[] | select(.class == "reset_key_forgotten")] | length)},
+            state_loss: state_loss("deduplicator";
+              [$passed[] | select(.class == "milestone_key_forgotten" or .class == "reset_key_forgotten")
+               | .branch_name]),
             missing_ids: $missing,
             unexpected: $unexpected,
             incorrect: $incorrect,
@@ -267,13 +349,22 @@ window() {
                                   after_fault: any(.[]; .after_fault)}}) | from_entries) as $coverage
         | ($valid | group_by(.branch_name) | map({key: .[0].branch_name, value: (map(.last_index) | max)})
            | from_entries) as $closed_through
+        | ($valid | map(select(.offset < $pre)) | group_by(.branch_name)
+           | map({key: .[0].branch_name, value: (map(.last_index) | max)}) | from_entries) as $published_before_fault
         | [$input[] | select(.branch_index <= ($closed_through[.branch_name] // 0))
            | . as $record | ($coverage[$record.branch_name + "/" + ($record.branch_index | tostring)]) as $seen
            | {event_id, branch_name, branch_index, sequence, class: class(.sequence),
-              count: ($seen.count // 0), after_fault: ($seen.after_fault // false)}] as $rows
+              count: ($seen.count // 0), after_fault: ($seen.after_fault // false),
+              # A reported reset loses the rows its window held when the fault began: those after
+              # the last window of the branch published before the fault.
+              before_reset: (reset("window_processor"; .branch_name) and .sequence < $b.fault_records
+                             and .branch_index > ($published_before_fault[.branch_name] // 0))}] as $rows
         | [$rows[] | select(.count == 0)] as $lost
         | [$rows[] | select(.count > 1)] as $repeated
-        | [$lost[] | select($strict or .class != "volatile")] as $violating_losses
+        | [$lost[] | select(($strict or .class != "volatile") and (.before_reset | not))] as $violating_losses
+        | [reset_branches("window_processor")[] as $branch
+           | {branch_name: $branch,
+              lost_at_reset: ([$lost[] | select(.branch_name == $branch and .before_reset)] | length)}] as $reset_evidence
         | [$repeated[] | select($strict or .class != "volatile")] as $violating_repeats
         # Rows of the window still open at the milestone: their window must close after the fault.
         | ($input | map(select(.sequence < $b.milestone_records)) | group_by(.branch_name)
@@ -297,7 +388,9 @@ window() {
             (if ($strict | not) and ($open_at_milestone | length) == 0
              then "no row was open in a window at the milestone, so window durability is unverified" else empty end),
             (if ($strict | not) and ($closed_before_fault | length) > 0
-             then "the windows open at the milestone closed before the fault, so window durability is unverified" else empty end)
+             then "the windows open at the milestone closed before the fault, so window durability is unverified" else empty end),
+            (if ($reset_evidence | map(select(.lost_at_reset == 0)) | length) > 0
+             then "a reset was reported but the window kept the rows it held when the fault began" else empty end)
           ] as $failures
         | {
             processor: "window",
@@ -310,12 +403,15 @@ window() {
                      inexact_before_fault: ($inexact_before_fault | length),
                      lost_outside_volatile_interval: ($violating_losses | length),
                      repeated_outside_volatile_interval: ($violating_repeats | length)},
-            volatile_losses: ([$lost[] | select(.class == "volatile")] | length),
+            volatile_losses: ([$lost[] | select(.class == "volatile" and (.before_reset | not))] | length),
             replay_duplicates: {rows: ([$repeated[] | select(.class == "volatile") | .count - 1] | add // 0)},
             durability: (if $strict then null else
               {milestone: "source acknowledged and committed, outputs stable, held for the configured publication intervals",
                rows_open_at_milestone: ($open_at_milestone | length),
                restored_after_fault: ($restored_rows | length)} end),
+            reported_reset: {branches: reset_branches("window_processor"), evidence: $reset_evidence},
+            state_loss: state_loss("window_processor";
+              [$lost[] | select(.before_reset or .class == "milestone") | .branch_name]),
             undecodable: $undecodable,
             wrong: $wrong,
             wrong_sequence: $wrong_sequence,
@@ -341,11 +437,20 @@ enrich() {
            | $by_id[$row.record.event_id] as $record
            | {offset, event_id: $record.event_id, branch_name: $record.branch_name,
               sequence: $record.sequence, class: class($record.sequence),
-              profile_branch: $row.record.profile_branch, version: $row.record.profile_version}] as $enriched
-        | [$enriched[] | select(.version == 0 or .profile_branch == "none")] as $defaults
+              profile_branch: $row.record.profile_branch, version: $row.record.profile_version,
+              # After a reported reset the branch may read the default or an older version.
+              after_reset: (reset("materialized_relay"; $record.branch_name) and .offset >= $pre)}] as $enriched
+        | [$enriched[] | select(.after_reset and (.version == 0 or .profile_branch == "none"
+                                                 or .version < $b.profiles.milestone))] as $lost_at_reset
+        | [$enriched[] | select((.version == 0 or .profile_branch == "none") and (.after_reset | not))] as $defaults
         | [$enriched[] | select(.version > 0 and .profile_branch != "none" and .profile_branch != .branch_name)] as $wrong_branch
         | [$enriched[] | select(.version < 0 or .version > $b.profiles.volatile)] as $unknown_versions
-        | [$enriched[] | select(.version > 0 and .sequence >= $b.milestone_records and .version < $b.profiles.milestone)] as $regressed
+        | [$enriched[] | select(.version > 0 and .sequence >= $b.milestone_records and .version < $b.profiles.milestone
+                                and (.after_reset | not))] as $regressed
+        | [reset_branches("materialized_relay")[] as $branch
+           | {branch_name: $branch,
+              enriched_below_milestone_after_reset: ([$lost_at_reset[] | select(.branch_name == $branch)] | length)}]
+          as $reset_evidence
         | [$input[].event_id | select(. as $id | $observed | bsearch($id) < 0)] as $missing
         | [$enriched | group_by(.event_id)[] | select(length > 1)
            | {event_id: .[0].event_id, count: length, before_fault: (map(select(.offset < $pre)) | length)}] as $replays
@@ -356,7 +461,8 @@ enrich() {
            | sort_by(.sequence) | . as $ordered
            | range(1; length) as $i | select($ordered[$i].version < $ordered[$i - 1].version)
            | $ordered[$i]] as $went_back
-        | [$enriched[] | select(.class == "recovered" and .version >= $b.profiles.milestone)] as $recovered
+        | [$enriched[] | select(.class == "recovered" and .version >= $b.profiles.milestone
+                                and (reset("materialized_relay"; .branch_name) | not))] as $recovered
         | [
             (if ($unexpected | length) > 0 then "output records the source never accepted" else empty end),
             (if ($incorrect | length) > 0 then "output records with wrong content" else empty end),
@@ -367,8 +473,10 @@ enrich() {
             (if ($regressed | length) > 0 then "materialized state regressed below the version durable at the milestone" else empty end),
             (if ($went_back | length) > 0 then "a branch'"'"'s profile version went back while no fault had occurred" else empty end),
             (if ($violating_replays | length) > 0 then "records were emitted twice while no fault had occurred" else empty end),
-            (if ($strict | not) and ($recovered | length) == 0
-             then "no record produced after recovery was enriched, so durability is unverified" else empty end)
+            (if ($strict | not) and ($recovered | length) == 0 and (kept_branches("materialized_relay") | length) > 0
+             then "no record produced after recovery was enriched, so durability is unverified" else empty end),
+            (if ($reset_evidence | map(select(.enriched_below_milestone_after_reset == 0)) | length) > 0
+             then "a reset was reported but the materialized relay kept the row it held when the fault began" else empty end)
           ] as $failures
         | {
             processor: "materialized relay",
@@ -388,6 +496,9 @@ enrich() {
               {milestone: "both branches showed the milestone profile version in the materialized relay, held for the configured publication intervals",
                milestone_version: $b.profiles.milestone,
                records_after_recovery_at_or_above_it: ($recovered | length)} end),
+            reported_reset: {branches: reset_branches("materialized_relay"), evidence: $reset_evidence},
+            state_loss: state_loss("materialized_relay";
+              [($defaults[], $regressed[], $lost_at_reset[]) | .branch_name]),
             missing_ids: $missing,
             unexpected: $unexpected,
             incorrect: $incorrect,
@@ -411,13 +522,31 @@ counter() {
         | [$rows[] | select($by_id[.record.event_id] != null)
            | select((.record | del(.branch_count)) != $by_id[.record.event_id])
            | {offset, observed: .record}] as $incorrect
+        # The branch index of each branch'"'"'s first record at or after the fault: a reported reset
+        # counts again from one there.
+        | ($input | group_by(.branch_name)
+           | map({key: .[0].branch_name,
+                  value: ([.[] | select(.sequence >= ($b.fault_records // $b.recovered_records)) | .branch_index]
+                          | min)})
+           | from_entries) as $restart_index
         | [$rows[] | select($by_id[.record.event_id] != null) | . as $row
            | $by_id[$row.record.event_id] as $record
            | {offset, event_id: $record.event_id, branch_name: $record.branch_name,
               branch_index: $record.branch_index, sequence: $record.sequence,
               class: class($record.sequence), count: $row.record.branch_count,
-              excess: ($row.record.branch_count - $record.branch_index)}] as $counted
-        | [$counted[] | select(.excess < 0)] as $below
+              excess: ($row.record.branch_count - $record.branch_index),
+              after_reset: (reset("wasm_processor"; $record.branch_name) and .offset >= $pre)}
+           | if .after_reset
+             then . + {since_reset: (.branch_index - ($restart_index[.branch_name] // .branch_index) + 1)}
+             else . end] as $counted
+        | [$counted[] | select(.excess < 0 and (.after_reset | not))] as $below
+        # After a reported reset the guest counts every record from the restart at least once.
+        | [$counted[] | select(.after_reset and .count < .since_reset)] as $below_reset
+        | [reset_branches("wasm_processor")[] as $branch
+           | {branch_name: $branch, restart_index: $restart_index[$branch],
+              counted_below_index_after_reset: ([$counted[] | select(.branch_name == $branch and .after_reset
+                                                                     and .excess < 0)] | length)}]
+          as $reset_evidence
         | [$counted[] | select(($strict or .offset < $pre) and .excess != 0)] as $inexact
         | [$counted | map(select(.class == "recovered")) | group_by(.branch_name)[]
            | select((map(.excess) | unique | length) > 1)
@@ -437,7 +566,11 @@ counter() {
             (if ($unsteady | length) > 0 then "guest counts after recovery did not advance by one per record" else empty end),
             (if ($violating_replays | length) > 0 then "records were emitted twice while no fault had occurred" else empty end),
             (if ($strict | not) and ($recovered | length) == 0
-             then "no record produced after recovery was counted, so durability is unverified" else empty end)
+             then "no record produced after recovery was counted, so durability is unverified" else empty end),
+            (if ($below_reset | length) > 0
+             then "a guest count after the reported reset fell below the records since the fault: input after the reset was lost from guest state" else empty end),
+            (if ($reset_evidence | map(select(.counted_below_index_after_reset == 0)) | length) > 0
+             then "a reset was reported but the guest count kept the state it held when the fault began" else empty end)
           ] as $failures
         | {
             processor: "wasm processor",
@@ -447,9 +580,13 @@ counter() {
             output_records: ($output | length),
             checks: {missing: ($missing | length), unexpected: ($unexpected | length),
                      incorrect_content: ($incorrect | length), below_branch_index: ($below | length),
+                     below_records_since_reset: ($below_reset | length),
                      inexact_without_a_fault: ($inexact | length),
                      unsteady_after_recovery: ($unsteady | length),
                      replays_without_a_fault: ($violating_replays | length)},
+            reported_reset: {branches: reset_branches("wasm_processor"), evidence: $reset_evidence},
+            state_loss: state_loss("wasm_processor";
+              [$counted[] | select(.excess < 0 and .offset >= $pre) | .branch_name]),
             replay_excess_after_recovery: ($recovered | group_by(.branch_name)
                                            | map({key: .[0].branch_name, value: (map(.excess) | max)})
                                            | from_entries),
@@ -526,8 +663,14 @@ inferencer() {
         | [$per_branch[] | . as $branch | .breaks[] | select(.before_fault | not)
            | {branch_name: $branch.branch_name, offset, restored: (.to - 1),
               milestone_records: $branch.milestone_records,
-              distinct_records_before_recovery: $branch.distinct_records_before_recovery}] as $restorations
-        | [$restorations[] | select(.restored < .milestone_records)] as $below_milestone
+              distinct_records_before_recovery: $branch.distinct_records_before_recovery,
+              # A reported reset continues from the initial zero state.
+              reset: (reset("inferencer"; $branch.branch_name) and .to == 1)}] as $restorations
+        | [$restorations[] | select(.restored < .milestone_records and (.reset | not))] as $below_milestone
+        | [reset_branches("inferencer")[] as $branch
+           | {branch_name: $branch,
+              continued_from_zero: ([$restorations[] | select(.branch_name == $branch and .reset)] | length)}]
+          as $reset_evidence
         | [$per_branch[] | select(($strict | not) and .final_run_length < .recovered_records)] as $unsteady
         | [$per_branch[] | select(($strict | not) and (.recovered_records == 0 or .counted_after_fault == 0))] as $unexercised
         | [
@@ -543,7 +686,9 @@ inferencer() {
             (if ($unsteady | length) > 0
              then "branch counts after recovery did not advance by one per record" else empty end),
             (if ($unexercised | length) > 0
-             then "no record produced after recovery was counted, so durability is unverified" else empty end)
+             then "no record produced after recovery was counted, so durability is unverified" else empty end),
+            (if ($reset_evidence | map(select(.continued_from_zero == 0)) | length) > 0
+             then "a reset was reported but the inferencer kept the state it held when the fault began" else empty end)
           ] as $failures
         | {
             processor: "inferencer",
@@ -567,6 +712,9 @@ inferencer() {
                            | from_entries),
             replay_duplicates: {outputs: ([$per_branch[].replays | length] | add // 0),
                                 after_fault: ([$per_branch[].replays[] | select(.before_fault | not)] | length)},
+            reported_reset: {branches: reset_branches("inferencer"), evidence: $reset_evidence},
+            state_loss: state_loss("inferencer";
+              [$restorations[] | select(.restored < .milestone_records) | .branch_name]),
             durability: (if $strict then null else
               {milestone: "source acknowledged and committed, outputs stable, held for the configured publication intervals",
                milestone_records: ($per_branch | map({key: .branch_name, value: .milestone_records}) | from_entries),
@@ -581,12 +729,103 @@ inferencer() {
     finish_verdict
 }
 
+partitioned() {
+    jq -e '(.partitioned_output.pre_fault_offsets | type == "object"
+            and all(to_entries[]; (.key | test("^[0-9]+$")) and (.value | type == "number")))
+           and (.partitioned_output.destinations | type == "object"
+                and all(.[]; type == "array" and length >= 1 and length <= 2
+                             and all(.[]; type == "number")))' "${boundaries}" >/dev/null 2>&1 \
+        || fail_usage "the boundaries name no partitioned output: ${boundaries}"
+    jq -e -s 'all(.[]; (.partition | type == "number") and (.offset | type == "number")
+                       and (.record | type == "object"))' "${output}" >/dev/null 2>&1 \
+        || fail_usage "the partitioned output ledger does not name the partition and offset of each record: ${output}"
+    jq -n --slurpfile input "${input}" --slurpfile output "${output}" \
+        --slurpfile bounds "${boundaries}" "${common}"'
+        | $b.partitioned_output as $layout
+        | [$output | sort_by(.partition, .offset)[]
+           | . + {expected: $by_id[.record.event_id],
+                  before_fault: ($strict or .offset < ($layout.pre_fault_offsets[.partition | tostring] // 0))}]
+          as $rows
+        | [$rows[] | select(.expected == null) | {partition, offset, record}] as $unexpected
+        | [$rows[] | select(.expected != null and (.record | del(.branch_count)) != .expected)
+           | {partition, offset, observed: .record}] as $incorrect
+        | [$rows[] | select(.expected != null) | . as $row
+           | select(($layout.destinations[$row.expected.branch_name] // []) | index([$row.partition]) == null)
+           | {partition, offset, branch_name: .expected.branch_name, event_id: .expected.event_id}] as $misplaced
+        | ([$rows[].record.event_id] | unique) as $observed
+        | [$input[].event_id | select(. as $id | $observed | bsearch($id) < 0)] as $missing
+        | [$rows | group_by(.record.event_id)[] | select(length > 1)
+           | {event_id: .[0].record.event_id, count: length,
+              before_fault: (map(select(.before_fault)) | length)}] as $replays
+        | [$replays[] | select($strict or .before_fault > 1)] as $violating_replays
+        # A branch publishes through the partition of its previous partition first, then through the
+        # partition of its current one; its first occurrences follow its source order across both.
+        | [$branches[] as $branch
+           | ($layout.destinations[$branch] // []) as $destinations
+           | [$destinations[] as $partition
+              | $rows[] | select(.expected != null and .expected.branch_name == $branch and .partition == $partition)]
+             as $published
+           | (reduce $published[] as $row ({seen: {}, firsts: []};
+                if .seen[$row.record.event_id] then .
+                else .seen[$row.record.event_id] = true | .firsts += [$row] end) | .firsts) as $firsts
+           | {branch_name: $branch, destinations: $destinations,
+              published: [$destinations[] as $partition
+                           | {partition: $partition,
+                              records: ([$published[] | select(.partition == $partition)] | length),
+                              first_sequence: ([$published[] | select(.partition == $partition)
+                                                | .expected.sequence] | min),
+                              last_sequence: ([$published[] | select(.partition == $partition)
+                                               | .expected.sequence] | max)}],
+              out_of_order: [range(1; $firsts | length) as $at
+                             | select($firsts[$at].expected.sequence <= $firsts[$at - 1].expected.sequence)
+                             | {partition: $firsts[$at].partition, offset: $firsts[$at].offset,
+                                sequence: $firsts[$at].expected.sequence,
+                                after_sequence: $firsts[$at - 1].expected.sequence}]}] as $per_branch
+        | [$per_branch[] | .branch_name as $branch | .out_of_order[] | . + {branch_name: $branch}] as $out_of_order
+        | [$per_branch[] | select((.destinations | length) == 2 and any(.published[]; .records == 0))] as $unmoved
+        | [
+            (if ($unexpected | length) > 0 then "output records the source never accepted" else empty end),
+            (if ($incorrect | length) > 0 then "output records with wrong content or branch" else empty end),
+            (if ($missing | length) > 0 then "accepted records missing from the partitioned output" else empty end),
+            (if ($misplaced | length) > 0
+             then "records published to a partition that neither partition count places their branch in" else empty end),
+            (if ($out_of_order | length) > 0
+             then "a branch'"'"'s records reached its partitions out of source order" else empty end),
+            (if ($violating_replays | length) > 0 then "records were emitted twice while no fault had occurred" else empty end),
+            (if ($unmoved | length) > 0
+             then "a moving branch was not published through both of its partitions, so its move is unverified" else empty end)
+          ] as $failures
+        | {
+            processor: "partitioned emitter",
+            verdict: (if ($failures | length) == 0 then "pass" else "fail" end),
+            fault: $b.fault,
+            input_records: ($input | length),
+            output_records: ($output | length),
+            checks: {missing: ($missing | length), unexpected: ($unexpected | length),
+                     incorrect_content: ($incorrect | length), misplaced: ($misplaced | length),
+                     out_of_order: ($out_of_order | length),
+                     replays_without_a_fault: ($violating_replays | length),
+                     moves_unpublished: ($unmoved | length)},
+            branches: $per_branch,
+            replay_duplicates: {records: ([$replays[].count - 1] | add // 0), events: ($replays | length)},
+            missing_ids: $missing,
+            unexpected: $unexpected,
+            incorrect: $incorrect,
+            misplaced: $misplaced,
+            out_of_order: $out_of_order,
+            replays: $replays,
+            failures: $failures
+          }' >"${result}"
+    finish_verdict
+}
+
 case "${mode}" in
     dedup) dedup ;;
     window) window ;;
     enrich) enrich ;;
     counter) counter ;;
     inferencer) inferencer ;;
+    partitioned) partitioned ;;
     -h | --help) usage; exit 0 ;;
     *) fail_usage "unknown verifier mode: ${mode}" ;;
 esac

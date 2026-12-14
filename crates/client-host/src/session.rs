@@ -116,6 +116,45 @@ impl Session {
         Ok(count)
     }
 
+    /// A count of HTTP/2 frames a host passed, as a session's options take it. A count no `u32`
+    /// holds, zero included, is refused here as `argument`.
+    pub fn frame_count(
+        argument: &'static str,
+        frames: impl TryInto<u32>,
+    ) -> Result<NonZeroU32, Failure> {
+        let count = match frames.try_into() {
+            Ok(frames) => NonZeroU32::new(frames),
+            Err(_) => None,
+        };
+        let Some(count) = count else {
+            return Err(Failure::invalid_argument(
+                argument,
+                "must be a positive number of frames that fits 32 bits",
+            ));
+        };
+        Ok(count)
+    }
+
+    /// A share in thousandths a host passed, as a session's options take it. A share no `u32`
+    /// holds, zero included, is refused here as `argument`; one whose share of its whole does not
+    /// fit the platform is refused when the session connects.
+    pub fn permille(
+        argument: &'static str,
+        thousandths: impl TryInto<u32>,
+    ) -> Result<NonZeroU32, Failure> {
+        let share = match thousandths.try_into() {
+            Ok(thousandths) => NonZeroU32::new(thousandths),
+            Err(_) => None,
+        };
+        let Some(share) = share else {
+            return Err(Failure::invalid_argument(
+                argument,
+                "must be a positive number of thousandths that fits 32 bits",
+            ));
+        };
+        Ok(share)
+    }
+
     /// A queue capacity a host passed, as a session's options take it. A capacity no `usize`
     /// holds, zero included, is refused here as `argument`; one beyond the native channel limit is
     /// refused when the session connects.
@@ -389,7 +428,7 @@ mod tests {
     /// A stream count and a queue capacity reach the options unchanged when their type holds them,
     /// and are refused under the host's own argument name otherwise.
     #[test]
-    fn stream_counts_and_queue_capacities_are_kept_or_refused_under_the_hosts_argument() {
+    fn counts_shares_and_queue_capacities_are_kept_or_refused_under_the_hosts_argument() {
         for streams in [1_i64, 50, i64::from(u32::MAX)] {
             let count = Session::stream_count("remembered_reset_streams", streams)
                 .unwrap_or_else(|failure| panic!("{streams} fits a count: {}", failure.message()));
@@ -405,6 +444,34 @@ mod tests {
                 "the refusal names the host's argument: {}",
                 failure.message()
             );
+        }
+        for frames in [1_i64, 100, i64::from(u32::MAX)] {
+            let count = Session::frame_count("max_empty_data_frames", frames)
+                .unwrap_or_else(|failure| panic!("{frames} fits a count: {}", failure.message()));
+            assert_eq!(i64::from(count.get()), frames);
+        }
+        for thousandths in [1_i64, 500, i64::from(u32::MAX)] {
+            let share = Session::permille("data_frame_budget_permille", thousandths)
+                .unwrap_or_else(|failure| {
+                    panic!("{thousandths} fits a share: {}", failure.message())
+                });
+            assert_eq!(i64::from(share.get()), thousandths);
+        }
+        for refused in [0_i64, -1, i64::from(u32::MAX) + 1] {
+            for failure in [
+                Session::frame_count("max_empty_data_frames", refused),
+                Session::permille("max_empty_data_frames", refused),
+            ] {
+                let Err(failure) = failure else {
+                    panic!("{refused} is refused as a frame count and as a share");
+                };
+                assert_eq!(failure.kind(), FailureKind::InvalidArgument);
+                assert!(
+                    failure.message().contains("max_empty_data_frames"),
+                    "the refusal names the host's argument: {}",
+                    failure.message()
+                );
+            }
         }
         let queue = Session::queue_capacity("call_queue_capacity", 1_024_i64)
             .unwrap_or_else(|failure| panic!("1,024 fits a queue: {}", failure.message()));
