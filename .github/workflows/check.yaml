@@ -2514,10 +2514,10 @@ jobs:
       NO_COLOR: "1"
       CARGO_TERM_COLOR: never
       RUST_LOG_STYLE: never
-      # Build Parallelism 09 measurement, not for merge: the instrumented Loom build keeps full
-      # debug information, splits each crate into 256 code-generation units, as an incremental
-      # build does, and takes its compilers from the sizing owner.
-      CARGO_PROFILE_LOOM_CODEGEN_UNITS: "256"
+      # Build Parallelism 09 measurement, not for merge: the instrumented Loom build carries no
+      # debug information, as Node Memory 05's PR #1847 sets, and takes its compilers from the
+      # sizing owner.
+      CARGO_PROFILE_LOOM_DEBUG: "0"
     steps:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@master
