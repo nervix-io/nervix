@@ -186,12 +186,52 @@ class ReaderTests(unittest.TestCase):
             self.assertEqual(sizing.sample_idle(self.proc, set(counters), (quota,)), 0.5)
 
 
+class SummaryTests(unittest.TestCase):
+    DECISIONS = (
+        "build parallelism time=2026-12-14T06:00:00.000+00:00 step='a' decision=start reason='first active step'",
+        "build parallelism time=2026-12-14T06:00:01.000+00:00 step='b' decision=wait reason='no idle CPU'",
+        "build parallelism time=2026-12-14T06:00:02.000+00:00 step='b' decision=start reason='CPU and memory available'",
+    )
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.record = Path(directory.name) / "build-parallelism.log"
+
+    def test_a_summary_counts_the_record_and_shows_every_decision_in_order(self) -> None:
+        self.record.write_text("".join(f"{line}\n" for line in self.DECISIONS), encoding="utf-8")
+        lines = sizing.summary(self.record)
+        self.assertEqual(lines[0], "### Build parallelism")
+        self.assertIn("3 decisions: 2 started a step and 1 reported a wait.", lines)
+        shown = lines.index("```text") + 1
+        self.assertEqual(lines[shown:shown + 4], [*self.DECISIONS, "```"])
+        self.assertNotIn("The first", "\n".join(lines))
+
+    def test_a_long_record_shows_its_first_decisions_and_says_the_record_keeps_all(self) -> None:
+        self.record.write_text("".join(f"{line}\n" for line in self.DECISIONS), encoding="utf-8")
+        with patch.object(sizing, "SUMMARY_DECISIONS", 2):
+            lines = sizing.summary(self.record)
+        shown = lines.index("```text") + 1
+        self.assertEqual(lines[shown:shown + 3], [*self.DECISIONS[:2], "```"])
+        self.assertEqual(lines[-1], "The first 2 are shown; the job's record keeps all of them.")
+
+    def test_a_job_whose_owner_decided_nothing_says_so(self) -> None:
+        for case, prepare in (("absent", lambda: None), ("empty", self.record.touch)):
+            with self.subTest(case=case):
+                prepare()
+                self.assertEqual(sizing.summary(self.record),
+                                 ["### Build parallelism", "", "The sizing owner made no decision in this job."])
+
+
 class ProcessTests(unittest.TestCase):
     def setUp(self) -> None:
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.target = Path(self.directory.name)
         self.command = [sys.executable, str(Path(sizing.__file__).resolve())]
+        # A CI job's record names the job's own decisions; these tests' decisions never join it.
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop(sizing.RECORD_ENV, None)
 
     def managed_environment(self, **values: str) -> dict[str, str]:
         return {**os.environ, sizing.MODE_ENV: "cautious", sizing.RUN_ENV: str(self.target), **values}
@@ -312,6 +352,76 @@ class ProcessTests(unittest.TestCase):
         self.assertIn("step_limit=2 cargo_jobs=3", result.stderr)
         self.assertEqual((nested / "cargo.stderr").read_text(), "")
         self.assertFalse(list(self.target.glob("build-steps-*")))
+
+    def test_the_named_record_keeps_every_decision_after_its_run_ends(self) -> None:
+        tools = self.target / "tools"
+        tools.mkdir()
+        cargo = tools / "cargo"
+        cargo.write_text('#!/bin/sh\nprintf "%s %s\\n" "$CARGO_BUILD_JOBS" "$1"\n', encoding="utf-8")
+        cargo.chmod(0o755)
+        record = self.target / "job" / "build-parallelism.log"
+        environment = {**os.environ, sizing.MODE_ENV: "cautious", sizing.RECORD_ENV: str(record),
+                       "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"}
+        for inherited in (sizing.RUN_ENV, sizing.RECIPE_JOBS_ENV, sizing.CARGO_JOBS_ENV):
+            environment.pop(inherited, None)
+        alone = subprocess.run([*self.command, "cargo", "alone", "--", "build"], env=environment,
+                               capture_output=True, text=True, timeout=10)
+        self.assertEqual(alone.returncode, 0, alone.stderr)
+        run = subprocess.run([*self.command, "run", "--target-dir", str(self.target), "--recipe-jobs", "",
+                              "--", "sh", "-ec", "cargo build; cargo test"],
+                             env=environment, capture_output=True, text=True, timeout=10)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        lines = record.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 3, lines)
+        self.assertIn("step='alone'", lines[0])
+        for line in lines:
+            with self.subTest(line=line):
+                self.assertTrue(line.startswith("build parallelism time="), line)
+                self.assertIn("decision=start", line)
+        # The record is an extra copy: decisions still reach the output they always reached.
+        self.assertIn("step='alone'", alone.stderr)
+        self.assertEqual(run.stderr.count("decision=start"), 2, run.stderr)
+        self.assertFalse(list(self.target.glob("build-steps-*")))
+
+    def test_a_build_other_than_cargo_asks_for_its_compiler_jobs(self) -> None:
+        record = self.target / "build-parallelism.log"
+        environment = {**os.environ, sizing.MODE_ENV: "full", sizing.RECORD_ENV: str(record)}
+        for inherited in (sizing.RUN_ENV, sizing.RECIPE_JOBS_ENV, sizing.CARGO_JOBS_ENV):
+            environment.pop(inherited, None)
+        decided = subprocess.run([*self.command, "jobs", "sysbench"], env=environment,
+                                 capture_output=True, text=True, timeout=10)
+        self.assertEqual(decided.returncode, 0, decided.stderr)
+        # Standard output is exactly the decided count, which `make -j` reads.
+        self.assertRegex(decided.stdout, r"\A[1-9][0-9]*\n\Z")
+        self.assertIn("step='sysbench' mode=full", decided.stderr)
+        self.assertIn(f"cargo_jobs={decided.stdout.strip()} decision=start", decided.stderr)
+        self.assertEqual(record.read_text(encoding="utf-8").count("step='sysbench'"), 1)
+
+        explicit = subprocess.run([*self.command, "jobs", "flatc"],
+                                  env={**environment, sizing.CARGO_JOBS_ENV: "3"},
+                                  capture_output=True, text=True, timeout=10)
+        self.assertEqual((explicit.returncode, explicit.stdout), (0, "3\n"), explicit.stderr)
+        for invalid in ("0", "many"):
+            with self.subTest(invalid=invalid):
+                refused = subprocess.run([*self.command, "jobs", "flatc"],
+                                         env={**environment, sizing.CARGO_JOBS_ENV: invalid},
+                                         capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(refused.stdout, "")
+                self.assertIn("a build needs a positive number of jobs", refused.stderr)
+
+    def test_a_relative_record_is_refused_before_the_command_starts(self) -> None:
+        started = self.target / "started"
+        environment = {**self.managed_environment(), sizing.RECORD_ENV: "decisions.log"}
+        result = subprocess.run([*self.command, "step", "relative", "--", sys.executable, "-c",
+                                 f"from pathlib import Path; Path({str(started)!r}).touch()"],
+                                env=environment, cwd=self.target, capture_output=True, text=True,
+                                timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"{sizing.RECORD_ENV}='decisions.log' must be an absolute path", result.stderr)
+        self.assertFalse(started.exists())
+        self.assertFalse((self.target / "decisions.log").exists())
+        self.assertEqual(sizing.count_live_steps(self.target), 0)
 
     def test_python_validator_admits_its_cargo_call_and_captures_its_output(self) -> None:
         shim = self.target / "cargo"

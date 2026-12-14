@@ -157,13 +157,6 @@ class ValidationEntrypointTests(unittest.TestCase):
                 self.assertEqual(command[owner + 3], "--")
                 self.assertIn("/", command[owner + 2])
 
-    def test_other_ci_jobs_keep_their_explicit_cargo_values(self) -> None:
-        checks = (REPOSITORY / ".github/workflows/check.yaml").read_text(encoding="utf-8")
-        self.assertIn('      CARGO_BUILD_JOBS: "8"\n', job_section(checks, "loom"))
-        bolero = (REPOSITORY / ".github/workflows/bolero.yaml").read_text(encoding="utf-8")
-        prepare = step_section(job_section(bolero, "bolero-fuzz"), "Prepare this shard's declared server harnesses")
-        self.assertIn('          CARGO_BUILD_JOBS: "1"\n', prepare)
-
     def test_every_shard_validates_the_checked_out_revision(self) -> None:
         # The job runs for every pull request and push, and no shard's failure cancels the other.
         self.assertIsNone(re.search(r"^    if:", self.job, re.MULTILINE))

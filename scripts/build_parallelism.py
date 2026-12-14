@@ -26,6 +26,8 @@ RUN_ENV = "NERVIX_PARALLELISM_RUN"
 RECIPE_JOBS_ENV = "NERVIX_PARALLELISM_RECIPE_JOBS"
 INTERPRETER_ENV = "NERVIX_PARALLELISM_PYTHON"
 CARGO_JOBS_ENV = "CARGO_BUILD_JOBS"
+# A file every decision is also appended to, such as the one a CI job publishes in its summary.
+RECORD_ENV = "NERVIX_PARALLELISM_RECORD"
 
 # These defaults change build parallelism globally. Changes need the agreement described in
 # AGENTS.md. Cautious reserves a single step and a quarter of the available compiler slots.
@@ -44,6 +46,9 @@ WAIT_SAMPLE_SECONDS = 0.25
 WAIT_REPORT_SECONDS = 10.0
 OUTPUT_POLL_SECONDS = 0.1
 DECISIONS_FILE = "decisions.log"
+# A job summary shows this many decisions: a line is about 450 bytes, and GitHub keeps 1 MiB of one
+# step's summary. The record keeps every decision.
+SUMMARY_DECISIONS = 1000
 UNAVAILABLE = "unavailable"
 
 
@@ -384,6 +389,7 @@ def report(step: str, mode: Mode, readings: Readings, decision: Decision,
             f"active_steps={show(active)} step_limit={step_limit} "
             f"cargo_jobs={decision.compiler_jobs if cargo else 'n/a'} "
             f"decision={action} reason={decision.reason!r}")
+    record_decision(line)
     if directory is not None:
         # Shell substitutions and Python callers capture Cargo's output. Write to the run's
         # separate stream so their output keeps its original format and decisions stay visible.
@@ -393,6 +399,21 @@ def report(step: str, mode: Mode, readings: Readings, decision: Decision,
                 output.write((line + "\n").encode())
             return
     print(line, file=sys.stderr, flush=True)
+
+
+def record_decision(line: str) -> None:
+    """Append a decision to the record its caller names, such as a CI job's published decisions."""
+    named = os.environ.get(RECORD_ENV)
+    if not named:
+        return
+    path = Path(named)
+    if not path.is_absolute():
+        # Steps run from many working directories, so a relative record would scatter.
+        raise ValueError(f"{RECORD_ENV}={named!r} must be an absolute path")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # One unbuffered append of the whole line, so the lines of steps deciding together stay whole.
+    with path.open("ab", buffering=0) as output:
+        output.write((line + "\n").encode())
 
 
 def count_live_steps(directory: Path) -> int:
@@ -555,6 +576,43 @@ def run_command(target: Path, jobs: str, arguments: list[str]) -> int:
                 return status
 
 
+def jobs_command(name: str) -> int:
+    """Print how many compiler jobs a build tool other than Cargo may start now, as `make -j` takes.
+
+    The count is the one a Cargo invocation of the same step would get, explicit override included.
+    """
+    mode = mode_from_environment()
+    readings = read_machine()
+    jobs = decide(mode, readings, 0, cargo_override=os.environ.get(CARGO_JOBS_ENV)).compiler_jobs
+    if unsigned(jobs) is None or int(jobs) == 0:
+        raise ValueError(f"{CARGO_JOBS_ENV}={jobs!r}; a build needs a positive number of jobs")
+    directory = os.environ.get(RUN_ENV)
+    decision = Decision(True, jobs, None, "compiler jobs of a build other than Cargo")
+    report(name, mode, readings, decision, Path(directory) if directory else None, cargo=True)
+    print(jobs, flush=True)
+    return 0
+
+
+def summary(record: Path) -> list[str]:
+    """The section of a CI job's summary that shows the decisions its record kept."""
+    try:
+        decisions = record.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        decisions = []
+    lines = ["### Build parallelism", ""]
+    if not decisions:
+        lines.append("The sizing owner made no decision in this job.")
+        return lines
+    started = sum(1 for decision in decisions if " decision=start " in decision)
+    waited = sum(1 for decision in decisions if " decision=wait " in decision)
+    lines.append(f"{len(decisions)} decisions: {started} started a step and {waited} reported a wait.")
+    lines += ["", "<details><summary>Decisions</summary>", "", "```text",
+              *decisions[:SUMMARY_DECISIONS], "```", "", "</details>"]
+    if len(decisions) > SUMMARY_DECISIONS:
+        lines += ["", f"The first {SUMMARY_DECISIONS} are shown; the job's record keeps all of them."]
+    return lines
+
+
 def main(arguments: list[str]) -> int:
     if arguments[:1] == ["cargo-shim"]:
         arguments = arguments[1:]
@@ -570,7 +628,16 @@ def main(arguments: list[str]) -> int:
         command = commands.add_parser(operation)
         command.add_argument("name")
         command.add_argument("command", nargs=argparse.REMAINDER)
+    counted = commands.add_parser("jobs", help="print the compiler jobs a build other than Cargo may start now")
+    counted.add_argument("name")
+    shown = commands.add_parser("summary", help="show a record's decisions as a job summary section")
+    shown.add_argument("record", type=Path)
     parsed = parser.parse_args(arguments)
+    if parsed.operation == "jobs":
+        return jobs_command(parsed.name)
+    if parsed.operation == "summary":
+        print("\n".join(summary(parsed.record)))
+        return 0
     remaining = parsed.command
     if remaining and remaining[0] == "--":
         remaining = remaining[1:]

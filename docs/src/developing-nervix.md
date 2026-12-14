@@ -638,19 +638,50 @@ asked for. A concurrency that a test's own contract fixes, such as a model check
 Turmoil simulation, a Deloxide inventory's declared load or a benchmark's measurement settings, is
 part of that test, not of this policy.
 
-Validation and linting share an owner that measures the machine before each step starts. The
+Validation, linting and the builds every other CI job and image build starts share one owner,
+`scripts/build_parallelism.py`, which measures the machine before each step starts. The
 [Build Parallelism epic](https://app.clickup.com/t/86bd9jm18) tracks the remaining local and CI
 controls.
 
+The build recipes of the CI jobs size themselves the same way, locally too.
+`test-scenarios-coverage-build`, `test-coverage-binaries`, `build-client-conformance-tests`,
+`build-bolero`, `prepare-bolero-shard`, `test-licensing-production-smoke` and
+`test-loom-qualification` run their dependencies and body in a run of the owner, which admits each
+Cargo invocation right before it starts and sizes its compilers. The scenario coverage build starts
+its builds together, and the owner admits each when the machine has room for it. The native
+coverage collector starts each producer's prepare, build and finish recipes in such a run, and also
+the check of a producer that builds and runs in one step. A check that its producer's separate
+build recipe compiled runs outside it, because a test run is sized as one. `bench-primitives`, the
+harness build of `benchmark-ci`, and the Miri and mutation recipes ask the owner for the compilers
+of their one Cargo invocation. `just sized <recipe> [arguments]` runs any other recipe in a run of
+the owner; a CI step starts a recipe that does not size itself this way, such as
+`just sized build-web-console`.
+
+The image builds size themselves inside the build container. `Dockerfile.al2023` copies the owner
+into the builder as `build-parallelism`. Each Cargo build there asks it for its compilers or runs in
+one of its runs, and `make` and `cmake --build` take `build-parallelism jobs <name>`: the compilers a
+build other than Cargo may start now, by the rule that sizes Cargo. cargo-sonic builds one payload of
+the server for the baseline CPU and one for each target CPU. It starts every payload's build at
+once through the Cargo it finds on `PATH`, which in the owner's run admits each when the container
+has room for it.
+
+Every CI job that builds Nervix publishes the owner's decisions. When `NERVIX_PARALLELISM_RECORD`
+names an absolute file, the owner also appends each decision line to it. The runner-load action,
+and the jobs that record their load themselves, name `${RUNNER_TEMP}/build-parallelism.log`, add
+`python3 scripts/build_parallelism.py summary` of it to the job summary and keep the file in the
+runner-load artifact. An image build's decisions reach the record from BuildKit's plain progress
+output. The benchmark job keeps its record with the benchmark results, with no load sampler running
+beside the measurements.
+
 | What runs at once | Where it is decided | Value today |
 | --- | --- | --- |
-| Recipe bodies, such as the lint lanes of the `[parallel]` groups | `scripts/build_parallelism.py` for validation and linting. Just applies an explicit recipe `jobs` argument, `--jobs` or `JUST_JOBS`. | Validation and linting use measured sizing by default. The first `checks` shard passes 1 and the second 4. `test-scenarios-coverage-build` fixes 6. |
-| Compiler processes of one Cargo invocation | `scripts/build_parallelism.py` for validation and linting. Cargo honors explicit `--jobs` and `CARGO_BUILD_JOBS`. | Validation and linting use measured sizing by default. Other recipes use Cargo's usual CPU allowance unless a count is set. The `loom` job sets 8 and Bolero shard harness preparation sets 1. |
+| Recipe bodies, such as the lint lanes of the `[parallel]` groups | `scripts/build_parallelism.py` for validation, linting and the CI build recipes. Just applies an explicit recipe `jobs` argument, `--jobs` or `JUST_JOBS`. | Validation, linting and the CI build recipes use measured sizing by default. The first `checks` shard passes 1 and the second 4. The scenario coverage build starts its builds together, and the owner admits each. |
+| Compiler processes of one Cargo invocation | `scripts/build_parallelism.py` for validation, linting, every CI job's builds and the image builds. Cargo honors explicit `--jobs` and `CARGO_BUILD_JOBS`. | Validation, linting and every CI job's and image's builds use measured sizing by default. Other recipes use Cargo's usual CPU allowance unless a count is set. |
 | Scenarios | `TestParallelism` in `crates/test-environment`: the CPUs it detects times `--concurrency-factor` | A factor of 1 locally; `NERVIX_TEST_CONCURRENCY_FACTOR` sets 3 in the `scenarios` job and 2 in `client-conformance`; focused recipes pass `--concurrency` 1, 2 or 4 |
 | Shuttle checks | `--jobs` of `scripts/shuttle_checks.py` | One per CPU the process may run on |
 | Typed ratchet configurations | `--jobs` or `NERVIX_TYPED_RATCHET_JOBS` | 4, beside the ratchet's own host memory queue |
 | Unit test threads | libtest's default under `scripts/unit_test_archive.py run` | Every CPU |
-| Docker image builds | `cargo build` and `make -j"$(nproc)"` in `Dockerfile.al2023` | Every CPU BuildKit's container sees |
+| Docker image builds | `build-parallelism`, the owner inside the builder of `Dockerfile.al2023` | Measured sizing from the build container's CPUs and memory, for Cargo, `make`, `cmake --build` and cargo-sonic's payloads |
 | Test contracts | `--test-threads=1` of the Loom, Turmoil and Shuttle checks, and `concurrency` in `tests/deloxide-inventory.toml` | Fixed by the test, not by the machine |
 
 The repository sets nothing for the compiler cache's scheduler: CI's kache configuration holds only
@@ -687,8 +718,8 @@ since a Boat machine has only 2 GB of memory per CPU, with 4 GB of swap beside i
   lane, the Bolero randomized properties, the image builds and the benchmarks. In October 2026 the
   extra checks used about 95 GiB of disk and the amd64 image build lost its runner on a 16 GB
   machine.
-  Sixteen compilers of the instrumented Loom build exceed the machine's 32 GB, so the `loom` job
-  sets `CARGO_BUILD_JOBS` to eight; its build then peaked at 21 GiB.
+  In October 2026, before kache weighed each compilation by its memory, sixteen compilers of the
+  instrumented Loom build exceeded the machine's 32 GB, and eight peaked at 21 GiB.
 - `boat-large`, with 8 CPUs, 16 GB and 111 GB, runs Turmoil and the Kani proofs. A proof runs the
   solver on one CPU, so more CPUs would only shorten the verifier's build.
 
@@ -732,10 +763,11 @@ A kache-backed job uses the cache bucket in its runner's region: the EU bucket o
 machines, and the US bucket on GitHub's hosted runners and on Blacksmith's US runners.
 [What Runs Where](integration-test-lifecycle.md#what-runs-where) names their settings.
 
-How much a job runs at once on its runner, such as the `loom` job's eight compilers above, is not
-part of the runner's choice: only the human directing the session changes it, as a change to the
-policy for every run and never inside a change made for another purpose. [How much runs at
-once](#how-much-runs-at-once) lists what each job sets today.
+How much a job runs at once on its runner is not part of the runner's choice. It comes from the
+sizing owner, which measures the runner before each step, and no job sets a count. Only the human
+directing the session changes the owner's policy, as a change for every run and never inside a
+change made for another purpose. [How much runs at once](#how-much-runs-at-once) lists what decides
+it.
 
 ### CI artifacts
 
