@@ -834,10 +834,17 @@ def step_command(name: str, arguments: list[str], *, cargo: bool) -> int:
 
 @dataclass(frozen=True)
 class RunnerSize:
-    """What a test runner may start: the CPUs granted to it and the CPUs the process may use."""
+    """What a test runner may start: the CPUs granted to it and the CPUs the process may use.
+
+    `follows_load` says whether the grant came from the machine's load, which only measured mode
+    reads. A runner that starts its processes one after another asks again before each one while
+    it is set, and otherwise keeps the first grant for the whole run, since asking again in full
+    or cautious mode would return the same answer and still cost a measurement.
+    """
 
     cpus: int
     usable_cpus: int
+    follows_load: bool
 
 
 def size_runner(name: str) -> RunnerSize:
@@ -853,7 +860,7 @@ def size_runner(name: str) -> RunnerSize:
     directory = os.environ.get(RUN_ENV)
     report(name, mode, readings, Decision(True, str(grant.cpus), None, grant.reason),
            Path(directory) if directory else None, cargo=False, runner_cpus=grant.cpus)
-    return RunnerSize(grant.cpus, readings.usable_cpus)
+    return RunnerSize(grant.cpus, readings.usable_cpus, follows_load=mode == Mode.MEASURED)
 
 
 def runner_command(name: str, arguments: list[str]) -> NoReturn:

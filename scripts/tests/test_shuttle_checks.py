@@ -583,7 +583,7 @@ class CommandTests(unittest.TestCase):
         def grant(name: str) -> build_parallelism.RunnerSize:
             # The owner measures after discovery listed every package, right before checks start.
             self.assertEqual(len(listed), len(parse_inventory(INVENTORY).packages()) * 2)
-            return build_parallelism.RunnerSize(cpus=3, usable_cpus=16)
+            return build_parallelism.RunnerSize(cpus=3, usable_cpus=16, follows_load=True)
 
         out = io.StringIO()
         owner = mock.patch.object(build_parallelism, "size_runner", side_effect=grant)

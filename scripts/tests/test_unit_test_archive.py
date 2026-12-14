@@ -40,6 +40,8 @@ FFI_LIBRARY = FFI_UNIT / "out" / "libnervix_client_ffi.so"
 # Where the run tests' stand-in executables lie, as the build's test executables do.
 RUN_OUTPUT = Path("target/debug/build/nervix-runs/0123456789abcdef/out")
 ROOT = shards.ROOT
+# The sizing owner's own answer, for the run tests that replace it with a stand-in.
+SIZE_RUNNER = build_parallelism.size_runner
 
 
 def artifact(root: Path, path: Path, directory: str, *, test: bool = True, executable: bool = True) -> str:
@@ -288,7 +290,7 @@ class ArchiveTests(unittest.TestCase):
             mock.patch.object(archive, "library_path", return_value="/toolchain"),
             mock.patch.object(archive.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run,
             mock.patch.object(build_parallelism, "size_runner",
-                              return_value=build_parallelism.RunnerSize(cpus=2, usable_cpus=4)),
+                              return_value=build_parallelism.RunnerSize(cpus=2, usable_cpus=4, follows_load=True)),
             redirect_stdout(io.StringIO()),
         ):
             archive.run(build.root.resolve())
@@ -389,7 +391,7 @@ class RunTests(unittest.TestCase):
 
         def grant(name: str) -> build_parallelism.RunnerSize:
             self.grants.append(name)
-            return build_parallelism.RunnerSize(cpus=len(self.grants) + 2, usable_cpus=4)
+            return build_parallelism.RunnerSize(cpus=len(self.grants) + 2, usable_cpus=4, follows_load=True)
 
         owner = mock.patch.object(build_parallelism, "size_runner", side_effect=grant)
         owner.start()
@@ -428,6 +430,33 @@ class RunTests(unittest.TestCase):
             archive.run(self.root)
         self.assertEqual(self.grants, ["unit tests first", "unit tests second"])
         self.assertEqual(Path(f"{self.log}.threads").read_text().split(), ["3", "4"])
+
+    def test_a_run_measures_again_before_each_executable_only_in_measured_mode(self) -> None:
+        self.plan([self.program(name, f"crates/{name}") for name in ("first", "second", "third")])
+        threads = Path(f"{self.log}.threads")
+        # A 4-CPU machine whose idle CPUs change between the executables.
+        machine = [
+            build_parallelism.Readings(affinity_cpus=4, detected_cpus=4, quota_cpus=None,
+                                       quota_available=True, idle_cpus=idle,
+                                       available_memory=None, memory_pressure=None)
+            for idle in (3.5, 1.2, 4.0)
+        ]
+        cases = (("measured", 3, ["3", "1", "4"]), ("full", 1, ["4", "4", "4"]),
+                 ("cautious", 1, ["1", "1", "1"]))
+        for mode, measurements, granted in cases:
+            threads.unlink(missing_ok=True)
+            with self.subTest(mode=mode), \
+                    mock.patch.object(build_parallelism, "size_runner", SIZE_RUNNER), \
+                    mock.patch.object(build_parallelism, "read_machine", side_effect=machine) as measure, \
+                    mock.patch.dict(os.environ, {build_parallelism.MODE_ENV: mode}), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as decisions:
+                for name in (build_parallelism.RUN_ENV, build_parallelism.RECORD_ENV):
+                    os.environ.pop(name, None)
+                archive.run(self.root)
+                self.assertEqual(measure.call_count, measurements)
+                self.assertEqual(threads.read_text().split(), granted)
+                self.assertEqual(len(re.findall(rf"step='unit tests \w+' pid=\d+ mode={mode} ",
+                                                decisions.getvalue())), measurements)
 
     def test_an_explicit_test_thread_count_is_kept_and_the_owner_is_not_asked(self) -> None:
         self.plan([self.program("first", "crates/first")])
@@ -525,6 +554,14 @@ class WorkflowTests(unittest.TestCase):
         for command in (restore, run):
             step = job[job.rindex("- name:", 0, job.index(command)):job.index(command)]
             self.assertIn(directory, step)
+
+    def test_the_tests_job_runs_its_unit_tests_in_full_mode(self) -> None:
+        # Nothing else runs on the tests runner, so each executable takes every CPU it has and the
+        # run asks the sizing owner once; only the step that runs them names the mode.
+        job = self.job("tests")
+        step = job[job.index("      - name: Tests coverage\n"):job.index("just test-coverage-run")]
+        self.assertIn("        env:\n          NERVIX_PARALLELISM: full\n", step)
+        self.assertEqual(job.count("NERVIX_PARALLELISM:"), 1)
 
     def test_the_shards_restore_and_run_at_their_own_checkout_on_the_builds_provider(self) -> None:
         self.assertEqual(self.runner_provider("scenarios"), self.runner_provider("scenarios-build"))

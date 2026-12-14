@@ -796,6 +796,10 @@ jobs:
 
       - name: Tests coverage
         working-directory: ${{ needs.scenarios-build.outputs.checkout }}
+        # Nothing else runs on this runner during the step, so each unit-test executable takes every
+        # CPU it has (full mode), and the run asks the sizing owner once rather than before each one.
+        env:
+          NERVIX_PARALLELISM: full
         run: just test-coverage-run
 
       - name: Upload tests coverage

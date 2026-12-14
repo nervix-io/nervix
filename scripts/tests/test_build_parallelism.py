@@ -145,7 +145,7 @@ class DecisionTests(unittest.TestCase):
             with patch.dict(os.environ, {sizing.MODE_ENV: "measured"}), \
                     redirect_stderr(io.StringIO()) as output:
                 os.environ.pop(sizing.RUN_ENV, None)
-                self.assertEqual(sizing.size_runner("scenarios"), sizing.RunnerSize(9, 24))
+                self.assertEqual(sizing.size_runner("scenarios"), sizing.RunnerSize(9, 24, follows_load=True))
             line = output.getvalue()
             self.assertRegex(line, r"step='scenarios' pid=\d+ mode=measured ")
             self.assertIn("active_steps=unavailable step_limit=none cargo_jobs=n/a runner_cpus=9 "
@@ -154,10 +154,27 @@ class DecisionTests(unittest.TestCase):
             log.touch()
             with patch.dict(os.environ, {sizing.MODE_ENV: "full", sizing.RUN_ENV: directory}), \
                     redirect_stderr(io.StringIO()) as output:
-                self.assertEqual(sizing.size_runner("typed ratchet"), sizing.RunnerSize(24, 24))
+                self.assertEqual(sizing.size_runner("typed ratchet"), sizing.RunnerSize(24, 24, follows_load=False))
             self.assertEqual(output.getvalue(), "")
             self.assertRegex(log.read_text(), r"step='typed ratchet' pid=\d+ mode=full ")
             self.assertIn("runner_cpus=24 decision=start reason='full mode'", log.read_text())
+
+    def test_only_a_measured_grant_follows_the_load(self) -> None:
+        cases = (
+            (sizing.Mode.MEASURED, {"idle_cpus": 9.5}, True),
+            # Measured mode without a reading falls back, and the next measurement may read again.
+            (sizing.Mode.MEASURED, {"idle_cpus": None}, True),
+            (sizing.Mode.FULL, {"idle_cpus": 9.5}, False),
+            (sizing.Mode.CAUTIOUS, {"idle_cpus": 9.5}, False),
+        )
+        for mode, changes, follows_load in cases:
+            with self.subTest(mode=mode, changes=changes), \
+                    patch.object(sizing, "read_machine", return_value=self.readings(**changes)), \
+                    patch.dict(os.environ, {sizing.MODE_ENV: mode}), \
+                    redirect_stderr(io.StringIO()):
+                for name in (sizing.RUN_ENV, sizing.RECORD_ENV):
+                    os.environ.pop(name, None)
+                self.assertIs(sizing.size_runner("unit tests").follows_load, follows_load)
 
     def test_the_runner_commands_answer_from_one_measurement_and_keep_the_callers_threads(self) -> None:
         readings = self.readings(idle_cpus=11.2)
