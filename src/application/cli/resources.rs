@@ -27,18 +27,21 @@ use crate::{
 #[command(next_help_heading = "Resources")]
 pub struct ResourceArgs {
     #[arg(
+        value_name = super::value_kind::BYTES,
         long = ResourceMaxArchiveBytes::NAME,
         env = "NERVIX_RESOURCE_MAX_ARCHIVE_BYTES",
         help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::ResourceMaxArchiveBytes, "Maximum staged archive bytes for one resource version")
     )]
     pub resource_max_archive_bytes: Option<HumanBytes>,
     #[arg(
+        value_name = super::value_kind::BYTES,
         long = ResourceMaxExtractedBytes::NAME,
         env = "NERVIX_RESOURCE_MAX_EXTRACTED_BYTES",
         help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::ResourceMaxExtractedBytes, "Maximum extracted bytes for one resource version")
     )]
     pub resource_max_extracted_bytes: Option<HumanBytes>,
     #[arg(
+        value_name = super::value_kind::COUNT,
         long = ResourceMaxFileCount::NAME,
         env = "NERVIX_RESOURCE_MAX_FILE_COUNT",
         help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::ResourceMaxFileCount, "Maximum extracted files for one resource version")
