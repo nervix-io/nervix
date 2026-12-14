@@ -738,6 +738,10 @@ struct ScenarioWorld {
     /// A scripted peer listening on the ZeroMQ emission endpoint, whose handshake announces more
     /// than the emitter's client admits.
     scripted_zeromq_listener: Option<zeromq_peers::ScriptedZeroMqListener>,
+    /// ZeroMQ PUSH peers connected to the ingest endpoint, in the order they connected.
+    zeromq_pushers: Vec<zeromq::PushSocket>,
+    /// A ZeroMQ PULL peer holding a connection to the listening emission endpoint.
+    zeromq_emission_puller: Option<zeromq_peers::ZeroMqEmissionPuller>,
     /// The address this scenario's nodes bind a syslog listener to.
     syslog_ingest: NodeBoundSlot,
     syslog_emit_addr: String,
@@ -7599,6 +7603,7 @@ impl IngestorLogicTransportFixture {
         CONFIG {
           'addr' = '{{zeromq_ingest_addr}}',
           'bind' = 'true',
+          'max_connections' = '16',
           'max_message_size' = '16777216'
         };
 "#
@@ -25949,6 +25954,7 @@ impl UnacknowledgedSourceFixture {
       CREATE ZEROMQ CLIENT unacknowledged_client CONFIG {
         'addr' = '{{zeromq_ingest_addr}}',
         'bind' = 'true',
+        'max_connections' = '16',
         'max_message_size' = '16777216'
       };"#
             }
@@ -43883,6 +43889,8 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 world.zeromq_emit_refusal = None;
                 world.scripted_zeromq_pusher = None;
                 world.scripted_zeromq_listener = None;
+                world.zeromq_pushers.clear();
+                world.zeromq_emission_puller = None;
                 // The ZeroMQ and syslog ports the scenario drew for itself were bound by its nodes
                 // and its observers, and both are gone by now, so the holds on the addresses its
                 // nodes bound let go, and the ports go back to the pool the next scenario draws

@@ -43,6 +43,10 @@ configured_client!(ZeroMq: unpooled, config CLIENT_CONFIG, CreateClientZeroMq =>
 /// frame of its opening handshake: a PULL ingestor's peers send messages, and a PUSH emitter's
 /// peers send only their handshake. It has no default, so every client states the largest message
 /// it admits.
+///
+/// `max_connections` is the most connections a listening client's socket holds from the peers
+/// that connect to it, one beyond them closed at once. A listening client requires it, with no
+/// default, and a connecting client, which opens its one connection itself, refuses it.
 const CLIENT_CONFIG: crate::ClientConfigSchema = {
     use crate::{ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V};
     ClientConfigSchema::new(
@@ -50,6 +54,7 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
             K::required("addr", V::String),
             K::optional("bind", V::Boolean),
             K::CONNECT_TIMEOUT,
+            K::required("max_connections", V::PositiveInteger).only_for_choice("bind", LISTENING),
             K::required("max_message_size", V::PositiveInteger),
             K::TIMEOUT,
         ],
@@ -57,6 +62,9 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
         &[],
     )
 };
+
+/// The `bind` value of a client whose sockets listen for their peers.
+const LISTENING: &[&str] = &["true"];
 
 /// The pull socket of a ZeroMQ client, which the client's configuration addresses.
 #[derive(
@@ -74,16 +82,22 @@ pub struct ZeroMqPullIngestor {
 const ZEROMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
+            holds: "connections a listening socket holds from the peers that connect to it, each \
+                    counted from its accept, handshake included, until it closes; one beyond the \
+                    ceiling is accepted and closed at once",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting("max_connections"),
+                overflow: BufferOverflow::RefuseRequest,
+            },
+        },
+        DeclaredBuffer {
             holds: "the message a peer is sending, every frame of it with the driver's handle for \
-                    each frame, per connection",
+                    each frame, per connection, across at most max_connections connections of a \
+                    listening socket or the one connection of a connecting socket",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("max_message_size"),
                 overflow: BufferOverflow::CloseSession,
             },
-        },
-        DeclaredBuffer {
-            holds: "one message from each connected peer, across unlimited connections",
-            bound: BufferBound::Unbounded,
         },
     ],
     waits: &[
@@ -101,10 +115,12 @@ const ZEROMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
     ],
     driver_limits: &[
-        "The driver has no high-water mark or heartbeat.",
+        "The driver has no heartbeat.",
         "The driver retries a refused connection by itself, without limit and with no setting to \
          turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any \
          other failure to connect ends the attempt.",
+        "A listening socket notices that a peer closed its connection while the ingestor reads, \
+         and only then frees the connection's place.",
     ],
 };
 
@@ -112,21 +128,34 @@ const ZEROMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 const ZEROMQ_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
-            holds: "bytes queued for a peer: about one message and the codec's 128 KiB write \
-                    mark, since each send waits for its flush; no option bounds it",
-            bound: BufferBound::Unbounded,
+            holds: "the message being sent to a peer: the record's own payload, which the driver \
+                    writes without copying, and its frame headers; each send waits until the \
+                    driver has written it",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Items {
+                    count: 1,
+                    unit: "message",
+                },
+                overflow: BufferOverflow::Backpressure,
+            },
         },
         DeclaredBuffer {
-            holds: "the READY command a peer sends in its handshake, per connection",
+            holds: "connections a listening socket holds from the peers that connect to it, each \
+                    counted from its accept, handshake included, until it closes; one beyond the \
+                    ceiling is accepted and closed at once",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting("max_connections"),
+                overflow: BufferOverflow::RefuseRequest,
+            },
+        },
+        DeclaredBuffer {
+            holds: "the READY command a peer sends in its handshake, per connection, across at \
+                    most max_connections connections of a listening socket or the one connection \
+                    of a connecting socket",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("max_message_size"),
                 overflow: BufferOverflow::CloseSession,
             },
-        },
-        DeclaredBuffer {
-            holds: "one READY command from each peer connecting to a bound socket, across \
-                    unlimited connections",
-            bound: BufferBound::Unbounded,
         },
     ],
     waits: &[
@@ -146,7 +175,7 @@ const ZEROMQ_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
     ],
     driver_limits: &[
-        "The driver has no high-water mark or heartbeat.",
+        "The driver has no heartbeat.",
         "Within `connect_timeout_ms` the driver retries a refused connection by itself, with no \
          setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s \
          apart. Any other failure to connect ends the attempt.",
