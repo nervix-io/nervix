@@ -29,15 +29,15 @@ use crate::{
 #[derive(clap::Args, Debug, Clone, PartialEq)]
 #[command(next_help_heading = "Connector host")]
 pub struct ConnectorHostArgs {
-    #[arg(long = ConnectorRetryMultiplier::NAME, env = "NERVIX_CONNECTOR_RETRY_MULTIPLIER", help = format!("Multiplier for connector reconnect delays. Default: {}", ConnectorRetryMultiplier::default_value(&())))]
+    #[arg(value_name = super::value_kind::FACTOR, long = ConnectorRetryMultiplier::NAME, env = "NERVIX_CONNECTOR_RETRY_MULTIPLIER", help = format!("Multiplier for connector reconnect delays. Default: {}", ConnectorRetryMultiplier::default_value(&())))]
     pub connector_retry_multiplier: Option<NonZeroU32>,
-    #[arg(long = ConnectorRetryJitterPercent::NAME, env = "NERVIX_CONNECTOR_RETRY_JITTER_PERCENT", help = format!("Additional random retry percentage, capped by the declared ceiling (0..=100). Default: {}", ConnectorRetryJitterPercent::default_value(&())))]
+    #[arg(value_name = super::value_kind::PERCENT, long = ConnectorRetryJitterPercent::NAME, env = "NERVIX_CONNECTOR_RETRY_JITTER_PERCENT", help = format!("Additional random retry percentage, capped by the declared ceiling (0..=100). Default: {}", ConnectorRetryJitterPercent::default_value(&())))]
     pub connector_retry_jitter_percent: Option<u8>,
-    #[arg(long = PartitionTopologyPollInterval::NAME, env = "NERVIX_CONNECTOR_PARTITION_TOPOLOGY_POLL_INTERVAL", help = format!("Pulsar partition inspection and leader-owned topology observer reconciliation cadence. Kafka inspection follows control-plane-kafka-partition-watch-interval. Default: {}", humantime::format_duration(PartitionTopologyPollInterval::default_value(&()))))]
+    #[arg(value_name = super::value_kind::DURATION, long = PartitionTopologyPollInterval::NAME, env = "NERVIX_CONNECTOR_PARTITION_TOPOLOGY_POLL_INTERVAL", help = format!("Pulsar partition inspection and leader-owned topology observer reconciliation cadence. Kafka inspection follows control-plane-kafka-partition-watch-interval. Default: {}", humantime::format_duration(PartitionTopologyPollInterval::default_value(&()))))]
     pub partition_topology_poll_interval: Option<HumanDuration>,
-    #[arg(long = SyslogIntakeQueueCapacity::NAME, env = "NERVIX_SYSLOG_INTAKE_QUEUE_CAPACITY", help = format!("Frames queued between stream connections and the Syslog ingestor. Default: {}", SyslogIntakeQueueCapacity::default_value(&())))]
+    #[arg(value_name = super::value_kind::COUNT, long = SyslogIntakeQueueCapacity::NAME, env = "NERVIX_SYSLOG_INTAKE_QUEUE_CAPACITY", help = format!("Frames queued between stream connections and the Syslog ingestor. Default: {}", SyslogIntakeQueueCapacity::default_value(&())))]
     pub syslog_intake_queue_capacity: Option<NonZeroUsize>,
-    #[arg(long = SyslogReadChunkBytes::NAME, env = "NERVIX_SYSLOG_READ_CHUNK_BYTES", help = format!("Bytes appended by one Syslog stream read, also bounded by the frame limit. Default: {}", SyslogReadChunkBytes::default_value(&())))]
+    #[arg(value_name = super::value_kind::BYTES, long = SyslogReadChunkBytes::NAME, env = "NERVIX_SYSLOG_READ_CHUNK_BYTES", help = format!("Bytes appended by one Syslog stream read, also bounded by the frame limit. Default: {}", SyslogReadChunkBytes::default_value(&())))]
     pub syslog_read_chunk_bytes: Option<HumanBytes>,
 }
 impl ConnectorHostArgs {

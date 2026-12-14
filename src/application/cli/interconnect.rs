@@ -20,21 +20,21 @@ use crate::application::cli_values::{HumanBytes, HumanDuration};
 #[derive(clap::Args, Debug, Clone, PartialEq)]
 #[command(next_help_heading = "Interconnect")]
 pub struct InterconnectArgs {
-    #[arg(long = nervix_interconnect::ReconnectJitterPermille::NAME, env = "NERVIX_INTERCONNECT_RECONNECT_JITTER_PERMILLE", help = super::settings::capability_help::<nervix_interconnect::ReconnectJitterPermille>("Reconnect jitter permille", nervix_interconnect::ReconnectJitterPermille::default_value(&())))]
+    #[arg(value_name = super::value_kind::PERMILLE, long = nervix_interconnect::ReconnectJitterPermille::NAME, env = "NERVIX_INTERCONNECT_RECONNECT_JITTER_PERMILLE", help = super::settings::capability_help::<nervix_interconnect::ReconnectJitterPermille>("Reconnect jitter permille", nervix_interconnect::ReconnectJitterPermille::default_value(&())))]
     pub reconnect_jitter_permille: Option<u16>,
-    #[arg(long = nervix_interconnect::ConcurrentHandshakes::NAME, env = "NERVIX_INTERCONNECT_CONCURRENT_HANDSHAKES", help = super::settings::capability_help::<nervix_interconnect::ConcurrentHandshakes>("Concurrent handshakes", nervix_interconnect::ConcurrentHandshakes::default_value(&())))]
+    #[arg(value_name = super::value_kind::COUNT, long = nervix_interconnect::ConcurrentHandshakes::NAME, env = "NERVIX_INTERCONNECT_CONCURRENT_HANDSHAKES", help = super::settings::capability_help::<nervix_interconnect::ConcurrentHandshakes>("Concurrent handshakes", nervix_interconnect::ConcurrentHandshakes::default_value(&())))]
     pub concurrent_handshakes: Option<usize>,
-    #[arg(long = nervix_interconnect::IncomingQueueCapacity::NAME, env = "NERVIX_INTERCONNECT_INCOMING_QUEUE_CAPACITY", help = super::settings::capability_help::<nervix_interconnect::IncomingQueueCapacity>("Incoming queue capacity", nervix_interconnect::IncomingQueueCapacity::default_value(&())))]
+    #[arg(value_name = super::value_kind::COUNT, long = nervix_interconnect::IncomingQueueCapacity::NAME, env = "NERVIX_INTERCONNECT_INCOMING_QUEUE_CAPACITY", help = super::settings::capability_help::<nervix_interconnect::IncomingQueueCapacity>("Incoming queue capacity", nervix_interconnect::IncomingQueueCapacity::default_value(&())))]
     pub incoming_queue_capacity: Option<usize>,
-    #[arg(long = nervix_interconnect::StreamReceiveWindow::NAME, env = "NERVIX_INTERCONNECT_STREAM_RECEIVE_WINDOW", help = super::settings::capability_help::<nervix_interconnect::StreamReceiveWindow>("Stream receive window", HumanBytes(nervix_interconnect::StreamReceiveWindow::default_value(&()))))]
+    #[arg(value_name = super::value_kind::BYTES, long = nervix_interconnect::StreamReceiveWindow::NAME, env = "NERVIX_INTERCONNECT_STREAM_RECEIVE_WINDOW", help = super::settings::capability_help::<nervix_interconnect::StreamReceiveWindow>("Stream receive window", HumanBytes(nervix_interconnect::StreamReceiveWindow::default_value(&()))))]
     pub stream_receive_window: Option<HumanBytes>,
-    #[arg(long = nervix_interconnect::ConnectionReceiveWindow::NAME, env = "NERVIX_INTERCONNECT_CONNECTION_RECEIVE_WINDOW", help = super::settings::capability_help::<nervix_interconnect::ConnectionReceiveWindow>("Connection receive window", HumanBytes(nervix_interconnect::ConnectionReceiveWindow::default_value(&()))))]
+    #[arg(value_name = super::value_kind::BYTES, long = nervix_interconnect::ConnectionReceiveWindow::NAME, env = "NERVIX_INTERCONNECT_CONNECTION_RECEIVE_WINDOW", help = super::settings::capability_help::<nervix_interconnect::ConnectionReceiveWindow>("Connection receive window", HumanBytes(nervix_interconnect::ConnectionReceiveWindow::default_value(&()))))]
     pub connection_receive_window: Option<HumanBytes>,
-    #[arg(long = nervix_interconnect::ConnectionSetupTimeout::NAME, env = "NERVIX_INTERCONNECT_CONNECTION_SETUP_TIMEOUT", help = super::settings::capability_help::<nervix_interconnect::ConnectionSetupTimeout>("Connection setup timeout", HumanDuration(nervix_interconnect::ConnectionSetupTimeout::default_value(&()))))]
+    #[arg(value_name = super::value_kind::DURATION, long = nervix_interconnect::ConnectionSetupTimeout::NAME, env = "NERVIX_INTERCONNECT_CONNECTION_SETUP_TIMEOUT", help = super::settings::capability_help::<nervix_interconnect::ConnectionSetupTimeout>("Connection setup timeout", HumanDuration(nervix_interconnect::ConnectionSetupTimeout::default_value(&()))))]
     pub connection_setup_timeout: Option<HumanDuration>,
-    #[arg(long = nervix_interconnect::ReconnectBackoff::NAME, env = "NERVIX_INTERCONNECT_RECONNECT_BACKOFF", help = super::settings::capability_help::<nervix_interconnect::ReconnectBackoff>("Reconnect backoff", HumanDuration(nervix_interconnect::ReconnectBackoff::default_value(&()))))]
+    #[arg(value_name = super::value_kind::DURATION, long = nervix_interconnect::ReconnectBackoff::NAME, env = "NERVIX_INTERCONNECT_RECONNECT_BACKOFF", help = super::settings::capability_help::<nervix_interconnect::ReconnectBackoff>("Reconnect backoff", HumanDuration(nervix_interconnect::ReconnectBackoff::default_value(&()))))]
     pub reconnect_backoff: Option<HumanDuration>,
-    #[arg(long = nervix_interconnect::MaxReconnectBackoff::NAME, env = "NERVIX_INTERCONNECT_MAX_RECONNECT_BACKOFF", help = super::settings::capability_help::<nervix_interconnect::MaxReconnectBackoff>("Max reconnect backoff", HumanDuration(nervix_interconnect::MaxReconnectBackoff::default_value(&()))))]
+    #[arg(value_name = super::value_kind::DURATION, long = nervix_interconnect::MaxReconnectBackoff::NAME, env = "NERVIX_INTERCONNECT_MAX_RECONNECT_BACKOFF", help = super::settings::capability_help::<nervix_interconnect::MaxReconnectBackoff>("Max reconnect backoff", HumanDuration(nervix_interconnect::MaxReconnectBackoff::default_value(&()))))]
     pub max_reconnect_backoff: Option<HumanDuration>,
 }
 

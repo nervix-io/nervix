@@ -691,10 +691,11 @@ Nervix does not guarantee:
 A node that loads its resolver logs at `info`:
 
 ```text
-loaded the name resolver configuration resolver_configuration=/etc/resolv.conf hosts_file=/etc/hosts name_servers=ResolverConfiguration
+loaded the name resolver configuration dns_resolver_config=/etc/resolv.conf dns_hosts_file=/etc/hosts dns_name_server=ResolverConfiguration
 ```
 
-`name_servers` reads `Explicit([...])` with the servers `--dns-name-server` named. A line of the
+Each key is the name of the option its value comes from. `dns_name_server` reads
+`Explicit([...])` with the servers `--dns-name-server` named. A line of the
 resolver configuration that could not be read is logged at `warn` as
 `ignored a line of the resolver configuration`, with the file and the parser's reason, and a node
 that cannot load its resolver exits with the startup failure [Configuration](#configuration)

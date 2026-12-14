@@ -28,6 +28,7 @@ use crate::application::cli_values::{HumanBytes, HumanDuration};
 #[command(next_help_heading = "Consensus")]
 pub struct ConsensusArgs {
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = RaftHeartbeatInterval::NAME,
         env = "NERVIX_RAFT_HEARTBEAT_INTERVAL",
         default_value_t = HumanDuration(RaftHeartbeatInterval::default_value(&())),
@@ -36,6 +37,7 @@ pub struct ConsensusArgs {
     )]
     pub raft_heartbeat_interval: HumanDuration,
     #[arg(
+        value_name = super::value_kind::COUNT,
         long = RaftSnapshotEntryThreshold::NAME,
         env = "NERVIX_RAFT_SNAPSHOT_ENTRY_THRESHOLD",
         default_value_t = RaftSnapshotEntryThreshold::default_value(&()),
@@ -43,6 +45,7 @@ pub struct ConsensusArgs {
     )]
     pub raft_snapshot_entry_threshold: u64,
     #[arg(
+        value_name = super::value_kind::BYTES,
         long = RaftSnapshotByteThreshold::NAME,
         env = "NERVIX_RAFT_SNAPSHOT_BYTE_THRESHOLD",
         default_value_t = HumanBytes(RaftSnapshotByteThreshold::default_value(&())),
@@ -50,6 +53,7 @@ pub struct ConsensusArgs {
     )]
     pub raft_snapshot_byte_threshold: HumanBytes,
     #[arg(
+        value_name = super::value_kind::COUNT,
         long = RaftCoveredLogEntriesRetained::NAME,
         env = "NERVIX_RAFT_COVERED_LOG_ENTRIES_RETAINED",
         default_value_t = RaftCoveredLogEntriesRetained::default_value(&()),
@@ -57,6 +61,7 @@ pub struct ConsensusArgs {
     )]
     pub raft_covered_log_entries_retained: u64,
     #[arg(
+        value_name = super::value_kind::BYTES,
         long = RaftCoveredLogBytesRetained::NAME,
         env = "NERVIX_RAFT_COVERED_LOG_BYTES_RETAINED",
         default_value_t = HumanBytes(RaftCoveredLogBytesRetained::default_value(&())),
@@ -65,6 +70,7 @@ pub struct ConsensusArgs {
     )]
     pub raft_covered_log_bytes_retained: HumanBytes,
     #[arg(
+        value_name = super::value_kind::BYTES,
         long = RaftRetainedLogCap::NAME,
         env = "NERVIX_RAFT_RETAINED_LOG_CAP",
         default_value_t = HumanBytes(RaftRetainedLogCap::default_value(&())),
