@@ -162,11 +162,14 @@ impl RemoteRequestFailure {
         Self::InvalidPayload(format!("{error:#}"))
     }
 
+    /// The status a refused stream opening answers with. A refusal a later send may avoid, and
+    /// only such a refusal, answers 503 Service Unavailable, because a stream opening carries no
+    /// typed failure: [`TransportError::refused_until_later`] reads it back.
     pub(crate) fn status(&self) -> http::StatusCode {
         match self {
-            Self::MemoryBudgetClosed { .. } | Self::ExecutionPoolClosed { .. } => {
-                http::StatusCode::SERVICE_UNAVAILABLE
-            }
+            Self::HandlerNotRegistered
+            | Self::MemoryBudgetClosed { .. }
+            | Self::ExecutionPoolClosed { .. } => http::StatusCode::SERVICE_UNAVAILABLE,
             Self::MemoryBudgetExceeded { .. } => http::StatusCode::PAYLOAD_TOO_LARGE,
             Self::PreconditionChanged => http::StatusCode::PRECONDITION_FAILED,
             _ => http::StatusCode::BAD_REQUEST,

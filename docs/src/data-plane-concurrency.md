@@ -1187,6 +1187,44 @@ registers that path in the active, order and lifecycle-stress selections; async 
 and deadlines remain outside
 tracked blocking-lock detection.
 
+### Domain drain questions
+
+A node holds a question about a whole domain the same way: the drain of a paused domain, a step of
+a backup cut's drain, or a drop's report. It registers with every owner of the domain's work on the
+node and only then reads the domain, and reads again when an owner announces that work left. The
+owners are the node's quiesce counts, the domain's acknowledgement roots, its relays' transit and
+consumer releases, its generator activity, what its emitters hold and the publishes they wait to
+see confirmed, its ingestors' quiesce publications, its emitters' retry status and its force-flush
+completions. Generator activity, emitter holds and confirmation waits are counts with the same
+observer bit, so a generator, emitter or confirmation that ends without an observer performs no
+extra atomic operation or notification. An emitter's buffers each add to and withdraw from the
+unit's held count only their own share, and a buffer that ends withdraws its share as it is
+dropped. An emitter's retry status announces only a retry that ends, as its failure clears or a
+failure without a retry replaces it, never a healthy publish.
+A newly applied revision, or an emitter task that registers or retires its counts, makes the
+question register afresh, because an emitter task registers its counts once it runs, which can
+follow the revision that started it.
+
+While the node holds any work of the domain, the question requests a force-flush generation unless
+one is running, and another only once work moved since the previous one. A paused domain's drain
+and the first step of a cut's drain stand: the node announces each new reading until the
+coordinator withdraws the question, and keeps releasing the work that reaches it after its own part
+drained, because another node's flush can still send it some. The other questions answer once they
+reach their state. A paused domain's question and a drop's report first wait for the node to apply
+the runtime revision they name, so neither is answered from a state older than the pause or the
+drop.
+
+The production-owner Shuttle checks
+`shuttle_a_paused_domain_question_announces_its_part_drained_once_its_last_work_leaves`,
+`shuttle_a_paused_domain_question_waits_for_the_pausing_revision`,
+`shuttle_a_cancelled_paused_domain_question_leaves_no_registration` and
+`shuttle_a_burst_of_releases_costs_one_more_read` explore the registration before the read, a
+release between the read and the wait, the revision wait, withdrawal and coalescing. The counts
+publish no new value across locations, so the memory-ordering claims stay those of the drain count's
+Loom models. The observer lock is the drain count's existing one, which only registration and
+cancellation take; announcements, revision and leadership waits are asynchronous and stay outside
+tracked blocking-lock detection.
+
 ### Emitter payload assembly
 
 One emitter task owns the released carriers and their flush order. Its batch packer borrows each

@@ -8,6 +8,10 @@ use nervix_models::{CommandExecutionReference, DomainName};
 use nervix_primitives::time::Instant;
 
 use super::*;
+use crate::application::{
+    domain_lifecycle::CutOutstanding,
+    entity_gate::{PendingPart, PendingReading},
+};
 
 fn progress_at(started: Instant) -> CutProgress {
     CutProgress::at(
@@ -110,23 +114,58 @@ fn a_lease_timeout_has_no_completed_phase_and_keeps_its_typed_cause() {
 fn a_drain_timeout_keeps_the_outstanding_work_report() {
     let mut progress = progress_at(Instant::now());
     progress.enter(CutPhase::Drain);
+    let node = nervix_models::ClusterNodeName::parse("node-2").assured("the node name is valid");
+    let holding = nervix_interconnect::backup::BackupDrainStatus {
+        admitting_ingestors: 0,
+        active_generators: 0,
+        admitted_acks: 0,
+        admitting_relays: 0,
+        buffered_relay_batches: 0,
+        node_work_items: 0,
+        buffered_emitter_messages: 0,
+        publishing_emitters: 1,
+        parked_required_waits: 0,
+        force_flush_obligations: 0,
+    };
     let report = Report::new(DomainAlterError::BackupQuiesceTimeout {
         domain: progress.domain.clone(),
-        details: "publishing_emitters=1".to_string(),
+        outstanding: CutOutstanding {
+            step: nervix_interconnect::backup::BackupCutDrainStep::Quiet,
+            pending: Some(PendingPart {
+                node: node.clone(),
+                reading: PendingReading::Holds(holding.clone()),
+            }),
+        },
     });
     let report = progress.drain_failure(report);
     let BackupError::CaptureTimeout { phase, .. } = report.current_context() else {
         panic!("the drain's budget expiry is attributed to its phase");
     };
     assert_eq!(*phase, CutPhase::Drain);
-    let Some(DomainAlterError::BackupQuiesceTimeout { domain, details }) =
-        report.downcast_ref::<DomainAlterError>()
+    let Some(DomainAlterError::BackupQuiesceTimeout {
+        domain,
+        outstanding:
+            CutOutstanding {
+                pending:
+                    Some(PendingPart {
+                        node: pending,
+                        reading: PendingReading::Holds(status),
+                    }),
+                ..
+            },
+    }) = report.downcast_ref::<DomainAlterError>()
     else {
         panic!("the typed drain report remains beneath the cut timeout");
     };
     assert_eq!(domain, &progress.domain);
-    assert_eq!(details, "publishing_emitters=1");
-    assert!(format!("{report:#}").contains("publishing_emitters=1"));
+    assert_eq!(pending, &node);
+    assert_eq!(status, &holding);
+    let rendered = format!("{report:#}");
+    assert!(
+        rendered.contains("node 'node-2' still held work"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("publishing_emitters=1"), "{rendered}");
 }
 
 #[test]

@@ -64,7 +64,7 @@ pub struct TaskHandleBenchmark {
     status: task_status::TaskStatus<u8>,
     /// A pooled emitter's lease, whose checkout publishes its wait through this node.
     pool: PooledClientLease<FakePooledClient>,
-    confirmations: Arc<AtomicUsize>,
+    confirmations: Arc<crate::runtime_drain_count::DrainCount>,
     ingest: IngestTaskHandles,
     generator: Arc<AckRootTracker>,
     metrics: BranchMetricsMark,
@@ -186,7 +186,7 @@ impl TaskHandleBenchmark {
             pool_waits,
             (),
         );
-        let confirmations = Arc::new(AtomicUsize::new(0));
+        let confirmations = Arc::new(crate::runtime_drain_count::DrainCount::default());
         let generator = runtime.domain_ack_root_tracker(&domain);
         let metrics = runtime.branch_metrics_mark(&domain, ModelKind::Ingestor, &ingestor);
         let freeze = OwnershipHandoffFreezeWatch::new(&runtime, entity);

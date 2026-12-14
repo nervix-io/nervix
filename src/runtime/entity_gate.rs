@@ -492,6 +492,20 @@ pub(crate) struct DomainDrainStatus {
     pub(crate) emitter_publishing: Vec<EmitterPublishingDrainStatus>,
 }
 
+impl DomainDrainStatus {
+    /// Whether the paused domain's work in flight on this node is gone: no ingestor admits, no
+    /// generator produces, no acknowledgement root is unresolved and no emitter holds a message.
+    /// The coordinator judges this from the reading each node announces, and the checks of the
+    /// node's question judge it here.
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(crate) fn is_drained(&self) -> bool {
+        self.active_ingestors == 0
+            && self.active_generators == 0
+            && self.outstanding_acks == 0
+            && self.buffered_emitter_messages == 0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EntityDrainStatus {
     pub(crate) buffered_relay_batches: usize,
@@ -645,6 +659,11 @@ impl NodeQuiesceCounters {
                 .assured("both counts total work items this node already holds in memory");
         }
         self.outstanding_work()
+    }
+
+    /// The count of `admitted_work`, which wakes a drain registered with it when work leaves.
+    pub(super) fn admitted_count(&self) -> &DrainCount {
+        &self.admitted
     }
 
     pub(super) fn drain_count(&self, purpose: EntityGatePurpose) -> &DrainCount {
@@ -1070,12 +1089,14 @@ impl<'watch> OwnershipHandoffFreeze<'watch> {
 }
 
 pub(super) struct DomainActivityGuard {
-    pub(super) counter: Arc<AtomicUsize>,
+    /// The domain's count of active generators, which wakes a drain registered with it when a
+    /// generator stops.
+    pub(super) counter: Arc<DrainCount>,
     pub(super) active: bool,
 }
 
 impl DomainActivityGuard {
-    pub(super) fn new(counter: Arc<AtomicUsize>) -> Self {
+    pub(super) fn new(counter: Arc<DrainCount>) -> Self {
         Self {
             counter,
             active: false,
@@ -1087,9 +1108,9 @@ impl DomainActivityGuard {
             return;
         }
         if active {
-            self.counter.fetch_add(1, Ordering::AcqRel);
+            self.counter.add(1);
         } else {
-            self.counter.fetch_sub(1, Ordering::AcqRel);
+            self.counter.subtract(1);
         }
         self.active = active;
     }
