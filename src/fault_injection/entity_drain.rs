@@ -16,6 +16,7 @@
 )]
 
 use ahash::HashSet;
+use meticulous::OptionExt as _;
 use nervix_consensus::DomainMutationOwner;
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{ClusterNodeName, DomainName, NodeRef, RelayName};
@@ -124,7 +125,7 @@ impl FaultInjection {
 
     pub async fn wait_for_entity_drain_pause(&self, node: &ClusterNodeName, domain: &DomainName) {
         self.entity_drain_pause(node, domain)
-            .expect("the test armed the drain pause")
+            .assured("the test armed the drain pause before waiting for it")
             .wait_until_reached()
             .await;
     }

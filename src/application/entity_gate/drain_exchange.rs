@@ -37,6 +37,15 @@ enum DrainUpdate {
     ConnectionEnded(String),
 }
 
+impl DrainUpdate {
+    fn is_terminal(&self) -> bool {
+        match self {
+            Self::Answer(Ok(status)) => status.is_drained(),
+            Self::Answer(Err(_)) | Self::ConnectionEnded(_) => true,
+        }
+    }
+}
+
 struct PendingQuestion {
     request: EntityDrainRequest,
     answer: watch::Sender<Option<DrainUpdate>>,
@@ -44,11 +53,17 @@ struct PendingQuestion {
 
 impl PendingQuestion {
     fn answered(&self) -> bool {
-        match self.answer.borrow().as_ref() {
-            Some(DrainUpdate::Answer(Ok(status))) => status.is_drained(),
-            Some(DrainUpdate::Answer(Err(_)) | DrainUpdate::ConnectionEnded(_)) => true,
-            None => false,
-        }
+        matches!(self.answer.borrow().as_ref(), Some(update) if update.is_terminal())
+    }
+
+    fn publish(&self, update: DrainUpdate) {
+        self.answer.send_if_modified(|current| {
+            if matches!(current, Some(update) if update.is_terminal()) {
+                return false;
+            }
+            *current = Some(update);
+            true
+        });
     }
 }
 
@@ -236,10 +251,8 @@ fn retire_peer_exchange(
     }
     registry.remove(node);
     let reason = format!("{error:#}");
-    for question in pending.values().filter(|question| !question.answered()) {
-        question
-            .answer
-            .send_replace(Some(DrainUpdate::ConnectionEnded(reason.clone())));
+    for question in pending.values() {
+        question.publish(DrainUpdate::ConnectionEnded(reason.clone()));
     }
     true
 }
@@ -299,9 +312,7 @@ async fn receive_answers(
         nervix_primitives::task::consume_budget().await;
         let question = peer.pending.lock().get(&coordination).cloned();
         if let Some(question) = question {
-            question
-                .answer
-                .send_replace(Some(DrainUpdate::Answer(result)));
+            question.publish(DrainUpdate::Answer(result));
         }
     }
     Err(Report::new(RequestError::Stream {

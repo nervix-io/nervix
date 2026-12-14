@@ -82,17 +82,15 @@ impl Runtime {
             coordination,
             domain,
         } = request;
-        let operation = self
-            .inner
-            .entity_gate_holds
-            .get(coordination)
-            .map(|hold| hold.value().clone())
-            .ok_or_else(|| {
-                EntityGateOperationError::NotHeld {
+        let operation = {
+            let Some(hold) = self.inner.entity_gate_holds.get(coordination) else {
+                return Err(EntityGateOperationError::NotHeld {
                     coordination: coordination.clone(),
                 }
-                .as_remote_failure(RemoteOperationSubject::domain(domain))
-            })?;
+                .as_remote_failure(RemoteOperationSubject::domain(domain)));
+            };
+            hold.value().clone()
+        };
         let scope = operation.scope();
         if &scope.domain != domain {
             return Err(EntityGateOperationError::DomainMismatch {

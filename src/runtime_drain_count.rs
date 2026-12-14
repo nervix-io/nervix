@@ -19,6 +19,13 @@ use nervix_primitives::sync::{
 
 /// The high bit indicates an observer. Each count totals in-memory objects, or, in a
 /// relay's handed-on sequence, admits a billion batches a second for over 290 years.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the high bit of the atomic word holds the observer flag"
+    )
+)]
 const OBSERVED: u64 = 1 << (u64::BITS - 1);
 
 #[derive(Debug, Default)]
@@ -89,6 +96,13 @@ impl DrainCount {
     /// arm is visible to the subsequent observation. A decrease after the arm either precedes
     /// the observation or wakes the registered waiter. The publisher needs no extra atomic
     /// operation, since its work-count update tells it whether the count is observed.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a held entity gate registers with its work owners"
+        )
+    )]
     pub(crate) fn observe(&self) -> DrainCountObserver<'_> {
         let mut observers = self.observers.registrations.lock();
         *observers += 1;
@@ -108,6 +122,10 @@ impl DrainCountObserver<'_> {
 }
 
 impl Drop for DrainCountObserver<'_> {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(lifecycle, reason = "the held gate's drain removes its registration")
+    )]
     fn drop(&mut self) {
         let mut observers = self.0.observers.registrations.lock();
         *observers -= 1;

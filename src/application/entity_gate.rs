@@ -344,22 +344,20 @@ fn entity_drain_timeout(
     forced_node: Option<&ClusterNodeName>,
     pending: &BTreeMap<&ClusterNodeName, watch::Receiver<Option<EntityDrainStatusEnvelope>>>,
 ) -> Result<(), Report<DomainAlterError>> {
-    let sampled = pending.iter().find_map(|(node, status)| {
-        status
-            .borrow()
-            .as_ref()
-            .filter(|status| !status.is_drained())
-            .map(|status| (*node, status.clone()))
-    });
-    let Some((node, status)) = sampled.or_else(|| {
-        pending
-            .keys()
-            .next()
-            .copied()
-            .or(forced_node)
-            .map(|node| (node, empty_drain_status()))
-    }) else {
-        return Ok(());
+    let sampled = pending
+        .iter()
+        .find_map(|(node, status)| match status.borrow().as_ref() {
+            Some(status) if !status.is_drained() => Some((*node, status.clone())),
+            _ => None,
+        });
+    let (node, status) = match sampled {
+        Some(sample) => sample,
+        None => {
+            let Some(node) = pending.keys().next().copied().or(forced_node) else {
+                return Ok(());
+            };
+            (node, empty_drain_status())
+        }
     };
     Err(Report::new(DomainAlterError::EntityQuiesceTimeout {
         domain: domain.clone(),
