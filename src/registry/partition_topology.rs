@@ -749,6 +749,85 @@ mod tests {
     }
 
     #[test]
+    fn relocation_selects_the_partition_units_a_published_topology_gave_an_inherited_relay() {
+        let models = models(ParametrizerPartitions::Inherited, &["input"]);
+        let domain = named("orders");
+        let graph = DomainState::build(&domain, &models)
+            .assured("the inherited fixture graph validates")
+            .graph;
+        let specs = source_specs(&domain, &models).assured("the fixture clients resolve");
+        let topology = decide(
+            &models,
+            &specs,
+            &PartitionTopology::default(),
+            &observations(&specs, &[Some(12)]),
+        )
+        .topology;
+        let nodes = [named("node-1"), named("node-2"), named("node-3")];
+        let capabilities = crate::registry::uniform_records(&nodes);
+        let scheduled = graph
+            .schedule_for_domain_with_topology(
+                crate::registry::DomainSchedulingInputs {
+                    domain: &domain,
+                    cluster_nodes: &nodes,
+                    replica_count: 0,
+                    existing: None,
+                    records: &capabilities,
+                },
+                #[cfg(feature = "testing")]
+                SchedulerMode::Sticky,
+                &topology,
+                None,
+            )
+            .assured("the topology resolves before placement");
+        let relay = NodeRef::new(
+            ModelKind::Relay,
+            named::<nervix_models::ModelName>("events"),
+        );
+        let selection =
+            nervix_models::RelocationSelection::List(vec![nervix_models::RelocationMember {
+                node: relay.clone(),
+                selection: nervix_models::RelocationUnitSelection::Partition(3),
+            }]);
+        let strategy = nervix_models::RelocationPreferenceStrategy::Ignore;
+
+        // The registry's graph was built before any observation, so it still awaits the topology.
+        assert!(
+            graph
+                .relocation_unit(&domain, &selection, strategy, &[])
+                .is_err()
+        );
+
+        let resolved = graph
+            .with_scheduled_partition_topology(&scheduled)
+            .assured("the scheduled topology resolves the graph");
+        let unit = resolved
+            .relocation_unit(&domain, &selection, strategy, &[])
+            .assured("partition 3 is a unit of the published topology");
+        let moved = unit
+            .members
+            .iter()
+            .map(|member| member.runtime_unit.clone())
+            .collect::<BTreeSet<_>>();
+        let instance = Unit::try_instance(3).assured("three is an instance index");
+        assert!(moved.contains(&nervix_models::NodeUnitRef::new(relay, Unit::partition(3))));
+        assert!(moved.contains(&nervix_models::NodeUnitRef::new(
+            NodeRef::new(
+                ModelKind::Ingestor,
+                named::<nervix_models::ModelName>("input")
+            ),
+            instance,
+        )));
+        // Partition 3 moves with its own hard group only, never a sibling partition's units.
+        for member in &moved {
+            assert!(
+                member.unit == Unit::partition(3) || member.unit == instance,
+                "the relocation selected a unit outside partition 3: {member:?}"
+            );
+        }
+    }
+
+    #[test]
     fn grouped_observations_publish_epoch_and_inverse_instance_placement_together() {
         let models = models(
             ParametrizerPartitions::InheritedGrouped(

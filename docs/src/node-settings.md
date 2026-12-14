@@ -99,6 +99,10 @@ that HTTP connectors may use.
 | `--client-session-grpc-server-stream-send-buffer-bytes` | 400 KiB | Response bytes one gRPC stream queues before it waits |
 | `--client-session-grpc-server-max-pending-reset-streams` | 20 | Client-reset gRPC streams that may wait unaccepted |
 | `--client-session-grpc-server-max-error-reset-streams` | 1,024 | gRPC streams the listener resets for a client's protocol errors |
+| `--client-session-grpc-server-remembered-reset-streams` | 50 | gRPC streams the listener reset that it remembers at once |
+| `--client-session-grpc-server-reset-stream-duration` | 1 s | How long the listener remembers each gRPC stream it reset |
+| `--client-session-grpc-server-data-frame-budget-permille` | 500 | Framing overhead of small unread DATA frames one gRPC connection may hold, in thousandths of its connection window |
+| `--client-session-grpc-server-max-empty-data-frames` | 100 | Empty DATA frames without END_STREAM, beyond each stream's allowance, one gRPC connection may receive |
 | `--client-session-grpc-server-keepalive-ping-interval` | 30 s | HTTP/2 server ping interval |
 | `--client-session-grpc-server-keepalive-ping-timeout` | 20 s | HTTP/2 ping acknowledgement budget |
 | `--public-listener-tcp-keepalive-idle-time` | 60 s | Kernel TCP keepalive idle time |
@@ -136,7 +140,26 @@ size. The listener accepts HTTP/2 frames of up to 16 KiB, the frame every HTTP/2
 the windows, not the frame size, bound what a connection buffers. HTTP/2's rapid-reset protection
 ends a connection with `ENHANCE_YOUR_CALM` when its client resets more than
 `--client-session-grpc-server-max-pending-reset-streams` streams the listener has not accepted yet, or makes the listener
-reset more than `--client-session-grpc-server-max-error-reset-streams` streams for its protocol errors.
+reset more than `--client-session-grpc-server-max-error-reset-streams` streams for its protocol errors. The listener
+remembers up to `--client-session-grpc-server-remembered-reset-streams` streams it reset, each for
+`--client-session-grpc-server-reset-stream-duration`, so that frames a client sent before it learned of the reset are
+ignored rather than counted as protocol errors. The HTTP/2 header compression table a client may
+use is 4,096 bytes, the size RFC 7541 and RFC 9113 start every connection with; the header list
+bound, not the table, bounds what a request carries.
+
+HTTP/2 flow control counts the bytes DATA frames carry, not the frames, so a client sending tiny
+frames would cost the listener far more memory than its window. Every nonempty DATA frame shorter
+than 256 bytes therefore counts its shortfall from 256 bytes against the connection's data frame
+budget until the listener reads it, and larger frames give budget back. The budget is
+`--client-session-grpc-server-data-frame-budget-permille` thousandths of `--client-session-grpc-server-connection-receive-window-bytes`, 512 KiB at the
+defaults, and a client that exceeds it is disconnected with `ENHANCE_YOUR_CALM`. Because the budget
+is a share of the window, the frames a client may fill the window with keep the same average size,
+256 / (1 + permille / 1000) bytes or about 171 bytes at the default of 500, whatever the window is.
+Startup refuses a share whose bytes do not fit the address space. An empty DATA frame that does not
+end its stream carries nothing; each stream may send one when it opens and again after each nonempty
+DATA frame, and a connection that sends more than `--client-session-grpc-server-max-empty-data-frames` others over its
+life is disconnected with `ENHANCE_YOUR_CALM`. The defaults are the values hyper 1.12 and h2 0.4.20
+applied before Nervix declared them.
 
 An endpoint or console WebSocket collects up to `--public-listener-websocket-write-buffer-bytes` of outgoing frames
 before writing them to its connection. A peer that stops reading holds at most that buffer, one
