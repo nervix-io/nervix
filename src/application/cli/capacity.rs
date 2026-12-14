@@ -26,17 +26,18 @@ use crate::{
 #[derive(clap::Args, Debug, Clone, PartialEq)]
 #[command(next_help_heading = "Capacity")]
 pub struct CapacityArgs {
-    #[arg(long = nervix_interconnect::RelayBatchBytes::NAME, env = "NERVIX_INTERCONNECT_RELAY_BATCH_BYTES", help = "Largest encoded relay body this node accepts; defaults to the executor's relay encoded limit")]
+    #[arg(value_name = super::value_kind::BYTES, long = nervix_interconnect::RelayBatchBytes::NAME, env = "NERVIX_INTERCONNECT_RELAY_BATCH_BYTES", help = "Largest encoded relay body this node accepts; defaults to the executor's relay encoded limit")]
     pub relay_batch_bytes: Option<HumanBytes>,
-    #[arg(long = nervix_interconnect::RelayDecodedBytes::NAME, env = "NERVIX_INTERCONNECT_RELAY_DECODED_BYTES", help = "Largest decoded relay batch this node accepts; defaults to the executor's relay decoded limit")]
+    #[arg(value_name = super::value_kind::BYTES, long = nervix_interconnect::RelayDecodedBytes::NAME, env = "NERVIX_INTERCONNECT_RELAY_DECODED_BYTES", help = "Largest decoded relay batch this node accepts; defaults to the executor's relay decoded limit")]
     pub relay_decoded_bytes: Option<HumanBytes>,
-    #[arg(long = nervix_interconnect::BulkChunkBytes::NAME, env = "NERVIX_INTERCONNECT_BULK_CHUNK_BYTES", help = "Largest bulk response chunk this node accepts; defaults to the executor's bulk chunk limit")]
+    #[arg(value_name = super::value_kind::BYTES, long = nervix_interconnect::BulkChunkBytes::NAME, env = "NERVIX_INTERCONNECT_BULK_CHUNK_BYTES", help = "Largest bulk response chunk this node accepts; defaults to the executor's bulk chunk limit")]
     pub bulk_chunk_bytes: Option<HumanBytes>,
-    #[arg(long = nervix_interconnect::BulkReceiveWindow::NAME, env = "NERVIX_INTERCONNECT_BULK_RECEIVE_WINDOW", help = super::settings::capability_help::<nervix_interconnect::BulkReceiveWindow>("The HTTP/2 receive window reserved by each bulk stream", HumanBytes(<nervix_interconnect::BulkReceiveWindow as nervix_models::SettingDefinition>::default_value(&()))))]
+    #[arg(value_name = super::value_kind::BYTES, long = nervix_interconnect::BulkReceiveWindow::NAME, env = "NERVIX_INTERCONNECT_BULK_RECEIVE_WINDOW", help = super::settings::capability_help::<nervix_interconnect::BulkReceiveWindow>("The HTTP/2 receive window reserved by each bulk stream", HumanBytes(<nervix_interconnect::BulkReceiveWindow as nervix_models::SettingDefinition>::default_value(&()))))]
     pub bulk_window_bytes: Option<HumanBytes>,
-    #[arg(long = CpuCount::NAME, env = "NERVIX_NODE_CPU_COUNT", help = "The CPU capacity of this node; defaults to the process's cgroup-aware available parallelism")]
+    #[arg(value_name = super::value_kind::COUNT, long = CpuCount::NAME, env = "NERVIX_NODE_CPU_COUNT", help = "The CPU capacity of this node; defaults to the process's cgroup-aware available parallelism")]
     pub cpu_count: Option<u64>,
     #[arg(
+        value_name = super::value_kind::BYTES,
         long = MemoryLimit::NAME,
         env = "NERVIX_NODE_MEMORY_LIMIT",
         help = "The memory this node may use; without it the node detects its control group's \
@@ -44,6 +45,7 @@ pub struct CapacityArgs {
     )]
     pub memory_limit: Option<HumanBytes>,
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = NodeDetectionTimeout::NAME,
         env = "NERVIX_NODE_PROPERTY_DETECTION_TIMEOUT",
         default_value_t = HumanDuration(NodeDetectionTimeout::default_value(&())),

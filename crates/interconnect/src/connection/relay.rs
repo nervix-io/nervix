@@ -210,7 +210,7 @@ impl TransportState {
                 .min(deadline);
             nervix_primitives::select! {
                 _ = self.admission_closed.cancelled() => return,
-                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "A dropped delivery asks its receiver to cancel until the answer is terminal. https://app.clickup.com/t/86bd7cnbk", sleep_until(retry_at)) => {}
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "A dropped delivery asks its receiver to cancel until the answer is terminal. https://app.clickup.com/t/86bd8220c", sleep_until(retry_at)) => {}
             }
             let doubled = nervix_primitives::expect_lint!(
                 nervix::hidden_tunable,

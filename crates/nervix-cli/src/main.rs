@@ -144,6 +144,7 @@ struct Args {
     #[arg(
         long = "dns-name-server",
         env = "NERVIX_DNS_NAME_SERVER",
+        value_name = "DNS_NAME_SERVER",
         value_delimiter = ','
     )]
     dns_name_servers: Vec<SocketAddr>,

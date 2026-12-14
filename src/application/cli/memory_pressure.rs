@@ -30,6 +30,7 @@ use crate::{
 #[command(next_help_heading = "Memory pressure")]
 pub struct MemoryPressureArgs {
     #[arg(
+        value_name = super::value_kind::BYTES,
         long = MemoryHighWatermark::NAME,
         env = "NERVIX_MEMORY_HIGH_WATERMARK",
         help = super::settings::derived_capability_help::<MemoryHighWatermark>(
@@ -38,6 +39,7 @@ pub struct MemoryPressureArgs {
     )]
     pub memory_high_watermark: Option<HumanBytes>,
     #[arg(
+        value_name = super::value_kind::BYTES,
         long = MemoryLowWatermark::NAME,
         env = "NERVIX_MEMORY_LOW_WATERMARK",
         help = super::settings::derived_capability_help::<MemoryLowWatermark>(
@@ -46,6 +48,7 @@ pub struct MemoryPressureArgs {
     )]
     pub memory_low_watermark: Option<HumanBytes>,
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = MemoryPressureCheckInterval::NAME,
         env = "NERVIX_MEMORY_PRESSURE_CHECK_INTERVAL",
         default_value_t = HumanDuration(MemoryPressureCheckInterval::default_value(&())),
@@ -53,6 +56,7 @@ pub struct MemoryPressureArgs {
     )]
     pub memory_pressure_check_interval: HumanDuration,
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = MemoryPressureResumeJitter::NAME,
         env = "NERVIX_MEMORY_PRESSURE_RESUME_JITTER",
         default_value_t = HumanDuration(MemoryPressureResumeJitter::default_value(&())),
