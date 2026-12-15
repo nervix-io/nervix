@@ -1476,7 +1476,11 @@ teardown has already released the node's tasks, connections and storage. The ste
 
 A node whose run ends before its shutdown begins, such as one the [startup
 preflight](./node-settings.md#the-startup-preflight) refuses, exits within the same bound, counted
-from the end of its run.
+from the end of its run. The exception is a preflight that refuses the node because its property
+detection did not finish. A probe that never answered may hold the dynamic loader's lock, which this
+bound's watchdog, the native runtime's stop and the exit handlers can all wait for, so the process
+writes the refusal straight to standard error and exits with `1` at once, starting no watchdog and
+logging nothing. Standard error that has stopped draining holds that exit up.
 
 ## What Survives
 

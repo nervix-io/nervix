@@ -318,7 +318,7 @@ Feature: Ingestor acknowledgement and lifecycle interactions
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
         'addr' = '{{rabbitmq_stallable_addr}}',
         'connect_timeout_ms' = '1000'
-      };
+      } INGESTOR { 'max_message_size' = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_in
         FROM rabbit_main QUEUE 'lost_broker_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 200ms
@@ -423,7 +423,8 @@ Feature: Ingestor acknowledgement and lifecycle interactions
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' }
+        INGESTOR { 'max_message_size' = 1048576 };
       CREATE HTTP CLIENT receiver_api CONFIG { 'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000 };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_in
         FROM rabbit_main QUEUE 'failed_trees_{{test_id}}'
