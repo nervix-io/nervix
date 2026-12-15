@@ -2765,6 +2765,14 @@ impl RaftTopologyWatcher {
             && metrics.membership_config == server.membership_config
             && metrics.committed_membership_config == server.committed_membership_config
     }
+
+    /// The leader the newest server state names, marked seen so that [`Self::changed`] next waits
+    /// for a newer state. A waiter reads the leader here, from the state it waits on: the Raft core
+    /// announces a server state before it updates the metrics [`Observer::current_leader`] reads,
+    /// so that read can still name the previous leader just after this watch woke.
+    pub fn current_leader(&mut self) -> Option<ClusterNodeName> {
+        self.state.borrow_and_update().current_leader.clone()
+    }
 }
 
 /// Proposes replicated commands and includes read-only observation.

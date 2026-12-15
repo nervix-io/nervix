@@ -222,9 +222,11 @@ archive; see [Restore Streams](#restore-streams).
 - **T-6.** A client MUST NOT resend a frame that ended its call with `OUT_OF_RANGE` or `INTERNAL`,
   because the server found the frame oversized or malformed.
 - **T-7.** A WebSocket client MUST expect its session to end with a `SessionEnding` whose reason is
-  a `LeaderRedirect` whenever its node does not lead. It then reconnects to the named leader's
-  `web_console_uri` with the path `/console/ws`, or backs off and retries when the redirect names no
-  endpoint.
+  a `LeaderRedirect` when it opens on a node that does not lead, and when its node observes that
+  another node leads. It then reconnects to the named leader's `web_console_uri` with the path
+  `/console/ws`, or backs off and retries when the redirect names no endpoint. While its node knows
+  no leader, during an election, the session stays open, and a request that needs the leader is
+  answered with a `LeaderRedirect`.
 - **T-8.** A client MUST bound every application wait with a deadline of its own. The node's
   [listener bounds](node-settings.md#listener-bounds), HTTP/2 keepalive and idle expiry detect
   transport liveness; they do not establish an application request deadline. A close caused by
