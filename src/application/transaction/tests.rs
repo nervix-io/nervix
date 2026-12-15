@@ -540,6 +540,58 @@ async fn attaching_an_overdue_transaction_atomically_expires_it() {
     let _ = std::fs::remove_dir_all(&path);
 }
 
+/// A recovery waits for any attempt that holds the transaction's executor before it takes a
+/// recovery permit, so a session's own commit holds back no other recovery.
+#[nervix_primitives::test]
+async fn a_recovery_waits_for_the_running_commit_without_a_permit() {
+    let TestService {
+        service,
+        registry: _registry,
+        path,
+    } = build_test_service(false).await;
+    let id = "held-by-a-session".to_string();
+    let executor = nervix_primitives::sync::StdArc::new(nervix_primitives::sync::Mutex::new(()));
+    service
+        .inner
+        .transaction_executions
+        .insert(id.clone(), executor.clone());
+    let held = executor.lock_owned().await;
+    let recovering = {
+        let service = service.clone();
+        let id = id.clone();
+        nervix_primitives::task::spawn(
+            async move { service.recover_committing_transaction(id).await },
+        )
+    };
+    for _ in 0..16 {
+        nervix_primitives::task::yield_now().await;
+    }
+    let concurrency = usize::try_from(
+        nervix_models::ControlPlaneCapabilities::default()
+            .transaction_recovery_concurrency()
+            .get(),
+    )
+    .assured("the default capability fits usize");
+    assert_eq!(
+        service
+            .inner
+            .transaction_recovery
+            .permits
+            .available_permits(),
+        concurrency,
+        "a recovery waiting for the running commit holds no permit"
+    );
+    drop(held);
+    let failure = recovering
+        .await
+        .assured("the recovery task ends once the executor is free");
+    assert_eq!(
+        failure, None,
+        "a transaction no one commits any more needs no recovery"
+    );
+    let _ = std::fs::remove_dir_all(path);
+}
+
 #[test]
 fn transaction_recovery_admits_its_configured_concurrency() {
     let recovery = super::TransactionRecovery::default();
