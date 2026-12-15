@@ -47,9 +47,11 @@ pub(in crate::runtime) struct EmitterHeldMessages {
     /// falls, and when a buffer takes messages a force flush releases.
     held: DrainCount,
     undelivered: AtomicUsize,
-    /// How often a buffer of the unit took messages, which only rises. A drain that releases work
-    /// with force flushes compares it across its flushes: messages a buffer took after the
-    /// emitter ran the flush wait for another one, even when every count stayed where it was.
+    /// How often a buffer of the unit took messages while a drain observed `held`, which only
+    /// rises. A drain that releases work with force flushes compares it across its flushes:
+    /// messages a buffer took after the emitter ran the flush wait for another one, even when
+    /// every count stayed where it was. Messages a buffer took before the drain registered are in
+    /// what its first reading holds.
     admissions: AtomicU64,
 }
 
@@ -72,7 +74,7 @@ impl EmitterHeldMessages {
         &self.held
     }
 
-    /// How often a buffer of the unit took messages so far.
+    /// How often a buffer of the unit took messages while a drain observed `held`.
     pub(in crate::runtime) fn admissions(&self) -> u64 {
         self.admissions.load(Ordering::Relaxed)
     }
@@ -226,10 +228,9 @@ impl EmitterBufferedMessages {
         let previous = self.contribution.load(Ordering::Relaxed);
         self.contribution.store(held, Ordering::Relaxed);
         if held > previous {
-            // A standalone count that orders nothing: a drain that sees it changed flushes again.
-            // A billion arrivals a second take over five centuries to reach its limit.
-            self.published.admissions.fetch_add(1, Ordering::Relaxed);
-            self.published.held.add_announced(held - previous);
+            self.published
+                .held
+                .add_announced(held - previous, &self.published.admissions);
         } else if previous > held {
             self.published.held.subtract(previous - held);
         }

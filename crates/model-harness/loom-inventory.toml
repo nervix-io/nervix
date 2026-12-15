@@ -438,18 +438,18 @@ path = "src/runtime/entity_gate.rs"
 weakened = "self.force_flushes.load(Ordering::Relaxed)"
 
 [[invariant]]
-claim = "A batch a route takes into a buffer a force flush releases is either counted by a drain's armed reading of the buffer admissions, or sees the drain registered in the work-count word and wakes it."
+claim = "A batch a route takes into a buffer a force flush releases either precedes a drain's registration in the work-count word and is in the work the drain's armed reading holds, or sees the registration, counts its arrival, publishes the count in that word and wakes the drain, so a synchronized reading that holds it reads the count or was armed before the wake. With no drain registered the arrival counts nothing beyond the work."
 id = "runtime.local-drain.buffered-arrival"
 package = "nervix-server"
 test = "runtime::local_drain::loom_models::loom_an_arrival_in_a_flushed_buffer_is_counted_by_a_drain_or_wakes_it"
 
 [[qualification]]
-failure = "a drain read no arrival in a flushed buffer and the arrival woke no drain"
-id = "runtime.local-drain.relaxed-announcement"
+failure = "a drain read an arrival that saw it registered without its count, and was not woken"
+id = "runtime.local-drain.relaxed-arrival-publication"
 invariant = "runtime.local-drain.buffered-arrival"
-original = "let previous = self.word.fetch_add(items.arch_into(), Ordering::AcqRel);"
+original = "self.word.fetch_add(0, Ordering::AcqRel);"
 path = "src/runtime_drain_count.rs"
-weakened = "let previous = self.word.fetch_add(items.arch_into(), Ordering::Relaxed);"
+weakened = "self.word.fetch_add(0, Ordering::Relaxed);"
 
 [[invariant]]
 claim = "The production ownership handoff counter reader sees either an unfinished flush or the admitted message it resumed, because it acquires flush completion before reading admitted work. Parked work is retained for transfer and does not hold this drain."

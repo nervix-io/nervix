@@ -587,12 +587,13 @@ pub(super) struct NodeQuiesceCounters {
     /// Rows or records the node's processors hold until their time or their partner, which no
     /// drain or handoff waits for and a stop cuts.
     held: AtomicUsize,
-    /// How often work entered a buffer of this node that a force flush releases: a route's flush
-    /// buffer, or what a processor collects or buffers for its routes. It only rises, and a drain
-    /// that releases work with force flushes compares it across its flushes: work that arrived
-    /// after its flush ran waits for another one, even when its arrival left every count of work
-    /// where it was, as a batch an ingestor handed its route or a batch its relay handed a
-    /// processor that had already taken the flush does.
+    /// How often work entered a buffer of this node that a force flush releases while a drain
+    /// observed this node's admitted work: a route's flush buffer, or what a processor collects or
+    /// buffers for its routes. It only rises, and a drain that releases work with force flushes
+    /// compares it across its flushes: work that arrived after its flush ran waits for another
+    /// one, even when its arrival left every count of work where it was, as a batch an ingestor
+    /// handed its route or a batch its relay handed a processor that had already taken the flush
+    /// does. Work that arrived before the drain registered is in the work its first reading holds.
     buffered_admissions: AtomicU64,
 }
 
@@ -655,7 +656,8 @@ impl NodeQuiesceCounters {
         self.force_flushes.load(Ordering::Acquire)
     }
 
-    /// How often work entered a buffer of this node that a force flush releases.
+    /// How often work entered a buffer of this node that a force flush releases while a drain
+    /// observed this node's admitted work.
     pub(super) fn buffered_admissions(&self) -> u64 {
         self.buffered_admissions.load(Ordering::Relaxed)
     }
@@ -692,17 +694,13 @@ impl NodeQuiesceCounters {
         self.admitted.add(items);
     }
 
-    /// Counts `items` of admitted work that entered a buffer a force flush releases, and wakes the
-    /// drains registered with this node's admitted work: one whose flush ran before the work
-    /// arrived flushes again, and it tells such an arrival by the change of
-    /// [`Self::buffered_admissions`].
+    /// Counts `items` of admitted work that entered a buffer a force flush releases. While a drain
+    /// observes this node's admitted work, the arrival also counts in
+    /// [`Self::buffered_admissions`] and wakes the drain: one whose flush ran before the work
+    /// arrived flushes again.
     fn admit_buffered(&self, items: usize) {
         self.outstanding.add(items);
-        // A standalone count that orders nothing: a drain that sees it changed flushes again, and
-        // the flush releases whatever the buffers hold then. A billion arrivals a second take over
-        // five centuries to reach its limit.
-        self.buffered_admissions.fetch_add(1, Ordering::Relaxed);
-        self.admitted.add_announced(items);
+        self.admitted.add_announced(items, &self.buffered_admissions);
     }
 
     /// Withdraws `items` of admitted work this node has finished.
@@ -759,9 +757,10 @@ impl NodeQuiesceCounters {
         }
         if next.admitted > previous.admitted {
             // What a processor collects or buffers for its routes is released by a force flush.
-            self.buffered_admissions.fetch_add(1, Ordering::Relaxed);
-            self.admitted
-                .add_announced(next.admitted - previous.admitted);
+            self.admitted.add_announced(
+                next.admitted - previous.admitted,
+                &self.buffered_admissions,
+            );
         }
         Self::raise(&self.parked, previous.parked, next.parked);
         if previous.admitted > next.admitted {

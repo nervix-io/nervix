@@ -164,8 +164,11 @@ fn loom_an_ownership_handoff_drain_sees_work_resumed_before_flush_completion() {
 }
 
 /// A batch a route takes into its flush buffer while a drain registers, after the drain's flush
-/// ran, is either counted by the drain's armed reading of the buffer admissions, or sees the drain
-/// registered and wakes it, so the drain flushes again either way.
+/// ran. One that precedes the registration in the work-count word is in the work the drain's armed
+/// reading holds, and the drain's first reading flushes it. One that sees the registration counts
+/// its arrival before it publishes the arrival in that word and wakes the drain: a synchronized
+/// reading that holds it reads its arrival or was armed before its wake, so the drain flushes
+/// again either way.
 #[test]
 fn loom_an_arrival_in_a_flushed_buffer_is_counted_by_a_drain_or_wakes_it() {
     explore(BUFFERED_ARRIVAL, || {
@@ -179,6 +182,7 @@ fn loom_an_arrival_in_a_flushed_buffer_is_counted_by_a_drain_or_wakes_it() {
         let woken = observation.signal().notified();
         let mut woken = std::pin::pin!(woken);
         observation.synchronize();
+        let held = sources.counters.admitted_work() != 0;
         let counted = sources.counters.buffered_admissions() != 0;
         let mut output = arriving
             .join()
@@ -188,9 +192,14 @@ fn loom_an_arrival_in_a_flushed_buffer_is_counted_by_a_drain_or_wakes_it() {
             .as_mut()
             .poll(&mut std::task::Context::from_waker(waker))
             .is_ready();
+        let observed_arrival = sources.counters.buffered_admissions() != 0;
         assert!(
-            counted || announced,
-            "a drain read no arrival in a flushed buffer and the arrival woke no drain"
+            held || announced,
+            "a drain's reading held no arrival in a flushed buffer and the arrival woke no drain"
+        );
+        assert!(
+            !held || !observed_arrival || counted || announced,
+            "a drain read an arrival that saw it registered without its count, and was not woken"
         );
         output.remove_batches(1);
     });

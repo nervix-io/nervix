@@ -50,7 +50,7 @@ use std::collections::BTreeMap;
 use nervix_interconnect::domain_stop::StopDrainStatus;
 use nervix_models::StopCuts;
 
-use super::{domain_stop::StopTeardown, *};
+use super::{domain_drain::DrainRun, domain_stop::StopTeardown, *};
 
 /// Whether this node still serves, or saves what it holds to stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,11 +68,23 @@ pub(crate) struct LocalSaveReport {
 }
 
 /// What the save keeps between its passes over its domains: each domain's last logged view, and the
-/// motion each domain's last releasing generation was requested at.
+/// motion each domain's last releasing generation was requested at while the save stayed
+/// registered with the owners of the domain's work.
 #[derive(Debug, Default)]
 struct SavePasses {
     last_views: BTreeMap<DomainName, StopDrainStatus>,
     last_flushes: BTreeMap<DomainName, super::domain_drain::DomainMotion>,
+}
+
+impl SavePasses {
+    /// Starts a pass. A pass the save's registration started compares no motion with a flush
+    /// requested before it: work that entered a buffer while the save was not registered counted
+    /// no arrival, so each domain flushes again while it holds work.
+    fn begin(&mut self, run: DrainRun) {
+        if run == DrainRun::Registered {
+            self.last_flushes.clear();
+        }
+    }
 }
 
 /// Where the save of one domain stands between two views of it.
@@ -145,7 +157,8 @@ impl Runtime {
         );
         let domains = drains.keys().cloned().collect::<Vec<_>>();
         let mut passes = SavePasses::default();
-        self.read_domains_until(&domains, |runtime| {
+        self.read_domains_until(&domains, |runtime, run| {
+            passes.begin(run);
             let mut rested = true;
             for (domain, drain) in &mut drains {
                 if !runtime.advance_save_drain(domain, drain, &mut passes) {

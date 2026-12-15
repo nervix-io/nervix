@@ -96,10 +96,12 @@ pub(in crate::runtime) struct DomainMotion {
     emitter_messages: usize,
     generators: usize,
     relay_transit: Vec<(u64, u64)>,
-    /// How often work entered a buffer of the domain that a force flush releases, which only
-    /// rises: a route's flush buffer, what a processor collects or buffers for its routes.
+    /// How often work entered a buffer of the domain that a force flush releases while a drain
+    /// observed it, which only rises: a route's flush buffer, what a processor collects or buffers
+    /// for its routes.
     buffered_admissions: u64,
-    /// How often an emitter of the domain took messages into its buffer, which only rises.
+    /// How often an emitter of the domain took messages into its buffer while a drain observed
+    /// it, which only rises.
     emitter_admissions: u64,
 }
 
@@ -118,7 +120,9 @@ impl DomainMotion {
     /// too, although its arrival can leave every count of work where it was: a batch an ingestor
     /// hands its route moves from what the ingestor counted to what the route counts, through no
     /// relay, and a batch a relay hands a processor or an emitter that already ran the flush stays
-    /// in that participant's buffer until another one.
+    /// in that participant's buffer until another one. Such an arrival counts only while a drain
+    /// observes the domain, so `before` has to be a reading of the same registration: a drain that
+    /// registers afresh flushes on its first reading while the node holds work.
     pub(in crate::runtime) fn progressed_since(&self, before: &Self) -> bool {
         self.relay_batches != before.relay_batches
             || self.node_work < before.node_work
@@ -184,6 +188,18 @@ impl DomainDrainOwners {
         }
         motion
     }
+}
+
+/// What started a run of a drain's read: the drain's registration with the owners of the work it
+/// waits for, or an announcement of one of them while the drain stayed registered. An owner counts
+/// work entering a buffer a force flush releases only while a drain observes it, so a drain that
+/// compares its readings across its flushes starts afresh on a run its registration started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum DrainRun {
+    /// The first run since the drain registered, or registered afresh.
+    Registered,
+    /// A run an announcement started while the drain stayed registered.
+    Announced,
 }
 
 /// The registrations a held wait keeps with every owner of one domain's work, made before it reads
@@ -487,12 +503,13 @@ impl Runtime {
     /// Runs `read` over this node's `domains` until it returns a value, registered before each run
     /// with every owner of their work, so work that leaves any of them while `read` runs wakes the
     /// next run. A newly applied revision, or an emitter task that registered or retired, can bring
-    /// or retire owners, so the wait registers afresh when one does. `read` runs once more for a
-    /// burst of announcements during a run, and never on a timer.
+    /// or retire owners, so the wait registers afresh when one does, and tells `read` which runs a
+    /// registration started. `read` runs once more for a burst of announcements during a run, and
+    /// never on a timer.
     pub(in crate::runtime) async fn read_domains_until<Value>(
         &self,
         domains: &[DomainName],
-        mut read: impl FnMut(&Self) -> Option<Value>,
+        mut read: impl FnMut(&Self, DrainRun) -> Option<Value>,
     ) -> Value {
         let mut installed = self.inner.applied_runtime_revisions.subscribe();
         loop {
@@ -507,6 +524,7 @@ impl Runtime {
             for domain_owners in &owners {
                 registrations.push(domain_owners.register(None));
             }
+            let mut run = DrainRun::Registered;
             loop {
                 nervix_primitives::task::consume_budget().await;
                 let mut changed = FuturesUnordered::new();
@@ -516,9 +534,10 @@ impl Runtime {
                 for registration in &registrations {
                     registration.synchronize();
                 }
-                if let Some(value) = read(self) {
+                if let Some(value) = read(self, run) {
                     return value;
                 }
+                run = DrainRun::Announced;
                 nervix_primitives::select! {
                     _ = installed.changed() => break,
                     () = emitters_changed.as_mut() => break,
@@ -758,24 +777,17 @@ mod tests {
         assert!(completion.complete());
 
         // The payload reaches its route, which counts it before the ingestor stops counting it.
+        // The question observes the node's admitted work, so the route counts the arrival and
+        // wakes it, and the question requests the generation that releases the batch.
         route.add_batch();
         drop(in_hand);
-        nervix_primitives::time::timeout(Duration::from_secs(5), async {
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                let pending = participant
-                    .pending_completion()
-                    .assured("the participant stays registered while the test holds it");
-                if pending.is_some() {
-                    break;
-                }
-                nervix_primitives::task::yield_now().await;
-            }
-        })
-        .await
-        .assured("the batch the route took earns the generation that releases it");
+        let releasing = participant
+            .changed()
+            .await
+            .assured("the participant stays registered while the test holds it");
         assert_eq!(counters.admitted_work(), 1);
         route.remove_batches(1);
+        assert!(releasing.complete());
         question.abort();
     }
 }
