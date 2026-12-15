@@ -506,9 +506,9 @@ impl RemoteDispatchRegistry {
         )
     }
 
-    /// Resolves once the runtime has shut this registry down.
-    pub(super) async fn stopped(&self) {
-        self.stopped.cancelled().await;
+    /// The token the runtime cancels when it shuts this registry down.
+    pub(super) fn stop_token(&self) -> &CancellationToken {
+        &self.stopped
     }
 
     fn register(
