@@ -2500,7 +2500,9 @@ jobs:
   # tests, and only for a pull request labeled `loom`.
   # How many recipes and compilers its builds start at once comes from the sizing owner,
   # scripts/build_parallelism.py, which measures this runner right before each build starts, and
-  # never from this job: a count here is a global decision for the human under AGENTS.md.
+  # never from this job: a count here is a global decision for the human under AGENTS.md. The
+  # instrumented server build fits this runner at the owner's compilers because the `loom` profile
+  # carries no debug information (docs/src/developing-nervix.md, CI runners).
   loom:
     name: loom
     if: contains(github.event.pull_request.labels.*.name, 'loom')
@@ -2514,10 +2516,6 @@ jobs:
       NO_COLOR: "1"
       CARGO_TERM_COLOR: never
       RUST_LOG_STYLE: never
-      # Build Parallelism 09 measurement, not for merge: the instrumented Loom build carries no
-      # debug information, as Node Memory 05's PR #1847 sets, and takes its compilers from the
-      # sizing owner.
-      CARGO_PROFILE_LOOM_DEBUG: "0"
     steps:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@master

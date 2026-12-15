@@ -4424,12 +4424,17 @@ that would change that search is refused. A completed search prints a record nam
 its execution count and its bounds, and `just test-loom` accepts nothing else as a completed model.
 
 Discovery, model execution, qualification and checkpoint replay use the workspace's `loom` build
-profile. It inherits `dev`, retains debug assertions, overflow checks, debug information and the
-server's allocation instrumentation, and compiles with optimization level one to reduce the
-allocation frames on Loom's fixed coordinator stack. Qualification applies each weakening to a copy
-of the working tree that builds, incrementally, into its own `loom-qualification-build` target
-directory, and every file it copies or restores takes a fresh modification time, so a weakened build
-never stands in for the working tree's or satisfies another qualification.
+profile. It inherits `dev`, retains debug assertions, overflow checks and the server's allocation
+instrumentation, and compiles with optimization level one to reduce the allocation frames on Loom's
+fixed coordinator stack. It carries no debug information, so the `loom` CI job's instrumented server
+build fits its runner ([The Loom build's memory](developing-nervix.md#the-loom-builds-memory)). A
+failure still reports its panic location, Loom's location trace and its checkpoint, and a backtrace
+names its functions without their files and lines; a replay that needs those lines or a debugger
+builds with `CARGO_PROFILE_LOOM_DEBUG` set to `line-tables-only` or `full`. Qualification applies
+each weakening to a copy of the working tree that builds, incrementally, into its own
+`loom-qualification-build` target directory, and every file it copies or restores takes a fresh
+modification time, so a weakened build never stands in for the working tree's or satisfies another
+qualification.
 
 The coordinator starts and joins the model body without touching protocol state. The body and
 participants started through `nervix_model_harness::loom::spawn` each request a 1 MiB coroutine

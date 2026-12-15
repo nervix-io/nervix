@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import tomllib
 import unittest
 
 from scripts.tests.test_native_coverage import job_section, step_section
@@ -96,6 +97,14 @@ class JobTests(unittest.TestCase):
                                         section)
                     self.assertEqual(counts, [])
                     self.assertIsNone(re.search(r"--jobs[ =][0-9]|\s-j ?[0-9]", section))
+
+    def test_the_loom_build_carries_no_debug_information(self) -> None:
+        # The loom job's instrumented server build fits its 32 GB runner at the owner's 14 to 16
+        # compilers only without debug information: full debug information ran out of memory and
+        # line tables left 2 GiB spare (the human's decision of 2026-12-15, Build Parallelism 09).
+        manifest = tomllib.loads((REPOSITORY / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["profile"]["loom"]["debug"], 0)
+        self.assertNotIn("CARGO_PROFILE_LOOM", job_section(workflow("check.yaml"), "loom"))
 
     def test_each_job_records_the_owners_decisions_and_publishes_them(self) -> None:
         for name, jobs in JOBS.items():
