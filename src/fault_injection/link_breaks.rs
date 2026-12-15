@@ -27,6 +27,8 @@ pub enum LinkBreakRequest {
     DomainClockProgress,
     /// The return of a record's terminal acknowledgement to the node that registered it.
     RecordAcknowledgement,
+    /// A node's report of its application progress to the leader it observes.
+    ApplicationProgressReport,
 }
 
 /// One-shot link breaks under the next request of one kind sent to a node, each keeping whether a

@@ -135,3 +135,35 @@ Feature: A request that failed on the way is sent again when its link returns
       """
       {"event_id":"relinked-ack","branch_name":"a","sequence":1}
       """
+
+  # A node reports its progress to the leader whenever its record advances. Both followers hold
+  # their reports until each has applied everything the leader applied, and their revision replies
+  # stay held, so the leader learns their progress from those reports alone. The link breaks under
+  # node-3's report: only that report, sent again once the link returns, completes the statement
+  # within the bound.
+  @command_completion
+  Scenario: A progress report whose link broke is sent again when the link returns
+    Given the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And node "node-1" eventually reports leader "node-1"
+    And client "reports" is connected to node "node-1"
+    And application progress reports from node "node-2" pause before sending
+    And application progress reports from node "node-3" pause before sending
+    And application revision responses from node "node-2" pause before responding
+    And application revision responses from node "node-3" pause before responding
+    When client "reports" begins executing these Plexus commands in the background
+      """
+      CREATE USER owed_report_admin WITH PASSWORD 'created-password';
+      """
+    Then within "30s" the application progress report pause on node "node-2" is reached
+    And within "30s" the application progress report pause on node "node-3" is reached
+    And within "20s" node "node-2" applied the authoritative revision node "node-1" applied
+    And within "20s" node "node-3" applied the authoritative revision node "node-1" applied
+    When the link to node "node-1" breaks under the next "application progress report" sent to it
+    And application progress reports from node "node-3" are released
+    Then within "10s" the link to node "node-1" broke under a "application progress report"
+    When application progress reports from node "node-2" are released
+    Then within "10s" the background Plexus execution succeeds after the release
+    When application revision responses from node "node-2" are released
+    And application revision responses from node "node-3" are released
+    Then node "node-1" eventually observes a stable leader

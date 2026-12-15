@@ -539,10 +539,10 @@ gossip and the delays derived from the gossip round.
 Clock authority reassignment wakes on changes in consensus, membership and committed domain
 state. See [Domain Clock](./domain-clock.md) for clock moves and progress delivery.
 `--control-plane-runtime-state-retry-interval` paces retries of a failed local runtime installation.
-The application barrier still uses half the interval while it waits for other nodes to report
-preparation and readiness. A node can tune this interval independently of the Raft heartbeat
-without changing the cluster's consensus prerequisite.
-Completion probes use one Raft heartbeat. A stopping node's cordon release keeps four heartbeats
+A node can tune this interval independently of the Raft heartbeat without changing the cluster's
+consensus prerequisite. Neither paces a completion barrier: a barrier is told when the progress it
+waits for changes ([Application Progress](./interconnect.md#application-progress)), and its
+deadline is its only timer. A stopping node's cordon release keeps four heartbeats
 and its leader observation uses one tenth of a heartbeat. Those two ratios are hidden tunables
 that [Desired Placement 06](https://app.clickup.com/t/86bd72dnh) deletes along with the
 stopping node's drain request, its cordon and the cordon's release.
