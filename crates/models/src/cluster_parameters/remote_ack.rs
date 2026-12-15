@@ -93,16 +93,17 @@ pub struct RemoteAckTiming {
     pub remote_relay_total_timeout: Duration,
 }
 impl RemoteAckTiming {
-    /// The first wait before a sender asks again after a failed send or a capacity refusal, and
-    /// the wait between two sends of a report or outcome another node needs: a quarter of the
-    /// alive interval, 25 milliseconds at the default, so a retry comes four times as often as the
-    /// sender reports the delivery's records alive. The shortest positive duration floors it, so a
-    /// sub-microsecond policy never rounds the cadence to zero.
+    /// The first wait before a relay delivery's sender asks again after a failed send or a
+    /// capacity refusal: a quarter of the alive interval, 25 milliseconds at the default, so a
+    /// retry comes four times as often as the sender reports the delivery's records alive. The
+    /// shortest positive duration floors it, so a sub-microsecond policy never rounds the cadence
+    /// to zero. A report or outcome another node needs is sent again by the interconnect's retry,
+    /// never at this cadence.
     pub fn retry_interval(self) -> Duration {
         let quarter = nervix_primitives::expect_lint!(
             nervix::hidden_tunable,
             "the resend interval stays a quarter of the alive interval until its repair task \
-             declares it https://app.clickup.com/t/86bd7cnbk",
+             removes the relay delivery waits it paces https://app.clickup.com/t/86bd8220c",
             self.remote_ack_alive_interval / 4
         );
         quarter.max(SHORTEST_POSITIVE_DURATION)
@@ -114,8 +115,8 @@ impl RemoteAckTiming {
     pub fn retry_ceiling(self) -> Duration {
         let ceiling = nervix_primitives::expect_lint!(
             nervix::hidden_tunable,
-            "the backoff ceiling stays twenty-five alive intervals until its repair task declares \
-             it https://app.clickup.com/t/86bd7cnbk",
+            "the backoff ceiling stays twenty-five alive intervals until its repair task removes \
+             the relay delivery waits it paces https://app.clickup.com/t/86bd8220c",
             self.remote_ack_alive_interval.checked_mul(25)
         );
         ceiling

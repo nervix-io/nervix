@@ -220,6 +220,47 @@ async fn a_runtime_stop_ends_an_envelope_sent_again_to_a_node_nothing_answers_fo
         .await;
 }
 
+/// An envelope to a node that membership no longer lists ends at once as the node's departure,
+/// before any send: the outcome a node that left needs is never sent to it.
+#[nervix_primitives::test]
+async fn an_envelope_to_a_node_that_left_the_cluster_ends_as_its_departure() {
+    let (runtime, dispatcher) = joined_runtime().await;
+    let gone = ClusterNodeName::parse("node-9").expect("the fixture node name is valid");
+    dispatcher.interconnect.register_outbound_target(
+        gone.clone(),
+        nervix_models::NodeEndpoint::from(std::net::SocketAddr::from(([127, 0, 0, 1], 1))),
+    );
+    dispatcher
+        .interconnect
+        .replace_live_nodes(&std::collections::BTreeSet::from([dispatcher
+            .local_node_id()
+            .clone()]));
+
+    let error = timeout(
+        ASYNC_EVENT_FAILSAFE,
+        dispatcher.dispatch(
+            &gone,
+            Envelope::Control(nervix_interconnect::ControlEnvelope::Terminate),
+        ),
+    )
+    .await
+    .expect("the node's departure ends the envelope at once")
+    .expect_err("an envelope to a node that left is not delivered");
+    assert!(
+        matches!(
+            error.current_context(),
+            RemoteDispatchError::TargetLeft { target } if target == &gone
+        ),
+        "{error:?}"
+    );
+
+    runtime.shutdown().await;
+    dispatcher
+        .interconnect
+        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+        .await;
+}
+
 /// A runtime attached to a loopback cluster of one node, and the dispatcher that hands out its
 /// registrations.
 async fn joined_runtime() -> (Runtime, StdArc<RemoteDispatcher>) {
