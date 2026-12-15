@@ -491,6 +491,14 @@ depends on. Committed state and typed interconnect messages carry live events. G
 declared capacities and keep the cooperative budget call in each loop. File reloads may retain
 their approved periodic check alongside the watch.
 
+A wait that keeps a future pinned across the passes of its `select!` polls that future only inside
+the `select!`. Outside it, the wait awaits nothing that future may itself be waiting for, such as a
+node's gossip state, which tasks take in turn: when the gossip state is released it is granted to
+the first task waiting for it, and a pinned future that the wait no longer polls would then keep it
+for good, with the wait itself and every other reader of that state behind it. The wait drops such a
+future before it awaits what the future may wait for. The drain of an entity gate is an example: it
+ends its watch of the required former owners before its last read of membership.
+
 [Declared timers](architecture-enforcement.md#declared-timers) describes the compiler check
 and the one-site expectations that track existing polls.
 
