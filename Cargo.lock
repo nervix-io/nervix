@@ -5767,7 +5767,7 @@ dependencies = [
 [[package]]
 name = "lapin"
 version = "4.13.0"
-source = "git+https://github.com/nervix-io/lapin.git?rev=8d872a9fefc38e177a11571c7508f8e9f90f7362#8d872a9fefc38e177a11571c7508f8e9f90f7362"
+source = "git+https://github.com/nervix-io/lapin.git?rev=f2dbeb4bb4759c86a4a6d782739852a7417febc0#f2dbeb4bb4759c86a4a6d782739852a7417febc0"
 dependencies = [
  "amq-protocol",
  "async-rs",
@@ -15613,7 +15613,7 @@ dependencies = [
 [[package]]
 name = "zeromq"
 version = "0.4.1"
-source = "git+https://github.com/nervix-io/zmq.rs.git?rev=c3a937a37aeb216c80ae7404425b70fac234371c#c3a937a37aeb216c80ae7404425b70fac234371c"
+source = "git+https://github.com/nervix-io/zmq.rs.git?rev=775ff3209f45e885a4fac8b814caa0172fd63f3a#775ff3209f45e885a4fac8b814caa0172fd63f3a"
 dependencies = [
  "async-trait",
  "asynchronous-codec",

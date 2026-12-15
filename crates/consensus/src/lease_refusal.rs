@@ -41,6 +41,8 @@ mod enabled {
         Admission,
         /// The proposal that records the execution's outcome.
         Finalization,
+        /// The proposal that acquires one domain's mutation lease before its cut.
+        DomainMutationAcquisition,
         /// The proposal that releases one domain's mutation lease after its cut.
         DomainMutationRelease,
         /// The conditional proposal that releases an orphaned model-alteration pause.
@@ -124,6 +126,9 @@ mod enabled {
                 }
                 ConsensusCommand::FinishCommandExecution { reference, .. } => {
                     (reference, CommandWrite::Finalization)
+                }
+                ConsensusCommand::AcquireCommandDomainMutation { reference, .. } => {
+                    (reference, CommandWrite::DomainMutationAcquisition)
                 }
                 ConsensusCommand::ReleaseCommandDomainMutation { reference, .. } => {
                     (reference, CommandWrite::DomainMutationRelease)

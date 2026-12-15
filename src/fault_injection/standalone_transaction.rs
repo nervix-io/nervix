@@ -1,8 +1,9 @@
 //! Controlled standalone command transaction boundaries for public recovery scenarios.
 //!
 //! Layer: test harness, outside the product layer order.
-//! - **Owns.** Node- and domain-scoped barriers after a standalone command's transaction lookup and
-//!   after the preflight of its statement, and after a failed commit attempt.
+//! - **Owns.** Node- and domain-scoped barriers after a standalone command's transaction lookup,
+//!   after the preflight of its statement, after its commit is admitted, and after a failed commit
+//!   attempt.
 //! - **Depends on.** The shared one-shot pause owner and vocabulary identities.
 //! - **Must not know.** Plexus syntax, transaction outcomes or recovery policy.
 
@@ -17,6 +18,9 @@ pub enum StandaloneTransactionBoundary {
     Lookup,
     /// The coordinator has preflighted the command's statement and not yet acted on the result.
     Preflight,
+    /// The coordinator's commit is admitted, so the transaction is committing, and the coordinator
+    /// has not yet executed it.
+    Admitted,
     /// A commit attempt failed, and the coordinator has not yet interpreted its report.
     CommitFailure,
 }

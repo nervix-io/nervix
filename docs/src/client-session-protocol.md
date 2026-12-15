@@ -366,9 +366,12 @@ startup; rotation requires a restart. Console HTTPS configuration is independent
 TLS configuration.
 
 The console session is served only by the leader. A console session on any other node is ended at
-once with a `SessionEnding` whose reason is a `LeaderRedirect` naming the leader, and the console
-reconnects to the leader's advertised console endpoint. A console session also ends this way when
-its node stops leading, which the node checks every 250 milliseconds.
+once with a `SessionEnding` whose reason is a `LeaderRedirect` naming the leader, or naming none
+while that node knows no leader, and the console reconnects to the leader's advertised console
+endpoint. A console session also ends this way as soon as its node observes that another node
+leads. While the node serving a console session knows no leader, during an election, the session
+stays open and is told nothing, so the election ends it with one redirect, straight to the node
+that won, or leaves it open when its node leads again.
 
 The console listener serves three WebSockets, each carrying one kind of call with exactly the
 frames its gRPC method carries:
@@ -942,8 +945,10 @@ The leader serializes the requests that carry one reference, then consults its r
 
 - **No record.** The request is admitted as new, subject to the checks above.
 - **Applying.** The request joins the admitted execution and waits for it. After a leader change,
-  the new leader resumes every applying record on its own in its next reconciliation pass, which
-  runs every 250 milliseconds, so the work completes whether or not anyone repeats it.
+  the new leader resumes every applying record on its own as soon as it is elected, after any
+  attempt that still owns the reference has ended, so the work completes whether or not anyone
+  repeats it. A restore resumes only on a leader that holds its archive, as [Backup And
+  Restore](backup-and-restore.md#retries-disconnects-and-leader-changes) describes.
 - **Finished.** The request returns the retained outcome once that outcome is authoritative on each
   node in the leader's current completion participant set. The leader can retire an unreachable
   node from that set; the node must catch up before its local reads reflect the completed effect.
@@ -1238,8 +1243,9 @@ owns their units and retry counting.
 ### What A Session Is Told
 
 After its limits announcement, every session receives `LeadershipObserved` and then
-`DomainsObserved`, and each again whenever it changes. The serving node checks leadership at its
-session leadership-check capability, 250 milliseconds by default. Leadership is one of
+`DomainsObserved`, and each again whenever it changes. The serving node observes leadership once
+for all its sessions and tells each of them as soon as it observes a change: consensus announces a
+new leader, or gossip announces the endpoints the leader advertises. Leadership is one of
 three states: the serving node leads, a remote node leads, with whichever of its endpoints discovery
 has established, or no leader is known. Selecting a domain with `SelectDomainRequest` opts the
 session into that domain's observations as well: a `ClusterObserved` summary and a
@@ -1309,8 +1315,11 @@ client reconnects to the leader and repeats the request. Because persistent comm
 transactions only ever run on the leader, a follower holds no execution state a client could lose.
 
 The console session is the exception: the web console is served only by the leader. A console
-session on any other node, and a console session whose node stops leading, is ended with a
-`SessionEnding` that names the leader, and the console reconnects to the leader's console endpoint.
+session on any other node, and a console session whose node observes that another node leads, is
+ended with a `SessionEnding` that names the leader, and the console reconnects to the leader's
+console endpoint. A console session whose node knows no leader during an election stays open until
+the node knows the election's outcome, and meanwhile a request of it that needs the leader is
+answered with `LeaderRedirect` as on any node that does not lead.
 
 ### Deadlines And Cancellation
 
@@ -2122,7 +2131,10 @@ do not.
 ordinary in-flight request places but does not hold the ordered lane or receive loop. Its reply
 is a `ReadEmitterBatchOutcome`: `Batch` carries one canonical Arrow IPC stream, a stable delivery
 identity, a fresh attempt reference, source relay, opaque branch fingerprint, member count and
-execution-time snapshot; `Ended` says the attachment is gone. It does not distinguish relocation
+execution-time snapshot; `Ended` says the attachment is gone: its emitter endpoint ended, or the
+emitter ended the consumer because it left an attempt unanswered past `ACK TIMEOUT`. Once that end
+has reached the node serving the session, no read returns a batch the consumer held. It does not
+distinguish relocation
 from removal or a changed contract. A client retaining the desired consumer reports the
 interruption, then checks a fresh open on the current exchange against its pinned generation and
 contract. A large reply uses the normal bounded transfer parts. Reading the reply never
@@ -2136,11 +2148,14 @@ writes: the declared schema, every delivered row in order, and every value and n
 `Reject` with a bounded non-sensitive reason. It runs beside the ordered lane and answers with
 `Confirmed`, `StaleReference`, `WrongConsumer`, `InvalidReason`, or `ConsumerEnded`. An ACK waits
 for that confirmation. ACK is idempotent while its bounded result remains; a reference revoked by
-retry, timeout, detach, or reassignment cannot settle a newer attempt. The emitter's physical
+retry, timeout, detach, or reassignment cannot settle a newer attempt, and once its consumer ended
+a settlement answers `ConsumerEnded`. The emitter's physical
 backoff controls retry. `CloseEmitterRequest` detaches and answers `Closed` or `NotOpen`.
 
-A read the server answers with a batch assigns that attempt to its consumer, so a reply nobody
-waits for would strand the attempt until its ACK timeout. A caller of the Rust client that stops
+The emitter assigns an attempt to a consumer when it hands the attempt out, up to the consumer's
+window and before any read asks for it, and the attempt's `ACK TIMEOUT` runs from then. A read the
+server answers with a batch hands that attempt to the client, so a reply nobody waits for would
+strand the attempt until its `ACK TIMEOUT` ends the consumer. A caller of the Rust client that stops
 waiting for a read therefore leaves the read with its consumer, and the next read of the same
 attachment receives its reply instead of sending a read of its own; a read of an attachment that
 has since ended is dropped with it. Closing a consumer, like closing a producer, sends the close
@@ -2551,8 +2566,9 @@ with origin `Recovered`; if it was not, the repetition admits it for the first t
 **Leadership change.** A gRPC session on the former leader receives `LeadershipObserved` naming the
 new leader, or no leader during an election, and its next leader operation is redirected. A command
 that leadership moved under returns `OutcomeUnknown` with cause `LeadershipLost`, and repeating it
-on the new leader recovers its outcome. A console session on the former leader ends with a
-`SessionEnding` that names the new leader, and the console reconnects there.
+on the new leader recovers its outcome. A console session on the former leader stays open through
+the election, then ends with a `SessionEnding` that names the new leader, and the console
+reconnects there.
 
 **Full restart.** When every node stops and restarts from its own storage, the cluster reopens its
 committed state, including every retained execution record, transaction, and upload record.

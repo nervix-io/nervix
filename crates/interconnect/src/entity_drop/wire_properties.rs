@@ -1,9 +1,11 @@
-//! The drop report's request and answers through the bounded production wire codec.
+//! The drop report's question and answers, as the drain exchange carries them, through the bounded
+//! production wire codec.
 //!
 //! Layer: test harness.
-//! - **Owns.** Bounded current report requests, every report answer with discarded work of every
+//! - **Owns.** Bounded current report questions, every report answer with discarded work of every
 //!   kind for entities of several kinds, every refusal, and their full-value oracles.
-//! - **Depends on.** The drop report wire contract, typed identities and the bounded executor.
+//! - **Depends on.** The drop report wire contract, the drain exchange's frames, typed identities
+//!   and the bounded executor.
 //! - **Must not know.** How a node destroys an entity or what the coordinator answers.
 
 #![cfg_attr(
@@ -17,7 +19,9 @@ use nervix_models::{ClusterNodeName, DiscardedWorkKind, ModelKind, ModelName};
 
 use super::*;
 use crate::{
-    RelayMessagePosition, RemoteOperationSubject,
+    DrainExchange, DrainProgress, DrainQuestion, DrainStatus, DrainUpdate, DrainWatch,
+    InterconnectDuplexRequest, RelayMessagePosition, RemoteOperationFailure,
+    RemoteOperationSubject,
     backup::capture_properties::{assert_round_trip, property_runtime},
 };
 
@@ -120,7 +124,7 @@ fn bolero_entity_drop_report_round_trip() {
         .for_each(|case| {
             runtime.block_on(async {
                 let executor = Executor::default();
-                let class = DropReportRequest::CLASS;
+                let class = <DrainExchange as InterconnectDuplexRequest>::CLASS;
                 for revision in [0, u64::MAX, case.revision] {
                     for through_revision in [None, Some(revision), Some(u64::MAX)] {
                         nervix_primitives::task::consume_budget().await;
@@ -130,7 +134,8 @@ fn bolero_entity_drop_report_round_trip() {
                             revision,
                             through_revision,
                         };
-                        assert_round_trip(&executor, class, request).await;
+                        let question = DrainQuestion::Watch(DrainWatch::DropReport(request));
+                        assert_round_trip(&executor, class, question).await;
                     }
                 }
                 let mut full_width = case.discarded();
@@ -138,19 +143,25 @@ fn bolero_entity_drop_report_round_trip() {
                     discarded.items = u64::MAX;
                 }
                 for answer in [
-                    DropReportAnswer::Pending,
                     DropReportAnswer::Unknown,
                     DropReportAnswer::Reported(NodeDropReport::default()),
                     DropReportAnswer::Reported(case.discarded()),
                     DropReportAnswer::Reported(full_width.clone()),
                 ] {
                     nervix_primitives::task::consume_budget().await;
-                    assert_round_trip(&executor, class, Ok::<_, RemoteOperationFailure>(answer))
-                        .await;
+                    let progress = DrainProgress {
+                        coordination: case.coordination(),
+                        update: DrainUpdate::Answered(Ok(DrainStatus::DropReport(answer))),
+                    };
+                    assert_round_trip(&executor, class, progress).await;
                 }
                 for failure in case.failures() {
                     nervix_primitives::task::consume_budget().await;
-                    assert_round_trip(&executor, class, Err::<DropReportAnswer, _>(failure)).await;
+                    let progress = DrainProgress {
+                        coordination: case.coordination(),
+                        update: DrainUpdate::Answered(Err(failure)),
+                    };
+                    assert_round_trip(&executor, class, progress).await;
                 }
             });
         });

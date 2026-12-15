@@ -94,27 +94,21 @@ fn bolero_backup_capture_messages_refuse_damage_or_round_trip() {
                 case.check(&executor, class, capture.capture()).await;
                 case.check(&executor, class, Ok::<(), RemoteOperationFailure>(()))
                     .await;
-                for action in [
-                    BackupDrainAction::FlushHeldWork,
-                    BackupDrainAction::Confirm,
-                    BackupDrainAction::Observe,
-                ] {
+                for step in DRAIN_STEPS {
                     nervix_primitives::task::consume_budget().await;
-                    case.check(
-                        &executor,
-                        BackupDrainStatusRequest::CLASS,
-                        capture.drain(action),
-                    )
-                    .await;
+                    case.check(&executor, DRAIN_CLASS, capture.drain(step))
+                        .await;
                 }
                 for counters in [[0; 10], [u64::MAX; 10], capture.counters] {
                     nervix_primitives::task::consume_budget().await;
-                    case.check(
-                        &executor,
-                        BackupDrainStatusRequest::CLASS,
-                        Ok::<_, RemoteOperationFailure>(CaptureWireCase::drain_status(counters)),
-                    )
-                    .await;
+                    let status = DrainStatus::BackupCut(CaptureWireCase::drain_status(counters));
+                    for update in [
+                        DrainUpdate::Pending(status.clone()),
+                        DrainUpdate::Answered(Ok(status)),
+                    ] {
+                        case.check(&executor, DRAIN_CLASS, capture.drain_progress(update))
+                            .await;
+                    }
                 }
                 case.check(
                     &executor,
@@ -137,8 +131,8 @@ fn bolero_backup_capture_messages_refuse_damage_or_round_trip() {
                         .await;
                     case.check(
                         &executor,
-                        BackupDrainStatusRequest::CLASS,
-                        Err::<BackupDrainStatus, _>(failure.clone()),
+                        DRAIN_CLASS,
+                        capture.drain_progress(DrainUpdate::Answered(Err(failure.clone()))),
                     )
                     .await;
                     case.check(

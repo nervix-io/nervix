@@ -33,10 +33,8 @@ pub struct OperationalArgs {
     pub control_plane_leadership_sync_retry: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = RuntimeStateRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_RUNTIME_STATE_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.runtime_state_retry_interval()).to_string(), RuntimeStateRetryInterval::DERIVATION))]
     pub control_plane_runtime_state_retry_interval: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, long = TransactionSweepInterval::NAME, env = "NERVIX_CONTROL_PLANE_TRANSACTION_SWEEP_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.transaction_sweep_interval()).to_string(), TransactionSweepInterval::DERIVATION))]
-    pub control_plane_transaction_sweep_interval: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, long = RestoreStagingSweepInterval::NAME, env = "NERVIX_CONTROL_PLANE_RESTORE_STAGING_SWEEP_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.restore_staging_sweep_interval()).to_string(), RestoreStagingSweepInterval::DERIVATION))]
-    pub control_plane_restore_staging_sweep_interval: Option<HumanDuration>,
+    #[arg(value_name = super::value_kind::DURATION, long = RestoreStagingMemoryRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_RESTORE_STAGING_MEMORY_RETRY_INTERVAL", help = format!("Retry a restore staging round that bulk memory had no room for, while one is owed; {}", capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.restore_staging_memory_retry_interval()).to_string(), RestoreStagingMemoryRetryInterval::DERIVATION)))]
+    pub control_plane_restore_staging_memory_retry_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::COUNT, long = TransactionRecoveryConcurrency::NAME, env = "NERVIX_CONTROL_PLANE_TRANSACTION_RECOVERY_CONCURRENCY", help = capability_help(NodeOperationalCapabilities::default().control_plane.transaction_recovery_concurrency().to_string(), TransactionRecoveryConcurrency::DERIVATION))]
     pub control_plane_transaction_recovery_concurrency: Option<NonZeroU64>,
     #[arg(value_name = super::value_kind::COUNT, long = ResourceReplicationConcurrency::NAME, env = "NERVIX_CONTROL_PLANE_RESOURCE_REPLICATION_CONCURRENCY", help = capability_help(NodeOperationalCapabilities::default().control_plane.resource_replication_concurrency().to_string(), ResourceReplicationConcurrency::DERIVATION))]
@@ -49,8 +47,6 @@ pub struct OperationalArgs {
     pub control_plane_transaction_application_retry_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = DomainClockProgressRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_DOMAIN_CLOCK_PROGRESS_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.domain_clock_progress_retry_interval()).to_string(), DomainClockProgressRetryInterval::DERIVATION))]
     pub control_plane_domain_clock_progress_retry_interval: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, long = BackupRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_BACKUP_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.backup_retry_interval()).to_string(), BackupRetryInterval::DERIVATION))]
-    pub control_plane_backup_retry_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = RestoreAdmissionWait::NAME, env = "NERVIX_CONTROL_PLANE_RESTORE_ADMISSION_WAIT", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.restore_admission_wait()).to_string(), RestoreAdmissionWait::DERIVATION))]
     pub control_plane_restore_admission_wait: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = RestoreAdmissionRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_RESTORE_ADMISSION_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.restore_admission_retry_interval()).to_string(), RestoreAdmissionRetryInterval::DERIVATION))]
@@ -85,8 +81,6 @@ pub struct OperationalArgs {
     pub session_subscription_rows_per_frame: Option<NonZeroU64>,
     #[arg(value_name = super::value_kind::COUNT, long = SessionNoticeCapacity::NAME, env = "NERVIX_SESSION_NOTICE_CAPACITY", help = capability_help(NodeOperationalCapabilities::default().session.notice_capacity().to_string(), SessionNoticeCapacity::DERIVATION))]
     pub session_notice_capacity: Option<NonZeroU64>,
-    #[arg(value_name = super::value_kind::DURATION, long = SessionLeadershipCheckInterval::NAME, env = "NERVIX_SESSION_LEADERSHIP_CHECK_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().session.leadership_check_interval()).to_string(), SessionLeadershipCheckInterval::DERIVATION))]
-    pub session_leadership_check_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = SessionSnapshotInterval::NAME, env = "NERVIX_SESSION_SNAPSHOT_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().session.snapshot_interval()).to_string(), SessionSnapshotInterval::DERIVATION))]
     pub session_snapshot_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = ClientLinkHeartbeatInterval::NAME, env = "NERVIX_CLIENT_LINK_HEARTBEAT_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().links.heartbeat_interval()).to_string(), ClientLinkHeartbeatInterval::DERIVATION))]
@@ -150,11 +144,8 @@ impl OperationalArgs {
                 runtime_state_retry_interval: self
                     .control_plane_runtime_state_retry_interval
                     .map(|value| value.0),
-                transaction_sweep_interval: self
-                    .control_plane_transaction_sweep_interval
-                    .map(|value| value.0),
-                restore_staging_sweep_interval: self
-                    .control_plane_restore_staging_sweep_interval
+                restore_staging_memory_retry_interval: self
+                    .control_plane_restore_staging_memory_retry_interval
                     .map(|value| value.0),
                 transaction_recovery_concurrency: self
                     .control_plane_transaction_recovery_concurrency,
@@ -171,9 +162,6 @@ impl OperationalArgs {
                     .map(|value| value.0),
                 domain_clock_progress_retry_interval: self
                     .control_plane_domain_clock_progress_retry_interval
-                    .map(|value| value.0),
-                backup_retry_interval: self
-                    .control_plane_backup_retry_interval
                     .map(|value| value.0),
                 restore_admission_wait: self
                     .control_plane_restore_admission_wait
@@ -213,9 +201,6 @@ impl OperationalArgs {
                 )?,
                 subscription_rows_per_frame: self.session_subscription_rows_per_frame,
                 notice_capacity: self.session_notice_capacity,
-                leadership_check_interval: self
-                    .session_leadership_check_interval
-                    .map(|value| value.0),
                 snapshot_interval: self.session_snapshot_interval.map(|value| value.0),
             })?,
             links: ClientLinkCapabilities::resolve(ClientLinkCapabilityValues {
@@ -251,11 +236,10 @@ impl OperationalArgs {
             control_plane_runtime_state_retry_interval: Some(HumanDuration(
                 settings.control_plane.runtime_state_retry_interval(),
             )),
-            control_plane_transaction_sweep_interval: Some(HumanDuration(
-                settings.control_plane.transaction_sweep_interval(),
-            )),
-            control_plane_restore_staging_sweep_interval: Some(HumanDuration(
-                settings.control_plane.restore_staging_sweep_interval(),
+            control_plane_restore_staging_memory_retry_interval: Some(HumanDuration(
+                settings
+                    .control_plane
+                    .restore_staging_memory_retry_interval(),
             )),
             control_plane_transaction_recovery_concurrency: Some(
                 settings.control_plane.transaction_recovery_concurrency(),
@@ -280,9 +264,6 @@ impl OperationalArgs {
                 settings
                     .control_plane
                     .domain_clock_progress_retry_interval(),
-            )),
-            control_plane_backup_retry_interval: Some(HumanDuration(
-                settings.control_plane.backup_retry_interval(),
             )),
             control_plane_restore_admission_wait: Some(HumanDuration(
                 settings.control_plane.restore_admission_wait(),
@@ -330,9 +311,6 @@ impl OperationalArgs {
                 settings.session.subscription_rows_per_frame(),
             ),
             session_notice_capacity: Some(settings.session.notice_capacity()),
-            session_leadership_check_interval: Some(HumanDuration(
-                settings.session.leadership_check_interval(),
-            )),
             session_snapshot_interval: Some(HumanDuration(settings.session.snapshot_interval())),
             links_heartbeat_interval: Some(HumanDuration(settings.links.heartbeat_interval())),
             links_producer_open_timeout: Some(HumanDuration(
@@ -373,12 +351,8 @@ impl OperationalArgs {
             self.control_plane_runtime_state_retry_interval,
         );
         command_line.optional(
-            TransactionSweepInterval::NAME,
-            self.control_plane_transaction_sweep_interval,
-        );
-        command_line.optional(
-            RestoreStagingSweepInterval::NAME,
-            self.control_plane_restore_staging_sweep_interval,
+            RestoreStagingMemoryRetryInterval::NAME,
+            self.control_plane_restore_staging_memory_retry_interval,
         );
         command_line.optional(
             TransactionRecoveryConcurrency::NAME,
@@ -403,10 +377,6 @@ impl OperationalArgs {
         command_line.optional(
             DomainClockProgressRetryInterval::NAME,
             self.control_plane_domain_clock_progress_retry_interval,
-        );
-        command_line.optional(
-            BackupRetryInterval::NAME,
-            self.control_plane_backup_retry_interval,
         );
         command_line.optional(
             RestoreAdmissionWait::NAME,
@@ -458,10 +428,6 @@ impl OperationalArgs {
             self.session_subscription_rows_per_frame,
         );
         command_line.optional(SessionNoticeCapacity::NAME, self.session_notice_capacity);
-        command_line.optional(
-            SessionLeadershipCheckInterval::NAME,
-            self.session_leadership_check_interval,
-        );
         command_line.optional(
             SessionSnapshotInterval::NAME,
             self.session_snapshot_interval,

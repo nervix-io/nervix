@@ -40,7 +40,7 @@ Feature: Multi-source DAG routing
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
           'addr' = '{{rabbitmq_addr}}'
-        };
+        } INGESTOR { 'max_message_size' = 1048576 };
         CREATE REDIS CLIENT redis_main
         POOL SIZE MIN 1 MAX 4
         CONFIG {

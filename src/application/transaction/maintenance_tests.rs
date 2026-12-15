@@ -30,7 +30,10 @@ use super::{
     },
     SessionServiceImpl, TransactionLimits,
 };
-use crate::captured_logs::CapturedLogs;
+use crate::{
+    application::{domain_clock::current_timestamp, maintenance::StepFailure},
+    captured_logs::CapturedLogs,
+};
 
 /// The deepest cause a storage fault of the consensus test probe reports.
 const INJECTED_STORAGE_FAILURE: &str = "injected consensus storage failure";
@@ -120,7 +123,10 @@ async fn a_failed_inactive_transaction_expiry_reports_its_whole_cause_chain() {
         StorageBoundary::BeforeCommit,
     );
 
-    let logs = logged_by(service.reconcile_transactions_once()).await;
+    let logs = logged_by(async {
+        service.run_leader_pass_at(current_timestamp()).await;
+    })
+    .await;
 
     let warning = reported_line(&logs, "failed to expire inactive Plexus transaction");
     assert!(
@@ -169,7 +175,10 @@ async fn a_failed_tombstone_removal_reports_its_whole_cause_chain() {
         StorageBoundary::BeforeCommit,
     );
 
-    let logs = logged_by(service.reconcile_transactions_once()).await;
+    let logs = logged_by(async {
+        service.run_leader_pass_at(current_timestamp()).await;
+    })
+    .await;
 
     let warning = reported_line(&logs, "failed to remove expired transaction tombstones");
     assert!(
@@ -219,29 +228,14 @@ async fn a_failed_commit_resume_reports_its_whole_cause_chain() {
         ),
         "the failed commit leaves the transaction committing"
     );
-    let transactions = service.inner.consensus.current_transactions().await;
-    let recovery_capacity = u32::try_from(
-        service
-            .inner
-            .operational
-            .control_plane
-            .transaction_recovery_concurrency()
-            .get(),
-    )
-    .assured("the recovery capability fits semaphore acquisition");
-
+    // A failed consensus write poisons the store, so the node no longer leads and its pass would
+    // attempt nothing: the recovery the pass starts is driven directly.
     let logs = logged_by(async {
-        service.schedule_transaction_recovery(&transactions);
-        // Each resume holds a recovery permit until it has reported its outcome, so the whole
-        // capacity is free again only once the scheduled resume has finished.
-        let idle = service
-            .inner
-            .transaction_recovery
-            .permits
-            .acquire_many(recovery_capacity)
-            .await
-            .assured("the recovery semaphore is never closed");
-        drop(idle);
+        let failure = service.recover_committing_transaction(id.to_string()).await;
+        assert!(
+            failure.is_some_and(StepFailure::is_fatal),
+            "a resume that met a failed store is not retried by this tenure: {failure:?}"
+        );
     })
     .await;
 

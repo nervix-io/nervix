@@ -54,7 +54,7 @@ use nervix_models::{
     RestoreStepReport, RestoredDomain, RestoredUsers, SchemaFingerprint, Timestamp, Unit, UserName,
 };
 use nervix_primitives::sync::Arc;
-use tracing::info;
+use tracing::{error, info};
 
 pub(in crate::application) use self::{
     archives::{RestoreArchives, RestoreStreamPart, StagingRefusal},
@@ -73,6 +73,7 @@ use super::{
         OutcomeUnknownCause,
     },
     domain_clock::current_timestamp,
+    maintenance::StepFailure,
     model_mutation::{command_error, command_ok},
     session_service::SessionServiceImpl,
     subscription::SessionSubscriptions,
@@ -441,7 +442,10 @@ impl SessionServiceImpl {
 
     /// The instant a restore's archive stops being retained: when the retry validity of its
     /// execution reference ends, after which no retry can resume it.
-    fn restore_retained_until(&self, reference: &CommandExecutionReference) -> Option<Timestamp> {
+    pub(in crate::application) fn restore_retained_until(
+        &self,
+        reference: &CommandExecutionReference,
+    ) -> Option<Timestamp> {
         let issued_at = reference.retry_issued_at().ok()?;
         issued_at
             .checked_add(self.command_execution_policy().retry_validity())
@@ -461,45 +465,54 @@ impl SessionServiceImpl {
 
     /// Ends an applying restore whose archive no retry can send any more where it stopped: the
     /// steps it recorded stay applied, and its outcome names the first step it did not reach.
-    pub(in crate::application) fn finish_restore_without_archive(
+    pub(in crate::application) async fn finish_restore_without_archive(
         &self,
         execution: CommandExecution,
         owner_guard: CommandExecutionOwnerGuard,
-    ) {
-        let service = self.clone();
-        self.inner.service_tasks.spawn(async move {
-            let _owner_guard = owner_guard;
-            let recorded = match execution.restore_execution() {
-                Some(restore) => restore.completed_steps().len(),
-                None => 0,
-            };
-            let message = format!(
-                "restore stopped after the steps it recorded: its archive was not sent to this \
-                 leader again before the retry validity of execution reference '{}' ended; the \
-                 {recorded} steps it applied stay applied",
-                execution.reference
-            );
-            let result = CommandResult {
-                diagnostics: vec![CommandDiagnostic::unlocated(message.clone())],
-                ..command_error(message)
-            };
-            let owner = execution
-                .owner()
-                .verified("the reconciliation index contains only applying executions")
-                .clone();
-            let digest = execution
-                .request_digest()
-                .verified("the reconciliation index contains only applying executions");
-            if let Err(error) = service
-                .finish_persistent_command(execution.reference.clone(), owner, digest, &result)
-                .await
-            {
-                service.broadcast_error(format!(
+    ) -> Option<StepFailure> {
+        let _owner_guard = owner_guard;
+        let recorded = match execution.restore_execution() {
+            Some(restore) => restore.completed_steps().len(),
+            None => 0,
+        };
+        let message = format!(
+            "restore stopped after the steps it recorded: its archive was not sent to this leader \
+             again before the retry validity of execution reference '{}' ended; the {recorded} \
+             steps it applied stay applied",
+            execution.reference
+        );
+        let result = CommandResult {
+            diagnostics: vec![CommandDiagnostic::unlocated(message.clone())],
+            ..command_error(message)
+        };
+        let owner = execution
+            .owner()
+            .verified("the reconciliation index contains only applying executions")
+            .clone();
+        let digest = execution
+            .request_digest()
+            .verified("the reconciliation index contains only applying executions");
+        match self
+            .record_command_outcome(execution.reference.clone(), owner, digest, &result)
+            .await
+        {
+            Ok(_) => None,
+            Err(unfinished) => {
+                if unfinished.failure.is_fatal() {
+                    error!(
+                        reference = %execution.reference,
+                        error = %unfinished.result.message,
+                        "failed to record the end of a restore whose archive no retry can send; \
+                         not retried until a later tenure or a restart"
+                    );
+                }
+                self.broadcast_error(format!(
                     "failed to record the end of restore '{}': {}",
-                    execution.reference, error.message
+                    execution.reference, unfinished.result.message
                 ));
+                Some(unfinished.failure)
             }
-        });
+        }
     }
 
     /// Applies every step of the admitted restore `execution` records that is not recorded yet, in
@@ -652,9 +665,41 @@ impl SessionServiceImpl {
         execution.restore_execution()?.restored_users()
     }
 
-    /// Releases every restore archive whose retry validity has ended.
-    pub(in crate::application) fn sweep_restore_archives(&self) {
-        self.inner.restore_archives.sweep(current_timestamp());
+    /// Releases every restore archive whose retry validity ended by `now`, and every archive whose
+    /// restore no longer applies, wherever it ended: no attempt reads it again. A restore still
+    /// reading an archive keeps its file until the read ends. Returns the instant the earliest
+    /// remaining archive's retry validity ends.
+    pub(in crate::application) async fn release_restore_archives(
+        &self,
+        now: Timestamp,
+    ) -> Option<Timestamp> {
+        let archives = &self.inner.restore_archives;
+        for reference in archives.references() {
+            nervix_primitives::task::consume_budget().await;
+            let execution = self
+                .inner
+                .consensus
+                .current_command_execution(&reference)
+                .await;
+            if restore_archive_ended(execution.as_ref()) {
+                archives.release(&reference);
+            }
+        }
+        let next = archives.sweep(now);
+        self.inner
+            .runtime
+            .metrics()
+            .record_restore_archive_bytes(archives.retained_bytes(StagedArtifact::length));
+        next
+    }
+}
+
+/// Whether no attempt can read the archive of the restore whose committed execution is
+/// `execution` any more: the restore finished, expired or was reclaimed from the records.
+fn restore_archive_ended(execution: Option<&CommandExecution>) -> bool {
+    match execution {
+        Some(execution) => !execution.is_applying(),
+        None => true,
     }
 }
 
@@ -1153,5 +1198,46 @@ mod licensing_stop_report_tests {
             )),
             "{message}"
         );
+    }
+}
+
+#[cfg(test)]
+mod archive_release_tests {
+    //! The decision that releases a restore archive once its restore no longer applies.
+
+    use meticulous::ResultExt as _;
+    use nervix_consensus::CommandExecutionEffect;
+
+    use super::*;
+
+    fn applying_restore() -> CommandExecution {
+        let reference = CommandExecutionReference::parse("018bcfe5-6800-7000-8000-000000000001")
+            .assured("the fixture reference is a UUIDv7");
+        let owner = UserName::parse("operator")
+            .assured("the fixture owner is an identifier-shaped literal");
+        CommandExecution::applying(
+            reference,
+            owner,
+            None,
+            [1; 32],
+            Timestamp::from_unix_nanos(1),
+            CommandExecutionEffect::Transaction {
+                transaction_id: "restore-attempt".to_string(),
+                source: "STOP".to_string(),
+                statement: Box::new(nervix_models::Statement::StopDomain(
+                    nervix_models::StopDomain::default(),
+                )),
+            },
+        )
+    }
+
+    #[test]
+    fn an_archive_is_kept_while_its_restore_applies() {
+        assert!(!restore_archive_ended(Some(&applying_restore())));
+    }
+
+    #[test]
+    fn an_archive_whose_execution_left_the_records_is_released() {
+        assert!(restore_archive_ended(None));
     }
 }
