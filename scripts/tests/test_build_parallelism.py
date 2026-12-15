@@ -205,6 +205,50 @@ class DecisionTests(unittest.TestCase):
                     os.environ.pop(name, None)
                 self.assertIs(sizing.size_runner("unit tests").follows_load, follows_load)
 
+    def test_a_running_runner_grows_by_its_idle_cpus_while_the_step_checks_pass(self) -> None:
+        # Decision 5 of Build Parallelism 05 (2026-12-15): a measured run whose work waits adds the
+        # CPUs idle beside it, while the checks that admit another measured step pass.
+        crowding = (sizing.HeldShare("ordinary-server/nervix-server", sizing.ALL_TARGETS_SHARE_BYTES, 2 * GIB),)
+        cases = (
+            (sizing.Mode.MEASURED, {"idle_cpus": 5.6}, (), 5, "idle CPUs"),
+            (sizing.Mode.MEASURED, {"idle_cpus": 30.0, "quota_cpus": 8}, (), 8, "idle CPUs"),
+            (sizing.Mode.MEASURED, {"memory_pressure": None}, (), 24, "idle CPUs"),
+            (sizing.Mode.MEASURED, {"idle_cpus": 0.9}, (), 0, "no idle CPU"),
+            (sizing.Mode.MEASURED, {"available_memory": sizing.MEMORY_FLOOR_BYTES}, (), 0,
+             "low available memory"),
+            # 8 GiB are available, and a held share may still take 9 of them.
+            (sizing.Mode.MEASURED, {}, crowding, 0, "low available memory"),
+            (sizing.Mode.MEASURED, {"memory_pressure": sizing.MEMORY_PRESSURE_WARNING}, (), 0,
+             "memory pressure"),
+            (sizing.Mode.MEASURED, {"idle_cpus": None}, (), 0, "readings unavailable"),
+            (sizing.Mode.MEASURED, {"available_memory": None}, (), 0, "readings unavailable"),
+            (sizing.Mode.MEASURED, {"affinity_cpus": None}, (), 0, "readings unavailable"),
+            (sizing.Mode.FULL, {}, (), 0, "full mode keeps its first grant"),
+            (sizing.Mode.CAUTIOUS, {}, (), 0, "cautious mode keeps its first grant"),
+        )
+        for mode, changes, held, cpus, reason in cases:
+            with self.subTest(mode=mode, changes=changes, held=held):
+                grant = sizing.growth_grant(mode, self.readings(**changes), held)
+                self.assertEqual(grant, sizing.CpuGrant(cpus, reason))
+
+    def test_a_growing_runner_reports_each_answer_with_the_shares_held(self) -> None:
+        held = (sizing.HeldShare("ordinary-server/nervix-server", sizing.LIBRARY_SHARE_BYTES, 7 * GIB),)
+        for readings, cpus, line in (
+            (self.readings(idle_cpus=6.2), 6, "runner_cpus=6 decision=start reason='idle CPUs'"),
+            (self.readings(idle_cpus=0.2), 0, "runner_cpus=0 decision=wait reason='no idle CPU'"),
+        ):
+            with self.subTest(cpus=cpus), \
+                    patch.object(sizing, "read_machine", return_value=readings), \
+                    patch.object(sizing, "held_shares", return_value=held), \
+                    patch.dict(os.environ, {sizing.MODE_ENV: "measured"}), \
+                    redirect_stderr(io.StringIO()) as output:
+                for name in (sizing.RUN_ENV, sizing.RECORD_ENV):
+                    os.environ.pop(name, None)
+                self.assertEqual(sizing.grow_runner("scenarios"), cpus)
+            self.assertRegex(output.getvalue(), r"step='scenarios' pid=\d+ mode=measured ")
+            self.assertIn("shares_held=1 ", output.getvalue())
+            self.assertIn(line, output.getvalue())
+
     def test_the_runner_commands_answer_from_one_measurement_and_keep_the_callers_threads(self) -> None:
         readings = self.readings(idle_cpus=11.2)
         started: list[tuple[list[str], dict[str, str]]] = []
@@ -220,7 +264,15 @@ class DecisionTests(unittest.TestCase):
                 os.environ.pop(name, None)
             with patch("sys.stdout", new_callable=io.StringIO) as answer:
                 self.assertEqual(sizing.main(["cpus", "scenarios"]), 0)
-            self.assertEqual(answer.getvalue(), "cpus=11 usable_cpus=24\n")
+            self.assertEqual(answer.getvalue(), "cpus=11 usable_cpus=24 follows_load=yes\n")
+            with patch.object(sizing, "held_shares", return_value=()), \
+                    patch("sys.stdout", new_callable=io.StringIO) as answer:
+                self.assertEqual(sizing.main(["grow", "scenarios"]), 0)
+            self.assertEqual(answer.getvalue(), "cpus=11\n")
+            with patch.dict(os.environ, {sizing.MODE_ENV: "full"}), \
+                    patch("sys.stdout", new_callable=io.StringIO) as answer:
+                self.assertEqual(sizing.main(["cpus", "scenarios"]), 0)
+            self.assertEqual(answer.getvalue(), "cpus=24 usable_cpus=24 follows_load=no\n")
             sizing.main(["runner", "unit tests", "--", "cargo", "test"])
             os.environ[sizing.TEST_THREADS_ENV] = "1"
             sizing.main(["runner", "unit tests", "cargo", "test", "--", "--exact"])
@@ -655,12 +707,21 @@ class ProcessTests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout,
-                         f"cpus={max(1, usable // sizing.CAUTIOUS_CPU_DIVISOR)} usable_cpus={usable}\n")
+                         f"cpus={max(1, usable // sizing.CAUTIOUS_CPU_DIVISOR)} usable_cpus={usable} "
+                         "follows_load=no\n")
         self.assertRegex(result.stderr, r"step='scenarios' pid=\d+ mode=cautious ")
+
+    def test_grow_prints_what_a_running_runner_may_add(self) -> None:
+        result = subprocess.run([*self.command, "grow", "scenarios"], env=self.runner_environment(),
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "cpus=0\n")
+        self.assertRegex(result.stderr, r"step='scenarios' pid=\d+ mode=cautious ")
+        self.assertIn("runner_cpus=0 decision=wait reason='cautious mode keeps its first grant'", result.stderr)
 
     def test_a_runner_refuses_an_invalid_mode_before_starting(self) -> None:
         started = self.target / "started"
-        for operation in (["cpus", "scenarios"],
+        for operation in (["cpus", "scenarios"], ["grow", "scenarios"],
                           ["runner", "unit tests", "--", "touch", str(started)]):
             with self.subTest(operation=operation[0]):
                 result = subprocess.run([*self.command, *operation],

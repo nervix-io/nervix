@@ -1111,6 +1111,22 @@ override. `tests/common/scenario_parallelism.rs` declares those values with the 
 idle CI `scenarios` shard's 8-CPU runner therefore has 24 slots. Cucumber may take up all parsed
 scenarios without charging a slot.
 
+A `measured` run that started beside other work grows its pool as the machine frees up. Once a
+scenario has waited ten seconds for a run slot (`RUN_SLOT_GROWTH_PERIOD`), rather than for its
+feature's limit, the run asks the owner `scripts/build_parallelism.py grow <suite>` how many more
+CPUs it may add. The owner answers with the CPUs idle beside the run while the checks that admit
+another measured step pass: memory above its floor and no memory-pressure warning. The run adds its
+suite's scenarios for each of those CPUs, admits the queued scenarios the new slots cover, and asks
+again after another ten seconds of waiting; a slot that frees up within the ten seconds spares the
+question. A pool never shrinks, never grows past the slots its suite takes with every usable CPU,
+and stops asking once it has them, so an idle CI runner, which starts with them, never grows. A
+`full` or `cautious` grant does not follow the load and an explicit `--concurrency` keeps its count,
+so neither grows. Growth runs on a runtime worker, not the runner thread, and ends with the run. An
+owner that fails while the run grows is logged and ends the growth; the run keeps the slots it
+holds. `tests/logs/cucumber.log` names each growth on a `scenario parallelism grew` line, and the
+suite summary names the slots a grown run started with and measures its utilization against the
+slot time the run actually had.
+
 The slots are the suite's capacity, and the measurement of 26 October 2026 set their number. Over
 the retained artifacts of 20 Check runs, an ordinary run of one inventory of about 3,620 attempts
 used between 128,000 and 215,000 slot-seconds on 48 slots. The inventory did not decide that
@@ -1149,7 +1165,8 @@ inherited declaration applies, independently of tag order, and a scenario withou
 one. An invalid numeric declaration fails with the tag and scenario identity.
 
 An attempt holds the larger of its declared weight and its retry share, capped at a quarter of the
-pool, rounded down, and at least one slot. A weight above the pool's capacity therefore still
+pool, rounded down, and at least one slot. The pool's size when the attempt is admitted decides
+its share, so an attempt admitted after the pool grew holds its share of the larger pool. A weight above the pool's capacity therefore still
 admits in a small local run. In a 48-slot pool, weight four holds four slots on the first attempt
 and first retry, and six on the second retry; a weight above twelve holds twelve on every attempt.
 In a CI shard's 24-slot pool, weight four holds four slots on every attempt, and a weight above six
@@ -4998,6 +5015,7 @@ tasks, most of them on a paused clock, stand-in executable images and stand-in c
 | Each retry holds twice the share of the run before it, from a sixteenth of the pool and never more than a quarter; a retry keeps the slots that free up until its share fits, gives its whole share back when it ends or is cancelled, and the suite summary counts the slot time it holds beyond one slot | `each_retry_holds_twice_the_share_of_the_run_before_it`, `a_retry_holds_its_share_of_the_run_slots_until_it_ends`, `a_retry_waiting_for_its_share_keeps_the_slots_that_free_up`, `a_cancelled_retry_returns_its_whole_share`, `the_suite_summary_counts_the_slot_time_a_retry_holds_beyond_one_slot` |
 | Positive numeric weights inherit from features, rules, scenarios and expanded examples; the largest declaration combines with the retry share and stays within the quarter cap, including in small pools | `scenario_weight_reads_feature_rule_scenario_and_expanded_example_tags`, `scenario_weight_uses_the_largest_declaration_without_changing_length`, `scenario_weight_refuses_invalid_numeric_declarations_with_their_tag`, `scenario_weight_combines_with_retries_by_maximum_and_caps_every_attempt` |
 | Weighted first attempts retain and release their whole reservation, gather free slots ahead of smaller successors, retain retry priority and feature limits, and contribute their reservation cost to the summary | `scenario_weight_holds_its_slots_through_the_admissions_lifetime`, `scenario_weight_gathers_free_slots_before_smaller_first_attempts`, `scenario_weight_still_gives_retries_priority_and_respects_feature_limits`, `scenario_weight_summary_counts_a_first_attempts_extra_reservation` |
+| A `measured` run's pool grows by its suite's slots for each CPU the owner finds idle once a scenario has waited a whole period for a run slot, never for a feature's limit; it admits the waiters the added slots cover with their shares of the larger pool, never shrinks, asks nothing while no scenario waits or when a slot frees up within the period, stops at the slots of every usable CPU or with the owner's failure, and the summary measures utilization against the slot time the run had | `a_grown_pool_admits_the_scenarios_its_added_slots_cover_and_never_shrinks`, `a_retry_waiting_in_a_growing_pool_takes_its_share_of_the_larger_pool`, `a_scenario_waiting_for_its_feature_does_not_wait_for_a_run_slot`, `a_run_grows_by_its_suite_slots_for_each_added_cpu_up_to_every_usable_cpu`, `a_run_that_holds_the_slots_of_every_usable_cpu_does_not_grow`, `a_run_asks_the_owner_only_after_its_scenarios_waited_a_whole_period_and_grows`, `a_slot_that_frees_up_within_the_period_spares_the_question`, `a_run_the_owner_finds_no_room_for_asks_again_after_another_period`, `a_run_stops_growing_once_it_holds_the_slots_of_every_usable_cpu`, `an_owner_that_fails_ends_growth_with_its_report`, `a_run_that_never_grows_had_its_slots_for_its_whole_length`, `a_grown_run_had_the_slot_time_of_each_size_for_as_long_as_it_held_it`, and in `nervix-test-environment` `a_running_run_reads_the_owner_growth_answer_and_refuses_any_other_outcome` |
 | Feature waits do not occupy run slots, and limited chains start before and progress beside bulk work | `a_queued_web_console_scenario_does_not_hold_a_run_slot`, `limited_features_are_taken_up_before_the_bulk`, `the_next_limited_scenario_gets_a_slot_beside_bulk_work`, `releasing_a_limited_scenario_hands_its_slot_to_the_next_in_its_chain`, `each_web_console_feature_starts_before_one_feature_consumes_the_group` |
 | A declared long-running scenario is admitted ahead of ordinary first attempts and behind retries, runs beside the bulk instead of after it, and the suite summary names every undeclared attempt of two minutes, finished or still running | `a_declared_long_scenario_is_admitted_before_queued_ordinary_first_attempts`, `a_retry_runs_before_a_declared_long_first_attempt`, `a_declared_long_scenario_queued_last_runs_beside_the_bulk_instead_of_after_it`, `long_running_is_declared_by_a_tag_of_the_scenario_its_rule_or_its_feature`, `an_undeclared_attempt_of_two_minutes_names_its_scenario_long_running`, `the_suite_summary_names_every_undeclared_attempt_of_two_minutes_finished_or_running` |
 | The port pool is bounded and gives ports back | `a_draw_that_keeps_landing_on_reserved_ports_ends_at_the_draw_limit`, `an_exhausted_draw_gives_back_the_ports_it_had_reserved`, `a_draw_the_operating_system_refuses_is_reported_as_its_own_failure`, `ports_drawn_from_the_operating_system_are_distinct_and_reserved`, `a_released_port_can_be_drawn_again` |

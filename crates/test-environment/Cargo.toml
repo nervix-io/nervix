@@ -30,6 +30,7 @@ tokio = { workspace = true, features = [
   "io-util",
   "macros",
   "net",
+  "process",
   "rt",
   "sync",
   "time",

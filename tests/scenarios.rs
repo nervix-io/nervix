@@ -25,7 +25,7 @@ use std::{
     fs::{OpenOptions, create_dir_all},
     io::{Read as _, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    num::NonZeroU64,
+    num::{NonZeroU64, NonZeroUsize},
     os::unix::process::{CommandExt as _, ExitStatusExt as _},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::{Path, PathBuf},
@@ -195,10 +195,13 @@ use crate::common::{
     restricted_tls_endpoint::RestrictedTlsEndpoint,
     runner_lag::{RunnerLagObserver, purge_freed_memory_in_the_background},
     runner_observation::ArrivalObservation,
-    scenario_parallelism::{RUNNER_THREAD_SLOTS, ScenarioSuiteArgs},
+    scenario_parallelism::{
+        RUN_SLOT_GROWTH_PERIOD, RUNNER_THREAD_SLOTS, RunSlotGrowth, ScenarioSuite,
+        ScenarioSuiteArgs, grow_while_scenarios_wait,
+    },
     scenario_phase::{
         ActiveScenario, ActiveScenarioRegistration, ScenarioIdentity, ScenarioPhase,
-        begin_suite_measurement, record_runner_tick, suite_summary,
+        begin_suite_measurement, record_run_slots_grown, record_runner_tick, suite_summary,
     },
     scenario_schedule::{
         FeatureLimit, SCENARIO_RETRIES, ScenarioAdmission, ScenarioLength, ScenarioRunSlots,
@@ -8517,7 +8520,9 @@ fn append_cucumber_log_line(line: &str) {
         .append(true)
         .open(CUCUMBER_LOG_FILE)
     {
-        let _ = writeln!(file, "{line}");
+        // One write per line: an append lands whole, so a line written from another thread, such
+        // as the run's growth, never splits one the runner thread writes.
+        let _ = file.write_all(format!("{line}\n").as_bytes());
     }
 }
 
@@ -43860,7 +43865,7 @@ fn main() -> ExitCode {
     let runner = nervix_primitives::thread::Builder::new()
         .name("scenario-runner".to_string())
         .stack_size(SCENARIO_RUNNER_STACK_BYTES)
-        .spawn(|| run_scenario_process(ScenarioProcess::Suite(ScenarioRun::prepare())));
+        .spawn(|| run_scenario_process(ScenarioProcess::Suite(Box::new(ScenarioRun::prepare()))));
     let runner = match runner {
         Ok(runner) => runner,
         Err(error) => {
@@ -43904,7 +43909,8 @@ impl ScenarioRun {
 /// What this process runs: a scenario suite, or a lifecycle helper, which only holds its scenario's
 /// dependency containers until the scenario kills it and so asks the sizing owner for nothing.
 enum ScenarioProcess {
-    Suite(ScenarioRun),
+    /// Boxed, since a run's options and grant are far larger than a helper's scope.
+    Suite(Box<ScenarioRun>),
     LifecycleHelper(OsString),
 }
 
@@ -43925,7 +43931,7 @@ fn run_scenario_process(process: ScenarioProcess) {
         ScenarioProcess::LifecycleHelper(scope) => runtime.block_on(
             run_dependency_lifecycle_helper(scope.to_string_lossy().into_owned()),
         ),
-        ScenarioProcess::Suite(run) => runtime.block_on(run_scenarios(run)),
+        ScenarioProcess::Suite(run) => runtime.block_on(run_scenarios(*run)),
     }));
     // Both bounded, because a run whose result is already decided must still end in time for that
     // result to be uploaded. Stopping containers and dropping a multi-threaded runtime both wait
@@ -44136,6 +44142,55 @@ const _: () = assert!(
     "a reported runner stall spans at least four tick periods"
 );
 
+/// How a run's slots may grow while its scenarios wait: only when the sizing owner's grant followed
+/// the machine's load and no `--concurrency` set the slots, and never past the slots of every
+/// usable CPU.
+fn run_slot_growth(
+    suite: ScenarioSuite,
+    explicit_run_slots: Option<usize>,
+    suite_run_slots: NonZeroUsize,
+    parallelism: TestParallelism,
+) -> Option<RunSlotGrowth> {
+    if explicit_run_slots.is_some() || !parallelism.follows_load() {
+        return None;
+    }
+    RunSlotGrowth::after_start(suite, suite_run_slots, parallelism.usable_cpus())
+}
+
+/// Grows the run's slots beside its scenarios, on a worker rather than the runner thread, until
+/// the run holds the slots of every usable CPU or the sizing owner fails. Each growth is logged and
+/// measured; a failure is logged, and the run goes on with the slots it holds.
+fn spawn_run_slot_growth(
+    growth: RunSlotGrowth,
+    suite: ScenarioSuite,
+    run_slots: StdArc<ScenarioRunSlots>,
+) -> AbortOnDropHandle<()> {
+    append_cucumber_log_line(&format!(
+        "scenario parallelism may grow: run_slots={} most_run_slots={} suite={suite} \
+         growth_period={RUN_SLOT_GROWTH_PERIOD:?}",
+        growth.slots(),
+        growth.most(),
+    ));
+    AbortOnDropHandle::new(nervix_primitives::task::spawn(async move {
+        let grown = grow_while_scenarios_wait(
+            growth,
+            &run_slots,
+            || TestParallelism::added_cpus(suite.step()),
+            |grown| {
+                record_run_slots_grown(grown.run_slots.get());
+                append_cucumber_log_line(&format!(
+                    "scenario parallelism grew: run_slots={} added_cpus={} suite={suite}",
+                    grown.run_slots, grown.added_cpus
+                ));
+            },
+        )
+        .await;
+        if let Err(error) = grown {
+            append_cucumber_log_line(&format!("scenario parallelism stopped growing: {error:#}"));
+        }
+    }))
+}
+
 async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
     let ScenarioRun {
         mut cli,
@@ -44155,8 +44210,10 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
     let suite = cli.custom.suite.suite();
     let granted_cpus = parallelism.granted_cpus();
     // The suite's own slots for the CPUs the sizing owner granted, unless `--concurrency` sets them.
-    let suite_run_slots = suite.run_slots(granted_cpus).get();
-    let effective_max_concurrent_scenarios = cli.runner.concurrency.unwrap_or(suite_run_slots);
+    let suite_run_slots = suite.run_slots(granted_cpus);
+    let explicit_run_slots = cli.runner.concurrency;
+    let effective_max_concurrent_scenarios = explicit_run_slots.unwrap_or(suite_run_slots.get());
+    let growth = run_slot_growth(suite, explicit_run_slots, suite_run_slots, parallelism);
     // Cucumber's cap controls task take-up, not work. All queued scenarios may enter their before
     // hooks; the harness permits below are the only run capacity charged to a scenario.
     cli.runner.concurrency = None;
@@ -44170,11 +44227,14 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
         "scenario parallelism: run_slots={effective_max_concurrent_scenarios} suite={suite} \
          suite_run_slots={suite_run_slots} granted_cpus={granted_cpus} slots_per_cpu={} \
          runner_thread_slots={RUNNER_THREAD_SLOTS} tokio_worker_threads={} suite_budget={:?} \
-         freed_memory_purged_by=jemalloc_background_threads",
+         follows_load={} freed_memory_purged_by=jemalloc_background_threads",
         suite.slots_per_cpu(),
         parallelism.tokio_worker_threads(),
-        watchdog.budget()
+        watchdog.budget(),
+        parallelism.follows_load(),
     ));
+    // Ends with this function, so a run never grows after its scenarios have finished.
+    let _growing = growth.map(|growth| spawn_run_slot_growth(growth, suite, run_slots.clone()));
     let writer = writer::Basic::raw(
         std::io::stdout(), // Output to stdout
         writer::Coloring::Auto,

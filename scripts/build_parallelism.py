@@ -156,6 +156,43 @@ def memory_left(readings: Readings, held: tuple[HeldShare, ...]) -> int | None:
     return readings.available_memory - sum(share.growth for share in held)
 
 
+def lacks_room(idle: int, left: int, readings: Readings) -> str | None:
+    """Why the machine has no room for more measured work now, or None when it has.
+
+    These checks admit another measured step beside running ones and let a running test runner
+    grow: an idle CPU, memory above the floor once held shares have grown, and no memory pressure.
+    """
+    if idle < MINIMUM_IDLE_CPUS:
+        return "no idle CPU"
+    if left <= MEMORY_FLOOR_BYTES:
+        return "low available memory"
+    # A kernel without pressure stall information, as on Blacksmith's runners, leaves the step to
+    # its CPUs, memory and share (the human's decision of 2026-12-14, Build Parallelism 04).
+    if readings.memory_pressure is not None and readings.memory_pressure >= MEMORY_PRESSURE_WARNING:
+        return "memory pressure"
+    return None
+
+
+def growth_grant(mode: Mode, readings: Readings, held: tuple[HeldShare, ...]) -> CpuGrant:
+    """The further CPUs a test runner that is already running may add now.
+
+    Only a measured grant follows the load, so a runner in full or cautious mode keeps its first
+    grant. A measured runner whose work waits may add the CPUs idle beside it, as long as the
+    checks that admit another measured step pass (Decision 5 of Build Parallelism 05).
+    """
+    if mode != Mode.MEASURED:
+        return CpuGrant(0, f"{mode} mode keeps its first grant")
+    cpu_capacity_known = readings.affinity_cpus is not None and readings.quota_available
+    left = memory_left(readings, held)
+    if not cpu_capacity_known or readings.idle_cpus is None or left is None:
+        return CpuGrant(0, "readings unavailable")
+    idle = math.floor(min(readings.usable_cpus, readings.idle_cpus))
+    reason = lacks_room(idle, left, readings)
+    if reason is not None:
+        return CpuGrant(0, reason)
+    return CpuGrant(idle, "idle CPUs")
+
+
 def decide(mode: Mode, readings: Readings, active_steps: int, *,
            recipe_jobs: int | None = None, cargo_override: str | None = None,
            share: int | None = None, held: tuple[HeldShare, ...] = ()) -> Decision:
@@ -193,14 +230,9 @@ def decide(mode: Mode, readings: Readings, active_steps: int, *,
         if not share_fits:
             return Decision(False, jobs, None, "memory share does not fit")
         return Decision(True, jobs, None, "first active step")
-    if idle < MINIMUM_IDLE_CPUS:
-        return Decision(False, jobs, None, "no idle CPU")
-    if left <= MEMORY_FLOOR_BYTES:
-        return Decision(False, jobs, None, "low available memory")
-    # A kernel without pressure stall information, as on Blacksmith's runners, leaves the step to
-    # its CPUs, memory and share (the human's decision of 2026-12-14, Build Parallelism 04).
-    if readings.memory_pressure is not None and readings.memory_pressure >= MEMORY_PRESSURE_WARNING:
-        return Decision(False, jobs, None, "memory pressure")
+    reason = lacks_room(idle, left, readings)
+    if reason is not None:
+        return Decision(False, jobs, None, reason)
     if share is not None and left < share:
         return Decision(False, jobs, None, "memory share does not fit")
     # Idle CPUs already account for the running steps, including builds using one CPU to finish.
@@ -864,6 +896,22 @@ def size_runner(name: str) -> RunnerSize:
     return RunnerSize(grant.cpus, readings.usable_cpus, follows_load=mode == Mode.MEASURED)
 
 
+def grow_runner(name: str) -> int:
+    """Measure while a running test runner's work waits, and report the CPUs it may add now.
+
+    The runner asks only while its grant follows the load, and turns the CPUs into its own count
+    with the property it declares beside itself, up to its own maximum.
+    """
+    mode = mode_from_environment()
+    readings = read_machine()
+    held = held_shares(shares_directory())
+    grant = growth_grant(mode, readings, held)
+    directory = os.environ.get(RUN_ENV)
+    report(name, mode, readings, Decision(grant.cpus > 0, str(grant.cpus), None, grant.reason),
+           Path(directory) if directory else None, cargo=False, held=held, runner_cpus=grant.cpus)
+    return grant.cpus
+
+
 def runner_command(name: str, arguments: list[str]) -> NoReturn:
     """Start a test runner with the CPUs granted to it, and libtest's threads unless already set."""
     size = size_runner(name)
@@ -1031,6 +1079,8 @@ def main(arguments: list[str]) -> int:
     run.add_argument("command", nargs=argparse.REMAINDER)
     cpus = commands.add_parser("cpus", help="print the CPUs a test runner may use now")
     cpus.add_argument("name")
+    grow = commands.add_parser("grow", help="print the further CPUs a running test runner may add now")
+    grow.add_argument("name")
     for operation in ("step", "cargo", "runner"):
         command = commands.add_parser(operation)
         command.add_argument("name")
@@ -1042,7 +1092,11 @@ def main(arguments: list[str]) -> int:
     parsed = parser.parse_args(arguments)
     if parsed.operation == "cpus":
         size = size_runner(parsed.name)
-        print(f"cpus={size.cpus} usable_cpus={size.usable_cpus}", flush=True)
+        follows_load = "yes" if size.follows_load else "no"
+        print(f"cpus={size.cpus} usable_cpus={size.usable_cpus} follows_load={follows_load}", flush=True)
+        return 0
+    if parsed.operation == "grow":
+        print(f"cpus={grow_runner(parsed.name)}", flush=True)
         return 0
     if parsed.operation == "jobs":
         return jobs_command(parsed.name)

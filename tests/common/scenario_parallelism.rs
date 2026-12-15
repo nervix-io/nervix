@@ -3,9 +3,10 @@
 //! Outside the layer order: a harness. It may name any layer, and no product code may name it.
 //!
 //! - **Owns.** The `--suite` option, the scenarios per CPU each suite declares with its evidence,
-//!   the most scenarios the one runner thread drives, and the run slots a run takes from the CPUs
-//!   the sizing owner granted it.
-//! - **Depends on.** The CPUs the sizing owner granted the run.
+//!   the most scenarios the one runner thread drives, the run slots a run takes from the CPUs the
+//!   sizing owner granted it, and the slots a measured run adds while its scenarios wait.
+//! - **Depends on.** The CPUs the sizing owner granted the run and those it lets a running run
+//!   add, and whether the run's scenarios wait for a run slot.
 //! - **Must not know.** What a scenario does, how a run admits a scenario to a slot, or which CI
 //!   job runs the suite.
 //!
@@ -18,10 +19,28 @@
 //! the steps of every scenario. `--concurrency` sets the slots explicitly instead, and is the only
 //! override.
 //!
+//! A measured run that started beside other work grows as the machine frees up. While its
+//! scenarios wait for a run slot, it asks the owner again every [`RUN_SLOT_GROWTH_PERIOD`], and
+//! adds its suite's scenarios for every CPU the owner finds idle beside it while the checks that
+//! admit another measured step pass. It never takes more than its suite would take with every
+//! usable CPU, and never gives slots back. A `full` or `cautious` grant does not follow the load,
+//! and an explicit `--concurrency` keeps its count.
+//!
 //! Each value below is a property of its suite, declared once with its evidence. Changing one
 //! changes how much every run starts, which AGENTS.md reserves for the human directing the work.
 
-use std::{fmt, num::NonZeroUsize};
+use std::{fmt, future::Future, num::NonZeroUsize, time::Duration};
+
+use meticulous::ResultExt as _;
+use nervix_test_environment::SizingError;
+
+use super::scenario_schedule::ScenarioRunSlots;
+
+/// How long a measured run's scenarios wait for a run slot before the run asks the sizing owner
+/// again whether the machine has room for more: the period the human directing [Build Parallelism
+/// 05](https://app.clickup.com/t/86bd9jm8v) chose with growth itself, in its Decision 5. Each
+/// question starts the owner in a new process, which samples the CPUs for 25 ms.
+pub(crate) const RUN_SLOT_GROWTH_PERIOD: Duration = Duration::from_secs(10);
 
 /// The most scenarios one run starts at once, whatever its CPUs: the runner thread polls every
 /// scenario's steps, so more CPUs do not raise what it drives. 48 slots, three per CPU of the
@@ -86,6 +105,107 @@ impl fmt::Display for ScenarioSuite {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.step())
     }
+}
+
+/// The run slots a measured run holds and may still add while its scenarios wait for one: its
+/// suite's scenarios for every further CPU the sizing owner finds idle beside it, up to what the
+/// suite takes with every usable CPU.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RunSlotGrowth {
+    suite: ScenarioSuite,
+    slots: NonZeroUsize,
+    most: NonZeroUsize,
+}
+
+impl RunSlotGrowth {
+    /// Growth for a run of `suite` that started with `slots`, or none when it already holds what
+    /// the suite takes with all `usable_cpus`.
+    pub(crate) fn after_start(
+        suite: ScenarioSuite,
+        slots: NonZeroUsize,
+        usable_cpus: NonZeroUsize,
+    ) -> Option<Self> {
+        let most = suite.run_slots(usable_cpus);
+        if slots >= most {
+            return None;
+        }
+        Some(Self { suite, slots, most })
+    }
+
+    /// The run's slots once it adds `added_cpus` more CPUs, or none when they add no slot. The
+    /// sums saturate because the suite's most caps them anyway.
+    pub(crate) fn add_cpus(&mut self, added_cpus: usize) -> Option<NonZeroUsize> {
+        let added_cpus = NonZeroUsize::new(added_cpus)?;
+        let wanted = self.suite.slots_per_cpu().saturating_mul(added_cpus);
+        let slots = self.slots.saturating_add(wanted.get()).min(self.most);
+        if slots == self.slots {
+            return None;
+        }
+        self.slots = slots;
+        Some(slots)
+    }
+
+    /// The run slots the run holds now.
+    pub(crate) const fn slots(self) -> NonZeroUsize {
+        self.slots
+    }
+
+    /// The most run slots the run may hold: what its suite takes with every usable CPU.
+    pub(crate) const fn most(self) -> NonZeroUsize {
+        self.most
+    }
+
+    /// Whether the run holds what its suite takes with every usable CPU.
+    pub(crate) fn complete(self) -> bool {
+        self.slots >= self.most
+    }
+}
+
+/// One growth of a run's slots.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RunSlotsGrown {
+    /// The CPUs the sizing owner found idle beside the run.
+    pub(crate) added_cpus: usize,
+    /// The slots the run holds after the growth.
+    pub(crate) run_slots: NonZeroUsize,
+}
+
+/// Grows `pool` while its scenarios wait for a run slot. Each time they have waited for
+/// [`RUN_SLOT_GROWTH_PERIOD`], it asks `ask` how many more CPUs the machine has room for and adds
+/// their slots, reporting each growth to `grown`. It ends once the run holds what its suite takes
+/// with every usable CPU, or with the owner's error; the run that owns the pool ends it otherwise.
+pub(crate) async fn grow_while_scenarios_wait<Ask, Asked>(
+    mut growth: RunSlotGrowth,
+    pool: &ScenarioRunSlots,
+    mut ask: Ask,
+    mut grown: impl FnMut(RunSlotsGrown),
+) -> error_stack::Result<(), SizingError>
+where
+    Ask: FnMut() -> Asked,
+    Asked: Future<Output = error_stack::Result<usize, SizingError>>,
+{
+    let mut waiting = pool.run_slot_waiters();
+    while !growth.complete() {
+        nervix_primitives::task::consume_budget().await;
+        let waits = waiting.wait_for(|waits| *waits).await;
+        drop(waits.assured("the pool this growth borrows owns the sender"));
+        // Waiting is what triggers the question: the owner is asked only once scenarios have
+        // waited a whole period, and not at all when a slot freed up meanwhile.
+        nervix_primitives::time::sleep(RUN_SLOT_GROWTH_PERIOD).await;
+        if !*waiting.borrow_and_update() {
+            continue;
+        }
+        let added_cpus = ask().await?;
+        let Some(run_slots) = growth.add_cpus(added_cpus) else {
+            continue;
+        };
+        pool.grow_to(run_slots);
+        grown(RunSlotsGrown {
+            added_cpus,
+            run_slots,
+        });
+    }
+    Ok(())
 }
 
 /// Which suite a run belongs to, so it takes that suite's scenarios per CPU.
