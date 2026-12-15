@@ -805,9 +805,11 @@ own contract.
 
 ### A branch owns its runtime
 
-A branch owns everything for its key, including its relay parts, processor tasks, route and
-collect buffers, timers, state and metrics. Create and remove them with it. Relays, processors,
-ingestors, emitters and generators are templates that branches instantiate.
+A branch owns its parts: for its key, one part of each relay (with its materialized state),
+processor and generator in its subgraph. Each part owns its own state, buffers, timers and
+metrics. Create and remove them with the branch. Relays, processors and generators are templates
+that branches instantiate; ingestors, reingestors and emitters are the edges of the subgraph and
+are never instantiated per branch.
 
 - Each parametrizer partition is one scheduled unit with one owner node. It alone holds its
   registry, counts its limit and decides creation, draining, eviction and expiry for its own
