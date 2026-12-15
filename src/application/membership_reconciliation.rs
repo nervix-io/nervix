@@ -57,10 +57,19 @@ pub(super) fn spawn(
             .await
         {
             error!(error = %format_args!("{cause:#}"), "cluster membership stopped");
-            report_failure
-                .send(cause)
-                .discarded("the startup owner either observes this failure or has already stopped");
-            let _ = coordinator.request_stop();
+            // Bootstrap errors belong to the startup result. When a membership observation
+            // ends, the application can still report a storage failure or settle a snapshot.
+            if matches!(
+                cause.current_context(),
+                AppError::StartConsensus
+                    | AppError::SeedClusterIdentity
+                    | AppError::SeedClusterParameters
+            ) {
+                report_failure.send(cause).discarded(
+                    "the startup owner either observes this failure or has already stopped",
+                );
+                let _ = coordinator.request_stop();
+            }
         }
     });
     (task, failure)
