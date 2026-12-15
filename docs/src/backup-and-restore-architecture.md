@@ -364,6 +364,8 @@ backup.
 
 For a quiesced cut, the owner first asks each ingestor, reingestor and processor it executes to
 checkpoint its current branch lifecycle, including branches created since the periodic snapshot.
+An ingestor unit suspended by a partition count mismatch runs no entry point; its checkpoint is the
+lifecycle it kept when its readers stopped.
 Each deduplicator and window branch publishes on that request: a deduplicator its keyspace, a
 window its retained rows when they changed. The archive records a quiesced cut's window as a final
 copy, because the drained domain gave the window nothing to confirm after it; a live or stopped

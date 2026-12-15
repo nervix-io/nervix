@@ -1085,10 +1085,12 @@ panic = "unwind"
 debug = "line-tables-only"
 
 # Loom's coordinator has a fixed coroutine stack before it can start our larger model stacks.
-# Reduce instrumented allocation frames while retaining the dev profile's checks. Debug info is
-# off: with it, rustc needs more than the CI runner's 31.5 GB to build the nervix-server lib test,
-# and without it about 15.5 GB. A failure still keeps its Loom checkpoint for `test-loom-replay`;
-# set `CARGO_PROFILE_LOOM_DEBUG` for a local build that needs debug info.
+# Reduce instrumented allocation frames while retaining the dev profile's checks. No debug
+# information: with it, the instrumented server build's parallel code generation needs more than the
+# loom CI job's 32 GB runner holds at the compilers the sizing owner gives it (line tables alone
+# left 2 GiB spare, none leaves 6.5 GiB; the human's decision of 2026-12-15). Panic locations,
+# Loom's location trace and replay checkpoints do not depend on it. A replay that needs backtrace
+# lines or a debugger sets CARGO_PROFILE_LOOM_DEBUG to line-tables-only or full.
 [profile.loom]
 debug = 0
 debug-assertions = true
