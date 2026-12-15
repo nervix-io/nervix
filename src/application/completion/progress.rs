@@ -625,8 +625,12 @@ mod tests {
         ApplicationProgressReport,
     };
     use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName};
+    use nervix_primitives::sync::{CancellationToken, watch};
 
-    use super::{ApplicationProgressState, ReportedProgress};
+    use super::{
+        super::{exchanges::ExchangeEnd, model::ModelLeadership},
+        AnsweredReport, ApplicationProgressState, ProgressReporter, ReportRoute, ReportedProgress,
+    };
     use crate::application::test_fixtures::{TestService, build_test_service};
 
     fn identity(name: &str, incarnation: u64) -> ClusterNodeIdentity {
@@ -858,6 +862,182 @@ mod tests {
 
         drop(service);
         std::fs::remove_dir_all(&path).expect("the test database directory is removed");
+    }
+
+    /// One report a scripted leader was sent: the term it addressed and the record it carried.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Sent {
+        term: u64,
+        record: ApplicationProgress,
+    }
+
+    /// A route whose leader of each term answers as the test scripts it: term 1 does not lead it,
+    /// term 2 holds the report, term 3 refuses the reporter as another node, term 4 left the
+    /// cluster, and a later term finds this node's transport stopped.
+    struct ScriptedRoute {
+        leadership: ModelLeadership,
+        sent: watch::Sender<Vec<Sent>>,
+    }
+
+    impl ReportRoute for ScriptedRoute {
+        type Leadership = ModelLeadership;
+
+        fn leadership(&self) -> &ModelLeadership {
+            &self.leadership
+        }
+
+        async fn deliver(
+            &self,
+            tenure: &LeaderTenure,
+            records: &watch::Receiver<ApplicationProgress>,
+        ) -> Result<AnsweredReport, ExchangeEnd> {
+            let sent = records.borrow().clone();
+            self.sent.send_modify(|all| {
+                all.push(Sent {
+                    term: tenure.term(),
+                    record: sent.clone(),
+                });
+            });
+            let receipt = match tenure.term() {
+                1 => ApplicationProgressReceipt::NotLeader,
+                2 => ApplicationProgressReceipt::Accepted,
+                3 => ApplicationProgressReceipt::ForeignReporter,
+                4 => return Err(ExchangeEnd::MemberGone),
+                _ => return Err(ExchangeEnd::Stopped),
+            };
+            Ok(AnsweredReport { sent, receipt })
+        }
+    }
+
+    /// Lets the reporter run until it waits again, so a send it should not make would be made.
+    async fn settle() {
+        for _ in 0..200 {
+            nervix_primitives::task::yield_now().await;
+        }
+    }
+
+    /// Waits until the scripted leaders were sent `count` reports in all, and returns them.
+    async fn sent_reports(sent: &mut watch::Receiver<Vec<Sent>>, count: usize) -> Vec<Sent> {
+        let bound = Duration::from_secs(30);
+        nervix_primitives::time::timeout(bound, async {
+            loop {
+                let all = sent.borrow_and_update().clone();
+                if all.len() >= count {
+                    return all;
+                }
+                sent.changed()
+                    .await
+                    .assured("the test holds the scripted route's sender");
+            }
+        })
+        .await
+        .assured("the reporter sends within its test bound")
+    }
+
+    #[nervix_primitives::test]
+    async fn the_reporter_owes_each_record_until_a_leader_settles_it_and_never_repeats_a_settled_one()
+     {
+        let leader = identity("leader", 1);
+        let reporter = identity("reporter", 2);
+        let state = ApplicationProgressState::new(reporter.clone());
+        let tenure_of = |term: u64| LeaderTenure::new(leader.node_id().clone(), term);
+        let leadership = ModelLeadership::new(Some(tenure_of(1)));
+        let (sent, _) = watch::channel(Vec::new());
+        let mut sends = sent.subscribe();
+        let route = ScriptedRoute {
+            leadership: leadership.clone(),
+            sent,
+        };
+        let shutdown = CancellationToken::new();
+        let running = nervix_primitives::task::spawn(
+            ProgressReporter::new(state.clone(), route).run(shutdown.clone()),
+        );
+        let authoritative = reached(reporter.clone(), ApplicationProgressPhase::Authoritative, 5);
+        let mut prepared = authoritative.clone();
+        prepared.advance(ApplicationProgressPhase::RuntimePrepared, 5);
+        let mut ready = prepared.clone();
+        ready.advance(ApplicationProgressPhase::RuntimeReady, 5);
+
+        state.advance(ApplicationProgressPhase::Authoritative, 5);
+        let all = sent_reports(&mut sends, 1).await;
+        assert_eq!(
+            all,
+            vec![Sent {
+                term: 1,
+                record: authoritative.clone()
+            }]
+        );
+        state.advance(ApplicationProgressPhase::RuntimePrepared, 5);
+        settle().await;
+        assert_eq!(
+            sends.borrow().len(),
+            1,
+            "a node that does not lead the term is sent nothing more in it"
+        );
+
+        leadership.observe(Some(tenure_of(2)));
+        let all = sent_reports(&mut sends, 2).await;
+        assert_eq!(
+            all[1],
+            Sent {
+                term: 2,
+                record: prepared.clone()
+            },
+            "the next leader is owed the newest record"
+        );
+        settle().await;
+        assert_eq!(sends.borrow().len(), 2, "a held record is not sent again");
+        state.advance(ApplicationProgressPhase::RuntimeReady, 5);
+        let all = sent_reports(&mut sends, 3).await;
+        assert_eq!(
+            all[2],
+            Sent {
+                term: 2,
+                record: ready.clone()
+            }
+        );
+
+        leadership.observe(Some(tenure_of(3)));
+        let all = sent_reports(&mut sends, 4).await;
+        assert_eq!(
+            all[3],
+            Sent {
+                term: 3,
+                record: ready.clone()
+            }
+        );
+        settle().await;
+        assert_eq!(
+            sends.borrow().len(),
+            4,
+            "a record refused as another node's is not repeated"
+        );
+
+        leadership.observe(Some(tenure_of(4)));
+        let all = sent_reports(&mut sends, 5).await;
+        assert_eq!(
+            all[4],
+            Sent {
+                term: 4,
+                record: ready.clone()
+            }
+        );
+        settle().await;
+        assert_eq!(
+            sends.borrow().len(),
+            5,
+            "a record whose leader left is not repeated to it"
+        );
+        state.advance(ApplicationProgressPhase::DomainClockInstalled, 5);
+        let all = sent_reports(&mut sends, 6).await;
+        assert_eq!(all[5].term, 4, "a newer record is owed again");
+
+        leadership.observe(Some(tenure_of(5)));
+        nervix_primitives::time::timeout(Duration::from_secs(30), running)
+            .await
+            .assured("a stopped transport ends the reporter within its test bound")
+            .assured("the reporter ends without panicking");
+        assert!(!shutdown.is_cancelled());
     }
 }
 
