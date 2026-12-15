@@ -360,7 +360,9 @@ RELOCATE JUNCTION risk_scorer PARTITION 0
 ```
 
 The selector must name an existing unit of the requested kind; an invalid index is refused before
-execution. A corridor whose every endpoint pair is disconnected is rejected; a partially connected
+execution. An entity an inherited parametrizer divides has the units of the topology the
+parametrizer published last, as `SHOW CLUSTER STATUS` lists them, and none before its first
+publication. A corridor whose every endpoint pair is disconnected is rejected; a partially connected
 corridor is valid and the plan reports each pair's connectivity. The destination must be a Raft
 voter that is live and not cordoned.
 

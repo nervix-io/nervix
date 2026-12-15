@@ -331,10 +331,10 @@ which gossip keeps dialling at the addresses the startup lookup produced.
 [Where The Interconnect Resolves](./interconnect.md#where-the-interconnect-resolves) describes
 both. No path writes a resolved address into its configuration, a plan, a Model or persisted state,
 so a service can move to new addresses without an alteration.
-A captured backup-section opening has no deadline of its own once its cut has ended: it waits for
-the owner for as long as the owner lives, and asks again after the backup retry interval while the
-owner refuses it for request capacity. Pool connection lookups retain their five-second attempt
-budget; the opening and stream ownership are described in [Membership, Consensus, And Bulk Transfer](./interconnect.md#membership-consensus-and-bulk-transfer).
+After a backup cut, opening a section waits for connection and request capacity for as long as its
+owner remains live. Pool connection lookups retain their five-second attempt budget.
+[Membership, Consensus, And Bulk Transfer](./interconnect.md#membership-consensus-and-bulk-transfer)
+
 Consensus data setup shares one `--raft-append-idle-bound` deadline, five seconds by default,
 between an initial management-prefix check and replication-stream admission, including any
 connection lookup either needs. Caller-supplied

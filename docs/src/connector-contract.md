@@ -1311,7 +1311,8 @@ the listener's ingestor read nor makes the host reconnect. A listening ZeroMQ cl
 'true'`) requires `max_connections` the same way and a connecting one refuses it: its socket, in the
 ZeroMQ driver fork, counts a connection from its accept until it closes and closes one beyond the
 ceiling at once, so a PULL socket holds at most `max_connections` messages of `max_message_size`
-bytes and a PUSH socket at most `max_connections` handshakes. UDP admission separately drops and counts
+bytes and a PUSH socket at most `max_connections` handshakes, and after each handshake one PING
+command of at most 32 bytes while it skips the peer's heartbeats. UDP admission separately drops and counts
 a datagram above `max_message_size`, after receiving it into a fixed 65,535-byte scratch buffer. The
 shared stream intake queue holds at most the node's `syslog-intake-queue-capacity` frames and
 applies backpressure.

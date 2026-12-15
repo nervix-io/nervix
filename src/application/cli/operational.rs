@@ -49,8 +49,6 @@ pub struct OperationalArgs {
     pub control_plane_transaction_application_retry_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = DomainClockProgressRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_DOMAIN_CLOCK_PROGRESS_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.domain_clock_progress_retry_interval()).to_string(), DomainClockProgressRetryInterval::DERIVATION))]
     pub control_plane_domain_clock_progress_retry_interval: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, long = BackupRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_BACKUP_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.backup_retry_interval()).to_string(), BackupRetryInterval::DERIVATION))]
-    pub control_plane_backup_retry_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = RestoreAdmissionWait::NAME, env = "NERVIX_CONTROL_PLANE_RESTORE_ADMISSION_WAIT", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.restore_admission_wait()).to_string(), RestoreAdmissionWait::DERIVATION))]
     pub control_plane_restore_admission_wait: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = RestoreAdmissionRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_RESTORE_ADMISSION_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.restore_admission_retry_interval()).to_string(), RestoreAdmissionRetryInterval::DERIVATION))]
@@ -170,9 +168,6 @@ impl OperationalArgs {
                 domain_clock_progress_retry_interval: self
                     .control_plane_domain_clock_progress_retry_interval
                     .map(|value| value.0),
-                backup_retry_interval: self
-                    .control_plane_backup_retry_interval
-                    .map(|value| value.0),
                 restore_admission_wait: self
                     .control_plane_restore_admission_wait
                     .map(|value| value.0),
@@ -275,9 +270,6 @@ impl OperationalArgs {
                 settings
                     .control_plane
                     .domain_clock_progress_retry_interval(),
-            )),
-            control_plane_backup_retry_interval: Some(HumanDuration(
-                settings.control_plane.backup_retry_interval(),
             )),
             control_plane_restore_admission_wait: Some(HumanDuration(
                 settings.control_plane.restore_admission_wait(),
@@ -395,10 +387,6 @@ impl OperationalArgs {
         command_line.optional(
             DomainClockProgressRetryInterval::NAME,
             self.control_plane_domain_clock_progress_retry_interval,
-        );
-        command_line.optional(
-            BackupRetryInterval::NAME,
-            self.control_plane_backup_retry_interval,
         );
         command_line.optional(
             RestoreAdmissionWait::NAME,
