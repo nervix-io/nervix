@@ -3,19 +3,43 @@
 //! Layer: test harness, outside the product layer order.
 //!
 //! - **Owns.** Membership interruption, follower answer delays, append controls, proposal refusals,
-//!   held applications and observations from running nodes' consensus probes.
-//! - **Depends on.** The harness's shared probe registry and vocabulary node identities.
+//!   held applications and observations of running nodes' consensus and admission verdicts.
+//! - **Depends on.** The harness's shared probe registry, gossip observations and node identities.
 //! - **Must not know.** Plexus, graph placement, runtime state or Raft retry policy.
 
 use std::time::Duration;
 
 use meticulous::OptionExt as _;
 use nervix_consensus::{CommandWrite, LicensingWrite};
-use nervix_models::{ClusterNodeName, CommandExecutionReference};
+use nervix_models::{AdmissionVerdicts, ClusterNodeName, CommandExecutionReference};
 
 use super::FaultInjection;
+use crate::cluster::ClusterHandle;
 
 impl FaultInjection {
+    pub(crate) fn register_admission_gossip(&self, node: ClusterNodeName, cluster: &ClusterHandle) {
+        self.inner
+            .consensus_probes
+            .entry(node)
+            .or_default()
+            .admission_gossip = Some(cluster.observe_admission_gossip());
+    }
+
+    /// The verdicts that reached `observer` from `publisher` through the running gossip service.
+    pub async fn gossiped_admission_verdicts(
+        &self,
+        observer: &ClusterNodeName,
+        publisher: &ClusterNodeName,
+    ) -> Option<AdmissionVerdicts> {
+        let gossip = self
+            .inner
+            .consensus_probes
+            .get(observer)?
+            .admission_gossip
+            .clone()?;
+        gossip.from(publisher).await
+    }
+
     /// Arm `node`'s next licensing `write`, which may also be a future leader's, before leadership
     /// moves to it.
     pub async fn refuse_next_licensing_write_as_lapsed_lease(

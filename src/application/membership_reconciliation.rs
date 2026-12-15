@@ -28,9 +28,8 @@ use nervix_recovery::Discarded as _;
 use tracing::{error, warn};
 
 use super::{cluster_identity, error::AppError, shutdown::ShutdownCoordinator};
-#[cfg(feature = "testing")]
-use crate::ConfiguredFaultInjection;
 use crate::{
+    ConfiguredFaultInjection,
     cluster::{ClusterHandle, LiveNodeWatcher},
     metrics::{MaintenanceLoop, RuntimeMetrics},
 };
@@ -43,7 +42,6 @@ pub(super) struct MembershipReconciliation {
     pub allow_bootstrap: bool,
     pub parameter_seeds: ClusterParameterValues,
     pub metrics: RuntimeMetrics,
-    #[cfg(feature = "testing")]
     pub fault: ConfiguredFaultInjection,
 }
 
@@ -152,12 +150,7 @@ impl MembershipReconciliation {
                 .seed_cluster_parameters(self.parameter_seeds)
                 .await
         } else {
-            cluster_identity::seed(
-                &self.proposer,
-                #[cfg(feature = "testing")]
-                &self.fault,
-            )
-            .await
+            cluster_identity::seed(&self.proposer, &self.fault).await
         }
     }
 

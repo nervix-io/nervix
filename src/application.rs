@@ -1033,7 +1033,6 @@ impl Application {
                 allow_bootstrap,
                 parameter_seeds,
                 metrics: runtime.metrics(),
-                #[cfg(feature = "testing")]
                 fault: fault_injection.clone(),
             },
             shutdown_coordinator.clone(),
