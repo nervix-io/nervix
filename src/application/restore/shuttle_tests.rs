@@ -8,6 +8,8 @@
 //! - An upload a client abandons midway releases the staging quota it reserved exactly once, and
 //!   the archive a retry stages keeps its quota while a restore reads it, however its retention is
 //!   swept, and then releases it exactly once.
+//! - A restore that ended releases this node's archive while an attempt may still read it: the
+//!   read keeps the quota until it ends, and the quota is released exactly once.
 //!
 //! Consensus is modelled as one lock over the state a replicated command changes: applying a
 //! command is one step under that lock, as the state machine applies one entry at a time.
@@ -169,9 +171,9 @@ async fn execute(ledger: &StdArc<Mutex<Ledger>>, node: usize) -> Option<&'static
     }
 }
 
-/// Two retries of one restore and the leader's reconciliation race. Each retry waits for the
-/// reference's owner, as a restore stream does; reconciliation takes only an owner no retry
-/// holds.
+/// Two retries of one restore and the leader's resumption race. Each waits for the reference's
+/// owner: a retry as a restore stream does, and the resumption as the leader's maintenance does
+/// before it reads whether the execution still applies.
 fn concurrent_retries_join_one_execution() {
     let owners = StdArc::new(CommandExecutionOwners::default());
     let ledger = StdArc::new(Mutex::new(Ledger::default()));
@@ -190,8 +192,10 @@ fn concurrent_retries_join_one_execution() {
         let owners = owners.clone();
         let ledger = ledger.clone();
         thread::spawn(move || {
-            let _owner = owners.try_lock(reference())?;
-            block_on(execute(&ledger, 0))
+            block_on(async move {
+                let _owner = owners.lock(reference()).await;
+                execute(&ledger, 0).await
+            })
         })
     };
     for retry in retries {
@@ -199,9 +203,10 @@ fn concurrent_retries_join_one_execution() {
         assert_eq!(outcome, Some(RESTORED), "every retry reads the one outcome");
     }
     let reconciled = reconciliation.join().assured(MODEL_THREAD_JOINS);
-    assert!(
-        matches!(reconciled, None | Some(RESTORED)),
-        "reconciliation reads the one outcome when it ran: {reconciled:?}"
+    assert_eq!(
+        reconciled,
+        Some(RESTORED),
+        "the resumption reads the one outcome once it owns the reference"
     );
     let ledger = ledger.lock();
     ledger.assert_each_step_took_effect_once();
@@ -361,6 +366,67 @@ fn an_abandoned_upload_releases_its_quota_exactly_once() {
     );
 }
 
+/// A restore that ended, here or on another leader, releases this node's retained archive while
+/// an attempt of the same restore may still read it: the read keeps the archive's quota until it
+/// ends, and the quota is released exactly once.
+fn an_ended_restore_releases_its_archive_once_after_the_read() {
+    let quota = StdArc::new(Quota::default());
+    let archives = RestoreArchives::<StagedMemory, ()>::default();
+    block_on(async {
+        let staging = MemoryStaging::new(quota.clone());
+        let chunks =
+            CHUNKS.map(|chunk| Ok::<_, ()>(RestoreStreamPart::Chunk(Bytes::from_static(chunk))));
+        let outcome = stage_restore_archive(&staging, declared(), stream::iter(chunks)).await;
+        let StagingOutcome::Staged(staged) = outcome else {
+            panic!("the model stages the whole declared archive");
+        };
+        let verified = RetainedArchive {
+            file: Arc::new(staged),
+            contents: Some(()),
+        };
+        archives
+            .retain(reference(), owner(), declared(), retained_until(), verified)
+            .assured("no other user retains an archive under the model reference");
+    });
+    let reader = {
+        let quota = quota.clone();
+        let archives = archives.clone();
+        thread::spawn(move || {
+            // The release may have come first; then no attempt reads the archive any more.
+            let Some(reading) = archives.take(&reference(), &owner(), &declared()) else {
+                return;
+            };
+            thread::yield_now();
+            assert!(
+                !quota.released(reading.file.hold.id),
+                "an archive a restore reads keeps its quota after its retention is released"
+            );
+        })
+    };
+    let ended = {
+        let archives = archives.clone();
+        thread::spawn(move || archives.release(&reference()))
+    };
+    reader.join().assured(MODEL_THREAD_JOINS);
+    ended.join().assured(MODEL_THREAD_JOINS);
+
+    assert!(
+        archives.references().is_empty(),
+        "the ended restore's archive is no longer retained"
+    );
+    let released = quota.releases();
+    assert_eq!(
+        released.get(&0),
+        Some(&1),
+        "the archive's reservation is released exactly once: {released:?}"
+    );
+    assert_eq!(
+        released.len(),
+        1,
+        "only the archive was reserved: {released:?}"
+    );
+}
+
 #[test]
 fn shuttle_concurrent_restore_retries_join_one_execution() {
     check_interleavings(concurrent_retries_join_one_execution);
@@ -374,4 +440,9 @@ fn shuttle_a_resumed_restore_never_repeats_a_recorded_effect() {
 #[test]
 fn shuttle_an_abandoned_restore_upload_releases_its_quota_exactly_once() {
     check_interleavings(an_abandoned_upload_releases_its_quota_exactly_once);
+}
+
+#[test]
+fn shuttle_an_ended_restore_releases_its_archive_once_after_the_read() {
+    check_interleavings(an_ended_restore_releases_its_archive_once_after_the_read);
 }

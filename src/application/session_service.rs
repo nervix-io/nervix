@@ -37,7 +37,7 @@ use nervix_plexus::{
 };
 use nervix_primitives::{
     collections::DashMap,
-    sync::{Arc, CancellationToken, Mutex as AsyncMutex, StdArc, broadcast},
+    sync::{Arc, CancellationToken, Mutex as AsyncMutex, StdArc, broadcast, watch},
     time::uuid_v7,
 };
 use nervix_recovery::Discarded;
@@ -229,7 +229,7 @@ pub(in crate::application) struct SessionServiceInner {
     /// The draws every subscription on this node samples its rows with.
     pub(in crate::application) subscription_sampler: SubscriptionSampler,
     pub(in crate::application) interconnect: Transport,
-    pub(in crate::application) entity_drain_peers: super::entity_gate::EntityDrainPeers,
+    pub(in crate::application) drain_peers: super::entity_gate::DrainPeers,
     /// The exchanges this node keeps open with other nodes for its revision barriers, shared by
     /// every barrier of the node. Also held by the task that keeps them open.
     pub(in crate::application) completion_exchanges: super::completion::CompletionExchanges,
@@ -278,6 +278,9 @@ pub(in crate::application) struct SessionServiceInner {
     /// Node-local staged state sections awaiting the coordinator's bulk fetch.
     pub(in crate::application) captured_backup_sections:
         DashMap<CaptureSectionKey, CapturedSectionStage, RandomState>,
+    /// Changes after every staged section or upload, so archive retention re-arms its earliest
+    /// expiry and the coordinator runs it waits for.
+    pub(in crate::application) backup_stage_additions: watch::Sender<u64>,
     /// Quota-charged, partially received guest saves awaiting a verified restore install.
     pub(in crate::application) restored_state_uploads: DashMap<
         nervix_models::CoordinationIdentity,

@@ -222,14 +222,31 @@ impl SessionServiceImpl {
             Ok(transaction) => transaction,
             Err(result) => return *result,
         };
+        // The coordinator holds its transaction's executor from before the transaction is
+        // committing, so the leader's recovery of the committing transaction waits for this
+        // coordinator instead of executing the commit in its place.
+        let execution = self.transaction_executor(transaction_id).lock_owned().await;
         let committing = match self.admit_standalone_commit(&command, admitted).await {
             Ok(transaction) => transaction,
-            Err(result) => return *result,
+            Err(result) => {
+                self.release_unexecuted_commit(transaction_id, execution);
+                return *result;
+            }
         };
         let finished = if matches!(committing.state, TransactionState::Finished(_)) {
+            self.release_unexecuted_commit(transaction_id, execution);
             Ok(committing)
         } else {
-            Box::pin(self.execute_replicated_commit(transaction_id)).await
+            #[cfg(feature = "testing")]
+            self.inner
+                .runtime
+                .pause_standalone_transaction_if_armed(
+                    self.inner.consensus.local_node_id(),
+                    domain,
+                    crate::fault_injection::StandaloneTransactionBoundary::Admitted,
+                )
+                .await;
+            Box::pin(self.execute_replicated_commit_locked(transaction_id, execution)).await
         };
         let error = match finished {
             Ok(transaction) => {

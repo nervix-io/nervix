@@ -41,14 +41,15 @@ shape, and restoration uses the same validated Model-to-plan boundary as ordinar
 | Engines and infrastructure | Node staging | Quota-owned staged files for archives, captured sections and received uploads, and the node's staging quota. |
 | Engines and infrastructure | The runtime state store | Listing a domain's checkpoints in one database snapshot, streaming restored checkpoints into an invisible generation namespace, durably selecting a complete generation through one pointer, and bounded reclamation under the restore staging quota. |
 | Engines and infrastructure | Consensus | The restore execution record and its recorded steps, the commands that apply a step together with its record, the installation authority it admits, and the replicated installation gate. |
-| Engines and infrastructure | The interconnect | The typed drain-status, capture, inventory, section-fetch and state-installation operations, with their pools, subquotas, deadlines and coordination identity. |
+| Engines and infrastructure | The interconnect | The cut questions of the drain exchange, and the typed capture, inventory, section-fetch and state-installation operations, with their pools, subquotas, deadlines and coordination identity. |
 | Decisions | The restore planner | A pure plan from the archive description, the statement, the existing users and domains, and the steps already recorded: the user policy, the name checks, the resource versions a restore imports and the versions every model pins, the stopped domain state and the `RESUME` activation. |
 | Decisions | The transaction planner | Each restored domain's model run, planned against the domain as the restore will create it. |
 | Data plane | Owner capture | For the placements the node is the scheduled primary of: forcing branch publications and lifecycle checkpoints, the capture fence, sealing ingestor offsets and lifecycle durably, one database snapshot, and producing each section into node staging. |
 | Data plane | Branch restore | Installing every branch a restored lifecycle names, rebuilding windows from their retained rows, and binding restored state as a branch starts. |
 | Control plane | The backup coordinator on the leader | Executing an admitted `BACKUP`: each domain's cut and the nodes it must reach, owner capture, section transfer, assembly under the staging quota, retention under the execution reference, and the report. |
 | Control plane | The restore coordinator on the leader | Staging and verifying an archive, preparing and planning it, admitting the restore, applying its steps in order, and installing state. |
-| Control plane | Restore checkpoint maintenance on every node | The sweep that reclaims abandoned restore attempts and unreferenced checkpoint chunks, and the staging measurements it publishes. |
+| Control plane | Archive retention on every node | Releasing the backup and restore archives, captured sections and received uploads the node retains once nothing can take them any more, and the retained restore archive bytes it publishes. |
+| Control plane | Restore checkpoint maintenance on every node | The rounds that reclaim abandoned restore attempts, unreferenced checkpoint chunks and released copies, and the staging measurements its sweeps publish. |
 | Edges | Archive assembly and restore preparation | Rendering committed Models as canonical Plexus text and parsing it back, and parsing archived text into Models. Both name the language parser, which is an edge dependency. |
 | Edges | The session service | The `DownloadBackup` and `RestoreBackup` calls over gRPC and the console's WebSockets, and their typed replies. |
 | Edges | Clients | `nervix-cli backup`, `restore` and `DESCRIBE BACKUP`, the Rust client's command wait, download and resend, and the web console's Backups dialog. |
@@ -237,33 +238,46 @@ after the freeze ends. The leader's backup coordinator runs it in this order:
    is observed before polling that wait, independently of the timer driver's next tick.
    An alteration's pause keeps waiting for as long as the
    cluster's own revision budget allows.
-5. **Drain.** Every 50 milliseconds, the coordinator polls every live node and every node the
-   schedule assigns the domain's work to for the admitted work it still holds: admitting ingestors
-   and generators, outstanding ingestor acknowledgement roots, relays that admitted a batch while the
-   node read its view, relay and node buffers, and emitter buffers and publishes. That is the view
-   the shutdown drain uses. A poll installs no runtime state: the pause had every live node apply
-   the paused state before the first poll, and a node that had not yet stopped its intake would
-   report its ingestors still admitting. Each poll therefore costs one request to its node, never a
-   runtime installation that waits for every live node to prepare and ready its revision, so a
-   loaded cluster's rounds do not consume the cut's budget. A scheduled node that stops answering
-   keeps the round open until the deadline. A polled node that still holds admitted work starts a
-   force-flush generation to release it, unless one is already running; a node that holds none
-   starts none. Messages parked by `REQUIRED WAIT` are exempt, because their acknowledgements wait
-   for input the paused domain does not admit and the cut captures them as state. The rows a window
-   retains are not admitted work at all: the window confirmed each as it admitted it, and the cut
-   captures them as window state. Each force-flush generation re-evaluates the parked messages
-   against the state present, and a message whose dependency is still absent stays parked through
-   that read, so the re-evaluation adds no admitted work and cannot restart the round, however
-   slowly the state is read. Once every node reports no admitted work, the coordinator asks every
-   node to start a confirming force-flush generation and waits until every node reports it finished
-   with no admitted work. New work restarts the round. A domain that holds no admitted work
-   therefore re-evaluates its parked messages for the confirming generation alone, so a slow
-   dependency read holds the cut for that read, after any periodic re-evaluation already under way
-   when the confirmation arrives. A generation started for a node with nothing to release would be
-   superseded by the confirmation after its participant had taken it, and the participant would read
-   the dependency for both. The drain polls until the cut's own deadline. It never measures a budget
-   of its own before the pause and restarts it once every node has applied the pause, so a pause the
-   cluster applies slowly leaves the drain less time instead of lengthening the freeze.
+5. **Drain.** The coordinator asks every live node and every node the schedule assigns the domain's
+   work to, all at once, for each of three steps.
+   A node reads the admitted work it still holds: admitting ingestors and generators, outstanding
+   ingestor acknowledgement roots, relays that admitted a batch while the node read its view, relay
+   and node buffers, and emitter buffers and publishes. That is the view the shutdown drain uses.
+   The node registers with the owners of that work before it reads it, and reads again whenever one
+   of them announces that work left, so it answers within one read of the moment it reaches the
+   step, and a slow node delays only its own answer. A question installs no runtime state: the
+   pause had every live node apply the paused state before the first question, and a node that had
+   not yet stopped its intake would report its ingestors still admitting. A node answers only a
+   coordinator it sees leading, and holds the question until it does. A scheduled node that is not
+   live, or whose question ended without an answer, is asked again once it is live, so it keeps
+   the step open until the deadline.
+   - **Quiet.** A node announces the admitted work it holds each time it changes, until the
+     coordinator sees every node announce none and withdraws the questions. While it holds some,
+     it starts a force-flush generation to release it, unless one is already running, and another
+     only once work moved since its previous one; a node that holds none starts none. The question
+     stands rather than being answered, because work another node's flush sends a quiet node still
+     reaches it, and the node releases that work too.
+   - **Confirm.** Once every node answered that it is quiet, each starts a confirming force-flush
+     generation and answers once that generation finished on it.
+   - **Still quiet.** Once every node finished its confirming generation, each answers what it
+     holds, at once, or once a generation another operation started on it finished. The cut is
+     taken when every node holds no admitted work and runs no generation; otherwise the round
+     starts again with the quiet step.
+
+   Messages parked by `REQUIRED WAIT` are exempt, because their acknowledgements wait for input the
+   paused domain does not admit and the cut captures them as state. The rows a window retains are
+   not admitted work at all: the window confirmed each as it admitted it, and the cut captures them
+   as window state. Each force-flush generation re-evaluates the parked messages against the state
+   present, and a message whose dependency is still absent stays parked through that read, so the
+   re-evaluation adds no admitted work and cannot restart the round, however slowly the state is
+   read. A domain that holds no admitted work therefore re-evaluates its parked messages for the
+   confirming generation alone, so a slow dependency read holds the cut for that read, after any
+   periodic re-evaluation already under way when the confirmation arrives. A generation started for
+   a node with nothing to release would be superseded by the confirmation after its participant had
+   taken it, and the participant would read the dependency for both. Every step waits until the
+   cut's own deadline at the latest. The drain never measures a budget of its own before the pause
+   and restarts it once every node has applied the pause, so a pause the cluster applies slowly
+   leaves the drain less time instead of lengthening the freeze.
 6. **Capture.** Under the remaining budget, the coordinator checks its tenure, reads the domain's
    configuration at the applied revision, which becomes the revision and Raft log entry the archive
    records, and asks every scheduled state owner to capture at that revision, as described in
@@ -425,8 +439,8 @@ identities, keys and entries, and an interrupted conversion drops its private fi
 quota. A section that cannot be staged because the node's staging quota is full is refused rather
 than waited for. A staged section stays registered under the capture's coordination identity until
 the coordinator fetches it or, once its fetch of the domain's sections ends, releases it, or until
-the owner's sweep finds that the coordinator's run ended or that the full `COMMAND_RETRY_VALIDITY`
-has passed since staging.
+the owner's [archive retention](#archive-retention) releases it, as soon as the coordinator's run
+ends or at the instant the full `COMMAND_RETRY_VALIDITY` has passed since staging.
 
 Only the node the committed schedule names as a unit's primary captures its placements. An owner
 runs the capture steps above for the placements it is the primary of and for no others, so the
@@ -448,11 +462,11 @@ sending process:
 
 | Operation | Direction and form | Pool and subquota | Deadline | What the receiver checks |
 | --- | --- | --- | --- | --- |
-| Drain status | The coordinator to every live node and every node the schedule assigns the domain's work to, unary, polled every 50 ms; the coordinator answers itself in-process | Management, Liveness | What remains of the cut's budget, checked between polls; a request in flight waits for its node for as long as the node lives | The sender is the current leader. Without installing runtime state, which the pause already applied, the node starts a force-flush generation while it holds admitted work and none is running, starts a confirming force-flush generation, or only observes, and reports its admitted-work counters. |
+| Drain | The coordinator to every live node and every node the schedule assigns the domain's work to, all at once, one question per node and step, over the [drain exchange](interconnect.md#drain-exchange) that carries every question to a peer in one stream; the coordinator answers itself in-process | Management, Progress | The cut's deadline ends every question; a question waits for its node for as long as the node lives | The node takes the question once it sees the sender lead, and holds it until it does. Without installing runtime state, which the pause already applied, it announces its admitted work at the quiet step until the coordinator withdraws the question, starting force-flush generations to release what it holds, answers the confirm step once the confirming generation it starts finished, and the still-quiet step with what it holds then. |
 | Capture | The coordinator to every scheduled state owner, and for a live cut every other live node too, concurrently; the coordinator answers itself in-process | Management, Shared | What remains of the cut's budget | The sender is the current leader, the node has applied the cut revision, which it waits for with no bound of its own, its runtime plan is current and the sender is still the leader. |
 | Capture inventory | The coordinator to each node, unary | Management, Shared | What remains of the cut's budget | The sender is the current leader. The reply lists that capture's sections in path order within one management message of at most 68 KiB. |
 | Section fetch | The coordinator to the node that staged a section; a streamed response with its exact length | Bulk, Shared | None: the cut has ended, so the stream opens and is read for as long as the node and its connection live | The sender is the current leader and the capture's coordinator. The stage is removed as it is served, so a section is fetched once, in 1 MiB reads. |
-| Section release | The coordinator to each node whose inventory it read, unary, once its fetch of the domain's sections ends, whether or not the fetch completed; the coordinator releases its own stages in-process | Management, Shared | None: it waits for the node for as long as the node lives | The sender is the capture's coordinator. The node drops every section that coordination staged there for the domain; a failed release leaves them to the node's sweep. |
+| Section release | The coordinator to each node whose inventory it read, unary, once its fetch of the domain's sections ends, whether or not the fetch completed; the coordinator releases its own stages in-process | Management, Shared | None: it waits for the node for as long as the node lives | The sender is the capture's coordinator. The node drops every section that coordination staged there for the domain; a failed release leaves them to the node's archive retention. |
 
 The coordinator fetches a domain's sections after it resumed the domain, before it cuts the next
 one. A fetch takes the bulk pool's shared stream and admission rather than the Snapshot subquota
@@ -735,8 +749,13 @@ gives the new leader what it needs, and the Rust client does so when it is redir
 connection fails. A repeat with the same reference while the restore applies on that leader is
 answered at once, and one after it finished receives its recorded outcome and report. If no client
 sends the archive before the reference's retry validity ends, the leader ends the restore as failed
-after the steps it recorded. The staged archive is released when the outcome is recorded, or when
-its retry validity ends; a dry run releases it when it answers.
+after the steps it recorded, at the instant that validity ends. Every node that holds a copy of the
+archive releases it as soon as the restore no longer applies, wherever it ended: the leader that
+records the outcome releases its copy then, and another node, such as a former leader the client
+streamed the archive to, as soon as it applies the record that ended the restore. A copy whose
+restore still applies is released when the reference's retry validity ends. An attempt still
+reading the archive keeps its file until that read ends, and a dry run releases its archive when it
+answers. [Archive Retention](#archive-retention) describes how a node notices each of these.
 
 ## State Installation
 
@@ -837,12 +856,14 @@ remote copy through the state-installation operation, one checkpoint at a time:
 Each request uses the bulk pool's Snapshot subquota and waits for the node's answer for as long as
 the node lives, carries the authority, and is accepted only from the authority's leader once the
 node applied the authority's generation, which it waits for as long as it takes. A staged upload a
-coordinator abandons is released by the node's sweep once the coordinator's run ends, as membership
-and the interconnect decide, or once the full `COMMAND_RETRY_VALIDITY` has passed since it began. Guest saves stream from the archive file on the coordinator and from the sealed upload on a
-remote node; neither path assembles a save in a second full-size buffer or reserves a file-read
-chunk inside a reserved full checkpoint. Native lifecycle and Kafka offsets are converted entry by
-entry into quota-owned files whose ordered 64 KiB windows feed both local installation and remote
-transfer, so no checkpoint is held whole in memory on the way.
+coordinator abandons is released by the node's [archive retention](#archive-retention) as soon as
+the coordinator's run ends, as membership and the interconnect decide, or at the instant the full
+`COMMAND_RETRY_VALIDITY` has passed since it began. Guest saves stream from the archive file on the
+coordinator and from the sealed upload on a remote node; neither path assembles a save in a second
+full-size buffer or reserves a file-read chunk inside a reserved full checkpoint. Native lifecycle
+and Kafka offsets are converted entry by entry into quota-owned files whose ordered 64 KiB windows
+feed both local installation and remote transfer, so no checkpoint is held whole in memory on the
+way.
 
 ### Publication And The Gate
 
@@ -932,15 +953,57 @@ buffers, not the database's reads, caches, memtables, snapshot retention and com
 branch's materialization of its state at `START`, which keep their own owners; a database size
 query, for instance, can still read and cache a value maintenance only measures.
 
+## Archive Retention
+
+Every node runs archive retention, independently of leadership: a backup archive stays on the node
+that assembled it, and a restore archive on the node its client streamed it to, whoever leads. It
+releases what the node retains once nothing can take it any more:
+
+- a backup archive at the instant the retry validity of its execution reference ends, unless a
+  download collected it first;
+- a restore archive as soon as the restore's command execution no longer applies in the replicated
+  records, because it finished, expired or was reclaimed, wherever it ended, and otherwise at the
+  instant the retry validity of its execution reference ends;
+- a captured section or a received upload as soon as the run of the coordinator it was staged for
+  ends, as membership and the interconnect decide, and otherwise at the instant the full
+  `COMMAND_RETRY_VALIDITY` has passed since it was staged.
+
+Retention never polls. A pass runs when an owner retains an archive, a section or an upload, which
+moves the earliest instant it waits for, when a command execution changes, when a coordinator run
+that a staged section or upload waits for ends, and at the earliest instant something retained
+expires. Releasing a staged file returns its staging quota, but an attempt still reading the file
+keeps it, and its quota, until that read ends. Each pass publishes `nervix_restore_archive_bytes`,
+the staged bytes of the restore archives the node retains for a restore to read or resume.
+
 ## Restore Staging Maintenance
 
-Every node runs restore checkpoint maintenance, independently of leadership: once at startup, then
-again one second after each sweep ends, whether it succeeded, failed or was deferred. A sweep takes
-its 2 MiB only from room the bulk class has free when it begins, and otherwise is deferred: it
-reclaims and measures nothing, publishes no series, and the next sweep tries again. It never waits
-in the class's queue. A place there takes every byte the class releases until it is satisfied, so
-it would hold every other bulk charge on the node behind it, including the next charge of an
-operation that holds part of the room it waits for. Additional admission for a materialized
+Every node runs restore checkpoint maintenance, independently of leadership, in rounds. No round
+runs on a timer, so a node where nothing changes scans nothing. A round runs:
+
+- once at startup, as a whole sweep, for what the node's previous run left;
+- as a whole sweep when what committed restore retention reads changes: a domain's restore
+  installation, or whether the execution of a restore that is installing still applies;
+- as a whole sweep when this node's state store stages restored state or publishes a restore,
+  whatever the outcome, because what nothing retains any more can then lie anywhere in the
+  domain's restored namespaces;
+- as a targeted reclamation when the last hold on a checkpoint chunk set is released, as when a
+  receive, a prepared handoff or forced recovery, or a copy offered to another node ends. It removes
+  exactly those chunk sets, each only where it lies in its domain's active namespace, nothing holds
+  it again and no header selects it, rather than sweeping the store. A released chunk set in any
+  other restored namespace stays for the whole sweep that reclaims that namespace once nothing
+  retains it.
+
+Each round also reports as reclaimed the chunk sets a header switch removed when a newer checkpoint
+replaced them. A round that fails is reported, and the next of these inputs runs another; a whole
+sweep that is owed covers the released chunk sets too.
+
+A round takes its 2 MiB only from room the bulk class has free when it begins, and otherwise is
+skipped: it reclaims and measures nothing and publishes no series. It never waits in the class's
+queue. A place there takes every byte the class releases until it is satisfied, so it would hold
+every other bulk charge on the node behind it, including the next charge of an operation that holds
+part of the room it waits for. Nothing announces that room returned, so a skipped round keeps the
+work it was owed and runs again after `--control-plane-restore-staging-memory-retry-interval`, one
+second by default, a retry armed only while one is owed. Additional admission for a materialized
 snapshot's request envelope, staging operations, stored section reads and captured-group
 conversion therefore refuses without queueing while its input or reader remains charged.
 Refusal releases the operation's retained memory and preserves its typed admission cause;
@@ -948,7 +1011,7 @@ incomplete capture publishes no inventory, and a later backup can capture afresh
 returns. Consensus Bulk storage independently admits working sets through store-local turns,
 so a second storage working set leaves the rest of the class available for progress. Under sustained
 bulk contention, reclamation therefore waits for room instead of delaying the node's bulk work. A
-bulk class smaller than the working set refuses every sweep at once instead, counting the refusal
+bulk class smaller than the working set refuses every round at once instead, counting the refusal
 and logging it as a warning, because no free room could ever admit one.
 
 An admitted sweep borrows one applied consensus revision under the applied-state read guard, and
@@ -964,8 +1027,11 @@ release unreachable restored chunks without another restore. Its cursors seek pa
 selected headers, indices and receipts and past retained generations, and in the selected chunk
 namespace one header check lets a cursor skip a whole referenced set. Deletion runs in bounded
 batches and synchronizes what it removed, and a cancelled or interrupted sweep resumes from the keys
-that remain. Maintenance never releases a gate or changes a selected publication, and never removes
-a domain's initial namespace, which only a publication's cleanup removes.
+that remain. A targeted reclamation takes the installation barrier and reads one database snapshot,
+checks each released chunk set against the store's selected publication, its holds and its headers,
+and deletes and synchronizes the same way. Maintenance never releases a gate or changes a selected
+publication, and never removes a domain's initial namespace, which only a publication's cleanup
+removes.
 
 The restore staging quota, `--restore-staging-max-bytes`, by default the smaller of 128 GiB and the
 size of the volume that holds the node database, bounds the key and value bytes of every
@@ -977,10 +1043,10 @@ completely restores it with exactly the footprint it admitted; a
 staging attempt that fails after admission, one that replaces an earlier attempt, and a
 publication leave it forgotten, so the next admission or sweep measures again, as the first one
 after a start does. A sweep that deletes anything forgets it before deleting and measures again once
-it finished. Admission and an idle sweep therefore read no staged entry, however much another
-restore left unpublished on the node, and a restore staged beside a generation that is still
-retained costs what it stages itself. The measurement is taken, kept and changed only under the
-installation barrier.
+it finished. Admission and a sweep that deletes nothing therefore read no staged entry, however
+much another restore left unpublished on the node, and a restore staged beside a generation that is
+still retained costs what it stages itself. The measurement is taken, kept and changed only under
+the installation barrier.
 Lowering the limit refuses further staging until usage fits and reclaims nothing by itself. [Backup
 And Restore](./backup-and-restore.md#restore-checkpoint-storage-quota-and-metrics) lists the
 metrics a completed sweep publishes.
@@ -1200,22 +1266,25 @@ restore completed, with the execution reference and the domains; skipped state i
 on the leader. Maintenance failures are logged at `warn` on the node. There are no backup-specific
 metrics: transfers appear in the interconnect's bulk byte and subquota series, and conversions in
 the `bulk` and `restore_metadata` memory classes of `nervix_execution_memory_*`. Every completed
-maintenance sweep publishes the `nervix_restore_staging_*` series and the shared checkpoint
-keyspaces' disk allocation; until the first sweep completes they read zero.
+maintenance sweep publishes the `nervix_restore_staging_*` gauges, its count of sweeps and the
+shared checkpoint keyspaces' disk allocation; until the first sweep completes they read zero.
+`nervix_restore_staging_reclaimed_bytes_total` counts every byte maintenance reclaims: what
+completed sweeps removed, the released chunk sets a targeted reclamation removed and the chunk sets
+header switches removed. Every archive retention pass publishes `nervix_restore_archive_bytes`.
 
 ## Qualification Evidence
 
 | Guarantee | Evidence |
 | --- | --- |
 | Archive fidelity | Registered Bolero properties over complete archives, records and descriptors, streamed records against rkyv's encoding, Arrow groups, native lifecycle and Kafka conversion, the capture section mapping, and the restore installation and staging records, each with a malformed-input target; [Property Testing And Fuzzing](./property-testing-and-fuzzing.md) lists them. |
-| Cut and capture | `backup.feature` and `backup_wait.feature` on one and three nodes: configuration-only, stopped, live and quiesced cuts, parked `REQUIRED WAIT` work, including work whose every re-evaluation reads its state slowly, a drain whose every node holds its runtime installation, an unavailable emitter, alone and after a pause application held for most of the cut's budget, whose drain is refused at the cut's own deadline, a committing transaction's lease, also after a lapsed leader lease refused that commit's first publication, a leader change during a cut and between cuts, and a leader change while the leader holds a backup's outcome before recording it, after which the backup runs again under its reference, holds its delayed cuts again and returns the second domain's expiry again; `backup_owners.feature` on three nodes, where a quiesced and a stopped cut, with no replica and with one, refuse once their deduplicator's scheduled owner has stopped and the leader no longer reports it live, a quiesced cut refuses before it pauses once the deduplicator's owner, or a node that only runs the domain's work, has stopped, and a quiesced and a live cut refuse while no node can host the deduplicator; `backup_stored_branch_capture.feature`, `backup_metadata.feature` and `backup_guest_saves.feature` for stored and large state within the bulk budget. |
+| Cut and capture | `backup.feature` and `backup_wait.feature` on one and three nodes: configuration-only, stopped, live and quiesced cuts, a quiesced cut of an idle domain taken as soon as every node confirms it is quiet and one taken as soon as the publish its drain waited for completes, both under a one-minute `DOMAIN_DRAIN_POLL_INTERVAL`, parked `REQUIRED WAIT` work, including work whose every re-evaluation reads its state slowly, a drain whose every node holds its runtime installation, an unavailable emitter, alone and after a pause application held for most of the cut's budget, whose drain is refused at the cut's own deadline, a committing transaction's lease, also after a lapsed leader lease refused that commit's first publication, a leader change during a cut and between cuts, and a leader change while the leader holds a backup's outcome before recording it, after which the backup runs again under its reference, holds its delayed cuts again and returns the second domain's expiry again; `backup_owners.feature` on three nodes, where a quiesced and a stopped cut, with no replica and with one, refuse once their deduplicator's scheduled owner has stopped and the leader no longer reports it live, a quiesced cut refuses before it pauses once the deduplicator's owner, or a node that only runs the domain's work, has stopped, and a quiesced and a live cut refuse while no node can host the deduplicator; `backup_stored_branch_capture.feature`, `backup_metadata.feature` and `backup_guest_saves.feature` for stored and large state within the bulk budget. |
 | Capture fence | The Loom models `server.backup.cut-includes-publication` and `server.backup.cut-generation`, each qualified by weakenings that must fail, and the Shuttle checks of the fence, of forced deduplicator and window publication at the cut, and of materialized capture against eviction. |
 | Downloads and retention | `backup.feature` and `backup_delivery.feature`, and the Shuttle checks that a download stays bounded, a lost client releases its hold once, and concurrent downloads collect an archive once. |
-| Restore progress | `restore.feature` on one and three nodes: verification refusals, a failed step, an interrupted upload, joined retries and a leader change while applying; the Shuttle checks that a resumed restore never repeats a recorded effect, an abandoned upload releases its quota once, and concurrent retries join one execution. |
+| Restore progress | `restore.feature` on one and three nodes: verification refusals, a failed step, an interrupted upload, joined retries and a leader change while applying; the Shuttle checks that a resumed restore never repeats a recorded effect, an abandoned upload releases its quota once, concurrent retries join one execution, and a restore that ended releases its archive's quota once, after any read still in progress. |
 | Conversion memory | `backup_branch_state_room.feature` on one and three nodes: a keyspace that converts beside an operation waiting for the whole `restore_metadata` class, a keyspace and a window that convert within the bulk share each holds while the class has room for nothing else, and a keyspace the class could never hold beside its archive's description; the owner tests of `application::restore::memory_tests`, which also plan two restores that fill the class and read a section within its conversion's share; the registered keyspace property, which checks the room counted from an archive against what its conversion takes. |
 | Complete-set publication and the gate | `backup.feature`, `backup_generation.feature`, `backup_materialized.feature`, `backup_branch_state.feature` and `backup_branch_state_large.feature`: interrupted installation through a checkpoint staging failure, durable-publication failure, each including one whose coordinator loses leadership before recording it and whose recovery under the same execution reference fails again, restart and delayed coordinators; the consensus Shuttle checks that publication and handle clearing precede resume and fence delayed publishers. |
-| Staging quota and maintenance | `backup_staging.feature`, the state store's storage regressions, the kept-measurement property, and the consensus Shuttle check that reclamation holds its revision through queued installation. |
-| Interconnect operations | The Turmoil scenarios for a fenced section fetch across a partition, window sections above the bulk budget, a bounded inventory under a held link, and a restart during transfer, with their committed seeds; [Deterministic Interconnect Simulation](./interconnect-simulation.md) lists them. |
+| Staging quota and maintenance | `backup_staging.feature`, which also observes that the node a restore's archive was streamed to retains it while the restore applies and releases it once the restore ended after a leadership change, long before its retry validity ends, the state store's storage regressions, the kept-measurement property, the consensus Shuttle check that reclamation holds its revision through queued installation, and the Shuttle checks of the store's staging announcements: a chunk set released between a round's take and its wait ends the wait, and an owed sweep is taken once whichever round sees it. |
+| Interconnect operations | The Turmoil scenarios for a fenced section fetch across a partition, window sections above the bulk budget, a bounded inventory under a held link, a restart during transfer, and a whole node restarting between a cut's confirming flush and its last look, with their committed seeds; [Deterministic Interconnect Simulation](./interconnect-simulation.md) lists them. |
 | Snapshot receive admission | `snapshot_receive_admission.feature` on one and three nodes uses archived identities of two interleaved branches to fetch actual native checkpoints over authenticated interconnect streams. A receive that finds the probe holding the node's whole Bulk capacity waits for room instead of being refused, and answers nothing while the hold lasts; once the hold ends it transfers the complete original checkpoint. |
 | Tracked locks | The restore storage owner tests and the `@restore_installation` and `@backup_wait` scenarios in the Deloxide selections, with their `stress.` twins in the stress selections; [Data-Plane Concurrency](./data-plane-concurrency.md) records what the detector does and does not see. |
 | Real processes | The external chaos soak entries for backup under load, backup cycles, backup under owner crash, leader crash and partition, a rolling restart during a backup stream, and restore into a fresh cluster; and the [restore faults](./cluster-chaos.md#restore-faults) held in staging through a SIGKILL of the coordinating leader, an isolation of that leader from its peers and the client, a SIGKILL of a state owner, and a SIGKILL of a state owner while a restore whose coordinator and client were lost awaits its failure. Each restore completes under its execution reference or fails with `START` refused and a restore under another name completes; a completed restore equals its archive, a domain resumed after its coordinator's isolation consumes exactly from its archived offset, and staging returns to zero on every node through completed sweeps. The [staging volume](./cluster-chaos.md#restore-staging-volume) entry measures three concurrent restores of guest saves above the bulk budget. [External Cluster Chaos](./cluster-chaos.md) defines them. |

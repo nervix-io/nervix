@@ -443,7 +443,7 @@ fn test_session_service(
             client_producers,
             client_consumers,
             interconnect,
-            entity_drain_peers: Default::default(),
+            drain_peers: Default::default(),
             completion_exchanges: super::completion::CompletionExchanges::new(),
             domain_clock_attachments: super::domain_clock::DomainClockAttachments::new(
                 application_progress.identity(),
@@ -466,6 +466,7 @@ fn test_session_service(
             resource_replication_executions: DashMap::with_hasher(RandomState::new()),
             retained_backups: Default::default(),
             captured_backup_sections: Default::default(),
+            backup_stage_additions: nervix_primitives::sync::watch::channel(0).0,
             restored_state_uploads: Default::default(),
             restore_archives: Default::default(),
         }),

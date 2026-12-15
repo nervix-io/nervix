@@ -10,15 +10,15 @@
     nervix::context(outside, reason = "owns a testing-only command reconciliation hold")
 )]
 
-use ahash::HashSet;
 use nervix_models::{ClusterNodeName, CommandExecutionReference};
 use nervix_recovery::Discarded as _;
 
 use super::{CommandPausePoint, FaultInjection};
 
 impl FaultInjection {
-    /// Defers this execution without waiting inside the reconciliation loop. Other nodes and
-    /// executions remain free to reconcile; explicit release or scenario cleanup ends the hold.
+    /// Defers this execution's resumption without holding up the leader's maintenance: the
+    /// resumption waits for the release before it owns the execution. Other nodes and executions
+    /// remain free to resume; explicit release or scenario cleanup ends the hold.
     pub fn defer_command_reconciliation_on(
         &self,
         node: ClusterNodeName,
@@ -27,7 +27,7 @@ impl FaultInjection {
         self.arm_command_pause(CommandPausePoint::Reconciliation { node, reference });
     }
 
-    /// Lets the next reconciliation pass reconsider this exact execution.
+    /// Releases the resumption waiting for this exact execution.
     pub fn resume_command_reconciliation_on(
         &self,
         node: &ClusterNodeName,
@@ -65,29 +65,11 @@ impl FaultInjection {
         };
         pause.wait_until_released().await;
     }
-
-    /// Captures one pass's holds without retaining a map guard while execution proceeds.
-    pub(crate) fn deferred_command_reconciliations(
-        &self,
-        node: &ClusterNodeName,
-    ) -> HashSet<CommandExecutionReference> {
-        let mut deferred = HashSet::default();
-        for pause in &self.inner.command_pauses {
-            if let CommandPausePoint::Reconciliation {
-                node: selected_node,
-                reference,
-            } = pause.key()
-                && selected_node == node
-            {
-                deferred.insert(reference.clone());
-            }
-        }
-        deferred
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt as _;
     use meticulous::ResultExt as _;
     use nervix_models::{ClusterNodeName, CommandExecutionReference};
 
@@ -104,27 +86,22 @@ mod tests {
         let other_reference =
             CommandExecutionReference::parse("018bcfe5-6800-7000-8000-000000000002")
                 .assured("the other fixture execution reference is UUIDv7");
-        faults.defer_command_reconciliation_on(node.clone(), reference.clone());
-        let selected = faults.deferred_command_reconciliations(&node);
-        assert!(
+        let released = |node: &ClusterNodeName, reference: &CommandExecutionReference| {
             faults
-                .deferred_command_reconciliations(&other_node)
-                .is_empty()
-        );
-        assert!(!selected.contains(&other_reference));
-        assert_eq!(selected.len(), 1);
-        assert!(selected.contains(&reference));
+                .wait_for_command_reconciliation_release(node, reference)
+                .now_or_never()
+                .is_some()
+        };
+        faults.defer_command_reconciliation_on(node.clone(), reference.clone());
+        assert!(!released(&node, &reference));
+        assert!(released(&other_node, &reference));
+        assert!(released(&node, &other_reference));
         faults.resume_command_reconciliation_on(&node, &reference);
-        assert!(selected.contains(&reference));
-        assert!(faults.deferred_command_reconciliations(&node).is_empty());
+        assert!(released(&node, &reference));
 
         faults.defer_command_reconciliation_on(node.clone(), reference.clone());
-        assert!(
-            faults
-                .deferred_command_reconciliations(&node)
-                .contains(&reference)
-        );
+        assert!(!released(&node, &reference));
         faults.release_all_command_pauses();
-        assert!(faults.deferred_command_reconciliations(&node).is_empty());
+        assert!(released(&node, &reference));
     }
 }

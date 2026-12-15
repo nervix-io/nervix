@@ -784,3 +784,74 @@ async fn a_transport_stopping_while_an_envelope_waits_fails_it_as_its_next_send_
     );
     assert_eq!(connection.sends.get(), 1);
 }
+
+#[test]
+fn a_stream_opening_refused_until_later_is_opened_again_and_any_other_refusal_ends() {
+    let refused = |status: http::StatusCode| {
+        Report::new(TransportError::RemoteRejected {
+            status: status.as_u16(),
+            message: String::from("refused"),
+        })
+        .change_context(RequestError::Stream {
+            node: node_b(),
+            request: "drain",
+            reason: String::from("refused"),
+        })
+    };
+    assert_eq!(
+        RetryEnd::after(&refused(http::StatusCode::SERVICE_UNAVAILABLE)),
+        None
+    );
+    for status in [
+        http::StatusCode::BAD_REQUEST,
+        http::StatusCode::FORBIDDEN,
+        http::StatusCode::PAYLOAD_TOO_LARGE,
+        http::StatusCode::PRECONDITION_FAILED,
+    ] {
+        assert_eq!(
+            RetryEnd::after(&refused(status)),
+            Some(RetryEnd::Unavoidable),
+            "{status}"
+        );
+    }
+}
+
+/// A stream opening carries no typed failure, so its status alone tells whether a later opening
+/// may avoid the refusal: exactly the refusals a later send may avoid answer 503.
+#[test]
+fn only_a_refusal_a_later_send_may_avoid_answers_service_unavailable() {
+    let class = PoolClass::Management;
+    let failures = [
+        RemoteRequestFailure::HandlerNotRegistered,
+        RemoteRequestFailure::InvalidPayload(String::from("invalid")),
+        RemoteRequestFailure::ResponseEncode(String::from("unencodable")),
+        RemoteRequestFailure::WrongPoolClass {
+            expected: PoolClass::Commands,
+            actual: class,
+        },
+        RemoteRequestFailure::PayloadTooLarge {
+            actual: 2,
+            limit: 1,
+        },
+        RemoteRequestFailure::MemoryBudgetExceeded {
+            class,
+            requested: 2,
+            capacity: 1,
+        },
+        RemoteRequestFailure::MemoryBudgetClosed { class },
+        RemoteRequestFailure::ExecutionPoolClosed { class },
+        RemoteRequestFailure::CoordinationIdentityMismatch,
+        RemoteRequestFailure::PreconditionChanged,
+    ];
+    for failure in failures {
+        let refused = TransportError::RemoteRejected {
+            status: failure.status().as_u16(),
+            message: failure.to_string(),
+        };
+        assert_eq!(
+            refused.refused_until_later(),
+            failure.later_send_may_avoid(),
+            "{failure:?}"
+        );
+    }
+}
