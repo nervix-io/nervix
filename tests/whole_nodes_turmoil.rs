@@ -90,6 +90,21 @@ fn whole_nodes_run_the_graph_through_client_sessions() {
 }
 
 #[test]
+fn whole_nodes_end_a_pending_backup_section_when_its_owner_leaves() {
+    Scenario {
+        name: "backup section owner leaves during opening",
+        fault_plan: "hold a remote section opening after the cut, then crash the section's owner \
+                     while the serving leader and a voter stay live",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::BackupOwnerDeparture)
+    });
+}
+
+#[test]
 fn whole_nodes_replay_partition_restart_and_leader_loss_during_relocation() {
     Scenario {
         name: "whole nodes recover during a move",
@@ -276,6 +291,7 @@ enum Check {
     ResourceJoin,
     ForwardedConsumers,
     Placement,
+    BackupOwnerDeparture,
     Barrier(BarrierFault),
 }
 
@@ -438,6 +454,7 @@ impl Fixture {
             | Check::ClockWrite
             | Check::Resources
             | Check::ResourceJoin
+            | Check::BackupOwnerDeparture
             | Check::Placement
             | Check::Barrier(_) => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
@@ -616,7 +633,7 @@ async fn exercise(
             )
             .await;
         }
-        Check::Start | Check::Disrupt | Check::Drain(_) => {}
+        Check::Start | Check::Disrupt | Check::Drain(_) | Check::BackupOwnerDeparture => {}
     }
     let initial_leader = host_name(&leader)?;
     command(&first, &format!("CORDON NODE {initial_leader};")).await?;
@@ -658,10 +675,77 @@ async fn exercise(
         }
         _ => {}
     }
+    if check == Check::BackupOwnerDeparture {
+        assert_ne!(owner, leader, "the section must come from another node");
+        return backup_owner_departure(
+            first,
+            faults,
+            pauses,
+            owner,
+            resource_dir.with_file_name("backup.nvxb"),
+            trace,
+        )
+        .await;
+    }
     check_session_response_date(NODES[0]).await?;
     trace.record(
         "observer",
         "the session listener dated its response in simulated time",
+    );
+    Ok(())
+}
+
+async fn backup_owner_departure(
+    client: Client,
+    faults: mpsc::Sender<FaultRequest>,
+    pauses: ConfiguredFaultInjection,
+    owner: ClusterNodeName,
+    destination: PathBuf,
+    trace: SemanticTrace,
+) -> io::Result<()> {
+    use nervix_server::BackupCutBoundary;
+
+    let backup_domain = domain();
+    pauses.pause_backup_cut_on(backup_domain.clone(), BackupCutBoundary::SectionOpening);
+    let statement = format!(
+        "BACKUP DOMAIN {backup_domain} TO '{}' TIMEOUT 1m;",
+        destination.display()
+    );
+    let backup = AbortOnDropHandle::new(spawn(async move { client.execute(statement).await }));
+    timeout(
+        READY,
+        pauses.wait_for_backup_cut_pause(&backup_domain, BackupCutBoundary::SectionOpening),
+    )
+    .await
+    .map_err(|_| io::Error::other("the owner was never asked to serve its staged section"))?;
+    trace.record(
+        "observer",
+        "the remote section owner is holding the backup opening",
+    );
+    request(&faults, Fault::Crash(host_name(&owner)?)).await?;
+    let outcome = timeout(Duration::from_secs(30), backup)
+        .await
+        .map_err(|_| io::Error::other("the backup kept waiting after its section owner left"))?
+        .map_err(io::Error::other)?
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    assert!(
+        !outcome.succeeded(),
+        "the backup lost the owner of a required section"
+    );
+    assert!(
+        outcome
+            .message
+            .contains("captured state section could not be read or staged"),
+        "{}",
+        outcome.message
+    );
+    assert!(
+        !destination.exists(),
+        "a refused backup does not publish a partial archive"
+    );
+    trace.record(
+        "observer",
+        "the owner left and the backup answered without an archive",
     );
     Ok(())
 }

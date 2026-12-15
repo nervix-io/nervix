@@ -945,6 +945,12 @@ run must still identify the actual packaged bytes and the provider libraries fro
 identified by its digest. Mounted replacements for image files fall outside the reviewed
 deployment. See [Detected node properties](node-settings.md#detected-properties).
 
+The official engine also carries its own HTTPS client, a static libcurl with mbedTLS, for its
+telemetry uploader. Every server keeps that telemetry off before it starts any thread ([ONNX
+Runtime Telemetry](node-settings.md#onnx-runtime-telemetry)), so the uploader never starts and its
+cryptography stays unreachable. Retain that evidence from the exercised image: no connection to the
+engine's collector and none of the telemetry state the engine writes under the cache directory.
+
 For storage, follow the installed provider through key wrapping, authentication tags, key
 derivation and restart. Review any newly reachable seal or open path through node recovery,
 ciphertext backup and restore, and any external key service. Check IV generation and uniqueness
