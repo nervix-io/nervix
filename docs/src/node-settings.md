@@ -680,8 +680,12 @@ not copy them.
 The node detects its properties once, in the [startup preflight](#the-startup-preflight), after
 every check that can refuse it: the CPU model, the GPUs and the ONNX Runtime each in their own
 probe, side by side, each a plain blocking call that holds no CPU permit, because a probe uses
-little CPU and may never return. `--node-property-detection-timeout` (`NERVIX_NODE_PROPERTY_DETECTION_TIMEOUT`,
-a node capability, `30s` by default) bounds how long the preflight waits for them. A probe that
+little CPU and may never return. The three probes are admitted together and handed each to a
+thread of its own before any of them begins: a probe stuck inside the dynamic loader holds the
+loader's locks, which starting a thread waits for, so a probe that began while another still
+waited for its thread could keep the preflight from ever reaching its refusal.
+`--node-property-detection-timeout` (`NERVIX_NODE_PROPERTY_DETECTION_TIMEOUT`, a node capability,
+`30s` by default) bounds how long the preflight waits for them. A probe that
 fails, such as one whose library is not installed, records its property as `undetected` with the
 reason, and the node starts. A probe that has not answered by the timeout refuses the start: a probe
 that never returns is stuck in the operating system, typically opening a library on storage that
