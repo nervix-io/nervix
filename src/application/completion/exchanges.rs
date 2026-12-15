@@ -432,8 +432,8 @@ impl OpenExchanges {
         for task in tasks {
             nervix_primitives::task::consume_budget().await;
             task.await.discarded(
-                "an exchange ended by its owner answers nothing the owner still reads, whether \
-                 it stopped at its abort or had already returned",
+                "an exchange ended by its owner answers nothing the owner still reads, whether it \
+                 stopped at its abort or had already returned",
             );
         }
     }
