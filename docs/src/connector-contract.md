@@ -2693,7 +2693,7 @@ in one of these ways:
 | --- | --- |
 | `KAFKA TOPIC`, `PULSAR TOPIC` | Ends at once, while it waits for a batch's first record or between the records of an `ACK PARALLEL` batch, with every record it gathered. |
 | `MQTT TOPIC` | Returns the publishes already gathered. Cancellation or batch timeout withdraws the request for the next publish, and if the driver has already read its reply, the next read takes that reply first. |
-| `RABBITMQ QUEUE` | Ends at once while waiting for the first delivery or between deliveries of a parallel batch, returning every gathered delivery. A transport failure found after gathering is retained and reported on the next read, after the gathered deliveries reach the host. |
+| `RABBITMQ QUEUE` | Ends at once while waiting for the first delivery or between deliveries of a parallel batch, returning every gathered delivery. A transport failure, or a delivery Lapin refused for a body above the client's `max_message_size`, found after gathering is retained and handed over on the next read, after the gathered deliveries reach the host. |
 | `NATS STREAM` | Ends at once while waiting for the first delivery or between deliveries of a parallel batch, returning every gathered delivery. Its pull request stays outstanding, so a delivery that reaches the instance's inbox afterwards waits there for the next read, which sends no new pull request until that one has brought what it asked for or ended. A transport failure found after gathering is retained and reported on the next read. |
 | `NATS SUBJECT`, `REDIS PUBSUB`, `ZEROMQ PULL`, `WEBSOCKETS CONNECTION`, `SYSLOG LISTENER` | Reads one message at a time and takes nothing until that read returns, so it ends at once while it waits. |
 | `SQS QUEUE` | Sends no further `ReceiveMessage`. SQS hides the messages it returns from other receives until their visibility timeout ends, so the ingestor waits for the receive already in flight and returns its messages with every message the `ACK PARALLEL` batch had already gathered. The receive asks for a long poll of at most one second. If SQS does not answer within 10 seconds of cancellation, or within the receive's `timeout_ms` after its long poll when that ends sooner, the read ends with a typed failure and a message SQS was returning stays invisible until its visibility timeout. A failure found after gathering, such as a failed receive or a message without a receipt handle, is reported on the next read, after the gathered messages reach the host. |
@@ -2825,6 +2825,18 @@ its client's `max_packet_size`, after acknowledging it when required; a `REDIS P
 it for a message above its client's `max_message_size`, which the driver reads past without holding
 it, since Redis announces every length. A stream ingestor that cannot
 identify the next frame closes that connection instead and counts nothing.
+
+An ingestor whose broker keeps an oversized delivery until a client settles it settles that
+delivery for good, then returns `IngestorBatch::OversizedRejection` with a typed error that names
+the delivery, its size and the limit. The host counts it in
+`nervix_ingestor_oversized_payloads_total` and reports the error as a `LIMIT` failure that names no
+row, before it reads again. A `NATS STREAM` ingestor sends `+TERM` for it. A `RABBITMQ QUEUE`
+ingestor's Lapin refuses a delivery whose content header announces a body above the client's
+`max_message_size` and drops each body frame as it arrives, so it holds at most one frame of that
+body. The ingestor then rejects the delivery without requeue in an acknowledged mode, so the broker
+drops it or routes it to the queue's dead-letter exchange, and settles nothing under `NO ACK`,
+where the broker removed it when it sent it. A refusal that ends a parallel batch reaches the host
+on the next read, after the deliveries gathered before it.
 
 ### MQTT session retirement
 
@@ -3113,7 +3125,9 @@ request and no later ACK or NACK traffic. With no broker prefetch to bound it, t
 its Lapin delivery queue through the driver's `with_max_buffered_deliveries`, set from the client's
 `no_ack_buffer_messages`: once the queue holds that many deliveries, Lapin parses and reads nothing
 more from the connection, so TCP holds the broker back, until the ingestor took half of them. The
-acknowledged modes leave the queue to their prefetch. Closing the
+acknowledged modes leave the queue to their prefetch. In every mode the connector bounds the body of
+each delivery through the driver's `with_max_delivery_size`, set from the client's required
+`max_message_size`; see [Oversized payloads](#oversized-payloads). Closing the
 connection drops any auto-acknowledged deliveries it still held, and
 there is no transport position to recover. The gathered batch itself is bounded by the host's
 request: one delivery under `NO ACK` or `ACK SEQUENTIAL`, and at most the parallel maximum otherwise.

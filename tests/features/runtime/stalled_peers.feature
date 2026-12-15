@@ -150,7 +150,7 @@ Feature: Stalled peers
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
         'addr' = 'amqps://{{rabbitmq_peer}}/%2f',
         'connect_timeout_ms' = '1000'
-      };
+      } INGESTOR { 'max_message_size' = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_in
         FROM rabbit_main QUEUE 'stalled_{{test_id}}' INSTANCES 1
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
@@ -223,7 +223,7 @@ Feature: Stalled peers
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
         'addr' = 'amqp://{{rabbitmq_peer}}/%2f',
         'connect_timeout_ms' = '1000'
-      };
+      } INGESTOR { 'max_message_size' = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_in
         FROM rabbit_main QUEUE 'stalled_{{test_id}}' INSTANCES 1
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
