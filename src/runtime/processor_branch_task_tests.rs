@@ -446,17 +446,9 @@ mod accepted_work_shuttle {
     }
 }
 
-#[nervix_primitives::test]
-async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
-    let runtime = Runtime::default();
-    let domain = domain("default");
-    install_unpaced_test_domain(&runtime, &domain);
-    publish_state_identity(
-        &runtime,
-        &domain,
-        ModelKind::Deduplicator,
-        named::<ModelName>("dedup_users"),
-    );
+/// The schema of the records the unparametrized deduplicator `dedup_users` reads from `orders`,
+/// and the template of that deduplicator, which writes what it forwards to `projected_orders`.
+fn dedup_users_fixture() -> (Arc<CompiledSchema>, Arc<BranchTemplate>) {
     let schema = Arc::new(compile_schema(&CreateSchema {
         labels: Default::default(),
         name: named("notification"),
@@ -523,6 +515,21 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
         wasm_state_reset: None,
         partition_transition: None,
     });
+    (schema, template)
+}
+
+#[nervix_primitives::test]
+async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    publish_state_identity(
+        &runtime,
+        &domain,
+        ModelKind::Deduplicator,
+        named::<ModelName>("dedup_users"),
+    );
+    let (schema, template) = dedup_users_fixture();
     let mut instances = ProcessorBranches::new();
     let domain_clock = runtime
         .bind_domain_clock(&domain)
@@ -606,6 +613,99 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
     )
     .await;
     assert!(instances.states().is_empty());
+}
+
+/// An unparametrized processor's one branch is all of its work, and its replicas copy that
+/// branch's state before they hold any lifecycle. A forced recovery continues only the branches a
+/// surviving lifecycle names, so the processor offers its lifecycle, naming the branch under the
+/// lifetime it began, as the branch appears rather than on its next lifecycle snapshot.
+#[nervix_primitives::test]
+async fn an_unparametrized_processor_offers_its_lifecycle_as_its_branch_appears() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    publish_state_identity(
+        &runtime,
+        &domain,
+        ModelKind::Deduplicator,
+        named::<ModelName>("dedup_users"),
+    );
+    let (schema, template) = dedup_users_fixture();
+    let lifecycle = branch_lru_placement(&runtime, &domain, &template)
+        .expect("the published identity places the processor's branch lifecycle");
+    let offered_lifecycle = || {
+        runtime
+            .restorable_branch_lru_snapshot(&lifecycle)
+            .expect("a runtime without a state store reads no storage")
+    };
+    assert!(
+        offered_lifecycle().is_none(),
+        "the processor holds no lifecycle before its work begins"
+    );
+    let mut instances = ProcessorBranches::new();
+    let domain_clock = runtime
+        .bind_domain_clock(&domain)
+        .expect("the fixture installs a running unpaced clock");
+    let first_record = RelayRecordBatch::from_messages(
+        schema,
+        vec![RelayMessage {
+            key: None,
+            record: test_runtime_row([("user_id".to_string(), RuntimeValue::I64(42))]),
+            acks: AckSet::empty(),
+        }],
+    )
+    .expect("the unparametrized batch should build");
+
+    dispatch_processor_node_input(
+        ProcessorNodeDispatchContext {
+            runtime_handle: &runtime,
+            domain: &domain,
+            template: &template,
+            domain_clock: &domain_clock,
+        },
+        &mut instances,
+        named("orders"),
+        first_record,
+        NodeQuiesceWorkGuard::begin(runtime.node_quiesce_counters(
+            &domain,
+            NodeRef::new(ModelKind::Deduplicator, named::<ModelName>("dedup_users")),
+        )),
+    )
+    .await;
+
+    let incarnation = instances
+        .incarnation_of(&None)
+        .expect("the first record began the unparametrized branch");
+    let offered =
+        offered_lifecycle().expect("the processor offered its lifecycle as its branch appeared");
+    assert_eq!(
+        offered.lsm(),
+        instances.version(),
+        "the offered lifecycle is the revision that began the branch"
+    );
+    let lifetimes = offered.branches().expect("the offered lifecycle decodes");
+    assert_eq!(
+        lifetimes.len(),
+        1,
+        "the lifecycle names the processor's one branch"
+    );
+    let lifetime = lifetimes
+        .first()
+        .expect("the lifecycle names exactly one branch, as asserted above");
+    assert!(lifetime.key.is_none(), "the branch is unparametrized work");
+    assert_eq!(
+        lifetime.incarnation, incarnation,
+        "a recovery resumes the branch under the lifetime it began"
+    );
+
+    shutdown_all_processor_branches(
+        &runtime,
+        &domain,
+        &named::<ModelName>("dedup_users"),
+        None,
+        &mut instances,
+    )
+    .await;
 }
 
 #[nervix_primitives::test]
