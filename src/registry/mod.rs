@@ -45,6 +45,7 @@ mod partition_topology;
 mod placement;
 mod processor_plan;
 mod rate_limit_plan;
+mod record_flow;
 mod reingestor_plan;
 mod relocation;
 mod resource_plan;
