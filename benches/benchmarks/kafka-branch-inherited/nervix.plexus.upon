@@ -1,0 +1,30 @@
+BEGIN;
+CREATE SCHEMA benchmark_record (id STRING, value STRING, source_partition I32);
+CREATE SCHEMA benchmark_lane (lane I32);
+CREATE WIRE JSON SCHEMA benchmark_wire MODE STRICT (id string, value string, source_partition integer);
+CREATE WIRE JSON CODEC benchmark_codec
+  FROM WIRE SCHEMA benchmark_wire TO SCHEMA benchmark_record;
+CREATE KAFKA CLIENT kafka_input CONFIG {
+  'bootstrap.servers' = '{{ kafka_bootstrap_servers }}'
+};
+CREATE KAFKA CLIENT kafka_output CONFIG {
+  'bootstrap.servers' = '{{ kafka_bootstrap_servers }}',
+  'enable.idempotence' = 'true',
+  'acks' = 'all'
+};
+CREATE PARAMETRIZER benchmark_lanes SCHEMA benchmark_lane
+  TTL 1h PARTITIONS 3 INHERITED MAX BRANCHES 1024 EVICT LRU;
+CREATE RELAY benchmark_records SCHEMA benchmark_record PARAMETRIZED BY benchmark_lanes;
+CREATE KAFKA TOPIC INGESTOR kafka_in FROM kafka_input TOPIC '{{ input_topic }}'
+  OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+  MODE NO ACK ON QUIESCE SUSPEND DECODE USING benchmark_codec
+  TO benchmark_records INHERIT ALL
+  PARAMETRIZED BY benchmark_lanes SET lane = message.source_partition
+  FLUSH EACH {{ parameters.ingestor_flush_each }} MAX BATCH SIZE {{ parameters.ingestor_max_batch_size }};
+CREATE KAFKA TOPIC EMITTER kafka_out FROM benchmark_records INSTANCES 3
+  TO kafka_output TOPIC '{{ output_topic }}'
+    MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
+    ENCODE USING benchmark_codec PARTITION FROM BRANCH
+  INHERIT ALL
+  FLUSH EACH {{ parameters.emitter_flush_each }} MAX BATCH SIZE {{ parameters.emitter_max_batch_size }};
+COMMIT;

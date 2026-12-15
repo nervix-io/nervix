@@ -625,6 +625,10 @@ fn resolves_relative_paths_against_the_repository_root() {
 fn passes_each_load_shape_to_the_load_driver() {
     let cases = [
         (LoadShape::UniformPassthrough, vec!["uniform-passthrough"]),
+        (
+            LoadShape::PartitionedPassthrough,
+            vec!["partitioned-passthrough"],
+        ),
         (LoadShape::UniformUppercase, vec!["uniform-uppercase"]),
         (LoadShape::UniformFilterMap, vec!["uniform-filter-map"]),
         (

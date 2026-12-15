@@ -127,6 +127,9 @@ pub enum LoadShape {
     /// Distinct record IDs, one unchanged output message per input message.
     UniformPassthrough,
 
+    /// One unchanged output per input, with the native Kafka partition in the payload.
+    PartitionedPassthrough,
+
     /// Distinct record IDs, one uppercase output message per input message.
     UniformUppercase,
 
@@ -169,6 +172,7 @@ pub struct NervixImplementation {
     pub template: PathBuf,
     pub nodes: u8,
     pub after_start: Option<PathBuf>,
+    pub require_consumer_group_membership: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,6 +196,8 @@ enum SerializedImplementation {
         nodes: u8,
         #[serde(default)]
         after_start: Option<PathBuf>,
+        #[serde(default = "default_nervix_consumer_group_membership")]
+        require_consumer_group_membership: bool,
     },
     Container {
         image: String,
@@ -215,10 +221,12 @@ impl<'de> Deserialize<'de> for Implementation {
                 template,
                 nodes,
                 after_start,
+                require_consumer_group_membership,
             } => Self::Nervix(NervixImplementation {
                 template,
                 nodes,
                 after_start,
+                require_consumer_group_membership,
             }),
             SerializedImplementation::Container {
                 image,
@@ -245,6 +253,10 @@ impl<'de> Deserialize<'de> for Implementation {
 
 const fn default_nervix_nodes() -> u8 {
     1
+}
+
+const fn default_nervix_consumer_group_membership() -> bool {
+    true
 }
 
 impl<'de> Deserialize<'de> for LoadDuration {
@@ -387,7 +399,10 @@ impl LoadShape {
     #[must_use]
     pub fn messages_per_cycle(&self) -> u64 {
         match self {
-            Self::UniformPassthrough | Self::UniformUppercase | Self::UniformFanout { .. } => 1,
+            Self::UniformPassthrough
+            | Self::PartitionedPassthrough
+            | Self::UniformUppercase
+            | Self::UniformFanout { .. } => 1,
             Self::UniformFilterMap => 2,
             Self::KeyedWindowed {
                 keys_per_cycle,
@@ -403,7 +418,10 @@ impl LoadShape {
     #[must_use]
     pub fn output_records_per_cycle(&self) -> u64 {
         match self {
-            Self::UniformPassthrough | Self::UniformUppercase | Self::UniformFilterMap => 1,
+            Self::UniformPassthrough
+            | Self::PartitionedPassthrough
+            | Self::UniformUppercase
+            | Self::UniformFilterMap => 1,
             Self::UniformFanout { outputs_per_input } => *outputs_per_input,
             Self::KeyedWindowed { retained_keys, .. } => *retained_keys,
         }
@@ -618,6 +636,7 @@ mod tests {
                         template: "graph.plexus.upon".into(),
                         nodes: 1,
                         after_start: None,
+                        require_consumer_group_membership: true,
                     }),
                 ),
                 ("vector".to_string(), Implementation::Container(container())),
@@ -823,6 +842,7 @@ mod tests {
                 template: "graph.plexus.upon".into(),
                 nodes: 4,
                 after_start: None,
+                require_consumer_group_membership: true,
             }),
         );
         assert_eq!(

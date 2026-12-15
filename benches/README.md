@@ -509,6 +509,8 @@ template = "nervix.plexus.upon"
 # Optional: start up to three Nervix nodes and run placement commands after START.
 nodes = 2
 after_start = "after-start.plexus.upon"
+# Defaults to true. Set false for a graph that manages its own Kafka offsets.
+require_consumer_group_membership = false
 
 [implementations.competitor]
 kind = "container"
@@ -551,6 +553,28 @@ The `hot-path-ingest`, `hot-path-relay-fanout`, `hot-path-remote-delivery`, and
 remote-delivery Nervix graph starts two nodes and pins its ingestors and destination relay on
 opposite nodes. Run the Nervix cases with 1, 4, and 16 partitions to reproduce the contentionless
 data-plane matrix.
+
+### Kafka branch partitions
+
+`kafka-branch-hashed` and `kafka-branch-inherited` run the same pass-through load. Both use three
+Nervix branch partitions and 12 Kafka partitions by default. The hashed graph assigns each key by
+its fingerprint. The inherited graph groups Kafka partitions by their native partition numbers.
+Both graphs use the Kafka source partition as the branch key. The load driver includes that number
+in the record so the graph can construct the key, and verifies it against the input assignment on
+every output. Both graphs use Nervix-managed offsets, so warm-up verifies that records reach the
+output topic without waiting for a Kafka consumer-group assignment.
+
+| Workload | Implementation | Placement |
+| --- | --- | --- |
+| `kafka-branch-hashed` | `nervix` | One server |
+| `kafka-branch-hashed` | `three-nodes` | Three servers, with the scheduler placing the readers and relay partitions |
+| `kafka-branch-inherited` | `nervix` | One server |
+| `kafka-branch-inherited` | `three-nodes-local` | One reader, relay partition and emitter on each server, with each relay and its emitter together |
+| `kafka-branch-inherited` | `three-nodes-remote` | The same readers and relays, with the emitter owners rotated so each record crosses one server-to-server link |
+
+Use identical load settings when comparing runs. The three-server inherited variants record the
+installed placement in `after-start.txt` before the load starts. The benchmark verifies the same
+input and output records in every variant.
 
 ## Results
 

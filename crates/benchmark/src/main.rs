@@ -990,13 +990,15 @@ async fn execute_run(
             &host_bootstrap,
             &mut subject,
             match implementation {
-                Implementation::Nervix(_) => resolved.partitions,
+                Implementation::Nervix(nervix) if nervix.require_consumer_group_membership => {
+                    resolved.partitions
+                }
                 Implementation::Container(container)
                     if container.require_consumer_group_membership =>
                 {
                     resolved.partitions
                 }
-                Implementation::Container(_) => 0,
+                Implementation::Nervix(_) | Implementation::Container(_) => 0,
             },
         )
         .await
@@ -2396,6 +2398,7 @@ fn utf8_path(path: &Path) -> error_stack::Result<&str, BenchmarkCliError> {
 fn shape_arguments(shape: &LoadShape) -> Vec<String> {
     match shape {
         LoadShape::UniformPassthrough => vec!["uniform-passthrough".to_string()],
+        LoadShape::PartitionedPassthrough => vec!["partitioned-passthrough".to_string()],
         LoadShape::UniformUppercase => vec!["uniform-uppercase".to_string()],
         LoadShape::UniformFilterMap => vec!["uniform-filter-map".to_string()],
         LoadShape::UniformFanout { outputs_per_input } => vec![
