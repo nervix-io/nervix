@@ -284,7 +284,6 @@ const SETTING_NAMES: &[&str] = &[
     "session-queue-memory-bytes",
     "session-subscription-rows-per-frame",
     "session-notice-capacity",
-    "session-leadership-check-interval",
     "session-snapshot-interval",
     "client-link-heartbeat-interval",
     "client-link-producer-open-timeout",

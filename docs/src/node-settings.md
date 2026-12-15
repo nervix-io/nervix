@@ -475,7 +475,7 @@ cluster's accepted Models nor an existing operation's deadline.
 | Session nesting / vector entries | 64 / 262,144 |
 | Per-session outbound queue memory | 128 MiB |
 | Session notice backlog / rows per subscription frame | 256 / 256 |
-| Session leadership check / selected-domain snapshot | 250ms / 500ms |
+| Selected-domain snapshot | 500ms |
 | Authentication attempts per second after failure | 10 |
 | Client-link heartbeat / producer open / consumer open | 2s / 20s / 20s |
 | Producer answer / consumer answer / consumer writer queues | 64 / 64 / 64 |

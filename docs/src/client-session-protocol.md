@@ -366,9 +366,12 @@ startup; rotation requires a restart. Console HTTPS configuration is independent
 TLS configuration.
 
 The console session is served only by the leader. A console session on any other node is ended at
-once with a `SessionEnding` whose reason is a `LeaderRedirect` naming the leader, and the console
-reconnects to the leader's advertised console endpoint. A console session also ends this way when
-its node stops leading, which the node checks every 250 milliseconds.
+once with a `SessionEnding` whose reason is a `LeaderRedirect` naming the leader, or naming none
+while that node knows no leader, and the console reconnects to the leader's advertised console
+endpoint. A console session also ends this way as soon as its node observes that another node
+leads. While the node serving a console session knows no leader, during an election, the session
+stays open and is told nothing, so the election ends it with one redirect, straight to the node
+that won, or leaves it open when its node leads again.
 
 The console listener serves three WebSockets, each carrying one kind of call with exactly the
 frames its gRPC method carries:
@@ -1238,8 +1241,9 @@ owns their units and retry counting.
 ### What A Session Is Told
 
 After its limits announcement, every session receives `LeadershipObserved` and then
-`DomainsObserved`, and each again whenever it changes. The serving node checks leadership at its
-session leadership-check capability, 250 milliseconds by default. Leadership is one of
+`DomainsObserved`, and each again whenever it changes. The serving node observes leadership once
+for all its sessions and tells each of them as soon as it observes a change: consensus announces a
+new leader, or gossip announces the endpoints the leader advertises. Leadership is one of
 three states: the serving node leads, a remote node leads, with whichever of its endpoints discovery
 has established, or no leader is known. Selecting a domain with `SelectDomainRequest` opts the
 session into that domain's observations as well: a `ClusterObserved` summary and a
@@ -1309,8 +1313,11 @@ client reconnects to the leader and repeats the request. Because persistent comm
 transactions only ever run on the leader, a follower holds no execution state a client could lose.
 
 The console session is the exception: the web console is served only by the leader. A console
-session on any other node, and a console session whose node stops leading, is ended with a
-`SessionEnding` that names the leader, and the console reconnects to the leader's console endpoint.
+session on any other node, and a console session whose node observes that another node leads, is
+ended with a `SessionEnding` that names the leader, and the console reconnects to the leader's
+console endpoint. A console session whose node knows no leader during an election stays open until
+the node knows the election's outcome, and meanwhile a request of it that needs the leader is
+answered with `LeaderRedirect` as on any node that does not lead.
 
 ### Deadlines And Cancellation
 
@@ -2551,8 +2558,9 @@ with origin `Recovered`; if it was not, the repetition admits it for the first t
 **Leadership change.** A gRPC session on the former leader receives `LeadershipObserved` naming the
 new leader, or no leader during an election, and its next leader operation is redirected. A command
 that leadership moved under returns `OutcomeUnknown` with cause `LeadershipLost`, and repeating it
-on the new leader recovers its outcome. A console session on the former leader ends with a
-`SessionEnding` that names the new leader, and the console reconnects there.
+on the new leader recovers its outcome. A console session on the former leader stays open through
+the election, then ends with a `SessionEnding` that names the new leader, and the console
+reconnects there.
 
 **Full restart.** When every node stops and restarts from its own storage, the cluster reopens its
 committed state, including every retained execution record, transaction, and upload record.
