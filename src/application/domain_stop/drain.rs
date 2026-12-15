@@ -144,6 +144,11 @@ impl SessionServiceImpl {
             domain: domain.clone(),
             action,
         };
+        #[cfg(feature = "testing")]
+        self.inner
+            .runtime
+            .fault_injection()
+            .record_stop_question(domain);
         let answer = if node == self.inner.consensus.local_node_id() {
             self.handle_stop_drain_request(node, request).await
         } else {
@@ -498,6 +503,12 @@ pub(super) async fn collect_stop_report(
                 domain: domain.clone(),
                 start_version,
             };
+            #[cfg(feature = "testing")]
+            service
+                .inner
+                .runtime
+                .fault_injection()
+                .record_stop_question(&domain);
             let answer = if &node == service.inner.consensus.local_node_id() {
                 service.handle_stop_report_request(&node, request).await
             } else {
