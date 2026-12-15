@@ -58,7 +58,7 @@ use crate::{
         EncodedMessage, FrameReader, OutboundByteStreamRequest, PeerProcessFence, RawDuplexRequest,
         StreamLease,
     },
-    observation::{ConnectionDirection, RequestOutcome, TransportObservations},
+    observation::{ConnectionDirection, RequestAnswer, RequestOutcome, TransportObservations},
     settings::within,
 };
 
@@ -415,6 +415,10 @@ pub trait InterconnectRequest: RkyvMessage {
     /// Asks the receiving connection to hold a capacity refusal open until it has a free slot.
     const CAPACITY_NOTICE: bool = false;
 
+    /// When the receiving node answers: at once, or once what it would answer changes. A request
+    /// whose answer may be held counts apart from the latency of the requests answered at once.
+    const ANSWER: RequestAnswer = RequestAnswer::Immediate;
+
     /// Coordination requests name their issuer so the transport can bind the identity to the
     /// authenticated connection before application code sees the request.
     fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
@@ -593,6 +597,7 @@ impl InterconnectRequest for ApplicationRevisionRequest {
     const NAME: &'static str = "application_revision";
     const CLASS: PoolClass = PoolClass::Management;
     const SUBQUOTA: RequestSubquota = RequestSubquota::Progress;
+    const ANSWER: RequestAnswer = RequestAnswer::Held;
 }
 
 /// One process incarnation's application progress, reported to the Raft leader it observes.
@@ -659,6 +664,7 @@ impl InterconnectRequest for ApplicationCompletionPeersRequest {
     const NAME: &'static str = "application_completion_peers";
     const CLASS: PoolClass = PoolClass::Management;
     const SUBQUOTA: RequestSubquota = RequestSubquota::Progress;
+    const ANSWER: RequestAnswer = RequestAnswer::Held;
 }
 
 /// Where one process incarnation's HTTPS listener stands against a requested runtime revision.
@@ -1149,10 +1155,11 @@ impl RequestState {
         &self,
         subquota: RequestSubquota,
         outcome: RequestOutcome,
+        answer: RequestAnswer,
         elapsed: Duration,
     ) {
         self.observations
-            .request_completed(subquota, outcome, elapsed);
+            .request_completed(subquota, outcome, answer, elapsed);
     }
 
     /// Requests admitted and not yet resolved, by direction and reserved subquota.
@@ -2322,9 +2329,12 @@ impl Transport {
             Ok(_) => RequestOutcome::Answered,
             Err(_) => RequestOutcome::Failed,
         };
-        self.inner
-            .requests()
-            .record_request(M::SUBQUOTA, outcome, submitted_at.elapsed());
+        self.inner.requests().record_request(
+            M::SUBQUOTA,
+            outcome,
+            M::ANSWER,
+            submitted_at.elapsed(),
+        );
         result
     }
 }

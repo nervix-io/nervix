@@ -3289,7 +3289,9 @@ the node that held it stops waiting on it. While nothing changes, a waiting barr
 and an open exchange has no deadline of its own: it lives as long as its peer and the connection,
 as [Liveness And Deadlines](#liveness-and-deadlines) requires.
 
-An open exchange holds one of its connection's eight progress slots for as long as a barrier waits.
+An open exchange holds one of its connection's eight progress slots for as long as a barrier waits,
+and counts in `nervix_interconnect_held_requests_total` rather than among the progress requests
+whose round trip is latency.
 Whatever the number of its waiting barriers, a node holds at most one view exchange and one record
 exchange on each peer connection, and at most one report on the connection to the leader, so at
 least five progress slots of every connection stay with `domain_clock_attach`,
@@ -3318,7 +3320,8 @@ followers' view exchanges, and released replies answer the held record exchanges
 
 Three qualifications cover the exchanges themselves. While a relay creation through a follower
 waits on a peer whose reports and replies are held, the follower completes at most two progress
-requests in three seconds, counted by `nervix_interconnect_requests_total`, and the creation
+requests in three seconds, counted by `nervix_interconnect_requests_total` and
+`nervix_interconnect_held_requests_total`, and the creation
 completes once the peer's reports reach the leader. With the Raft heartbeat and
 `control-plane-runtime-state-retry-interval` both set to a minute on every node, the same creation
 is confirmed within three seconds of the release, so neither setting paces a barrier. When the link

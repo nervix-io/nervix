@@ -253,6 +253,17 @@ impl RequestOutcome {
     }
 }
 
+/// When the node a typed request is sent to answers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestAnswer {
+    /// The node answers as soon as it has handled the request, so the request's round trip is its
+    /// latency.
+    Immediate,
+    /// The node may hold the request until what it would answer changes, so the request's round
+    /// trip includes that hold and is no latency.
+    Held,
+}
+
 /// The transport's cumulative event counters.
 #[derive(Debug, Default)]
 pub(crate) struct TransportObservations {
@@ -261,6 +272,8 @@ pub(crate) struct TransportObservations {
     stream_resets: ClassReasonCounters<{ StreamResetReason::COUNT }>,
     requests: [[AtomicU64; RequestSubquota::COUNT]; RequestOutcome::COUNT],
     request_nanos: [AtomicU64; RequestSubquota::COUNT],
+    held_requests: [[AtomicU64; RequestSubquota::COUNT]; RequestOutcome::COUNT],
+    held_request_nanos: [AtomicU64; RequestSubquota::COUNT],
     relay_outcomes: [AtomicU64; RelayAdmissionOutcome::COUNT],
     relay_admission_wait_nanos: AtomicU64,
     relay_grant_refusals: [[AtomicU64; RelayGrantRefusal::COUNT]; ConnectionDirection::COUNT],
@@ -297,15 +310,21 @@ impl TransportObservations {
     }
 
     /// Count one finished typed request and the round trip it took. The liveness subquota is the
-    /// application health probe, so its share of these two series is peer health latency.
+    /// application health probe, so its share of the immediate series is peer health latency. A
+    /// request whose answer may be held counts apart, since its round trip includes the hold.
     pub(crate) fn request_completed(
         &self,
         subquota: RequestSubquota,
         outcome: RequestOutcome,
+        answer: RequestAnswer,
         elapsed: Duration,
     ) {
-        self.requests[outcome.index()][subquota.index()].fetch_add(1, Ordering::AcqRel);
-        self.request_nanos[subquota.index()].fetch_add(nanos(elapsed), Ordering::AcqRel);
+        let (requests, nanoseconds) = match answer {
+            RequestAnswer::Immediate => (&self.requests, &self.request_nanos),
+            RequestAnswer::Held => (&self.held_requests, &self.held_request_nanos),
+        };
+        requests[outcome.index()][subquota.index()].fetch_add(1, Ordering::AcqRel);
+        nanoseconds[subquota.index()].fetch_add(nanos(elapsed), Ordering::AcqRel);
     }
 
     pub(crate) fn relay_resolved(&self, outcome: RelayAdmissionOutcome, waited: Duration) {
@@ -349,6 +368,14 @@ impl TransportObservations {
             request_time: std::array::from_fn(|subquota| {
                 Duration::from_nanos(self.request_nanos[subquota].load(Ordering::Acquire))
             }),
+            held_requests: std::array::from_fn(|outcome| {
+                std::array::from_fn(|subquota| {
+                    self.held_requests[outcome][subquota].load(Ordering::Acquire)
+                })
+            }),
+            held_request_time: std::array::from_fn(|subquota| {
+                Duration::from_nanos(self.held_request_nanos[subquota].load(Ordering::Acquire))
+            }),
             relay_outcomes: std::array::from_fn(|outcome| {
                 self.relay_outcomes[outcome].load(Ordering::Acquire)
             }),
@@ -383,9 +410,16 @@ pub struct TransportCounters {
     pub connections_established: [u64; PoolClass::COUNT],
     pub connection_failures: [[u64; ConnectionFailureReason::COUNT]; PoolClass::COUNT],
     pub stream_resets: [[u64; StreamResetReason::COUNT]; PoolClass::COUNT],
+    /// Typed requests answered at once that completed, by outcome and reserved subquota.
     pub requests: [[u64; RequestSubquota::COUNT]; RequestOutcome::COUNT],
-    /// Time typed requests spent between submission and their result, by reserved subquota.
+    /// Time typed requests answered at once spent between submission and their result, by reserved
+    /// subquota.
     pub request_time: [Duration; RequestSubquota::COUNT],
+    /// Typed requests whose answer may be held that completed, by outcome and reserved subquota.
+    pub held_requests: [[u64; RequestSubquota::COUNT]; RequestOutcome::COUNT],
+    /// Time typed requests whose answer may be held spent between submission and their result, the
+    /// hold included, by reserved subquota.
+    pub held_request_time: [Duration; RequestSubquota::COUNT],
     pub relay_outcomes: [u64; RelayAdmissionOutcome::COUNT],
     /// Time relay attempts spent between an accepted reservation and their resolution.
     pub relay_admission_wait: Duration,
@@ -423,4 +457,76 @@ fn nanos(elapsed: Duration) -> u64 {
         "a node would have to run for 584 years for one observed interval to overflow nanosecond \
          counting",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use strum::EnumCount as _;
+
+    use super::{RequestAnswer, RequestOutcome, TransportObservations};
+    use crate::{InterconnectRequest, RequestSubquota};
+
+    #[test]
+    fn a_request_whose_answer_may_be_held_counts_apart_from_the_latency_of_requests_answered_at_once()
+     {
+        let observations = TransportObservations::default();
+        observations.request_completed(
+            RequestSubquota::Progress,
+            RequestOutcome::Answered,
+            RequestAnswer::Immediate,
+            Duration::from_millis(2),
+        );
+        observations.request_completed(
+            RequestSubquota::Progress,
+            RequestOutcome::Answered,
+            RequestAnswer::Held,
+            Duration::from_secs(30),
+        );
+        observations.request_completed(
+            RequestSubquota::Progress,
+            RequestOutcome::Failed,
+            RequestAnswer::Held,
+            Duration::from_secs(5),
+        );
+        let counters = observations.counters();
+        let progress = RequestSubquota::Progress.index();
+        let answered = RequestOutcome::Answered.index();
+        let failed = RequestOutcome::Failed.index();
+        assert_eq!(counters.requests[answered][progress], 1);
+        assert_eq!(counters.requests[failed][progress], 0);
+        assert_eq!(
+            counters.request_time[progress],
+            Duration::from_millis(2),
+            "a held answer's wait never enters the latency of the requests answered at once"
+        );
+        assert_eq!(counters.held_requests[answered][progress], 1);
+        assert_eq!(counters.held_requests[failed][progress], 1);
+        assert_eq!(
+            counters.held_request_time[progress],
+            Duration::from_secs(35)
+        );
+        for outcome in [answered, failed] {
+            for subquota in 0..RequestSubquota::COUNT {
+                if subquota == progress {
+                    continue;
+                }
+                assert_eq!(counters.requests[outcome][subquota], 0);
+                assert_eq!(counters.held_requests[outcome][subquota], 0);
+            }
+        }
+        assert_eq!(
+            <crate::ApplicationRevisionRequest as InterconnectRequest>::ANSWER,
+            RequestAnswer::Held
+        );
+        assert_eq!(
+            <crate::ApplicationCompletionPeersRequest as InterconnectRequest>::ANSWER,
+            RequestAnswer::Held
+        );
+        assert_eq!(
+            <crate::ApplicationProgressReport as InterconnectRequest>::ANSWER,
+            RequestAnswer::Immediate
+        );
+    }
 }

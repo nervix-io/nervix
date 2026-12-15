@@ -323,14 +323,29 @@ const SERIES: &[SeriesSpec] = &[
     },
     SeriesSpec {
         name: "nervix_interconnect_requests_total",
-        help: "Typed interconnect requests this node completed, by reserved subquota.",
+        help: "Typed interconnect requests answered at once that this node completed, by reserved \
+               subquota.",
         kind: SeriesKind::Counter,
         labels: OPERATION_OUTCOME,
     },
     SeriesSpec {
         name: "nervix_interconnect_request_seconds_total",
-        help: "Round-trip time of typed interconnect requests. The liveness subquota is the peer \
-               health probe.",
+        help: "Round-trip time of typed interconnect requests answered at once. The liveness \
+               subquota is the peer health probe.",
+        kind: SeriesKind::Counter,
+        labels: OPERATION,
+    },
+    SeriesSpec {
+        name: "nervix_interconnect_held_requests_total",
+        help: "Typed interconnect requests this node completed whose answer the answering node \
+               may hold until it changes, by reserved subquota.",
+        kind: SeriesKind::Counter,
+        labels: OPERATION_OUTCOME,
+    },
+    SeriesSpec {
+        name: "nervix_interconnect_held_request_seconds_total",
+        help: "Time typed interconnect requests whose answer may be held waited for it, the hold \
+               included.",
         kind: SeriesKind::Counter,
         labels: OPERATION,
     },
@@ -809,6 +824,26 @@ fn transport_families(families: &mut Families, transport: &TransportSnapshot) {
         request_time.sample(&[("operation", operation.as_ref())], elapsed.as_secs_f64());
     }
 
+    let mut held_requests = families.open("nervix_interconnect_held_requests_total");
+    for outcome in RequestOutcome::iter() {
+        for operation in RequestSubquota::iter() {
+            let count = counters.held_requests[outcome.index()][operation.index()];
+            held_requests.sample(
+                &[
+                    ("operation", operation.as_ref()),
+                    ("outcome", outcome.as_ref()),
+                ],
+                count.approx_into(),
+            );
+        }
+    }
+
+    let mut held_time = families.open("nervix_interconnect_held_request_seconds_total");
+    for operation in RequestSubquota::iter() {
+        let elapsed = counters.held_request_time[operation.index()];
+        held_time.sample(&[("operation", operation.as_ref())], elapsed.as_secs_f64());
+    }
+
     let mut grant_refusals = families.open("nervix_interconnect_relay_grant_refusals_total");
     for direction in ConnectionDirection::iter() {
         for refusal in RelayGrantRefusal::iter() {
@@ -1154,6 +1189,8 @@ mod tests {
                 stream_resets: [[0; StreamResetReason::COUNT]; PoolClass::COUNT],
                 requests: [[0; RequestSubquota::COUNT]; RequestOutcome::COUNT],
                 request_time: [Duration::ZERO; RequestSubquota::COUNT],
+                held_requests: [[0; RequestSubquota::COUNT]; RequestOutcome::COUNT],
+                held_request_time: [Duration::ZERO; RequestSubquota::COUNT],
                 relay_outcomes: [0; RelayAdmissionOutcome::COUNT],
                 relay_admission_wait: Duration::ZERO,
                 relay_grant_refusals: [[0; RelayGrantRefusal::COUNT]; ConnectionDirection::COUNT],

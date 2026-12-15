@@ -103,8 +103,8 @@ pub use node_drain::{
     StoppingNodeUnmoved,
 };
 pub use observation::{
-    ConnectionDirection, ConnectionFailureReason, RelayAdmissionOutcome, RequestOutcome,
-    StreamResetReason, TransferDirection, TransportCounters, TransportSnapshot,
+    ConnectionDirection, ConnectionFailureReason, RelayAdmissionOutcome, RequestAnswer,
+    RequestOutcome, StreamResetReason, TransferDirection, TransportCounters, TransportSnapshot,
 };
 pub use operation::{RemoteOperationFailure, RemoteOperationFailureKind, RemoteOperationSubject};
 pub use partition_transition::{

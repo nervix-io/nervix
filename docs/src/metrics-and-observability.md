@@ -435,9 +435,15 @@ Transport pools:
 - `nervix_interconnect_stream_resets_total`: streams that ended without a result, by `class` and
   `reason`, where `reason` is `deadline`, `capacity`, `peer`, `shutdown`, or `malformed`
 - `nervix_interconnect_requests_total` and `nervix_interconnect_request_seconds_total`: typed
-  requests completed and the round trip they took, by `operation`. Divide the seconds by the count
-  for average latency; `operation="liveness"` is the peer health probe, so that ratio is health
-  RTT, and `operation="progress"` is replaceable fenced domain-clock progress
+  requests answered at once that completed and the round trip they took, by `operation`. Divide
+  the seconds by the count for average latency; `operation="liveness"` is the peer health probe, so
+  that ratio is health RTT, and `operation="progress"` is replaceable fenced domain-clock progress
+  and the progress reports and queries answered at once
+- `nervix_interconnect_held_requests_total` and `nervix_interconnect_held_request_seconds_total`:
+  typed requests whose answer the answering node holds until it would change, by `operation` and,
+  for the count, `outcome`: the [completion exchanges](./interconnect.md#application-progress) a
+  node keeps open for its waiting barriers. Their round trip includes the hold, so they never enter
+  the latency series above; the seconds are how long the exchanges were open
 - `nervix_interconnect_bulk_bytes_total`: bytes carried by streamed bodies, by `class` and
   `direction`. This rises while a transfer is running, so it reads as bulk progress
 
