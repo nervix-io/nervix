@@ -67,3 +67,24 @@ Feature: Control-plane maintenance runs on events and exact deadlines
       | cluster_size |
       | 1            |
       | 3            |
+
+  Scenario: A leader that cannot confirm its lease runs no maintenance pass until it can write again
+    Given the transaction idle timeout is configured as "3s"
+    And a 3 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    Then the current leader node is saved as placeholder "leader"
+    Given client "owner" is connected to node "{{leader}}"
+    When client "owner" executes these Plexus commands
+      """
+      BEGIN;
+      """
+    Then client "owner" transaction id is saved as placeholder "transaction_id"
+    Given on three nodes, node "{{leader}}" stops receiving fresh majority confirmation
+    Then node "{{leader}}" runs no maintenance pass for "5s"
+    And transaction "{{transaction_id}}" eventually has state "OPEN"
+    When on three nodes, majority replies to node "{{leader}}" resume in the same term
+    Then transaction "{{transaction_id}}" reaches state "EXPIRED" within "20s"

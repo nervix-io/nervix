@@ -1198,3 +1198,44 @@ mod licensing_stop_report_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod archive_release_tests {
+    //! The decision that releases a restore archive once its restore no longer applies.
+
+    use meticulous::ResultExt as _;
+    use nervix_consensus::CommandExecutionEffect;
+
+    use super::*;
+
+    fn applying_restore() -> CommandExecution {
+        let reference = CommandExecutionReference::parse("018bcfe5-6800-7000-8000-000000000001")
+            .assured("the fixture reference is a UUIDv7");
+        let owner =
+            UserName::parse("operator").assured("the fixture owner is an identifier-shaped literal");
+        CommandExecution::applying(
+            reference,
+            owner,
+            None,
+            [1; 32],
+            Timestamp::from_unix_nanos(1),
+            CommandExecutionEffect::Transaction {
+                transaction_id: "restore-attempt".to_string(),
+                source: "STOP".to_string(),
+                statement: Box::new(nervix_models::Statement::StopDomain(
+                    nervix_models::StopDomain::default(),
+                )),
+            },
+        )
+    }
+
+    #[test]
+    fn an_archive_is_kept_while_its_restore_applies() {
+        assert!(!restore_archive_ended(Some(&applying_restore())));
+    }
+
+    #[test]
+    fn an_archive_whose_execution_left_the_records_is_released() {
+        assert!(restore_archive_ended(None));
+    }
+}

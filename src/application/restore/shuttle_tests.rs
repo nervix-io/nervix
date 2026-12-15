@@ -171,9 +171,9 @@ async fn execute(ledger: &StdArc<Mutex<Ledger>>, node: usize) -> Option<&'static
     }
 }
 
-/// Two retries of one restore and the leader's reconciliation race. Each retry waits for the
-/// reference's owner, as a restore stream does; reconciliation takes only an owner no retry
-/// holds.
+/// Two retries of one restore and the leader's resumption race. Each waits for the reference's
+/// owner: a retry as a restore stream does, and the resumption as the leader's maintenance does
+/// before it reads whether the execution still applies.
 fn concurrent_retries_join_one_execution() {
     let owners = StdArc::new(CommandExecutionOwners::default());
     let ledger = StdArc::new(Mutex::new(Ledger::default()));
@@ -192,8 +192,10 @@ fn concurrent_retries_join_one_execution() {
         let owners = owners.clone();
         let ledger = ledger.clone();
         thread::spawn(move || {
-            let _owner = owners.try_lock(reference())?;
-            block_on(execute(&ledger, 0))
+            block_on(async move {
+                let _owner = owners.lock(reference()).await;
+                execute(&ledger, 0).await
+            })
         })
     };
     for retry in retries {
@@ -201,9 +203,10 @@ fn concurrent_retries_join_one_execution() {
         assert_eq!(outcome, Some(RESTORED), "every retry reads the one outcome");
     }
     let reconciled = reconciliation.join().assured(MODEL_THREAD_JOINS);
-    assert!(
-        matches!(reconciled, None | Some(RESTORED)),
-        "reconciliation reads the one outcome when it ran: {reconciled:?}"
+    assert_eq!(
+        reconciled,
+        Some(RESTORED),
+        "the resumption reads the one outcome once it owns the reference"
     );
     let ledger = ledger.lock();
     ledger.assert_each_step_took_effect_once();
