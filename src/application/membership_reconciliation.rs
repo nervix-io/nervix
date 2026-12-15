@@ -443,10 +443,10 @@ struct GossipVerdictPublication<'a> {
 
 impl VerdictPublication for GossipVerdictPublication<'_> {
     fn current_local_term(&self) -> Option<u64> {
-        self.topology
-            .leader_tenure()
-            .filter(|led| led.leader_id() == self.local)
-            .map(|led| led.term())
+        match self.topology.leader_tenure() {
+            Some(tenure) if tenure.leader_id() == self.local => Some(tenure.term()),
+            _ => None,
+        }
     }
 
     async fn topology_changed(&mut self) -> bool {
