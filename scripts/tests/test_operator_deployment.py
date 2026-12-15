@@ -19,13 +19,72 @@ REVISION = "0123456789abcdef0123456789abcdef01234567"
 IMAGE = "ghcr.io/nervix-io/nervix@sha256:" + "a" * 64
 SERVER_TAG = "ghcr.io/nervix-io/nervix:build"
 OPERATOR_IMAGE = "ghcr.io/nervix-io/nervix-k8s-operator@sha256:" + "b" * 64
+OPERATOR_SOURCE = "c" * 40
+OPERATOR_TAG = f"ghcr.io/nervix-io/nervix-k8s-operator:main-{OPERATOR_SOURCE}"
+OPERATOR_LATEST = "ghcr.io/nervix-io/nervix-k8s-operator:latest"
+SERVER_LATEST = "ghcr.io/nervix-io/nervix:al2023-latest"
+BUILD = "20261215120000-49200000000-1"
+RUN_MANIFEST = "ghcr.io/nervix-io/nervix:20261215120000-al2023"
 PASSWORD = "nervix-development-password"
+# What nervix-0 wrote on December 13, when the published operator still passed the removed option.
+REFUSAL_LOG = (
+    "error: unexpected argument '--http-listen-addr' found\n\n"
+    "  tip: a similar argument exists: '--endpoint-https-listen-addr'\n\n"
+    "Usage: nervix-server --endpoint-https-listen-addr <ENDPOINT_HTTPS_LISTEN_ADDR> --allow-bootstrap\n\n"
+    "For more information, try '--help'.\n"
+)
 
 
 def policy_description(revision: int = 7) -> str:
     return f"runtime-state-replica-count committed=2 revision={revision}\n" + "\n".join(
         f"node=node-{i} runtime-state-replica-count running=2 revision={revision}" for i in range(1, 4)
     ) + "\n"
+
+
+def server_pod(name: str, state: dict, last_state: dict | None = None, deleting: bool = False,
+               init: dict | None = None) -> dict:
+    metadata = {"name": name}
+    if deleting:
+        metadata["deletionTimestamp"] = "2026-12-13T05:50:00Z"
+    status = {"containerStatuses": [{"name": "nervix", "state": state, "lastState": last_state or {}}]}
+    if init is not None:
+        status["initContainerStatuses"] = [{"name": "prepare", "state": init, "lastState": {}}]
+    return {"metadata": metadata, "status": status}
+
+
+def deployment_records(operators: tuple[str, str] = (OPERATOR_IMAGE, OPERATOR_IMAGE), task: str = "") -> dict:
+    records = {}
+    for (architecture, digit), operator in zip((("amd64", "1"), ("arm64", "2")), operators):
+        records[architecture] = {
+            "result": "passed", "architecture": architecture,
+            "server": "ghcr.io/nervix-io/nervix@sha256:" + digit * 64,
+            "server_requested": f"ghcr.io/nervix-io/nervix:{BUILD}-al2023-{architecture}",
+            "operator": operator,
+            "operator_requested": (
+                f"ghcr.io/nervix-io/nervix-k8s-operator:cu-{task}-{architecture}" if task else OPERATOR_TAG
+            ),
+            "operator_source_revision": OPERATOR_SOURCE,
+        }
+    return records
+
+
+class FakeRegistry:
+    """Tags of one registry: re-tagging one image keeps its digest, combining images makes a new one."""
+
+    def __init__(self, tags: dict[str, str], refused: tuple[str, ...] = ()):
+        self.tags = dict(tags)
+        self.refused = refused
+        self.calls: list[tuple[str, ...]] = []
+
+    def create(self, tag: str, *sources: str) -> None:
+        self.calls.append(("create", tag, *sources))
+        if tag in self.refused:
+            raise RuntimeError(f"denied: {tag}")
+        self.tags[tag] = sources[0].partition("@")[2] if len(sources) == 1 else "sha256:" + "f" * 64
+
+    def digest(self, reference: str) -> str:
+        self.calls.append(("digest", reference))
+        return reference.partition("@")[2] or self.tags[reference]
 
 
 class ObservationTests(unittest.TestCase):
@@ -65,18 +124,59 @@ class ObservationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "digest"):
             deployment.server_identity([image], REVISION, "amd64", SERVER_TAG, pull_output)
 
-    def test_paired_operator_image_must_match_its_checked_out_source(self) -> None:
-        tag = "ghcr.io/nervix-io/nervix-k8s-operator:cu-example-amd64"
-        image = {
-            "RepoDigests": [OPERATOR_IMAGE],
-            "Config": {"Labels": {"org.opencontainers.image.revision": REVISION}},
-        }
+    def test_every_operator_image_must_be_built_from_its_checked_out_source(self) -> None:
+        # On December 13 the chart and example came from operator main at aa16e4d while the image
+        # deployed beside them was built from b0bc1af, and nothing compared the two revisions.
+        source = "aa16e4d0e7c85e83c9fcf57314dbd3ade009362f"
+        published = "b0bc1af61c8a5b5e8f6dbf8d2c0ee5b5d6a8f6e1"
+        image = {"RepoDigests": [OPERATOR_IMAGE], "Config": {"Labels": {deployment.REVISION_LABEL: published}}}
         pull_output = "Digest: " + OPERATOR_IMAGE.partition("@")[2] + "\n"
-        self.assertEqual(deployment.operator_identity([image], REVISION, tag, pull_output, True), OPERATOR_IMAGE)
-        with self.assertRaisesRegex(ValueError, "checked-out source revision"):
-            deployment.operator_identity([image], "b" * 40, tag, pull_output, True)
-        image["Config"]["Labels"] = {}
-        self.assertEqual(deployment.operator_identity([image], REVISION, tag, pull_output, False), OPERATOR_IMAGE)
+        for tag in (OPERATOR_TAG, "ghcr.io/nervix-io/nervix-k8s-operator:cu-example-amd64"):
+            with self.subTest(tag=tag):
+                with self.assertRaisesRegex(ValueError, rf"{re.escape(tag)} is built from {published}.*{source}"):
+                    deployment.operator_identity([image], source, tag, pull_output)
+        image["Config"]["Labels"] = None
+        with self.assertRaisesRegex(ValueError, "is built from an unlabelled source"):
+            deployment.operator_identity([image], source, OPERATOR_TAG, pull_output)
+        image["Config"]["Labels"] = {deployment.REVISION_LABEL: source}
+        self.assertEqual(deployment.operator_identity([image], source, OPERATOR_TAG, pull_output), OPERATOR_IMAGE)
+
+    def test_a_refused_command_line_is_found_in_the_current_or_previous_container(self) -> None:
+        refused = {"terminated": {"exitCode": 2, "reason": "Error"}}
+        failed = {"terminated": {"exitCode": 1, "reason": "Error"}}
+        running = {"running": {"startedAt": "2026-12-13T05:50:00Z"}}
+        restarting = {"waiting": {"reason": "CrashLoopBackOff"}}
+        pods = {"items": [
+            server_pod("nervix-0", restarting, refused),
+            server_pod("nervix-1", refused),
+            server_pod("nervix-2", running, failed),
+            # A pod Kubernetes is deleting, as the check does to the bootstrap pod, is never judged.
+            server_pod("nervix-3", refused, deleting=True),
+            server_pod("nervix-4", {"waiting": {"reason": "PodInitializing"}}, init=refused),
+        ]}
+        self.assertEqual(deployment.rejected_command_lines(pods), [
+            {"pod": "nervix-0", "container": "nervix", "previous": True},
+            {"pod": "nervix-1", "container": "nervix", "previous": False},
+            {"pod": "nervix-4", "container": "prepare", "previous": False},
+        ])
+        for pods in ({"items": []}, {"items": [server_pod("nervix-0", running, failed)]},
+                     {"items": [{"metadata": {"name": "nervix-0"}, "status": {}}]}):
+            with self.subTest(pods=pods):
+                self.assertEqual(deployment.rejected_command_lines(pods), [])
+
+    def test_the_refusal_report_names_the_option_and_both_image_revisions(self) -> None:
+        identity = {"server": IMAGE, "server_revision": REVISION,
+                    "operator": OPERATOR_IMAGE, "operator_revision": OPERATOR_SOURCE}
+        report = deployment.refusal_report("nervix-0", "nervix", REFUSAL_LOG, identity)
+        for expected in ("nervix in pod/nervix-0 exited with status 2",
+                         "error: unexpected argument '--http-listen-addr' found",
+                         "tip: a similar argument exists: '--endpoint-https-listen-addr'",
+                         f"{IMAGE} is built from {REVISION}", f"{OPERATOR_IMAGE} is built from {OPERATOR_SOURCE}"):
+            self.assertIn(expected, report)
+        self.assertNotIn("Usage:", report)
+        # A refusal in another form still reaches the report through the end of its log.
+        report = deployment.refusal_report("nervix-1", "nervix", "starting\nunrecognized option\n", identity)
+        self.assertIn("unrecognized option", report)
 
     def test_the_pull_selects_its_registry_digest_among_cached_references(self) -> None:
         metadata = {"RepoDigests": ["ghcr.io/nervix-io/nervix@sha256:" + "c" * 64, IMAGE]}
@@ -218,7 +318,7 @@ class ObservationTests(unittest.TestCase):
 
     def test_failure_keeps_diagnostics_and_deletes_only_the_owned_profile(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            check = deployment.DeploymentCheck(IMAGE, REVISION, "amd64", Path(directory), Path(directory) / "report")
+            check = deployment.DeploymentCheck(IMAGE, REVISION, "amd64", OPERATOR_TAG, Path(directory), Path(directory) / "report")
             with mock.patch.object(check, "deploy", side_effect=RuntimeError("rollout failed")), \
                  mock.patch.object(check, "diagnostics") as diagnostics, \
                  mock.patch.object(check, "cleanup") as cleanup:
@@ -241,11 +341,6 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("needs: [meta, build-arch, operator-deployment]", publish)
         self.assertIn("needs: [meta, build-arch]", check)
         self.assertIn("ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-al2023-${{ matrix.arch }}", check)
-        self.assertIn("nervix-io/nervix-k8s-operator", check)
-        self.assertIn("ref: ${{ steps.operator-source.outputs.ref }}", check)
-        self.assertIn("ref=main", check)
-        self.assertIn("git ls-remote --exit-code --heads", check)
-        self.assertIn("NERVIX_OPERATOR_IMAGE", check)
         self.assertIn("just operator-deployment-check", check)
         version = re.search(r"^\s+minikube-version: (\S+)$", check, re.M)
         self.assertIsNotNone(version)
@@ -254,12 +349,50 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("if: always()", check)
         self.assertIn("actions/upload-artifact@", check)
 
+    def test_one_operator_revision_is_selected_per_run_and_deployed_from_its_own_image(self) -> None:
+        workflow = (ROOT / ".github/workflows/docker-build.yaml").read_text()
+        meta = workflow_job(workflow, "meta")
+        check = workflow_job(workflow, "operator-deployment")
+        # Both architectures deploy the revision chosen once, before the builds: the task's operator
+        # branch when one exists, otherwise operator main.
+        self.assertIn("operator_revision: ${{ steps.operator.outputs.revision }}", meta)
+        self.assertIn("operator_task: ${{ steps.operator.outputs.task }}", meta)
+        self.assertIn("git ls-remote --exit-code --heads", meta)
+        self.assertIn("ref=refs/heads/main", meta)
+        self.assertIn("nervix-io/nervix-k8s-operator", check)
+        self.assertIn("ref: ${{ needs.meta.outputs.operator_revision }}", check)
+        self.assertNotIn("ls-remote", check)
+        self.assertIn('ghcr.io/nervix-io/nervix-k8s-operator:main-${NERVIX_OPERATOR_SOURCE_REVISION}"', check)
+        self.assertIn('ghcr.io/nervix-io/nervix-k8s-operator:cu-${NERVIX_OPERATOR_TASK}-${NERVIX_OPERATOR_ARCHITECTURE}"', check)
+        # No run deploys or publishes a moving operator name it has not verified.
+        self.assertNotIn("nervix-k8s-operator:latest", workflow)
+
+    def test_the_published_pair_moves_once_per_run_and_one_run_at_a_time(self) -> None:
+        workflow = (ROOT / ".github/workflows/docker-build.yaml").read_text()
+        publish = workflow_job(workflow, "publish-manifest")
+        concurrency = re.search(r"^    concurrency:\n      group: (\S+)\n      cancel-in-progress: (\S+)$", publish, re.M)
+        self.assertIsNotNone(concurrency)
+        self.assertEqual(concurrency.groups(), ("nervix-published-image-pair", "false"))
+        self.assertIn("pattern: operator-deployment-*", publish)
+        self.assertIn("just operator-pair-publish", publish)
+        for output in ("build_id", "timestamp", "operator_revision", "operator_task"):
+            self.assertIn(f"${{{{ needs.meta.outputs.{output} }}}}", publish)
+        # The script moves both names, so no tag is written by the workflow itself.
+        self.assertNotIn("imagetools", publish)
+        justfile = (ROOT / "justfile").read_text()
+        for recipe, command in (("operator-deployment-check", "scripts.operator_deployment check"),
+                                ("operator-pair-publish", "scripts.operator_deployment publish")):
+            with self.subTest(recipe=recipe):
+                definition = re.search(rf"^{recipe} .*:\n    python3 -m (.+)$", justfile, re.M)
+                self.assertIsNotNone(definition)
+                self.assertTrue(definition[1].startswith(command), definition[1])
+
 
 class ControllerTests(unittest.TestCase):
     def test_endpoint_check_refuses_the_response_from_another_service(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            check = deployment.DeploymentCheck(SERVER_TAG, REVISION, "amd64", root, root / "report")
+            check = deployment.DeploymentCheck(SERVER_TAG, REVISION, "amd64", OPERATOR_TAG, root, root / "report")
             response = subprocess.CompletedProcess([], 0, "200", "")
             with mock.patch.object(check, "kubectl", return_value=response):
                 with self.assertRaisesRegex(ValueError, "pod/nervix-0 returned unexpected HTTP endpoint status"):
@@ -267,7 +400,7 @@ class ControllerTests(unittest.TestCase):
 
     def test_public_tag_observation_uses_show_nodes_and_keeps_the_result(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            check = deployment.DeploymentCheck(IMAGE, REVISION, "amd64", Path(directory), Path(directory))
+            check = deployment.DeploymentCheck(IMAGE, REVISION, "amd64", OPERATOR_TAG, Path(directory), Path(directory))
             expected = {"node-1": {"pool": "general"}}
             document = {"nodes": [{"name": "node-1", "live": True, "record": {"tags": expected["node-1"]}}]}
             output = json.dumps(document)
@@ -282,7 +415,7 @@ class ControllerTests(unittest.TestCase):
 
     def test_policy_observations_pin_the_first_complete_revision_and_keep_failures(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            check = deployment.DeploymentCheck(IMAGE, REVISION, "amd64", Path(directory), Path(directory))
+            check = deployment.DeploymentCheck(IMAGE, REVISION, "amd64", OPERATOR_TAG, Path(directory), Path(directory))
             results = [
                 subprocess.CompletedProcess([], 1, policy_description(), "request failed"),
                 subprocess.CompletedProcess([], 0, "not installed", ""),
@@ -303,7 +436,7 @@ class ControllerTests(unittest.TestCase):
 
     def test_bootstrap_replacement_requires_a_new_pod_and_the_same_volume_claim(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            check = deployment.DeploymentCheck(IMAGE, REVISION, "amd64", Path(directory), Path(directory))
+            check = deployment.DeploymentCheck(IMAGE, REVISION, "amd64", OPERATOR_TAG, Path(directory), Path(directory))
             pods = {"items": [{
                 "metadata": {"name": f"nervix-{i}", "uid": f"new-{i}"},
                 "spec": {"containers": [{"image": IMAGE}]},
@@ -320,7 +453,7 @@ class ControllerTests(unittest.TestCase):
 
     def test_the_controller_deploys_the_resolved_image_and_observes_public_membership(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            check = deployment.DeploymentCheck(SERVER_TAG, REVISION, "amd64", Path(directory), Path(directory) / "report")
+            check = deployment.DeploymentCheck(SERVER_TAG, REVISION, "amd64", OPERATOR_TAG, Path(directory), Path(directory) / "report")
             calls = []
             replaced = False
             common_tags = {"pool": "general", "zone": "local"}
@@ -340,16 +473,17 @@ class ControllerTests(unittest.TestCase):
                     output = "Digest: " + selected.partition("@")[2] + "\n"
                 elif args[:3] == ("docker", "image", "inspect"):
                     metadata = {"RepoDigests": [IMAGE], "Architecture": "amd64",
-                                "Config": {"Labels": {"org.opencontainers.image.revision": REVISION}}}
+                                "Config": {"Labels": {deployment.REVISION_LABEL: REVISION}}}
                     if args[3] != SERVER_TAG:
                         metadata["RepoDigests"] = [
                             "ghcr.io/nervix-io/nervix-k8s-operator@sha256:" + "c" * 64,
                             "ghcr.io/nervix-io/nervix-k8s-operator@sha256:" + "d" * 64,
                             OPERATOR_IMAGE,
                         ]
+                        metadata["Config"]["Labels"] = {deployment.REVISION_LABEL: OPERATOR_SOURCE}
                     output = json.dumps([metadata])
                 elif args[0] == "git":
-                    output = "c" * 40
+                    output = OPERATOR_SOURCE
                 elif "--dry-run=client" in args:
                     output = json.dumps({"kind": "Secret", "metadata": {"name": "nervix-initial-password"},
                                          "stringData": {"password": PASSWORD}}) + "\n"
@@ -391,7 +525,10 @@ class ControllerTests(unittest.TestCase):
                         output += "\n[interconnect]\n"
                 return subprocess.CompletedProcess(args, 0, output, "")
 
+            waits = []
+
             def observed(description, observation, _timeout):
+                waits.append((description, check.watching))
                 self.assertTrue(observation(), description)
 
             with mock.patch.object(check, "command", side_effect=command), \
@@ -400,9 +537,20 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(json.loads((check.output / "result.json").read_text())["result"], "passed")
             self.assertEqual(json.loads((check.output / "deployment.json").read_text())["items"][1]["spec"]["image"], IMAGE)
             identity = json.loads((check.output / "images.json").read_text())
-            self.assertEqual(identity["operator_source_revision"], "c" * 40)
+            self.assertEqual(identity["operator_source_revision"], OPERATOR_SOURCE)
             self.assertEqual(identity["server"], IMAGE)
+            self.assertEqual(identity["server_requested"], SERVER_TAG)
             self.assertEqual(identity["operator"], OPERATOR_IMAGE)
+            self.assertEqual(identity["operator_requested"], OPERATOR_TAG)
+            self.assertEqual(check.identity, {"server": IMAGE, "server_revision": REVISION,
+                                              "operator": OPERATOR_IMAGE, "operator_revision": OPERATOR_SOURCE})
+            self.assertEqual([args[2] for args in calls if args[:2] == ("docker", "pull")], [SERVER_TAG, OPERATOR_TAG])
+            # Every wait after the cluster is applied also watches its pods for a refused command line,
+            # including the StatefulSet's rollout, where the joining nodes start.
+            self.assertEqual(waits[:2], [("operator initialization", True), ("the StatefulSet rollout", True)])
+            self.assertTrue(all(watching for _description, watching in waits))
+            rollout = [args for args in calls if "rollout" in args]
+            self.assertTrue(rollout and all("--timeout=10s" in args for args in rollout))
             self.assertEqual(json.loads((check.output / "endpoint-listeners.json").read_text()), {
                 f"pod/nervix-{i}": {"http_8080": 404, "https_8443_tcp": "connected"}
                 for i in range(3)
@@ -439,7 +587,7 @@ class ControllerTests(unittest.TestCase):
     def test_cleanup_and_diagnostic_failures_cannot_leave_a_passing_result(self) -> None:
         for owner in ("diagnostics", "cleanup"):
             with self.subTest(owner=owner), tempfile.TemporaryDirectory() as directory:
-                check = deployment.DeploymentCheck(IMAGE, REVISION, "amd64", Path(directory), Path(directory) / "report")
+                check = deployment.DeploymentCheck(IMAGE, REVISION, "amd64", OPERATOR_TAG, Path(directory), Path(directory) / "report")
                 with mock.patch.object(check, "deploy"), mock.patch.object(check, "diagnostics"), \
                      mock.patch.object(check, "cleanup"), \
                      mock.patch.object(check, owner, side_effect=RuntimeError("collection failed")):
@@ -449,7 +597,7 @@ class ControllerTests(unittest.TestCase):
 
     def test_subprocess_failures_and_timeouts_retain_their_output(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            check = deployment.DeploymentCheck(IMAGE, REVISION, "amd64", Path(directory), Path(directory))
+            check = deployment.DeploymentCheck(IMAGE, REVISION, "amd64", OPERATOR_TAG, Path(directory), Path(directory))
             failure = subprocess.CompletedProcess(["helm"], 1, "observed output", "rollout failed")
             with mock.patch("subprocess.run", return_value=failure):
                 with self.assertRaises(subprocess.CalledProcessError):
@@ -464,10 +612,273 @@ class ControllerTests(unittest.TestCase):
             self.assertIn("partial output", log)
 
     def test_pending_observations_end_at_the_harness_bound(self) -> None:
-        check = deployment.DeploymentCheck(IMAGE, REVISION, "amd64", Path("."), Path("target/report"))
-        with mock.patch("time.monotonic", side_effect=[0, 1, 2]), mock.patch("time.sleep"):
+        check = deployment.DeploymentCheck(IMAGE, REVISION, "amd64", OPERATOR_TAG, Path("."), Path("target/report"))
+        # Before the cluster is applied there are no pods to read.
+        with mock.patch("time.monotonic", side_effect=[0, 1, 2]), mock.patch("time.sleep"), \
+             mock.patch.object(check, "kubectl") as kubectl:
             with self.assertRaisesRegex(TimeoutError, "initialization did not complete"):
                 check.wait("initialization", lambda: False, 2)
+        kubectl.assert_not_called()
+
+    def test_a_refused_command_line_ends_the_wait_with_the_option_and_both_revisions(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            check = deployment.DeploymentCheck(SERVER_TAG, REVISION, "amd64", OPERATOR_TAG, Path(directory), Path(directory))
+            check.identity = {"server": IMAGE, "server_revision": REVISION,
+                              "operator": OPERATOR_IMAGE, "operator_revision": OPERATOR_SOURCE}
+            check.watching = True
+            restarting = server_pod("nervix-0", {"waiting": {"reason": "CrashLoopBackOff"}},
+                                    {"terminated": {"exitCode": 2, "reason": "Error"}})
+            calls = []
+
+            def kubectl(*args, **_kwargs):
+                calls.append(args)
+                if args[-1] == "json":
+                    return subprocess.CompletedProcess(args, 0, json.dumps({"items": [restarting]}), "")
+                return subprocess.CompletedProcess(args, 0, REFUSAL_LOG, "")
+
+            with mock.patch.object(check, "kubectl", side_effect=kubectl), mock.patch("time.sleep") as sleep:
+                with self.assertRaises(deployment.CommandLineRefused) as refused:
+                    check.wait("operator initialization", lambda: False, 300)
+            # The first observation ends the wait: no five-minute timeout and no second poll.
+            sleep.assert_not_called()
+            message = str(refused.exception)
+            for expected in ("nervix in pod/nervix-0 exited with status 2",
+                             "error: unexpected argument '--http-listen-addr' found",
+                             f"{IMAGE} is built from {REVISION}", f"{OPERATOR_IMAGE} is built from {OPERATOR_SOURCE}"):
+                self.assertIn(expected, message)
+            self.assertIn(("-n", "nervix", "logs", "pod/nervix-0", "-c", "nervix", "--tail=200", "--previous"), calls)
+            self.assertEqual((check.output / "command-line-refusal.log").read_text(), REFUSAL_LOG)
+            # A container that has not restarted yet keeps its refusal in its current log.
+            restarting = server_pod("nervix-1", {"terminated": {"exitCode": 2, "reason": "Error"}})
+            calls.clear()
+            with mock.patch.object(check, "kubectl", side_effect=kubectl), mock.patch("time.sleep"):
+                with self.assertRaisesRegex(deployment.CommandLineRefused, "nervix in pod/nervix-1"):
+                    check.wait("the StatefulSet rollout", lambda: False, 330)
+            self.assertEqual(calls[-1], ("-n", "nervix", "logs", "pod/nervix-1", "-c", "nervix", "--tail=200"))
+
+    def test_pods_that_start_keep_the_wait_going_until_its_observation_holds(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            check = deployment.DeploymentCheck(SERVER_TAG, REVISION, "amd64", OPERATOR_TAG, Path(directory), Path(directory))
+            check.watching = True
+            starting = {"items": [server_pod("nervix-0", {"running": {}}, {"terminated": {"exitCode": 1}})]}
+            observations = iter([False, True])
+            listing = subprocess.CompletedProcess([], 0, json.dumps(starting), "")
+            with mock.patch.object(check, "kubectl", return_value=listing) as kubectl, \
+                 mock.patch("time.sleep") as sleep:
+                check.wait("operator initialization", lambda: next(observations), 300)
+            kubectl.assert_called_once_with("-n", "nervix", "get", "pods", "-o", "json", required=False)
+            sleep.assert_called_once_with(2)
+            # A listing the API server could not answer is read again on the next poll.
+            observations = iter([False, True])
+            unavailable = subprocess.CompletedProcess([], 1, "", "the server is currently unable to handle the request")
+            with mock.patch.object(check, "kubectl", return_value=unavailable), mock.patch("time.sleep"):
+                check.wait("operator initialization", lambda: next(observations), 300)
+
+    def test_a_refused_operator_image_still_leaves_its_identity_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            check = deployment.DeploymentCheck(SERVER_TAG, REVISION, "amd64", OPERATOR_TAG, Path(directory),
+                                               Path(directory) / "report")
+            check.output.mkdir()
+            stale = "b0bc1af61c8a5b5e8f6dbf8d2c0ee5b5d6a8f6e1"
+
+            def command(*args, **_kwargs):
+                if args[:2] == ("docker", "pull"):
+                    selected = IMAGE if args[2] == SERVER_TAG else OPERATOR_IMAGE
+                    return subprocess.CompletedProcess(args, 0, "Digest: " + selected.partition("@")[2] + "\n", "")
+                if args[:3] == ("docker", "image", "inspect"):
+                    server = args[3] == SERVER_TAG
+                    return subprocess.CompletedProcess(args, 0, json.dumps([{
+                        "RepoDigests": [IMAGE if server else OPERATOR_IMAGE], "Architecture": "amd64",
+                        "Config": {"Labels": {deployment.REVISION_LABEL: REVISION if server else stale}},
+                    }]), "")
+                return subprocess.CompletedProcess(args, 0, OPERATOR_SOURCE, "")
+
+            with mock.patch.object(check, "command", side_effect=command):
+                with self.assertRaisesRegex(ValueError, f"is built from {stale}.*run the check again"):
+                    check.deploy()
+            identity = json.loads((check.output / "images.json").read_text())
+            self.assertEqual(identity["operator_requested"], OPERATOR_TAG)
+            self.assertEqual(identity["operator_source_revision"], OPERATOR_SOURCE)
+            self.assertEqual(identity["operator_metadata"][0]["Config"]["Labels"][deployment.REVISION_LABEL], stale)
+            self.assertNotIn("operator", identity)
+            # Nothing was started for a refused image.
+            self.assertFalse(check.started)
+
+    def test_the_command_line_selects_the_check_and_its_operator_image(self) -> None:
+        arguments = ["operator_deployment", "check", "--image", SERVER_TAG, "--revision", REVISION,
+                     "--architecture", "arm64", "--operator-image", OPERATOR_TAG,
+                     "--operator-source", "target/operator-source", "--output", "target/operator-deployment"]
+        with mock.patch("sys.argv", arguments), mock.patch.object(deployment, "DeploymentCheck") as check, \
+             mock.patch("signal.signal") as handler:
+            deployment.main()
+        check.assert_called_once_with(SERVER_TAG, REVISION, "arm64", OPERATOR_TAG, Path("target/operator-source"),
+                                      Path("target/operator-deployment"))
+        check.return_value.execute.assert_called_once_with()
+        signal_number, interrupted = handler.call_args.args
+        with self.assertRaisesRegex(InterruptedError, f"signal {signal_number}"):
+            interrupted(signal_number, None)
+
+    def test_the_operator_image_is_awaited_until_its_build_publishes_it(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            check = deployment.DeploymentCheck(SERVER_TAG, REVISION, "amd64", OPERATOR_TAG, Path(directory), Path(directory))
+            missing = subprocess.CompletedProcess([], 1, "", f"Error response from daemon: manifest unknown: {OPERATOR_TAG}")
+            published = subprocess.CompletedProcess([], 0, "Digest: " + OPERATOR_IMAGE.partition("@")[2] + "\n", "")
+            with mock.patch.object(check, "command", side_effect=[missing, published]) as command, \
+                 mock.patch("time.monotonic", side_effect=[0, 30]), mock.patch("time.sleep") as sleep:
+                self.assertIs(check.pull(OPERATOR_TAG, 600), published)
+            sleep.assert_called_once_with(30)
+            self.assertEqual(command.call_args.args, ("docker", "pull", OPERATOR_TAG))
+            with mock.patch.object(check, "command", return_value=missing), \
+                 mock.patch("time.monotonic", side_effect=[0, 300, 600]), mock.patch("time.sleep"):
+                with self.assertRaisesRegex(RuntimeError, rf"{re.escape(OPERATOR_TAG)} could not be pulled and was not published within 600s"
+                                                          r"(.|\n)*manifest unknown"):
+                    check.pull(OPERATOR_TAG, 600)
+            # The server image this run built is pulled once.
+            with mock.patch.object(check, "command", return_value=missing), mock.patch("time.sleep") as sleep:
+                with self.assertRaisesRegex(RuntimeError, rf"{re.escape(SERVER_TAG)} could not be pulled:\n"):
+                    check.pull(SERVER_TAG)
+            sleep.assert_not_called()
+
+
+class PublicationTests(unittest.TestCase):
+    def test_both_architectures_must_have_verified_one_image_of_the_selected_operator_revision(self) -> None:
+        servers = ["ghcr.io/nervix-io/nervix@sha256:" + "1" * 64, "ghcr.io/nervix-io/nervix@sha256:" + "2" * 64]
+        self.assertEqual(deployment.publication(deployment_records(), BUILD, "al2023", OPERATOR_SOURCE, ""),
+                         {"servers": servers, "operator": OPERATOR_IMAGE})
+        # A run on a task's operator branch verified an unmerged operator: it publishes no pair.
+        self.assertEqual(
+            deployment.publication(deployment_records(task="example"), BUILD, "al2023", OPERATOR_SOURCE, "example"),
+            {"servers": servers, "operator": None},
+        )
+        other = "ghcr.io/nervix-io/nervix-k8s-operator@sha256:" + "e" * 64
+        changes = [
+            (lambda records: records["arm64"].update(result="failed"), "arm64 deployment check did not pass"),
+            (lambda records: records.pop("arm64"), "arm64 deployment check did not pass"),
+            (lambda records: records["amd64"].update(server_requested=f"ghcr.io/nervix-io/nervix:other-al2023-amd64"),
+             "amd64 check deployed ghcr.io/nervix-io/nervix:other-al2023-amd64"),
+            (lambda records: records["arm64"].update(architecture="amd64"), "arm64 check deployed"),
+            (lambda records: records["arm64"].update(operator_source_revision="d" * 40), "arm64 check deployed operator"),
+            (lambda records: records["arm64"].update(operator_requested=OPERATOR_LATEST), "arm64 check deployed operator"),
+            (lambda records: records["arm64"].update(operator=other), "different operator images"),
+        ]
+        for change, message in changes:
+            records = deployment_records()
+            change(records)
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                deployment.publication(records, BUILD, "al2023", OPERATOR_SOURCE, "")
+
+    def test_the_operator_moves_first_and_the_server_follows_to_the_verified_pair(self) -> None:
+        plan = deployment.publication(deployment_records(), BUILD, "al2023", OPERATOR_SOURCE, "")
+        registry = FakeRegistry({OPERATOR_LATEST: "sha256:" + "9" * 64, SERVER_LATEST: "sha256:" + "8" * 64})
+        outcome = deployment.publish_pair(registry, plan, RUN_MANIFEST, SERVER_LATEST)
+        manifest = "ghcr.io/nervix-io/nervix@sha256:" + "f" * 64
+        self.assertEqual([call for call in registry.calls if call[0] == "create"], [
+            ("create", RUN_MANIFEST, *plan["servers"]),
+            ("create", OPERATOR_LATEST, OPERATOR_IMAGE),
+            ("create", SERVER_LATEST, manifest),
+        ])
+        self.assertEqual(registry.tags[OPERATOR_LATEST], "sha256:" + "b" * 64)
+        self.assertEqual(registry.tags[SERVER_LATEST], "sha256:" + "f" * 64)
+        self.assertEqual(outcome, {"manifest": manifest, "moved": [
+            [OPERATOR_LATEST, "sha256:" + "9" * 64, "sha256:" + "b" * 64],
+            [SERVER_LATEST, "sha256:" + "8" * 64, "sha256:" + "f" * 64],
+        ]})
+
+    def test_a_task_branch_run_publishes_only_its_own_manifest(self) -> None:
+        plan = deployment.publication(deployment_records(task="example"), BUILD, "al2023", OPERATOR_SOURCE, "example")
+        registry = FakeRegistry({})
+        outcome = deployment.publish_pair(registry, plan, RUN_MANIFEST, SERVER_LATEST)
+        self.assertEqual([call for call in registry.calls if call[0] == "create"],
+                         [("create", RUN_MANIFEST, *plan["servers"])])
+        self.assertEqual(outcome, {"manifest": "ghcr.io/nervix-io/nervix@sha256:" + "f" * 64, "moved": []})
+
+    def test_a_refused_write_leaves_the_published_pair_as_it_was(self) -> None:
+        plan = deployment.publication(deployment_records(), BUILD, "al2023", OPERATOR_SOURCE, "")
+        before = {OPERATOR_LATEST: "sha256:" + "9" * 64, SERVER_LATEST: "sha256:" + "8" * 64}
+        for refused in (OPERATOR_LATEST, SERVER_LATEST):
+            registry = FakeRegistry(before, refused=(refused,))
+            with self.subTest(refused=refused), self.assertRaisesRegex(RuntimeError, f"denied: {refused}"):
+                deployment.publish_pair(registry, plan, RUN_MANIFEST, SERVER_LATEST)
+            self.assertEqual({tag: registry.tags[tag] for tag in before}, before)
+        # When the server's name cannot move, the operator's name returns to where it was.
+        self.assertEqual(registry.calls[-1], ("create", OPERATOR_LATEST, "ghcr.io/nervix-io/nervix-k8s-operator@" + "sha256:" + "9" * 64))
+
+    def test_a_name_that_lands_on_another_image_is_moved_back(self) -> None:
+        plan = deployment.publication(deployment_records(), BUILD, "al2023", OPERATOR_SOURCE, "")
+        before = {OPERATOR_LATEST: "sha256:" + "9" * 64, SERVER_LATEST: "sha256:" + "8" * 64}
+
+        class Rewriting(FakeRegistry):
+            def create(self, tag: str, *sources: str) -> None:
+                super().create(tag, *sources)
+                if tag == SERVER_LATEST and sources[0].endswith("f" * 64):
+                    self.tags[tag] = "sha256:" + "7" * 64
+
+        registry = Rewriting(before)
+        with self.assertRaisesRegex(RuntimeError, f"{SERVER_LATEST} is sha256:7+, not the published sha256:f+"):
+            deployment.publish_pair(registry, plan, RUN_MANIFEST, SERVER_LATEST)
+        self.assertEqual({tag: registry.tags[tag] for tag in before}, before)
+
+    def test_registry_operations_retry_before_they_fail(self) -> None:
+        registry = deployment.Registry(attempts=3, pause=10)
+        failure = subprocess.CompletedProcess([], 1, "", "unexpected status 502")
+        manifest = subprocess.CompletedProcess([], 0, json.dumps({"digest": "sha256:" + "f" * 64}), "")
+        with mock.patch("subprocess.run", side_effect=[failure, failure, manifest]) as run, \
+             mock.patch("time.sleep") as sleep:
+            self.assertEqual(registry.digest(SERVER_LATEST), "sha256:" + "f" * 64)
+        self.assertEqual(run.call_args.args[0],
+                         ["docker", "buildx", "imagetools", "inspect", SERVER_LATEST, "--format", "{{json .Manifest}}"])
+        self.assertEqual(sleep.call_args_list, [mock.call(10), mock.call(10)])
+        with mock.patch("subprocess.run", return_value=failure) as run, mock.patch("time.sleep"):
+            with self.assertRaisesRegex(RuntimeError, "failed 3 times: unexpected status 502"):
+                registry.create(SERVER_LATEST, RUN_MANIFEST)
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(run.call_args.args[0],
+                         ["docker", "buildx", "imagetools", "create", "-t", SERVER_LATEST, RUN_MANIFEST])
+        # A registry call that hangs counts as a failed attempt.
+        hung = subprocess.TimeoutExpired(["docker"], 300)
+        with mock.patch("subprocess.run", side_effect=[hung, manifest]), mock.patch("time.sleep") as sleep:
+            self.assertEqual(registry.digest(SERVER_LATEST), "sha256:" + "f" * 64)
+        sleep.assert_called_once_with(10)
+
+    def test_the_publish_command_reads_both_records_and_reports_the_pair(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for architecture, record in deployment_records().items():
+                folder = root / f"operator-deployment-{architecture}"
+                folder.mkdir()
+                result = record.pop("result")
+                (folder / "images.json").write_text(json.dumps(record))
+                (folder / "result.json").write_text(json.dumps({"result": result}))
+            registry = FakeRegistry({OPERATOR_LATEST: "sha256:" + "9" * 64, SERVER_LATEST: "sha256:" + "8" * 64})
+            summary = root / "summary.md"
+            arguments = ["operator_deployment", "publish", "--records", str(root), "--build-id", BUILD,
+                         "--timestamp", "20261215120000", "--image", "al2023",
+                         "--operator-revision", OPERATOR_SOURCE, "--operator-task", "", "--summary", str(summary)]
+            with mock.patch("sys.argv", arguments), mock.patch.object(deployment, "Registry", return_value=registry):
+                deployment.main()
+            self.assertEqual(registry.tags[OPERATOR_LATEST], "sha256:" + "b" * 64)
+            report = summary.read_text()
+            for expected in (OPERATOR_LATEST, SERVER_LATEST, "sha256:" + "9" * 64, "sha256:" + "b" * 64,
+                             OPERATOR_SOURCE, RUN_MANIFEST):
+                self.assertIn(expected, report)
+            # A task branch's run says why neither name moved.
+            for architecture in ("amd64", "arm64"):
+                images = root / f"operator-deployment-{architecture}" / "images.json"
+                record = json.loads(images.read_text())
+                record["operator_requested"] = f"ghcr.io/nervix-io/nervix-k8s-operator:cu-example-{architecture}"
+                images.write_text(json.dumps(record))
+            arguments[arguments.index("--operator-task") + 1] = "example"
+            with mock.patch("sys.argv", arguments), mock.patch.object(deployment, "Registry", return_value=FakeRegistry({})):
+                deployment.main()
+            self.assertIn("unmerged operator branch of task `example`", summary.read_text())
+            # A check that left no records, such as one cancelled before its upload, publishes nothing.
+            for leftover in (root / "operator-deployment-arm64").iterdir():
+                leftover.unlink()
+            registry = FakeRegistry({})
+            with mock.patch("sys.argv", arguments), mock.patch.object(deployment, "Registry", return_value=registry):
+                with self.assertRaisesRegex(ValueError, "the arm64 deployment check did not pass"):
+                    deployment.main()
+            self.assertEqual(registry.calls, [])
 
 
 if __name__ == "__main__":

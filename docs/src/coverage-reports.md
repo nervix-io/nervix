@@ -58,7 +58,7 @@ the downloaded artifact:
 | `coverage-paced-simulation-python` | Paced Python drivers' deterministic open policy |
 | `coverage-release-evidence` | Required revision/check evidence accounting |
 | `coverage-fips-module` | The FIPS module and service inventories, release and deployment claims, and service evidence checks |
-| `coverage-operator-deployment` | Kubernetes deployment identity, public readiness observations, failure cleanup and image-publication gating |
+| `coverage-operator-deployment` | Kubernetes deployment identity and operator revision verification, public readiness observations, refused command lines, failure cleanup and the verified image pair's publication |
 | `coverage-kache-ci` | The shared compiler cache's remote publication contract and build-runner diagnostic tooling |
 | `coverage-chaos-binding` | The external Python binding client's deterministic outcome, effect, settlement, evidence and offline wheel-installation controls; its counters join the ordinary Python report, while the external product processes remain uninstrumented |
 | `coverage-connector-matrix` | Plexus connector matrix rendering, generated manual regions and declaration drift checks |

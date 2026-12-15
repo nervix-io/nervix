@@ -120,6 +120,8 @@ pub use duplex::{
     ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
     DuplexSender, EncodedMessage,
 };
+#[cfg(feature = "testing")]
+pub(crate) use links::ACKNOWLEDGEMENT_LINK_BREAK;
 pub use links::MemberLink;
 #[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
 pub(crate) use links::MemberLinks;
@@ -2123,6 +2125,9 @@ impl TransportState {
             let lease = self.lease(node_id, class, subquota, None).await?;
             match envelope {
                 Envelope::Ack(ack) => {
+                    #[cfg(feature = "testing")]
+                    self.break_armed_link_for_test(node_id, ACKNOWLEDGEMENT_LINK_BREAK, &lease)
+                        .await;
                     {
                         let owner = lease
                             .connection
