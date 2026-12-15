@@ -1686,7 +1686,14 @@ may finish on that exact state. On a replica, announcements of a lifecycle or on
 use the published entity lifecycle, which the entity's replica task retains. An announcement of an
 entity a node holds no state for wakes nothing and creates no state.
 
-A replica installs a branch checkpoint only while the branch lifecycle it holds names the branch.
+A replica installs the checkpoint of a parametrized branch only while the branch lifecycle it holds
+names the branch. Unparametrized work has no branch key, and no partition decides that it exists, so
+a replica installs its checkpoint before it holds any lifecycle. A forced recovery, though,
+continues only the branches a surviving lifecycle names. A processor offers its lifecycle to its
+replicas at once when one of its branches appears, rather than on its next lifecycle snapshot, if
+it is a WASM processor, whose branch acknowledges nothing before its replicas hold its checkpoint,
+or an unparametrized processor, so that a promoted replica continues its work from the copy it
+holds even before the owner's first lifecycle snapshot.
 Each lifecycle checkpoint a node holds is decoded once into the set of branches it names, so
 installing a branch checkpoint looks its branch up in that set, through the lifecycle handle the
 replica task retains, instead of copying and decoding the lifecycle each time. A replica's copy of
