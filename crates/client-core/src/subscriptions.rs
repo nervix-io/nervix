@@ -7,7 +7,7 @@
 //! - **Depends on.** Typed subscription Models, wire identities and the client's event contract.
 //! - **Must not know.** How a request is transported or how an exchange routes its frames.
 
-use std::{collections::VecDeque, fmt, time::Duration};
+use std::{collections::VecDeque, fmt};
 
 use ahash::HashMap;
 use nervix_client_wire::{
@@ -18,7 +18,7 @@ use nervix_models::{CreateSubscription, DomainName, SubscriptionName};
 use nervix_primitives::sync::{Arc, blocking::Mutex, watch};
 use nervix_recovery::Discarded as _;
 
-use crate::events::SubscriptionEvent;
+use crate::{events::SubscriptionEvent, restoration::RestorationWait};
 
 /// The observable state of a subscription the client owns.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,9 +79,9 @@ impl fmt::Display for SubscriptionRestorationCause {
 }
 
 /// An attempt to open an interrupted subscription again that the current session refused for now.
-/// The subscription stays interrupted, and the client tries again after `retry_after` for as long
-/// as the subscription is desired and the session stays open. An unanswered reopening ends the
-/// session at its request timeout instead.
+/// The subscription stays interrupted, and the client tries again once what `wait` names happens,
+/// for as long as the subscription is desired and the session stays open. An unanswered reopening
+/// ends the session at its request timeout instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubscriptionRestorationFailure {
     /// The generation the restoration would replace, which ended with its session.
@@ -90,8 +90,8 @@ pub struct SubscriptionRestorationFailure {
     pub cause: SubscriptionRestorationCause,
     /// The server's message, or how the attempt failed in the client.
     pub message: String,
-    /// How long the client waits before its next attempt.
-    pub retry_after: Duration,
+    /// What the client waits for before its next attempt.
+    pub wait: RestorationWait,
 }
 
 #[derive(Debug, Clone)]
@@ -691,15 +691,28 @@ impl DesiredSubscriptions {
         self.inner.changed.send_replace(());
     }
 
+    /// Whether the entry `attempt` restores still waits for that attempt's exchange to open it: the
+    /// caller neither deleted nor replaced it, the exchange did not end, and no attempt opened it.
+    pub(crate) fn awaits_restoration(&self, attempt: &RestoreAttempt) -> bool {
+        let state = self.inner.state.lock();
+        let Some(entry) = state.entries.get(&attempt.contract.create.name) else {
+            return false;
+        };
+        Arc::ptr_eq(&entry.ticket, &attempt.ticket)
+            && Arc::ptr_eq(&entry.generation, &attempt.generation)
+            && !entry.generation_ended
+            && matches!(entry.lifecycle, SubscriptionLifecycle::Interrupted(_))
+    }
+
     /// Reports that a restoration attempt did not open the subscription, which the client tries
-    /// again after `retry_after`. `false` once the entry no longer waits for that attempt's
-    /// exchange to open it: the caller deleted it, or the exchange ended.
+    /// again once what `wait` names happens. `false` once the entry no longer waits for that
+    /// attempt's exchange to open it: the caller deleted it, or the exchange ended.
     pub(crate) fn restoration_failed(
         &self,
         attempt: &RestoreAttempt,
         cause: SubscriptionRestorationCause,
         message: String,
-        retry_after: Duration,
+        wait: RestorationWait,
     ) -> bool {
         let name = &attempt.contract.create.name;
         let mut state = self.inner.state.lock();
@@ -719,7 +732,7 @@ impl DesiredSubscriptions {
             subscription: previous.clone(),
             cause,
             message,
-            retry_after,
+            wait,
         };
         state.restoration_failed(failure);
         drop(state);

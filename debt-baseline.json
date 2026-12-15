@@ -5,7 +5,7 @@
   "functions_over_complexity_30": 107,
   "non_aws_lc_crypto": 60,
   "testing_feature_struct_fields": 0,
-  "timer_expectations": 98,
+  "timer_expectations": 94,
   "branch_inversion_sites": [
     "nervix_interconnect::runtime_state::BranchCheckpointPage::removed",
     "nervix_interconnect::state_inspection::MaterializedPartitionFilter::excluded",
@@ -160,10 +160,6 @@
   ],
   "timer_expectation_sites": [
     "crates/client-core/src/client.rs | nervix_client_core::client::{impl}::await_retry | async::sleep | Pause before a routed request is sent again. no leader known, outcome unknown, or a transfer call failed. https://app.clickup.com/t/86bd9gnkj",
-    "crates/client-core/src/restoration.rs | nervix_client_core::restoration::{impl}::run | async::sleep | Re-sends a refused consumer (OpenEmitter) restoration. https://app.clickup.com/t/86bd9gqqp",
-    "crates/client-core/src/restoration.rs | nervix_client_core::restoration::{impl}::run | async::sleep | Re-sends a refused domain-clock attach. https://app.clickup.com/t/86bd9gqqp",
-    "crates/client-core/src/restoration.rs | nervix_client_core::restoration::{impl}::run | async::sleep | Re-sends a refused producer (OpenIngestor) restoration. https://app.clickup.com/t/86bd9gqqp",
-    "crates/client-core/src/restoration.rs | nervix_client_core::restoration::{impl}::run | async::sleep | Re-sends a refused subscription restoration. https://app.clickup.com/t/86bd9gqqp",
     "crates/connector/src/pool_minimum.rs | nervix_connector::pool_minimum::{impl}::run | async::sleep | Re-reads the driver pool's connection count on a timer and tops it up to POOL SIZE MIN. https://app.clickup.com/t/86bd9gmn5",
     "crates/connectors/kafka/src/topic/mod.rs | nervix_connector_kafka::topic::{impl}::hand_over_confirmed | async::sleep | Retries a QueueFull enqueue every millisecond because librdkafka frees the place after its callback. https://app.clickup.com/t/86bd9gmv4",
     "crates/connectors/kafka/src/topic/mod.rs | nervix_connector_kafka::topic::{impl}::hand_over_confirmed | async::timeout_at | Retries a QueueFull enqueue every millisecond because librdkafka frees the place after its callback. https://app.clickup.com/t/86bd9gmv4",

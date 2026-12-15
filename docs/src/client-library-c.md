@@ -229,7 +229,7 @@ signed length of time, over their whole ranges.
 ```
 
 An interrupted event names a subscription gap: rows between sessions are unavailable. A restoration
-failure carries a typed cause, message and retry wait; an ended event is the end of that generation.
+failure carries a typed cause, message and wait; an ended event is the end of that generation.
 A consumer overflow also ends delivery of that subscription on the session. Handle every kind under
 [B-7](client-implementation-manual.md#using-the-c-abi); accessor calls for another event
 kind fail with `NX_ERROR_TYPE`.
@@ -238,9 +238,12 @@ kind fail with `NX_ERROR_TYPE`.
 {{#include ../../tests/client_conformance/c/suite/contract.h:subscription_gap}}
 ```
 
-Read the cause, borrowed UTF-8 message and retry wait from a temporary restoration refusal.
-The wait is in nanoseconds. Keep reading: the same subscription can deliver rows after a later
-opening succeeds. This case observes that recovery through the live cluster.
+Read the cause, borrowed UTF-8 message and wait from a temporary restoration refusal. The wait is
+an `nx_restoration_wait`: the server's announcement, the end of the session's transaction, an
+answer to another of the session's requests, or a declared retry, the only one with a length, read
+in nanoseconds with `nx_event_restoration_retry_after`. Keep reading: the same subscription can
+deliver rows after a later opening succeeds. This case observes that recovery through the live
+cluster, after a refusal nothing announces.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:restoration_failed}}
@@ -262,10 +265,13 @@ attempt, and the next call tries again. The events are the Rust client's, coales
   `NX_CLOCK_EVENT_ENDED`, `NX_CLOCK_EVENT_INTERRUPTED` or `NX_CLOCK_EVENT_RESTORATION_FAILED` event
   apart, and `nx_clock_event_domain` borrows the name of the domain it concerns. A restoration
   failure reports that the session refused to attach an interrupted clock again, which it tries
-  again after the growing wait the Rust client reports. `nx_clock_event_restoration_cause` reads its
-  cause, `NX_RESTORATION_IN_TRANSACTION`, `NX_RESTORATION_REJECTED` or `NX_RESTORATION_FAILED`. The
-  event also carries the refusal message as borrowed UTF-8 bytes and that wait in nanoseconds, read
-  with `nx_clock_event_restoration_message` and `nx_clock_event_restoration_retry_after`.
+  again once the wait the Rust client reports ends. `nx_clock_event_restoration_cause` reads its
+  cause, `NX_RESTORATION_IN_TRANSACTION`, `NX_RESTORATION_REJECTED` or `NX_RESTORATION_FAILED`, and
+  `nx_clock_event_restoration_wait` its wait: `NX_RESTORATION_WAIT_TRANSACTION_END`,
+  `NX_RESTORATION_WAIT_REQUEST_ANSWERED` or `NX_RESTORATION_WAIT_RETRY`, never an announcement. The
+  event also carries the refusal message as borrowed UTF-8 bytes, read with
+  `nx_clock_event_restoration_message`, and only a declared retry its length in nanoseconds, read
+  with `nx_clock_event_restoration_retry_after`.
 - `nx_clock_event_generation` reads the `START` generation of a state or tick event,
   `nx_clock_event_state` the installation state of a state event, `nx_clock_event_paced` the period,
   skew, logical origin, UTC anchor and time rate of a paced one, `nx_clock_event_tick` the id,
@@ -283,9 +289,11 @@ may set basic credentials, a TLS requirement, a copied CA certificate, seed URLs
 deadlines before it calls `nx_session_connect`. The session copies the options, so the host may
 release them after the call. The Rust client validates endpoint origins and the 1 ms to 24 hour
 deadline bounds when connecting, and an HTTPS initial endpoint requires HTTPS for every later
-server. A subscription's `NX_EVENT_RESTORATION_FAILED` carries its refusal message and retry wait
-through `nx_event_restoration_message` and `nx_event_restoration_retry_after`, with the same
-borrowed-byte and nanosecond rules as the clock event. A wrong event kind returns `NX_ERROR_TYPE`.
+server. A subscription's `NX_EVENT_RESTORATION_FAILED` carries its refusal message and wait
+through `nx_event_restoration_message`, `nx_event_restoration_wait` and, for a declared retry,
+`nx_event_restoration_retry_after`, with the same borrowed-byte and nanosecond rules as the clock
+event. A wrong event kind, or reading a retry length of a wait for an event, returns
+`NX_ERROR_TYPE`.
 
 `nx_session_domain_clock` reads `domain_clock` for a domain the session follows as an
 `nx_domain_clock` reference, and writes NULL for a domain whose clock the session does not follow.
@@ -336,10 +344,12 @@ copying the mapping arithmetic.
 ```
 
 After `NX_CLOCK_EVENT_INTERRUPTED`, a temporarily refused attachment reports
-`NX_CLOCK_EVENT_RESTORATION_FAILED` with its typed cause, borrowed message and positive retry wait
-in nanoseconds. The library keeps retrying; a later `STATE` restores the clock without another
+`NX_CLOCK_EVENT_RESTORATION_FAILED` with its typed cause, borrowed message and typed wait. A
+transaction's refusal waits for the session's transaction to end, which has no length to read; when
+the session holds no transaction, the wait is over at once. The library keeps the attachment desired
+and attaches it again once the wait ends; a later `STATE` restores the clock without another
 application attach. This example runs independently in both C and C++ and follows a scenario's
-injected `IN_TRANSACTION` refusal:
+injected `IN_TRANSACTION` refusal of a session that holds no transaction:
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:clock_restoration_failed}}

@@ -171,6 +171,10 @@ pub(in crate::runtime) struct RuntimeInner {
     /// Volatile consumers and assignments for each client emitter executing on this node.
     pub(in crate::runtime) client_emitters:
         DashMap<DomainNodeRef, Arc<client_emitter::ClientEmitterEndpoint>, RandomState>,
+    /// Changes each time a client ingestor or a client emitter starts executing on this node, so
+    /// that an open refused because this node did not execute its endpoint learns when it might.
+    /// It carries no value: a waiter subscribes, then reads the registries above.
+    pub(in crate::runtime) client_endpoint_starts: watch::Sender<()>,
     /// Endpoint definitions and bound source lifetimes share one immutable publication.
     pub(in crate::runtime) endpoint_intake_routes: EndpointIntakeRoutes<EndpointIngestBinding>,
     pub(in crate::runtime) relay_boundary_fanouts: RelayBoundaryFanoutMap,

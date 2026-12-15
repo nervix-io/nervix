@@ -64,7 +64,9 @@ use nervix_consensus::{
     CommandExecutionTransactionTarget, ReplicatedTransaction,
 };
 use nervix_execution::Executor;
-use nervix_interconnect::SubscriptionInterestVisibilityRequest as RemoteSubscriptionInterestVisibilityRequest;
+use nervix_interconnect::{
+    RetryEnd, SubscriptionInterestVisibilityRequest as RemoteSubscriptionInterestVisibilityRequest,
+};
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeName, CommandExecutionReference, CreateRelay, CreateSchema,
     DomainName, FieldName, ParseAsType, RelayName, ScheduledModel, SchemaName, SubscriptionBinding,
@@ -93,7 +95,10 @@ use super::{
         append_command_result, command_batch_result, command_error, command_ok,
         completed_batch_result,
     },
-    session::outbound::{SessionOutbound, SubscriptionWithdrawal},
+    session::{
+        outbound::{SessionOutbound, SubscriptionWithdrawal},
+        refused_opens::{SubscriptionRefusalCause, SubscriptionRefusalPassing},
+    },
     session_service::SessionServiceImpl,
     transaction::{InspectingSession, TransactionQueueRefusal, transaction_status},
 };
@@ -184,6 +189,9 @@ pub(in crate::application) enum SubscriptionError {
         domain: DomainName,
         relay: RelayName,
         nodes: BTreeSet<ClusterNodeName>,
+        /// Whether every node that did not confirm the interest left the membership, so that
+        /// none of them is left to confirm it.
+        every_node_left: bool,
     },
     #[error(
         "failed to check subscription interest in relay '{relay}' in domain '{domain}' on node \
@@ -362,6 +370,9 @@ pub(in crate::application) struct RefusedSubscription {
     pub(in crate::application) refusal: SubscriptionRefusal,
     pub(in crate::application) message: String,
     pub(in crate::application) diagnostics: Vec<CommandDiagnostic>,
+    /// The subscription a refusal that can pass names, and what the session announces it after.
+    /// Absent for a refusal nothing announces.
+    pub(in crate::application) passing: Option<SubscriptionRefusalPassing>,
 }
 
 impl RefusedSubscription {
@@ -370,6 +381,25 @@ impl RefusedSubscription {
             refusal,
             message,
             diagnostics: Vec::new(),
+            passing: None,
+        })
+    }
+
+    /// A refusal of subscription `name` the session announces once `cause` has passed.
+    pub(in crate::application) fn passing(
+        refusal: SubscriptionRefusal,
+        message: String,
+        name: &SubscriptionName,
+        cause: SubscriptionRefusalCause,
+    ) -> Box<Self> {
+        Box::new(Self {
+            refusal,
+            message,
+            diagnostics: Vec::new(),
+            passing: Some(SubscriptionRefusalPassing {
+                name: name.clone(),
+                cause,
+            }),
         })
     }
 
@@ -382,6 +412,7 @@ impl RefusedSubscription {
             refusal,
             message: result.message,
             diagnostics: result.diagnostics,
+            passing: None,
         })
     }
 
@@ -395,6 +426,7 @@ impl RefusedSubscription {
             refusal,
             message,
             diagnostics: vec![diagnostic],
+            passing: None,
         })
     }
 }
@@ -1121,6 +1153,9 @@ impl SessionServiceImpl {
             }
         }
         let nodes = errors.keys().cloned().collect();
+        let every_node_left = errors
+            .values()
+            .all(|error| RetryEnd::of(error) == Some(RetryEnd::MemberLeft));
         let Some((_, first_error)) = errors.into_iter().next() else {
             return Ok(());
         };
@@ -1129,6 +1164,7 @@ impl SessionServiceImpl {
                 domain: domain.clone(),
                 relay: relay.clone(),
                 nodes,
+                every_node_left,
             }),
         )
     }
@@ -1320,13 +1356,16 @@ impl SessionServiceImpl {
     /// applied yet, refuses for now instead, as it refuses a producer or consumer open.
     pub(in crate::application) fn committed_state_refusal(
         &self,
+        name: &SubscriptionName,
         refusal: SubscriptionRefusal,
         message: String,
     ) -> Box<RefusedSubscription> {
         if !self.inner.runtime_admission.is_admitted() {
-            return RefusedSubscription::new(
+            return RefusedSubscription::passing(
                 SubscriptionRefusal::Unavailable,
                 "the serving node is catching up with committed domain state".to_string(),
+                name,
+                SubscriptionRefusalCause::NodeNotReady,
             );
         }
         RefusedSubscription::new(refusal, message)
@@ -1391,17 +1430,22 @@ impl SessionServiceImpl {
                     subscription.relay.as_str(),
                     domain.as_str()
                 );
-                let mut refused =
-                    self.committed_state_refusal(SubscriptionRefusal::RelayNotFound, message);
+                let mut refused = self.committed_state_refusal(
+                    &subscription.name,
+                    SubscriptionRefusal::RelayNotFound,
+                    message,
+                );
                 if let SubscriptionRefusal::RelayNotFound = refused.refusal {
                     refused.diagnostics.push(diagnostic);
                 }
                 return Err(refused);
             }
             Err(err) => {
-                return Err(RefusedSubscription::new(
+                return Err(RefusedSubscription::passing(
                     SubscriptionRefusal::Unavailable,
                     format!("failed to resolve relay for subscription: {err:#}"),
+                    &subscription.name,
+                    SubscriptionRefusalCause::Schedule,
                 ));
             }
         };
@@ -1432,12 +1476,14 @@ impl SessionServiceImpl {
         let row_schema = match subscription_row_schema(&payload_schema, branch) {
             Ok(schema) => schema,
             Err(error) => {
-                return Err(RefusedSubscription::new(
+                return Err(RefusedSubscription::passing(
                     SubscriptionRefusal::Unavailable,
                     format!(
                         "failed to describe the rows of relay '{}': {error:#}",
                         subscription.relay.as_str(),
                     ),
+                    &subscription.name,
+                    SubscriptionRefusalCause::Schedule,
                 ));
             }
         };
@@ -1445,6 +1491,7 @@ impl SessionServiceImpl {
             && *expected != row_schema
         {
             return Err(self.committed_state_refusal(
+                &subscription.name,
                 SubscriptionRefusal::RelayChanged,
                 format!(
                     "relay '{}' in domain '{}' was redefined, so it no longer announces the \
@@ -1493,18 +1540,22 @@ impl SessionServiceImpl {
         let opening = match opening {
             Ok(opening) => opening,
             Err(error) => {
-                return Err(RefusedSubscription::new(
+                return Err(RefusedSubscription::passing(
                     SubscriptionRefusal::Unavailable,
                     format!(
                         "failed to describe the rows of relay '{}': {error:#}",
                         subscription.relay.as_str(),
                     ),
+                    &subscription.name,
+                    SubscriptionRefusalCause::Schedule,
                 ));
             }
         };
 
         let relay = subscription.relay.clone();
         let runtime_revision = self.inner.consensus.current_runtime_state().await.revision;
+        // Nothing announces that every live node made the revision ready yet, so this refusal is a
+        // declared retry. https://app.clickup.com/t/1k5v1m772af
         if let Err(err) = self.wait_for_runtime_revision(runtime_revision).await {
             return Err(RefusedSubscription::new(
                 SubscriptionRefusal::Unavailable,
@@ -1522,14 +1573,31 @@ impl SessionServiceImpl {
             .await
         {
             lease.release().await;
+            let message = format!(
+                "failed to register subscription interest for relay '{}' in domain '{}': {error:#}",
+                relay.as_str(),
+                domain.as_str(),
+            );
+            // A node that left confirms nothing any more, so the next attempt waits for no one it
+            // waited for; any other failure nothing announces.
+            let every_node_left = matches!(
+                error.current_context(),
+                SubscriptionError::InterestNotVisible {
+                    every_node_left: true,
+                    ..
+                }
+            );
+            if every_node_left {
+                return Err(RefusedSubscription::passing(
+                    SubscriptionRefusal::Unavailable,
+                    message,
+                    &subscription.name,
+                    SubscriptionRefusalCause::Passed,
+                ));
+            }
             return Err(RefusedSubscription::new(
                 SubscriptionRefusal::Unavailable,
-                format!(
-                    "failed to register subscription interest for relay '{}' in domain '{}': \
-                     {error:#}",
-                    relay.as_str(),
-                    domain.as_str(),
-                ),
+                message,
             ));
         }
         let definition = RelaySubscriptionDefinition::new(compiled_schema, parametrization);
@@ -1544,13 +1612,29 @@ impl SessionServiceImpl {
                 if matches!(error.current_context(), RuntimeError::RelayRedefined { .. }) =>
             {
                 lease.release().await;
-                return Err(RefusedSubscription::new(
+                return Err(RefusedSubscription::passing(
                     SubscriptionRefusal::Unavailable,
                     format!(
                         "failed to subscribe to relay '{}': it was redefined while the \
                          subscription was being created; subscribe again",
                         relay.as_str()
                     ),
+                    &subscription.name,
+                    SubscriptionRefusalCause::Passed,
+                ));
+            }
+            Err(err)
+                if matches!(
+                    err.current_context(),
+                    RuntimeError::RelayNotInstantiated { .. }
+                ) =>
+            {
+                lease.release().await;
+                return Err(RefusedSubscription::passing(
+                    SubscriptionRefusal::Unavailable,
+                    format!("failed to subscribe to relay '{}': {err:#}", relay.as_str()),
+                    &subscription.name,
+                    SubscriptionRefusalCause::LocalInstallation,
                 ));
             }
             Err(err) => {

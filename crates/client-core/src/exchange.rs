@@ -29,12 +29,13 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
     self as wire, BufferedWasmStateRead, CancelRequest, ClientFrame, ClientMessage, ClientRequest,
     ClientRequestKind, DescribeRecord, DomainInfo, EncodedFrame, Leadership,
-    OpenIngestorDisposition, ProducerId, Reply, ReplyBody, ReplyBodyKind, RequestId, RowSchema,
-    ServerFrame, ServerMessage, SessionLimits, SubscribeDisposition, SubscriptionHandle,
-    SubscriptionOpened, TransferAssembly, TransferPart, UnsubscribeDisposition, VerifiedFrame,
-    WaitingOperation, WasmStateReadSequence, WasmStateRecord, grpc::EXCHANGE_PATH,
+    OpenIngestorDisposition, ProducerId, RefusedOpenAvailable, RefusedOpenKind, Reply, ReplyBody,
+    ReplyBodyKind, RequestId, RowSchema, ServerFrame, ServerMessage, SessionLimits,
+    SubscribeDisposition, SubscriptionHandle, SubscriptionOpened, TransferAssembly, TransferPart,
+    UnsubscribeDisposition, VerifiedFrame, WaitingOperation, WasmStateReadSequence,
+    WasmStateRecord, grpc::EXCHANGE_PATH,
 };
-use nervix_models::{CommandExecutionReference, RelayName};
+use nervix_models::{CommandExecutionReference, RelayName, TransactionStatus};
 use nervix_primitives::{
     stream::{Stream, StreamExt as _, wrappers::ReceiverStream},
     sync::{
@@ -56,6 +57,7 @@ use crate::{
     error::{ClientError, RequestKind},
     events::{ServerEvent, SubscriptionEvent, SubscriptionRowsEvent},
     producer::ProducerRegistry,
+    refused_opens::RefusedOpenWaiters,
     subscriptions::DesiredSubscriptions,
 };
 
@@ -484,6 +486,10 @@ pub(crate) struct EventTargets {
     pub(crate) producers: ProducerRegistry,
     /// Desired native emitter consumers and their current attachments.
     pub(crate) consumers: crate::consumer::DesiredConsumers,
+    /// The transaction the client last learned its session holds. It is published only when it
+    /// changes, so a restoration the session refused while it holds a transaction can wait for
+    /// the transaction to end.
+    pub(crate) transaction: watch::Sender<Option<TransactionStatus>>,
 }
 
 impl EventTargets {
@@ -495,6 +501,18 @@ impl EventTargets {
         self.subscriptions.begin(&generation, limits)?;
         self.notices.begin(&generation, limits)?;
         Ok(generation)
+    }
+
+    /// Records the transaction the client learned its session holds, and publishes it only when
+    /// it changed, so a waiter woken by its own reading of an unchanged status never wakes again.
+    pub(crate) fn publish_transaction(&self, status: Option<TransactionStatus>) {
+        self.transaction.send_if_modified(|current| {
+            if *current == status {
+                return false;
+            }
+            *current = status;
+            true
+        });
     }
 
     pub(crate) fn close_generation(&self, generation: &Arc<()>) {
@@ -535,6 +553,7 @@ impl SessionEvents {
                 clocks: DomainClockAttachments::new(),
                 producers: ProducerRegistry::default(),
                 consumers: crate::consumer::DesiredConsumers::default(),
+                transaction: watch::channel(None).0,
             },
             leadership: observed_leadership,
             domains: Mutex::new(observed_domains),
@@ -589,6 +608,22 @@ impl ExchangeRequests {
         })
     }
 
+    /// Registers the waiter of an open `request_id` sends for the server's announcement that it can
+    /// be sent again, before the open's frame is sent. `None` once the exchange has ended.
+    pub(crate) fn await_refused_open(
+        &self,
+        kind: RefusedOpenKind,
+        request_id: RequestId,
+    ) -> Option<RefusedOpenWait> {
+        let announced = self.pending.lock().await_refused_open(kind, request_id)?;
+        Some(RefusedOpenWait {
+            kind,
+            request_id,
+            announced,
+            pending: self.pending.clone(),
+        })
+    }
+
     /// Asks the server to cancel `target`, a request of this exchange that waits for its reply,
     /// under an identity of the cancellation's own. The server answers the cancellation and ends
     /// `target` with a terminal reply of its own, which alone decides what became of it, so the
@@ -610,6 +645,42 @@ impl ExchangeRequests {
             return None;
         }
         Some(cancellation)
+    }
+}
+
+/// The wait of one refused open for the server's announcement that it can be sent again. Dropping
+/// it withdraws the open's waiter, so an open whose restoration ended leaves none behind.
+pub(crate) struct RefusedOpenWait {
+    kind: RefusedOpenKind,
+    request_id: RequestId,
+    announced: oneshot::Receiver<()>,
+    pending: Arc<SyncMutex<PendingReplies>>,
+}
+
+/// How the wait of a refused open ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefusedOpenWaitEnd {
+    /// The server announced that the open can be sent again.
+    Announced,
+    /// The exchange ended, and no announcement follows.
+    ExchangeEnded,
+}
+
+impl RefusedOpenWait {
+    /// Waits for the announcement. It ends at once when the announcement arrived before the wait.
+    pub(crate) async fn announced(&mut self) -> RefusedOpenWaitEnd {
+        match (&mut self.announced).await {
+            Ok(()) => RefusedOpenWaitEnd::Announced,
+            Err(_) => RefusedOpenWaitEnd::ExchangeEnded,
+        }
+    }
+}
+
+impl Drop for RefusedOpenWait {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .withdraw_refused_open(self.kind, self.request_id);
     }
 }
 
@@ -814,6 +885,13 @@ pub(crate) enum PendingReplies {
         /// The open state alone keeps the frame reader waiting. Dropping it ends that wait even
         /// when the transport never sends another frame.
         reader_ending: watch::Sender<()>,
+        /// How many terminal replies the exchange received while someone watched, wrapping. Each
+        /// frees the place its request held among the session's requests in flight. Dropping it
+        /// with the open state tells every subscriber that the exchange ended.
+        answered: watch::Sender<u64>,
+        /// The refused opens that wait for the server to announce they can be sent again. They are
+        /// dropped with the open state, so each waiter observes the end of its exchange.
+        refused: RefusedOpenWaiters,
     },
     /// The exchange ended. Its waiters were dropped, so each observed the closed session once,
     /// and a request registered now would never be answered.
@@ -1014,14 +1092,62 @@ impl PendingReplies {
             next_request_id: Some(RequestId::new(NonZeroU64::MIN)),
             waiters: HashMap::default(),
             reader_ending: watch::channel(()).0,
+            answered: watch::channel(0).0,
+            refused: RefusedOpenWaiters::default(),
         }
     }
 
     /// Registers before the reader waits for frames. An already closed registry needs no wait.
-    fn observe_end(&self) -> Option<watch::Receiver<()>> {
+    /// Nothing is sent on it: its receiver's wait ends only once the exchange ends.
+    pub(crate) fn observe_end(&self) -> Option<watch::Receiver<()>> {
         match self {
             Self::Open { reader_ending, .. } => Some(reader_ending.subscribe()),
             Self::Closed(_) => None,
+        }
+    }
+
+    /// Subscribes to the count of terminal replies the exchange receives from now on: only how
+    /// far it moved since the subscription means anything. Its receiver's wait fails once the
+    /// exchange ends; `None` when it already has.
+    pub(crate) fn observe_answers(&self) -> Option<watch::Receiver<u64>> {
+        match self {
+            Self::Open { answered, .. } => Some(answered.subscribe()),
+            Self::Closed(_) => None,
+        }
+    }
+
+    /// Registers the waiter of an open `request_id` sends for the announcement that it can be
+    /// sent again. `None` once the exchange has ended, which no announcement follows.
+    fn await_refused_open(
+        &mut self,
+        kind: RefusedOpenKind,
+        request_id: RequestId,
+    ) -> Option<oneshot::Receiver<()>> {
+        match self {
+            Self::Open { refused, .. } => Some(refused.register(kind, request_id)),
+            Self::Closed(_) => None,
+        }
+    }
+
+    fn withdraw_refused_open(&mut self, kind: RefusedOpenKind, request_id: RequestId) {
+        if let Self::Open { refused, .. } = self {
+            refused.withdraw(kind, request_id);
+        }
+    }
+
+    /// Hands the server's announcement to the refused open it names.
+    pub(crate) fn announce_refused_open(&mut self, available: RefusedOpenAvailable) {
+        if let Self::Open { refused, .. } = self {
+            refused.announce(available);
+        }
+    }
+
+    /// How many refused opens wait for an announcement.
+    #[cfg(test)]
+    pub(crate) fn refused_opens_waiting(&self) -> usize {
+        match self {
+            Self::Open { refused, .. } => refused.waiting(),
+            Self::Closed(_) => 0,
         }
     }
 
@@ -1086,6 +1212,39 @@ impl PendingReplies {
             Self::Open { waiters, .. } => waiters.remove(&request_id),
             Self::Closed(_) => None,
         }
+    }
+
+    /// Removes the waiter of `request_id` because its terminal reply arrived, and tells whoever
+    /// waits for one of the session's requests to be answered. Every terminal reply frees a place
+    /// among the session's requests in flight, so it is told even when no waiter is left.
+    fn answer_waiter(&mut self, request_id: RequestId) -> Option<PendingReply> {
+        let Self::Open {
+            waiters, answered, ..
+        } = self
+        else {
+            return None;
+        };
+        let waiter = waiters.remove(&request_id);
+        // Receivers subscribe under the registry's lock, which the reader holds here, so a reply
+        // that finds none has nobody to tell.
+        if answered.receiver_count() > 0 {
+            answered.send_modify(|answers| {
+                *answers = nervix_primitives::expect_lint!(
+                    nervix::clamped_arithmetic,
+                    "the count is modular: a subscriber reads only its distance from the count it \
+                     started at",
+                    answers.wrapping_add(1)
+                );
+            });
+        }
+        waiter
+    }
+
+    /// Takes the waiter of `request_id` for its terminal reply, as the reader does when the reply
+    /// arrives.
+    #[cfg(test)]
+    pub(crate) fn answer(&mut self, request_id: RequestId) -> Option<oneshot::Sender<ReplyBody>> {
+        self.answer_waiter(request_id).map(|waiter| waiter.reply)
     }
 
     /// Ends the exchange's requests. Every waiter is dropped, so each observes the closed session
@@ -1290,7 +1449,7 @@ impl ExchangeReader {
             return Self::violated(error, "finishing a streamed WASM state command");
         }
         let mut pending = self.pending.lock();
-        let waiter = pending.take_waiter(reply.request_id);
+        let waiter = pending.answer_waiter(reply.request_id);
         if let Some(waiter) = &waiter
             && let Some(end) = waiter.expected.violated_by(&reply.body)
         {
@@ -1530,6 +1689,10 @@ impl ExchangeReader {
             }
             wire::ServerEvent::ProducerEnded(ended) => {
                 self.emitters.producers.ended(&self.generation, ended);
+                ReaderFlow::Continue
+            }
+            wire::ServerEvent::RefusedOpenAvailable(available) => {
+                self.pending.lock().announce_refused_open(available);
                 ReaderFlow::Continue
             }
             // No reply follows for any request still in flight; the waiters observe the closed

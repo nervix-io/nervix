@@ -238,6 +238,7 @@ impl Runtime {
                 state_replication_routing: Default::default(),
                 client_ingestors: DashMap::default(),
                 client_emitters: DashMap::default(),
+                client_endpoint_starts: watch::channel(()).0,
                 endpoint_intake_routes: EndpointIntakeRoutes::default(),
                 relay_boundary_fanouts: DashMap::default(),
                 events,

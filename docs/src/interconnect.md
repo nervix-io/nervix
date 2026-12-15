@@ -656,7 +656,9 @@ The subscription-interest visibility request includes the advertisement version,
 wire fingerprint fences that request shape during connection setup. The fingerprint also covers
 the opening of a client consumer stream with the largest delivery chunk its serving node announces.
 It also covers the held memory observation: the `describe_held_memory` request and the report
-that answers it, a node's total and its line for each kind of holder.
+that answers it, a node's total and its line for each kind of holder, and the
+`client_endpoints_awaited` request with the client endpoints it names and the answer that names
+those executing ([Awaited Client Endpoints](#awaited-client-endpoints)).
 
 The fingerprint also fences typed PBKDF2-HMAC-SHA-512 credentials in consensus commands and the persisted uniform verification-work count in snapshot metadata. Cost validation occurs during decoding before any authentication work is admitted.
 
@@ -2919,6 +2921,44 @@ relay, and no property splits a delivery at arbitrary bytes; Shuttle checks hold
 asking for the next delivery only once its client took the last one, whether the client keeps
 reading, stops reading or the stream ends first. `client-emitter-deliveries` holds the Arrow IPC
 stream those chunks carry, from the emitter that writes it to the client library that decodes it.
+
+## Awaited Client Endpoints
+
+A session refuses a producer or consumer open as `EndpointUnavailable` when the node the committed
+schedule places the client ingestor or client emitter on does not execute it yet, or when the link
+to that node ended before it answered, and announces the refused open once that node does
+([Refused Opens And Their
+Announcements](./client-session-protocol.md#refused-opens-and-their-announcements)). The serving node
+learns it from that node with one typed `client_endpoints_awaited` request in the management class
+and its shared subquota. The request names every client endpoint, a domain and its client ingestor
+or client emitter, that the serving node's refused opens wait for on that node, each once. The
+executing node answers as soon as it executes one of them, at once when it already does, naming
+exactly the named endpoints it executes: a client ingestor whose execution it installed, or a client
+emitter whose endpoint takes consumers. It reads its own registries after it subscribes to its
+announcement that a client endpoint started, so an endpoint that starts while it reads still answers
+the request.
+
+The request has no deadline of its own. It is held on its peer's live connection for as long as no
+named endpoint executes, and ends, as every typed request does, with its answer, with the requester
+that withdraws it, or when liveness or membership end the peer ([Liveness And
+Deadlines](#liveness-and-deadlines)). The serving node sends it with `Transport::retry`, so a link
+that breaks under it sends it again once a connection returns ([Sending A Request
+Again](#sending-a-request-again)). Each refused open that waits on it also waits for the next
+committed schedule change and for the node leaving the membership, whichever comes first; an open
+refused because its link ended also waits for a connection to that node established after the open
+was sent.
+
+A serving node keeps at most one such request outstanding to each executing node, whatever the
+number of its sessions and their refused opens: it occupies at most one shared management slot per
+pair of nodes, and names at most the client endpoints the schedule places on the executing node.
+It sends the request again when an endpoint joins or leaves the set it waits for. An endpoint the
+answer names leaves the set at once and ends the waits of the opens that awaited it; the request
+goes again for the endpoints that remain. A request whose retries end unanswered, because no later
+send can carry it, ends every wait it served, so each refused open is announced and opened again
+rather than waiting for nothing, and the request is not sent again until the set changes. The
+Turmoil scenario `transport::client_endpoints::an_awaited_client_endpoint_is_answered_once_it_executes_across_a_broken_link`
+holds the request across a partition that liveness closes the connection under, sends it again once
+the link returns, and requires the answer to name exactly the awaited endpoint that started.
 
 ## Domain Clock Progress
 

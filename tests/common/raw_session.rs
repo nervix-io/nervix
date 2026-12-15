@@ -1124,8 +1124,11 @@ impl TestSession {
             ServerEvent::DomainClockAttachmentEnded(ended) => {
                 self.file_clock_frame(TestClockFrame::Ended(ended));
             }
-            // Producers are driven through the producer session, never through this one.
+            // Producers are driven through the producer session, never through this one, and this
+            // session restores nothing, so an announcement that a refused open may open again
+            // finds no restoration to wake.
             ServerEvent::ProducerAdmissionChanged(_)
+            | ServerEvent::RefusedOpenAvailable(_)
             | ServerEvent::ProducerEnded(_)
             | ServerEvent::Leadership(_)
             | ServerEvent::Domains(_)

@@ -217,6 +217,12 @@ impl ApplicationProgressState {
         progress
     }
 
+    /// Subscribes to this incarnation's own progress record, which changes whenever it advances or
+    /// records a failure.
+    pub(in crate::application) fn subscribe_local(&self) -> watch::Receiver<ApplicationProgress> {
+        self.inner.local.subscribe()
+    }
+
     /// A view of this state for one barrier.
     pub(in crate::application) fn observer(&self) -> ApplicationProgressObserver {
         ApplicationProgressObserver {

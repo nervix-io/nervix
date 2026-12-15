@@ -11,9 +11,9 @@
 //! event alive for as long as the view exists. Columns are read through the wire contract's
 //! checked views; the batch was held to its schema when the event was created.
 
-use std::{ffi::c_int, time::Duration};
+use std::ffi::c_int;
 
-use nervix_client_core::{SubscriptionEvent, SubscriptionHandle, wire::CellView};
+use nervix_client_core::{self as core, SubscriptionEvent, SubscriptionHandle, wire::CellView};
 use nervix_client_host as host;
 use pyo3::{
     ffi,
@@ -23,7 +23,7 @@ use pyo3::{
 
 use crate::{
     batch::Batch,
-    enums::{CellState, EndReason, EventKind, Part, RestorationCause},
+    enums::{CellState, EndReason, EventKind, Part, RestorationCause, RestorationWait},
     errors,
     schema::Schema,
     values,
@@ -63,21 +63,25 @@ impl Subscription {
     }
 }
 
-/// A restoration the session's server refused for now: why, and how long the session waits
-/// before its next attempt, in nanoseconds.
+/// A restoration the session's server refused for now: why, and what the session waits for before
+/// its next attempt.
 #[pyclass(frozen, module = "nervix_client")]
 pub(crate) struct RestorationFailure {
     cause: RestorationCause,
     message: String,
-    retry_after: Duration,
+    wait: core::RestorationWait,
 }
 
 impl RestorationFailure {
-    pub(crate) fn new(cause: host::RestorationCause, message: &str, retry_after: Duration) -> Self {
+    pub(crate) fn new(
+        cause: host::RestorationCause,
+        message: &str,
+        wait: core::RestorationWait,
+    ) -> Self {
         Self {
             cause: RestorationCause::from(cause),
             message: message.to_owned(),
-            retry_after,
+            wait,
         }
     }
 }
@@ -95,10 +99,20 @@ impl RestorationFailure {
         &self.message
     }
 
-    /// How long, in nanoseconds, the session waits before it tries again.
+    /// What the session waits for before it tries again.
     #[getter]
-    fn retry_after_nanos(&self) -> u64 {
-        host::nanos(self.retry_after)
+    fn wait(&self) -> RestorationWait {
+        RestorationWait::from(host::RestorationWaitKind::from(self.wait))
+    }
+
+    /// How long, in nanoseconds, the session waits before it tries again when it waits for a
+    /// declared retry; `None` when it waits for an event.
+    #[getter]
+    fn retry_after_nanos(&self) -> Option<u64> {
+        match host::declared_retry(self.wait) {
+            Ok(after) => Some(host::nanos(after)),
+            Err(_) => None,
+        }
     }
 }
 
@@ -152,7 +166,7 @@ impl Event {
         Some(RestorationFailure::new(
             host::RestorationCause::from(failure.cause),
             &failure.message,
-            failure.retry_after,
+            failure.wait,
         ))
     }
 

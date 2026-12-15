@@ -777,6 +777,8 @@ static void test_boundary_public_enumeration_domains(void) {
     DOMAIN(nx_restoration_cause, NX_RESTORATION_IN_TRANSACTION, NX_RESTORATION_INVALID_STATEMENT,
         NX_RESTORATION_NAME_IN_USE, NX_RESTORATION_INVALID_FILTER, NX_RESTORATION_UNAVAILABLE,
         NX_RESTORATION_REJECTED, NX_RESTORATION_FAILED);
+    DOMAIN(nx_restoration_wait, NX_RESTORATION_WAIT_ANNOUNCEMENT, NX_RESTORATION_WAIT_TRANSACTION_END,
+        NX_RESTORATION_WAIT_REQUEST_ANSWERED, NX_RESTORATION_WAIT_RETRY);
     DOMAIN(nx_clock_event_kind, NX_CLOCK_EVENT_STATE, NX_CLOCK_EVENT_TICK, NX_CLOCK_EVENT_ENDED,
         NX_CLOCK_EVENT_INTERRUPTED, NX_CLOCK_EVENT_RESTORATION_FAILED);
     DOMAIN(nx_clock_state, NX_CLOCK_STOPPED, NX_CLOCK_UNINSTALLED, NX_CLOCK_UNPACED, NX_CLOCK_PACED);
@@ -1608,9 +1610,11 @@ static void test_b7_subscription_gap_end_and_variant_accessors(void) {
     nx_event_subscription(before, &name, &name_len, &generation);
     REQUIRE(suite_equal(name, name_len, "c_gap") && generation > 0);
     nx_restoration_cause cause = NX_RESTORATION_FAILED;
+    nx_restoration_wait wait = NX_RESTORATION_WAIT_ANNOUNCEMENT;
     uint64_t retry_after = 0;
     suite_kind(nx_event_restoration_cause(before, &cause), NX_ERROR_TYPE);
     suite_kind(nx_event_restoration_message(before, &name, &name_len), NX_ERROR_TYPE);
+    suite_kind(nx_event_restoration_wait(before, &wait), NX_ERROR_TYPE);
     suite_kind(nx_event_restoration_retry_after(before, &retry_after), NX_ERROR_TYPE);
     nx_end_reason ended = NX_END_RELAY_CHANGED;
     suite_kind(nx_event_end_reason(before, &ended), NX_ERROR_TYPE);
@@ -1675,13 +1679,19 @@ static void test_b7_refused_subscription_restoration_reports_its_cause_and_recov
     HOLD(nx_event, event);
     REQUIRE(nx_event_kind_of(event) == NX_EVENT_RESTORATION_FAILED);
     nx_restoration_cause cause = NX_RESTORATION_FAILED;
+    nx_restoration_wait wait = NX_RESTORATION_WAIT_ANNOUNCEMENT;
     const uint8_t *message = NULL, *name = NULL;
     size_t message_len = 0, name_len = 0;
     uint64_t retry_after = 0, generation = 0;
     suite_check(nx_event_restoration_cause(event, &cause));
     suite_check(nx_event_restoration_message(event, &message, &message_len));
+    REQUIRE(cause == NX_RESTORATION_UNAVAILABLE && message != NULL && message_len > 0);
+    /* Nothing announces this refusal's end, so the library sends the opening again after a
+       declared retry; any other wait ends at its event and has no length. */
+    suite_check(nx_event_restoration_wait(event, &wait));
+    REQUIRE(wait == NX_RESTORATION_WAIT_RETRY);
     suite_check(nx_event_restoration_retry_after(event, &retry_after));
-    REQUIRE(cause == NX_RESTORATION_UNAVAILABLE && message != NULL && message_len > 0 && retry_after > 0);
+    REQUIRE(retry_after > 0);
     nx_event_subscription(event, &name, &name_len, &generation);
     REQUIRE(suite_equal(name, name_len, "c_refused") && generation > 0);
     // ANCHOR_END: restoration_failed
@@ -1773,18 +1783,23 @@ static void test_b9_refused_clock_restoration_reports_its_cause_and_recovers(voi
     HOLD(nx_clock_event, event);
     REQUIRE(nx_clock_event_kind_of(event) == NX_CLOCK_EVENT_RESTORATION_FAILED);
     nx_restoration_cause cause = NX_RESTORATION_FAILED;
+    nx_restoration_wait wait = NX_RESTORATION_WAIT_RETRY;
     const uint8_t *message = NULL, *domain = NULL;
     size_t message_len = 0, domain_len = 0;
     uint64_t retry_after = 0;
     suite_check(nx_clock_event_restoration_cause(event, &cause));
     suite_check(nx_clock_event_restoration_message(event, &message, &message_len));
-    suite_check(nx_clock_event_restoration_retry_after(event, &retry_after));
+    suite_check(nx_clock_event_restoration_wait(event, &wait));
     nx_clock_event_domain(event, &domain, &domain_len);
     REQUIRE(suite_equal(domain, domain_len, suite_env("NERVIX_PROBE_DOMAIN")));
     REQUIRE(cause == NX_RESTORATION_IN_TRANSACTION);
-    REQUIRE(message != NULL && message_len > 0 && retry_after > 0);
+    REQUIRE(message != NULL && message_len > 0);
+    /* A transaction's refusal waits for the transaction to end, which no timer measures. */
+    REQUIRE(wait == NX_RESTORATION_WAIT_TRANSACTION_END);
+    suite_kind(nx_clock_event_restoration_retry_after(event, &retry_after), NX_ERROR_TYPE);
     suite_drop(event);
-    /* The library keeps the attachment desired and retries it. */
+    /* The library keeps the attachment desired and attaches it again once the session holds no
+       transaction, which this session never opened. */
     bool restored = false;
     while (!restored) {
         suite_check(nx_session_next_clock_event(following, cancel, &event));
@@ -1801,6 +1816,8 @@ static void test_b9_refused_clock_restoration_reports_its_cause_and_recovers(voi
             REQUIRE(nx_clock_event_kind_of(event) == NX_CLOCK_EVENT_RESTORATION_FAILED);
             suite_check(nx_clock_event_restoration_cause(event, &cause));
             REQUIRE(cause == NX_RESTORATION_IN_TRANSACTION);
+            suite_check(nx_clock_event_restoration_wait(event, &wait));
+            REQUIRE(wait == NX_RESTORATION_WAIT_TRANSACTION_END);
         }
         suite_drop(event);
     }
@@ -1894,12 +1911,14 @@ static void test_b9_clock_events_retain_release_and_restore_after_a_gap(void) {
     nx_clock_state state = NX_CLOCK_STOPPED;
     nx_clock_end_reason ending = NX_CLOCK_END_DOMAIN_REMOVED;
     nx_restoration_cause cause = NX_RESTORATION_FAILED;
+    nx_restoration_wait waiting = NX_RESTORATION_WAIT_RETRY;
     uint64_t wait = 0;
     suite_kind(nx_clock_event_state(event, &state), NX_ERROR_TYPE);
     suite_kind(nx_clock_event_paced(event, NULL, NULL, NULL, NULL, NULL), NX_ERROR_TYPE);
     suite_kind(nx_clock_event_end_reason(event, &ending), NX_ERROR_TYPE);
     suite_kind(nx_clock_event_restoration_cause(event, &cause), NX_ERROR_TYPE);
     suite_kind(nx_clock_event_restoration_message(event, &domain, &length), NX_ERROR_TYPE);
+    suite_kind(nx_clock_event_restoration_wait(event, &waiting), NX_ERROR_TYPE);
     suite_kind(nx_clock_event_restoration_retry_after(event, &wait), NX_ERROR_TYPE);
     suite_peer_cut(peer, true);
     bool interrupted = false;

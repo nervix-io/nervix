@@ -437,16 +437,77 @@ impl Loopback {
         ClientMessage::decode(&frame).assured("a request the client encoded decodes")
     }
 
-    /// Completes a waiter directly; dispatcher witnesses separately route encoded frames.
+    /// Completes a waiter directly, as the reader does when its reply arrives; dispatcher witnesses
+    /// separately route encoded frames.
     async fn answer(&self, request: RequestId, body: ReplyBody) {
         let waiter = self
             .pending
             .lock()
-            .take(request)
+            .answer(request)
             .assured("the request waits for its reply");
         waiter
             .send(body)
             .assured("the client waits for the reply to its request");
+    }
+
+    /// Answers a request of the client other than any the test reads, as a session does when one
+    /// of the client's earlier requests completes and frees its place among those in flight.
+    #[cfg(not(feature = "shuttle"))]
+    fn answer_another_request(&self) {
+        let mut pending = self.pending.lock();
+        let other = pending
+            .register(crate::exchange::ExpectedReply::of(
+                &ClientRequest::ListDomains,
+            ))
+            .assured("the exchange takes requests");
+        let waiter = pending
+            .answer(other.request_id)
+            .assured("the request waits for its reply");
+        drop(waiter);
+    }
+
+    /// Announces that the refused open `request` can be sent again, as the reader does when the
+    /// server's announcement arrives.
+    #[cfg(not(feature = "shuttle"))]
+    fn announce(&self, kind: nervix_client_wire::RefusedOpenKind, request: RequestId) {
+        self.pending
+            .lock()
+            .announce_refused_open(nervix_client_wire::RefusedOpenAvailable {
+                kind,
+                request_id: request,
+            });
+    }
+
+    /// How many refused opens of the current exchange wait for an announcement.
+    #[cfg(not(feature = "shuttle"))]
+    fn refused_opens_waiting(&self) -> usize {
+        self.pending.lock().refused_opens_waiting()
+    }
+
+    /// Whether every restoration of the client stopped waiting: each holds a subscription to the
+    /// session's transaction while it follows its request.
+    #[cfg(not(feature = "shuttle"))]
+    fn restorations_stopped(&self) -> bool {
+        self.client
+            .inner
+            .events
+            .emitters
+            .transaction
+            .receiver_count()
+            == 0
+    }
+
+    /// Waits until `condition` holds, well within the deadline: a millisecond at a time, so a
+    /// paused clock advances while it waits and a condition that never holds fails the test.
+    #[cfg(not(feature = "shuttle"))]
+    async fn eventually(&self, what: &str, condition: impl Fn(&Self) -> bool) {
+        let reached = nervix_primitives::time::timeout(DEADLINE, async {
+            while !condition(self) {
+                nervix_primitives::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(reached.is_ok(), "{what}");
     }
 
     /// Replaces the exchange the way a reconnect does, restoring on the replacement what the
@@ -496,6 +557,7 @@ fn reader_fixture(capacity: usize) -> ReaderFixture {
         clocks: crate::domain_clock::DomainClockAttachments::new(),
         producers: crate::producer::ProducerRegistry::default(),
         consumers: crate::consumer::DesiredConsumers::default(),
+        transaction: watch::channel(None).0,
     };
     let generation = emitters
         .begin_generation(&nervix_client_wire::SessionLimits::DEFAULT)
@@ -1002,6 +1064,7 @@ async fn event_queue_counts_retained_bytes_as_well_as_records() {
         clocks: crate::domain_clock::DomainClockAttachments::new(),
         producers: crate::producer::ProducerRegistry::default(),
         consumers: crate::consumer::DesiredConsumers::default(),
+        transaction: watch::channel(None).0,
     };
     let generation = emitters
         .begin_generation(&nervix_client_wire::SessionLimits::DEFAULT)
@@ -1181,6 +1244,8 @@ async fn an_exchange_that_used_every_identity_takes_no_further_requests() {
         next_request_id: Some(RequestId::new(NonZeroU64::MAX)),
         waiters: ahash::HashMap::default(),
         reader_ending: nervix_primitives::sync::watch::channel(()).0,
+        answered: nervix_primitives::sync::watch::channel(0).0,
+        refused: crate::refused_opens::RefusedOpenWaiters::default(),
     };
     let last = pending
         .register(listing())
@@ -1754,7 +1819,11 @@ async fn execute_rejects_subscription_statements_in_a_batch() {
 #[nervix_primitives::test]
 async fn execute_rejects_client_local_command_during_transaction() {
     let client = test_client("default");
-    *client.inner.transaction.lock().await = Some(open_transaction("tx-1", 0));
+    client
+        .inner
+        .events
+        .emitters
+        .publish_transaction(Some(open_transaction("tx-1", 0)));
 
     let outcome = client
         .execute("USE prod;")
@@ -1882,7 +1951,10 @@ async fn subscription_diagnostics_address_the_query_the_caller_passed() {
         .answer(
             request.request_id,
             ReplyBody::Subscribe(SubscribeOutcome {
-                disposition: SubscribeDisposition::Refused(SubscriptionRefusal::RelayNotFound),
+                disposition: SubscribeDisposition::Refused {
+                    refusal: SubscriptionRefusal::RelayNotFound,
+                    recovery: nervix_client_wire::RefusalRecovery::Retry,
+                },
                 message: "relay 'order' does not exist".to_string(),
                 diagnostics: vec![
                     Diagnostic {
@@ -2066,7 +2138,10 @@ async fn an_acknowledged_subscription_retries_restoration_on_the_replacement_exc
         .answer(
             first_restore.request_id,
             ReplyBody::Subscribe(SubscribeOutcome {
-                disposition: SubscribeDisposition::Refused(SubscriptionRefusal::Unavailable),
+                disposition: SubscribeDisposition::Refused {
+                    refusal: SubscriptionRefusal::Unavailable,
+                    recovery: nervix_client_wire::RefusalRecovery::Retry,
+                },
                 message: "relay is starting".to_string(),
                 diagnostics: Vec::new(),
             }),
