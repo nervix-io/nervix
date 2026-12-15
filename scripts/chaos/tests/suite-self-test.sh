@@ -58,6 +58,15 @@ for suite in smoke soak; do
         | length == 1 and .[0].run == ["stateful", "--nodes", "3", "--state-partitions", "4", "--fault", "owner-crash"]' \
         "${chaos_dir}/suites.json" >/dev/null || fail "${suite} omits the bounded partitioned processor owner crash"
 done
+# Both suites lose the node holding a declared change's moving keys; soak also loses the claimant,
+# the holders' state without a replica, and the holder or claimant of each inherited partitioning.
+jq -e '[.suites.smoke.entries[] | select(.run == ["repartition", "--fault", "holder-crash"])] | length == 1' \
+    "${chaos_dir}/suites.json" >/dev/null || fail 'smoke omits the repartition holder crash'
+jq -e '[.suites.soak.entries[] | select(.run[0] == "repartition") | .run[1:] | join(" ")] | sort
+       == (["--fault holder-crash", "--fault claimant-crash", "--fault holder-crash --state-replicas 0",
+            "--partitioning inherited --fault holder-crash",
+            "--partitioning inherited-group --fault claimant-crash"] | sort)' \
+    "${chaos_dir}/suites.json" >/dev/null || fail 'soak omits a repartition fault or partitioning'
 runner_reserve="$(sed -n 's/^teardown_reserve_seconds=\([0-9][0-9]*\)$/\1/p' "${chaos_dir}/run-baseline.sh")"
 suite_reserve="$(sed -n 's/^teardown_reserve_minutes=\([0-9][0-9]*\)$/\1/p' "${chaos_dir}/suite.sh")"
 [[ -n "${runner_reserve}" && -n "${suite_reserve}" && "${runner_reserve}" -eq $((suite_reserve * 60)) ]] \

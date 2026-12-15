@@ -15,7 +15,6 @@
 
 use std::{
     future::{Future as _, poll_fn},
-    mem,
     pin::Pin,
     task::{Context, Poll, ready},
 };
@@ -32,6 +31,7 @@ use nervix_client_wire::{
 };
 use nervix_primitives::{stream::Stream, sync::oneshot};
 use nervix_recovery::Discarded as _;
+use pin_project_lite::pin_project;
 use tonic::{
     Code, Request, Status, Streaming,
     body::Body,
@@ -66,11 +66,6 @@ pub(crate) async fn ready(channel: &mut Channel) -> Result<(), tonic::transport:
     poll_fn(|context| channel.poll_ready(context)).await
 }
 
-#[expect(
-    clippy::result_large_err,
-    reason = "preserve tonic's complete status at the foreign boundary without an extra error \
-              allocation"
-)]
 pub(crate) async fn open<Outbound, Inbound>(
     channel: &mut Channel,
     request: Request<impl Stream<Item = EncodedFrame<Outbound>> + Send + Unpin + 'static>,
@@ -86,11 +81,6 @@ where
 
 /// Offers complete bounds learned from a session, so a matching companion streams immediately.
 /// The inner error is a checked pre-admission refusal with the bounds for the next attempt.
-#[expect(
-    clippy::result_large_err,
-    reason = "preserve tonic's complete status at the foreign boundary without an extra error \
-              allocation"
-)]
 pub(crate) async fn open_offered<Outbound, Inbound>(
     channel: &mut Channel,
     request: Request<impl Stream<Item = EncodedFrame<Outbound>> + Send + Unpin + 'static>,
@@ -116,11 +106,6 @@ enum CallBounds {
     Offered(SessionLimits),
 }
 
-#[expect(
-    clippy::result_large_err,
-    reason = "preserve tonic's complete status at the foreign boundary without an extra error \
-              allocation"
-)]
 async fn open_call<Outbound, Inbound>(
     channel: &mut Channel,
     request: Request<impl Stream<Item = EncodedFrame<Outbound>> + Send + Unpin + 'static>,
@@ -303,26 +288,53 @@ impl<Outbound: FrameRoot, Source: Stream<Item = EncodedFrame<Outbound>> + Unpin>
     }
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "tonic already boxes this HTTP body once; retaining its encoder inline avoids a \
-              second allocation per call, with inline overhead checked at construction"
-)]
-enum BodyState<Outbound: FrameRoot + Unpin, Source> {
-    Waiting {
-        limits: oneshot::Receiver<SessionLimits>,
-        source: FrameSource<Source>,
-    },
-    Encoding(EncodeBody<FrameEncoder<Outbound>, FrameSource<Source>>),
-    Ended,
+pin_project! {
+    /// What the opening body holds: the source until its limits arrive, then the encoder over it.
+    /// tonic's encoder holds its cancellation future pinned, so the encoder is pinned in place.
+    /// tonic already boxes this HTTP body once, so the encoder stays inline rather than taking a
+    /// second allocation per call; construction checks the inline overhead.
+    #[project = BodyStateProjection]
+    #[project_replace = BodyStateReplacement]
+    enum BodyState<Outbound, Source>
+    where
+        Outbound: FrameRoot,
+        Outbound: Unpin,
+    {
+        Waiting {
+            limits: oneshot::Receiver<SessionLimits>,
+            source: FrameSource<Source>,
+        },
+        Encoding {
+            #[pin]
+            body: EncodeBody<FrameEncoder<Outbound>, FrameSource<Source>>,
+        },
+        Ended,
+    }
 }
 
-struct OpeningBody<Outbound: FrameRoot + Unpin, Source> {
-    state: BodyState<Outbound, Source>,
+pin_project! {
+    struct OpeningBody<Outbound, Source>
+    where
+        Outbound: FrameRoot,
+        Outbound: Unpin,
+    {
+        #[pin]
+        state: BodyState<Outbound, Source>,
+    }
 }
 
 impl<Outbound: FrameRoot + Unpin, Source: Stream<Item = EncodedFrame<Outbound>> + Unpin>
     OpeningBody<Outbound, Source>
+{
+    fn encoding(source: FrameSource<Source>, limits: SessionLimits) -> Self {
+        Self {
+            state: BodyState::encoding(source, limits),
+        }
+    }
+}
+
+impl<Outbound: FrameRoot + Unpin, Source: Stream<Item = EncodedFrame<Outbound>> + Unpin>
+    BodyState<Outbound, Source>
 {
     fn encoding(source: FrameSource<Source>, limits: SessionLimits) -> Self {
         const {
@@ -333,13 +345,8 @@ impl<Outbound: FrameRoot + Unpin, Source: Stream<Item = EncodedFrame<Outbound>> 
             );
         }
         let mut codec = FrameCodec::<Outbound, Outbound>::new(limits);
-        Self {
-            state: BodyState::Encoding(EncodeBody::new_client(
-                codec.encoder(),
-                source,
-                None,
-                Some(limits.frame_bytes()),
-            )),
+        Self::Encoding {
+            body: EncodeBody::new_client(codec.encoder(), source, None, Some(limits.frame_bytes())),
         }
     }
 }
@@ -354,18 +361,19 @@ impl<Outbound: FrameRoot + Unpin, Source: Stream<Item = EncodedFrame<Outbound>> 
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
-        match &mut self.state {
-            BodyState::Encoding(body) => Pin::new(body).poll_frame(context),
-            BodyState::Ended => Poll::Ready(None),
-            BodyState::Waiting { limits, .. } => {
+        let mut state = self.as_mut().project().state;
+        match state.as_mut().project() {
+            BodyStateProjection::Encoding { body } => body.poll_frame(context),
+            BodyStateProjection::Ended => Poll::Ready(None),
+            BodyStateProjection::Waiting { limits, .. } => {
                 let limits = ready!(Pin::new(limits).poll(context));
-                let BodyState::Waiting { source, .. } =
-                    mem::replace(&mut self.state, BodyState::Ended)
+                let BodyStateReplacement::Waiting { source, .. } =
+                    state.as_mut().project_replace(BodyState::Ended)
                 else {
                     unreachable!("this task exclusively owns the waiting body it just polled");
                 };
                 match limits {
-                    Ok(limits) => self.state = Self::encoding(source, limits).state,
+                    Ok(limits) => state.set(BodyState::encoding(source, limits)),
                     Err(_) => {
                         return Poll::Ready(Some(Err(Status::cancelled(
                             "the call ended before its limits were installed",
@@ -380,7 +388,7 @@ impl<Outbound: FrameRoot + Unpin, Source: Stream<Item = EncodedFrame<Outbound>> 
     fn is_end_stream(&self) -> bool {
         match &self.state {
             BodyState::Waiting { .. } => false,
-            BodyState::Encoding(body) => body.is_end_stream(),
+            BodyState::Encoding { body } => body.is_end_stream(),
             BodyState::Ended => true,
         }
     }
