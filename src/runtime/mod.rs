@@ -446,9 +446,12 @@ use branch_runtime::{
     publish_branch_lru_snapshot,
 };
 use capacity_attempt::AttemptProgress;
+#[cfg(test)]
+pub(crate) use client_emitter::ClientAttemptFailure;
 pub(crate) use client_emitter::{
-    ClientEmitterAnswer, ClientEmitterDelivery, ClientEmitterDescription, ClientEmitterEndpoint,
-    ClientEmitterPayload, ClientEmitterRefusal, ClientEmitterResponder, ClientEmitterResult,
+    ClientEmitterAnswer, ClientEmitterAttempts, ClientEmitterDelivery, ClientEmitterDescription,
+    ClientEmitterEndpoint, ClientEmitterPayload, ClientEmitterRefusal, ClientEmitterResponder,
+    ClientEmitterResult,
 };
 pub(crate) use client_ingestor::{
     ClientIngestorGauges, ClientProducerEvent, ClientProducerEvents, ClientProducerHandle,

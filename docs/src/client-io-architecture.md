@@ -426,7 +426,11 @@ Rejection reasons are nonempty, at most 1024 UTF-8 bytes and non-sensitive. The
 application settles the entire batch. If it applied only some rows before failure, redelivery can
 repeat every row.
 
-Retry, ACK timeout and consumer loss revoke the current reference before reassignment. The
+Retry, ACK timeout and consumer loss revoke the current reference before reassignment. An ACK
+timeout ends the whole consumer: the emitter revokes every attempt it holds, nothing waits for it
+on any node, and the application's next read reports the interruption before a later read reopens
+the consumer. The timeout runs from the moment the emitter hands an attempt to the consumer, read
+or not, so a consumer asks for no larger window than it answers within it. The
 original IPC bytes, members, delivery identity and execution snapshot remain frozen while that
 emitter execution retains the batch; a replacement attempt has a fresh reference. Late ACKs
 cannot resolve a replacement. Repeated ACK is idempotent only while its bounded result remains;
@@ -455,7 +459,7 @@ Producer and consumer reservations are separate and cannot borrow from each othe
 | Requested outstanding batch count | 1 through 1,024 per handle |
 | Session window bytes | Committed producer and consumer caps, independently 32 MiB by default |
 | Node memory | No client budget of its own: each producer batch's credit is reserved in the `intake` pool of every node that holds it, before the client may send it, and credit waits while a pool is full |
-| Retained emitter IPC | Each prepared delivery is charged to the executing node's `bulk` pool until the application settles it, and the emitter waits while the pool is full; a consumer attached through another node holds at most one delivery its client has not read on that serving node, outside every pool, at most the emitter's batch maximum |
+| Retained emitter IPC | Each prepared delivery is charged to the executing node's `bulk` pool until the application settles it, and the emitter waits while the pool is full; a consumer attached through another node holds at most one delivery its client has not read on that serving node, outside every pool, at most the emitter's batch maximum, and drops it once the consumer ends |
 | Native batch rows | The producer grant captures the committed client-row cap (65,536 by default); emitter `BATCH` has its own committed count cap |
 | Session frame | 4 MiB by default, including the complete FlatBuffers envelope |
 | Reassembled reply | 64 MiB by default, with each transfer part fitting the frame limit |
