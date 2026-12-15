@@ -10,9 +10,11 @@ use std::time::Duration;
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::CommandRequest;
+#[cfg(feature = "testing")]
+use nervix_consensus::TransactionState;
 use nervix_consensus::{
     ConsensusError, ConsensusTransactionError, ReplicatedTransaction, TransactionActivity,
-    TransactionMutationError, TransactionOutcome, TransactionState,
+    TransactionMutationError, TransactionOutcome,
 };
 #[cfg(feature = "testing")]
 use nervix_consensus::{ConsensusTestProbe, StorageBoundary};
