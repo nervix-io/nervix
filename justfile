@@ -4307,7 +4307,6 @@ coverage-model-runner:
 bench *args: build-web-console
     cargo bench --package nervix-primitives --features native --bench ordinary_cost -- {{ args }}
     cargo bench --package nervix-server --bench relay_interaction --features benchmarks -- {{ args }}
-    cargo bench --package nervix-branches --bench owned_branches -- {{ args }}
     cargo bench --package nervix-server --bench subscription_row_encoding --features benchmarks -- {{ args }}
     cargo bench --package nervix-server --bench wasm_checkpoint --features benchmarks -- {{ args }}
     cargo bench --package nervix-server --bench state_replication --features benchmarks -- {{ args }}
@@ -4326,7 +4325,6 @@ bench-smoke-bodies:
     cargo bench --profile dev --package nervix-server --bench relay_interaction --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench admitted_work --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench emitter_flush --features benchmarks -- --rows 1 --iterations 1 --trials 1 --warmup 0
-    cargo bench --profile dev --package nervix-branches --bench owned_branches -- --test
     cargo bench --profile dev --package nervix-server --bench subscription_row_encoding --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench wasm_checkpoint --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench task_handles --features benchmarks -- target/task-handles-smoke.json
@@ -4427,11 +4425,6 @@ bench-relay-interaction *args: build-web-console
 # match its left ones, at 1, 16 and 256 rows. Extra arguments are forwarded to Criterion.
 bench-processor-branches *args: build-web-console
     cargo bench --package nervix-server --bench processor_branches --features benchmarks -- {{ args }}
-
-# Measure the branch owner a relay owner task holds: batches for established branches, which
-# publish nothing, and branch churn, which creates, evicts and publishes once per batch.
-bench-branches *args:
-    cargo bench --package nervix-branches --bench owned_branches -- {{ args }}
 
 # Build the SIMD kernel crate's optimized unit-test binary for the x86-64-v3 payload the Docker
 # image ships, in its own target directory, so the generated instructions of each dispatch level can

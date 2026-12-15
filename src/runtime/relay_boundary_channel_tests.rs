@@ -62,7 +62,7 @@ fn forced_routing_fence_ends_changed_channels_until_publication(#[case] move_own
         0,
         consumers.clone(),
         None,
-        RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+        RelayPartitioning::Whole,
         Arc::new(crate::runtime_ack::AckRootTracker::default()),
     );
     services.replace_owner_routes(RelayOwnerRoutes::single(owner.clone()));
@@ -110,7 +110,7 @@ fn a_drop_withdraws_destinations_without_ending_the_channels_that_stay() {
         0,
         installed.clone(),
         None,
-        RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+        RelayPartitioning::Whole,
         Arc::new(crate::runtime_ack::AckRootTracker::default()),
     );
     services.replace_owner_routes(RelayOwnerRoutes::single(named("node-1")));
@@ -310,7 +310,7 @@ async fn partition_drains_count_their_own_transit_and_queues_while_the_domain_ke
         0,
         Vec::new(),
         None,
-        RelayBranchPresences::fresh(partitioning),
+        partitioning,
         Arc::new(crate::runtime_ack::AckRootTracker::default()),
     );
     runtime.inner.relay_boundary_fanouts.insert(
