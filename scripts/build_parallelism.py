@@ -51,6 +51,11 @@ MINIMUM_IDLE_CPUS = 1
 # Keep headroom equal to two of kache's minimum 512 MiB slots, what it charges a first-time link.
 # kache still weighs individual compiles and links. Match its Linux PSI warning threshold.
 MEMORY_FLOOR_BYTES = 1024**3
+# A running test runner adds at most one CPU for each answer, so the load its new work brings shows
+# in the next reading before it adds more. Beside just validate, one answer that added nine CPUs
+# took a scenario run from 33 slots to 48 at once and overloaded the host (Decision 6 of Build
+# Parallelism 05, 2026-12-15).
+GROWTH_CPUS_PER_ANSWER = 1
 MEMORY_PRESSURE_WARNING = 10.0
 # A step whose Cargo command compiles the server holds a share of memory from its start to its end,
 # and another step starts only where its own share, or the floor above, fits beside the growth the
@@ -173,12 +178,39 @@ def lacks_room(idle: int, left: int, readings: Readings) -> str | None:
     return None
 
 
-def growth_grant(mode: Mode, readings: Readings, held: tuple[HeldShare, ...]) -> CpuGrant:
+def fitting_cpus(left: int, memory_per_cpu: int) -> int:
+    """The CPUs whose declared memory fits in what is left above the floor."""
+    return max(0, (left - MEMORY_FLOOR_BYTES) // memory_per_cpu)
+
+
+def runner_grant(mode: Mode, readings: Readings, held: tuple[HeldShare, ...],
+                 memory_per_cpu: int | None) -> CpuGrant:
+    """The CPUs a test runner may use as it starts.
+
+    A runner that declares the memory its work takes for each CPU gets, in measured mode, no more
+    CPUs than that memory fits in above the floor and the growth of the shares held, and always one
+    (Decision 6 of Build Parallelism 05). Full and cautious grants do not follow the load.
+    """
+    grant = grant_cpus(mode, readings)
+    if mode != Mode.MEASURED or memory_per_cpu is None:
+        return grant
+    left = memory_left(readings, held)
+    if left is None:
+        return CpuGrant(max(1, readings.usable_cpus // CAUTIOUS_CPU_DIVISOR), "readings unavailable")
+    fitting = fitting_cpus(left, memory_per_cpu)
+    if fitting >= grant.cpus:
+        return grant
+    return CpuGrant(max(1, fitting), "memory for its CPUs")
+
+
+def growth_grant(mode: Mode, readings: Readings, held: tuple[HeldShare, ...],
+                 memory_per_cpu: int | None = None) -> CpuGrant:
     """The further CPUs a test runner that is already running may add now.
 
     Only a measured grant follows the load, so a runner in full or cautious mode keeps its first
-    grant. A measured runner whose work waits may add the CPUs idle beside it, as long as the
-    checks that admit another measured step pass (Decision 5 of Build Parallelism 05).
+    grant. A measured runner whose work waits may add a CPU idle beside it, as long as the checks
+    that admit another measured step pass and the memory it declares for one more CPU fits
+    (Decisions 5 and 6 of Build Parallelism 05).
     """
     if mode != Mode.MEASURED:
         return CpuGrant(0, f"{mode} mode keeps its first grant")
@@ -190,7 +222,9 @@ def growth_grant(mode: Mode, readings: Readings, held: tuple[HeldShare, ...]) ->
     reason = lacks_room(idle, left, readings)
     if reason is not None:
         return CpuGrant(0, reason)
-    return CpuGrant(idle, "idle CPUs")
+    if memory_per_cpu is not None and fitting_cpus(left, memory_per_cpu) < GROWTH_CPUS_PER_ANSWER:
+        return CpuGrant(0, "memory for another CPU does not fit")
+    return CpuGrant(min(idle, GROWTH_CPUS_PER_ANSWER), "idle CPUs")
 
 
 def decide(mode: Mode, readings: Readings, active_steps: int, *,
@@ -250,6 +284,14 @@ def unsigned(text: str) -> int | None:
     if not text.isascii() or not text.isdecimal() or len(text) > 20:
         return None
     return int(text)
+
+
+def positive_bytes(text: str) -> int:
+    """A positive byte count given on the command line, such as a runner's memory per CPU."""
+    count = unsigned(text)
+    if count is None or count == 0:
+        raise argparse.ArgumentTypeError(f"expected a positive number of bytes, got {text!r}")
+    return count
 
 
 def cgroup_levels(proc: Path, hierarchy: Path) -> tuple[Path, ...] | None:
@@ -472,7 +514,7 @@ def read_machine(proc: Path = Path("/proc"), hierarchy: Path = Path("/sys/fs/cgr
 def report(step: str, mode: Mode, readings: Readings, decision: Decision,
            directory: Path | None, *, cargo: bool, active: int | None = None,
            share: int | None = None, held: tuple[HeldShare, ...] = (),
-           runner_cpus: int | None = None) -> None:
+           runner_cpus: int | None = None, runner_memory_per_cpu: int | None = None) -> None:
     def show(value: int | float | None) -> str:
         return UNAVAILABLE if value is None else str(value)
 
@@ -497,6 +539,7 @@ def report(step: str, mode: Mode, readings: Readings, decision: Decision,
             f"memory_psi_some_avg10={show(readings.memory_pressure)} "
             f"memory_share_bytes={memory_share} shares_held={len(held)} "
             f"memory_left_bytes={show(memory_left(readings, held))} "
+            f"runner_memory_per_cpu_bytes={'n/a' if runner_memory_per_cpu is None else runner_memory_per_cpu} "
             f"active_steps={show(active)} step_limit={step_limit} "
             f"cargo_jobs={decision.compiler_jobs if cargo else 'n/a'} "
             f"runner_cpus={'n/a' if runner_cpus is None else runner_cpus} "
@@ -880,23 +923,26 @@ class RunnerSize:
     follows_load: bool
 
 
-def size_runner(name: str) -> RunnerSize:
+def size_runner(name: str, memory_per_cpu: int | None = None) -> RunnerSize:
     """Measure right before a test runner starts and report the CPUs it may use.
 
     The runner turns the grant into its own count with a property it declares beside itself, such
-    as scenarios per CPU, and keeps its own explicit override. It always starts: nothing waits for
-    a test runner's lease, and its decision only sizes it.
+    as scenarios per CPU, and keeps its own explicit override. A runner that declares the memory
+    its work takes for each CPU gets no more CPUs than that memory fits in. It always starts:
+    nothing waits for a test runner's lease, and its decision only sizes it.
     """
     mode = mode_from_environment()
     readings = read_machine()
-    grant = grant_cpus(mode, readings)
+    held = held_shares(shares_directory()) if memory_per_cpu is not None else ()
+    grant = runner_grant(mode, readings, held, memory_per_cpu)
     directory = os.environ.get(RUN_ENV)
     report(name, mode, readings, Decision(True, str(grant.cpus), None, grant.reason),
-           Path(directory) if directory else None, cargo=False, runner_cpus=grant.cpus)
+           Path(directory) if directory else None, cargo=False, held=held, runner_cpus=grant.cpus,
+           runner_memory_per_cpu=memory_per_cpu)
     return RunnerSize(grant.cpus, readings.usable_cpus, follows_load=mode == Mode.MEASURED)
 
 
-def grow_runner(name: str) -> int:
+def grow_runner(name: str, memory_per_cpu: int | None = None) -> int:
     """Measure while a running test runner's work waits, and report the CPUs it may add now.
 
     The runner asks only while its grant follows the load, and turns the CPUs into its own count
@@ -905,10 +951,11 @@ def grow_runner(name: str) -> int:
     mode = mode_from_environment()
     readings = read_machine()
     held = held_shares(shares_directory())
-    grant = growth_grant(mode, readings, held)
+    grant = growth_grant(mode, readings, held, memory_per_cpu)
     directory = os.environ.get(RUN_ENV)
     report(name, mode, readings, Decision(grant.cpus > 0, str(grant.cpus), None, grant.reason),
-           Path(directory) if directory else None, cargo=False, held=held, runner_cpus=grant.cpus)
+           Path(directory) if directory else None, cargo=False, held=held, runner_cpus=grant.cpus,
+           runner_memory_per_cpu=memory_per_cpu)
     return grant.cpus
 
 
@@ -1078,9 +1125,12 @@ def main(arguments: list[str]) -> int:
     run.add_argument("--recipe-jobs", required=True)
     run.add_argument("command", nargs=argparse.REMAINDER)
     cpus = commands.add_parser("cpus", help="print the CPUs a test runner may use now")
-    cpus.add_argument("name")
     grow = commands.add_parser("grow", help="print the further CPUs a running test runner may add now")
-    grow.add_argument("name")
+    for runner in (cpus, grow):
+        runner.add_argument("name")
+        runner.add_argument("--memory-per-cpu", type=positive_bytes, metavar="BYTES",
+                            help="the memory the runner's work takes for each CPU it is granted; in "
+                                 "measured mode the owner grants no more CPUs than that fits in")
     for operation in ("step", "cargo", "runner"):
         command = commands.add_parser(operation)
         command.add_argument("name")
@@ -1091,12 +1141,12 @@ def main(arguments: list[str]) -> int:
     summary.add_argument("record", type=Path)
     parsed = parser.parse_args(arguments)
     if parsed.operation == "cpus":
-        size = size_runner(parsed.name)
+        size = size_runner(parsed.name, parsed.memory_per_cpu)
         follows_load = "yes" if size.follows_load else "no"
         print(f"cpus={size.cpus} usable_cpus={size.usable_cpus} follows_load={follows_load}", flush=True)
         return 0
     if parsed.operation == "grow":
-        print(f"cpus={grow_runner(parsed.name)}", flush=True)
+        print(f"cpus={grow_runner(parsed.name, parsed.memory_per_cpu)}", flush=True)
         return 0
     if parsed.operation == "jobs":
         return jobs_command(parsed.name)

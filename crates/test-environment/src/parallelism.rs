@@ -10,7 +10,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     io,
-    num::NonZeroUsize,
+    num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -85,25 +85,35 @@ pub enum SizingError {
 }
 
 impl TestParallelism {
-    /// Ask the sizing owner what the runner `step` may use, right before it starts. The owner
-    /// measures the machine in the mode `NERVIX_PARALLELISM` names and prints its readings and
-    /// decision on this process's standard error.
-    pub fn from_owner(step: &str) -> error_stack::Result<Self, SizingError> {
+    /// Ask the sizing owner what the runner `step` may use, right before it starts, given the
+    /// memory its work takes for each CPU it is granted. The owner measures the machine in the
+    /// mode `NERVIX_PARALLELISM` names, grants a measured run no more CPUs than that memory fits
+    /// in, and prints its readings and decision on this process's standard error.
+    pub fn from_owner(
+        step: &str,
+        memory_per_cpu_bytes: NonZeroU64,
+    ) -> error_stack::Result<Self, SizingError> {
         Self::ask(
             &sizing_interpreter(),
             &workspace_root().join(SIZING_OWNER),
             step,
+            memory_per_cpu_bytes,
         )
     }
 
     /// Ask the sizing owner how many more CPUs the running runner `step` may add now, while its
-    /// work waits: those idle beside it, while the checks that admit more measured work pass, and
-    /// none otherwise. Only a runner whose grant follows the load asks.
-    pub async fn added_cpus(step: &str) -> error_stack::Result<usize, SizingError> {
+    /// work waits: at most one idle beside it, while the checks that admit more measured work pass
+    /// and the memory its work takes for that CPU fits, and none otherwise. Only a runner whose
+    /// grant follows the load asks.
+    pub async fn added_cpus(
+        step: &str,
+        memory_per_cpu_bytes: NonZeroU64,
+    ) -> error_stack::Result<usize, SizingError> {
         Self::ask_added(
             &sizing_interpreter(),
             &workspace_root().join(SIZING_OWNER),
             step,
+            memory_per_cpu_bytes,
         )
         .await
     }
@@ -112,9 +122,10 @@ impl TestParallelism {
         interpreter: &OsStr,
         owner: &Path,
         step: &str,
+        memory_per_cpu_bytes: NonZeroU64,
     ) -> error_stack::Result<Self, SizingError> {
         let question = SizingQuestion::Start;
-        let output = sizing_command(interpreter, owner, question, step)
+        let output = sizing_command(interpreter, owner, question, step, memory_per_cpu_bytes)
             .output()
             .map_err(|source| sizing_start_failed(source, owner))?;
         let answer = sizing_answer(owner, &output)?;
@@ -125,10 +136,16 @@ impl TestParallelism {
         interpreter: &OsStr,
         owner: &Path,
         step: &str,
+        memory_per_cpu_bytes: NonZeroU64,
     ) -> error_stack::Result<usize, SizingError> {
         let question = SizingQuestion::Growth;
-        let mut command =
-            tokio::process::Command::from(sizing_command(interpreter, owner, question, step));
+        let mut command = tokio::process::Command::from(sizing_command(
+            interpreter,
+            owner,
+            question,
+            step,
+            memory_per_cpu_bytes,
+        ));
         let output = command
             .kill_on_drop(true)
             .output()
@@ -206,18 +223,21 @@ fn sizing_interpreter() -> OsString {
     env::var_os(SIZING_INTERPRETER_ENV).unwrap_or_else(|| OsString::from("python3"))
 }
 
-/// The owner's command that answers `question` for the runner `step`. Its readings and decision
-/// go to this process's standard error.
+/// The owner's command that answers `question` for the runner `step`, whose work takes
+/// `memory_per_cpu_bytes` for each CPU. Its readings and decision go to this process's standard
+/// error.
 fn sizing_command(
     interpreter: &OsStr,
     owner: &Path,
     question: SizingQuestion,
     step: &str,
+    memory_per_cpu_bytes: NonZeroU64,
 ) -> Command {
     let mut command = Command::new(interpreter);
     command
         .arg(owner)
-        .args([question.operation(), step])
+        .args([question.operation(), step, "--memory-per-cpu"])
+        .arg(memory_per_cpu_bytes.to_string())
         .stdin(Stdio::null())
         .stderr(Stdio::inherit());
     command
@@ -266,7 +286,12 @@ fn yes_or_no(value: &str) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::OsStr, fs, io, num::NonZeroUsize, path::PathBuf};
+    use std::{
+        ffi::OsStr,
+        fs, io,
+        num::{NonZeroU64, NonZeroUsize},
+        path::PathBuf,
+    };
 
     use super::{SIZING_OWNER, SizingError, SizingQuestion, TestParallelism};
     use crate::workspace_root;
@@ -274,6 +299,9 @@ mod tests {
     fn count(value: usize) -> NonZeroUsize {
         NonZeroUsize::new(value).expect("a test count is non-zero")
     }
+
+    /// The memory a stand-in runner declares for each CPU: 3 GiB.
+    const MEMORY_PER_CPU: NonZeroU64 = NonZeroU64::new(3 << 30).expect("three GiB is not zero");
 
     #[test]
     fn the_owner_answer_names_the_granted_and_usable_cpus_and_whether_they_follow_the_load() {
@@ -338,31 +366,44 @@ mod tests {
         let shell = OsStr::new("sh");
         let answering = owner(
             "answering.sh",
-            "test \"$1\" = cpus && test \"$2\" = 'unit step' && echo cpus=3 usable_cpus=8 \
-             follows_load=yes\n",
+            "test \"$1\" = cpus && test \"$2\" = 'unit step' && test \"$3\" = --memory-per-cpu && \
+             test \"$4\" = 3221225472 && echo cpus=3 usable_cpus=8 follows_load=yes\n",
         );
-        let parallelism =
-            TestParallelism::ask(shell, &answering, "unit step").expect("the answer is read");
+        let parallelism = TestParallelism::ask(shell, &answering, "unit step", MEMORY_PER_CPU)
+            .expect("the answer is read");
 
         assert_eq!(parallelism.granted_cpus(), count(3));
         assert_eq!(parallelism.tokio_worker_threads(), 8);
         assert!(parallelism.follows_load());
-        let failed = TestParallelism::ask(shell, &owner("failing.sh", "exit 3\n"), "step")
-            .expect_err("an owner that fails gives no answer");
+        let failed = TestParallelism::ask(
+            shell,
+            &owner("failing.sh", "exit 3\n"),
+            "step",
+            MEMORY_PER_CPU,
+        )
+        .expect_err("an owner that fails gives no answer");
         assert!(matches!(
             failed.current_context(),
             SizingError::Failed { status, .. } if status.code() == Some(3)
         ));
-        let garbled =
-            TestParallelism::ask(shell, &owner("garbled.sh", "echo all of them\n"), "step")
-                .expect_err("an answer in another form is refused");
+        let garbled = TestParallelism::ask(
+            shell,
+            &owner("garbled.sh", "echo all of them\n"),
+            "step",
+            MEMORY_PER_CPU,
+        )
+        .expect_err("an answer in another form is refused");
         assert!(matches!(
             garbled.current_context(),
             SizingError::Answer { answer, .. } if answer == "all of them\n"
         ));
-        let unstarted =
-            TestParallelism::ask(OsStr::new("/nonexistent/interpreter"), &answering, "step")
-                .expect_err("an interpreter that cannot start gives no answer");
+        let unstarted = TestParallelism::ask(
+            OsStr::new("/nonexistent/interpreter"),
+            &answering,
+            "step",
+            MEMORY_PER_CPU,
+        )
+        .expect_err("an interpreter that cannot start gives no answer");
         assert!(matches!(
             unstarted.current_context(),
             SizingError::Start { .. }
@@ -384,16 +425,22 @@ mod tests {
         let shell = OsStr::new("sh");
         let answering = owner(
             "answering.sh",
-            "test \"$1\" = grow && test \"$2\" = 'unit step' && echo cpus=4\n",
+            "test \"$1\" = grow && test \"$2\" = 'unit step' && test \"$3\" = --memory-per-cpu && \
+             test \"$4\" = 3221225472 && echo cpus=4\n",
         );
 
-        let added = TestParallelism::ask_added(shell, &answering, "unit step")
+        let added = TestParallelism::ask_added(shell, &answering, "unit step", MEMORY_PER_CPU)
             .await
             .expect("the answer is read");
         assert_eq!(added, 4);
-        let failed = TestParallelism::ask_added(shell, &owner("failing.sh", "exit 3\n"), "step")
-            .await
-            .expect_err("an owner that fails gives no answer");
+        let failed = TestParallelism::ask_added(
+            shell,
+            &owner("failing.sh", "exit 3\n"),
+            "step",
+            MEMORY_PER_CPU,
+        )
+        .await
+        .expect_err("an owner that fails gives no answer");
         assert!(matches!(
             failed.current_context(),
             SizingError::Failed { status, .. } if status.code() == Some(3)
@@ -402,6 +449,7 @@ mod tests {
             shell,
             &owner("garbled.sh", "echo cpus=3 usable_cpus=8 follows_load=yes\n"),
             "step",
+            MEMORY_PER_CPU,
         )
         .await
         .expect_err("the start answer is not a growth answer");
@@ -414,10 +462,14 @@ mod tests {
             garbled.to_string().ends_with("instead of `cpus=<count>`"),
             "{garbled}"
         );
-        let unstarted =
-            TestParallelism::ask_added(OsStr::new("/nonexistent/interpreter"), &answering, "step")
-                .await
-                .expect_err("an interpreter that cannot start gives no answer");
+        let unstarted = TestParallelism::ask_added(
+            OsStr::new("/nonexistent/interpreter"),
+            &answering,
+            "step",
+            MEMORY_PER_CPU,
+        )
+        .await
+        .expect_err("an interpreter that cannot start gives no answer");
         assert!(matches!(
             unstarted.current_context(),
             SizingError::Start { .. }
@@ -431,13 +483,21 @@ mod tests {
     #[nervix_primitives::test]
     async fn the_repository_sizing_owner_answers_in_the_forms_a_run_reads() {
         let owner = workspace_root().join(SIZING_OWNER);
-        let parallelism =
-            TestParallelism::ask(OsStr::new("python3"), &owner, "test-environment unit test")
-                .expect("the sizing owner answers a test run");
-        let added =
-            TestParallelism::ask_added(OsStr::new("python3"), &owner, "test-environment unit test")
-                .await
-                .expect("the sizing owner answers a running test run");
+        let parallelism = TestParallelism::ask(
+            OsStr::new("python3"),
+            &owner,
+            "test-environment unit test",
+            MEMORY_PER_CPU,
+        )
+        .expect("the sizing owner answers a test run");
+        let added = TestParallelism::ask_added(
+            OsStr::new("python3"),
+            &owner,
+            "test-environment unit test",
+            MEMORY_PER_CPU,
+        )
+        .await
+        .expect("the sizing owner answers a running test run");
 
         assert!(parallelism.granted_cpus().get() <= parallelism.tokio_worker_threads());
         assert!(added <= parallelism.usable_cpus().get());

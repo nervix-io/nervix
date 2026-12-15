@@ -43899,9 +43899,10 @@ impl ScenarioRun {
     fn prepare() -> Self {
         let cli = ScenarioCli::parsed();
         let suite = cli.custom.suite.suite();
-        let parallelism = TestParallelism::from_owner(suite.step()).unwrap_or_else(|error| {
-            panic!("the {suite} run could not learn how many scenarios to start: {error:#}")
-        });
+        let parallelism = TestParallelism::from_owner(suite.step(), suite.memory_per_cpu_bytes())
+            .unwrap_or_else(|error| {
+                panic!("the {suite} run could not learn how many scenarios to start: {error:#}")
+            });
         Self { cli, parallelism }
     }
 }
@@ -44175,7 +44176,7 @@ fn spawn_run_slot_growth(
         let grown = grow_while_scenarios_wait(
             growth,
             &run_slots,
-            || TestParallelism::added_cpus(suite.step()),
+            || TestParallelism::added_cpus(suite.step(), suite.memory_per_cpu_bytes()),
             |grown| {
                 record_run_slots_grown(grown.run_slots.get());
                 append_cucumber_log_line(&format!(
@@ -44227,11 +44228,13 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
         "scenario parallelism: run_slots={effective_max_concurrent_scenarios} suite={suite} \
          suite_run_slots={suite_run_slots} granted_cpus={granted_cpus} slots_per_cpu={} \
          runner_thread_slots={RUNNER_THREAD_SLOTS} tokio_worker_threads={} suite_budget={:?} \
-         follows_load={} freed_memory_purged_by=jemalloc_background_threads",
+         follows_load={} memory_per_slot_bytes={} \
+         freed_memory_purged_by=jemalloc_background_threads",
         suite.slots_per_cpu(),
         parallelism.tokio_worker_threads(),
         watchdog.budget(),
         parallelism.follows_load(),
+        suite.memory_per_slot_bytes(),
     ));
     // Ends with this function, so a run never grows after its scenarios have finished.
     let _growing = growth.map(|growth| spawn_run_slot_growth(growth, suite, run_slots.clone()));

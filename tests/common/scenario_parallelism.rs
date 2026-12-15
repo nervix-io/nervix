@@ -2,9 +2,10 @@
 //!
 //! Outside the layer order: a harness. It may name any layer, and no product code may name it.
 //!
-//! - **Owns.** The `--suite` option, the scenarios per CPU each suite declares with its evidence,
-//!   the most scenarios the one runner thread drives, the run slots a run takes from the CPUs the
-//!   sizing owner granted it, and the slots a measured run adds while its scenarios wait.
+//! - **Owns.** The `--suite` option, the scenarios per CPU and the memory per scenario each suite
+//!   declares with its evidence, the most scenarios the one runner thread drives, the run slots a
+//!   run takes from the CPUs the sizing owner granted it, and the slots a measured run adds while
+//!   its scenarios wait.
 //! - **Depends on.** The CPUs the sizing owner granted the run and those it lets a running run
 //!   add, and whether the run's scenarios wait for a run slot.
 //! - **Must not know.** What a scenario does, how a run admits a scenario to a slot, or which CI
@@ -19,19 +20,27 @@
 //! the steps of every scenario. `--concurrency` sets the slots explicitly instead, and is the only
 //! override.
 //!
-//! A measured run that started beside other work grows as the machine frees up. While its
-//! scenarios wait for a run slot, it asks the owner again every [`RUN_SLOT_GROWTH_PERIOD`], and
-//! adds its suite's scenarios for every CPU the owner finds idle beside it while the checks that
-//! admit another measured step pass. It never takes more than its suite would take with every
-//! usable CPU, and never gives slots back. A `full` or `cautious` grant does not follow the load,
-//! and an explicit `--concurrency` keeps its count.
+//! A run tells the owner the memory its scenarios take for each CPU, and in `measured` mode the
+//! owner grants no more CPUs than that memory fits in above its floor and the memory shares other
+//! steps hold. A measured run that started beside other work grows as the machine frees up: while
+//! its scenarios wait for a run slot, it asks the owner again every [`RUN_SLOT_GROWTH_PERIOD`], and
+//! adds its suite's scenarios for one more CPU when the owner finds one idle, the checks that admit
+//! another measured step pass and that CPU's memory fits. One CPU at a time lets the load the new
+//! scenarios bring show in the next reading. A run never takes more than its suite would take with
+//! every usable CPU, and never gives slots back. A `full` or `cautious` grant does not follow the
+//! load, and an explicit `--concurrency` keeps its count.
 //!
 //! Each value below is a property of its suite, declared once with its evidence. Changing one
 //! changes how much every run starts, which AGENTS.md reserves for the human directing the work.
 
-use std::{fmt, future::Future, num::NonZeroUsize, time::Duration};
+use std::{
+    fmt,
+    future::Future,
+    num::{NonZeroU64, NonZeroUsize},
+    time::Duration,
+};
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_test_environment::SizingError;
 
 use super::scenario_schedule::ScenarioRunSlots;
@@ -82,6 +91,36 @@ impl ScenarioSuite {
             Some(slots) => slots,
             None => panic!("a suite runs at least one scenario per CPU"),
         }
+    }
+
+    /// The memory one of the suite's scenarios takes while it runs. A measured run's grant has to
+    /// fit it: the sizing owner grants no more CPUs than their scenarios' memory fits in above its
+    /// floor and the memory shares other steps hold (Decision 6 of Build Parallelism 05).
+    pub(crate) const fn memory_per_slot_bytes(self) -> NonZeroU64 {
+        let bytes = match self {
+            // 1 GiB. In nine CI shards at 24 slots on the 8-CPU, 32 GB runner (Check runs
+            // 48842616084, 49048902341 and 49215199881), memory in use while the shard was busy had
+            // a 95th percentile of 10.8 to 25.2 GiB, at most 1.05 GiB per slot. The 24 GiB of
+            // those runners' 8 CPUs and the owner's 1 GiB floor fit in the 30 GiB they read at the
+            // start, so they keep their 24 slots.
+            Self::Scenarios => NonZeroU64::new(1 << 30),
+            // 256 MiB. The four measured CI runs of the suite peaked at 4.3 GiB with 32 slots, 138
+            // MiB per slot, on a 16-CPU runner that read 60 GiB available at the start.
+            Self::ClientConformance => NonZeroU64::new(256 << 20),
+        };
+        match bytes {
+            Some(bytes) => bytes,
+            None => panic!("a scenario takes some memory"),
+        }
+    }
+
+    /// The memory the suite's scenarios take for each CPU the sizing owner grants the run.
+    pub(crate) fn memory_per_cpu_bytes(self) -> NonZeroU64 {
+        let slots = NonZeroU64::try_from(self.slots_per_cpu())
+            .assured("a suite runs a few scenarios per CPU, far fewer than 2^64");
+        self.memory_per_slot_bytes()
+            .checked_mul(slots)
+            .assured("a few scenarios of at most a GiB each take far less than 2^64 bytes")
     }
 
     /// How many scenarios a run of the suite starts at once, given the CPUs it was granted.

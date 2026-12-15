@@ -102,6 +102,20 @@ fn count(value: usize) -> NonZeroUsize {
 }
 
 #[test]
+fn each_suite_declares_the_memory_its_scenarios_take_for_each_granted_cpu() {
+    // Decision 6 of Build Parallelism 05: the owner grants a measured run no more CPUs than this
+    // memory fits in.
+    const MIB: u64 = 1 << 20;
+    for (suite, per_slot, per_cpu) in [
+        (ScenarioSuite::Scenarios, 1024 * MIB, 3 * 1024 * MIB),
+        (ScenarioSuite::ClientConformance, 256 * MIB, 512 * MIB),
+    ] {
+        assert_eq!(suite.memory_per_slot_bytes().get(), per_slot, "{suite}");
+        assert_eq!(suite.memory_per_cpu_bytes().get(), per_cpu, "{suite}");
+    }
+}
+
+#[test]
 fn a_run_grows_by_its_suite_slots_for_each_added_cpu_up_to_every_usable_cpu() {
     // A scenario run that was granted five of 24 usable CPUs.
     let mut scenarios = RunSlotGrowth::after_start(ScenarioSuite::Scenarios, count(15), count(24))

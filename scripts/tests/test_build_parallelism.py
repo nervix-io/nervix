@@ -172,13 +172,17 @@ class DecisionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(sizing, "read_machine", return_value=readings):
             with patch.dict(os.environ, {sizing.MODE_ENV: "measured"}), \
+                    patch.object(sizing, "held_shares", return_value=()), \
                     redirect_stderr(io.StringIO()) as output:
                 os.environ.pop(sizing.RUN_ENV, None)
                 self.assertEqual(sizing.size_runner("scenarios"), sizing.RunnerSize(9, 24, follows_load=True))
-            line = output.getvalue()
+                self.assertEqual(sizing.size_runner("scenarios", GIB), sizing.RunnerSize(7, 24, follows_load=True))
+            line, sized_by_memory = output.getvalue().splitlines()
             self.assertRegex(line, r"step='scenarios' pid=\d+ mode=measured ")
-            self.assertIn("active_steps=unavailable step_limit=none cargo_jobs=n/a runner_cpus=9 "
-                          "decision=start reason='idle CPUs'", line)
+            self.assertIn("runner_memory_per_cpu_bytes=n/a active_steps=unavailable step_limit=none "
+                          "cargo_jobs=n/a runner_cpus=9 decision=start reason='idle CPUs'", line)
+            self.assertIn(f"runner_memory_per_cpu_bytes={GIB} active_steps=unavailable", sized_by_memory)
+            self.assertIn("runner_cpus=7 decision=start reason='memory for its CPUs'", sized_by_memory)
             log = Path(directory) / sizing.DECISIONS_FILE
             log.touch()
             with patch.dict(os.environ, {sizing.MODE_ENV: "full", sizing.RUN_ENV: directory}), \
@@ -205,14 +209,14 @@ class DecisionTests(unittest.TestCase):
                     os.environ.pop(name, None)
                 self.assertIs(sizing.size_runner("unit tests").follows_load, follows_load)
 
-    def test_a_running_runner_grows_by_its_idle_cpus_while_the_step_checks_pass(self) -> None:
-        # Decision 5 of Build Parallelism 05 (2026-12-15): a measured run whose work waits adds the
-        # CPUs idle beside it, while the checks that admit another measured step pass.
+    def test_a_running_runner_grows_by_one_idle_cpu_at_a_time_while_the_step_checks_pass(self) -> None:
+        # Decisions 5 and 6 of Build Parallelism 05 (2026-12-15): a measured run whose work waits
+        # adds an idle CPU, one per answer, while the checks that admit another measured step pass.
         crowding = (sizing.HeldShare("ordinary-server/nervix-server", sizing.ALL_TARGETS_SHARE_BYTES, 2 * GIB),)
         cases = (
-            (sizing.Mode.MEASURED, {"idle_cpus": 5.6}, (), 5, "idle CPUs"),
-            (sizing.Mode.MEASURED, {"idle_cpus": 30.0, "quota_cpus": 8}, (), 8, "idle CPUs"),
-            (sizing.Mode.MEASURED, {"memory_pressure": None}, (), 24, "idle CPUs"),
+            (sizing.Mode.MEASURED, {"idle_cpus": 5.6}, (), 1, "idle CPUs"),
+            (sizing.Mode.MEASURED, {"idle_cpus": 30.0, "quota_cpus": 8}, (), 1, "idle CPUs"),
+            (sizing.Mode.MEASURED, {"memory_pressure": None}, (), 1, "idle CPUs"),
             (sizing.Mode.MEASURED, {"idle_cpus": 0.9}, (), 0, "no idle CPU"),
             (sizing.Mode.MEASURED, {"available_memory": sizing.MEMORY_FLOOR_BYTES}, (), 0,
              "low available memory"),
@@ -231,10 +235,60 @@ class DecisionTests(unittest.TestCase):
                 grant = sizing.growth_grant(mode, self.readings(**changes), held)
                 self.assertEqual(grant, sizing.CpuGrant(cpus, reason))
 
+    def test_a_running_runner_adds_a_cpu_only_when_the_memory_it_declares_for_one_fits(self) -> None:
+        per_cpu = 3 * GIB
+        holding = lambda resident: (sizing.HeldShare("ordinary-server/nervix-server",
+                                                     sizing.ALL_TARGETS_SHARE_BYTES, resident),)
+        cases = (
+            # 8 GiB are available: two CPUs' memory fits above the floor, and one is added.
+            ({}, (), 1, "idle CPUs"),
+            ({"available_memory": 4 * GIB}, (), 1, "idle CPUs"),
+            ({"available_memory": 4 * GIB - 1}, (), 0, "memory for another CPU does not fit"),
+            # A held share that may still take 4 GiB leaves 4; one that may take 5 leaves 3.
+            ({}, holding(7 * GIB), 1, "idle CPUs"),
+            ({}, holding(6 * GIB), 0, "memory for another CPU does not fit"),
+            # The checks of a measured step come first.
+            ({"idle_cpus": 0.5}, (), 0, "no idle CPU"),
+            ({"available_memory": sizing.MEMORY_FLOOR_BYTES}, (), 0, "low available memory"),
+        )
+        for changes, held, cpus, reason in cases:
+            with self.subTest(changes=changes, held=held):
+                grant = sizing.growth_grant(sizing.Mode.MEASURED, self.readings(**changes), held, per_cpu)
+                self.assertEqual(grant, sizing.CpuGrant(cpus, reason))
+
+    def test_a_runner_starts_with_no_more_cpus_than_the_memory_it_declares_fits(self) -> None:
+        # Decision 6 of Build Parallelism 05 (2026-12-15), with the readings of the runs behind it.
+        scenarios, conformance = 3 * GIB, GIB // 2
+        held = (sizing.HeldShare("ordinary-server/nervix-server", sizing.ALL_TARGETS_SHARE_BYTES, 2 * GIB),)
+        cases = (
+            # The run beside just validate: 11.33 idle CPUs and 17,475,473,408 bytes available.
+            (sizing.Mode.MEASURED, {"idle_cpus": 11.33, "available_memory": 17_475_473_408}, (),
+             scenarios, 5, "memory for its CPUs"),
+            # An idle CI scenario shard: 8 CPUs and 32,206,159,872 bytes available.
+            (sizing.Mode.MEASURED, {"affinity_cpus": 8, "detected_cpus": 8, "idle_cpus": 8.0,
+                                    "available_memory": 32_206_159_872}, (), scenarios, 8, "idle CPUs"),
+            # The idle client-conformance runner: 16 CPUs and 64,797,618,176 bytes available.
+            (sizing.Mode.MEASURED, {"affinity_cpus": 16, "detected_cpus": 16, "idle_cpus": 16.0,
+                                    "available_memory": 64_797_618_176}, (), conformance, 16, "idle CPUs"),
+            # Without room for one CPU's memory, a run still starts with one.
+            (sizing.Mode.MEASURED, {"idle_cpus": 11.0, "available_memory": 2 * GIB}, (),
+             scenarios, 1, "memory for its CPUs"),
+            # A held share that may still take 9 of 16 GiB leaves room for two CPUs.
+            (sizing.Mode.MEASURED, {"available_memory": 16 * GIB}, held, scenarios, 2, "memory for its CPUs"),
+            (sizing.Mode.MEASURED, {"idle_cpus": 11.0, "available_memory": 2 * GIB}, (), None, 11, "idle CPUs"),
+            (sizing.Mode.MEASURED, {"available_memory": None}, (), scenarios, 6, "readings unavailable"),
+            (sizing.Mode.FULL, {"available_memory": 2 * GIB}, (), scenarios, 24, "full mode"),
+            (sizing.Mode.CAUTIOUS, {"available_memory": 2 * GIB}, (), scenarios, 6, "cautious mode"),
+        )
+        for mode, changes, shares, per_cpu, cpus, reason in cases:
+            with self.subTest(mode=mode, changes=changes, per_cpu=per_cpu):
+                grant = sizing.runner_grant(mode, self.readings(**changes), shares, per_cpu)
+                self.assertEqual(grant, sizing.CpuGrant(cpus, reason))
+
     def test_a_growing_runner_reports_each_answer_with_the_shares_held(self) -> None:
         held = (sizing.HeldShare("ordinary-server/nervix-server", sizing.LIBRARY_SHARE_BYTES, 7 * GIB),)
         for readings, cpus, line in (
-            (self.readings(idle_cpus=6.2), 6, "runner_cpus=6 decision=start reason='idle CPUs'"),
+            (self.readings(idle_cpus=6.2), 1, "runner_cpus=1 decision=start reason='idle CPUs'"),
             (self.readings(idle_cpus=0.2), 0, "runner_cpus=0 decision=wait reason='no idle CPU'"),
         ):
             with self.subTest(cpus=cpus), \
@@ -268,7 +322,12 @@ class DecisionTests(unittest.TestCase):
             with patch.object(sizing, "held_shares", return_value=()), \
                     patch("sys.stdout", new_callable=io.StringIO) as answer:
                 self.assertEqual(sizing.main(["grow", "scenarios"]), 0)
-            self.assertEqual(answer.getvalue(), "cpus=11\n")
+                self.assertEqual(sizing.main(["cpus", "scenarios", "--memory-per-cpu", str(3 * GIB)]), 0)
+                self.assertEqual(sizing.main(["grow", "scenarios", "--memory-per-cpu", str(3 * GIB)]), 0)
+                self.assertEqual(sizing.main(["grow", "scenarios", "--memory-per-cpu", str(8 * GIB)]), 0)
+            # 8 GiB are available: two CPUs' 3 GiB fit above the floor, and no 8 GiB CPU does.
+            self.assertEqual(answer.getvalue(),
+                             "cpus=1\ncpus=2 usable_cpus=24 follows_load=yes\ncpus=1\ncpus=0\n")
             with patch.dict(os.environ, {sizing.MODE_ENV: "full"}), \
                     patch("sys.stdout", new_callable=io.StringIO) as answer:
                 self.assertEqual(sizing.main(["cpus", "scenarios"]), 0)
@@ -731,6 +790,17 @@ class ProcessTests(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
                 self.assertIn("measured, full, cautious", result.stderr)
         self.assertFalse(started.exists())
+
+    def test_a_runner_refuses_memory_per_cpu_that_is_not_a_positive_byte_count(self) -> None:
+        for operation in ("cpus", "grow"):
+            for value in ("0", "-1", "many", "3GiB"):
+                with self.subTest(operation=operation, value=value):
+                    result = subprocess.run([*self.command, operation, "scenarios", "--memory-per-cpu", value],
+                                            env=self.runner_environment(), capture_output=True, text=True,
+                                            timeout=5)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("--memory-per-cpu", result.stderr)
 
     def test_waiting_step_reads_again_before_starting_and_a_failed_launch_releases_its_lease(self) -> None:
         idle = sizing.Readings(4, 4, None, True, 4, 8 * 1024**3, 0)
