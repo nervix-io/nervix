@@ -13,19 +13,20 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{future::Future, io, time::Duration};
+use std::{cell::Cell, future::Future, io, time::Duration};
 
 use error_stack::Report;
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{ClusterNodeName, NodeEndpoint};
 use nervix_primitives::{
     sync::CancellationToken,
     time::{Instant, timeout},
 };
 
-use super::{NextSend, RetryBackoff, RetryEnd, wait_to_send_again};
+use super::{EnvelopeSends, NextSend, RetryBackoff, RetryEnd, wait_to_send_again};
 use crate::{
-    PoolClass, RemoteRequestFailure, RequestError, TransportError, TransportOptions,
+    ExchangeDeadlineKind, PoolClass, RemoteRequestFailure, RequestError, TransportError,
+    TransportOptions,
     connection::{MemberLink, MemberLinks},
 };
 
@@ -418,8 +419,12 @@ fn every_other_failure_ends_the_retries_saying_why() {
     );
     assert_eq!(RetryEnd::after(&refused), Some(RetryEnd::Unavoidable));
 
-    let not_a_request = Report::new(TransportError::PoolExhausted);
-    assert_eq!(RetryEnd::after(&not_a_request), Some(RetryEnd::Unavoidable));
+    let neither = Report::new(io::Error::from(io::ErrorKind::ConnectionReset));
+    assert_eq!(
+        RetryEnd::after(&neither),
+        Some(RetryEnd::Unavoidable),
+        "a failure that is neither a request's nor its transport's ends the retries"
+    );
 
     let ended = request_failure(RequestError::TargetLeft {
         node: node_b(),
@@ -427,6 +432,357 @@ fn every_other_failure_ends_the_retries_saying_why() {
     })
     .attach_printable(RetryEnd::MemberLeft);
     assert_eq!(RetryEnd::of(&ended), Some(RetryEnd::MemberLeft));
+}
+
+fn endpoint() -> NodeEndpoint {
+    NodeEndpoint::from(std::net::SocketAddr::from(([127, 0, 0, 1], 7000)))
+}
+
+#[test]
+fn an_envelope_whose_connection_broke_or_that_its_peer_refused_is_sent_again() {
+    let sent_again = [
+        TransportError::Io(io::Error::from(io::ErrorKind::ConnectionReset)),
+        TransportError::Closed(endpoint()),
+        TransportError::RemoteRejected {
+            status: 503,
+            message: String::from("unavailable"),
+        },
+        TransportError::PoolExhausted,
+    ];
+    for failure in sent_again {
+        let failed = Report::new(failure);
+        assert_eq!(RetryEnd::after(&failed), None, "{failed:?}");
+    }
+}
+
+#[test]
+fn an_envelope_failure_no_later_send_avoids_ends_its_sends_as_a_requests_does() {
+    let cases = [
+        (TransportError::ShuttingDown, RetryEnd::TransportStopped),
+        (
+            TransportError::DeadlinePassed {
+                peer: node_b(),
+                deadline: ExchangeDeadlineKind::Caller,
+            },
+            RetryEnd::DeadlinePassed,
+        ),
+        (
+            TransportError::PeerProcessChanged {
+                peer: node_b(),
+                expected: 1,
+                actual: 2,
+            },
+            RetryEnd::RunEnded,
+        ),
+        (
+            TransportError::Encode(String::from("too large")),
+            RetryEnd::Unavoidable,
+        ),
+        (
+            TransportError::PayloadTooLarge {
+                class: CLASS,
+                size: 2,
+                limit: 1,
+            },
+            RetryEnd::Unavoidable,
+        ),
+    ];
+    for (failure, end) in cases {
+        let failed = Report::new(failure);
+        assert_eq!(RetryEnd::after(&failed), Some(end), "{failed:?}");
+    }
+}
+
+/// A member's one `CLASS` connection that a test breaks and restores: a subscription reads it as
+/// the transport reads its slots, and each change publishes the member's link.
+struct Connection {
+    member: Member,
+    up: Cell<bool>,
+    subscriptions: Cell<u32>,
+    sends: Cell<u32>,
+}
+
+impl Connection {
+    fn up() -> Self {
+        Self {
+            member: Member::connected(),
+            up: Cell::new(true),
+            subscriptions: Cell::new(0),
+            sends: Cell::new(0),
+        }
+    }
+
+    fn subscribe(&self) -> nervix_primitives::sync::watch::Receiver<MemberLink> {
+        self.subscriptions.set(
+            self.subscriptions
+                .get()
+                .checked_add(1)
+                .assured("a test subscribes a handful of times"),
+        );
+        let up = self.up.get();
+        self.member
+            .links
+            .subscribe(&self.member.name, || read(MemberLink::default(), CLASS, up))
+    }
+
+    fn break_link(&self) {
+        self.up.set(false);
+        self.member.lose();
+    }
+
+    fn restore(&self) {
+        self.up.set(true);
+        self.member.establish(CLASS);
+    }
+
+    /// Counts one send of the envelope and returns how many there were.
+    fn send(&self) -> u32 {
+        let sends = self
+            .sends
+            .get()
+            .checked_add(1)
+            .assured("a test sends a handful of times");
+        self.sends.set(sends);
+        sends
+    }
+
+    fn sends<'a>(&'a self, options: &'a TransportOptions) -> EnvelopeSends<'a> {
+        EnvelopeSends {
+            node: &self.member.name,
+            envelope: "ack",
+            class: CLASS,
+            options,
+        }
+    }
+}
+
+fn reset() -> Report<TransportError> {
+    Report::new(TransportError::Io(io::Error::from(
+        io::ErrorKind::ConnectionReset,
+    )))
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_delivered_envelope_follows_no_link() {
+    let connection = Connection::up();
+    let options = TransportOptions::default();
+
+    connection
+        .sends(&options)
+        .until_delivered(
+            || connection.subscribe(),
+            never(),
+            || {
+                connection.send();
+                async { Ok(()) }
+            },
+        )
+        .await
+        .assured("a send that succeeds delivers the envelope");
+
+    assert_eq!(connection.sends.get(), 1);
+    assert_eq!(
+        connection.subscriptions.get(),
+        0,
+        "a send that succeeds subscribes to no link"
+    );
+    assert_eq!(
+        connection.member.links.published(),
+        0,
+        "a send that succeeds publishes no link"
+    );
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn an_envelope_whose_connection_broke_waits_with_no_timer_and_goes_at_once_when_it_returns() {
+    let connection = Connection::up();
+    let options = TransportOptions::default();
+    let delivery = connection.sends(&options).until_delivered(
+        || connection.subscribe(),
+        never(),
+        || {
+            let first = connection.send() == 1;
+            if first {
+                connection.break_link();
+            }
+            async move { if first { Err(reset()) } else { Ok(()) } }
+        },
+    );
+    let mut delivery = std::pin::pin!(delivery);
+
+    assert!(
+        timeout(AN_HOUR, &mut delivery).await.is_err(),
+        "an envelope whose connection is down is not sent again on a timer"
+    );
+    assert_eq!(connection.sends.get(), 1);
+    connection.restore();
+    let returned = Instant::now();
+    delivery
+        .await
+        .assured("the envelope goes again over the returning connection");
+    assert_eq!(
+        returned.elapsed(),
+        Duration::ZERO,
+        "the envelope goes the moment its connection returns"
+    );
+    assert_eq!(connection.sends.get(), 2);
+    assert_eq!(
+        connection.subscriptions.get(),
+        1,
+        "the envelope follows its member's link from its first failure on"
+    );
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn an_envelope_refused_over_a_connection_that_stays_goes_again_after_each_pause() {
+    let connection = Connection::up();
+    let options = TransportOptions::default();
+    let refusals = 3;
+    let started = Instant::now();
+
+    connection
+        .sends(&options)
+        .until_delivered(
+            || connection.subscribe(),
+            never(),
+            || {
+                let refused = connection.send() <= refusals;
+                async move {
+                    if refused {
+                        return Err(Report::new(TransportError::RemoteRejected {
+                            status: 503,
+                            message: String::from("unavailable"),
+                        }));
+                    }
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .assured("the peer takes the envelope once it stops refusing");
+
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_millis(200 + 400 + 800),
+        "each refusal waits the next pause of the retry back-off"
+    );
+    assert_eq!(connection.sends.get(), 4);
+    assert_eq!(connection.subscriptions.get(), 1);
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn what_ends_the_sends_ends_a_send_under_way_and_a_wait_between_two_sends() {
+    let options = TransportOptions::default();
+    for first_send_fails in [false, true] {
+        let connection = Connection::up();
+        let stop = CancellationToken::new();
+        let ended = async {
+            stop.cancelled().await;
+            RetryEnd::CallerStopped
+        };
+        let delivery = connection.sends(&options).until_delivered(
+            || connection.subscribe(),
+            ended,
+            || {
+                let fails = first_send_fails && connection.send() == 1;
+                if fails {
+                    connection.break_link();
+                }
+                async move {
+                    if fails {
+                        return Err(reset());
+                    }
+                    // A send that waits for its connection for as long as that connection lives.
+                    std::future::pending::<Result<(), Report<TransportError>>>().await
+                }
+            },
+        );
+        let mut delivery = std::pin::pin!(delivery);
+        assert!(
+            timeout(AN_HOUR, &mut delivery).await.is_err(),
+            "nothing ends the sends yet"
+        );
+
+        stop.cancel();
+        let ended = delivery
+            .await
+            .expect_err("the caller's stop ends the sends unsent");
+        assert_eq!(ended.end, RetryEnd::CallerStopped);
+        assert_eq!(
+            ended.failure.is_some(),
+            first_send_fails,
+            "the end of a wait between two sends keeps the failure it waited after: {ended:?}"
+        );
+    }
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_failure_no_later_send_avoids_ends_the_sends_with_no_link_followed() {
+    let connection = Connection::up();
+    let options = TransportOptions::default();
+
+    let ended = connection
+        .sends(&options)
+        .until_delivered(
+            || connection.subscribe(),
+            never(),
+            || {
+                connection.send();
+                async { Err(Report::new(TransportError::ShuttingDown)) }
+            },
+        )
+        .await
+        .expect_err("a stopped transport delivers nothing");
+
+    assert_eq!(ended.end, RetryEnd::TransportStopped);
+    let failure = ended
+        .failure
+        .assured("the send that failed carries its failure");
+    assert!(matches!(
+        failure.current_context(),
+        TransportError::ShuttingDown
+    ));
+    assert_eq!(connection.sends.get(), 1);
+    assert_eq!(connection.subscriptions.get(), 0);
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_transport_stopping_while_an_envelope_waits_fails_it_as_its_next_send_would() {
+    let connection = Connection::up();
+    let options = TransportOptions::default();
+    let stop = CancellationToken::new();
+    let ended = async {
+        stop.cancelled().await;
+        RetryEnd::TransportStopped
+    };
+    let delivery = connection.sends(&options).until_delivered(
+        || connection.subscribe(),
+        ended,
+        || {
+            connection.send();
+            connection.break_link();
+            async { Err(reset()) }
+        },
+    );
+    let mut delivery = std::pin::pin!(delivery);
+    assert!(
+        timeout(AN_HOUR, &mut delivery).await.is_err(),
+        "the envelope waits for its link"
+    );
+
+    stop.cancel();
+    let ended = delivery
+        .await
+        .expect_err("a stopped transport delivers nothing");
+    assert_eq!(ended.end, RetryEnd::TransportStopped);
+    let failure = ended
+        .failure
+        .assured("a stopped transport fails the envelope as a send would");
+    assert!(
+        matches!(failure.current_context(), TransportError::ShuttingDown),
+        "{failure:?}"
+    );
+    assert_eq!(connection.sends.get(), 1);
 }
 
 #[test]

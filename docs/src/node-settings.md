@@ -1136,7 +1136,7 @@ policy from the policy each node has installed.
 | --- | --- | --- |
 | `DOMAIN_DRAIN_TIMEOUT` | 30s | Budget for draining a domain's admitted work |
 | `ENTITY_GATE_DEADLINE` | 30s | Budget for a coordinated entity gate |
-| `REMOTE_ACK_ALIVE_INTERVAL` | 100ms | Report cadence of a retained remote delivery and of held local work; paces retries |
+| `REMOTE_ACK_ALIVE_INTERVAL` | 100ms | Report cadence of a retained remote delivery and of held local work; paces a relay delivery's retries |
 | `REMOTE_ACK_SWEEP_INTERVAL` | 1s | How often a sender applies membership and the admission bound to the remote deliveries and acknowledgements it waits for |
 | `REMOTE_RELAY_TOTAL_TIMEOUT` | 5m | Total remote admission budget: the ceiling of one delivery |
 
@@ -1146,9 +1146,12 @@ admission budget exactly, including its nanoseconds; an assignment that breaks t
 one statement; an invalid combination publishes nothing. None of the three is a liveness timer: a
 remote delivery and an acknowledgement wait for their receiver for as long as membership and the
 transport keep its run, as [Liveness And Deadlines](interconnect.md#liveness-and-deadlines)
-states. A delivery's retries are paced from the alive interval, starting at a quarter of it and
-doubling up to twenty-five of it, 25 milliseconds up to 2.5 seconds at the default; these are
-derivations without flags of their own.
+states. A relay delivery's retries are paced from the alive interval, starting at a quarter of it
+and doubling up to twenty-five of it, 25 milliseconds up to 2.5 seconds at the default; these are
+derivations without flags of their own. The alive interval paces no resend of a report, an outcome
+or an acknowledgement another node needs: such an envelope goes again once a connection to its node
+returns, or after the interconnect's retry back-off while the connection that carried its failure
+stays, as [Sending A Request Again](interconnect.md#sending-a-request-again) describes.
 
 Both domain drain and gate budgets must independently fit every admitted node's shutdown timeout. Parameter transitions capture those capacity claims in their commit fence;
 a concurrently changed claim requires revalidation. A node joining or restarting with insufficient
