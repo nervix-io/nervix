@@ -185,8 +185,8 @@ ownership. State the target contract and name any contradiction and the layer it
 - A typed command outcome travels as tables of the session protocol, never as JSON or another
   document inside a string field or a string cell. The command's text and JSON messages are
   projections of that one value, and clients and bindings read the typed value, never its rendering.
-- Branch runtime ownership and its relation to scheduling are defined in
-  [A branch owns its runtime](#a-branch-owns-its-runtime).
+- Branches are defined in [What a branch is](#what-a-branch-is), and their runtime ownership and
+  its relation to scheduling in [A branch owns its runtime](#a-branch-owns-its-runtime).
 - Server endpoint definitions and bound intakes form one immutable host-and-path publication. A
   request resolves it once, and a WebSocket connection keeps its selected route and signaling
   protocol. An ingestor's close or drop ends its exact intake lifetime before the binding is withdrawn,
@@ -774,12 +774,46 @@ own contract.
 - Relay names are graph references, never top-level field qualifiers; materialized state is the
   explicit exception, through the `relay_state.<relay>.<field>` namespace.
 
+### What a branch is
+
+Read this before any work on parametrized execution: most branch defects come from picturing the
+wrong model.
+
+- The graph a user writes is a template. The part of it between the route that parametrizes
+  records (an ingestor or reingestor route with `PARAMETRIZED BY`) and the node that collapses them
+  (an emitter or a reingestor) is not what runs: the data plane instantiates it once per branch
+  key. A **branch** is that subgraph instantiated for one key value: the relays, with their
+  materialized state, the processors and the generators of the subgraph, each for that key. A
+  parametrized graph therefore has two dimensions, graph nodes and branch keys.
+- Picture a table with graph nodes as columns and branch keys as rows. A branch is a row; each cell
+  is that node's part of the branch, with its own state, buffers and timers, created with the row
+  and removed with it. Nothing is organized by column: no node holds the cells of its column. That
+  column view is the keyed-operator model of Flink or Kafka Streams, where one operator keeps
+  state, buffers and timers for every key. Nervix is the opposite; a branch is closer to a set of
+  actors created per key from a template.
+- The nodes at the edges are not inside any branch. An ingestor route computes each record's key
+  and hands the record to its branch. An emitter consumes from every branch: data reaching it has
+  left its branch, carries its branch key and fields only as data, which its envelope and
+  ordering-group expressions may read until the external boundary, and is mixed with other
+  branches' data. An emitter keeps nothing per branch. A reingestor takes data out of the incoming
+  branch and either parametrizes it anew or sends it on unparametrized.
+- Branch keys are not under Nervix's control, so a branch's lifetime is decided in one place, the
+  parametrizer partition. Creating a branch instantiates its whole subgraph at once, empty;
+  evicting or expiring it removes every part whole. Data still inside the branch's parts when it is
+  removed is refused. Data that has already left the branch is not part of it and is not affected.
+- Before adding anything that varies by branch key, decide where it sits. Inside the subgraph, it
+  belongs to that node's part in each branch. Outside it, it is not per branch at all, and the key
+  is just a field of the data. A structure in a node that maps keys to something is never the
+  answer. When neither placement fits, or a ticket's wording disagrees with this model, stop and
+  ask the human: the model wins over the ticket.
+
 ### Branches
 
 - **Parametrization** splits records into keyed branches. A **parametrizer** is the named declaration
-  of its key schema, idle lifetime, partitions and live-branch limit. A **branch** is a key mapped
-  to the running subgraph for that key, with isolated execution and state. **Unparametrized** work
-  runs once outside any branch, with no branch key.
+  of its key schema, idle lifetime, partitions and live-branch limit. A **branch** is the
+  parametrized subgraph instantiated for one key value, with isolated execution and state
+  ([What a branch is](#what-a-branch-is)). **Unparametrized** work runs once outside any branch,
+  with no branch key.
 - Use the *parametriz-* root for the declaration and the operation. Use *branch* for one path or its
   key. Apply the rule to Models, statements, types, labels, messages, metrics, protocol names and
   documentation. The terms "branch schema" and "branch fields" refer to the key. Prohibit using
@@ -805,9 +839,11 @@ own contract.
 
 ### A branch owns its runtime
 
-A branch owns everything for its key, including its relay parts, processor tasks, route and
-collect buffers, timers, state and metrics. Create and remove them with it. Relays, processors,
-ingestors, emitters and generators are templates that branches instantiate.
+A branch owns its parts: for its key, one part of each relay (with its materialized state),
+processor and generator in its subgraph. Each part owns its own state, buffers, timers and
+metrics. Create and remove them with the branch. Relays, processors and generators are templates
+that branches instantiate; ingestors, reingestors and emitters are the edges of the subgraph and
+are never instantiated per branch.
 
 - Each parametrizer partition is one scheduled unit with one owner node. It alone holds its
   registry, counts its limit and decides creation, draining, eviction and expiry for its own
