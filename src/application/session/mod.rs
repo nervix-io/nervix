@@ -43,6 +43,7 @@ pub(crate) use clock_attachments::{ClockDeliveryOrder, NextClockFrame};
 mod download;
 mod events;
 pub(in crate::application) mod grpc;
+pub(in crate::application) mod leadership;
 pub(in crate::application) mod outbound;
 mod outcome;
 mod producers;

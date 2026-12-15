@@ -21,7 +21,10 @@
     )
 )]
 
-use std::io::{self, Read, Seek, SeekFrom};
+use std::{
+    collections::BTreeSet,
+    io::{self, Read, Seek, SeekFrom},
+};
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
@@ -33,7 +36,7 @@ use tracing::{debug, warn};
 
 use super::interconnect::RestoreStateInventory;
 use crate::{
-    application::session_service::SessionServiceImpl,
+    application::{maintenance::StagingRound, session_service::SessionServiceImpl},
     runtime::{RESTORE_STATE_WORKING_BYTES, RestoredRuntimeState, StagedArtifact},
 };
 
@@ -91,23 +94,10 @@ use super::interconnect::failure_context;
 
 impl SessionServiceImpl {
     /// Run one restore checkpoint maintenance sweep, when bulk memory has room for its working set.
-    pub(in crate::application) async fn sweep_restore_checkpoint_staging(&self) {
-        let charge = self.restore_maintenance_working_set();
-        #[cfg(feature = "testing")]
-        self.inner
-            .runtime
-            .fault_injection()
-            .restore_maintenance_asked_for_bulk_memory(self.inner.consensus.local_node_id());
-        let charge = match charge {
-            Ok(Some(charge)) => charge,
-            Ok(None) => return,
-            Err(error) => {
-                warn!(
-                    error = %format_args!("{error:#}"),
-                    "restore checkpoint maintenance admission failed"
-                );
-                return;
-            }
+    /// A sweep that fails is reported; the next input runs another.
+    pub(in crate::application) async fn sweep_restore_checkpoint_staging(&self) -> StagingRound {
+        let Some(charge) = self.restore_maintenance_charge() else {
+            return StagingRound::NoMemory;
         };
         let executor = self.inner.runtime.executor();
         let service = self.clone();
@@ -138,10 +128,80 @@ impl SessionServiceImpl {
                 "restore checkpoint maintenance executor failed"
             ),
         }
+        StagingRound::Done
     }
 
-    /// One sweep's working set, charged only from room the bulk class has free now, or `None` when
-    /// the class cannot hold it now and the sweep is deferred to the next round. A working set
+    /// Reclaim the chunk sets at `addresses`, whose last holds were released, when bulk memory has
+    /// room for the working set. A reclamation that fails is reported; the next input runs another.
+    pub(in crate::application) async fn reclaim_released_copies(
+        &self,
+        addresses: &BTreeSet<Vec<u8>>,
+    ) -> StagingRound {
+        let Some(charge) = self.restore_maintenance_charge() else {
+            return StagingRound::NoMemory;
+        };
+        let executor = self.inner.runtime.executor();
+        let service = self.clone();
+        let addresses = addresses.clone();
+        let result = executor
+            .run_blocking(charge, move |_charge, cancellation| {
+                service
+                    .inner
+                    .runtime
+                    .reclaim_released_copies(&addresses, cancellation)
+            })
+            .await;
+        match result {
+            Ok(Ok(bytes)) => self
+                .inner
+                .runtime
+                .metrics()
+                .record_restore_staging_reclaimed(bytes),
+            Ok(Err(error)) => {
+                warn!(error = %format!("{error:#}"), "released checkpoint copy reclamation failed")
+            }
+            Err(error) => warn!(
+                error = %format_args!("{error:#}"),
+                "released checkpoint copy reclamation executor failed"
+            ),
+        }
+        StagingRound::Done
+    }
+
+    /// Reports the chunks header switches removed since they were last reported as reclaimed.
+    pub(in crate::application) fn report_replaced_restore_chunks(&self) {
+        let bytes = self.inner.runtime.take_replaced_chunk_bytes();
+        if bytes > 0 {
+            self.inner
+                .runtime
+                .metrics()
+                .record_restore_staging_reclaimed(bytes);
+        }
+    }
+
+    /// The working set of one staging round, or `None` when the bulk class has no room for it now
+    /// and the round is skipped. A refusal other than a full class is reported and also skips.
+    fn restore_maintenance_charge(&self) -> Option<Reservation> {
+        let charge = self.restore_maintenance_working_set();
+        #[cfg(feature = "testing")]
+        self.inner
+            .runtime
+            .fault_injection()
+            .restore_maintenance_asked_for_bulk_memory(self.inner.consensus.local_node_id());
+        match charge {
+            Ok(charge) => charge,
+            Err(error) => {
+                warn!(
+                    error = %format_args!("{error:#}"),
+                    "restore checkpoint maintenance admission failed"
+                );
+                None
+            }
+        }
+    }
+
+    /// One round's working set, charged only from room the bulk class has free now, or `None` when
+    /// the class cannot hold it now and the round owes the declared memory retry. A working set
     /// larger than the whole class is refused.
     ///
     /// The charge never waits in the class's queue. A place there takes every byte the class

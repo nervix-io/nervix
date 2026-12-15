@@ -2,7 +2,8 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The release of each retained delivery, and of the bulk charge it holds, exactly once
-//!   while consumers acknowledge, detach and publishers cancel.
+//!   while consumers acknowledge, detach and publishers cancel, and the end of a consumer at its
+//!   ACK TIMEOUT racing its reader's request for the next attempt.
 //! - **Depends on.** The production delivery owner, the executor's bulk pool and the server's
 //!   Shuttle runner.
 //! - **Must not know.** Session frames, scheduling decisions, or an emitter's Arrow contents.
@@ -81,7 +82,7 @@ fn shuttle_consumer_loss_and_ack_race_release_one_retained_delivery() {
                 .expect("second opens");
             let answerer = first.responder.clone();
             let closer = first.responder.clone();
-            let mut first_deliveries = first.deliveries;
+            let mut first_attempts = first.attempts;
             let publishing = endpoint.clone();
             let publisher = nervix_primitives::task::spawn(async move {
                 publishing
@@ -95,8 +96,8 @@ fn shuttle_consumer_loss_and_ack_race_release_one_retained_delivery() {
                     })
                     .await
             });
-            let attempt = first_deliveries
-                .recv()
+            let attempt = first_attempts
+                .next()
                 .await
                 .expect("first worker receives attempt");
             let reference = attempt.reference;
@@ -111,8 +112,8 @@ fn shuttle_consumer_loss_and_ack_race_release_one_retained_delivery() {
             if ack_result != Ok(()) {
                 assert_eq!(ack_result, Err(ClientEmitterRefusal::StaleReference));
                 let retry = second
-                    .deliveries
-                    .recv()
+                    .attempts
+                    .next()
                     .await
                     .expect("second worker gets retry");
                 assert_eq!(retry.payload.identity, attempt.payload.identity);
@@ -189,8 +190,8 @@ fn shuttle_publish_cancellation_and_ack_race_release_one_reservation() {
                     .await
             });
             let attempt = consumer
-                .deliveries
-                .recv()
+                .attempts
+                .next()
                 .await
                 .expect("consumer receives attempt");
             let ack = nervix_primitives::task::spawn(async move {
@@ -226,6 +227,138 @@ fn shuttle_publish_cancellation_and_ack_race_release_one_reservation() {
                     .expect("retention metric exists"),
                 "retained batches: 0"
             );
+            endpoint.end();
+        });
+    });
+}
+
+/// A consumer whose attempt passes its ACK TIMEOUT ends while its reader asks for the next attempt:
+/// whichever the owner handles first, the reader takes at most the one attempt handed to it before
+/// the end and then reads the end, and that attempt was taken back. The delivery stays retained for
+/// the next consumer, neither lost nor finished, until its publisher cancels it, which releases its
+/// bulk charge once and leaves its bytes in no line or reader.
+///
+/// `ACK TIMEOUT 0s` puts the deadline of every attempt at its assignment, so the owner ends the
+/// consumer at the first command it handles after the assignment, which the reader's own request
+/// supplies: Shuttle does not model elapsed time, and the owner arms no deadline wake here.
+#[test]
+fn shuttle_a_consumer_ended_at_its_ack_timeout_hands_its_reader_nothing_after_the_end() {
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let fields = vec![SchemaField {
+                name: FieldName::parse("id").expect("literal field name"),
+                ty: ParseAsType::String,
+                optional: false,
+                sensitive: false,
+            }];
+            let series = RuntimeMetrics::default().client_emitter_series(
+                &DomainName::parse("test").expect("literal domain"),
+                &EmitterName::parse("output").expect("literal emitter"),
+            );
+            let executor = Executor::default();
+            let mut next_reference = 1_u128;
+            let endpoint = Arc::new(ClientEmitterEndpoint::new_with_references(
+                ClientEmitterDescription {
+                    ack_timeout: Duration::ZERO,
+                    ..description(fields.clone())
+                },
+                executor.clone(),
+                series.clone(),
+                move || {
+                    next_reference += 1;
+                    Uuid::from_u128(next_reference)
+                },
+                false,
+                tracing::Span::none(),
+                test_domain_clock(&DomainName::parse("test").expect("literal domain")),
+            ));
+            let credit = NonZeroU64::new(1024).assured("literal credit");
+            let consumer = endpoint
+                .open(&fields, 1, credit, false)
+                .await
+                .expect("consumer opens");
+            let (responder, mut attempts) = consumer.split();
+            let ended = attempts.ended();
+            let body = Bytes::from(b"arrow ipc test bytes".to_vec());
+            let publishing = endpoint.clone();
+            let published = body.clone();
+            let publisher = nervix_primitives::task::spawn(async move {
+                publishing
+                    .publish(ClientEmitterPayload {
+                        identity: Uuid::from_u128(1),
+                        source: RelayName::parse("orders").expect("literal relay"),
+                        branch: None,
+                        body: published,
+                        members: 1,
+                        execution_now: Timestamp::from_unix_nanos(1),
+                    })
+                    .await
+            });
+            let reader = nervix_primitives::task::spawn(async move {
+                let mut taken = Vec::new();
+                while let Some(attempt) = attempts.next().await {
+                    taken.push(attempt);
+                }
+                taken
+            });
+
+            let taken = reader.await.expect("reader completes");
+
+            assert!(
+                ended.is_cancelled(),
+                "the reader reads the end only once its consumer ended"
+            );
+            assert!(
+                taken.len() <= 1,
+                "a consumer that ends at its first ACK TIMEOUT is handed at most one attempt"
+            );
+            for attempt in &taken {
+                assert_eq!(
+                    responder
+                        .answer(attempt.reference, ClientEmitterAnswer::Ack)
+                        .await,
+                    Err(ClientEmitterRefusal::StaleReference),
+                    "the attempt of the ended consumer was taken back"
+                );
+            }
+            drop(taken);
+            assert_eq!(
+                series
+                    .describe_lines()
+                    .iter()
+                    .find(|line| line.starts_with("retained batches:"))
+                    .expect("retention metric exists"),
+                "retained batches: 1",
+                "the delivery waits for the next consumer"
+            );
+            publisher.abort();
+            assert!(
+                publisher.await.is_err(),
+                "no consumer acknowledged the delivery, so only its cancellation ends the publish"
+            );
+            let barrier = endpoint
+                .open(&fields, 1, credit, false)
+                .await
+                .expect("owner processes cancellation before the next attach");
+            drop(barrier);
+            assert_eq!(
+                executor.memory(MemoryClass::Bulk).reserved_bytes,
+                0,
+                "cancellation releases the retained delivery's bulk charge"
+            );
+            assert_eq!(
+                series
+                    .describe_lines()
+                    .iter()
+                    .find(|line| line.starts_with("retained batches:"))
+                    .expect("retention metric exists"),
+                "retained batches: 0"
+            );
+            assert!(
+                body.is_unique(),
+                "no line, reader or owner keeps the bytes of the cancelled delivery"
+            );
+            responder.close();
             endpoint.end();
         });
     });

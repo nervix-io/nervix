@@ -96,11 +96,13 @@ Feature: Restore staging reclamation and storage accounting
     When restore "domain {{domain}} AS {{domain}}_copy" of backup archive "stateful.nvxb" is streamed to node "{{leader}}" under execution reference "{{test_id}}-active-restore" in the background with outcome recovery
     Then restoring domain "{{domain}}_copy" by coordinator "{{leader}}" has reached state publication
     And an active restore retains its staging through completed maintenance sweeps on every node
+    And node "{{leader}}" eventually retains a restore archive
     When restore coordinator "{{leader}}" yields leadership in a multi-node cluster
     And state publication of domain "{{domain}}_copy" by coordinator "{{leader}}" is released
     Then the background restore stream completes with a known outcome
     And the restore stream's report shows every step applied
     And restore checkpoint staging usage is zero on every node
+    And node "{{leader}}" eventually retains no restore archive
     Given the active domain is "{{domain}}_copy"
     When these Plexus commands are executed on the leader node
       """

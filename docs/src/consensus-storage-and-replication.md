@@ -228,6 +228,13 @@ the same eligibility decision to avoid cleanup proposals while every aged tombst
 application rechecks it so a proposal cannot race a newly admitted consumer. Once the last consumer
 finishes, the original terminal timestamp determines eligibility, without an additional window.
 
+Each revision keeps three indexes of its transactions in memory: open transactions by inactivity
+deadline, the transactions whose commit is in progress, and finished transactions by the instant
+each finished. Every mutation keeps them in step with the records and loading rebuilds them, so
+they add nothing to the stored shape. The leader reads its due expiries, recoveries and removals
+from them, so a pass costs the transactions that are committing or due, never every open
+transaction or retained tombstone.
+
 Transaction application completion persists the actual quiescence history and actual effects in
 the same applied state-machine boundary that changes the step from applying to applied or failed.
 Recovery therefore sees ordered requested, confirmed, failed or uncertain, and released outcomes
@@ -239,20 +246,21 @@ buffers, and handoff bytes remain volatile data-plane state.
 
 Restore checkpoint reclamation borrows the applied state through `with_restore_state_reclamation`
 and retains its read guard across node-local bounded storage deletion. Its caller takes the
-checkpoint installation barrier after this guard, in the same order as staging and publication.
-The retention view keeps the current generation of every applying restore and any generation
-ahead of the applied log; without an applied log it keeps all generations. Leadership and lease
-expiry alone do not end an applying execution's retry lifetime. Terminal, expired, missing or
-superseded executions no longer retain an applied unpublished generation. The runtime store
-protects its selected durable publication independently. Within the selected initial or restored namespace, the store
-retains only chunk sets referenced by the same view's segmented header and exact checkpoint
-revision; segmented or inline replacement, header purge and incomplete unpublished revisions
-permit bounded chunk deletion. Snapshot retention
-preserves preexisting readers, while the installation barrier serializes ordinary, replica and
-ownership writes with cleanup. This adds no consensus record or log
-mutation and never removes a replicated incomplete-installation gate. Because the sweep holds that
-read guard for its whole duration, as staging and publication jobs do, the node publishes its next
-applied revision only after the job finishes. See [Restore Staging
+checkpoint installation barrier after this guard, in the same order as staging and publication. The
+retention view keeps the current generation of every applying restore and any generation ahead of
+the applied log; without an applied log it keeps all generations. Leadership and lease expiry alone
+do not end an applying execution's retry lifetime. Terminal, expired, missing or superseded
+executions no longer retain an applied unpublished generation. The runtime store protects its
+selected durable publication independently. Within the selected initial or restored namespace, the
+store retains only chunk sets referenced by the same view's segmented header and exact checkpoint
+revision; segmented or inline replacement, header purge and incomplete unpublished revisions permit
+bounded chunk deletion. Snapshot retention preserves preexisting readers, while the installation
+barrier serializes ordinary, replica and ownership writes with cleanup. This adds no consensus
+record or log mutation and never removes a replicated incomplete-installation gate. Because the
+sweep holds that read guard for its whole duration, as staging and publication jobs do, the node
+publishes its next applied revision only after the job finishes. A targeted reclamation of released
+chunk sets reads no consensus state and takes no such guard: it checks the store's own selected
+publication, holds and headers under the installation barrier. See [Restore Staging
 Maintenance](backup-and-restore-architecture.md#restore-staging-maintenance) for the node-local
 cleanup boundary, and [Backup And
 Restore](backup-and-restore.md#restore-checkpoint-storage-quota-and-metrics) for the quota and its
@@ -673,10 +681,19 @@ It also publishes the index on store open and snapshot installation. Callers sub
 reading the current state. A burst coalesces into the latest published index, and a no-op command
 or a write to an unrelated record does not notify this watch.
 
+Three more watches each keep the applied index of the last publication that changed what they
+announce: a command execution that was admitted, advanced, finished, expired or reclaimed; what
+restore staging retention reads, a domain's restore installation or whether the execution of a
+restore that is installing still applies; and the committed cluster parameters. The store derives
+them when it publishes a revision, by comparing the persistent record maps' tree roots, the few
+installations and the parameter record with the revision it replaces, so deriving them costs the
+same at any state size. A mutation that leaves equal contents can still announce, which costs a
+waiter one extra read. Callers subscribe before reading, and a burst coalesces in the same way.
+
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_f11bda3c39ccc897_logs`, `raft_f11bda3c39ccc897_meta`, `raft_f11bda3c39ccc897_state` and
-`raft_f11bda3c39ccc897_snapshots`, named by the stored-shape marker `f11bda3c39ccc897` ([Keyspace
+`raft_62d3e9979e15aefd_logs`, `raft_62d3e9979e15aefd_meta`, `raft_62d3e9979e15aefd_state` and
+`raft_62d3e9979e15aefd_snapshots`, named by the stored-shape marker `62d3e9979e15aefd` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -722,7 +739,7 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 90. The state carries the outcome a `CANCEL` or
+requires the current `ClusterState` encoding, 92. The state carries the outcome a `CANCEL` or
 `ENFORCE` by id records with its command and the withdrawal a `STOP` records with its own, the runtime publication
 revision and effective targets of a completed drop step, the drop report and the stop report a
 command's stored result keeps, the endpoint pause response

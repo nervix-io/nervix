@@ -15,7 +15,8 @@
     )
 )]
 
-use arch_into::ArchInto as _;
+use std::collections::BTreeSet;
+
 use error_stack::{FrameKind, Report, ResultExt as _};
 use futures_util::stream;
 use meticulous::OptionExt as _;
@@ -97,10 +98,9 @@ impl RestoreUploadStage {
 
 use nervix_interconnect::backup::CapturedStateSectionKind;
 pub(in crate::application) use nervix_interconnect::backup::{
-    BackupDrainAction, BackupDrainStatus, BackupDrainStatusRequest, CaptureDomainStateRequest,
-    CaptureInventoryRequest, CapturedSectionInventory, FetchCapturedSection,
-    InstallRestoredStateAction, InstallRestoredStateRequest, ReleaseCapturedSections,
-    RestoreStateInventory,
+    CaptureDomainStateRequest, CaptureInventoryRequest, CapturedSectionInventory,
+    FetchCapturedSection, InstallRestoredStateAction, InstallRestoredStateRequest,
+    ReleaseCapturedSections, RestoreStateInventory,
 };
 
 fn section_kind(content: SectionContent) -> Option<CapturedStateSectionKind> {
@@ -181,18 +181,6 @@ impl SessionServiceImpl {
         &self,
         interconnect: &Transport,
     ) -> Result<(), Report<HandlerRegistrationError>> {
-        let drain = self.clone();
-        interconnect.register_handler::<BackupDrainStatusRequest, _, _>(
-            move |context, request| {
-                let service = drain.clone();
-                let peer = context.peer_node_id().clone();
-                async move {
-                    service
-                        .handle_backup_drain_status_request(&peer, request)
-                        .await
-                }
-            },
-        )?;
         let capture = self.clone();
         interconnect.register_handler::<CaptureDomainStateRequest, _, _>(
             move |context, request| {
@@ -286,57 +274,6 @@ impl SessionServiceImpl {
                 }
             },
         )
-    }
-
-    /// Answers one drain poll of a quiesced cut with the admitted work this node holds.
-    ///
-    /// The poll installs no runtime state. The cut's pause had every live node apply the paused
-    /// state before the first poll, and a node that had not yet stopped its intake reports its
-    /// ingestors as admitting, so the drain cannot miss its work. Installing the current state
-    /// here would wait for this node's installation sequence and for every live node to prepare
-    /// and ready the revision, on every poll of every node.
-    pub(crate) async fn handle_backup_drain_status_request(
-        &self,
-        peer: &nervix_models::ClusterNodeName,
-        request: BackupDrainStatusRequest,
-    ) -> Result<BackupDrainStatus, RemoteOperationFailure> {
-        let result: Result<_, Report<RemoteOperationFailure>> = async {
-            if self.inner.consensus.current_leader().await.as_ref() != Some(peer) {
-                return Err(failed(
-                    &request.domain,
-                    "backup drain coordinator is not the current leader",
-                ));
-            }
-            let status = match request.action {
-                BackupDrainAction::FlushHeldWork => {
-                    self.inner.runtime.flush_held_domain_work(&request.domain)
-                }
-                BackupDrainAction::Confirm => {
-                    self.inner.runtime.force_flush_domain(&request.domain);
-                    self.inner
-                        .runtime
-                        .local_domain_drain_status(&request.domain)
-                }
-                BackupDrainAction::Observe => self
-                    .inner
-                    .runtime
-                    .local_domain_drain_status(&request.domain),
-            };
-            Ok(BackupDrainStatus {
-                admitting_ingestors: status.admitting_ingestors.arch_into(),
-                active_generators: status.active_generators.arch_into(),
-                admitted_acks: status.outstanding_acks.arch_into(),
-                admitting_relays: status.admitting_relays.arch_into(),
-                buffered_relay_batches: status.buffered_relay_batches.arch_into(),
-                node_work_items: status.node_work_items.arch_into(),
-                buffered_emitter_messages: status.buffered_emitter_messages.arch_into(),
-                publishing_emitters: status.publishing_emitters.arch_into(),
-                parked_required_waits: status.required_waits.arch_into(),
-                force_flush_obligations: status.force_flush_obligations.arch_into(),
-            })
-        }
-        .await;
-        result.map_err(project_failure)
     }
 
     /// Captures this node's share of a cut: the state of `primaries`, the entities the cut's
@@ -548,6 +485,7 @@ impl SessionServiceImpl {
                     },
                 );
             }
+            self.announce_backup_stage();
             Ok(())
         }
         .await;
@@ -798,6 +736,7 @@ impl SessionServiceImpl {
                                 + self.cluster_parameters().command_retry_validity(),
                         },
                     );
+                    self.announce_backup_stage();
                     Ok(())
                 }
                 InstallRestoredStateAction::Chunk { offset, payload } => {
@@ -942,17 +881,45 @@ impl SessionServiceImpl {
 
     /// Releases the stages nothing can take any more: those whose coordinator's run ended, as
     /// membership and the interconnect decide, and those past their command's retry validity.
-    pub(in crate::application) fn sweep_captured_backup_sections(&self) {
+    /// Returns what the stages that remain wait for: the earliest expiry and every remote
+    /// coordinator run whose end releases one of them.
+    pub(in crate::application) fn sweep_captured_backup_sections(&self) -> StageRetention {
         let now = Instant::now();
         let local = self.inner.consensus.local_node_id();
+        let mut retention = StageRetention::default();
         self.inner.captured_backup_sections.retain(|key, stage| {
-            stage.expires_at > now && self.coordinator_run_lives(&key.coordination, local)
+            let keep =
+                stage.expires_at > now && self.coordinator_run_lives(&key.coordination, local);
+            if keep {
+                retention.keeps(stage.expires_at, &key.coordination, local);
+            }
+            keep
         });
         self.inner
             .restored_state_uploads
             .retain(|coordination, entry| {
-                entry.expires_at > now && self.coordinator_run_lives(coordination, local)
+                let keep =
+                    entry.expires_at > now && self.coordinator_run_lives(coordination, local);
+                if keep {
+                    retention.keeps(entry.expires_at, coordination, local);
+                }
+                keep
             });
+        retention
+    }
+
+    /// Changes after every staged section or upload. Subscribe before sweeping the stages.
+    pub(in crate::application) fn subscribe_backup_stage_additions(&self) -> watch::Receiver<u64> {
+        self.inner.backup_stage_additions.subscribe()
+    }
+
+    fn announce_backup_stage(&self) {
+        // The value only marks a change.
+        self.inner.backup_stage_additions.send_modify(|version| {
+            *version = version
+                .checked_add(1)
+                .assured("the process cannot capture u64::MAX backup stages");
+        });
     }
 
     /// Whether the run that coordinates `coordination` still lives: this node's own run, or a
@@ -968,6 +935,42 @@ impl SessionServiceImpl {
         }
         self.inner.interconnect.target_is_live(coordinator)
             && self.inner.interconnect.peer_run(coordinator) == Some(coordination.process_epoch())
+    }
+}
+
+/// What the backup stages a node keeps wait for: the earliest instant one expires, and the remote
+/// coordinator runs whose end releases one.
+#[derive(Debug, Default)]
+pub(in crate::application) struct StageRetention {
+    pub(in crate::application) next_expiry: Option<Instant>,
+    pub(in crate::application) coordinators: BTreeSet<CoordinatorRun>,
+}
+
+/// A remote coordinator's run that a stage waits for: the node and its process epoch.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::application) struct CoordinatorRun {
+    pub(in crate::application) node: nervix_models::ClusterNodeName,
+    pub(in crate::application) epoch: u64,
+}
+
+impl StageRetention {
+    fn keeps(
+        &mut self,
+        expires_at: Instant,
+        coordination: &nervix_models::CoordinationIdentity,
+        local: &nervix_models::ClusterNodeName,
+    ) {
+        self.next_expiry = Some(match self.next_expiry {
+            Some(earlier) if earlier <= expires_at => earlier,
+            _ => expires_at,
+        });
+        let coordinator = coordination.coordinator();
+        if coordinator != local {
+            self.coordinators.insert(CoordinatorRun {
+                node: coordinator.clone(),
+                epoch: coordination.process_epoch(),
+            });
+        }
     }
 }
 
@@ -1106,13 +1109,14 @@ mod tests {
             .assured("a slow owner's applied revision permits capture");
     }
 
-    /// A cut's pause has every live node apply the paused state before the drain's first poll, so
-    /// a poll reads, or flushes, the admitted work its node already holds. Were a poll to install
-    /// the current runtime state, every poll of every node would wait for that node's installation
-    /// and for every live node to prepare and ready its revision.
+    /// A cut's pause has every live node apply the paused state before the drain asks, so each
+    /// step of the drain reads, or flushes, the admitted work its node already holds. Were a step
+    /// to install the current runtime state, every node's answer would wait for that node's
+    /// installation and for every live node to prepare and ready its revision.
     #[cfg(feature = "testing")]
     #[nervix_primitives::test]
-    async fn a_drain_poll_answers_without_installing_runtime_state() {
+    async fn a_drain_step_answers_without_installing_runtime_state() {
+        use nervix_interconnect::backup::BackupCutDrainStep;
         use nervix_recovery::Discarded as _;
 
         use crate::application::test_fixtures::{
@@ -1127,32 +1131,46 @@ mod tests {
         } = build_test_service_with_fault_injection(true, faults.clone()).await;
         let coordinator = service.inner.consensus.local_node_id().clone();
         let domain = DomainName::parse("default").assured("the fixture domain name is valid");
-        let coordination = service
-            .inner
-            .interconnect
-            .next_coordination_identity()
-            .assured("the fixture transport issues a coordination identity");
         faults.pause_runtime_installation_on(coordinator.clone());
-        for action in [
-            BackupDrainAction::FlushHeldWork,
-            BackupDrainAction::Confirm,
-            BackupDrainAction::Observe,
-        ] {
-            let request = BackupDrainStatusRequest {
-                coordination: coordination.clone(),
-                domain: domain.clone(),
-                action,
-            };
-            let poll = service.handle_backup_drain_status_request(&coordinator, request);
+
+        // The standing quiet step announces the node's reading and never answers.
+        let (announced, mut readings) = watch::channel(None);
+        let quiet = service.answer_backup_cut_drain(
+            &coordinator,
+            &domain,
+            BackupCutDrainStep::Quiet,
+            |status| {
+                announced.send_replace(Some(status));
+            },
+        );
+        let installation = faults.wait_for_runtime_installation_pause(&coordinator);
+        nervix_primitives::select! {
+            biased;
+            reading = readings.wait_for(Option::is_some) => {
+                let reading = reading.assured("the quiet step keeps its announcing sender");
+                let status = reading.as_ref().assured("the wait ended on a reading");
+                assert!(!status.holds_admitted_work(), "Quiet: {status:?}");
+            }
+            answered = quiet => {
+                panic!("the standing quiet step answered: {answered:?}");
+            }
+            () = installation => {
+                panic!("the quiet step began a runtime installation");
+            }
+        }
+
+        for step in [BackupCutDrainStep::Confirm, BackupCutDrainStep::StillQuiet] {
+            let answer = service.answer_backup_cut_drain(&coordinator, &domain, step, |_| {});
             let installation = faults.wait_for_runtime_installation_pause(&coordinator);
             nervix_primitives::select! {
                 biased;
-                status = poll => {
-                    let status = status.assured("the leader's poll of its own node is answered");
-                    assert!(!status.holds_admitted_work(), "{action:?}: {status:?}");
+                status = answer => {
+                    let status = status.assured("the leader's question to its own node is answered");
+                    assert!(!status.holds_admitted_work(), "{step:?}: {status:?}");
+                    assert_eq!(status.force_flush_obligations, 0, "{step:?}: {status:?}");
                 }
                 () = installation => {
-                    panic!("a {action:?} drain poll began a runtime installation");
+                    panic!("the {step:?} step began a runtime installation");
                 }
             }
         }

@@ -121,8 +121,7 @@ impl Entropy<'_> {
                 health_probe_interval: Some(self.operational_duration()),
                 leadership_sync_retry: Some(self.operational_duration()),
                 runtime_state_retry_interval: Some(self.operational_duration()),
-                transaction_sweep_interval: Some(self.operational_duration()),
-                restore_staging_sweep_interval: Some(self.operational_duration()),
+                restore_staging_memory_retry_interval: Some(self.operational_duration()),
                 transaction_recovery_concurrency: Some(self.operational_count()),
                 resource_replication_concurrency: Some(self.operational_count()),
                 entity_gate_release_retry_interval: Some(self.operational_duration()),
@@ -145,7 +144,6 @@ impl Entropy<'_> {
                 queue_memory_bytes: NonZeroU64::new(queue_memory),
                 subscription_rows_per_frame: NonZeroU64::new(rows),
                 notice_capacity: Some(self.operational_count()),
-                leadership_check_interval: Some(self.operational_duration()),
                 snapshot_interval: Some(self.operational_duration()),
             })
             .assured(

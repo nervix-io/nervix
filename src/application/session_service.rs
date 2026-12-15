@@ -37,7 +37,7 @@ use nervix_plexus::{
 };
 use nervix_primitives::{
     collections::DashMap,
-    sync::{Arc, CancellationToken, Mutex as AsyncMutex, StdArc, broadcast},
+    sync::{Arc, CancellationToken, Mutex as AsyncMutex, StdArc, broadcast, watch},
     time::uuid_v7,
 };
 use nervix_recovery::Discarded;
@@ -221,12 +221,18 @@ pub(in crate::application) struct SessionServiceInner {
     /// Keeps internal coordination available until admitted work has drained.
     pub(in crate::application) drain_support_shutdown: CancellationToken,
     pub(in crate::application) events: SessionEvents,
+    /// Leadership as this node observes it, which every session follows. Also held by the task
+    /// that publishes it.
+    pub(in crate::application) leadership: super::session::leadership::LeadershipPublication,
     /// Also held by every subscription delivery, whose interest lease releases into it.
     pub(in crate::application) subscription_interests: SubscriptionInterests,
     /// The draws every subscription on this node samples its rows with.
     pub(in crate::application) subscription_sampler: SubscriptionSampler,
     pub(in crate::application) interconnect: Transport,
-    pub(in crate::application) entity_drain_peers: super::entity_gate::EntityDrainPeers,
+    pub(in crate::application) drain_peers: super::entity_gate::DrainPeers,
+    /// The exchanges this node keeps open with other nodes for its revision barriers, shared by
+    /// every barrier of the node. Also held by the task that keeps them open.
+    pub(in crate::application) completion_exchanges: super::completion::CompletionExchanges,
     /// This incarnation's application progress and the reports it holds while it leads. Also held
     /// by the revision and report handlers, the reporter and the authoritative writer.
     pub(in crate::application) application_progress: ApplicationProgressState,
@@ -276,6 +282,9 @@ pub(in crate::application) struct SessionServiceInner {
     /// Node-local staged state sections awaiting the coordinator's bulk fetch.
     pub(in crate::application) captured_backup_sections:
         DashMap<CaptureSectionKey, CapturedSectionStage, RandomState>,
+    /// Changes after every staged section or upload, so archive retention re-arms its earliest
+    /// expiry and the coordinator runs it waits for.
+    pub(in crate::application) backup_stage_additions: watch::Sender<u64>,
     /// Quota-charged, partially received guest saves awaiting a verified restore install.
     pub(in crate::application) restored_state_uploads: DashMap<
         nervix_models::CoordinationIdentity,

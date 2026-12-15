@@ -50,6 +50,10 @@ configured_client!(RabbitMq: unpooled, config CLIENT_CONFIG, CreateClientRabbitM
 /// stops reading the connection.
 pub const RABBITMQ_NO_ACK_BUFFER_MESSAGES: &str = "no_ack_buffer_messages";
 
+/// The client key that sets the largest delivery body, in bytes, Lapin assembles for a QUEUE
+/// ingestor. A queue ingestor requires it.
+pub const RABBITMQ_MAX_MESSAGE_SIZE: &str = "max_message_size";
+
 /// The current keys this connector reads, shared by validation, completion and inspection.
 const CLIENT_CONFIG: crate::ClientConfigSchema = {
     use crate::{
@@ -60,6 +64,16 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
         &[
             K::required("addr", V::DriverAddress),
             K::CONNECT_TIMEOUT,
+            // The largest delivery body Lapin assembles for a QUEUE ingestor, in bytes. A body its
+            // content header announces as larger is read past and dropped frame by frame; the
+            // ingestor settles that delivery for good and reports it. The broker never announces
+            // its own maximum message size, so no default stands in for it.
+            K::required(RABBITMQ_MAX_MESSAGE_SIZE, V::PositiveInteger).in_block(
+                ClientConfigBlock::Ingestor,
+                ClientConfigReaders::Only(&[ClientConfigEntity::Ingestor(
+                    IngestorEntityKind::RabbitMq(RabbitMqIngestorEntity::Queue),
+                )]),
+            ),
             // The most deliveries Lapin holds for a `MODE NO ACK` ingestor before it stops reading
             // the connection, 8 where omitted: it reads again once half of them are taken. The
             // acknowledged modes keep the broker's prefetch window instead.
@@ -173,9 +187,14 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
-            holds: "the body of one delivery Lapin assembles frame by frame; only the broker's \
-                    maximum message size bounds it",
-            bound: BufferBound::Unbounded,
+            holds: "the body of one delivery Lapin assembles frame by frame; a delivery whose \
+                    content header announces a larger body is read past without being held, one \
+                    frame at a time, then rejected without requeue in an acknowledged mode and \
+                    reported as a LIMIT failure",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting(RABBITMQ_MAX_MESSAGE_SIZE),
+                overflow: BufferOverflow::DropAndCount,
+            },
         },
         DeclaredBuffer {
             holds: "deliveries the broker sent that the host has not taken, in Lapin's consumer \
@@ -228,6 +247,10 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
          count as a silent broker. What TCP and the broker's flow control hold in flight is lost \
          with the connection, as every NO ACK delivery is.",
         "A frame above the negotiated frame_max ends the connection.",
+        "AMQP lets a client decline no message body, so the body of a delivery above \
+         max_message_size still crosses the network: Lapin reads it, one frame at a time, before \
+         the next delivery. The broker drops a rejected delivery, or routes it to the queue's \
+         dead-letter exchange where one is configured.",
     ],
 };
 

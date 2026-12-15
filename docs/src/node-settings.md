@@ -460,13 +460,28 @@ local installation failed waits for `--control-plane-resource-replication-retry-
 defaults to one second. A node capability changes when that node restarts. It changes neither the
 cluster's accepted Models nor an existing operation's deadline.
 
+The leader's maintenance, archive retention and restore staging maintenance have no cadence either.
+Each runs when an input it reads changes and at the exact instant something it keeps becomes due, as
+[The Leader's Maintenance](control-plane.md#the-leaders-maintenance), [Archive
+Retention](backup-and-restore-architecture.md#archive-retention) and [Restore Staging
+Maintenance](backup-and-restore-architecture.md#restore-staging-maintenance) describe, so none of
+them works on a node where nothing changes and nothing is due. Two failures whose end nothing
+announces keep a retry of their own, armed only while one is owed. A node that could not synchronize
+its registry with the committed schedule after its leadership changed tries again after
+`--control-plane-leadership-sync-retry`, 250ms by default, or as soon as a new schedule commits. A
+restore staging round is skipped while the executor's `bulk` memory class has no room for its fixed
+working set: it never waits in that class's queue, because a queued charge would hold every other
+bulk charge on the node behind it. Nothing announces that room returned, so the skipped round runs
+again after `--control-plane-restore-staging-memory-retry-interval`, one second by default. [Node
+Memory 07](https://app.clickup.com/t/86bd821tg) removes the bulk pool and this setting with it.
+
 | Capability | Default |
 | --- | --- |
 | Membership, scheduling and application-health rounds | 1s |
 | Retry after a resource fetch or local installation failed | 1s |
-| Transaction/archive sweep and leadership-sync retry | 250ms |
+| Registry synchronization retry after a leadership change | 250ms |
 | Runtime-state admission, installation and capability-announcement retry | 500ms |
-| Restore-staging sweep and interconnect TLS reload | 1s |
+| Restore staging retry after bulk memory had no room, and interconnect TLS reload | 1s |
 | Leader's Kafka partition watch | 1s |
 | Inferencer model inspection deadline | 30s |
 | Concurrent transaction recoveries / resource replications | 8 / 4 |
@@ -475,7 +490,7 @@ cluster's accepted Models nor an existing operation's deadline.
 | Session nesting / vector entries | 64 / 262,144 |
 | Per-session outbound queue memory | 128 MiB |
 | Session notice backlog / rows per subscription frame | 256 / 256 |
-| Session leadership check / selected-domain snapshot | 250ms / 500ms |
+| Selected-domain snapshot | 500ms |
 | Authentication attempts per second after failure | 10 |
 | Client-link heartbeat / producer open / consumer open | 2s / 20s / 20s |
 | Producer answer / consumer answer / consumer writer queues | 64 / 64 / 64 |
@@ -539,10 +554,10 @@ gossip and the delays derived from the gossip round.
 Clock authority reassignment wakes on changes in consensus, membership and committed domain
 state. See [Domain Clock](./domain-clock.md) for clock moves and progress delivery.
 `--control-plane-runtime-state-retry-interval` paces retries of a failed local runtime installation.
-The application barrier still uses half the interval while it waits for other nodes to report
-preparation and readiness. A node can tune this interval independently of the Raft heartbeat
-without changing the cluster's consensus prerequisite.
-Completion probes use one Raft heartbeat. A stopping node's cordon release keeps four heartbeats
+A node can tune this interval independently of the Raft heartbeat without changing the cluster's
+consensus prerequisite. Neither paces a completion barrier: a barrier is told when the progress it
+waits for changes ([Application Progress](./interconnect.md#application-progress)), and its
+deadline is its only timer. A stopping node's cordon release keeps four heartbeats
 and its leader observation uses one tenth of a heartbeat. Those two ratios are hidden tunables
 that [Desired Placement 06](https://app.clickup.com/t/86bd72dnh) deletes along with the
 stopping node's drain request, its cordon and the cordon's release.

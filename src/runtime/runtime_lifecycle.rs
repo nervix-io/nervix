@@ -201,6 +201,7 @@ impl Runtime {
                 shared_clients: DashMap::default(),
                 pool_waits: DashMap::default(),
                 emitter_confirmation_waits: DashMap::default(),
+                emitter_registrations: Notify::new(),
                 executions: DashMap::default(),
                 parametrizer_partitions: DashMap::default(),
                 previous_parametrizer_partitions: DashMap::default(),

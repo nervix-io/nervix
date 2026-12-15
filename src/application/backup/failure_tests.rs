@@ -11,7 +11,8 @@ use nervix_recovery::Discarded as _;
 
 use super::*;
 use crate::application::{
-    domain_lifecycle::DomainAlterError,
+    domain_lifecycle::{CutOutstanding, DomainAlterError},
+    entity_gate::{PendingPart, PendingReading},
     test_fixtures::{TestService, build_test_service, test_execution_reference},
 };
 
@@ -299,7 +300,14 @@ async fn a_pause_or_drain_expiry_remains_terminal_when_the_abandoned_pause_canno
         }),
         Report::new(DomainAlterError::BackupQuiesceTimeout {
             domain: domain.clone(),
-            details: "pending owner".to_string(),
+            outstanding: CutOutstanding {
+                step: nervix_interconnect::backup::BackupCutDrainStep::Confirm,
+                pending: Some(PendingPart {
+                    node: nervix_models::ClusterNodeName::parse("pending_owner")
+                        .assured("the node name is valid"),
+                    reading: PendingReading::Unannounced,
+                }),
+            },
         }),
     ];
     for failure in failures {

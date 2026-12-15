@@ -1,8 +1,9 @@
 //! Typed node-to-node requests for a domain backup cut and restore state installation.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** The drain, capture, inventory, section fetch, and state install wire contracts and
-//!   their pool, quota, deadline, and coordination identity declarations.
+//! - **Owns.** The capture, inventory, section fetch, and state install wire contracts and their
+//!   pool, quota, deadline, and coordination identity declarations, and the drain questions and
+//!   view the drain exchange carries for a cut.
 //! - **Depends on.** The authenticated request surface and typed vocabulary identities.
 //! - **Must not know.** Archive encoding, owner staging, or how a restored graph runs.
 
@@ -68,34 +69,29 @@ impl BackupDrainStatus {
     }
 }
 
-/// What a node does for the backup's domain drain before it reports its view.
-#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub enum BackupDrainAction {
-    /// Release the admitted work the node still holds: while it holds any, the node starts a
-    /// force-flush generation unless one is already running. A node that holds none starts none.
-    FlushHeldWork,
-    /// Start the force-flush generation that confirms nothing is still moving.
+/// One step of a backup cut's drain that the coordinator asks every node.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum BackupCutDrainStep {
+    /// Stands: the node announces its admitted work of the domain until the coordinator withdraws
+    /// the question. While it holds some, it releases it: it starts a force-flush generation
+    /// unless one is already running, and again once work moved. A node that holds none starts
+    /// none.
+    Quiet,
+    /// The node starts the force-flush generation that confirms nothing is still moving, and
+    /// answers once that generation finished on it.
     Confirm,
-    /// Report the view without starting a generation.
-    Observe,
+    /// The node still holds no admitted work once the confirming generations finished. It answers
+    /// at once, or, while a later generation is still running on it, once that one finished or
+    /// the node holds work again.
+    StillQuiet,
 }
 
+/// Asks a node to answer once it reached one step of a backup cut's drain.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BackupDrainStatusRequest {
+pub struct BackupCutDrainRequest {
     pub coordination: CoordinationIdentity,
     pub domain: DomainName,
-    pub action: BackupDrainAction,
-}
-
-impl InterconnectRequest for BackupDrainStatusRequest {
-    type Response = Result<BackupDrainStatus, RemoteOperationFailure>;
-    const NAME: &'static str = "backup_domain_drain_status";
-    const CLASS: PoolClass = PoolClass::Management;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Liveness;
-
-    fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
-        Some(&self.coordination)
-    }
+    pub step: BackupCutDrainStep,
 }
 
 impl InterconnectRequest for CaptureDomainStateRequest {

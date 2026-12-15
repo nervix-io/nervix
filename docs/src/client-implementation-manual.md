@@ -223,9 +223,11 @@ archive; see [Restore Streams](#restore-streams).
 - **T-6.** A client MUST NOT resend a frame that ended its call with `OUT_OF_RANGE` or `INTERNAL`,
   because the server found the frame oversized or malformed.
 - **T-7.** A WebSocket client MUST expect its session to end with a `SessionEnding` whose reason is
-  a `LeaderRedirect` whenever its node does not lead. It then reconnects to the named leader's
-  `web_console_uri` with the path `/console/ws`, or backs off and retries when the redirect names no
-  endpoint.
+  a `LeaderRedirect` when it opens on a node that does not lead, and when its node observes that
+  another node leads. It then reconnects to the named leader's `web_console_uri` with the path
+  `/console/ws`, or backs off and retries when the redirect names no endpoint. While its node knows
+  no leader, during an election, the session stays open, and a request that needs the leader is
+  answered with a `LeaderRedirect`.
 - **T-8.** A client MUST bound every application wait with a deadline of its own. The node's
   [listener bounds](node-settings.md#listener-bounds), HTTP/2 keepalive and idle expiry detect
   transport liveness; they do not establish an application request deadline. A close caused by
@@ -804,11 +806,14 @@ remain the schema the ingestor declares; a payload field cannot replace the auth
   frames, or `SettleEmitterBatchRequest` replies. A client whose caller stops waiting for a read
   SHOULD keep the read and hand its reply to the next read of the same attachment: the server may
   already have assigned an attempt to it, and a reply nobody reads leaves that attempt unsettled
-  until the emitter's ACK timeout.
+  until the emitter's ACK timeout ends the consumer. The timeout runs from the moment the server
+  assigns an attempt, read or not, so a client SHOULD ask for a window its application answers
+  within it.
 - **E-3.** A `Batch` outcome is one Arrow IPC stream with exactly the opened schema and one batch.
   The client MUST check its row count against `members`, and treat the source relay and optional
   32-byte branch fingerprint as metadata, never as extra fields. The fingerprint does not carry
-  raw branch key values. A read may instead return `Ended` when its attachment is gone. Since an
+  raw branch key values. A read may instead return `Ended` when its attachment is gone, including
+  once the emitter ended the consumer for an attempt left unanswered past `ACK TIMEOUT`. Since an
   end does not say whether the endpoint moved or changed, a client retaining the desired consumer
   MUST report the interruption and check a fresh open against its pinned contract.
 - **E-4.** A client MUST settle only the current attempt reference with `Ack`, `Retry`, or
@@ -817,11 +822,12 @@ remain the schema the ingestor declares; a payload field cannot replace the auth
   reference cannot settle a replacement; repeating a confirmed ACK is idempotent only while the
   server retains that bounded result.
 - **E-5.** A retry or timeout can deliver the same stable identity and IPC bytes with a new
-  reference, possibly to a different worker. The client MUST design its application side effects
+  reference, possibly to a different worker; after a timeout, through a new attachment. The client
+  MUST design its application side effects
   for this duplicate window. Under the emitter's `GIVE UP AFTER`, the server offers a delivery no
   more once the limit has passed since its first retry, timeout or lost attempt, and fails its rows
-  on the server without a frame to any client. There is no durable consumer cursor. An owner or session loss ends
-  the attachment. A client retaining a desired consumer MAY reopen it on the current or a new
+  on the server without a frame to any client. There is no durable consumer cursor. An owner or
+  session loss, or an attempt left unanswered past `ACK TIMEOUT`, ends the attachment. A client retaining a desired consumer MAY reopen it on the current or a new
   exchange only after the `START` generation, endpoint contract, fields, window, timeouts, grant
   and batch limits
   match its original open. It MUST surface the interruption before delivering a batch from the new
@@ -1386,7 +1392,7 @@ beside the probes and the representation properties.
 | X-1 to X-3 | In `client_wire_failures.feature`: `A command missing from a committed transaction cannot report aggregate success`, `Replaying a BEGIN whose response was lost returns the original transaction`, `Replaying an accepted <append_kind> append does not preflight or append it again`, `Replaying a START sent to a transaction refuses it again and appends nothing on <cluster_size> nodes`, and the three exact transaction batch retries, including `A committed transaction batch keeps its one outcome when leadership moves while each attempt records it`; `lost_begin_append_and_commit_replies_retry_the_exact_request` and `concurrent_commands_capture_transaction_position_in_send_order` |
 | X-4, X-5 | `A commit fenced to a preview the transaction outgrew is refused and stays open` in `plexus_transactions.feature`; `An obsolete failed COMMIT attempt reports the commit another coordinator finished` in `explicit_commit_recovery.feature`; `a_commit_fences_against_the_basis_its_own_transaction_reported`, `a_refused_commit_does_not_adopt_an_unreviewed_basis`, and `an_older_inspection_cannot_replace_a_newer_queue_preview` |
 | X-6 | `A session whose leader lost its binding re-attaches instead of failing`, `Attaching from a second session takes over an open transaction`, `A resumed commit that reaches the leader after its transaction finished reports the commit`, `A session that re-attaches a transaction which finished meanwhile begins a new one`, and `A session begins another transaction after the one it held loses its tombstone` in `plexus_transactions.feature`; `Web console recovers a reverted command's own outcome after its reply is lost` and `Web console resolves a Create command held when its transaction finishes during reconnect` in `plexus_repl.feature`; `a_detached_transaction_is_attached_again_before_the_command_is_retried` and `a_session_releases_a_transaction_after_its_finished_record_is_reclaimed` |
-| X-7, X-8 | `A clean session close reverts its open transaction` and `An orphaned transaction expires and retains its outcome` in `plexus_transactions.feature`; `A stalled commit cannot block expiry, another domain, or tombstone cleanup` in `client_wire_failures.feature`; `Physical inactivity while every node is stopped expires an open transaction` in `client_wire_process_restart.feature` |
+| X-7, X-8 | `A clean session close reverts its open transaction` and `An orphaned transaction expires and retains its outcome` in `plexus_transactions.feature`; `A stalled commit cannot block expiry, another domain, or tombstone cleanup` in `client_wire_failures.feature`; `Physical inactivity while every node is stopped expires an open transaction` in `client_wire_process_restart.feature`; `An idle transaction expires at its idle timeout on <cluster_size> nodes` in `maintenance_events.feature` |
 | S-1 to S-6 | Every scenario of `session_subscription_lifecycle.feature` and `session_subscription_options.feature`; `Published interest starts, reopens, and stops remote subscription fan-out` in `subscription_interest.feature`; `A native client does not restore a subscription the server ended and opens its name again on request` in `client_wire_failures.feature`; `Web console ends a relay tab the server ended and resubscribes it on request` in `plexus_repl.feature`; `a_subscription_type_must_be_selected_and_supported`, `a_subscription_the_server_ended_is_not_opened_again_on_a_new_session`, `an_end_its_session_lost_before_it_was_read_is_still_reported`, and, in the console, `a_generation_the_server_ended_ends_its_tab_which_keeps_its_rows_and_is_not_restored` |
 | S-7, S-8 | In `client_wire_failures.feature`: `A reconnected native client restores acknowledged subscriptions`, `A native client deletes a subscription its lost session held and opens the name again`, `A native client ends the restoration of a subscription whose relay was <change> while it was disconnected`, `A native client opens again a subscription whose restoration the server refused for now`, and `A native client keeps a subscription active while it receives a row that fills most of a frame`; `Subscription restoration and typed transaction inspection survive the same leader loss` in `client_wire_qualification.feature`; `The CLI reports the end of a subscription whose relay was dropped while it reconnected` in `cli_session.feature`; `Web console restores a relay tab after its transaction finished while it reconnected`, `Web console restores a relay tab before it attaches its open transaction again`, and `Web console bounds a busy relay tab and keeps its REPL responsive` in `plexus_repl.feature`; `deleting_while_creation_is_in_flight_drains_its_late_success_before_name_reuse`, `cancelling_an_in_flight_restore_cleans_up_its_late_success`, `a_refused_restoration_is_repeated_after_a_growing_delay`, `deleting_a_subscription_whose_restoration_was_refused_needs_no_server`, `a_restoration_expects_the_schema_its_replaced_generation_announced`, `a_restoration_refused_because_its_relay_is_gone_ends_the_subscription_as_removed`, `a_restoration_refused_because_its_relay_changed_ends_the_subscription_as_changed`, `a_restore_attempt_requests_the_schema_its_replaced_generation_announced`, `a_restoration_refused_for_good_ends_the_subscription_once_after_its_gap`, `a_restoration_its_caller_deleted_ends_nothing`, the Shuttle check `shuttle_a_restoration_ended_for_good_racing_a_deletion_releases_the_name`, `a_subscription_requested_on_a_closed_session_opens_on_a_new_session`, `one_subscription_overflow_preserves_other_subscription_events`, `each_subscription_retains_a_frame_of_the_frame_limit_and_overflows_alone_past_it`, `a_subscription_past_the_exchange_allowance_overflows_without_evicting_full_subscriptions`, and `a_row_frame_filled_to_the_frame_limit_reaches_an_active_subscription`; `a_subscription_is_refused_by_what_the_committed_state_lacks_once_its_node_caught_up` and `a_restoration_expecting_another_schema_than_its_relay_announces_is_refused_as_changed` in the session service; the `client_subscribe_restoring.nxcm` and `server_subscription_refused.nxsm` conformance frames |
 | R-1 to R-5 | `A <runtime> client round-trips an operation, typed rows, an error and a closure` in `client_conformance.feature` for every runtime; `a_batch_round_trips_every_cell_kind_at_its_bounds`, `cells_must_follow_their_fields`, `branch_identity_must_match_the_schema`, and `lists_must_follow_their_element_type_and_length`; `a_batch_that_does_not_conform_to_its_schema_is_a_protocol_failure` in the binding |

@@ -545,7 +545,7 @@ Feature: Client emitters
       | 3            |
 
   @client_emitter
-  Scenario Outline: An ACK timeout revokes a reference and redelivers unchanged output
+  Scenario Outline: An ACK timeout ends the consumer, and its reopened consumer receives the unchanged output again
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -572,13 +572,15 @@ Feature: Client emitters
       | id  | amount |
       | o-5 | 5      |
     And consumer "output" reads output batch "first attempt"
-    And consumer "output" reads output batch "second attempt"
-    Then output batches "first attempt" and "second attempt" retain one identity with distinct attempts
-    And output batch "first attempt" has a stale acknowledgement reference
-    And within "30s" the leader node describes emitter "app_output" with
+    # The application holds the batch past ACK TIMEOUT, so the emitter takes it back and
+    # disconnects the consumer rather than offering the batch to it again.
+    Then within "30s" the leader node describes emitter "app_output" with
       """
       retries: 1
       """
+    And consumer "output" reports an attachment interruption
+    When consumer "output" reads output batch "second attempt"
+    Then output batches "first attempt" and "second attempt" retain one identity with distinct attempts
     When output batch "second attempt" is acknowledged
     Then batch "timed input" completes
 
@@ -586,6 +588,99 @@ Feature: Client emitters
       | cluster_size |
       | 1            |
       | 3            |
+
+  @client_emitter
+  Scenario: On the emitter's node, an ACK timeout drops the batch waiting in the consumer's line with the consumer
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a 1 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA incoming (id STRING, amount I64);
+      CREATE SCHEMA outgoing (id STRING, cents I64);
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE CLIENT CONSUMER EMITTER app_output FROM orders
+        TO SCHEMA outgoing
+          MODE ACK PARALLEL MAX 2 ACK TIMEOUT 2s RETRY POLICY BACKOFF 100ms MAX 1s
+        INHERIT id SET cents = input.amount * 100
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;
+      START;
+      """
+    And client "app" is connected to the leader node
+    When client "app" opens consumer "output" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And client "app" opens producer "input" on ingestor "orders_in" expecting fields "id STRING, amount I64"
+    And producer "input" submits batch "timed input" with rows
+      | id  | amount |
+      | o-5 | 5      |
+      | o-6 | 6      |
+    # Each row is its own batch. The application holds the first past ACK TIMEOUT and never reads
+    # the second, which waits in its consumer's line.
+    And consumer "output" reads output batch "held attempt"
+    Then within "30s" the leader node describes emitter "app_output" with
+      """
+      retries: 2
+      """
+    # The emitter disconnected the consumer and took both batches back, so the next read reports
+    # the interruption rather than the batch that waited, and a later read reopens the consumer.
+    And consumer "output" reports an attachment interruption
+    When consumer "output" reads output batch "first again"
+    And consumer "output" reads output batch "second again"
+    And output batch "first again" is acknowledged
+    And output batch "second again" is acknowledged
+    Then batch "timed input" completes
+
+  @client_emitter
+  Scenario: Through another node, an ACK timeout ends the consumer, and its reopened consumer receives the unchanged output again
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA incoming (id STRING, amount I64);
+      CREATE SCHEMA outgoing (id STRING, cents I64);
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE CLIENT CONSUMER EMITTER app_output FROM orders
+        TO SCHEMA outgoing
+          MODE ACK SEQUENTIAL ACK TIMEOUT 2s RETRY POLICY BACKOFF 100ms MAX 1s
+        INHERIT id SET cents = input.amount * 100
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;
+      START;
+      """
+    Then the current leader node is saved as placeholder "entry"
+    And a node other than placeholder "entry" is saved as placeholder "owner"
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE EMITTER app_output ONTO NODE {{owner}} IGNORE PREFERENCES;
+      """
+    Then within "30s" node "{{entry}}" eventually reports scheduled "emitter" "app_output" owner equals placeholder "owner"
+    Given client "app" is connected to node "{{entry}}"
+    When client "app" opens consumer "output" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And client "app" opens producer "input" on ingestor "orders_in" expecting fields "id STRING, amount I64"
+    And producer "input" submits batch "timed input" with rows
+      | id  | amount |
+      | o-5 | 5      |
+    And consumer "output" reads output batch "first attempt"
+    # The node serving the consumer has asked for the next delivery, which the emitter never assigns
+    # to this consumer: the ACK timeout ends it on the emitter's node, and the end reaches the
+    # serving node as the stream's end.
+    Then within "30s" the leader node describes emitter "app_output" with
+      """
+      retries: 1
+      """
+    And consumer "output" reports an attachment interruption
+    When consumer "output" reads output batch "second attempt"
+    Then output batches "first attempt" and "second attempt" retain one identity with distinct attempts
+    When output batch "second attempt" is acknowledged
+    Then batch "timed input" completes
 
   @client_emitter
   Scenario Outline: Application rejection finishes the batch through the error arms

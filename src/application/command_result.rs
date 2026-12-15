@@ -34,6 +34,8 @@ use nervix_models::{
     TransactionStatus,
 };
 
+use super::maintenance::ApplyingRefusal;
+
 /// What became of a command, or of one statement of a multi-statement command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::application) enum CommandDisposition {
@@ -75,6 +77,10 @@ pub(in crate::application) enum OutcomeUnknownCause {
     LeadershipLost,
     /// The command is durably admitted and still applying.
     StillApplying,
+    /// The command is durably admitted and still applying, because consensus refused a write its
+    /// application needs for a cause that no committed change announces clearing. A session sees
+    /// the command as still applying.
+    WriteRefused(ApplyingRefusal),
     /// The node cannot establish an authoritative outcome yet, during initialization or while
     /// waiting for a finished command's publication on every live node.
     NotYetAuthoritative,

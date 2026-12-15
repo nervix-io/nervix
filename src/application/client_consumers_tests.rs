@@ -1,16 +1,26 @@
-//! Serving-node relay tests.
+//! Consumer route tests.
 //!
 //! Test harness outside the product layer order.
 //! - **Owns.** Assertions that a forwarded consumer's relay refuses every delivery its stream
-//!   contract does not allow, ends as a session that is gone once its client no longer reads, and
-//!   holds the next delivery's place only once its client took the last one.
-//! - **Depends on.** The production delivery relay and the bounded queue its client reads.
-//! - **Must not know.** The duplex transport, the session's frames or the emitter behind the
-//!   executing node.
+//!   contract does not allow, ends as a session that is gone once its client no longer reads,
+//!   holds the next delivery's place only once its client took the last one and withdraws what
+//!   waits for its client once its stream ended, and that a consumer on the emitter's own node
+//!   that its delivery owner ended leaves its client nothing to read and keeps no bytes.
+//! - **Depends on.** The production delivery relay, local route and the bounded queue their
+//!   client reads, and the emitter's delivery owner.
+//! - **Must not know.** The duplex transport, the session's frames or the graph behind the
+//!   emitter.
+
+use std::time::Duration;
 
 use futures_util::FutureExt as _;
+use nervix_execution::Executor;
+use nervix_models::{AckWindow, FieldName, ParseAsType};
 
 use super::*;
+use crate::runtime::{
+    ClientAttemptFailure, ClientEmitterEndpoint, ClientEmitterPayload, ClientEmitterResult,
+};
 
 /// The bytes of each delivery the relay takes.
 const DELIVERY_BYTES: u32 = 4;
@@ -19,8 +29,8 @@ const CHUNK_BYTES: u32 = 2;
 
 /// A relay for deliveries of at most [`DELIVERY_BYTES`] in chunks of at most [`CHUNK_BYTES`], and
 /// the queue its client reads.
-fn serving_relay() -> (DeliveryRelay, mpsc::Receiver<ConsumerDelivery>) {
-    let (session, received) = mpsc::channel(DELIVERIES_AHEAD);
+fn serving_relay() -> (DeliveryRelay, ConsumerDeliveries) {
+    let (session, received) = delivery_queue(CancellationToken::new());
     let bounds = DeliveryBounds {
         largest_delivery: u64::from(DELIVERY_BYTES),
         largest_chunk: NonZeroU32::new(CHUNK_BYTES).assured("two is not zero"),
@@ -129,7 +139,7 @@ async fn a_delivery_whose_client_no_longer_reads_ends_the_relay_as_a_session_tha
 
 #[nervix_primitives::test]
 async fn the_next_place_waits_until_the_client_took_the_last_delivery_whole() {
-    let (mut relay, mut received) = serving_relay();
+    let (mut relay, received) = serving_relay();
     ask_for_next(&mut relay).await;
     assert_eq!(relay.start(head(DELIVERY_BYTES)), Ok(()));
     assert_eq!(relay.chunk(vec![1, 2], false), Ok(()));
@@ -139,7 +149,7 @@ async fn the_next_place_waits_until_the_client_took_the_last_delivery_whole() {
         "the relay asks for no other delivery while its client has not read the last one"
     );
     let delivery = received
-        .recv()
+        .next()
         .await
         .verified("the relay handed the delivery to its client's queue");
     assert_eq!(delivery.identity, Uuid::from_bytes([1; 16]));
@@ -165,4 +175,115 @@ async fn a_client_that_leaves_ends_a_wait_for_the_next_place_as_a_session_that_i
     drop(received);
     assert_eq!(waiting.await.err(), Some(RelayEnd::SessionGone));
     assert_eq!(relay.place().await.err(), Some(RelayEnd::SessionGone));
+}
+
+/// Once a forwarded consumer's stream ended, its client reads the end, never the delivery that
+/// waited for it: the executing node took that attempt back with the consumer.
+#[nervix_primitives::test]
+async fn a_relay_whose_stream_ended_withdraws_the_delivery_its_client_has_not_read() {
+    let (mut relay, received) = serving_relay();
+    ask_for_next(&mut relay).await;
+    assert_eq!(relay.start(head(DELIVERY_BYTES)), Ok(()));
+    assert_eq!(relay.chunk(vec![1, 2], false), Ok(()));
+    assert_eq!(relay.chunk(vec![3, 4], true), Ok(()));
+
+    relay.end().await;
+
+    assert!(
+        received.next().await.is_none(),
+        "the client reads the end, not the delivery that waited for it"
+    );
+    assert!(received.has_ended());
+}
+
+fn emitter_fields() -> Vec<SchemaField> {
+    vec![SchemaField {
+        name: FieldName::parse("id").assured("literal field name"),
+        ty: ParseAsType::String,
+        optional: false,
+        sensitive: false,
+    }]
+}
+
+/// A consumer on the emitter's own node whose application holds one batch past `ACK TIMEOUT` and
+/// never reads the next: the delivery owner ends the consumer, its client reads the end rather
+/// than the batch that waited for it, and once `GIVE UP AFTER 0s` finished both batches no queue,
+/// route or owner keeps their bytes.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_local_consumer_ended_at_its_ack_timeout_leaves_its_client_nothing_to_read() {
+    let endpoint = Arc::new(ClientEmitterEndpoint::new(
+        ClientEmitterDescription {
+            fields: emitter_fields(),
+            maximum_payload_bytes: 1024,
+            maximum_payload_rows: 64,
+            window: AckWindow::Parallel {
+                max: NonZeroU64::new(2).assured("literal window"),
+            },
+            ack_timeout: Duration::from_secs(2),
+            retry_backoff: Duration::from_millis(1),
+            retry_max_backoff: Duration::from_millis(8),
+            give_up_after: Some(Duration::ZERO),
+        },
+        Executor::default(),
+        crate::metrics::RuntimeMetrics::default().client_emitter_series(
+            &DomainName::parse("test").assured("literal domain name"),
+            &EmitterName::parse("output").assured("literal emitter name"),
+        ),
+    ));
+    let consumer = endpoint
+        .open(
+            &emitter_fields(),
+            4,
+            NonZeroU64::new(4096).assured("literal window"),
+            false,
+        )
+        .await
+        .assured("the consumer opens");
+    let (_responder, attempts) = consumer.split();
+    let (handoff, received) = delivery_queue(attempts.ended().child_token());
+    let route = nervix_primitives::task::spawn(route_local(attempts, handoff));
+    let bodies = [
+        Bytes::from(b"first arrow ipc bytes".to_vec()),
+        Bytes::from(b"second arrow ipc bytes".to_vec()),
+    ];
+    let publishers = bodies.clone().map(|body| {
+        let endpoint = endpoint.clone();
+        nervix_primitives::task::spawn(async move {
+            endpoint
+                .publish(ClientEmitterPayload {
+                    identity: Uuid::now_v7(),
+                    source: RelayName::parse("orders").assured("a literal relay name is valid"),
+                    branch: None,
+                    body,
+                    members: 1,
+                    execution_now: Timestamp::from_unix_nanos(1),
+                })
+                .await
+        })
+    });
+    let held = received
+        .next()
+        .await
+        .verified("the route hands the client a batch");
+
+    for publisher in publishers {
+        assert_eq!(
+            publisher.await.assured("the publisher completes"),
+            Ok(ClientEmitterResult::GivenUp(
+                ClientAttemptFailure::Unanswered
+            )),
+            "the attempt the consumer held, and the one waiting for it, failed with the consumer"
+        );
+    }
+    route.await.assured("the route ends with its consumer");
+
+    assert!(
+        received.next().await.is_none(),
+        "the client reads the end, not the batch that waited for it"
+    );
+    drop(held);
+    assert!(
+        bodies.iter().all(Bytes::is_unique),
+        "no queue, route or owner keeps the bytes of a batch given up with its consumer"
+    );
 }

@@ -1,8 +1,10 @@
 //! Volatile application delivery from one executing client emitter.
 //!
 //! Layer: data plane.
-//! - **Owns.** Competing consumer assignments, attempt revocation, physical retry deadlines,
-//!   bounded retained Arrow bytes, and the application result that releases source work.
+//! - **Owns.** Competing consumer assignments, each consumer's line of the attempts its reader
+//!   has not taken, attempt revocation, the end of a consumer that leaves an attempt unanswered
+//!   past `ACK TIMEOUT`, physical retry deadlines, bounded retained Arrow bytes, and the
+//!   application result that releases source work.
 //! - **Depends on.** Typed emitter plans, Arrow schema contracts, the execution-sensitive
 //!   primitive boundary, and physical time.
 //! - **Must not know.** Sessions, their wire format, Plexus text, or a client's transport.
@@ -30,7 +32,7 @@ use nervix_models::{
 };
 use nervix_primitives::{
     sync::{
-        Arc,
+        Arc, CancellationToken,
         atomic::{AtomicBool, Ordering},
         mpsc, oneshot,
     },
@@ -92,8 +94,9 @@ pub(crate) enum ClientAttemptFailure {
     /// The consumer did not answer within the emitter's `ACK TIMEOUT`.
     #[error("the consumer did not answer the delivery within ACK TIMEOUT")]
     Unanswered,
-    /// The consumer detached while it held the attempt.
-    #[error("the consumer detached before it answered the delivery")]
+    /// The consumer ended while it held the attempt: it detached, or the emitter ended it for
+    /// leaving another attempt unanswered past `ACK TIMEOUT`.
+    #[error("the consumer ended before it answered the delivery")]
     Detached,
 }
 
@@ -140,7 +143,48 @@ pub(crate) struct ClientEmitterDescription {
 
 pub(crate) struct ClientEmitterConsumer {
     responder: ClientEmitterResponder,
-    pub(crate) deliveries: mpsc::UnboundedReceiver<ClientEmitterDelivery>,
+    pub(crate) attempts: ClientEmitterAttempts,
+}
+
+/// Reads the attempts the delivery owner assigns to one consumer, oldest first, and learns when
+/// the consumer ends.
+pub(crate) struct ClientEmitterAttempts {
+    commands: mpsc::UnboundedSender<Command>,
+    consumer: u64,
+    /// Cancelled once the consumer ended: it was detached, the owner ended it for an attempt left
+    /// unanswered past `ACK TIMEOUT`, or the owner itself ended.
+    ended: CancellationToken,
+    /// The request for the next attempt until the owner answers it. A read put down keeps it, so
+    /// the next read takes its answer and no attempt the owner handed out is lost on the way.
+    asked: Option<oneshot::Receiver<ClientEmitterDelivery>>,
+}
+
+impl ClientEmitterAttempts {
+    /// The oldest attempt the owner assigned to the consumer and its reader has not taken, once
+    /// there is one, or `None` once the consumer ended. An attempt is never read twice, and none
+    /// is read after the end: the owner took back every attempt the consumer held.
+    pub(crate) async fn next(&mut self) -> Option<ClientEmitterDelivery> {
+        if self.asked.is_none() {
+            let (reply, answer) = oneshot::channel();
+            self.commands
+                .send(Command::Next {
+                    consumer: self.consumer,
+                    reply,
+                })
+                .ok()?;
+            self.asked = Some(answer);
+        }
+        let asked = self.asked.as_mut().verified("the request was made above");
+        let answered = asked.await;
+        self.asked = None;
+        // An attempt that crossed the consumer's end was taken back with it.
+        answered.ok().filter(|_| !self.ended.is_cancelled())
+    }
+
+    /// Cancelled once the consumer ended, after which [`Self::next`] returns nothing more.
+    pub(crate) fn ended(&self) -> CancellationToken {
+        self.ended.clone()
+    }
 }
 
 #[derive(Clone)]
@@ -203,13 +247,8 @@ impl ClientEmitterConsumer {
         self.responder.answer(reference, answer).await
     }
 
-    pub(crate) fn split(
-        self,
-    ) -> (
-        ClientEmitterResponder,
-        mpsc::UnboundedReceiver<ClientEmitterDelivery>,
-    ) {
-        (self.responder, self.deliveries)
+    pub(crate) fn split(self) -> (ClientEmitterResponder, ClientEmitterAttempts) {
+        (self.responder, self.attempts)
     }
 }
 
@@ -342,7 +381,7 @@ impl ClientEmitterEndpoint {
                 reply,
             })
             .map_err(|_| ClientEmitterRefusal::Closed)?;
-        let (id, deliveries) = result.await.map_err(|_| ClientEmitterRefusal::Closed)?;
+        let (id, ended) = result.await.map_err(|_| ClientEmitterRefusal::Closed)?;
         Ok(ClientEmitterConsumer {
             responder: ClientEmitterResponder {
                 inner: Arc::new(ConsumerResponderInner {
@@ -351,7 +390,12 @@ impl ClientEmitterEndpoint {
                     closed: AtomicBool::new(false),
                 }),
             },
-            deliveries,
+            attempts: ClientEmitterAttempts {
+                commands: self.commands.clone(),
+                consumer: id,
+                ended,
+                asked: None,
+            },
         })
     }
 
@@ -492,9 +536,16 @@ enum Command {
         max_batches: u32,
         max_bytes: u64,
         forwarded: bool,
-        reply: oneshot::Sender<(u64, mpsc::UnboundedReceiver<ClientEmitterDelivery>)>,
+        /// Answered with the consumer's identity and the token cancelled once it ends.
+        reply: oneshot::Sender<(u64, CancellationToken)>,
     },
     Detach(u64),
+    /// Asks for the next attempt assigned to `consumer`. The owner answers with the oldest in the
+    /// consumer's line, or once one is assigned, and drops `reply` once the consumer ended.
+    Next {
+        consumer: u64,
+        reply: oneshot::Sender<ClientEmitterDelivery>,
+    },
     Publish {
         payload: ClientEmitterPayload,
         reservation: Reservation,
@@ -515,12 +566,26 @@ enum Command {
 }
 
 struct Consumer {
-    events: mpsc::UnboundedSender<ClientEmitterDelivery>,
+    /// The attempts assigned to this consumer that its reader has not taken yet, oldest first, by
+    /// delivery identity. Each holds a place of the consumer's window, so the line never outgrows
+    /// the window, and an attempt leaves it as soon as its assignment ends.
+    line: VecDeque<Uuid>,
+    /// The reader's request for the next attempt while the line has none for it.
+    asked: Option<oneshot::Sender<ClientEmitterDelivery>>,
+    /// Cancelled when the consumer ends, for its readers to see.
+    ended: CancellationToken,
     max_batches: u32,
     max_bytes: u64,
     forwarded: bool,
     used_batches: u32,
     used_bytes: u64,
+}
+
+impl Drop for Consumer {
+    /// A consumer the owner removes, or one that ends with the owner, has ended for its readers.
+    fn drop(&mut self) {
+        self.ended.cancel();
+    }
 }
 
 enum DeliveryPhase {
@@ -637,11 +702,13 @@ impl<R: FnMut() -> Uuid + Send + 'static> Owner<R> {
                     .next_consumer
                     .checked_add(1)
                     .verified("a node cannot attach u64::MAX consumers during its lifetime");
-                let (events, receiver) = mpsc::unbounded_channel();
+                let ended = CancellationToken::new();
                 self.consumers.insert(
                     id,
                     Consumer {
-                        events,
+                        line: VecDeque::new(),
+                        asked: None,
+                        ended: ended.clone(),
                         max_batches,
                         max_bytes,
                         forwarded,
@@ -657,11 +724,19 @@ impl<R: FnMut() -> Uuid + Send + 'static> Owner<R> {
                     max_batches,
                     "attached a client emitter consumer"
                 );
-                if reply.send((id, receiver)).is_err() {
+                if reply.send((id, ended)).is_err() {
                     self.detach(id);
                 }
             }
             Command::Detach(id) => self.detach(id),
+            Command::Next { consumer, reply } => {
+                // An ended consumer has no attempt to hand out, and the dropped reply tells its
+                // reader so.
+                if let Some(worker) = self.consumers.get_mut(&consumer) {
+                    worker.asked = Some(reply);
+                    self.hand_out(consumer);
+                }
+            }
             Command::Lifecycle => {}
             Command::Publish {
                 payload,
@@ -872,6 +947,7 @@ impl<R: FnMut() -> Uuid + Send + 'static> Owner<R> {
             return;
         };
         if let Some(worker) = self.consumers.get_mut(&consumer) {
+            worker.line.retain(|waiting| *waiting != identity);
             worker.used_batches -= 1;
             worker.used_bytes -= u64::try_from(delivery.payload.body.len())
                 .assured("an in-memory IPC payload length fits in u64");
@@ -931,19 +1007,22 @@ impl<R: FnMut() -> Uuid + Send + 'static> Owner<R> {
         self.complete(identity, ClientEmitterResult::GivenUp(latest));
     }
 
-    /// Revokes every attempt its consumer left unanswered past its `ACK TIMEOUT`, and gives up
-    /// every delivery that waits for its next attempt after its limit has passed. An attempt in
-    /// flight is decided by its own answer first, so a delivery its consumer acknowledges is never
-    /// given up.
+    /// Ends the consumer of every attempt left unanswered past its `ACK TIMEOUT`: that attempt is
+    /// revoked as unanswered, every other attempt the consumer holds as detached, and all of them
+    /// are offered again after the retry backoff. It also gives up every delivery that waits for
+    /// its next attempt after its limit has passed. An attempt in flight is decided by its own
+    /// answer first, so a delivery its consumer acknowledges is never given up.
     fn expire(&mut self) {
         let now = Instant::now();
         let mut expired = Vec::new();
         let mut given_up = Vec::new();
         for (identity, delivery) in &self.deliveries {
             match delivery.phase {
-                DeliveryPhase::Assigned { deadline, .. } => {
+                DeliveryPhase::Assigned {
+                    consumer, deadline, ..
+                } => {
                     if deadline <= now {
-                        expired.push(*identity);
+                        expired.push((*identity, consumer));
                     }
                 }
                 DeliveryPhase::Pending { .. } => {
@@ -955,8 +1034,23 @@ impl<R: FnMut() -> Uuid + Send + 'static> Owner<R> {
                 }
             }
         }
-        for identity in expired {
+        let mut ended = Vec::new();
+        for (identity, consumer) in expired {
+            // Its readers see the end before any attempt it held is offered again.
+            if let Some(worker) = self.consumers.get(&consumer) {
+                worker.ended.cancel();
+            }
             self.revoke(identity, ClientAttemptFailure::Unanswered);
+            if !ended.contains(&consumer) {
+                ended.push(consumer);
+            }
+        }
+        for consumer in ended {
+            tracing::debug!(
+                consumer,
+                "ending a client emitter consumer that left an attempt unanswered past ACK TIMEOUT"
+            );
+            self.detach(consumer);
         }
         for (identity, latest) in given_up {
             self.give_up(identity, latest);
@@ -1084,14 +1178,11 @@ impl<R: FnMut() -> Uuid + Send + 'static> Owner<R> {
                 .deliveries
                 .get_mut(&identity)
                 .verified("the pending queue only contains retained delivery identities");
+            // The attempt's ACK TIMEOUT runs from this hand-out, whether or not its reader takes it.
             delivery.phase = DeliveryPhase::Assigned {
                 consumer,
                 reference,
                 deadline: Instant::now() + self.ack_timeout,
-            };
-            let event = ClientEmitterDelivery {
-                payload: delivery.payload.clone(),
-                reference,
             };
             let worker = self
                 .consumers
@@ -1099,6 +1190,7 @@ impl<R: FnMut() -> Uuid + Send + 'static> Owner<R> {
                 .verified("the chosen consumer remains attached until this dispatch ends");
             worker.used_batches += 1;
             worker.used_bytes += bytes;
+            worker.line.push_back(identity);
             self.series
                 .assign(delivery.payload.body.len(), worker.forwarded);
             tracing::debug!(
@@ -1109,9 +1201,41 @@ impl<R: FnMut() -> Uuid + Send + 'static> Owner<R> {
             );
             self.attempts
                 .insert(reference, AttemptHistory::Live { identity, consumer });
-            if worker.events.send(event).is_err() {
-                self.detach(consumer);
-            }
+            self.hand_out(consumer);
+        }
+    }
+
+    /// Hands the oldest attempt in the consumer's line to its reader, once the reader asked for
+    /// one. A reader that stopped waiting leaves the attempt first in line.
+    fn hand_out(&mut self, id: u64) {
+        let Some(worker) = self.consumers.get_mut(&id) else {
+            return;
+        };
+        if worker.asked.is_none() {
+            return;
+        }
+        let Some(identity) = worker.line.pop_front() else {
+            return;
+        };
+        let delivery = self
+            .deliveries
+            .get(&identity)
+            .verified("a consumer's line holds only the attempts assigned to it");
+        let reference = match delivery.phase {
+            DeliveryPhase::Assigned { reference, .. } => Some(reference),
+            DeliveryPhase::Pending { .. } => None,
+        }
+        .verified("a consumer's line holds only the attempts assigned to it");
+        let reply = worker
+            .asked
+            .take()
+            .verified("the reader asked for the next attempt");
+        let attempt = ClientEmitterDelivery {
+            payload: delivery.payload.clone(),
+            reference,
+        };
+        if reply.send(attempt).is_err() {
+            worker.line.push_front(identity);
         }
     }
 
@@ -1140,6 +1264,7 @@ impl<R: FnMut() -> Uuid + Send + 'static> Owner<R> {
 mod tests {
     use std::num::NonZeroU64;
 
+    use futures_util::FutureExt as _;
     use nervix_models::{FieldName, ParseAsType};
 
     use super::*;
@@ -1209,6 +1334,24 @@ mod tests {
         for _ in 0..4 {
             assert!(endpoint.open(&fields(), 1, window, false).await.is_ok());
         }
+    }
+
+    /// What the owner offers `consumer` once it has handled everything sent to it before: the
+    /// next attempt, `Some(None)` once the consumer ended, or `None` while it has no attempt for
+    /// the consumer. The request this makes stays with the consumer for its next read.
+    async fn offered_now(
+        consumer: &mut ClientEmitterConsumer,
+    ) -> Option<Option<ClientEmitterDelivery>> {
+        if let Some(answered) = consumer.attempts.next().now_or_never() {
+            return Some(answered);
+        }
+        // The owner handles its commands in order, and an answer naming no attempt is a round trip
+        // through it, so the request above has been handled once this returns.
+        assert_eq!(
+            consumer.answer(Uuid::nil(), ClientEmitterAnswer::Ack).await,
+            Err(ClientEmitterRefusal::StaleReference)
+        );
+        consumer.attempts.next().now_or_never()
     }
 
     fn test_payload() -> ClientEmitterPayload {
@@ -1282,8 +1425,8 @@ mod tests {
             .await
             .expect("consumer opens");
         let attempt = consumer
-            .deliveries
-            .recv()
+            .attempts
+            .next()
             .await
             .expect("the waiting delivery reaches the consumer that attached");
         consumer
@@ -1323,8 +1466,8 @@ mod tests {
             async move { endpoint.publish(test_payload()).await }
         });
         let attempt = consumer
-            .deliveries
-            .recv()
+            .attempts
+            .next()
             .await
             .assured("the delivery reaches the attached consumer");
         consumer
@@ -1344,8 +1487,9 @@ mod tests {
             "a given-up delivery returns its reservation"
         );
         assert!(
-            consumer.deliveries.try_recv().is_err(),
-            "a given-up delivery is offered no more"
+            offered_now(&mut consumer).await.is_none(),
+            "a given-up delivery is offered no more, and the consumer that asked for it again \
+             stays"
         );
     }
 
@@ -1379,8 +1523,8 @@ mod tests {
             async move { endpoint.publish(test_payload()).await }
         });
         let first = consumer
-            .deliveries
-            .recv()
+            .attempts
+            .next()
             .await
             .assured("the first attempt reaches the consumer");
         let first_failure = nervix_primitives::time::Instant::now();
@@ -1389,10 +1533,11 @@ mod tests {
             .await
             .assured("the request to receive it again is accepted");
         // The second attempt comes after the first backoff and is left unanswered, so its ACK
-        // TIMEOUT revokes it: a failed attempt before the limit, which schedules the next one.
+        // TIMEOUT revokes it and ends the consumer: a failed attempt before the limit, which
+        // schedules the next one.
         let second = consumer
-            .deliveries
-            .recv()
+            .attempts
+            .next()
             .await
             .assured("a delivery retried before its limit is offered again");
         assert_eq!(second.payload.identity, first.payload.identity);
@@ -1416,8 +1561,8 @@ mod tests {
              {given_up_after:?}"
         );
         assert!(
-            consumer.deliveries.try_recv().is_err(),
-            "a delivery whose limit passed while it waited is not offered once more"
+            consumer.attempts.next().await.is_none(),
+            "the consumer that left its attempt unanswered was ended, and nothing is offered to it"
         );
     }
 
@@ -1450,7 +1595,7 @@ mod tests {
                 .await
         });
         let attempt =
-            nervix_primitives::time::timeout(Duration::from_secs(1), consumer.deliveries.recv())
+            nervix_primitives::time::timeout(Duration::from_secs(1), consumer.attempts.next())
                 .await
                 .expect("attempt arrives")
                 .expect("consumer stays open");
@@ -1515,7 +1660,7 @@ mod tests {
                 .await
         });
         let attempt =
-            nervix_primitives::time::timeout(Duration::from_secs(1), first.deliveries.recv())
+            nervix_primitives::time::timeout(Duration::from_secs(1), first.attempts.next())
                 .await
                 .expect("first attempt arrives")
                 .expect("consumer stays open");
@@ -1529,7 +1674,7 @@ mod tests {
             .await
             .expect("retry accepted");
         let replacement =
-            nervix_primitives::time::timeout(Duration::from_secs(1), second.deliveries.recv())
+            nervix_primitives::time::timeout(Duration::from_secs(1), second.attempts.next())
                 .await
                 .expect("replacement arrives")
                 .expect("consumer stays open");
@@ -1590,28 +1735,25 @@ mod tests {
         };
         let first_publisher = publish("orders");
         let first_attempt =
-            nervix_primitives::time::timeout(Duration::from_secs(1), first.deliveries.recv())
+            nervix_primitives::time::timeout(Duration::from_secs(1), first.attempts.next())
                 .await
                 .expect("first attempt arrives")
                 .expect("first consumer stays open");
         let second_publisher = publish("orders");
         let independent_publisher = publish("invoices");
         let independent_attempt =
-            nervix_primitives::time::timeout(Duration::from_secs(1), second.deliveries.recv())
+            nervix_primitives::time::timeout(Duration::from_secs(1), second.attempts.next())
                 .await
                 .expect("independent source arrives")
                 .expect("second consumer stays open");
         assert_eq!(independent_attempt.payload.source.as_str(), "invoices");
-        assert!(matches!(
-            first.deliveries.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
+        assert!(offered_now(&mut first).await.is_none());
         first
             .answer(first_attempt.reference, ClientEmitterAnswer::Ack)
             .await
             .expect("first ACK");
         let second_attempt =
-            nervix_primitives::time::timeout(Duration::from_secs(1), first.deliveries.recv())
+            nervix_primitives::time::timeout(Duration::from_secs(1), first.attempts.next())
                 .await
                 .expect("second source attempt arrives after ACK")
                 .expect("first consumer stays open");
@@ -1671,13 +1813,13 @@ mod tests {
         };
         let first_publisher = publish("acme");
         let first_attempt =
-            nervix_primitives::time::timeout(Duration::from_secs(1), first.deliveries.recv())
+            nervix_primitives::time::timeout(Duration::from_secs(1), first.attempts.next())
                 .await
                 .expect("first branch arrives")
                 .expect("first consumer stays open");
         let second_publisher = publish("beta");
         let second_attempt =
-            nervix_primitives::time::timeout(Duration::from_secs(1), second.deliveries.recv())
+            nervix_primitives::time::timeout(Duration::from_secs(1), second.attempts.next())
                 .await
                 .expect("other branch arrives before first ACK")
                 .expect("second consumer stays open");
@@ -1738,32 +1880,26 @@ mod tests {
         };
         let first_publisher = publish();
         let first_attempt =
-            nervix_primitives::time::timeout(Duration::from_secs(1), first.deliveries.recv())
+            nervix_primitives::time::timeout(Duration::from_secs(1), first.attempts.next())
                 .await
                 .expect("first attempt arrives")
                 .expect("first consumer stays open");
         let second_publisher = publish();
         let second_attempt =
-            nervix_primitives::time::timeout(Duration::from_secs(1), second.deliveries.recv())
+            nervix_primitives::time::timeout(Duration::from_secs(1), second.attempts.next())
                 .await
                 .expect("second attempt arrives")
                 .expect("second consumer stays open");
         let third_publisher = publish();
         nervix_primitives::task::yield_now().await;
-        assert!(matches!(
-            first.deliveries.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        assert!(matches!(
-            second.deliveries.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
+        assert!(offered_now(&mut first).await.is_none());
+        assert!(offered_now(&mut second).await.is_none());
         first
             .answer(first_attempt.reference, ClientEmitterAnswer::Ack)
             .await
             .expect("first ACK");
         let third_attempt =
-            nervix_primitives::time::timeout(Duration::from_secs(1), first.deliveries.recv())
+            nervix_primitives::time::timeout(Duration::from_secs(1), first.attempts.next())
                 .await
                 .expect("third attempt starts after the first ACK")
                 .expect("first consumer stays open");
@@ -1788,12 +1924,12 @@ mod tests {
 
         let retry_publisher = publish();
         let timed_attempt =
-            nervix_primitives::time::timeout(Duration::from_secs(1), second.deliveries.recv())
+            nervix_primitives::time::timeout(Duration::from_secs(1), second.attempts.next())
                 .await
                 .expect("timed attempt arrives")
                 .expect("second consumer stays open");
         let replacement =
-            nervix_primitives::time::timeout(Duration::from_secs(2), first.deliveries.recv())
+            nervix_primitives::time::timeout(Duration::from_secs(2), first.attempts.next())
                 .await
                 .expect("replacement arrives after timeout")
                 .expect("first consumer stays open");
@@ -1805,12 +1941,264 @@ mod tests {
                 .await,
             Err(ClientEmitterRefusal::StaleReference)
         );
+        assert!(
+            second.attempts.next().await.is_none(),
+            "the consumer that left its attempt unanswered past ACK TIMEOUT was ended"
+        );
         first
             .answer(replacement.reference, ClientEmitterAnswer::Ack)
             .await
             .expect("replacement ACK");
         assert_eq!(
             retry_publisher.await.expect("publisher runs"),
+            Ok(ClientEmitterResult::Acknowledged)
+        );
+    }
+
+    /// The first attempt a consumer leaves unanswered past ACK TIMEOUT ends that consumer: the
+    /// attempt it held and the one waiting in its line both return to the emitter, its reader reads
+    /// nothing more, and a consumer that attaches afterwards receives both batches again. Once they
+    /// are acknowledged, nothing keeps their bytes.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn an_attempt_left_unanswered_past_ack_timeout_ends_its_consumer_and_returns_every_attempt_it_held()
+     {
+        let endpoint = Arc::new(ClientEmitterEndpoint::new(
+            description(
+                AckWindow::Parallel {
+                    max: NonZeroU64::new(2).assured("literal window"),
+                },
+                Duration::from_secs(2),
+            ),
+            Executor::default(),
+            series(),
+        ));
+        let credit = NonZeroU64::new(1024).assured("literal credit");
+        let mut held = endpoint
+            .open(&fields(), 4, credit, false)
+            .await
+            .assured("consumer opens");
+        let bodies = [
+            Bytes::from(b"first arrow ipc bytes".to_vec()),
+            Bytes::from(b"second arrow ipc bytes".to_vec()),
+        ];
+        let publishers = bodies.clone().map(|body| {
+            let endpoint = endpoint.clone();
+            nervix_primitives::task::spawn(async move {
+                endpoint
+                    .publish(ClientEmitterPayload {
+                        identity: Uuid::now_v7(),
+                        body,
+                        ..test_payload()
+                    })
+                    .await
+            })
+        });
+        // The application takes one batch and holds it; the other waits in its consumer's line.
+        let taken = held
+            .attempts
+            .next()
+            .await
+            .assured("a batch reaches the consumer");
+
+        held.attempts.ended().cancelled().await;
+        assert!(
+            held.attempts.next().await.is_none(),
+            "an ended consumer's reader reads nothing more, not even the batch that waited"
+        );
+        assert_eq!(
+            held.answer(taken.reference, ClientEmitterAnswer::Ack).await,
+            Err(ClientEmitterRefusal::StaleReference),
+            "the batch the application held was taken back"
+        );
+        drop(taken);
+
+        let mut reopened = endpoint
+            .open(&fields(), 4, credit, false)
+            .await
+            .assured("the application attaches again");
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let attempt = reopened
+                .attempts
+                .next()
+                .await
+                .assured("each batch is offered again");
+            reopened
+                .answer(attempt.reference, ClientEmitterAnswer::Ack)
+                .await
+                .assured("the acknowledgement is confirmed");
+            received.push(attempt.payload.body);
+        }
+        for publisher in publishers {
+            assert_eq!(
+                publisher.await.assured("publisher runs"),
+                Ok(ClientEmitterResult::Acknowledged)
+            );
+        }
+        received.sort();
+        let mut expected = bodies.to_vec();
+        expected.sort();
+        assert_eq!(received, expected, "both batches are delivered again");
+        drop(received);
+        drop(expected);
+        assert!(
+            bodies.iter().all(Bytes::is_unique),
+            "no line, reader or owner keeps the bytes of an acknowledged batch"
+        );
+    }
+
+    /// A consumer that never reads keeps nothing of a batch once it is finished: the attempt the
+    /// emitter handed it ends the consumer at its ACK TIMEOUT, `GIVE UP AFTER 0s` gives the batch
+    /// up at that first failed attempt, and no line holds its bytes afterwards.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_consumer_that_never_reads_keeps_no_bytes_of_a_batch_given_up_at_its_ack_timeout() {
+        let endpoint = ClientEmitterEndpoint::new(
+            ClientEmitterDescription {
+                give_up_after: Some(Duration::ZERO),
+                ..description(AckWindow::Sequential, Duration::from_secs(2))
+            },
+            Executor::default(),
+            series(),
+        );
+        let idle = endpoint
+            .open(
+                &fields(),
+                1,
+                NonZeroU64::new(1024).assured("literal credit"),
+                false,
+            )
+            .await
+            .assured("consumer opens");
+        let body = Bytes::from(b"arrow ipc test bytes".to_vec());
+
+        let result = endpoint
+            .publish(ClientEmitterPayload {
+                body: body.clone(),
+                ..test_payload()
+            })
+            .await;
+
+        assert_eq!(
+            result,
+            Ok(ClientEmitterResult::GivenUp(
+                ClientAttemptFailure::Unanswered
+            ))
+        );
+        assert!(
+            idle.attempts.ended().is_cancelled(),
+            "the consumer that left its attempt unanswered was ended"
+        );
+        assert!(
+            body.is_unique(),
+            "nothing keeps the bytes of a batch given up while its consumer never read it"
+        );
+    }
+
+    /// A delivery cancelled while its attempt waits in the line of a consumer that never reads
+    /// leaves that line: its bulk charge and its bytes go with it, the consumer is offered nothing,
+    /// and it stays attached.
+    #[nervix_primitives::test]
+    async fn a_cancelled_attempt_leaves_the_line_of_a_consumer_that_never_reads() {
+        let executor = Executor::default();
+        let endpoint = ClientEmitterEndpoint::new(
+            description(AckWindow::Sequential, Duration::from_secs(30)),
+            executor.clone(),
+            series(),
+        );
+        let mut idle = endpoint
+            .open(
+                &fields(),
+                1,
+                NonZeroU64::new(1024).assured("literal credit"),
+                false,
+            )
+            .await
+            .assured("consumer opens");
+        let body = Bytes::from(b"arrow ipc test bytes".to_vec());
+        {
+            let publishing = endpoint.publish(ClientEmitterPayload {
+                body: body.clone(),
+                ..test_payload()
+            });
+            let mut publishing = std::pin::pin!(publishing);
+            // The first poll charges the payload and hands it to the owner.
+            assert!(futures_util::poll!(&mut publishing).is_pending());
+            assert_eq!(
+                idle.answer(Uuid::nil(), ClientEmitterAnswer::Ack).await,
+                Err(ClientEmitterRefusal::StaleReference),
+                "a round trip through the owner, which assigned the attempt meanwhile"
+            );
+            assert_eq!(
+                executor.memory(MemoryClass::Bulk).reserved_bytes,
+                u64::try_from(body.len()).assured("test payload length fits in u64")
+            );
+        }
+
+        assert!(
+            offered_now(&mut idle).await.is_none(),
+            "the cancelled attempt is not offered"
+        );
+        assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+        assert!(
+            body.is_unique(),
+            "the cancelled attempt left the consumer's line with its bytes"
+        );
+        assert!(
+            !idle.attempts.ended().is_cancelled(),
+            "a cancelled delivery does not end its consumer"
+        );
+    }
+
+    /// An application's explicit request to receive a batch again offers it to the same consumer
+    /// after the backoff, with a fresh reference, and leaves the consumer attached.
+    #[nervix_primitives::test]
+    async fn an_explicit_retry_offers_the_batch_again_without_ending_its_consumer() {
+        let endpoint = Arc::new(ClientEmitterEndpoint::new(
+            description(AckWindow::Sequential, Duration::from_secs(30)),
+            Executor::default(),
+            series(),
+        ));
+        let mut consumer = endpoint
+            .open(
+                &fields(),
+                1,
+                NonZeroU64::new(1024).assured("literal credit"),
+                false,
+            )
+            .await
+            .assured("consumer opens");
+        let publisher = nervix_primitives::task::spawn({
+            let endpoint = endpoint.clone();
+            async move { endpoint.publish(test_payload()).await }
+        });
+        let first = consumer
+            .attempts
+            .next()
+            .await
+            .assured("the batch reaches the consumer");
+        consumer
+            .answer(first.reference, ClientEmitterAnswer::Retry)
+            .await
+            .assured("the request to receive it again is accepted");
+
+        let again = consumer
+            .attempts
+            .next()
+            .await
+            .assured("the same consumer is offered the batch again");
+
+        assert_eq!(again.payload.identity, first.payload.identity);
+        assert_ne!(again.reference, first.reference);
+        assert!(
+            !consumer.attempts.ended().is_cancelled(),
+            "an explicit retry does not end the consumer"
+        );
+        consumer
+            .answer(again.reference, ClientEmitterAnswer::Ack)
+            .await
+            .assured("the acknowledgement is confirmed");
+        assert_eq!(
+            publisher.await.assured("publisher runs"),
             Ok(ClientEmitterResult::Acknowledged)
         );
     }

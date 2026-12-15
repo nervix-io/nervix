@@ -320,6 +320,13 @@ path = "src/application/completion/progress.rs"
 reason = "Model participants exercise the progress owner concurrently outside a node executor under the selected scheduler."
 
 [[permission]]
+bound = "Each model creates its fixed finite participants for one case, at most two barriers and three writers, and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."
+items = ["thread::spawn"]
+owner = "Command completion Shuttle checks: the leader's held view, a node's shared exchanges and the barrier's election wake."
+path = "src/application/completion/shuttle_tests.rs"
+reason = "Model participants drive the leader view, exchange and barrier owners concurrently outside a node executor under the selected scheduler."
+
+[[permission]]
 bound = "At most two modeled participants, an observer and replacement handler or two attachment handlers, race the calling participant's finite attachment, availability observation and stop operations and are joined in every schedule; DFS explores at most 1,000 schedules under the model runner's step and wall bounds."
 items = ["thread::spawn"]
 owner = "Domain clock attachment observation, replacement and stop Shuttle checks."

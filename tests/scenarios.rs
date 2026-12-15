@@ -306,6 +306,7 @@ mod pulsar_subscription_types;
 mod pulsar_subscriptions;
 mod rabbitmq_access;
 mod rabbitmq_envelope;
+mod rabbitmq_message_size;
 mod rabbitmq_no_ack_window;
 mod rabbitmq_properties;
 mod redis_tls;
@@ -313,6 +314,7 @@ mod relay_partitions;
 mod restarted_voter;
 mod runtime_settings;
 mod schedule_records;
+mod session_leadership;
 mod session_protocol;
 mod session_settings;
 mod session_tls;
@@ -554,6 +556,8 @@ struct ScenarioWorld {
         Option<nervix_test_environment::restartable_rabbitmq::RestartableRabbitMq>,
     rabbitmq_publisher_connection: Option<String>,
     kafka_producers: kafka_producers::KafkaProducers,
+    /// The sessions the scenario watches leadership through.
+    session_leadership: session_leadership::LeadershipWatchers,
     pulsar_producers: pulsar_producers::PulsarProducers,
     mqtt_fixture_publication: Option<mqtt_fixtures::Publication>,
     postgres_fixture_locks: Option<postgres_fixtures::HeldLocks>,
@@ -12157,6 +12161,32 @@ async fn then_pending_entity_drain_is_observed(world: &mut ScenarioWorld, domain
     }
 }
 
+#[given(expr = "the next domain drain waiting for work in domain {string} is observed")]
+fn given_next_pending_domain_drain_is_observed(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    world
+        .fault_injection
+        .observe_next_pending_domain_drain(domain);
+}
+
+#[then(expr = "the domain drain waiting for work in domain {string} is observed")]
+async fn then_pending_domain_drain_is_observed(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    if nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world.fault_injection.wait_for_pending_domain_drain(&domain),
+    )
+    .await
+    .is_err()
+    {
+        panic!("no drain of {domain} found a node still holding work");
+    }
+}
+
 #[given(expr = "the next pending entity drain in domain {string} is forced to time out")]
 async fn given_next_pending_entity_drain_is_forced_to_time_out(
     world: &mut ScenarioWorld,
@@ -15135,6 +15165,82 @@ async fn when_application_progress_reports_are_released(
         .release_application_progress_reports_from(&node_id);
 }
 
+/// The progress requests `node` sent and got an answer or a failure for so far, those answered at
+/// once and those whose answer was held, the reports and exchanges of command completion among them.
+async fn completed_progress_requests(world: &ScenarioWorld, node_id: &str) -> f64 {
+    const FAMILIES: [&str; 2] = [
+        "nervix_interconnect_requests_total",
+        "nervix_interconnect_held_requests_total",
+    ];
+    let progress = [String::from("operation=\"progress\"")];
+    let mut completed = 0.0;
+    for family in FAMILIES {
+        completed += world
+            .cluster()
+            .sum_observability_metric(node_id, family, &progress)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("node '{node_id}' did not expose its {family}: {error}")
+            });
+    }
+    completed
+}
+
+/// Counts the progress requests `node` completes across `window`. A barrier that waits while
+/// nothing changes asks nothing again, so only a request a change causes counts.
+#[then(expr = "node {string} completes at most {int} progress requests in the next {string}")]
+async fn then_node_completes_at_most_progress_requests(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    at_most: u32,
+    window: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let window = parse_duration_text(&window).expect("step duration must be a valid duration");
+    let before = completed_progress_requests(world, &node_id).await;
+    nervix_primitives::time::sleep(window).await;
+    let after = completed_progress_requests(world, &node_id).await;
+    let completed = after - before;
+    append_cucumber_log_line(&format!(
+        "node {node_id} completed {completed} progress requests in {window:?}"
+    ));
+    assert!(
+        completed <= f64::from(at_most),
+        "node '{node_id}' completed {completed} progress requests in {window:?}, more than \
+         {at_most}: a barrier that waits while nothing changes asks no node again"
+    );
+}
+
+/// Checks that `node` completed at least `at_least` progress requests whose answer was held, the
+/// completion exchanges it kept open while a barrier waited.
+#[then(expr = "node {string} completed at least {int} held progress requests")]
+async fn then_node_completed_held_progress_requests(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    at_least: u32,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let progress = [String::from("operation=\"progress\"")];
+    let held = world
+        .cluster()
+        .sum_observability_metric(
+            &node_id,
+            "nervix_interconnect_held_requests_total",
+            &progress,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            panic!("node '{node_id}' did not expose its held progress requests: {error}")
+        });
+    append_cucumber_log_line(&format!(
+        "node {node_id} completed {held} held progress requests"
+    ));
+    assert!(
+        held >= f64::from(at_least),
+        "node '{node_id}' completed {held} held progress requests, fewer than {at_least}"
+    );
+}
+
 #[then(expr = "within {string} the background Plexus execution succeeds after the release")]
 async fn then_background_plexus_execution_succeeds_after_the_release(
     world: &mut ScenarioWorld,
@@ -15314,6 +15420,49 @@ async fn then_node_answers_the_revisions_another_node_made_ready(
             Instant::now() < deadline,
             "node '{target}' did not answer node '{querier}' the revisions node '{reference}' \
              made ready within {duration}; last observation: {observation}"
+        );
+        nervix_primitives::time::sleep(LEADER_POLL_INTERVAL).await;
+    }
+}
+
+/// Waits until `target`'s own record holds at least the authoritative revision `reference`'s own
+/// record holds, each read from its node, so no report of `target`'s is still owed a later
+/// authoritative revision.
+#[then(
+    expr = "within {string} node {string} applied the authoritative revision node {string} applied"
+)]
+async fn then_node_applied_the_authoritative_revision_another_applied(
+    world: &mut ScenarioWorld,
+    duration: String,
+    target: String,
+    reference: String,
+) {
+    let target = expand_placeholders(world, &target);
+    let reference = expand_placeholders(world, &reference);
+    let deadline = Instant::now()
+        + parse_duration_text(&duration).expect("step duration must be a valid duration");
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let reference_answer = query_application_progress(world, &reference, &reference).await;
+        let target_answer = query_application_progress(world, &target, &target).await;
+        if let (Ok(reference_answer), Ok(target_answer)) = (&reference_answer, &target_answer)
+            && let Some(revision) = reference_answer.authoritative
+            && target_answer
+                .authoritative
+                .is_some_and(|applied| applied >= revision)
+        {
+            append_cucumber_log_line(&format!(
+                "node '{target}' applied authoritative revision {:?}, at least the {revision} \
+                 node '{reference}' applied",
+                target_answer.authoritative
+            ));
+            return;
+        }
+        let observation = format!("reference {reference_answer:?}, target {target_answer:?}");
+        assert!(
+            Instant::now() < deadline,
+            "node '{target}' did not apply the authoritative revision node '{reference}' applied \
+             within {duration}; last observation: {observation}"
         );
         nervix_primitives::time::sleep(LEADER_POLL_INTERVAL).await;
     }
@@ -15747,6 +15896,7 @@ fn link_break_request(request: &str) -> LinkBreakRequest {
             LinkBreakRequest::SubscriptionInterestVisibility
         }
         "domain clock progress" => LinkBreakRequest::DomainClockProgress,
+        "application progress report" => LinkBreakRequest::ApplicationProgressReport,
         other => panic!("no scenario breaks a link under a request named '{other}'"),
     }
 }
@@ -15764,6 +15914,32 @@ fn when_link_breaks_under_next_request(
         crate::common::cluster::node_name(&node_id),
         link_break_request(&request),
     );
+}
+
+/// Waits for a sender to take the link break armed under `request` to `node_id`, and for its
+/// link to break, so a scenario that releases several senders knows which one took it.
+#[then(expr = "within {string} the link to node {string} broke under a {string}")]
+async fn then_link_eventually_broke_under_request(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+    request: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let bound = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let receiver = crate::common::cluster::node_name(&node_id);
+    let request_kind = link_break_request(&request);
+    let deadline = Instant::now() + bound;
+    while !world
+        .fault_injection
+        .link_broke_under(&receiver, request_kind)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "no node broke its link to node '{node_id}' under a {request} within {duration}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[then(expr = "the link to node {string} broke under a {string}")]
@@ -24780,14 +24956,124 @@ async fn then_transaction_eventually_has_state(
     transaction_id: String,
     expected_state: String,
 ) {
+    // A state such as EXPIRED arrives only after a configured timer, and a loaded node reports it
+    // later still. The wait ends as soon as the state is listed, so its bound is generous.
+    wait_for_transaction_state(
+        world,
+        transaction_id,
+        expected_state,
+        Duration::from_secs(60),
+    )
+    .await;
+}
+
+/// The state arrives within `bound` of this step, so a transaction whose deadline passes during
+/// the scenario reaches it close to that instant rather than at some later look.
+#[then(expr = "transaction {string} reaches state {string} within {string}")]
+async fn then_transaction_reaches_state_within(
+    world: &mut ScenarioWorld,
+    transaction_id: String,
+    expected_state: String,
+    bound: String,
+) {
+    let bound = parse_duration_text(&bound).expect("the bound must be a duration");
+    wait_for_transaction_state(world, transaction_id, expected_state, bound).await;
+}
+
+/// Within `bound` of this step the node applies no command execution any more: a leader resumed
+/// what a previous leader left applying, measured from the moment it was elected.
+#[then(expr = "node {string} has no applying command execution within {string}")]
+async fn then_node_has_no_applying_command_execution_within(
+    world: &mut ScenarioWorld,
+    node: String,
+    bound: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let bound = parse_duration_text(&bound).expect("the bound must be a duration");
+    let started = Instant::now();
+    let deadline = started + bound;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let applying = world
+            .cluster()
+            .read_observability_metric(
+                &node,
+                "nervix_command_execution_records",
+                &["state=\"applying\"".to_string()],
+            )
+            .await
+            .assured("every node reports its command execution history");
+        if applying == 0.0 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node '{node}' still applies {applying} command executions {bound:?} after the step \
+             began"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The passes each control-plane maintenance loop of `node` has run, by loop.
+async fn maintenance_passes(world: &ScenarioWorld, node: &str) -> Vec<f64> {
+    let mut passes = Vec::new();
+    for maintenance in ["leader", "archive_retention", "restore_staging"] {
+        nervix_primitives::task::consume_budget().await;
+        let count = world
+            .cluster()
+            .read_observability_metric(
+                node,
+                "nervix_control_plane_maintenance_passes_total",
+                &[format!("loop=\"{maintenance}\"")],
+            )
+            .await
+            .assured("every node reports its maintenance passes");
+        passes.push(count);
+    }
+    passes
+}
+
+/// No maintenance loop of the node runs a pass for a whole `window` while nothing changes. A
+/// node that just finished other work may still run the passes that work owes, so the window is
+/// looked for within a generous bound rather than required to start now.
+#[then(expr = "node {string} runs no maintenance pass for {string}")]
+async fn then_node_runs_no_maintenance_pass(
+    world: &mut ScenarioWorld,
+    node: String,
+    window: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let window = parse_duration_text(&window).expect("the window must be a duration");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let before = maintenance_passes(world, &node).await;
+        nervix_primitives::time::sleep(window).await;
+        let after = maintenance_passes(world, &node).await;
+        if before == after {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node '{node}' kept running maintenance passes on an idle cluster: {before:?} became \
+             {after:?} within {window:?}"
+        );
+    }
+}
+
+async fn wait_for_transaction_state(
+    world: &mut ScenarioWorld,
+    transaction_id: String,
+    expected_state: String,
+    bound: Duration,
+) {
     let transaction_id = expand_placeholders(world, &transaction_id);
     let expected_state = expand_placeholders(world, &expected_state).to_ascii_uppercase();
+    let deadline = Instant::now() + bound;
     let leader = current_leader_node(world).await;
     let expected_id = format!("id={transaction_id}");
     let expected_state_fragment = format!("state={expected_state}");
-    // A state such as EXPIRED arrives only after a configured timer, and a loaded node reports it
-    // later still. The wait ends as soon as the state is listed, so its bound is generous.
-    let deadline = Instant::now() + Duration::from_secs(60);
     let mut last_output = String::new();
     loop {
         nervix_primitives::task::consume_budget().await;
@@ -26227,7 +26513,7 @@ impl UnacknowledgedSourceFixture {
                 r#"
       CREATE RABBITMQ CLIENT unacknowledged_client CONFIG {
         'addr' = '{{rabbitmq_addr}}'
-      };"#
+      } INGESTOR { 'max_message_size' = 1048576 };"#
             }
             Self::RedisPubSub => {
                 r#"

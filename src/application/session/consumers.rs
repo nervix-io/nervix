@@ -25,10 +25,10 @@ use nervix_models::{
     MAX_CLIENT_CONSUMERS_PER_SESSION, SchemaField,
 };
 use nervix_primitives::sync::{
-    Arc, Mutex as AsyncMutex, StdArc, StdWeak,
+    Arc, StdArc, StdWeak,
     atomic::{AtomicBool, Ordering},
     blocking::Mutex,
-    mpsc, watch,
+    watch,
 };
 use tracing::debug;
 
@@ -37,7 +37,7 @@ use super::{
     refused_opens::{EndpointRefusalCause, RefusalWatch, RegisteredOpen},
 };
 use crate::{
-    application::client_consumers::{ConsumerDelivery, ConsumerOpenFailure, ConsumerResponder},
+    application::client_consumers::{ConsumerDeliveries, ConsumerOpenFailure, ConsumerResponder},
     runtime::{ClientEmitterAnswer, ClientEmitterRefusal},
 };
 
@@ -92,7 +92,7 @@ struct ConsumerState {
 
 struct AttachedConsumer {
     responder: ConsumerResponder,
-    deliveries: AsyncMutex<mpsc::Receiver<ConsumerDelivery>>,
+    deliveries: ConsumerDeliveries,
     closed: AtomicBool,
     _capacity: ConsumerCapacityReservation,
 }
@@ -412,7 +412,7 @@ impl SessionConsumers {
         } = attached;
         let handle = Arc::new(AttachedConsumer {
             responder,
-            deliveries: AsyncMutex::new(deliveries),
+            deliveries,
             closed: AtomicBool::new(false),
             _capacity: capacity,
         });
@@ -457,8 +457,7 @@ impl SessionConsumers {
                 message: "consumer is not open".to_string(),
             };
         };
-        let mut deliveries = handle.deliveries.lock().await;
-        let received = deliveries.recv().await;
+        let received = handle.deliveries.next().await;
         if handle.closed.load(Ordering::Acquire) {
             return ReadEmitterBatchOutcome {
                 disposition: ReadEmitterDisposition::Ended,
@@ -481,12 +480,14 @@ impl SessionConsumers {
             None => {
                 debug!(
                     consumer = %request.consumer,
-                    "a consumer read found its delivery stream ended"
+                    "a consumer read found its consumer ended"
                 );
                 self.close_handle(request.consumer);
                 ReadEmitterBatchOutcome {
                     disposition: ReadEmitterDisposition::Ended,
-                    message: "emitter endpoint ended".to_string(),
+                    message: "the consumer ended: its emitter endpoint ended, or it left a batch \
+                              unanswered past the emitter's ACK TIMEOUT"
+                        .to_string(),
                 }
             }
         }
@@ -498,7 +499,9 @@ impl SessionConsumers {
     ) -> SettleEmitterBatchOutcome {
         let disposition = match self.handle(request.consumer) {
             None => EmitterSettlement::ConsumerEnded,
-            Some(handle) if handle.closed.load(Ordering::Acquire) => {
+            Some(handle)
+                if handle.closed.load(Ordering::Acquire) || handle.deliveries.has_ended() =>
+            {
                 EmitterSettlement::ConsumerEnded
             }
             Some(handle) => {
