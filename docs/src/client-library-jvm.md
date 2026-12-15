@@ -51,7 +51,10 @@ opened (1,024); `headerListBytes`, the largest header list the session accepts f
 call (16 KiB); `sendBufferBytes`, the request bytes one call queues before it waits for the node to
 read (1 MiB); `maxErrorResetStreams`, the calls reset for the node's protocol errors before the
 session ends the connection (1,024); `rememberedResetStreams`, the cancelled calls remembered at
-once so that frames the node had already sent for them are ignored (50); and, in seconds,
+once so that frames the node had already sent for them are ignored (50);
+`dataFrameBudgetPermille`, the framing overhead of small unread DATA frames a connection may hold,
+in thousandths of its connection window (500); `maxEmptyDataFrames`, the empty DATA frames beyond
+each call's allowance the node may send over a connection's life (100); and, in seconds,
 `resetStreamDuration`, how long each is remembered (1), and `connectionAttemptDelay`, how long an
 attempt to one address family of a node's host name runs before the other family is tried too (0.3,
 from 0.01 through 2 as RFC 8305 bounds it).
