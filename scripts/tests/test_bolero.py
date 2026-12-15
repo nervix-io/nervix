@@ -376,6 +376,7 @@ class InventoryTests(unittest.TestCase):
             "rabbitmq-client-address",
             "rabbitmq-amqp-properties",
             "rabbitmq-broker-answers",
+            "rabbitmq-ingestor-max-message-size",
             "syslog-message-encoding",
             "syslog-encoding-bounds",
             "syslog-message-malformed",
