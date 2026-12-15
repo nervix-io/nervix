@@ -40,6 +40,7 @@ use nervix_primitives::{
     sync::watch,
     time::{Instant, sleep_until},
 };
+use nervix_recovery::Discarded as _;
 use thiserror::Error;
 
 use super::{
@@ -727,7 +728,9 @@ impl SessionServiceImpl {
                         parts,
                         ended.ask_again,
                     ));
-                    unanswered.insert(node, ended.report);
+                    unanswered.insert(node, ended.report).discarded(
+                        "the node's newer unanswered question supersedes its earlier report",
+                    );
                 }
                 _ = observed.changed() => {}
             }
@@ -917,7 +920,9 @@ impl SessionServiceImpl {
                         parts.insert(node.clone(), CutPart::Unanswered);
                     });
                     questions.push(self.ask_cut_step(node, domain, step, parts, ended.ask_again));
-                    unanswered.insert(node, ended.report);
+                    unanswered.insert(node, ended.report).discarded(
+                        "the node's newer unanswered question supersedes its earlier report",
+                    );
                 }
                 _ = observed.changed() => {}
             }
