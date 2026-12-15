@@ -2563,10 +2563,12 @@ impl SessionServiceImpl {
         }
     }
 
-    /// Recovers the committing transaction `id` once a recovery permit and the transaction's
-    /// executor are free, and reports what can clear a failure that leaves it committing.
+    /// Recovers the committing transaction `id` once no other attempt runs it and a recovery permit
+    /// is free, and reports what can clear a failure that leaves it committing. It waits for the
+    /// transaction's executor before it takes a permit: a session's own commit holds the executor,
+    /// and a permit held while waiting for that commit would hold back the recovery of a
+    /// transaction nobody runs.
     async fn recover_committing_transaction(&self, id: String) -> Option<StepFailure> {
-        let permit = self.inner.transaction_recovery.admit().await;
         let execution = self
             .inner
             .transaction_executions
@@ -2574,6 +2576,32 @@ impl SessionServiceImpl {
             .or_insert_with(|| StdArc::new(nervix_primitives::sync::Mutex::new(())))
             .clone();
         let execution_guard = execution.lock_owned().await;
+        let state = self
+            .inner
+            .consensus
+            .current_transaction(&id)
+            .await
+            .map(|transaction| transaction.state);
+        let permit = match state {
+            Some(TransactionState::Committing(_)) => self.inner.transaction_recovery.admit().await,
+            // The attempt that held the executor finished the commit. Ending it as a resume would
+            // release the executor's entry.
+            Some(TransactionState::Finished(_)) => {
+                let resumed = self
+                    .execute_replicated_commit_locked(&id, execution_guard)
+                    .await;
+                let Err(error) = resumed else {
+                    return None;
+                };
+                return Some(StepFailure::of_recovery(&error));
+            }
+            Some(TransactionState::Open(_)) => return None,
+            None => {
+                drop(execution_guard);
+                self.inner.transaction_executions.remove(&id);
+                return None;
+            }
+        };
         let recovered = self
             .execute_replicated_commit_locked(&id, execution_guard)
             .await;

@@ -144,10 +144,11 @@ retained tombstone.
 
 A new leader resumes every command a previous leader left applying, and recovers every `COMMITTING`
 transaction, as soon as it is elected. A resumption first waits for any attempt that still owns the
-command's execution reference, and never skips the execution. A recovery waits for one of the
-`--control-plane-transaction-recovery-concurrency` permits in the order the recoveries asked for
-them, then for any commit attempt still running the transaction, so a lower concurrency delays
-recoveries and skips none. A restore whose archive this node does not hold waits for its client to
+command's execution reference, and never skips the execution. A recovery first waits for any
+commit attempt still running the transaction, holding no permit, and only a transaction that is
+still committing then waits for one of the `--control-plane-transaction-recovery-concurrency`
+permits in the order the recoveries asked for them, so a lower concurrency delays recoveries and
+skips none, and a session's own commit holds back no other recovery. A restore whose archive this node does not hold waits for its client to
 send the archive again, as [Restoring A Backup](#restoring-a-backup) describes.
 
 A failed step waits for what can clear it. A leader without a confirmed write lease, such as one cut
