@@ -21,8 +21,6 @@ use crate::application::cli_values::{HumanBytes, HumanDuration};
 #[derive(clap::Args, Debug, Clone, PartialEq)]
 #[command(next_help_heading = "Operational node capabilities")]
 pub struct OperationalArgs {
-    #[arg(value_name = super::value_kind::DURATION, long = MembershipReconcileInterval::NAME, env = "NERVIX_CONTROL_PLANE_MEMBERSHIP_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.membership_interval()).to_string(), MembershipReconcileInterval::DERIVATION))]
-    pub control_plane_membership_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = SchedulingReconcileInterval::NAME, env = "NERVIX_CONTROL_PLANE_SCHEDULING_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.scheduling_interval()).to_string(), SchedulingReconcileInterval::DERIVATION))]
     pub control_plane_scheduling_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = ResourceReplicationRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_RESOURCE_REPLICATION_RETRY_INTERVAL", help = format!("Retry a failed resource fetch or local installation when no event can announce recovery; {}", capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.resource_replication_retry_interval()).to_string(), ResourceReplicationRetryInterval::DERIVATION)))]
@@ -130,7 +128,6 @@ impl OperationalArgs {
     ) -> Result<NodeOperationalCapabilities, Report<NodeOperationalError>> {
         Ok(NodeOperationalCapabilities {
             control_plane: ControlPlaneCapabilities::resolve(ControlPlaneCapabilityValues {
-                membership_interval: self.control_plane_membership_interval.map(|value| value.0),
                 scheduling_interval: self.control_plane_scheduling_interval.map(|value| value.0),
                 resource_replication_retry_interval: self
                     .control_plane_resource_replication_retry_interval
@@ -218,9 +215,6 @@ impl OperationalArgs {
 
     pub(super) fn from_settings(settings: &NodeOperationalCapabilities) -> Self {
         Self {
-            control_plane_membership_interval: Some(HumanDuration(
-                settings.control_plane.membership_interval(),
-            )),
             control_plane_scheduling_interval: Some(HumanDuration(
                 settings.control_plane.scheduling_interval(),
             )),
@@ -326,10 +320,6 @@ impl OperationalArgs {
     }
 
     pub(super) fn render(&self, command_line: &mut CommandLine) {
-        command_line.optional(
-            MembershipReconcileInterval::NAME,
-            self.control_plane_membership_interval,
-        );
         command_line.optional(
             SchedulingReconcileInterval::NAME,
             self.control_plane_scheduling_interval,

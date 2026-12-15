@@ -65,9 +65,14 @@ This is the part of Nervix where Raft-backed consistency matters. It keeps clust
 
 ## Durability And Recovery
 
-Reconciliation cadences, retry delays and local concurrency are node capabilities. Membership,
-scheduling and application-health probing each use the immutable settings of their node
-incarnation. Resource replication wakes when a version or replica status commits, node availability
+Reconciliation cadences, retry delays and local concurrency are node capabilities. Scheduling and
+application-health probing use the immutable settings of their node incarnation. Membership
+reconciliation wakes when the live admission candidates, Raft topology or committed admission
+fences change. A leader advances a newcomer from learner to voter as soon as its log has caught up.
+If an attempt times out, the leader can retry when membership commits, the learner makes replication
+progress, or its replication link returns. The mutation deadline still bounds each attempt.
+
+Resource replication wakes when a version or replica status commits, node availability
 changes, leadership changes, or an in-flight upload installation ends while the leader waits to
 recover it. Only a failed copy with no recovery notification uses the node's resource replication
 retry interval. Resource replication keeps its independent concurrency bound. The leader's
@@ -82,8 +87,10 @@ An entity gate, a paused domain's drain, a backup cut's drain and a DROP's repor
 at once, and each node replies, or announces its reading, as soon as it reaches the state they wait
 for. An exchange an operation sends
 waits for its peer for as long as the peer lives, bounded only by the operation's remaining budget, as
-[Liveness And Deadlines](./interconnect.md#liveness-and-deadlines) states. Startup reconciliation
-waits derive from the gossip round and remain cancellable during shutdown.
+[Liveness And Deadlines](./interconnect.md#liveness-and-deadlines) states. Startup subscribes to
+gossip when it needs settings from a running peer and to committed parameter changes when it needs
+its own copy to catch up. Both waits end on shutdown. A new cluster's first node fails startup with
+the underlying error if it cannot prepare the cluster signing key.
 
 A control-plane mutation returns its semantic result only after Raft has committed it and the
 leader has durably applied it. The applied write stores the changed semantic records together with

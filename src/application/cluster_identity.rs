@@ -24,6 +24,13 @@ pub(super) async fn seed(
     {
         return Ok(());
     }
+    #[cfg(feature = "testing")]
+    if fault.take_first_cluster_key_import_failure(proposer.local_node_id()) {
+        return Err(
+            error_stack::Report::new(nervix_consensus::ClusterIdentityError::PrivateKey)
+                .change_context(ConsensusError::ClusterIdentity),
+        );
+    }
     let created_at = super::domain_clock::current_timestamp();
     #[cfg(feature = "testing")]
     if fault.competing_cluster_identity_proposals_requested(proposer.local_node_id()) {

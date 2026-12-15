@@ -582,6 +582,8 @@ struct ConsensusProbeState {
     probe: Option<ConsensusProbe>,
     test_probe: nervix_consensus::ConsensusTestProbe,
     cluster_identity_proposals: Option<BootstrapProposals>,
+    fail_first_key_import: bool,
+    admission_gossip: Option<crate::cluster::AdmissionGossipObservation>,
 }
 
 impl std::fmt::Debug for ConsensusProbe {
@@ -1084,7 +1086,35 @@ impl FaultInjection {
     pub fn unregister_consensus(&self, node: &ClusterNodeName) {
         if let Some(mut state) = self.inner.consensus_probes.get_mut(node) {
             state.probe = None;
+            state.admission_gossip = None;
         }
+    }
+
+    pub(crate) fn register_admission_gossip(
+        &self,
+        node: ClusterNodeName,
+        cluster: &crate::cluster::ClusterHandle,
+    ) {
+        self.inner
+            .consensus_probes
+            .entry(node)
+            .or_default()
+            .admission_gossip = Some(cluster.observe_admission_gossip());
+    }
+
+    /// The verdicts that reached `observer` from `publisher` through the running gossip service.
+    pub async fn gossiped_admission_verdicts(
+        &self,
+        observer: &ClusterNodeName,
+        publisher: &ClusterNodeName,
+    ) -> Option<nervix_models::AdmissionVerdicts> {
+        let gossip = self
+            .inner
+            .consensus_probes
+            .get(observer)?
+            .admission_gossip
+            .clone()?;
+        gossip.from(publisher).await
     }
 
     pub(crate) fn register_consensus(
