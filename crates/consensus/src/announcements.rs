@@ -2,7 +2,8 @@
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** The announcements derived by comparing a published revision with the one it
-//!   replaces: command executions, the inputs of restore staging retention and cluster parameters.
+//!   replaces: domain mutation leases, command executions, the inputs of restore staging retention
+//!   and cluster parameters.
 //! - **Depends on.** The structural sharing of the persistent record maps.
 //! - **Must not know.** Waiters, maintenance or how a command mutates the state.
 
@@ -21,6 +22,8 @@ use crate::{StateMachineData, restore::DomainRestoreInstallation};
 /// mutation that leaves equal contents may still announce; that costs a waiter one extra look.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct DerivedChanges {
+    /// The set of domain mutation leases changed.
+    pub(crate) domain_mutations: bool,
     /// A command execution was admitted, advanced, finished, expired or reclaimed.
     pub(crate) command_executions: bool,
     /// What restore staging retention reads changed: an installation, or whether an installing
@@ -32,15 +35,19 @@ pub(crate) struct DerivedChanges {
 
 impl StateMachineData {
     pub(crate) fn derived_changes_since(&self, preceding: &Self) -> DerivedChanges {
+        let domain_mutations = !self
+            .domain_mutations
+            .shares_entries(&preceding.domain_mutations);
         let command_executions = !self
             .command_executions
-            .shares_entries_with(&preceding.command_executions);
+            .shares_entries(&preceding.command_executions);
         let installations = !self
             .domain_restore_installations
-            .shares_entries_with(&preceding.domain_restore_installations);
+            .shares_entries(&preceding.domain_restore_installations);
         let restore_retention =
             installations || (command_executions && self.installing_restores_changed(preceding));
         DerivedChanges {
+            domain_mutations,
             command_executions,
             restore_retention,
             cluster_parameters: self.parameters != preceding.parameters,

@@ -1174,9 +1174,10 @@ impl CommandExecutionRecords {
     }
 
     /// Transaction identities that applying transaction requests still need for exact recovery.
-    /// Whether `other` holds these executions unchanged; see [`Records::shares_entries_with`].
-    pub(crate) fn shares_entries_with(&self, other: &Self) -> bool {
-        self.entries.shares_entries_with(&other.entries)
+    /// Whether both revisions share the same persistent tree of executions; see
+    /// [`Records::shares_entries`].
+    pub(crate) fn shares_entries(&self, other: &Self) -> bool {
+        self.entries.shares_entries(&other.entries)
     }
 
     /// Whether the execution `reference` names is a restore that still applies.

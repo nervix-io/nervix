@@ -1155,7 +1155,7 @@ impl StoreInner {
         if changes.domains_changed {
             self.domain_tx.send_replace(revision);
         }
-        if mutations_changed {
+        if derived.domain_mutations {
             self.domain_mutation_tx.send_replace(revision);
         }
         if changes.resources_changed {
