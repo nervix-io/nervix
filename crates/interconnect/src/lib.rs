@@ -131,7 +131,7 @@ pub use request::{
     StreamingResponse,
 };
 use request::{RequestEnvelope, RequestState, ResponseEnvelope};
-pub use retry::{LinkState, PeerRetry, RetryEnd};
+pub use retry::{LinkState, PeerRetry, RetryEnd, Undelivered};
 pub use runtime_state::{
     BranchCheckpointCursor, BranchCheckpointListing, BranchCheckpointListingRequest,
     BranchCheckpointListingResponse, BranchCheckpointPage, BranchCheckpointRevision,
@@ -271,7 +271,8 @@ impl TransportOptions {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum Envelope {
     RelayPayload(RelayPayload),
     Ack(RemoteAckResolution),
@@ -459,7 +460,8 @@ impl RelayPayloadRoute {
     }
 }
 
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum ControlEnvelope {
     Terminate,
     StateReplicationAck(StateReplicationAck),
@@ -1269,6 +1271,22 @@ impl Transport {
             .break_link_on_next_request_for_test(node, M::NAME, broken);
     }
 
+    /// Arm one test transport to close the connection the next record acknowledgement to `node`
+    /// leases, before it is sent, as a link that breaks while the acknowledgement is on its way.
+    /// `broken` is cancelled once that connection has closed.
+    #[cfg(feature = "testing")]
+    pub fn break_link_on_next_acknowledgement_for_test(
+        &self,
+        node: ClusterNodeName,
+        broken: nervix_primitives::sync::CancellationToken,
+    ) {
+        self.inner.break_link_on_next_request_for_test(
+            node,
+            connection::ACKNOWLEDGEMENT_LINK_BREAK,
+            broken,
+        );
+    }
+
     /// Listen on `listen_addr` as `identity`. Peers' advertised endpoints are resolved through
     /// `resolver`, which belongs to this node for as long as the transport runs.
     pub async fn bind(
@@ -1509,6 +1527,14 @@ impl Envelope {
             Self::RelayPayload(_) => PoolClass::Relay,
             Self::Ack(_) => PoolClass::Management,
             Self::Control(control) => control.pool_class(),
+        }
+    }
+
+    /// What the envelope carries, as a log names it: a control envelope by its own kind.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Control(control) => control.into(),
+            Self::RelayPayload(_) | Self::Ack(_) => self.into(),
         }
     }
 }
