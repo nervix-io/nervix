@@ -1391,6 +1391,12 @@ pub struct LeaderTenure {
 }
 
 impl LeaderTenure {
+    /// The tenure of `leader_id` in `term`, as a node observes it. A tenure is an observation, not
+    /// an authority: whatever a tenure fences is checked against the tenure consensus holds.
+    pub fn new(leader_id: ClusterNodeName, term: u64) -> Self {
+        Self { leader_id, term }
+    }
+
     pub fn leader_id(&self) -> &ClusterNodeName {
         &self.leader_id
     }

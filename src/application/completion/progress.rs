@@ -4,8 +4,9 @@
 //!
 //! Layer: control plane.
 //!
-//! - **Owns.** The incarnation-bound progress record and the advances of its writers, the reports
-//!   this node holds while it leads, and the delivery of its own record to the leader it observes.
+//! - **Owns.** The incarnation-bound progress record and the advances of its writers, the answer to
+//!   an asker once the record differs from the one it holds, the reports this node holds while it
+//!   leads, and the delivery of its own record to the leader it observes until that leader holds it.
 //! - **Depends on.** Consensus for the applied revision and the leader tenure, cluster availability
 //!   for which reports stay held, and typed interconnect progress requests.
 //! - **Must not know.** What a revision changed, the graph or the runtime that applied it.
@@ -18,7 +19,10 @@
     )
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+};
 
 use error_stack::Report;
 use meticulous::ResultExt as _;
@@ -32,8 +36,12 @@ use nervix_primitives::{
     sync::{Arc, CancellationToken, watch},
     task::JoinHandle,
 };
-use tracing::debug;
+use tracing::{debug, warn};
 
+use super::{
+    exchanges::ExchangeEnd,
+    observation::{AddressedTerm, LeadershipWatch as _, ObservedLeadership},
+};
 use crate::cluster::ClusterHandle;
 
 /// This process incarnation's application progress, and the progress other incarnations reported
@@ -174,26 +182,26 @@ impl ApplicationProgressState {
 
     /// The receipt this node answers for `report`, which arrived over a connection authenticated
     /// as `sender`, while this node observes `tenure`. Only an accepted report is held: its sender
-    /// is the node it names, and this node leads the term the sender addressed.
+    /// is the node it names, and this node leads the term the sender addressed. Absent while this
+    /// node has not observed that term, which it may lead already.
     fn receipt_for(
         &self,
         sender: &ClusterNodeName,
         report: &ApplicationProgressReport,
         tenure: Option<&LeaderTenure>,
-    ) -> ApplicationProgressReceipt {
+    ) -> Option<ApplicationProgressReceipt> {
         if sender != report.progress.identity.node_id() {
-            return ApplicationProgressReceipt::ForeignReporter;
+            return Some(ApplicationProgressReceipt::ForeignReporter);
         }
-        let Some(tenure) = tenure else {
-            return ApplicationProgressReceipt::NotLeader;
-        };
-        let leads_addressed_term = tenure.leader_id() == &report.leader
-            && tenure.term() == report.term
-            && tenure.leader_id() == self.identity().node_id();
-        if !leads_addressed_term {
-            return ApplicationProgressReceipt::NotLeader;
+        let local = self.identity();
+        if &report.leader != local.node_id() {
+            return Some(ApplicationProgressReceipt::NotLeader);
         }
-        ApplicationProgressReceipt::Accepted
+        match AddressedTerm::of(local.node_id(), report.term, tenure) {
+            AddressedTerm::Led => Some(ApplicationProgressReceipt::Accepted),
+            AddressedTerm::NotLed => Some(ApplicationProgressReceipt::NotLeader),
+            AddressedTerm::Unobserved => None,
+        }
     }
 
     /// The progress this node holds for `peers`: its own record, and the latest report of each
@@ -217,6 +225,41 @@ impl ApplicationProgressState {
         progress
     }
 
+    /// Answers an asker that holds `held` for this incarnation once this incarnation's record
+    /// differs from it: at once when it differs already, and otherwise at the next advance or
+    /// recorded failure. It registers for a change before it reads the record, so a change after
+    /// that read answers the asker.
+    pub(in crate::application) async fn record_differing_from(
+        &self,
+        held: Option<&ApplicationProgress>,
+    ) -> ApplicationProgress {
+        let mut records = self.inner.local.subscribe();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let current = records.borrow_and_update().clone();
+            if held != Some(&current) {
+                return current;
+            }
+            records
+                .changed()
+                .await
+                .assured("the state retains the sender of its own record while it waits");
+        }
+    }
+
+    /// How many subscriptions wait on this state's record or the reports it holds: those of the
+    /// barriers, answers and reporter that subscribed and have not dropped them.
+    #[cfg(test)]
+    pub(in crate::application) fn waiters(&self) -> usize {
+        use meticulous::OptionExt as _;
+
+        self.inner
+            .local
+            .receiver_count()
+            .checked_add(self.inner.reported.receiver_count())
+            .assured("a test holds far fewer subscriptions than usize::MAX")
+    }
+
     /// A view of this state for one barrier.
     pub(in crate::application) fn observer(&self) -> ApplicationProgressObserver {
         ApplicationProgressObserver {
@@ -229,8 +272,10 @@ impl ApplicationProgressState {
 
 /// Registers the handler that holds the progress reports other incarnations send this node while
 /// it leads. A report is held only when the connection's authenticated node is the node the report
-/// names and this node leads the term the sender addressed. The transport authenticates nodes, not
-/// incarnations, and a barrier reads a report only for an incarnation its leader view names.
+/// names and this node leads the term the sender addressed. A node that has not observed that term
+/// yet answers once it does, so a refusal is final for the tenure the sender addressed. The
+/// transport authenticates nodes, not incarnations, and a barrier reads a report only for an
+/// incarnation its leader view names.
 pub(in crate::application) fn register_application_progress_report_handler(
     progress: ApplicationProgressState,
     cluster: Arc<ClusterHandle>,
@@ -242,55 +287,199 @@ pub(in crate::application) fn register_application_progress_report_handler(
         let cluster = cluster.clone();
         let consensus = consensus.clone();
         async move {
-            let tenure = consensus.current_leader_tenure();
-            let receipt = progress.receipt_for(context.peer_node_id(), &report, tenure.as_ref());
-            if receipt == ApplicationProgressReceipt::Accepted {
-                let live = cluster.availability_state().await.live_identities();
-                progress.record_report(report.progress, &live);
+            let mut leadership = consensus.watch();
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let tenure = leadership.tenure();
+                let Some(receipt) =
+                    progress.receipt_for(context.peer_node_id(), &report, tenure.as_ref())
+                else {
+                    // The reporter learned of this node's term from this node, which leads it
+                    // already and does not observe that yet.
+                    if !leadership.changed().await {
+                        return ApplicationProgressReceipt::NotLeader;
+                    }
+                    continue;
+                };
+                if receipt == ApplicationProgressReceipt::Accepted {
+                    let live = cluster.availability_state().await.live_identities();
+                    progress.record_report(report.progress, &live);
+                }
+                return receipt;
             }
-            receipt
         }
     })
 }
 
-/// What this incarnation last reported, to the leader of which term.
-#[derive(PartialEq, Eq)]
-struct DeliveredReport {
-    tenure: LeaderTenure,
-    progress: ApplicationProgress,
+/// How this incarnation's reports reach the leader it observes.
+pub(in crate::application) trait ReportRoute: Send + Sync + 'static {
+    /// The leadership this node observes.
+    type Leadership: ObservedLeadership + 'static;
+
+    /// The leadership this node observes.
+    fn leadership(&self) -> &Self::Leadership;
+
+    /// Reports the record `records` holds when each send leaves to the leader of `tenure` until
+    /// that leader answers, sending it again when the link to the leader returns. Answers the
+    /// leader's receipt with the record the answered send carried.
+    fn deliver(
+        &self,
+        tenure: &LeaderTenure,
+        records: &watch::Receiver<ApplicationProgress>,
+    ) -> impl Future<Output = Result<AnsweredReport, ExchangeEnd>> + Send;
 }
 
-impl DeliveredReport {
-    fn covers(&self, tenure: &LeaderTenure, progress: &ApplicationProgress) -> bool {
-        &self.tenure == tenure && &self.progress == progress
-    }
+/// A report the leader answered: the record the answered send carried and the leader's receipt.
+pub(in crate::application) struct AnsweredReport {
+    pub(in crate::application) sent: ApplicationProgress,
+    pub(in crate::application) receipt: ApplicationProgressReceipt,
 }
 
-/// Reports this incarnation's record to the leader it observes.
-struct ProgressReporter {
-    progress: ApplicationProgressState,
+/// This incarnation's reports over its transport, to the leader its consensus observes.
+struct TransportReportRoute {
     consensus: Observer,
     interconnect: Transport,
     fault_injection: crate::ConfiguredFaultInjection,
-    identity: ClusterNodeIdentity,
-    /// The report the leader last received or refused, which this reporter does not send again.
-    delivered: Option<DeliveredReport>,
+    node: ClusterNodeName,
 }
 
-impl ProgressReporter {
+impl ReportRoute for TransportReportRoute {
+    type Leadership = Observer;
+
+    fn leadership(&self) -> &Observer {
+        &self.consensus
+    }
+
+    async fn deliver(
+        &self,
+        tenure: &LeaderTenure,
+        records: &watch::Receiver<ApplicationProgress>,
+    ) -> Result<AnsweredReport, ExchangeEnd> {
+        let leader = tenure.leader_id();
+        self.interconnect
+            .retry::<ApplicationProgressReport>(leader)
+            .until_answered(|| async {
+                self.fault_injection
+                    .pause_application_progress_report_if_armed(&self.node)
+                    .await;
+                // A held report, and one sent again, carries what this incarnation reached by the
+                // time it leaves.
+                let sent = records.borrow().clone();
+                let report = ApplicationProgressReport {
+                    progress: sent.clone(),
+                    leader: leader.clone(),
+                    term: tenure.term(),
+                };
+                #[cfg(feature = "testing")]
+                if let Some(broken) = self.fault_injection.take_link_break(
+                    leader,
+                    crate::fault_injection::LinkBreakRequest::ApplicationProgressReport,
+                ) {
+                    self.interconnect
+                        .break_link_on_next_request_for_test::<ApplicationProgressReport>(
+                            leader.clone(),
+                            broken,
+                        );
+                }
+                let receipt = self.interconnect.request(leader, report).await?;
+                Ok(AnsweredReport { sent, receipt })
+            })
+            .await
+            .map_err(|error| ExchangeEnd::after(&error, "progress report"))
+    }
+}
+
+/// What the reporter settled with the leader it observes, so it does not report the same thing to
+/// it again.
+#[derive(Debug, PartialEq, Eq)]
+enum Settled {
+    /// The leader of `tenure` holds `record`.
+    Accepted {
+        tenure: LeaderTenure,
+        record: ApplicationProgress,
+    },
+    /// The node addressed does not lead `tenure`: nothing is owed to it, and the newest record is
+    /// owed to the next leader this node observes.
+    Refused { tenure: LeaderTenure },
+    /// Reporting `record` to the leader of `tenure` met a defect or found that leader gone. It is
+    /// not repeated: a newer record, or another leader, is owed again.
+    Abandoned {
+        tenure: LeaderTenure,
+        record: ApplicationProgress,
+    },
+}
+
+impl Settled {
+    /// Whether reporting `record` to the leader of `tenure` is already settled.
+    fn covers(&self, tenure: &LeaderTenure, record: &ApplicationProgress) -> bool {
+        match self {
+            Self::Accepted {
+                tenure: settled,
+                record: held,
+            }
+            | Self::Abandoned {
+                tenure: settled,
+                record: held,
+            } => settled == tenure && held == record,
+            Self::Refused { tenure: settled } => settled == tenure,
+        }
+    }
+}
+
+/// Reports this incarnation's record to the leader it observes until that leader holds it.
+struct ProgressReporter<R> {
+    progress: ApplicationProgressState,
+    route: R,
+    identity: ClusterNodeIdentity,
+    settled: Option<Settled>,
+}
+
+impl<R: ReportRoute> ProgressReporter<R> {
+    fn new(progress: ApplicationProgressState, route: R) -> Self {
+        let identity = progress.identity();
+        Self {
+            progress,
+            route,
+            identity,
+            settled: None,
+        }
+    }
+
     /// Reports whenever a phase advances or the observed leadership changes, until `shutdown` or
-    /// until consensus stops.
+    /// until consensus stops. A report that did not reach the leader stays owed: the route sends it
+    /// again when the link to the leader returns, and a change of leadership owes the newest record
+    /// to the new leader.
     async fn run(mut self, shutdown: CancellationToken) {
         let mut records = self.progress.inner.local.subscribe();
-        let mut topology = self.consensus.subscribe_topology();
+        let mut leadership = self.route.leadership().watch();
         loop {
             nervix_primitives::task::consume_budget().await;
             let current = records.borrow_and_update().clone();
-            if let Some(tenure) = self.undelivered_tenure(&current) {
-                nervix_primitives::select! {
+            if let Some(tenure) = self.owed(leadership.tenure(), &current) {
+                let answered = nervix_primitives::select! {
                     _ = shutdown.cancelled() => break,
-                    () = self.report(&mut records, tenure) => {}
+                    differs = leadership.tenure_differs_from(Some(&tenure)) => {
+                        if !differs {
+                            break;
+                        }
+                        // The report in flight addressed a tenure that ended: the newest record
+                        // is owed to the leader observed now.
+                        continue;
+                    }
+                    answered = self.route.deliver(&tenure, &records) => answered,
+                };
+                match answered {
+                    Ok(answered) => self.settle(tenure, answered),
+                    Err(ExchangeEnd::Stopped) => break,
+                    Err(ExchangeEnd::MemberGone | ExchangeEnd::Defect) => {
+                        self.settled = Some(Settled::Abandoned {
+                            tenure,
+                            record: current,
+                        });
+                    }
                 }
+                // The record may have advanced while the report was on its way.
+                continue;
             }
             nervix_primitives::select! {
                 _ = shutdown.cancelled() => break,
@@ -299,7 +488,7 @@ impl ProgressReporter {
                         break;
                     }
                 }
-                changed = topology.changed() => {
+                changed = leadership.changed() => {
                     if !changed {
                         break;
                     }
@@ -308,61 +497,56 @@ impl ProgressReporter {
         }
     }
 
-    /// The tenure of the leader `current` still has to reach: absent while this node leads, while
-    /// no leader is known, and once that leader received or refused this record.
-    fn undelivered_tenure(&self, current: &ApplicationProgress) -> Option<LeaderTenure> {
-        let tenure = self.consensus.current_leader_tenure()?;
+    /// The tenure whose leader `current` is owed to: absent while no leader is known, while this
+    /// node leads, and once reporting it there is settled.
+    fn owed(
+        &self,
+        tenure: Option<LeaderTenure>,
+        current: &ApplicationProgress,
+    ) -> Option<LeaderTenure> {
+        let tenure = tenure?;
         if tenure.leader_id() == self.identity.node_id() {
             return None;
         }
-        if let Some(delivered) = &self.delivered
-            && delivered.covers(&tenure, current)
+        if let Some(settled) = &self.settled
+            && settled.covers(&tenure, current)
         {
             return None;
         }
         Some(tenure)
     }
 
-    /// Sends the newest record to the leader of `tenure`. Whatever the leader answers, this record
-    /// counts as delivered there, so a report that failed is not repeated.
-    async fn report(
-        &mut self,
-        records: &mut watch::Receiver<ApplicationProgress>,
-        tenure: LeaderTenure,
-    ) {
-        self.fault_injection
-            .pause_application_progress_report_if_armed(self.identity.node_id())
-            .await;
-        // A held report carries what this incarnation reached by the time it is released.
-        let current = records.borrow_and_update().clone();
-        let report = ApplicationProgressReport {
-            progress: current.clone(),
-            leader: tenure.leader_id().clone(),
-            term: tenure.term(),
+    /// Records what the leader of `tenure` answered.
+    fn settle(&mut self, tenure: LeaderTenure, answered: AnsweredReport) {
+        let AnsweredReport { sent, receipt } = answered;
+        let settled = match receipt {
+            ApplicationProgressReceipt::Accepted => Settled::Accepted {
+                tenure,
+                record: sent,
+            },
+            ApplicationProgressReceipt::NotLeader => {
+                debug!(
+                    leader = %tenure.leader_id(),
+                    term = tenure.term(),
+                    "the node addressed does not lead the term this node observes, so the report \
+                     is owed to the next leader it observes"
+                );
+                Settled::Refused { tenure }
+            }
+            ApplicationProgressReceipt::ForeignReporter => {
+                warn!(
+                    leader = %tenure.leader_id(),
+                    term = tenure.term(),
+                    "the leader refused this node's progress report as another node's: a defect, \
+                     so the report is not repeated"
+                );
+                Settled::Abandoned {
+                    tenure,
+                    record: sent,
+                }
+            }
         };
-        match self.interconnect.request(tenure.leader_id(), report).await {
-            Ok(ApplicationProgressReceipt::Accepted) => {}
-            Ok(receipt) => {
-                debug!(
-                    leader = %tenure.leader_id(),
-                    term = tenure.term(),
-                    ?receipt,
-                    "the leader held no application progress report"
-                );
-            }
-            Err(error) => {
-                debug!(
-                    leader = %tenure.leader_id(),
-                    term = tenure.term(),
-                    error = %format_args!("{error:#}"),
-                    "failed to report application progress"
-                );
-            }
-        }
-        self.delivered = Some(DeliveredReport {
-            tenure,
-            progress: current,
-        });
+        self.settled = Some(settled);
     }
 }
 
@@ -374,8 +558,9 @@ impl crate::ConfiguredFaultInjection {
 
 /// Reports this incarnation's record to the leader it observes whenever a phase advances or the
 /// leadership it observes changes. One report is in flight at a time, carrying the newest record,
-/// so a burst of advances costs one report per round trip. A report the leader did not hold is
-/// logged and not repeated: its barriers query a node whose report they lack.
+/// so a burst of advances costs one report per round trip. A report that failed on the way is sent
+/// again when the link to the leader returns, and one the node addressed refused because it does
+/// not lead goes to the next leader this node observes.
 pub(in crate::application) fn spawn_application_progress_reporting(
     progress: ApplicationProgressState,
     consensus: Observer,
@@ -383,15 +568,13 @@ pub(in crate::application) fn spawn_application_progress_reporting(
     fault_injection: crate::ConfiguredFaultInjection,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
-    let identity = progress.identity();
-    let reporter = ProgressReporter {
-        progress,
+    let route = TransportReportRoute {
         consensus,
         interconnect,
         fault_injection,
-        identity,
-        delivered: None,
+        node: progress.identity().node_id().clone(),
     };
+    let reporter = ProgressReporter::new(progress, route);
     nervix_primitives::task::spawn(reporter.run(shutdown))
 }
 
@@ -436,6 +619,7 @@ mod tests {
     use std::{collections::BTreeSet, time::Duration};
 
     use meticulous::{OptionExt as _, ResultExt as _};
+    use nervix_consensus::LeaderTenure;
     use nervix_interconnect::{
         ApplicationProgress, ApplicationProgressPhase, ApplicationProgressReceipt,
         ApplicationProgressReport,
@@ -621,18 +805,19 @@ mod tests {
 
         assert_eq!(
             leader.receipt_for(reporter.node_id(), &report, Some(&tenure)),
-            ApplicationProgressReceipt::Accepted,
+            Some(ApplicationProgressReceipt::Accepted),
             "the reporter's own connection reaches the leader of the term it addressed"
         );
         assert_eq!(
             leader.receipt_for(identity("node-3", 3).node_id(), &report, Some(&tenure)),
-            ApplicationProgressReceipt::ForeignReporter,
+            Some(ApplicationProgressReceipt::ForeignReporter),
             "a connection authenticated as another node cannot report for the reporter"
         );
         assert_eq!(
             leader.receipt_for(reporter.node_id(), &report, None),
-            ApplicationProgressReceipt::NotLeader,
-            "a node that observes no leader holds no report"
+            None,
+            "a node that observes no leader may lead the addressed term already, so it answers \
+             once it observes a leader"
         );
         let other_term = ApplicationProgressReport {
             term: later_term,
@@ -640,8 +825,15 @@ mod tests {
         };
         assert_eq!(
             leader.receipt_for(reporter.node_id(), &other_term, Some(&tenure)),
-            ApplicationProgressReceipt::NotLeader,
-            "a report addressed to another term is not held"
+            None,
+            "a node that has not observed the addressed term may lead it already, so it answers \
+             once it observes that term"
+        );
+        let later_tenure = LeaderTenure::new(reporter.node_id().clone(), later_term);
+        assert_eq!(
+            leader.receipt_for(reporter.node_id(), &report, Some(&later_tenure)),
+            Some(ApplicationProgressReceipt::NotLeader),
+            "a node that observes a later term never leads the addressed one"
         );
         let other_leader = ApplicationProgressReport {
             leader: reporter.node_id().clone(),
@@ -649,14 +841,19 @@ mod tests {
         };
         assert_eq!(
             leader.receipt_for(reporter.node_id(), &other_leader, Some(&tenure)),
-            ApplicationProgressReceipt::NotLeader,
+            Some(ApplicationProgressReceipt::NotLeader),
             "a report addressed to another leader is not held"
         );
-        let follower = ApplicationProgressState::new(identity("node-4", 4));
+        let follower_identity = identity("node-4", 4);
+        let to_follower = ApplicationProgressReport {
+            leader: follower_identity.node_id().clone(),
+            ..report.clone()
+        };
+        let follower = ApplicationProgressState::new(follower_identity);
         assert_eq!(
-            follower.receipt_for(reporter.node_id(), &report, Some(&tenure)),
-            ApplicationProgressReceipt::NotLeader,
-            "a node that does not lead the observed term holds no report addressed to its leader"
+            follower.receipt_for(reporter.node_id(), &to_follower, Some(&tenure)),
+            Some(ApplicationProgressReceipt::NotLeader),
+            "a node that observes another node leading the addressed term never leads it"
         );
 
         drop(service);
@@ -668,34 +865,30 @@ mod tests {
 mod shuttle_tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use meticulous::ResultExt as _;
-    use nervix_interconnect::{ApplicationProgress, ApplicationProgressPhase};
+    use meticulous::{OptionExt as _, ResultExt as _};
+    use nervix_consensus::LeaderTenure;
+    use nervix_interconnect::{
+        ApplicationProgress, ApplicationProgressPhase, ApplicationProgressReceipt,
+    };
     use nervix_model_harness::shuttle::{check_pct, check_random};
-    use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName};
-    use nervix_primitives::thread;
+    use nervix_models::{ClusterNodeIdentity, ClusterNodeName};
+    use nervix_primitives::{
+        sync::{CancellationToken, watch},
+        thread,
+    };
     use shuttle::future::block_on;
 
-    use super::ApplicationProgressState;
+    use super::{
+        super::{
+            exchanges::ExchangeEnd,
+            model::{MODEL_THREAD_JOINS, ModelLeadership, REVISION, identity, ready, tenure},
+        },
+        AnsweredReport, ApplicationProgressState, ProgressReporter, ReportRoute,
+    };
 
-    const MODEL_THREAD_JOINS: &str =
-        "Shuttle fails the whole execution when a model thread panics, so no join observes one";
     const PCT_DEPTH: usize = 3;
     const PCT_ITERATIONS: usize = 1_000;
     const RANDOM_ITERATIONS: usize = 1_000;
-    const REVISION: u64 = 7;
-
-    fn identity(name: &str, incarnation: u64) -> ClusterNodeIdentity {
-        ClusterNodeIdentity::new(
-            ClusterNodeName::parse(name).assured("the model node name is valid"),
-            ClusterNodeIncarnation::new(incarnation),
-        )
-    }
-
-    fn ready(identity: ClusterNodeIdentity, revision: u64) -> ApplicationProgress {
-        let mut progress = ApplicationProgress::new(identity);
-        progress.advance(ApplicationProgressPhase::RuntimeReady, revision);
-        progress
-    }
 
     /// Whether the state holds every peer at `REVISION` or later in runtime readiness: the local
     /// record for the local incarnation, a held report for every other.
@@ -812,6 +1005,165 @@ mod shuttle_tests {
         assert_eq!(
             state.progress_of(&BTreeSet::from([reporter.clone()])),
             vec![ready(reporter, REVISION)]
+        );
+    }
+
+    /// An asker holds the asked incarnation's current record while that incarnation advances. The
+    /// held answer registers before it reads the record, so an advance between its read and its
+    /// wait answers the asker; a lost wake would leave the answer waiting with no advance to come,
+    /// which the model reports as a deadlock.
+    fn an_advance_racing_a_held_record_answer() {
+        let asked = identity("asked", 4);
+        let state = ApplicationProgressState::new(asked.clone());
+        let held = state.local();
+        let answering = state.clone();
+        let answer = thread::spawn(move || {
+            block_on(async move { answering.record_differing_from(Some(&held)).await })
+        });
+        let advancing = state.clone();
+        let advance = thread::spawn(move || {
+            advancing.advance(ApplicationProgressPhase::RuntimeReady, REVISION);
+        });
+
+        advance.join().assured(MODEL_THREAD_JOINS);
+        let answered = answer.join().assured(MODEL_THREAD_JOINS);
+        assert_eq!(answered, ready(asked, REVISION));
+        assert_eq!(
+            state.waiters(),
+            0,
+            "the answered request left a waiter behind"
+        );
+    }
+
+    /// One send a model leader answered: the tenure it addressed and the readiness its record
+    /// carried.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+    struct AnsweredSend {
+        leader: ClusterNodeName,
+        term: u64,
+        ready: Option<u64>,
+    }
+
+    /// A reporter's route to the leader: a send waits until the link to the leader carries it, as
+    /// the transport's retry waits after a failure on the way, and the leader then holds the record
+    /// the send carries. Every answered send is counted per tenure and record.
+    struct ModelRoute {
+        leadership: ModelLeadership,
+        leader: ApplicationProgressState,
+        live: BTreeSet<ClusterNodeIdentity>,
+        link: watch::Sender<bool>,
+        answered: watch::Sender<BTreeMap<AnsweredSend, usize>>,
+    }
+
+    impl ReportRoute for ModelRoute {
+        type Leadership = ModelLeadership;
+
+        fn leadership(&self) -> &ModelLeadership {
+            &self.leadership
+        }
+
+        async fn deliver(
+            &self,
+            tenure: &LeaderTenure,
+            records: &watch::Receiver<ApplicationProgress>,
+        ) -> Result<AnsweredReport, ExchangeEnd> {
+            let mut link = self.link.subscribe();
+            while !*link.borrow_and_update() {
+                link.changed()
+                    .await
+                    .assured("the model route holds the sender of its link");
+            }
+            let sent = records.borrow().clone();
+            self.leader.record_report(sent.clone(), &self.live);
+            let key = AnsweredSend {
+                leader: tenure.leader_id().clone(),
+                term: tenure.term(),
+                ready: sent.reached(ApplicationProgressPhase::RuntimeReady),
+            };
+            self.answered.send_modify(|answered| {
+                let sends = answered.entry(key).or_default();
+                *sends = sends
+                    .checked_add(1)
+                    .assured("the model answers at most a few sends");
+            });
+            Ok(AnsweredReport {
+                sent,
+                receipt: ApplicationProgressReceipt::Accepted,
+            })
+        }
+    }
+
+    /// A follower's record advances while the link to its leader is down, and the link returns.
+    /// The report stays owed until the link carries it, the leader then holds the newest record, and
+    /// no tenure is answered the same record twice.
+    fn an_owed_report_racing_the_link_returning() {
+        let leader = identity("leader", 1);
+        let follower = identity("follower", 2);
+        let leader_state = ApplicationProgressState::new(leader.clone());
+        let follower_state = ApplicationProgressState::new(follower.clone());
+        let (link, _) = watch::channel(false);
+        let (answered, _) = watch::channel(BTreeMap::new());
+        let route = ModelRoute {
+            leadership: ModelLeadership::new(Some(tenure(&leader, 3))),
+            leader: leader_state.clone(),
+            live: BTreeSet::from([follower.clone()]),
+            link,
+            answered,
+        };
+        let link = route.link.clone();
+        let answers = route.answered.subscribe();
+        let shutdown = CancellationToken::new();
+        let reporting_shutdown = shutdown.clone();
+        let reporter = nervix_primitives::task::spawn(
+            ProgressReporter::new(follower_state.clone(), route).run(reporting_shutdown),
+        );
+
+        let advancing = follower_state.clone();
+        let advance = thread::spawn(move || {
+            advancing.advance(ApplicationProgressPhase::RuntimeReady, REVISION);
+        });
+        let returning = thread::spawn(move || {
+            link.send_replace(true);
+        });
+        advance.join().assured(MODEL_THREAD_JOINS);
+        returning.join().assured(MODEL_THREAD_JOINS);
+
+        let watched = BTreeSet::from([follower.clone()]);
+        block_on(async {
+            let mut observer = leader_state.observer();
+            loop {
+                drop(observer.observe());
+                let held = leader_state.progress_of(&watched);
+                if held == vec![ready(follower.clone(), REVISION)] {
+                    return;
+                }
+                observer.changed().await;
+            }
+        });
+        shutdown.cancel();
+        block_on(reporter).assured("the reporter ends without panicking");
+        for (sent, sends) in answers.borrow().iter() {
+            assert_eq!(*sends, 1, "the leader was answered {sent:?} {sends} times");
+        }
+    }
+
+    #[test]
+    fn shuttle_a_held_record_answer_sees_an_advance_that_races_it() {
+        check_random(an_advance_racing_a_held_record_answer, RANDOM_ITERATIONS);
+        check_pct(
+            an_advance_racing_a_held_record_answer,
+            PCT_ITERATIONS,
+            PCT_DEPTH,
+        );
+    }
+
+    #[test]
+    fn shuttle_an_owed_report_reaches_the_leader_once_after_its_link_returns() {
+        check_random(an_owed_report_racing_the_link_returning, RANDOM_ITERATIONS);
+        check_pct(
+            an_owed_report_racing_the_link_returning,
+            PCT_ITERATIONS,
+            PCT_DEPTH,
         );
     }
 

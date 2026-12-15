@@ -227,6 +227,9 @@ pub(in crate::application) struct SessionServiceInner {
     pub(in crate::application) subscription_sampler: SubscriptionSampler,
     pub(in crate::application) interconnect: Transport,
     pub(in crate::application) entity_drain_peers: super::entity_gate::EntityDrainPeers,
+    /// The exchanges this node keeps open with other nodes for its revision barriers, shared by
+    /// every barrier of the node. Also held by the task that keeps them open.
+    pub(in crate::application) completion_exchanges: super::completion::CompletionExchanges,
     /// This incarnation's application progress and the reports it holds while it leads. Also held
     /// by the revision and report handlers, the reporter and the authoritative writer.
     pub(in crate::application) application_progress: ApplicationProgressState,

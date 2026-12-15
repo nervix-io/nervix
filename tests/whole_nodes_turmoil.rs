@@ -46,7 +46,7 @@ use nervix_primitives::{
 };
 use nervix_recovery::Discarded as _;
 use nervix_server::{
-    ConfiguredFaultInjection, SchedulerMode,
+    ConfiguredFaultInjection, LinkBreakRequest, SchedulerMode,
     application::{Application, NodeIdentity, NodeSettings, SimulationSeeds},
     capacity::{CapacitySettings, CpuDetection},
 };
@@ -212,6 +212,37 @@ fn whole_nodes_resume_placement_work_after_a_partition_and_election() {
     });
 }
 
+#[test]
+fn whole_nodes_complete_waiting_barriers_through_held_progress_exchanges() {
+    for (fault, plan) in [
+        (
+            BarrierFault::LostLinks,
+            "break a follower's link to the leader while its view exchange is held, then the \
+             released peer completes it; cut that follower off from an unfinished peer; break a \
+             peer's link under its owed report",
+        ),
+        (
+            BarrierFault::LeaderChange,
+            "move leadership to a follower while barriers wait for a held peer, then release it",
+        ),
+        (
+            BarrierFault::Retirement,
+            "partition a peer until the leader's availability view retires it while barriers wait",
+        ),
+    ] {
+        Scenario {
+            name: plan,
+            fault_plan: plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::Barrier(fault))
+        });
+    }
+}
+
 fn configuration(seed: u64) -> SimulationConfig {
     SimulationConfig {
         seed,
@@ -245,6 +276,19 @@ enum Check {
     ResourceJoin,
     ForwardedConsumers,
     Placement,
+    Barrier(BarrierFault),
+}
+
+/// What a barrier waits through while a relay creation applies on every node.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BarrierFault {
+    /// A follower's link to the leader breaks while its view exchange is held, a follower is cut
+    /// off from an unfinished peer, and a peer's owed report meets a broken link.
+    LostLinks,
+    /// Leadership moves to a follower while the barriers wait.
+    LeaderChange,
+    /// The leader's availability view retires a peer the barriers wait for.
+    Retirement,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -258,6 +302,8 @@ enum DrainFault {
 enum Fault {
     Partition(&'static str),
     Repair(&'static str),
+    Sever(&'static str, &'static str),
+    Mend(&'static str, &'static str),
     Crash(&'static str),
     Restart(&'static str),
 }
@@ -280,6 +326,8 @@ impl Fault {
                     simulation.repair(node, peer);
                 }
             }
+            Self::Sever(node, peer) => simulation.partition(node, peer),
+            Self::Mend(node, peer) => simulation.repair(node, peer),
             Self::Crash(node) => {
                 handle.unregister_simulated_host(
                     &node.parse().assured("the fixture node name is valid"),
@@ -390,7 +438,8 @@ impl Fixture {
             | Check::ClockWrite
             | Check::Resources
             | Check::ResourceJoin
-            | Check::Placement => run.simulate_with_control(setup, move |simulation| {
+            | Check::Placement
+            | Check::Barrier(_) => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                     fault.apply(simulation, &controls);
                     applied
@@ -451,6 +500,19 @@ impl Fixture {
         }
         if check == Check::ForwardedConsumers {
             settings.execution.bulk_memory_bytes = Some(ByteUnit::Mebibyte(FORWARDED_BULK_MIB));
+        }
+        if let Check::Barrier(_) = check {
+            // Both are longer than a barrier's whole deadline, so a barrier that waited on either
+            // would miss the bounds the plan measures, and a cut link starts no election.
+            settings.raft = nervix_consensus::RaftTimings::resolve(Some(BARRIER_PACE))
+                .assured("a one-minute Raft heartbeat is a valid timing");
+            settings.operational.control_plane = nervix_models::ControlPlaneCapabilities::resolve(
+                nervix_models::ControlPlaneCapabilityValues {
+                    runtime_state_retry_interval: Some(BARRIER_PACE),
+                    ..Default::default()
+                },
+            )
+            .assured("the long retry interval is a valid node capability");
         }
         if matches!(check, Check::Resources | Check::Placement) {
             settings.operational.control_plane = nervix_models::ControlPlaneCapabilities::resolve(
@@ -543,6 +605,17 @@ async fn exercise(
             return forwarded_consumers_plan(trace, &first, &second).await;
         }
         Check::Placement => return placement_fault_plan(trace, faults, pauses, leader).await,
+        Check::Barrier(fault) => {
+            return barrier_fault_plan(
+                trace,
+                [&first, &second, &third],
+                faults,
+                pauses,
+                leader,
+                fault,
+            )
+            .await;
+        }
         Check::Start | Check::Disrupt | Check::Drain(_) => {}
     }
     let initial_leader = host_name(&leader)?;
@@ -834,6 +907,250 @@ async fn placement_fault_plan(
         "the new leader withdrew the loss using its previous probe",
     );
     controls.release_health_round(&successor);
+    Ok(())
+}
+
+/// The Raft heartbeat and runtime-state retry interval of the barrier checks: longer than a
+/// barrier's deadline, so neither paces a barrier that completes within `BARRIER_BOUND`.
+const BARRIER_PACE: Duration = Duration::from_secs(60);
+
+/// How soon after the event that completes it a barrier's relay creation must answer: far below
+/// `BARRIER_PACE`, so only a barrier that is told about the event meets it.
+const BARRIER_BOUND: Duration = Duration::from_secs(5);
+
+/// The relay creation each barrier case runs, applied on every node behind their barriers.
+fn relay_creation(relay: &str) -> String {
+    format!("CREATE RELAY {relay} SCHEMA progress_event UNPARAMETRIZED;")
+}
+
+/// Starts creating `relay` through `session` and returns the creation's task.
+fn begin_relay_creation(session: &Client, relay: &str) -> AbortOnDropHandle<io::Result<()>> {
+    let session = session.clone();
+    let statement = relay_creation(relay);
+    AbortOnDropHandle::new(spawn(async move {
+        command(&session, &statement).await?;
+        Ok(())
+    }))
+}
+
+/// Waits for `creating` to answer within `BARRIER_BOUND` of `completed_by`, the instant of the
+/// event that lets its barriers complete.
+async fn creation_completes_after(
+    creating: AbortOnDropHandle<io::Result<()>>,
+    relay: &str,
+    completed_by: Instant,
+) -> io::Result<Duration> {
+    let deadline = completed_by
+        .checked_add(BARRIER_BOUND)
+        .assured("the bound after a simulated instant is representable");
+    let answered = nervix_primitives::time::timeout_at(deadline, creating)
+        .await
+        .map_err(|_| {
+            io::Error::other(format!(
+                "creating {relay} did not complete within {BARRIER_BOUND:?} of the event that \
+                 completes its barriers"
+            ))
+        })?;
+    answered.map_err(io::Error::other)??;
+    Ok(completed_by.elapsed())
+}
+
+/// Holds `node`'s progress reports and revision replies, so no barrier learns its progress until
+/// one of them is released, and waits until both are held.
+async fn hold_progress(
+    controls: &ConfiguredFaultInjection,
+    node: &ClusterNodeName,
+) -> io::Result<()> {
+    timeout(READY, async {
+        controls
+            .wait_for_application_progress_report_pause(node)
+            .await;
+        controls
+            .wait_for_application_revision_response_pause(node)
+            .await;
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("{node} never held a report and a revision reply")))
+}
+
+async fn wait_for_link_break(
+    controls: &ConfiguredFaultInjection,
+    receiver: &ClusterNodeName,
+) -> io::Result<()> {
+    timeout(READY, async {
+        while !controls.link_broke_under(receiver, LinkBreakRequest::ApplicationProgressReport) {
+            consume_budget().await;
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("no report broke its link to {receiver}")))
+}
+
+async fn barrier_fault_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; NODES.len()],
+    faults: mpsc::Sender<FaultRequest>,
+    controls: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+    fault: BarrierFault,
+) -> io::Result<()> {
+    let leader_host = host_name(&leader)?;
+    let mut followers = NODES.into_iter().filter(|name| *name != leader_host);
+    let follower_host = followers.next().assured("three nodes leave two followers");
+    let peer_host = followers.next().assured("three nodes leave two followers");
+    let follower: ClusterNodeName = follower_host.parse().assured("the follower is named");
+    let peer: ClusterNodeName = peer_host.parse().assured("the peer is named");
+    let mut by_host = BTreeMap::new();
+    for (name, session) in NODES.into_iter().zip(sessions) {
+        by_host.insert(name, session);
+    }
+    let leader_session = *by_host
+        .get(leader_host)
+        .assured("the fixture opened one client session on every host");
+    let follower_session = *by_host
+        .get(follower_host)
+        .assured("the fixture opened one client session on every host");
+    command(leader_session, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    for session in sessions {
+        session.set_domain(Some(domain())).await;
+    }
+    command(leader_session, "CREATE SCHEMA progress_event ( id I64 );").await?;
+    command(leader_session, "START;").await?;
+    trace.record(
+        "observer",
+        format!("leader {leader}, follower {follower}, peer {peer}"),
+    );
+
+    match fault {
+        BarrierFault::LostLinks => {
+            // The follower's view exchange is held by the leader while the peer's progress is
+            // held. Its link to the leader breaks under its own report, which ends the held
+            // exchange with it, and the released peer's reports then complete the barriers
+            // through the exchange sent again once the link returns.
+            controls.pause_application_progress_reports_from(peer.clone());
+            controls.pause_application_revision_responses_from(peer.clone());
+            controls.pause_application_progress_reports_from(follower.clone());
+            let creating = begin_relay_creation(follower_session, "lost_view_events");
+            hold_progress(&controls, &peer).await?;
+            timeout(
+                READY,
+                controls.wait_for_application_progress_report_pause(&follower),
+            )
+            .await
+            .map_err(|_| io::Error::other("the follower never held its report"))?;
+            controls
+                .break_link_under_next(leader.clone(), LinkBreakRequest::ApplicationProgressReport);
+            controls.release_application_progress_reports_from(&follower);
+            wait_for_link_break(&controls, &leader).await?;
+            trace.record(
+                "observer",
+                "the follower's link broke with its view exchange held",
+            );
+            let released = Instant::now();
+            controls.release_application_progress_reports_from(&peer);
+            let took = creation_completes_after(creating, "lost_view_events", released).await?;
+            controls.release_application_revision_responses_from(&peer);
+            trace.record(
+                "observer",
+                format!("the view sent again after the link returned completed it in {took:?}"),
+            );
+
+            // The follower cannot reach the peer, whose record it would follow, but the leader
+            // can: the peer's reports reach the follower through the leader's view.
+            request(&faults, Fault::Sever(follower_host, peer_host)).await?;
+            let started = Instant::now();
+            let creating = begin_relay_creation(follower_session, "cut_off_events");
+            let took = creation_completes_after(creating, "cut_off_events", started).await?;
+            request(&faults, Fault::Mend(follower_host, peer_host)).await?;
+            trace.record(
+                "observer",
+                format!(
+                    "the follower cut off from the peer completed through the leader's view in \
+                     {took:?}"
+                ),
+            );
+
+            // Only the peer's report can tell the barriers its progress. Its link to the leader
+            // breaks under it, and the report owed is sent again once the link returns.
+            controls.pause_application_progress_reports_from(peer.clone());
+            controls.pause_application_revision_responses_from(peer.clone());
+            controls.pause_application_progress_reports_from(follower.clone());
+            let creating = begin_relay_creation(leader_session, "owed_report_events");
+            hold_progress(&controls, &peer).await?;
+            timeout(
+                READY,
+                controls.wait_for_application_progress_report_pause(&follower),
+            )
+            .await
+            .map_err(|_| io::Error::other("the follower never held its report"))?;
+            controls
+                .break_link_under_next(leader.clone(), LinkBreakRequest::ApplicationProgressReport);
+            controls.release_application_progress_reports_from(&peer);
+            wait_for_link_break(&controls, &leader).await?;
+            let released = Instant::now();
+            controls.release_application_progress_reports_from(&follower);
+            let took = creation_completes_after(creating, "owed_report_events", released).await?;
+            controls.release_application_revision_responses_from(&peer);
+            trace.record(
+                "observer",
+                format!("the report owed after its link broke completed it in {took:?}"),
+            );
+        }
+        BarrierFault::LeaderChange => {
+            controls.pause_application_progress_reports_from(peer.clone());
+            controls.pause_application_revision_responses_from(peer.clone());
+            let creating = begin_relay_creation(follower_session, "leader_change_events");
+            hold_progress(&controls, &peer).await?;
+            controls.request_leadership_transfer(leader.clone(), follower.clone());
+            let observer = controls.consensus_observer(&peer);
+            timeout(READY, async {
+                loop {
+                    consume_budget().await;
+                    if let Some(tenure) = observer.current_leader_tenure()
+                        && tenure.leader_id() == &follower
+                    {
+                        return;
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .map_err(|_| io::Error::other("leadership never moved to the follower"))?;
+            trace.record(
+                "observer",
+                format!("leadership moved to {follower} while barriers wait"),
+            );
+            let released = Instant::now();
+            controls.release_application_progress_reports_from(&peer);
+            let took = creation_completes_after(creating, "leader_change_events", released).await?;
+            controls.release_application_revision_responses_from(&peer);
+            trace.record(
+                "observer",
+                format!("the barriers moved to the new leader's view and completed in {took:?}"),
+            );
+        }
+        BarrierFault::Retirement => {
+            request(&faults, Fault::Partition(peer_host)).await?;
+            let creating = begin_relay_creation(follower_session, "retired_peer_events");
+            sleep(BARRIER_BOUND).await;
+            if creating.is_finished() {
+                return Err(io::Error::other(
+                    "the creation completed while the leader still held the peer live",
+                ));
+            }
+            wait_for_node_lost(leader_session, peer_host).await?;
+            let retired = Instant::now();
+            let took = creation_completes_after(creating, "retired_peer_events", retired).await?;
+            trace.record(
+                "observer",
+                format!("the barriers stopped waiting for the retired peer within {took:?}"),
+            );
+            request(&faults, Fault::Repair(peer_host)).await?;
+            wait_for_node_live(leader_session, peer_host).await?;
+            trace.record("observer", "the retired peer returned");
+        }
+    }
     Ok(())
 }
 

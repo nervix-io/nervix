@@ -443,6 +443,7 @@ fn test_session_service(
             client_consumers,
             interconnect,
             entity_drain_peers: Default::default(),
+            completion_exchanges: super::completion::CompletionExchanges::new(),
             domain_clock_attachments: super::domain_clock::DomainClockAttachments::new(
                 application_progress.identity(),
             )
