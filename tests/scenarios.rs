@@ -15902,6 +15902,7 @@ fn link_break_request(request: &str) -> LinkBreakRequest {
             LinkBreakRequest::SubscriptionInterestVisibility
         }
         "domain clock progress" => LinkBreakRequest::DomainClockProgress,
+        "record acknowledgement" => LinkBreakRequest::RecordAcknowledgement,
         "application progress report" => LinkBreakRequest::ApplicationProgressReport,
         other => panic!("no scenario breaks a link under a request named '{other}'"),
     }

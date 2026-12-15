@@ -195,9 +195,15 @@ validate-workflows *workflows:
 test-operator-deployment:
     python3 -m unittest scripts.tests.test_operator_deployment
 
-# Deploy the shipped operator/chart against one immutable server image, then remove the test cluster.
-operator-deployment-check image revision architecture operator_source output:
-    python3 -m scripts.operator_deployment --image {{ quote(image) }} --revision {{ quote(revision) }} --architecture {{ quote(architecture) }} --operator-source {{ quote(operator_source) }} --output {{ quote(output) }}
+# Deploy one operator revision's image, chart and example against one immutable server image, then
+# remove the test cluster.
+operator-deployment-check image revision architecture operator_image operator_source output:
+    python3 -m scripts.operator_deployment check --image {{ quote(image) }} --revision {{ quote(revision) }} --architecture {{ quote(architecture) }} --operator-image {{ quote(operator_image) }} --operator-source {{ quote(operator_source) }} --output {{ quote(output) }}
+
+# Publish one run's server manifest and, for a run on operator main, move al2023-latest and the
+# operator's latest together to the pair both architectures' deployment checks verified.
+operator-pair-publish records build_id timestamp image operator_revision operator_task="" summary="":
+    python3 -m scripts.operator_deployment publish --records {{ quote(records) }} --build-id {{ quote(build_id) }} --timestamp {{ quote(timestamp) }} --image {{ quote(image) }} --operator-revision {{ quote(operator_revision) }} --operator-task {{ quote(operator_task) }} --summary {{ quote(summary) }}
 
 # Keep the deployment controller's ordinary Python counters beside the other tooling reports.
 coverage-operator-deployment:
