@@ -805,11 +805,14 @@ remain the schema the ingestor declares; a payload field cannot replace the auth
   frames, or `SettleEmitterBatchRequest` replies. A client whose caller stops waiting for a read
   SHOULD keep the read and hand its reply to the next read of the same attachment: the server may
   already have assigned an attempt to it, and a reply nobody reads leaves that attempt unsettled
-  until the emitter's ACK timeout.
+  until the emitter's ACK timeout ends the consumer. The timeout runs from the moment the server
+  assigns an attempt, read or not, so a client SHOULD ask for a window its application answers
+  within it.
 - **E-3.** A `Batch` outcome is one Arrow IPC stream with exactly the opened schema and one batch.
   The client MUST check its row count against `members`, and treat the source relay and optional
   32-byte branch fingerprint as metadata, never as extra fields. The fingerprint does not carry
-  raw branch key values. A read may instead return `Ended` when its attachment is gone. Since an
+  raw branch key values. A read may instead return `Ended` when its attachment is gone, including
+  once the emitter ended the consumer for an attempt left unanswered past `ACK TIMEOUT`. Since an
   end does not say whether the endpoint moved or changed, a client retaining the desired consumer
   MUST report the interruption and check a fresh open against its pinned contract.
 - **E-4.** A client MUST settle only the current attempt reference with `Ack`, `Retry`, or
@@ -818,11 +821,12 @@ remain the schema the ingestor declares; a payload field cannot replace the auth
   reference cannot settle a replacement; repeating a confirmed ACK is idempotent only while the
   server retains that bounded result.
 - **E-5.** A retry or timeout can deliver the same stable identity and IPC bytes with a new
-  reference, possibly to a different worker. The client MUST design its application side effects
+  reference, possibly to a different worker; after a timeout, through a new attachment. The client
+  MUST design its application side effects
   for this duplicate window. Under the emitter's `GIVE UP AFTER`, the server offers a delivery no
   more once the limit has passed since its first retry, timeout or lost attempt, and fails its rows
-  on the server without a frame to any client. There is no durable consumer cursor. An owner or session loss ends
-  the attachment. A client retaining a desired consumer MAY reopen it on the current or a new
+  on the server without a frame to any client. There is no durable consumer cursor. An owner or
+  session loss, or an attempt left unanswered past `ACK TIMEOUT`, ends the attachment. A client retaining a desired consumer MAY reopen it on the current or a new
   exchange only after the `START` generation, endpoint contract, fields, window, timeouts, grant
   and batch limits
   match its original open. It MUST surface the interruption before delivering a batch from the new

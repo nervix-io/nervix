@@ -172,7 +172,8 @@ name = "nervix-connector-rabbitmq"
 checks = [
   "application::client_consumers::shuttle_tests::shuttle_a_client_that_stops_reading_ends_the_relay_however_far_its_next_delivery_came",
   "application::client_consumers::shuttle_tests::shuttle_a_relay_asks_for_the_next_delivery_only_once_its_client_took_the_last_one",
-  "application::client_consumers::shuttle_tests::shuttle_a_stream_that_ends_leaves_its_client_every_delivery_it_brought_whole",
+  "application::client_consumers::shuttle_tests::shuttle_a_stream_that_ends_withdraws_the_delivery_its_client_has_not_read",
+  "application::client_consumers::shuttle_tests::shuttle_a_consumer_that_ends_withdraws_the_delivery_waiting_for_its_client",
   "application::client_producers::link::shuttle_tests::shuttle_the_link_opening_precedes_a_heartbeat_racing_receiver_close",
   "application::session::producers::shuttle_tests::shuttle_a_credit_waiting_for_room_racing_its_producers_release_hands_its_pump_one_outcome",
   "application::session::producers::shuttle_tests::shuttle_a_credit_whose_pump_stops_returns_its_memory_whichever_comes_first",
@@ -224,6 +225,7 @@ checks = [
   "runtime::branch_lifecycle_state::shuttle_tests::shuttle_announcements_of_one_branch_keep_the_newest_pending",
   "runtime::client_emitter::shuttle_tests::shuttle_consumer_loss_and_ack_race_release_one_retained_delivery",
   "runtime::client_emitter::shuttle_tests::shuttle_publish_cancellation_and_ack_race_release_one_reservation",
+  "runtime::client_emitter::shuttle_tests::shuttle_a_consumer_ended_at_its_ack_timeout_hands_its_reader_nothing_after_the_end",
   "runtime::client_ingestor::shuttle_tests::shuttle_a_batch_racing_a_quiesce_is_either_counted_by_its_drain_or_refused_undispatched",
   "runtime::client_ingestor::shuttle_tests::shuttle_a_batch_racing_the_stop_is_either_counted_by_its_drain_or_refused_undispatched",
   "runtime::client_ingestor::shuttle_tests::shuttle_a_closing_producer_answers_every_admitted_batch_once_before_its_release",

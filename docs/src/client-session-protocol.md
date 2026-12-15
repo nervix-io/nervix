@@ -2129,7 +2129,10 @@ do not.
 ordinary in-flight request places but does not hold the ordered lane or receive loop. Its reply
 is a `ReadEmitterBatchOutcome`: `Batch` carries one canonical Arrow IPC stream, a stable delivery
 identity, a fresh attempt reference, source relay, opaque branch fingerprint, member count and
-execution-time snapshot; `Ended` says the attachment is gone. It does not distinguish relocation
+execution-time snapshot; `Ended` says the attachment is gone: its emitter endpoint ended, or the
+emitter ended the consumer because it left an attempt unanswered past `ACK TIMEOUT`. Once that end
+has reached the node serving the session, no read returns a batch the consumer held. It does not
+distinguish relocation
 from removal or a changed contract. A client retaining the desired consumer reports the
 interruption, then checks a fresh open on the current exchange against its pinned generation and
 contract. A large reply uses the normal bounded transfer parts. Reading the reply never
@@ -2143,11 +2146,14 @@ writes: the declared schema, every delivered row in order, and every value and n
 `Reject` with a bounded non-sensitive reason. It runs beside the ordered lane and answers with
 `Confirmed`, `StaleReference`, `WrongConsumer`, `InvalidReason`, or `ConsumerEnded`. An ACK waits
 for that confirmation. ACK is idempotent while its bounded result remains; a reference revoked by
-retry, timeout, detach, or reassignment cannot settle a newer attempt. The emitter's physical
+retry, timeout, detach, or reassignment cannot settle a newer attempt, and once its consumer ended
+a settlement answers `ConsumerEnded`. The emitter's physical
 backoff controls retry. `CloseEmitterRequest` detaches and answers `Closed` or `NotOpen`.
 
-A read the server answers with a batch assigns that attempt to its consumer, so a reply nobody
-waits for would strand the attempt until its ACK timeout. A caller of the Rust client that stops
+The emitter assigns an attempt to a consumer when it hands the attempt out, up to the consumer's
+window and before any read asks for it, and the attempt's `ACK TIMEOUT` runs from then. A read the
+server answers with a batch hands that attempt to the client, so a reply nobody waits for would
+strand the attempt until its `ACK TIMEOUT` ends the consumer. A caller of the Rust client that stops
 waiting for a read therefore leaves the read with its consumer, and the next read of the same
 attachment receives its reply instead of sending a read of its own; a read of an attachment that
 has since ended is dropped with it. Closing a consumer, like closing a producer, sends the close
