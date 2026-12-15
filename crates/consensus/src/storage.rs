@@ -117,7 +117,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "d0d12e9defa86e00", "_", $role)
+        concat!("raft_", "e98ac734c6df227d", "_", $role)
     };
 }
 
@@ -293,7 +293,7 @@ fn keyspace_options() -> KeyspaceCreateOptions {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[repr(u8)]
 enum StateEncoding {
-    ClusterState = 88,
+    ClusterState = 89,
 }
 
 #[derive(Debug)]
@@ -856,6 +856,7 @@ pub(super) struct StoreState {
     pub(super) applied_tx: watch::Sender<u64>,
     pub(super) schedule_tx: watch::Sender<u64>,
     pub(super) domain_tx: watch::Sender<u64>,
+    pub(super) domain_mutation_tx: watch::Sender<u64>,
     pub(super) resource_tx: watch::Sender<u64>,
     pub(super) transaction_tx: watch::Sender<u64>,
     pub(super) placement_tx: watch::Sender<u64>,
@@ -1138,7 +1139,13 @@ impl StoreInner {
             None => 0,
         };
         // Swap one coherent revision; destruction and notifications run after releasing the lock.
-        let preceding = std::mem::replace(&mut *self.state_machine.write(), state);
+        let (preceding, mutations_changed) = {
+            let mut current = self.state_machine.write();
+            let mutations_changed = !current
+                .domain_mutations
+                .shares_entries(&state.domain_mutations);
+            (std::mem::replace(&mut *current, state), mutations_changed)
+        };
         drop(preceding);
         self.applied_tx.send_replace(revision);
         if changes.schedule_changed {
@@ -1146,6 +1153,9 @@ impl StoreInner {
         }
         if changes.domains_changed {
             self.domain_tx.send_replace(revision);
+        }
+        if mutations_changed {
+            self.domain_mutation_tx.send_replace(revision);
         }
         if changes.resources_changed {
             self.resource_tx.send_replace(revision);
@@ -1700,6 +1710,7 @@ impl FjallStore {
                                 applied_tx: watch::channel(0).0,
                                 schedule_tx: watch::channel(0).0,
                                 domain_tx: watch::channel(0).0,
+                                domain_mutation_tx: watch::channel(0).0,
                                 resource_tx: watch::channel(0).0,
                                 transaction_tx: watch::channel(0).0,
                                 placement_tx: watch::channel(0).0,
@@ -1869,7 +1880,7 @@ impl FjallStore {
         self.inner.open_sealed_snapshot(manifest)
     }
 
-    fn log_reader(&self) -> FjallLogReader {
+    pub(super) fn log_reader(&self) -> FjallLogReader {
         FjallLogReader {
             inner: self.inner.clone(),
         }

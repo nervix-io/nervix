@@ -122,6 +122,7 @@ tests = [
 [[invocation]]
 name = "whole-nodes"
 tests = [
+  "whole_nodes_end_a_pending_backup_section_when_its_owner_leaves",
   "whole_nodes_end_drain_questions_through_membership_leadership_or_the_ceiling",
   "whole_nodes_forward_consumers_both_ways_between_two_full_nodes",
   "whole_nodes_hold_domain_drain_questions_across_partitions_restarts_and_departures",

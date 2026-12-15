@@ -223,6 +223,15 @@ impl SessionServiceImpl {
                             "capture coordinator is not the current leader",
                         )));
                     }
+                    #[cfg(feature = "testing")]
+                    service
+                        .inner
+                        .runtime
+                        .pause_backup_cut_if_armed(
+                            &request.domain,
+                            crate::fault_injection::BackupCutBoundary::SectionOpening,
+                        )
+                        .await;
                     let artifact = service
                         .take_captured_backup_section(&peer, &request)
                         .ok_or_else(|| {

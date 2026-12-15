@@ -2356,8 +2356,9 @@ scalar identity groups and Arrow column groups. Their bounded sections are stage
 assignment-qualified capture and fetched through the same authenticated stream; the capture never
 transfers an entire container as one bulk response allocation. The leader verifies each length and
 digest before assembly.
-An opening refused solely for request capacity is retried within one 30-second opening deadline;
-other failures end the fetch. The captured stage remains unconsumed on an admission refusal.
+A backup section opening waits for stream capacity on the coordinator and owner for as long as
+the owner is live. The owner keeps the staged section available until the request is admitted.
+Membership departure ends a pending opening.
 Completed backup and materialized-state response streams release their request admission and
 connection-stream permits before local file verification or Arrow decoding.
 Materialized metadata and Arrow decoders refuse additional bulk scratch without queueing while

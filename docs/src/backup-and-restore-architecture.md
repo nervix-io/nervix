@@ -203,11 +203,13 @@ after the freeze ends. The leader's backup coordinator runs it in this order:
 1. **Budget.** The cut's deadline is the statement's `TIMEOUT`, or the 60-second domain drain
    timeout when none is given, counted from before the lease wait.
 2. **Tenure and lease.** The coordinator records its leader tenure, then acquires the domain's
-   mutation lease for the execution, retrying every 50 milliseconds until the deadline; a
-   committing transaction is waited for, not failed. The same execution rejoins a lease it already
-   holds. It then takes the domain's leader-local alteration guard, which keeps the leader's own
-   reconciliation from resuming the paused domain, and failover and automatic placement from
-   moving its work, while the cut is held.
+   mutation lease for the execution. While another command holds it, the coordinator waits for
+   the committed change that lets it try and writes no requests into the log. The same execution
+   rejoins a lease it already holds. If the coordinator's leader lease lapses, it waits for proof
+   that it can write again in that tenure. On a running domain it then takes the node-local
+   alteration guard, which keeps reconciliation from resuming the paused domain and placement
+   from moving its work. If another operation has the guard, releasing it wakes the waiter. Both
+   waits use the cut's deadline and report the phase where it expired.
 3. **Reach.** From the domain's committed schedule, which the lease now holds still, the
    coordinator takes every node the schedule assigns the domain's work to, and the scheduled
    primary of every placement whose state the archive captures. When the cluster does not report
@@ -1406,10 +1408,10 @@ four selections; pointer publication, native tensors, async admission and transp
 outside its detector. The [stateful inference qualification](https://app.clickup.com/t/86bcyakvx)
 owns chaos qualification.
 
-Backup retry cadence and restore conversion's staging wait/retry are node capabilities, with
-50ms backup retries and a 30s conversion staging wait with 50ms retries by default. Each conversion
-keeps its first staging refusal's time and captured policy; a retry releases the failed attempt's
-charges and does not renew that wait. Capture and restored-state staging expire after the full
+Restore conversion's staging wait and retry cadence are node capabilities, with a 30s staging wait
+and 50ms retries by default. Each conversion keeps its first staging refusal's time and captured
+policy. A retry releases the failed attempt's charges without renewing that wait. Capture and
+restored-state staging expire after the full
 command retry validity, `COMMAND_RETRY_VALIDITY`, fifteen minutes by default, or earlier once their
 coordinator's run ends. Their maintenance sweep uses the local restore-staging cadence. An owner's
 wait for the capture revision and a node's wait for a restore authority's generation have no bound
