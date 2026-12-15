@@ -444,7 +444,7 @@ pub(in crate::application) mod test_archives {
 
 #[cfg(test)]
 mod tests {
-    use meticulous::{OptionExt as _, ResultExt as _};
+    use meticulous::ResultExt as _;
     use nervix_client_wire::{BackupDownloadMessage, SessionLimits};
     use nervix_primitives::{
         sync::StdArc,

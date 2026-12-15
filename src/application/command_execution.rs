@@ -655,18 +655,26 @@ impl SessionServiceImpl {
             return Some(command_failure(&result));
         }
         match self
-            .finish_persistent_command(execution.reference.clone(), owner, request_digest, &result)
+            .record_command_outcome(execution.reference.clone(), owner, request_digest, &result)
             .await
         {
             Ok(_) => None,
-            Err(error) => {
-                if !command_awaits_recovery(&error) {
+            Err(unfinished) => {
+                if unfinished.failure.is_fatal() {
+                    error!(
+                        reference = %execution.reference,
+                        error = %unfinished.result.message,
+                        "failed to record resumed command execution; not retried until a later \
+                         tenure or a restart"
+                    );
+                }
+                if !command_awaits_recovery(&unfinished.result) {
                     self.broadcast_error(format!(
                         "failed to record resumed command execution '{}': {}",
-                        execution.reference, error.message
+                        execution.reference, unfinished.result.message
                     ));
                 }
-                Some(command_failure(&error))
+                Some(unfinished.failure)
             }
         }
     }
@@ -1252,8 +1260,26 @@ impl SessionServiceImpl {
         request_digest: [u8; 32],
         result: &CommandResult,
     ) -> Result<CommandResult, Box<CommandResult>> {
+        self.record_command_outcome(reference, owner, request_digest, result)
+            .await
+            .map_err(|unfinished| unfinished.result)
+    }
+
+    /// Records `result` as the outcome of `reference`. A failure keeps what can clear it, read
+    /// from the typed consensus failure where there is one, since the session's result renders
+    /// every consensus failure but a lost leadership as one refusal.
+    pub(in crate::application) async fn record_command_outcome(
+        &self,
+        reference: CommandExecutionReference,
+        owner: UserName,
+        request_digest: [u8; 32],
+        result: &CommandResult,
+    ) -> Result<CommandResult, UnfinishedCommand> {
         let holder = self.inner.cluster.local_node_identity().await;
-        let durable_result = durable_command_result(result, &holder)?;
+        let durable_result = match durable_command_result(result, &holder) {
+            Ok(durable_result) => durable_result,
+            Err(unfinished) => return Err(UnfinishedCommand::of_result(unfinished)),
+        };
         #[cfg(feature = "testing")]
         self.inner
             .runtime
@@ -1273,19 +1299,23 @@ impl SessionServiceImpl {
         {
             Ok(execution) => execution,
             Err(error) => {
+                let failure = StepFailure::of_report(&error);
                 if let ConsensusError::LeadershipLost { observed } = error.current_context() {
                     // The effects applied, but recording their outcome may not have reached the
                     // log before leadership moved, or the leader could not confirm its lease. The
                     // node that leads next finishes the command.
                     let redirect = self.redirect_to_leader(observed.clone()).await;
-                    return Err(Box::new(outcome_unknown(
-                        OutcomeUnknownCause::LeadershipLost,
-                        format!(
-                            "{} while command execution reference '{reference}' was being \
-                             finalized; retry it with the same reference to learn its outcome",
-                            redirect.leadership_change()
-                        ),
-                    )));
+                    return Err(UnfinishedCommand {
+                        result: Box::new(outcome_unknown(
+                            OutcomeUnknownCause::LeadershipLost,
+                            format!(
+                                "{} while command execution reference '{reference}' was being \
+                                 finalized; retry it with the same reference to learn its outcome",
+                                redirect.leadership_change()
+                            ),
+                        )),
+                        failure,
+                    });
                 }
                 // The cluster refused to record this run's outcome, so the archive the run
                 // assembled is never offered: the outcome recorded under the reference, now or
@@ -1298,7 +1328,10 @@ impl SessionServiceImpl {
                 let result = self
                     .consensus_error_response(error.current_context(), message)
                     .await;
-                return Err(Box::new(result));
+                return Err(UnfinishedCommand {
+                    result: Box::new(result),
+                    failure,
+                });
             }
         };
         // A restore's archive is read only while its restore applies, so it is released once the
@@ -1306,6 +1339,7 @@ impl SessionServiceImpl {
         self.inner.restore_archives.release(&reference);
         self.result_from_finished_execution(&reference, execution)
             .await
+            .map_err(UnfinishedCommand::of_result)
     }
 
     pub(in crate::application) async fn result_from_finished_execution(
@@ -1515,6 +1549,21 @@ fn outcome_unknown(cause: OutcomeUnknownCause, message: String) -> CommandResult
     CommandResult {
         diagnostics: vec![CommandDiagnostic::unlocated(message.clone())],
         ..CommandResult::new(CommandDisposition::OutcomeUnknown(cause), message)
+    }
+}
+
+/// A command outcome that was not recorded: the result a session sees, and what can clear the
+/// failure.
+pub(in crate::application) struct UnfinishedCommand {
+    pub(in crate::application) result: Box<CommandResult>,
+    pub(in crate::application) failure: StepFailure,
+}
+
+impl UnfinishedCommand {
+    /// An outcome left unrecorded by the command's own result rather than by a failed write.
+    fn of_result(result: Box<CommandResult>) -> Self {
+        let failure = command_failure(&result);
+        Self { result, failure }
     }
 }
 

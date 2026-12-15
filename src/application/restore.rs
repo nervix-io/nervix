@@ -54,7 +54,7 @@ use nervix_models::{
     RestoreStepReport, RestoredDomain, RestoredUsers, SchemaFingerprint, Timestamp, Unit, UserName,
 };
 use nervix_primitives::sync::Arc;
-use tracing::info;
+use tracing::{error, info};
 
 pub(in crate::application) use self::{
     archives::{RestoreArchives, RestoreStreamPart, StagingRefusal},
@@ -493,22 +493,24 @@ impl SessionServiceImpl {
             .request_digest()
             .verified("the reconciliation index contains only applying executions");
         match self
-            .finish_persistent_command(execution.reference.clone(), owner, digest, &result)
+            .record_command_outcome(execution.reference.clone(), owner, digest, &result)
             .await
         {
             Ok(_) => None,
-            Err(error) => {
+            Err(unfinished) => {
+                if unfinished.failure.is_fatal() {
+                    error!(
+                        reference = %execution.reference,
+                        error = %unfinished.result.message,
+                        "failed to record the end of a restore whose archive no retry can send; \
+                         not retried until a later tenure or a restart"
+                    );
+                }
                 self.broadcast_error(format!(
                     "failed to record the end of restore '{}': {}",
-                    execution.reference, error.message
+                    execution.reference, unfinished.result.message
                 ));
-                Some(match error.disposition {
-                    CommandDisposition::NotLeader(_)
-                    | CommandDisposition::OutcomeUnknown(OutcomeUnknownCause::LeadershipLost) => {
-                        StepFailure::Leadership
-                    }
-                    _ => StepFailure::Inputs,
-                })
+                Some(unfinished.failure)
             }
         }
     }

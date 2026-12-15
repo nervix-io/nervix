@@ -103,3 +103,7 @@ impl StepFailure {
         matches!(self, Self::Fatal(_))
     }
 }
+
+#[cfg(test)]
+#[path = "failure_tests.rs"]
+mod tests;
