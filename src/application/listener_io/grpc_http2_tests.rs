@@ -18,6 +18,7 @@ use std::{
 use futures_util::{StreamExt as _, stream};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::{
+    sync::{Arc, Notify},
     task::{AbortOnDropHandle, spawn},
     time::timeout,
 };
@@ -76,17 +77,20 @@ const REQUEST_HEAD: &[u8] = b"\x83\x86\x01\x09node.test\x04\x1a/nervix.test.List
 const CLIENT_PING: [u8; 8] = *b"scripted";
 
 /// How the test service answers a call.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Answer {
     /// Never, holding the request and leaving its body unread.
     Never,
     /// At once, with an empty response, dropping the request without reading its body, so the
     /// listener resets a call whose client is still sending.
     AtOnce,
+    /// Never, dropping the request at once, so the call stays open with nothing reading its body.
+    /// `dropped` is notified once the body is gone.
+    StopsReading { dropped: Arc<Notify> },
 }
 
 /// The one service the test server serves.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct TestService(Answer);
 
 impl NamedService for TestService {
@@ -106,7 +110,7 @@ impl Service<http::Request<Body>> for TestService {
     }
 
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
-        match self.0 {
+        match &self.0 {
             Answer::Never => Box::pin(async move {
                 // The request, its body unread, lives as long as the call.
                 let _request = request;
@@ -115,6 +119,11 @@ impl Service<http::Request<Body>> for TestService {
             Answer::AtOnce => {
                 drop(request);
                 Box::pin(ready(Ok(http::Response::new(Body::empty()))))
+            }
+            Answer::StopsReading { dropped } => {
+                drop(request);
+                dropped.notify_one();
+                Box::pin(pending())
             }
         }
     }
@@ -256,14 +265,29 @@ impl ScriptedClient {
     /// How many DATA frames of `frame` the listener takes on the call on `stream` before it ends
     /// the connection, each sent once the listener has acknowledged everything before it.
     async fn frames_taken(&mut self, stream: u32, frame: &[u8], most: usize) -> usize {
-        for taken in 0..=most {
+        let sent = most
+            .checked_add(1)
+            .assured("a test sends far fewer frames than a usize counts");
+        let taken = self.frames_served(stream, frame, sent).await;
+        assert!(
+            taken < sent,
+            "the listener took more than {most} DATA frames without ending the connection"
+        );
+        taken
+    }
+
+    /// How many of `count` DATA frames of `frame` on the call on `stream` the listener takes before
+    /// it ends the connection, each sent once it has acknowledged everything before it: all
+    /// `count` when it keeps serving the connection.
+    async fn frames_served(&mut self, stream: u32, frame: &[u8], count: usize) -> usize {
+        for served in 0..count {
             nervix_primitives::task::consume_budget().await;
             self.write_frame(DATA, 0, stream, frame).await;
             if !self.still_served().await {
-                return taken;
+                return served;
             }
         }
-        panic!("the listener took more than {most} DATA frames without ending the connection")
+        count
     }
 
     /// The streams the listener resets as closed, in order, up to and including `last`.
@@ -392,6 +416,57 @@ async fn small_unread_data_frames_end_a_connection_beyond_the_declared_share_of_
         frames_an_unread_call_takes(narrow(100, 131_070), b"x").await,
         51
     );
+}
+
+/// One-byte DATA frames a client sends on a call whose frames the listener discards: forty times
+/// as many as `discarding_listener`'s budget takes when each frame is held unread.
+const DISCARDED_FRAMES: usize = 1_000;
+
+/// A listener whose budget for small DATA frames is a tenth of a 65,535-byte connection window,
+/// 6,553 bytes, which 25 one-byte frames held unread fit and a 26th exceeds. It remembers a call it
+/// reset for longer than any test runs, so a frame for that call is discarded rather than answered.
+fn discarding_listener() -> ListenerOverrides {
+    ListenerOverrides {
+        grpc_connection_window_bytes: Some(ByteUnit::Byte(65_535)),
+        grpc_data_frame_budget_permille: Some(100),
+        grpc_reset_stream_duration: Some(Duration::from_secs(60 * 60)),
+        ..ListenerOverrides::default()
+    }
+}
+
+/// The listener discards DATA frames that arrive for a call it reset, and they cost nothing of the
+/// small DATA frame budget, which bounds only the frames it holds: however many arrive, the
+/// connection stays open.
+#[nervix_primitives::test]
+async fn small_data_frames_for_a_reset_call_never_end_the_connection() {
+    let (mut client, server) = client_of(discarding_listener(), Answer::AtOnce).await;
+    let stream = client.reset_call().await;
+    assert_eq!(
+        client.frames_served(stream, b"x", DISCARDED_FRAMES).await,
+        DISCARDED_FRAMES,
+        "the listener ended the connection over frames it discarded"
+    );
+    drop(server);
+}
+
+/// The listener discards DATA frames for a call whose service stopped reading its body, and they
+/// cost nothing of the small DATA frame budget: however many arrive, the connection stays open.
+#[nervix_primitives::test]
+async fn small_data_frames_for_a_call_nothing_reads_never_end_the_connection() {
+    let dropped = Arc::new(Notify::new());
+    let answer = Answer::StopsReading {
+        dropped: Arc::clone(&dropped),
+    };
+    let (mut client, server) = client_of(discarding_listener(), answer).await;
+    let stream = client.open_call().await;
+    // Frames that arrive before the service drops the body are held, and count, until it does.
+    dropped.notified().await;
+    assert_eq!(
+        client.frames_served(stream, b"x", DISCARDED_FRAMES).await,
+        DISCARDED_FRAMES,
+        "the listener ended the connection over frames it discarded"
+    );
+    drop(server);
 }
 
 /// A client may send each call one empty DATA frame that ends nothing when it opens and again
