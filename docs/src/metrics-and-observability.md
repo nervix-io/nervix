@@ -543,14 +543,21 @@ Control-plane configuration:
 
 - `nervix_control_plane_cadence_seconds{operation="..."}` is a gauge of the scraped node's
   configured reconcile cadence or failure retry delay. Its fixed `operation` values are
-  `membership`, `scheduling`, `health`, `leadership_sync_retry`,
-  `runtime_state_retry`, `transaction_sweep` and `restore_staging`. The default values are
-  respectively 1, 1, 1, 0.25, 0.5, 0.25 and 1 seconds. Resource replication follows committed
-  changes rather than a cadence; its separate failure retry setting does not schedule idle passes.
+  `membership`, `scheduling`, `health`, `leadership_sync_retry`, `runtime_state_retry` and
+  `restore_staging_memory_retry`. The default values are respectively 1, 1, 1, 0.25, 0.5 and 1
+  seconds. Resource replication, the leader's maintenance, archive retention and restore staging
+  maintenance follow committed changes and due instants rather than a cadence. Their failure retry
+  delays, resource replication's separate setting included, schedule no idle pass: each is armed
+  only while a retry is owed.
   These immutable local capabilities
   change on restart; they do not describe the duration of a pass or its observed frequency. A post-work delay starts after the
   pass completes. [Node Settings](node-settings.md#control-plane-and-session-capabilities)
   lists the options and the matching incarnation claim in `DESCRIBE CLUSTER`.
+- `nervix_control_plane_maintenance_passes_total{loop="..."}` counts the passes each of the scraped
+  node's control-plane maintenance loops ran since it started. Its fixed `loop` values are `leader`
+  (leadership, registry synchronization, resumption, recovery and expiry), `archive_retention` and
+  `restore_staging`. A loop runs a pass only when an event changed what it would do or something it
+  keeps became due, so on an idle node none of the three counts rises.
 
 Consensus retention:
 
@@ -581,15 +588,19 @@ arriving late while bulk work runs shows up as reactor delay and as request seco
 
 ## Restore Staging Metrics
 
-Every node publishes its restore checkpoint maintenance after each sweep that completes:
+Every node publishes its restore checkpoint maintenance as it runs. After each sweep that completes,
 `nervix_restore_staging_bytes`, `nervix_restore_staging_keys` and
-`nervix_restore_staging_limit_bytes` are gauges of the unpublished restored checkpoint key and
-value bytes, their key count and the allowance the node configured or derived from its database
-volume; `nervix_restore_staging_reclaimed_bytes_total` and `nervix_restore_staging_sweeps_total`
-count the bytes completed sweeps removed, together with the chunk sets a newer checkpoint replaced since the previous sweep, and the sweeps themselves; and `nervix_restore_keyspaces_disk_bytes` is the disk allocation of the shared
-checkpoint keyspaces. They read zero until the node's first sweep completes. Backups have no metric
-family of their own: their transfers appear in the interconnection series and their conversions in
-the `bulk` and `restore_metadata` memory classes. [Backup And
+`nervix_restore_staging_limit_bytes` are gauges of the unpublished restored checkpoint key and value
+bytes, their key count and the allowance the node configured or derived from its database volume,
+`nervix_restore_keyspaces_disk_bytes` is the disk allocation of the shared checkpoint keyspaces, and
+`nervix_restore_staging_sweeps_total` counts those sweeps; these read zero until the node's first
+sweep completes. `nervix_restore_staging_reclaimed_bytes_total` counts every byte the maintenance
+reclaimed: what completed sweeps removed, the released chunk sets it reclaimed outside a sweep, and
+the chunk sets a newer checkpoint replaced, which its header switch removed. Archive retention
+publishes `nervix_restore_archive_bytes`, the staged bytes of the restore archives this node retains
+for a restore to read or resume, at its last pass. Backups have no metric family of their own: their
+transfers appear in the interconnection series and their conversions in the `bulk` and
+`restore_metadata` memory classes. [Backup And
 Restore](backup-and-restore.md#restore-checkpoint-storage-quota-and-metrics) defines each series.
 
 <a id="connector-interactions"></a>

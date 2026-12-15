@@ -945,8 +945,10 @@ The leader serializes the requests that carry one reference, then consults its r
 
 - **No record.** The request is admitted as new, subject to the checks above.
 - **Applying.** The request joins the admitted execution and waits for it. After a leader change,
-  the new leader resumes every applying record on its own in its next reconciliation pass, which
-  runs every 250 milliseconds, so the work completes whether or not anyone repeats it.
+  the new leader resumes every applying record on its own as soon as it is elected, after any
+  attempt that still owns the reference has ended, so the work completes whether or not anyone
+  repeats it. A restore resumes only on a leader that holds its archive, as [Backup And
+  Restore](backup-and-restore.md#retries-disconnects-and-leader-changes) describes.
 - **Finished.** The request returns the retained outcome once that outcome is authoritative on each
   node in the leader's current completion participant set. The leader can retire an unreachable
   node from that set; the node must catch up before its local reads reflect the completed effect.

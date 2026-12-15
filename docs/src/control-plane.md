@@ -65,16 +65,15 @@ This is the part of Nervix where Raft-backed consistency matters. It keeps clust
 
 ## Durability And Recovery
 
-Reconciliation cadences and local concurrency are node capabilities. Membership, scheduling,
-application-health probing, transaction/archive maintenance and restore staging each use the
-immutable settings of their node incarnation. Resource replication wakes when a version or replica
-status commits, node availability changes, leadership changes, or an in-flight upload installation
-ends while the leader waits to recover it. Only a failed copy with no recovery notification uses
-the node's resource replication retry interval. Transaction recovery
-retains its rotating cursor while bounding concurrent recoveries; lowering its concurrency does not
-favor the first transaction identities. Resource replication keeps its independent concurrency
-bound. [Node Settings](node-settings.md#control-plane-and-session-capabilities) owns the
-declarations, defaults and inspection of these capabilities.
+Reconciliation cadences, retry delays and local concurrency are node capabilities. Membership,
+scheduling and application-health probing each use the immutable settings of their node
+incarnation. Resource replication wakes when a version or replica status commits, node availability
+changes, leadership changes, or an in-flight upload installation ends while the leader waits to
+recover it. Only a failed copy with no recovery notification uses the node's resource replication
+retry interval. Resource replication keeps its independent concurrency bound. The leader's
+maintenance has no cadence, as [The Leader's Maintenance](#the-leaders-maintenance) describes.
+[Node Settings](node-settings.md#control-plane-and-session-capabilities) owns the declarations,
+defaults and inspection of these capabilities.
 
 Coordination guarantees use the committed parameter record: forced-recovery budgets, handoff
 reconciliation polling, domain-drain polling and readiness propagation. An operation captures its
@@ -115,6 +114,62 @@ revision value is reserved to mean that a node has applied nothing yet, so every
 can publish, including the largest one, still suppresses the stale revisions that follow it. A
 revision whose application fails is not recorded as applied, so the node applies that revision again
 instead of treating the failed attempt as its current state.
+
+### The Leader's Maintenance
+
+Every node runs the leader's maintenance, which never polls: it sleeps until an input changes what
+it would do, or until the exact instant something it read becomes due. A node notices its own
+leadership changing from the Raft topology watch, which reports each election. It then clears the
+transaction bindings it holds, because only the leader routes transaction commands and only for its
+own tenure, and synchronizes its registry with the committed schedule. A synchronization that fails
+is tried again after `--control-plane-leadership-sync-retry`, armed only while that retry is owed,
+or as soon as a new schedule commits.
+
+On the leader, the maintenance also wakes when a transaction change commits, a command execution
+changes, the committed cluster parameters change, a restore archive arrives on this node, this
+node's application progress changes, or a resumption or recovery it started ends. Without such an
+input it wakes only at the earliest instant something it read becomes due:
+
+- the inactivity deadline of an open transaction, `TRANSACTION_IDLE_TIMEOUT` after its last
+  activity;
+- the instant a transaction tombstone ages out, `TRANSACTION_TOMBSTONE_RETENTION` after the
+  transaction finished;
+- the instant the oldest entry of the command history ages out: a finished command's retained
+  result `COMMAND_RETRY_VALIDITY` after the command finished, and a command's tombstone
+  `COMMAND_RETRY_VALIDITY` after its reference was issued;
+- the end of the retry validity of an applying restore whose archive this node does not hold.
+
+An idle transaction therefore expires at its deadline. A pass reads only the work that is due,
+through the indexes consensus keeps of open transactions by inactivity deadline, committing
+transactions and finished transactions by the instant each finished, so it never reads every
+retained tombstone.
+
+A new leader resumes every command a previous leader left applying, and recovers every `COMMITTING`
+transaction, as soon as it is elected. A resumption first waits for any attempt that still owns the
+command's execution reference, and never skips the execution. The attempt that admits a commit
+holds the transaction's executor from before the transaction is committing until its execution
+ends, so the recovery that the committing transaction wakes never runs a commit in place of the
+attempt that admitted it. A recovery first waits for any commit attempt still running the
+transaction, holding no permit, and only a transaction that is still committing then waits for one
+of the `--control-plane-transaction-recovery-concurrency` permits in the order the recoveries asked
+for them, so a lower concurrency delays recoveries and skips none, and a session's own commit holds
+back no other recovery. A restore whose archive this node does not hold waits for its client to
+send the archive again, as [Restoring A Backup](#restoring-a-backup) describes.
+
+A failed step waits for what can clear it. A leader without a confirmed write lease, such as one cut
+off from the majority, attempts no maintenance write and logs nothing on a timer: it waits until
+consensus confirms its lease again or another node leads. A retained log without room for a write
+holds the maintenance's writes until a purge or truncation makes room. A recovery whose domain drain
+spent its `DOMAIN_DRAIN_TIMEOUT` starts again at once. Any other failed step runs again when one of
+the inputs above changes. An expiry, a tombstone removal, a history reclamation, a commit recovery
+or a resumed command that fails in one of two ways is reported once, as an error, and never retried
+by the tenure that saw it: a failure that only a defect in Nervix can cause, such as recorded commit
+progress that contradicts its plan, a commit or maintenance task that panicked, or consensus
+answering a write with a response of the wrong kind; and a failure of consensus storage. Its work
+stays where it stopped until a later leader tenure or a restart takes it up. A resumed command keeps
+the consensus failure beneath the outcome its client would see: when consensus refuses the record of
+its outcome, or the recovery of an orphaned domain pause it needs, the command waits for log room or
+is reported and parked as above, while its client still sees it applying.
 
 ## Replicated Plexus Transactions
 
@@ -355,7 +410,8 @@ moves that operation, its own contribution, and its step to the front. `FORMAT J
 same inspection as one JSON document holding the status, the selected operation or `null`, and the
 whole report. Every format carries the same typed envelope in the command result.
 
-A new leader automatically resumes every `COMMITTING` transaction from its recorded applying step.
+A new leader automatically resumes every `COMMITTING` transaction from its recorded applying step
+as soon as it is elected, as [The Leader's Maintenance](#the-leaders-maintenance) describes.
 Completed effects are not repeated, and a failed remaining step records its statement number and
 error while preserving the applied prefix. A model step whose earlier coordinator paused the domain
 and stopped before publishing it runs again under the pause it finds: the step adopts that pause as
@@ -391,11 +447,12 @@ removal the id is unknown. The configured retention is a minimum age from the te
 A finished transaction remains retained while an applying command request targets its identity,
 or while its mutation owner names an applying ordinary command. The latter includes every internal
 planning refresh attempt of that command. Its commit plan and report records remain with it.
-Once all such executions finish, an already aged transaction is eligible for the next cleanup;
-finishing the command does not start another retention window. Cleanup checks these references in
-the same replicated state that applies removal, so leadership changes and recovery cannot remove
-the outcome an applying execution still needs. The leader proposes cleanup only when at least one
-transaction is eligible for removal.
+Once all such executions finish, an already aged transaction is eligible for cleanup, which the
+leader runs as soon as the last of them finishes; finishing the command does not start another
+retention window. Cleanup checks these references in the same replicated state that applies
+removal, so leadership changes and recovery cannot remove the outcome an applying execution still
+needs. The leader proposes cleanup only when at least one transaction is eligible for removal, and
+otherwise waits for the instant the next tombstone ages out.
 `SHOW TRANSACTIONS;`
 can be served by any node from locally applied replicated state and lists the id, owner, domain,
 state, pending count, progress, age, and idle time for live transactions and retained tombstones.
@@ -403,10 +460,11 @@ It also runs on its own beside an attached transaction without entering its queu
 session binding.
 
 An `OPEN` transaction expires once it has been inactive for its idle timeout, whether or not a
-session is bound to it. Attaching it, appending to it, and a commit's admission or failure renew
-that deadline; an open connection, a session binding, and reads of the transaction do not. The
-deadline is a durable UTC instant, so time the cluster spends stopped counts toward it. A
-`COMMITTING` transaction never expires. Defaults and server settings are:
+session is bound to it; the leader expires it at that deadline. Attaching it, appending to it, and a
+commit's admission or failure renew that deadline; an open connection, a session binding, and reads
+of the transaction do not. The deadline is a durable UTC instant, so time the cluster spends
+stopped counts toward it. A `COMMITTING` transaction never expires. Defaults and server settings
+are:
 
 | Setting | Environment variable | Default |
 | --- | --- | --- |
@@ -824,8 +882,10 @@ never applies a step's effect twice, whether or not an earlier leader's last pro
 Only the node a client streamed the archive to holds it. Reconciliation therefore leaves an
 applying restore alone on a leader without its archive, and the restore resumes from its first
 step not recorded when a retry streams the archive to that leader. Once the retry validity of the
-execution reference ends without one, the leader finishes the restore as failed, and the steps it
-recorded stay applied.
+execution reference ends without one, the leader finishes the restore as failed at that instant,
+and the steps it recorded stay applied. Every node that holds a copy of a restore's archive releases
+it as soon as the restore no longer applies, on whichever leader it ended, and an attempt still
+reading the archive keeps its file until that read ends.
 
 ## Planned Ownership Handoffs And Failover
 

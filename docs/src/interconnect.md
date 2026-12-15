@@ -2335,8 +2335,8 @@ not it completed, the coordinator asks each owner whose inventory it read to rel
 coordination still has staged there with `backup_release_captured_sections`, a Management-class
 request that waits for the owner for as long as the owner lives. A stage that request does not
 reach, such as one an owner staged before another owner's capture failed, is released by the
-owner's sweep once
-the coordinator's run ends, as membership and the interconnect decide, or once the full
+owner's [archive retention](./backup-and-restore-architecture.md#archive-retention) as soon as the
+coordinator's run ends, as membership and the interconnect decide, or at the instant the full
 `COMMAND_RETRY_VALIDITY` has passed since staging, after which no retry of the command could fetch
 it. One owner's inventory of a
 domain's capture is one management reply, at most 68 KiB.

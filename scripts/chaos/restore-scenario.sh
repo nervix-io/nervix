@@ -188,10 +188,11 @@ restore_staging_on_all() {
     done
 }
 
-# True when every node completed a sweep after the epoch second SINCE that measured no unpublished
-# staging: two of its consecutive answered samples taken after SINCE both report zero staging bytes
-# and keys, and its count of completed sweeps rose between them. A node that restarted in between
-# counts its sweeps from zero again, so only a pair within one process qualifies.
+# True when every node reads no unpublished staging after the epoch second SINCE: two of its
+# consecutive answered samples taken after SINCE both report zero staging bytes and keys. A node
+# sweeps when restore state changes, so staging a restore retained reads above zero until the sweep
+# that follows the restore's end. A node that restarted in between counts its sweeps from zero
+# again, so only a pair whose sweep count did not fall, within one process, qualifies.
 restore_staging_settled() {
     local since="$1"
     restore_samples_now
@@ -205,15 +206,15 @@ restore_staging_settled() {
                | $after[$index] as $now
                | ($before | zero) and ($now | zero)
                  and $now.series.nervix_restore_staging_sweeps_total
-                     > $before.series.nervix_restore_staging_sweeps_total]
+                     >= $before.series.nervix_restore_staging_sweeps_total]
             | any;
         . as $samples
         | all($hosts[]; . as $host | [$samples[] | select(.host == $host)] | settled)
     ' "${restore_sampler_dir}/current.ndjson" >/dev/null 2>&1
 }
 
-# Waits until staging returns to zero bytes on every node through completed sweeps after the epoch
-# second SINCE, and records a finding naming the nodes that still stage when the bound passes.
+# Waits until staging reads zero bytes on every node after the epoch second SINCE, and records a
+# finding naming the nodes that still stage when the bound passes.
 restore_staging_returns_to_zero() {
     local case_dir="$1"
     local since="$2"

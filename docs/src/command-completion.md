@@ -32,7 +32,8 @@ An applying execution never expires. A terminal result is retained for the retry
 command finishes. The record then shrinks to a tombstone holding only the reference, and the
 tombstone is removed once the fence passes the reference's creation time. From then on the fence
 refuses the reference by itself, so a reclaimed reference returns the typed
-`ExecutionReferenceExpired` disposition and never starts its effect again. A conflicting reference
+`ExecutionReferenceExpired` disposition and never starts its effect again. The leader makes each of
+these changes at the instant it becomes due. A conflicting reference
 found during replicated admission returns `ExecutionReferenceConflict` with the kind that differed.
 Report retention is a separate contract: a transaction's report follows
 the transaction tombstone retention, so inspection can still read it after its command reference
@@ -47,8 +48,10 @@ configured transaction retention.
 
 Finalization accepts a terminal command result. An `OutcomeUnknown`, leader redirect, or detached
 transaction leaves the execution applying and preserves the disposition and diagnostics for its
-current waiter. Reconciliation and repetition under the same reference resume that execution;
-an interrupted attempt never supplies a definitive failure for the execution ledger. An attempt
+current waiter. Reconciliation and repetition under the same reference resume that execution: a
+new leader's reconciliation resumes it as soon as that leader is elected, once any attempt that
+still owns the reference has ended, and never skips it. An interrupted attempt never supplies a
+definitive failure for the execution ledger. An attempt
 whose proposal the leader refused because it lost its leadership, or could not confirm it, is
 interrupted in this sense. A leader whose lease lapsed refuses that way while it still leads. The
 attempt answers as a node that does not lead, never as a failure. A resumed

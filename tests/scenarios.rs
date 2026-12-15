@@ -24787,14 +24787,124 @@ async fn then_transaction_eventually_has_state(
     transaction_id: String,
     expected_state: String,
 ) {
+    // A state such as EXPIRED arrives only after a configured timer, and a loaded node reports it
+    // later still. The wait ends as soon as the state is listed, so its bound is generous.
+    wait_for_transaction_state(
+        world,
+        transaction_id,
+        expected_state,
+        Duration::from_secs(60),
+    )
+    .await;
+}
+
+/// The state arrives within `bound` of this step, so a transaction whose deadline passes during
+/// the scenario reaches it close to that instant rather than at some later look.
+#[then(expr = "transaction {string} reaches state {string} within {string}")]
+async fn then_transaction_reaches_state_within(
+    world: &mut ScenarioWorld,
+    transaction_id: String,
+    expected_state: String,
+    bound: String,
+) {
+    let bound = parse_duration_text(&bound).expect("the bound must be a duration");
+    wait_for_transaction_state(world, transaction_id, expected_state, bound).await;
+}
+
+/// Within `bound` of this step the node applies no command execution any more: a leader resumed
+/// what a previous leader left applying, measured from the moment it was elected.
+#[then(expr = "node {string} has no applying command execution within {string}")]
+async fn then_node_has_no_applying_command_execution_within(
+    world: &mut ScenarioWorld,
+    node: String,
+    bound: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let bound = parse_duration_text(&bound).expect("the bound must be a duration");
+    let started = Instant::now();
+    let deadline = started + bound;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let applying = world
+            .cluster()
+            .read_observability_metric(
+                &node,
+                "nervix_command_execution_records",
+                &["state=\"applying\"".to_string()],
+            )
+            .await
+            .assured("every node reports its command execution history");
+        if applying == 0.0 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node '{node}' still applies {applying} command executions {bound:?} after the step \
+             began"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The passes each control-plane maintenance loop of `node` has run, by loop.
+async fn maintenance_passes(world: &ScenarioWorld, node: &str) -> Vec<f64> {
+    let mut passes = Vec::new();
+    for maintenance in ["leader", "archive_retention", "restore_staging"] {
+        nervix_primitives::task::consume_budget().await;
+        let count = world
+            .cluster()
+            .read_observability_metric(
+                node,
+                "nervix_control_plane_maintenance_passes_total",
+                &[format!("loop=\"{maintenance}\"")],
+            )
+            .await
+            .assured("every node reports its maintenance passes");
+        passes.push(count);
+    }
+    passes
+}
+
+/// No maintenance loop of the node runs a pass for a whole `window` while nothing changes. A
+/// node that just finished other work may still run the passes that work owes, so the window is
+/// looked for within a generous bound rather than required to start now.
+#[then(expr = "node {string} runs no maintenance pass for {string}")]
+async fn then_node_runs_no_maintenance_pass(
+    world: &mut ScenarioWorld,
+    node: String,
+    window: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let window = parse_duration_text(&window).expect("the window must be a duration");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let before = maintenance_passes(world, &node).await;
+        nervix_primitives::time::sleep(window).await;
+        let after = maintenance_passes(world, &node).await;
+        if before == after {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node '{node}' kept running maintenance passes on an idle cluster: {before:?} became \
+             {after:?} within {window:?}"
+        );
+    }
+}
+
+async fn wait_for_transaction_state(
+    world: &mut ScenarioWorld,
+    transaction_id: String,
+    expected_state: String,
+    bound: Duration,
+) {
     let transaction_id = expand_placeholders(world, &transaction_id);
     let expected_state = expand_placeholders(world, &expected_state).to_ascii_uppercase();
+    let deadline = Instant::now() + bound;
     let leader = current_leader_node(world).await;
     let expected_id = format!("id={transaction_id}");
     let expected_state_fragment = format!("state={expected_state}");
-    // A state such as EXPIRED arrives only after a configured timer, and a loaded node reports it
-    // later still. The wait ends as soon as the state is listed, so its bound is generous.
-    let deadline = Instant::now() + Duration::from_secs(60);
     let mut last_output = String::new();
     loop {
         nervix_primitives::task::consume_budget().await;

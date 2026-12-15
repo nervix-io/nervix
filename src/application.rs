@@ -176,6 +176,7 @@ mod join_supervision;
 mod leader_redirect;
 mod license_description;
 pub mod licensing;
+mod maintenance;
 mod member_probes;
 mod member_runs;
 mod membership_reconciliation;
@@ -931,14 +932,10 @@ impl Application {
         let scheduling_interval = settings.operational.control_plane.scheduling_interval();
         let health_interval = settings.operational.control_plane.health_probe_interval();
         let leadership_sync_retry = settings.operational.control_plane.leadership_sync_retry();
-        let transaction_sweep_interval = settings
+        let restore_staging_memory_retry = settings
             .operational
             .control_plane
-            .transaction_sweep_interval();
-        let restore_staging_interval = settings
-            .operational
-            .control_plane
-            .restore_staging_sweep_interval();
+            .restore_staging_memory_retry_interval();
         let mut background_tasks = Vec::new();
         background_tasks.extend(storage_keys.reload);
         // The node's failure detection, once initialization has started it: the one background task
@@ -1118,6 +1115,7 @@ impl Application {
                 resource_replication_executions: DashMap::with_hasher(RandomState::new()),
                 retained_backups: Default::default(),
                 captured_backup_sections: DashMap::with_hasher(RandomState::new()),
+                backup_stage_additions: watch::channel(0).0,
                 restored_state_uploads: DashMap::with_hasher(RandomState::new()),
                 restore_archives: Default::default(),
             }),
@@ -2322,70 +2320,38 @@ impl Application {
                 .await;
         }));
 
-        let transaction_service = service.clone();
-        let transaction_shutdown = shutdown.clone();
+        let leader_maintenance_service = service.clone();
+        let leader_maintenance_shutdown = shutdown.clone();
         background_tasks.push(nervix_primitives::task::spawn(async move {
-            let mut observed_leadership = None;
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                let is_leader = transaction_service
-                    .inner
-                    .consensus
-                    .current_leader()
-                    .await
-                    .as_ref()
-                    == Some(transaction_service.inner.consensus.local_node_id());
-                if observed_leadership != Some(is_leader) {
-                    transaction_service.inner.transaction_bindings.clear();
-                    let schedule = transaction_service.inner.consensus.current_schedule().await;
-                    match transaction_service
-                        .inner
-                        .registry
-                        .synchronize_cluster_schedule(&schedule)
-                    {
-                        Ok(()) => observed_leadership = Some(is_leader),
-                        Err(error) => {
-                            warn!(
-                                is_leader,
-                                error = %format_args!("{error:#}"),
-                                "failed to synchronize registry after leadership state change"
-                            );
-                            nervix_primitives::select! {
-                                _ = transaction_shutdown.cancelled() => break,
-                                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Checks the leadership and registry again after synchronization failed. https://app.clickup.com/t/86bd9gn2u", sleep(leadership_sync_retry)) => {}
-                            }
-                            continue;
-                        }
-                    }
-                }
-                if is_leader {
-                    transaction_service.reconcile_transactions_once().await;
-                }
-                // A backup archive outlives leadership on the node that assembled it, so every
-                // node releases the archives whose retry validity ended.
-                transaction_service.sweep_retained_backups();
-                transaction_service.sweep_restore_archives();
-                nervix_primitives::select! {
-                    _ = transaction_shutdown.cancelled() => break,
-                    _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "250 ms poll for leadership change, command and transaction recovery, and five kinds of expiry. https://app.clickup.com/t/86bd9gn2u", sleep(transaction_sweep_interval)) => {}
-                }
-            }
+            maintenance::run_leader_maintenance(
+                leader_maintenance_service,
+                leader_maintenance_shutdown,
+                leadership_sync_retry,
+            )
+            .await;
+        }));
+
+        // A backup archive outlives leadership on the node that assembled it, so every node
+        // releases the archives and stages nothing can take any more.
+        let archive_retention_service = service.clone();
+        let archive_retention_shutdown = shutdown.clone();
+        background_tasks.push(nervix_primitives::task::spawn(async move {
+            maintenance::run_archive_retention(
+                archive_retention_service,
+                archive_retention_shutdown,
+            )
+            .await;
         }));
 
         let restore_maintenance_service = service.clone();
         let restore_maintenance_shutdown = shutdown.clone();
         background_tasks.push(nervix_primitives::task::spawn(async move {
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                nervix_primitives::select! {
-                    _ = restore_maintenance_shutdown.cancelled() => break,
-                    _ = restore_maintenance_service.sweep_restore_checkpoint_staging() => {}
-                }
-                nervix_primitives::select! {
-                    _ = restore_maintenance_shutdown.cancelled() => break,
-                    _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Restore checkpoint staging reclamation re-reads consensus retention every second. https://app.clickup.com/t/86bd9gn2u", sleep(restore_staging_interval)) => {}
-                }
-            }
+            maintenance::run_restore_staging_maintenance(
+                restore_maintenance_service,
+                restore_maintenance_shutdown,
+                restore_staging_memory_retry,
+            )
+            .await;
         }));
 
         let clock_authority_service = service.clone();

@@ -15,6 +15,8 @@
     )
 )]
 
+use std::collections::BTreeSet;
+
 use error_stack::{FrameKind, Report, ResultExt as _};
 use futures_util::stream;
 use meticulous::OptionExt as _;
@@ -483,6 +485,7 @@ impl SessionServiceImpl {
                     },
                 );
             }
+            self.announce_backup_stage();
             Ok(())
         }
         .await;
@@ -733,6 +736,7 @@ impl SessionServiceImpl {
                                 + self.cluster_parameters().command_retry_validity(),
                         },
                     );
+                    self.announce_backup_stage();
                     Ok(())
                 }
                 InstallRestoredStateAction::Chunk { offset, payload } => {
@@ -877,17 +881,45 @@ impl SessionServiceImpl {
 
     /// Releases the stages nothing can take any more: those whose coordinator's run ended, as
     /// membership and the interconnect decide, and those past their command's retry validity.
-    pub(in crate::application) fn sweep_captured_backup_sections(&self) {
+    /// Returns what the stages that remain wait for: the earliest expiry and every remote
+    /// coordinator run whose end releases one of them.
+    pub(in crate::application) fn sweep_captured_backup_sections(&self) -> StageRetention {
         let now = Instant::now();
         let local = self.inner.consensus.local_node_id();
+        let mut retention = StageRetention::default();
         self.inner.captured_backup_sections.retain(|key, stage| {
-            stage.expires_at > now && self.coordinator_run_lives(&key.coordination, local)
+            let keep =
+                stage.expires_at > now && self.coordinator_run_lives(&key.coordination, local);
+            if keep {
+                retention.keeps(stage.expires_at, &key.coordination, local);
+            }
+            keep
         });
         self.inner
             .restored_state_uploads
             .retain(|coordination, entry| {
-                entry.expires_at > now && self.coordinator_run_lives(coordination, local)
+                let keep =
+                    entry.expires_at > now && self.coordinator_run_lives(coordination, local);
+                if keep {
+                    retention.keeps(entry.expires_at, coordination, local);
+                }
+                keep
             });
+        retention
+    }
+
+    /// Changes after every staged section or upload. Subscribe before sweeping the stages.
+    pub(in crate::application) fn subscribe_backup_stage_additions(&self) -> watch::Receiver<u64> {
+        self.inner.backup_stage_additions.subscribe()
+    }
+
+    fn announce_backup_stage(&self) {
+        // The value only marks a change.
+        self.inner.backup_stage_additions.send_modify(|version| {
+            *version = version
+                .checked_add(1)
+                .assured("the process cannot capture u64::MAX backup stages");
+        });
     }
 
     /// Whether the run that coordinates `coordination` still lives: this node's own run, or a
@@ -903,6 +935,42 @@ impl SessionServiceImpl {
         }
         self.inner.interconnect.target_is_live(coordinator)
             && self.inner.interconnect.peer_run(coordinator) == Some(coordination.process_epoch())
+    }
+}
+
+/// What the backup stages a node keeps wait for: the earliest instant one expires, and the remote
+/// coordinator runs whose end releases one.
+#[derive(Debug, Default)]
+pub(in crate::application) struct StageRetention {
+    pub(in crate::application) next_expiry: Option<Instant>,
+    pub(in crate::application) coordinators: BTreeSet<CoordinatorRun>,
+}
+
+/// A remote coordinator's run that a stage waits for: the node and its process epoch.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::application) struct CoordinatorRun {
+    pub(in crate::application) node: nervix_models::ClusterNodeName,
+    pub(in crate::application) epoch: u64,
+}
+
+impl StageRetention {
+    fn keeps(
+        &mut self,
+        expires_at: Instant,
+        coordination: &nervix_models::CoordinationIdentity,
+        local: &nervix_models::ClusterNodeName,
+    ) {
+        self.next_expiry = Some(match self.next_expiry {
+            Some(earlier) if earlier <= expires_at => earlier,
+            _ => expires_at,
+        });
+        let coordinator = coordination.coordinator();
+        if coordinator != local {
+            self.coordinators.insert(CoordinatorRun {
+                node: coordinator.clone(),
+                epoch: coordination.process_epoch(),
+            });
+        }
     }
 }
 
