@@ -309,20 +309,35 @@ and [Reading DESCRIBE CLUSTER During A Roll](sizing.md#reading-describe-cluster-
 
 ## Production Considerations
 
-Both the chart and the example currently default to rolling `latest` image tags. Pin reviewed
-operator and Nervix image tags or digests before using this setup in production. Also choose
-storage, resource requests, NodePort exposure, and Secret management appropriate for the cluster.
+Both the chart and the example currently default to rolling `latest` image tags. The two names move
+together, and only to a pair that started a cluster together
+([Deployment Qualification](#deployment-qualification)). The chart on the operator's main branch can
+be ahead of the published operator image until the next publication. Pin reviewed operator and
+Nervix image tags or digests before using this setup in production. Also choose storage, resource
+requests, NodePort exposure, and Secret management appropriate for the cluster.
 
 ## Deployment Qualification
 
 Nervix's Docker Build workflow deploys every publishable Amazon Linux 2023 server revision through
-the shipped operator on native amd64 and arm64 minikube runners. Both checks must pass before the
-workflow can update `al2023-latest`. They run for image-building pull requests from this repository
-and manual builds; a pull request marked `no-docker` builds no image and runs no deployment check.
+the operator on native amd64 and arm64 minikube runners. Both checks must pass before the workflow
+can move `al2023-latest` and the operator's `latest`. They run for image-building pull requests from
+this repository and manual builds; a pull request marked `no-docker` builds no image and runs no
+deployment check.
 
-Each check resolves the server image built by that run and the published operator image to registry
-digests, records the chart and example's revision, and changes only the example's server
-image. It waits for user initialization, all three pods running that exact image, and a leader with
+Before its images build, a run selects one operator revision for both architectures. When the
+operator repository has a branch with the name of the pull request's task branch, the run selects
+that branch's head. Otherwise it selects the head of operator main. Each check installs the chart
+and example of that revision with the operator image built from the same revision: the image the
+operator's Docker Build publishes as `main-<revision>` for every main revision, or the task
+branch's `cu-<task>-<architecture>` image. The check waits up to ten minutes for the image of a
+revision merged just before the run. It refuses an operator image whose
+`org.opencontainers.image.revision` label is missing or names another revision, before it starts a
+cluster. So the chart, the example and the operator program it deploys always come from one
+revision.
+
+Each check resolves the server image built by that run and the selected operator image to registry
+digests, records both images, their revisions and the tags they were requested by, and changes only
+the example's server image. It waits for user initialization, all three pods running that exact image, and a leader with
 three Raft voters reported by `SHOW CLUSTER STATUS` through the bootstrap NodePort. The CLI comes
 from the tested server image and signs in with the initial password held by the Secret the example's
 cluster names. It checks that each pod answers HTTP on endpoint port 8080 and accepts
@@ -335,10 +350,27 @@ identity on the same persistent volume claim and all three pods ready on the tes
 checks three-voter membership, the same replica policy revision and the same tags again. A missing
 node, missing or different tag, unapplied parameter value or changed policy revision fails the check.
 
+While it waits, the check reads the deployment's pods. A container that ends with status 2, which
+the server uses only when it refuses its command line, ends the check at once: the same command line
+is refused again on every restart. The failure names the pod, the server's `error:` and `tip:` lines,
+such as `unexpected argument '--http-listen-addr' found`, and both images with the revisions they
+were built from. The pod's log is kept as `command-line-refusal.log`.
+
 The workflow retains image identities, Kubernetes observations, endpoint port checks, policy descriptions and node tag
 reports before and after the restart, the expected tags, the recorded revision and pod and volume
 claim identities, command output, and current and previous pod logs. The check deletes its
 minikube profile after success, failure or cancellation.
+
+After both checks pass, the workflow publishes the run's `<timestamp>-al2023` manifest from the two
+server images the checks deployed. A run that selected operator main then moves the published pair:
+the operator's `latest` to the operator image both checks deployed, then `al2023-latest` to the
+run's manifest. It reads both names back and requires the digests it published. If the server's
+name cannot move, the operator's name returns to its previous image, so neither name moves alone.
+One publication runs at a time, so two runs never interleave their pairs. A run that selected a
+task's unmerged operator branch moves neither name. The operator repository publishes only
+per-revision images and never moves `latest` itself, and its package grants this repository's
+workflows write access for this step. Names move in the order runs finish, as `al2023-latest`
+always has, so a run that started earlier and finishes later can publish an older verified pair.
 
 This qualifies the default deployment's startup command, interconnect certificates, memory limits
 and initialization sequence, and retention of the committed replica policy across the bootstrap
@@ -349,7 +381,11 @@ The [startup preflight](node-settings.md#the-startup-preflight) retains its sepa
 
 Changes to the server's command line, startup settings or initialization contract must keep the
 operator's generated startup command, chart and example current in the same delivery. The server
-PR's deployment check is required evidence for that work. The operator's own workflow also checks
+PR's deployment check is required evidence for that work. The operator change goes on a branch with
+the server task branch's name, so the server pull request's checks deploy it. Neither published name
+moves until both changes have merged. The first run on operator main after that verifies the new
+pair and publishes it. Between the two merges of a rename, the deployment checks of other pull
+requests fail on the refused option, so the two merge back to back. The operator's own workflow also checks
 changes to its repository: it interrupts the example's initialization by stopping the operator and
 recreating the bootstrap pod, then restarts and recreates pods on their volumes, rolls and scales
 the StatefulSet, and changes the parameter request. After each step every pod must start and the

@@ -8122,6 +8122,26 @@ scenario = "Unequal Kafka co-producers suspend until their native partition coun
 selections = ["deloxide-stress"]
 
 [[workload]]
+coverage = "Production source-instance lifecycle, suspended-unit branch lifecycle capture, regrouping handoff and native checkpoint transfer of stopped readers, and schedule publication. Broker I/O, async observation and routing publications are outside detector evidence."
+examples = 2
+feature = "tests/features/runtime/inherited_partitions_mismatch.feature"
+id = "scenario.inherited-count-regrouped-agreement"
+invariant = "Readers stopped while their sources disagree are regrouped onto the agreed layout from the state they kept, with acknowledged native next offsets and every record delivered once, without a tracked deadlock."
+invocation = "scenarios"
+scenario = "Co-producing Kafka readers grown one after the other resume on the agreed epoch with every record delivered once"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: Production source-instance lifecycle, suspended-unit branch lifecycle capture, regrouping handoff and native checkpoint transfer of stopped readers, and schedule publication. Broker I/O, async observation and routing publications are outside detector evidence."
+examples = 2
+feature = "tests/features/runtime/inherited_partitions_mismatch.feature"
+id = "stress.inherited-count-regrouped-agreement"
+invariant = "Readers stopped while their sources disagree are regrouped onto the agreed layout from the state they kept, with acknowledged native next offsets and every record delivered once, without a tracked deadlock."
+invocation = "stress-scenarios"
+scenario = "Co-producing Kafka readers grown one after the other resume on the agreed epoch with every record delivered once"
+selections = ["deloxide-stress"]
+
+[[workload]]
 coverage = "Production source-instance lifecycle, branch runtime and ACK owners, schedule publication and native checkpoint transfer; restore additionally traverses captured materialized rows and epoch/provenance installation. Broker I/O, async observation and routing publications are outside detector evidence."
 examples = 2
 feature = "tests/features/runtime/inherited_partitions_restore.feature"

@@ -491,6 +491,14 @@ depends on. Committed state and typed interconnect messages carry live events. G
 declared capacities and keep the cooperative budget call in each loop. File reloads may retain
 their approved periodic check alongside the watch.
 
+A wait that keeps a future pinned across the passes of its `select!` polls that future only inside
+the `select!`. Outside it, the wait awaits nothing that future may itself be waiting for, such as a
+node's gossip state, which tasks take in turn: when the gossip state is released it is granted to
+the first task waiting for it, and a pinned future that the wait no longer polls would then keep it
+for good, with the wait itself and every other reader of that state behind it. The wait drops such a
+future before it awaits what the future may wait for. The drain of an entity gate is an example: it
+ends its watch of the required former owners before its last read of membership.
+
 [Declared timers](architecture-enforcement.md#declared-timers) describes the compiler check
 and the one-site expectations that track existing polls.
 
@@ -1686,7 +1694,14 @@ may finish on that exact state. On a replica, announcements of a lifecycle or on
 use the published entity lifecycle, which the entity's replica task retains. An announcement of an
 entity a node holds no state for wakes nothing and creates no state.
 
-A replica installs a branch checkpoint only while the branch lifecycle it holds names the branch.
+A replica installs the checkpoint of a parametrized branch only while the branch lifecycle it holds
+names the branch. Unparametrized work has no branch key, and no partition decides that it exists, so
+a replica installs its checkpoint before it holds any lifecycle. A forced recovery, though,
+continues only the branches a surviving lifecycle names. A processor offers its lifecycle to its
+replicas at once when one of its branches appears, rather than on its next lifecycle snapshot, if
+it is a WASM processor, whose branch acknowledges nothing before its replicas hold its checkpoint,
+or an unparametrized processor, so that a promoted replica continues its work from the copy it
+holds even before the owner's first lifecycle snapshot.
 Each lifecycle checkpoint a node holds is decoded once into the set of branches it names, so
 installing a branch checkpoint looks its branch up in that set, through the lifecycle handle the
 replica task retains, instead of copying and decoding the lifecycle each time. A replica's copy of
@@ -2468,7 +2483,10 @@ Inherited parametrizers commit the observed external set, grouping, epoch and in
 one schedule. The leader captures the source configurations and its tenure before observing the
 broker; consensus refuses a publication whose captured inputs or tenure no longer apply. Unknown
 discovery starts no partition units. Count disagreement suspends the constructing readers and
-reports their partition observation failure. A successful topology change uses the entity swap and
+reports their partition observation failure. A suspended unit runs no entry point, so the handoff
+that regroups it captures, beside its offsets, the branch lifecycle a start of the unit would
+restore, without consuming a copy a transfer left for that start; agreement then publishes the next
+epoch without a running reader to checkpoint. A successful topology change uses the entity swap and
 offset-transfer path rather than rebuilding the domain. Before publication the cluster entity gate
 suspends intake, drains admitted roots and demanded-key claims, and freezes each moved unit's native
 handoff cut. Captured inputs, placement eligibility and leader tenure are revalidated after
@@ -4424,12 +4442,17 @@ that would change that search is refused. A completed search prints a record nam
 its execution count and its bounds, and `just test-loom` accepts nothing else as a completed model.
 
 Discovery, model execution, qualification and checkpoint replay use the workspace's `loom` build
-profile. It inherits `dev`, retains debug assertions, overflow checks, debug information and the
-server's allocation instrumentation, and compiles with optimization level one to reduce the
-allocation frames on Loom's fixed coordinator stack. Qualification applies each weakening to a copy
-of the working tree that builds, incrementally, into its own `loom-qualification-build` target
-directory, and every file it copies or restores takes a fresh modification time, so a weakened build
-never stands in for the working tree's or satisfies another qualification.
+profile. It inherits `dev`, retains debug assertions, overflow checks and the server's allocation
+instrumentation, and compiles with optimization level one to reduce the allocation frames on Loom's
+fixed coordinator stack. It carries no debug information, so the `loom` CI job's instrumented server
+build fits its runner ([The Loom build's memory](developing-nervix.md#the-loom-builds-memory)). A
+failure still reports its panic location, Loom's location trace and its checkpoint, and a backtrace
+names its functions without their files and lines; a replay that needs those lines or a debugger
+builds with `CARGO_PROFILE_LOOM_DEBUG` set to `line-tables-only` or `full`. Qualification applies
+each weakening to a copy of the working tree that builds, incrementally, into its own
+`loom-qualification-build` target directory, and every file it copies or restores takes a fresh
+modification time, so a weakened build never stands in for the working tree's or satisfies another
+qualification.
 
 The coordinator starts and joins the model body without touching protocol state. The body and
 participants started through `nervix_model_harness::loom::spawn` each request a 1 MiB coroutine
