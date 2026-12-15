@@ -1101,17 +1101,58 @@ impl Drop for DomainActivityGuard {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct ActiveDomainAlter;
+#[derive(Debug, Default)]
+struct ActiveDomainAlter {
+    /// Created only on contention. The guard owns the sender until its entry is removed.
+    released: Option<watch::Sender<()>>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct DomainAlterations {
+    active: Arc<DashMap<DomainName, ActiveDomainAlter, RandomState>>,
+}
+
+impl DomainAlterations {
+    fn try_begin(&self, domain: &DomainName) -> Option<DomainAlterGuard> {
+        match self.active.entry(domain.clone()) {
+            nervix_primitives::collections::dash_map::Entry::Occupied(_) => None,
+            nervix_primitives::collections::dash_map::Entry::Vacant(entry) => {
+                entry.insert(ActiveDomainAlter::default());
+                Some(DomainAlterGuard {
+                    domain: domain.clone(),
+                    alterations: self.clone(),
+                })
+            }
+        }
+    }
+
+    async fn wait_for_release(&self, domain: &DomainName) {
+        // Find the live guard and subscribe in its map entry. If it already left, the caller can
+        // proceed immediately. The watch closes after the entry has been removed.
+        let release = self.active.get_mut(domain).map(|mut active| {
+            active
+                .released
+                .get_or_insert_with(|| watch::channel(()).0)
+                .subscribe()
+        });
+        if let Some(mut release) = release {
+            let _closed = release.changed().await;
+        }
+    }
+
+    fn is_active(&self, domain: &DomainName) -> bool {
+        self.active.contains_key(domain)
+    }
+}
 
 pub(crate) struct DomainAlterGuard {
-    pub(super) domain: DomainName,
-    pub(super) active_domain_alters: Arc<DashMap<DomainName, ActiveDomainAlter, RandomState>>,
+    domain: DomainName,
+    alterations: DomainAlterations,
 }
 
 impl Drop for DomainAlterGuard {
     fn drop(&mut self) {
-        self.active_domain_alters.remove(&self.domain);
+        drop(self.alterations.active.remove(&self.domain));
     }
 }
 
@@ -2122,20 +2163,43 @@ impl Runtime {
     }
 
     pub(crate) fn try_begin_domain_alter(&self, domain: &DomainName) -> Option<DomainAlterGuard> {
-        match self.inner.active_domain_alters.entry(domain.clone()) {
-            nervix_primitives::collections::dash_map::Entry::Occupied(_) => None,
-            nervix_primitives::collections::dash_map::Entry::Vacant(entry) => {
-                entry.insert(ActiveDomainAlter);
-                Some(DomainAlterGuard {
-                    domain: domain.clone(),
-                    active_domain_alters: self.inner.active_domain_alters.clone(),
-                })
-            }
+        self.inner.active_domain_alters.try_begin(domain)
+    }
+
+    /// Resolves when the domain's current alteration guard is released, or immediately if free.
+    pub(crate) async fn wait_for_domain_alter_release(&self, domain: &DomainName) {
+        self.inner
+            .active_domain_alters
+            .wait_for_release(domain)
+            .await;
+    }
+
+    /// The scenario holds the real alteration guard independently of the cluster's mutation lease.
+    #[cfg(feature = "testing")]
+    pub(crate) fn hold_backup_alteration_guard_if_armed(&self, domain: &DomainName) {
+        let injection = &self.inner.fault_injection;
+        if !injection.backup_alteration_is_armed(domain) {
+            return;
         }
+        let Some(guard) = self.try_begin_domain_alter(domain) else {
+            return;
+        };
+        let injection = injection.clone();
+        let domain = domain.clone();
+        nervix_primitives::task::spawn(async move {
+            injection
+                .pause_backup_cut_if_armed(
+                    &domain,
+                    crate::fault_injection::BackupCutBoundary::AlterationGuard,
+                )
+                .await;
+            drop(guard);
+            tracing::info!(%domain, "the test alteration released its guard");
+        });
     }
 
     pub(crate) fn domain_alter_is_active(&self, domain: &DomainName) -> bool {
-        self.inner.active_domain_alters.contains_key(domain)
+        self.inner.active_domain_alters.is_active(domain)
     }
 
     #[cfg(feature = "testing")]

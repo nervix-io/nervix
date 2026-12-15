@@ -33,10 +33,10 @@ use nervix_primitives::{
 };
 
 use super::{
-    BranchQuiesceDepths, BranchQuiesceGauges, EntityAlterHold, EntityGateHold, EntityGateOperation,
-    EntityGateOperationError, EntityGateScope, NodeQuiesceCounters, NodeQuiesceWorkGuard,
-    OutputBufferQuiesceGauge, OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch,
-    RelayDispatchGate, RelayDispatchGateLease, Runtime,
+    BranchQuiesceDepths, BranchQuiesceGauges, DomainAlterations, EntityAlterHold, EntityGateHold,
+    EntityGateOperation, EntityGateOperationError, EntityGateScope, NodeQuiesceCounters,
+    NodeQuiesceWorkGuard, OutputBufferQuiesceGauge, OwnershipHandoffFreezeState,
+    OwnershipHandoffFreezeWatch, RelayDispatchGate, RelayDispatchGateLease, Runtime,
 };
 
 const RANDOM_ITERATIONS: usize = 1_000;
@@ -80,6 +80,121 @@ where
 {
     check_random(invariant.clone(), RANDOM_ITERATIONS);
     check_pct(invariant, PCT_ITERATIONS, PCT_DEPTH);
+}
+
+#[test]
+fn shuttle_alteration_release_wakes_two_waiters_and_grants_one_guard_at_a_time() {
+    explore(|| {
+        nervix_primitives::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .assured("the modeled runtime needs no external resources")
+            .block_on(async {
+                let domain = DomainName::parse("backup").assured("the fixture domain is valid");
+                let alterations = DomainAlterations::default();
+                let owner = alterations
+                    .try_begin(&domain)
+                    .assured("the first operation holds the guard");
+                let entered = Arc::new(AtomicBool::new(false));
+                let waiter = |alterations: DomainAlterations,
+                              domain: DomainName,
+                              entered: Arc<AtomicBool>,
+                              subscribed: oneshot::Sender<()>| {
+                    nervix_primitives::task::spawn(async move {
+                        let mut first_release =
+                            std::pin::pin!(alterations.wait_for_release(&domain));
+                        assert!(futures_util::poll!(first_release.as_mut()).is_pending());
+                        subscribed
+                            .send(())
+                            .assured("the holder waits for both subscriptions");
+                        first_release.await;
+                        let guard = loop {
+                            nervix_primitives::task::consume_budget().await;
+                            if let Some(guard) = alterations.try_begin(&domain) {
+                                break guard;
+                            }
+                            alterations.wait_for_release(&domain).await;
+                        };
+                        assert!(
+                            !entered.swap(true, Ordering::SeqCst),
+                            "only one guard is live for the domain"
+                        );
+                        nervix_primitives::task::yield_now().await;
+                        entered.store(false, Ordering::SeqCst);
+                        drop(guard);
+                    })
+                };
+                let (first_subscribed, first_ready) = oneshot::channel();
+                let (second_subscribed, second_ready) = oneshot::channel();
+                let first = waiter(
+                    alterations.clone(),
+                    domain.clone(),
+                    entered.clone(),
+                    first_subscribed,
+                );
+                let second = waiter(
+                    alterations.clone(),
+                    domain.clone(),
+                    entered.clone(),
+                    second_subscribed,
+                );
+                first_ready.await.assured("the first waiter registered");
+                second_ready.await.assured("the second waiter registered");
+                assert!(!entered.load(Ordering::SeqCst));
+                drop(owner);
+                first.await.assured(CHECK_TASK_JOINS);
+                second.await.assured(CHECK_TASK_JOINS);
+                assert!(!alterations.is_active(&domain));
+            });
+    });
+}
+
+#[test]
+fn shuttle_cancelling_an_alteration_release_wait_removes_its_receiver() {
+    explore(|| {
+        nervix_primitives::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .assured("the modeled runtime needs no external resources")
+            .block_on(async {
+                let domain = DomainName::parse("backup").assured("the fixture domain is valid");
+                let alterations = DomainAlterations::default();
+                let guard = alterations
+                    .try_begin(&domain)
+                    .assured("the first operation holds the guard");
+                let (subscribed, observing) = oneshot::channel();
+                let observed = alterations.clone();
+                let observed_domain = domain.clone();
+                let waiter = nervix_primitives::task::spawn(async move {
+                    let mut waiting = std::pin::pin!(observed.wait_for_release(&observed_domain));
+                    assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+                    subscribed
+                        .send(())
+                        .assured("the caller waits for registration");
+                    waiting.await;
+                });
+                observing
+                    .await
+                    .assured("the task registered before cancellation");
+                waiter.abort();
+                assert!(waiter.await.is_err());
+                let active = alterations
+                    .active
+                    .get(&domain)
+                    .assured("the holder still has its guard");
+                assert_eq!(
+                    active
+                        .released
+                        .as_ref()
+                        .assured("the first wait creates the channel")
+                        .receiver_count(),
+                    0
+                );
+                drop(active);
+                drop(guard);
+                assert!(!alterations.is_active(&domain));
+            });
+    });
 }
 
 /// A fence deadline no check outlives, so only a release ends an engagement.

@@ -1032,9 +1032,10 @@ chitchat = { git = "https://github.com/nervix-io/chitchat.git", rev = "668d8becb
 # before reserving it, whose decoder steps through frames in a loop and checks a command's lengths,
 # whose PULL socket drops a peer that sends a command after its handshake, whose
 # SocketOptions::max_connections closes a connection beyond the limit at once, whose sockets close
-# the connection of a peer that went away, and whose writer sends a message from its own bytes
-# under SocketOptions::send_high_water_mark, until a release does the same.
-zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "c3a937a37aeb216c80ae7404425b70fac234371c" }
+# the connection of a peer that went away, whose PUSH socket skips the PING commands of a peer's
+# ZMTP 3.1 heartbeats rather than drop that peer, and whose writer sends a message from its own
+# bytes under SocketOptions::send_high_water_mark, until a release does the same.
+zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "775ff3209f45e885a4fac8b814caa0172fd63f3a" }
 # lapin 4.13.0 queues every delivery a consumer receives without a bound, and a consumer with
 # automatic acknowledgements has no prefetch window to bound it, so a RabbitMQ ingestor in MODE NO
 # ACK held whatever its broker sent. RabbitMQ lets no client pause a channel. Pin the 4.13.0 fork

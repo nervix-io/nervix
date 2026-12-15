@@ -156,8 +156,7 @@ pub(in crate::runtime) struct RuntimeInner {
     /// them, rather than leave one to a deadline past the node's stop.
     pub(in crate::runtime) entity_gate_tasks: EntityGateTasks,
     /// Also held by every outstanding `DomainAlterGuard`, which clears its entry on drop.
-    pub(in crate::runtime) active_domain_alters:
-        Arc<DashMap<DomainName, ActiveDomainAlter, RandomState>>,
+    pub(in crate::runtime) active_domain_alters: entity_gate::DomainAlterations,
     pub(in crate::runtime) state_identities:
         DashMap<DomainNodeUnitRef, SharedStateAssignment, RandomState>,
     /// Immutable routes retain the state installed for each replication relationship. Frames and
