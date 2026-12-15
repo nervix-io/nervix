@@ -15165,6 +15165,46 @@ async fn when_application_progress_reports_are_released(
         .release_application_progress_reports_from(&node_id);
 }
 
+/// Counts the progress requests `node` sends and gets an answer or a failure for, the reports and
+/// queries of command completion among them, across `window`. A barrier that waits while nothing
+/// changes asks nothing again, so only a request a change causes counts.
+#[then(expr = "node {string} completes at most {int} progress requests in the next {string}")]
+async fn then_node_completes_at_most_progress_requests(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    at_most: u32,
+    window: String,
+) {
+    const REQUESTS: &str = "nervix_interconnect_requests_total";
+    let node_id = expand_placeholders(world, &node_id);
+    let window = parse_duration_text(&window).expect("step duration must be a valid duration");
+    let progress = [String::from("operation=\"progress\"")];
+    let before = world
+        .cluster()
+        .sum_observability_metric(&node_id, REQUESTS, &progress)
+        .await
+        .unwrap_or_else(|error| {
+            panic!("node '{node_id}' did not expose its progress requests: {error}")
+        });
+    nervix_primitives::time::sleep(window).await;
+    let after = world
+        .cluster()
+        .sum_observability_metric(&node_id, REQUESTS, &progress)
+        .await
+        .unwrap_or_else(|error| {
+            panic!("node '{node_id}' did not expose its progress requests: {error}")
+        });
+    let completed = after - before;
+    append_cucumber_log_line(&format!(
+        "node {node_id} completed {completed} progress requests in {window:?}"
+    ));
+    assert!(
+        completed <= f64::from(at_most),
+        "node '{node_id}' completed {completed} progress requests in {window:?}, more than \
+         {at_most}: a barrier that waits while nothing changes asks no node again"
+    );
+}
+
 #[then(expr = "within {string} the background Plexus execution succeeds after the release")]
 async fn then_background_plexus_execution_succeeds_after_the_release(
     world: &mut ScenarioWorld,
@@ -15344,6 +15384,49 @@ async fn then_node_answers_the_revisions_another_node_made_ready(
             Instant::now() < deadline,
             "node '{target}' did not answer node '{querier}' the revisions node '{reference}' \
              made ready within {duration}; last observation: {observation}"
+        );
+        nervix_primitives::time::sleep(LEADER_POLL_INTERVAL).await;
+    }
+}
+
+/// Waits until `target`'s own record holds at least the authoritative revision `reference`'s own
+/// record holds, each read from its node, so no report of `target`'s is still owed a later
+/// authoritative revision.
+#[then(
+    expr = "within {string} node {string} applied the authoritative revision node {string} applied"
+)]
+async fn then_node_applied_the_authoritative_revision_another_applied(
+    world: &mut ScenarioWorld,
+    duration: String,
+    target: String,
+    reference: String,
+) {
+    let target = expand_placeholders(world, &target);
+    let reference = expand_placeholders(world, &reference);
+    let deadline = Instant::now()
+        + parse_duration_text(&duration).expect("step duration must be a valid duration");
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let reference_answer = query_application_progress(world, &reference, &reference).await;
+        let target_answer = query_application_progress(world, &target, &target).await;
+        if let (Ok(reference_answer), Ok(target_answer)) = (&reference_answer, &target_answer)
+            && let Some(revision) = reference_answer.authoritative
+            && target_answer
+                .authoritative
+                .is_some_and(|applied| applied >= revision)
+        {
+            append_cucumber_log_line(&format!(
+                "node '{target}' applied authoritative revision {:?}, at least the {revision} \
+                 node '{reference}' applied",
+                target_answer.authoritative
+            ));
+            return;
+        }
+        let observation = format!("reference {reference_answer:?}, target {target_answer:?}");
+        assert!(
+            Instant::now() < deadline,
+            "node '{target}' did not apply the authoritative revision node '{reference}' applied \
+             within {duration}; last observation: {observation}"
         );
         nervix_primitives::time::sleep(LEADER_POLL_INTERVAL).await;
     }
@@ -15777,6 +15860,7 @@ fn link_break_request(request: &str) -> LinkBreakRequest {
             LinkBreakRequest::SubscriptionInterestVisibility
         }
         "domain clock progress" => LinkBreakRequest::DomainClockProgress,
+        "application progress report" => LinkBreakRequest::ApplicationProgressReport,
         other => panic!("no scenario breaks a link under a request named '{other}'"),
     }
 }
@@ -15794,6 +15878,32 @@ fn when_link_breaks_under_next_request(
         crate::common::cluster::node_name(&node_id),
         link_break_request(&request),
     );
+}
+
+/// Waits for a sender to take the link break armed under `request` to `node_id`, and for its
+/// link to break, so a scenario that releases several senders knows which one took it.
+#[then(expr = "within {string} the link to node {string} broke under a {string}")]
+async fn then_link_eventually_broke_under_request(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+    request: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let bound = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let receiver = crate::common::cluster::node_name(&node_id);
+    let request_kind = link_break_request(&request);
+    let deadline = Instant::now() + bound;
+    while !world
+        .fault_injection
+        .link_broke_under(&receiver, request_kind)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "no node broke its link to node '{node_id}' under a {request} within {duration}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[then(expr = "the link to node {string} broke under a {string}")]

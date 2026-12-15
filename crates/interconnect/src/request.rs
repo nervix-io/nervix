@@ -575,9 +575,17 @@ impl ApplicationProgress {
     }
 }
 
-/// Requests the current application progress from one authenticated node.
+/// Requests the application progress record of the incarnation one authenticated node runs, once
+/// that record differs from the one the asker holds.
+///
+/// The node answers at once when its record already differs from `held`, and otherwise holds the
+/// request until its record changes: a phase advances or a runtime failure is recorded. An asker
+/// follows an incarnation by asking again after every answer, naming the record it was answered.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ApplicationRevisionRequest;
+pub struct ApplicationRevisionRequest {
+    /// The record the asker holds for the incarnation the node runs, absent when it holds none.
+    pub held: Option<ApplicationProgress>,
+}
 
 impl InterconnectRequest for ApplicationRevisionRequest {
     type Response = ApplicationProgress;
@@ -628,10 +636,22 @@ pub struct ApplicationCompletionPeersResponse {
     pub progress: Vec<ApplicationProgress>,
 }
 
-/// Requests the current leader's effective application-health view. A follower must fence the
-/// response against its Raft leader and term before using it for a completion barrier.
+/// Requests the effective application-health view of the leader of `term`, once that view differs
+/// from the one the asking follower holds. A follower must fence the response against its Raft
+/// leader and term before using it for a completion barrier.
+///
+/// A node that leads `term` answers its view when that view differs from `held`, and otherwise
+/// holds the request until its participants or the progress it holds for them change. It answers
+/// nothing once it observes `term`, or a later term, without leading it. A node that has not
+/// observed `term` yet holds the request until it does, since a follower learns of a leader only
+/// from that leader, which may lead before it observes that it does.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ApplicationCompletionPeersRequest;
+pub struct ApplicationCompletionPeersRequest {
+    /// The Raft term in which the asking follower observes this node leading.
+    pub term: u64,
+    /// The view the asking follower holds from this leader, absent when it holds none.
+    pub held: Option<ApplicationCompletionPeersResponse>,
+}
 
 impl InterconnectRequest for ApplicationCompletionPeersRequest {
     type Response = Option<ApplicationCompletionPeersResponse>;
