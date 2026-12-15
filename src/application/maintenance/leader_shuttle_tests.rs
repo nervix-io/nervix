@@ -61,13 +61,18 @@ fn shuttle_a_burst_of_commits_during_a_pass_costs_one_more_pass() {
             let (published, subscribed) = watch::channel(0_u64);
             let mut inputs = PassInputs::new(vec![subscribed]);
             inputs.mark_seen();
-            // The pass runs while a burst of commits lands.
+            // The pass runs while a burst of commits lands: it reads, in steps the burst can land
+            // between, and ends only once the whole burst landed.
             let burst = shuttle::future::spawn(async move {
                 for _ in 0..3 {
                     published.send_modify(|revision| *revision = revision.wrapping_add(1));
+                    nervix_primitives::task::yield_now().await;
                 }
                 published
             });
+            for _ in 0..3 {
+                nervix_primitives::task::yield_now().await;
+            }
             let published = burst.await.expect("the burst ends");
             // The burst left one pending change: the wait ends at once, for one more pass.
             inputs.changed().await;
