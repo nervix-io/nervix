@@ -16,6 +16,7 @@
 use std::fmt;
 
 use nervix_models::{CommandExecutionReference, DomainName};
+use nervix_primitives::sync::watch;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -196,6 +197,34 @@ impl DomainMutationAdmission {
         }
     }
 }
+
+/// Reads the committed turn after subscribing to both inputs. The owners publish a retained
+/// revision when a lease record or domain status changes, including after snapshot installation.
+/// A refused write alone changes neither input.
+pub(super) async fn wait_for_mutation_turn(
+    mut leases: watch::Receiver<u64>,
+    mut domains: watch::Receiver<u64>,
+    can_acquire: impl Fn() -> bool,
+) -> bool {
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        leases.mark_unchanged();
+        domains.mark_unchanged();
+        if can_acquire() {
+            return true;
+        }
+        let changed = nervix_primitives::select! {
+            changed = leases.changed() => changed,
+            changed = domains.changed() => changed,
+        };
+        if changed.is_err() {
+            return false;
+        }
+    }
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests;
 
 #[cfg(test)]
 mod tests {

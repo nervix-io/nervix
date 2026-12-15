@@ -189,4 +189,62 @@ mod tests {
             expected
         );
     }
+
+    /// A replica declines later offers only for a failure that fetching again cannot clear: its
+    /// own store refusing the write, or a copy that arrived damaged. A copy that is not where it
+    /// was described, or a refusal by the owner, is answered by the owner's next offer instead.
+    #[test]
+    fn only_a_store_failure_or_a_damaged_copy_declines_later_offers() {
+        let placement = RuntimeStatePlacement {
+            domain: domain("shop"),
+            state: RuntimeState::KafkaOffset,
+            kind: ModelKind::Ingestor,
+            identifier: named("source"),
+            unit: Unit::try_from(UnitKind::Instance(0)).expect("instance 0 is representable"),
+            branch_key: None,
+        };
+        let request = || StateReplicationError::Request {
+            target: named("owner"),
+            placement: placement.clone(),
+        };
+        let transfer = |error: CheckpointTransferError| {
+            StateReplicationError::declines_later_offers(
+                &Report::new(error).change_context(request()),
+            )
+        };
+
+        assert!(StateReplicationError::declines_later_offers(&Report::new(
+            StateReplicationError::Persist {
+                placement: placement.clone(),
+                lsm: 3,
+            }
+        )));
+        assert!(StateReplicationError::declines_later_offers(
+            &Report::new(RuntimePersistenceError::ReadValue).change_context(request())
+        ));
+        assert!(transfer(CheckpointTransferError::StreamLength {
+            lsm: 3,
+            described: 10,
+            opened: 9,
+        }));
+        assert!(transfer(CheckpointTransferError::ExcessBytes {
+            lsm: 3,
+            described: 10,
+        }));
+        assert!(transfer(CheckpointTransferError::Truncated {
+            lsm: 3,
+            described: 10,
+            received: 9,
+        }));
+        assert!(transfer(CheckpointTransferError::DigestMismatch { lsm: 3 }));
+
+        assert!(!transfer(CheckpointTransferError::Read { lsm: 3 }));
+        assert!(!transfer(CheckpointTransferError::NoStore { lsm: 3 }));
+        assert!(!StateReplicationError::declines_later_offers(&Report::new(
+            request()
+        )));
+        assert!(!StateReplicationError::declines_later_offers(&Report::new(
+            StateReplicationError::Superseded { placement }
+        )));
+    }
 }

@@ -140,7 +140,8 @@ struct Connection<'a> {
 }
 
 /// The connection's HTTP/2 and connector limits a host passed: the call queue, the header list
-/// and send buffer in bytes, the reset-stream counts and duration and the connection attempt
+/// and send buffer in bytes, the reset-stream counts and duration, the data frame budget in
+/// thousandths of the connection window, the empty DATA frame count and the connection attempt
 /// delay in seconds.
 struct TransportLimits {
     call_queue_capacity: Option<i64>,
@@ -149,6 +150,8 @@ struct TransportLimits {
     max_error_reset_streams: Option<i64>,
     remembered_reset_streams: Option<i64>,
     reset_stream_duration: Option<f64>,
+    data_frame_budget_permille: Option<i64>,
+    max_empty_data_frames: Option<i64>,
     connection_attempt_delay: Option<f64>,
 }
 
@@ -174,6 +177,13 @@ impl TransportLimits {
         }
         if let Some(duration) = self.reset_stream_duration {
             options.reset_stream_duration = seconds(py, "reset_stream_duration", duration)?;
+        }
+        if let Some(thousandths) = self.data_frame_budget_permille {
+            options.data_frame_budget_permille =
+                permille(py, "data_frame_budget_permille", thousandths)?;
+        }
+        if let Some(frames) = self.max_empty_data_frames {
+            options.max_empty_data_frames = frames_count(py, "max_empty_data_frames", frames)?;
         }
         if let Some(delay) = self.connection_attempt_delay {
             options.connection_attempt_delay = seconds(py, "connection_attempt_delay", delay)?;
@@ -257,6 +267,16 @@ fn streams_count(py: Python<'_>, argument: &'static str, streams: i64) -> PyResu
     host::Session::stream_count(argument, streams).map_err(|failure| errors::raise(py, failure))
 }
 
+/// A count of HTTP/2 frames a host passed.
+fn frames_count(py: Python<'_>, argument: &'static str, frames: i64) -> PyResult<NonZeroU32> {
+    host::Session::frame_count(argument, frames).map_err(|failure| errors::raise(py, failure))
+}
+
+/// A share in thousandths a host passed.
+fn permille(py: Python<'_>, argument: &'static str, thousandths: i64) -> PyResult<NonZeroU32> {
+    host::Session::permille(argument, thousandths).map_err(|failure| errors::raise(py, failure))
+}
+
 /// A queue capacity a host passed.
 fn queue(py: Python<'_>, argument: &'static str, capacity: i64) -> PyResult<NonZeroUsize> {
     host::Session::queue_capacity(argument, capacity).map_err(|failure| errors::raise(py, failure))
@@ -280,8 +300,8 @@ impl Session {
     ///
     /// Every option the host leaves out takes the Rust client's default. `seeds` are further
     /// servers the session may reach, the timeouts, keepalive values, reset-stream duration and
-    /// connection attempt delay are in seconds, and the receive windows, header list and send
-    /// buffer in bytes.
+    /// connection attempt delay are in seconds, the receive windows, header list and send buffer
+    /// in bytes, and the data frame budget in thousandths of the connection window.
     #[new]
     #[pyo3(signature = (
         server,
@@ -306,6 +326,8 @@ impl Session {
         max_error_reset_streams = None,
         remembered_reset_streams = None,
         reset_stream_duration = None,
+        data_frame_budget_permille = None,
+        max_empty_data_frames = None,
         connection_attempt_delay = None,
         cancel = None,
     ))]
@@ -336,6 +358,8 @@ impl Session {
         max_error_reset_streams: Option<i64>,
         remembered_reset_streams: Option<i64>,
         reset_stream_duration: Option<f64>,
+        data_frame_budget_permille: Option<i64>,
+        max_empty_data_frames: Option<i64>,
         connection_attempt_delay: Option<f64>,
         cancel: Option<PyRef<'_, Cancel>>,
     ) -> PyResult<Self> {
@@ -360,6 +384,8 @@ impl Session {
                 max_error_reset_streams,
                 remembered_reset_streams,
                 reset_stream_duration,
+                data_frame_budget_permille,
+                max_empty_data_frames,
                 connection_attempt_delay,
             },
         };

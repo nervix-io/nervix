@@ -84,7 +84,8 @@ Bolero obligation, and none of those discharges a suite.
 | `label-probe.sh` | The [label probe](#the-label-probe) of the restart, recovery and follower-partition scenarios: its owners, edits, reads through every node and verdict |
 | `node-faults.sh`, `network-faults.sh`, `link-degradation.sh`, `link-ping-helper.sh`, `link-rate-helper.sh` | The fault primitives: process faults through Pumba and Docker, and one netem effect on a container's egress toward chosen addresses; partition plans, rules, effect matrices, preflight and healing; link degradation and its ICMP and transfer probes |
 | `mixed-plan.sh`, `mixed-plan.jq` | Seeded plan generation, plan validation and default coverage |
-| `verify-*.sh` | The external verifiers: ledgers, the strict delivery verdict, load pacing, Docker events, and crash, pause, partition, degraded-link, recovery, restart, drain, state, state inspection, clock, mixed, endpoint, lifetimes, graceful-stop, correlator-comparison, outward TLS, node-settings and diagnostic evidence |
+| `verify-*.sh` | The external verifiers: ledgers, the strict delivery verdict, load pacing, Docker events, and crash, pause, partition, degraded-link, recovery, restart, drain, state, repartition, state inspection, clock, mixed, endpoint, lifetimes, graceful-stop, correlator-comparison, outward TLS, node-settings and diagnostic evidence |
+| `cluster-status-units.jq` | The units `SHOW CLUSTER STATUS` reports, with their owners, replicas and ownership transitions, as the [repartition](#repartition) scenario and its verifier read them |
 | `state-inspection.sh`, `state-inspection-observation.jq` | The stateful scenario's [state inspection](#state-inspection-during-failover): the statement families it reads, its batches, its four read phases and the observation each typed answer becomes |
 | `burst-load.sh`, `negative-outcomes.sh`, `message-errors.sh`, `events-observer.sh`, `observe-events.sh`, `expected-failure.sh`, `expected-pairs.sh` | The shared harness of [correctness reproductions](#correctness-reproductions): the burst load and its accepted-input ledger, the negative-outcome and message-error counters, the error-event observers that run inside containers of the image, the expected failure of a red run, and the expected pairs of a correlation |
 | `outward-tls.sh`, `tls-probe.py`, `tls-probe-openssl.cnf` | The three-node leader crash's outward TLS observations, the restricted TLS probe that runs inside the pinned Python image, and the probe's OpenSSL configuration |
@@ -480,7 +481,8 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-backup-fault` | The option rules of `backup-fault`, `restore-fresh-cluster` and `backup-cycles`. It also checks the [fault backup verdict](#backup-faults) against synthetic reports: a clean refusal; a refusal that left the destination or a `.nervix-backup-` staging file; a failure without a JSON report or without a backup failure reason; an uncertain failure that keeps its execution reference; a success without an archive; leader-crash archives whose cut was engaged before and after the crash; and an archive whose cut released while the acknowledgement gate held |
 | `just test-chaos-restore` | The option rules of `restore-fault` and `restore-volume`; the padded guest generator's bounds and layout; the node sampler's records, the staging verdicts read from them, including a pair of samples across a restart; and the [restore verdict](#restore-faults) against synthetic reports: a completed restore, one without every step applied, an incomplete one with and without its one failed step, a refusal before and after its target exists, an uncertain failure and an end without a JSON report; and the padded guest's checkpoint wait over a typed WASM state page that is confirmed, uncommitted, left entries unread or was refused |
 | `just test-chaos-backup-state` | The [deduplicator and window verdict](#backup-cycles) over an exact set of outputs and one with replayed copies. It also checks the outputs that a restore which lost deduplicator keys, lost or doubled a window's retained rows, changed a record or dropped an output would produce, and malformed and missing inputs |
-| `just test-chaos-stateful-verifiers` | The state, clock and window verdicts; the milestone's checkpoint wait over a typed WASM state page that is confirmed, unconfirmed, left entries unread or was refused; and the stateful placement read from every entity's `DESCRIBE` answer, `DESCRIBE INFERENCER`'s unit lines included, unprefixed for a single unit and under each partition's label, on the state owner and off a faulted one |
+| `just test-chaos-stateful-verifiers` | The state, clock and window verdicts, with a branch's reported reset accepted only where its output shows it and every other loss silent, and the per-key order of a per-partition emitter across a branch's previous and current partitions; the milestone's checkpoint wait over a typed WASM state page that is confirmed, unconfirmed, left entries unread or was refused; and the stateful placement read from every entity's `DESCRIBE` answer, `DESCRIBE INFERENCER`'s unit lines included, unprefixed for a single unit and under each partition's label, on the state owner and off a faulted one |
+| `just test-chaos-repartition-verifiers` | The option rules of [repartition](#repartition), and its recovery and transition verdicts against synthetic transcripts: a replicated holder crash that reported every forced recovery, a moved unit with no recovery report or still on the killed node, a replicated deployment that reset a holding unit, a fault whose node owned nothing, a holder crash without replicas that reported every reset and one whose holder lost a key without naming its component or reported a promotion; a transition open at the fault that retired, one whose holder had already given its key away, one that never retired or had retired before the fault, a node still in the previous epoch or counting a pending key, a retirement logged before the fault, a change to another count and a materialized row lost while the transition retired. The stateful self-test judges the processors' reported resets and the partitioned emitter's order |
 | `just test-chaos-inspection-verifiers` | The option rules of `--inspect-state`; its [reads](#state-inspection-during-failover) through the production CLI requests, which take the answer from stdout when the report of a refused read lands inside it or comes first, when a JSON Lines read is refused after its records and when other output on stderr lands inside its records or inside `DESCRIBE CLUSTER`; the observation normalizer; and the verdict on passing evidence and on each way a report can name the wrong owner, process or stage, lose durable state, hold rows its input never carried or accept a stale continuation |
 | `just test-chaos-lifetimes-verifiers` | The option rules of `lifetimes`, and its [verdicts](#lifetimes) against synthetic ledgers: records enriched with their branch's profile, with an ignored lower or equal timestamp's version, or before a replacement applied; a lost parked record; repeats with and without a fault, before and past the milestone; generated rows of a state never held or going back; malformed and lost windows; a rotation that evicted nothing; an expiring branch that never expired or kept its first profile; a lost late record; and buffered records that were not held or waited for their flush interval |
 | `just test-chaos-endpoint-verifiers` | The option rules of `endpoints`, and its [route and WebSocket verdicts](#endpoints) against synthetic ledgers: accepted records that reach both domains, or a withdrawn domain's route; a lost, repeated, altered or unsent record; a record never accepted or abandoned; a client that stopped early; a bound route that answered 404; a retained connection that was refused with 1013, closed otherwise or not probed; a delivered probe; and a lost, repeated or altered frame |
@@ -981,6 +983,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `parameter-live` | 3 | None; two `ALTER CLUSTER SET` changes applied live | 1 s | 1,000, 1,800 s |
 | `prerequisite-refusal` | 3 | A graceful stop of a follower, a start with a Raft heartbeat outside the compatibility bound, and its return | 1 s | 1,000, 1,800 s |
 | `stateful` | 1 or 3; one node only with no fault or a cluster restart; `--inspect-state` three nodes with an owner crash | None, or a crash, pause or partition of the state owner, or a cluster restart | 1 s, and `state-load` at 1 s | 1,000, 2,700 s |
+| `repartition` | 3 | A change of the stateful parametrizer's partition count, declared or inherited, then none, or a crash of the node holding the moving keys or of the node claiming them before the change retires | 1 s, and `state-load` at 1 s | 1,000, 2,700 s |
 | `endpoints` | 1 or 3; one node only with no fault or a cluster restart | None, or a crash or partition of the endpoint owner, or a cluster restart | 1 s, and HTTP endpoint intake at 250 ms | 1,000, 1,800 s |
 | `binding-endpoints` | 1 or 3; one node only with no fault or a cluster restart | None, graceful owner stop/restart, owner crash/restart, or cluster restart | 1 s, and typed package submissions at 250 ms | 1,000 baseline records plus 400 binding records, 1,800 s |
 | `lifetimes` | 1 or 3; one node only with no fault or a cluster restart | None, or a crash or partition of the state owner, or a cluster restart | 1 s, and `life-load` at 500 ms | 1,000, 2,700 s |
@@ -2370,6 +2373,134 @@ No read is answered by a replica beside the owner: every read is answered by the
 owner. A failing verdict is a product finding. `results/stateful-progress.json` records the owners,
 stages, outage refusals and failover refusals the verdict saw, and the answer to the stale
 continuation.
+
+### Repartition
+
+```bash
+just chaos run repartition --image nervix:al2023 --fault holder-crash
+just chaos run repartition --image nervix:al2023 --fault claimant-crash
+just chaos run repartition --image nervix:al2023 --fault holder-crash --state-replicas 0
+just chaos run repartition --image nervix:al2023 --partitioning inherited --fault holder-crash
+just chaos run repartition --image nervix:al2023 --partitioning inherited-group --fault claimant-crash
+just chaos run repartition --image nervix:al2023
+```
+
+The scenario runs the [stateful](#stateful) graph, its traffic, its milestone and its processor
+verdicts on three nodes, and changes the partition count of the graph's parametrizer
+`chaos_state_branch` in the middle of the run, as [Changing the partition
+count](relay.md#changing-the-partition-count) describes. The change begins while the load holds, so
+every key it moves still lies in its previous partition. The fault then kills the node that holds
+those keys or the node that claims them, and restarts it before the change retires.
+
+**The change.** `--partitioning` selects how the partitions change:
+
+- `declared` (the default) declares `PARTITIONS 4` and runs
+  `ALTER PARAMETRIZER chaos_state_branch SET PARTITIONS 8`. A key lies in the first eight bytes of
+  `blake3("nervix/branch-key" + its canonical key JSON)`, read little-endian, modulo the count, so
+  `alpha` moves from partition 2 to 6 and `beta` from 0 to 4.
+- `inherited` and `inherited-group` declare `PARTITIONS INHERITED` over sources of 12 partitions.
+  The load and the profiles are keyed by branch with the consistent partitioner, the CRC32 of the
+  key modulo the partition count, so `alpha` lies in partition 10 and `beta` in 7. `inherited` reads
+  both sources with `OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION`, one reader instance with
+  each partition, and `inherited-group` with their consumer groups, one reader each. The run grows
+  both topics to 16 partitions in one administration request,
+  `kafka-topics.sh --alter --topic '^chaos_(state|profile)_input$' --partitions 16`, so the leader
+  never observes the co-partitioned sources with different counts. Under 16, `alpha` stays in 10 and
+  `beta` moves to 3.
+
+`fixtures/repartition.plexus` adds the emitter `chaos_partitioned_emitter`:
+`INSTANCES PER PARTITION` over the counted relay, `MODE ACK SEQUENTIAL`, writing each parametrizer
+partition `p` to partition `p` of the 16-partition topic `chaos_partitioned_output` with
+`PARTITION FROM BRANCH`. Each branch's output there names the partition its key lay in.
+
+**Placement.** The run names three roles. The leader runs both ingestors, except an `inherited`
+reader, whose instances run with their partitions. The holder node, a follower, runs every unit of
+the stateful graph. The claimant node, the other follower, runs the units of the partitions the
+moving keys enter: for a declared change, one `RELOCATE ... PARTITION p` moves partitions 4 and 6 of
+every entity, with the emitter's instances, onto it after the change began and the new profile
+partitions claimed their rows; for inherited partitions, which exist before the change, partition 3
+moves before the topics grow. An inherited run places nothing before `DESCRIBE PARAMETRIZER`
+shows the 12 partitions the parametrizer observed and every entity runs 12 units. Units the change
+creates for partitions no key enters may run anywhere. The parametrizer's own units, which the
+scheduler places and `RELOCATE` cannot name, stay where they were placed.
+
+**The timeline.**
+
+1. Profile versions 1 and 2, the milestone at 100 records and the volatile records follow the
+   stateful scenario. With `inherited`, whose offsets stay inside Nervix, the milestone counts the
+   source as acknowledged once the counted output holds one row for each record; the consumer groups
+   of the other variants must commit every partition.
+2. With the load holding after the volatile records and profile version 3, the run requires the
+   source acknowledged through them and every output stable, then begins the change.
+3. `DESCRIBE PARAMETRIZER chaos_state_branch` must show the new count, `partition epoch: 2` and
+   `previous partitions`. A declared change's new partitions claim the profile rows at once; the run
+   waits until no unit of `chaos_profiles` holds or claims a row, checks that both rows still hold
+   profile version 3, then places the claimants.
+4. Every lazily claimed entity, the deduplicator, the window, the WASM processor and the
+   inferencer, must still hold each moving key in its previous partition (`held=1`), and an
+   inherited materialized relay its rows. No record has reached a claimant yet, so every processor
+   key is pending. The run holds five snapshot intervals, so the claimed rows reach their replicas.
+
+**The fault.** Immediately before it, the run reads `DESCRIBE PARAMETRIZER`, `SHOW CLUSTER STATUS`
+and the boundaries, the partitioned output's end offset in each partition included. `--fault`
+selects it:
+
+- `holder-crash` kills the holder node.
+- `claimant-crash` kills the claimant node.
+- `none` releases the load and kills nothing.
+
+A node fault releases the load only once Docker's events prove the kill, so no claim begins before
+it. After a holder crash, the claimants receive the next records and their claims wait while the
+holder's units fail over, then claim each key from the unit that took its state over. After a
+claimant crash, the next records wait for the claimants' failover, and the promoted claimants claim
+every key from the live holders.
+
+While the node is down, the survivors must settle, every unit the node owned must run on a live node
+and report `transition_from=<node>`, and the outputs must advance. The same container then restarts.
+`--state-replicas 0`, accepted only with a declared `holder-crash`, deploys no state replica, so the
+holder's units come back through forced recovery with their state reset. A claim then finds nothing,
+and each key continues as a new branch from its first record after the fault.
+
+**The verdicts.** Once the traffic ended, the run writes profile version 4. A relay owner keeps a
+row for the TTL after the row's last write, so the rows the retirement is judged by are still
+within their TTL, and an inherited relay moves a row only when the row is written again. The run
+then waits up to 180 seconds for the transition to retire, and judges:
+
+- **The processors.** `verify-state-evidence.sh` judges the stateful outputs as the stateful
+  scenario does, with the fault's boundary and the resets the recovery report names. A branch whose
+  holding unit reported resetting a component may lose what that component held when the fault
+  began and must then behave as a new branch: each key seen before the fault passes the
+  deduplicator on its first occurrence after it and never again, the window loses only the rows of
+  the window open at the fault and aggregates from the first record after it, the guest counts
+  again from one and never below the records since, and the inferencer continues from zero. A
+  reported reset the output does not show fails, because the run did not exercise a genuine loss.
+  Every other loss is silent and fails. Each verdict reports its branches' losses as
+  `state_loss.reported` or `state_loss.silent`.
+- **The partitioned emitter.** `verify-state-evidence.sh partitioned` reads every partition of
+  `chaos_partitioned_output`, each record with its partition and offset. Every accepted record must
+  be published, only to its branch's partitions, a moving branch through both, and each branch's
+  first occurrences must follow its source order across them, its previous partition first. Replays
+  are permitted only after the fault.
+- **The recovery report.** `verify-repartition-evidence.sh recovery` compares `SHOW CLUSTER STATUS`
+  before the fault and after recovery. Every unit the killed node owned must run on another node and
+  report `transition_from=<node>`. With a replica, no unit that held a moving key's state may report
+  `state_recovery=reset`. A unit that never held a branch wrote no checkpoint, so its promotion
+  reports `reset`, with `branch_lifecycle:missing_checkpoint` among its resets, although it lost
+  nothing; the verdict lists those apart. Without a replica, each unit holding a moving key's state
+  must report `reset` and name that state's component among its resets; a unit that keeps no
+  state, such as a relay that is not materialized or an emitter, reports `unverified`, which is
+  not judged. The branches those resets name are the resets the processor verdicts read.
+- **The transition.** `verify-repartition-evidence.sh transition` requires the change to have begun
+  the epoch with both counts, every holding unit to still hold its moving key when the fault began,
+  and then the retirement: no `previous partitions`, every node's
+  `nervix_parametrizer_partition_epoch` at 2 and `nervix_parametrizer_partition_keys_pending` at 0,
+  a positive sum of `nervix_parametrizer_partition_keys_claimed_total`, a node log line
+  `retired a partition transition` for epoch 2 after the fault began, and both branches' rows in
+  `SHOW RELAY chaos_profiles MATERIALIZED STATE` at profile version 4 after the retirement.
+
+`repartition/verdict-*.json` keeps each verdict. A failing verdict is a product finding, and the run
+continues to the baseline ledger before it exits nonzero. `results/repartition-progress.json`
+records the partitioning, the roles, the boundaries, the resets, the timings and every verdict.
 
 ### Endpoints
 
@@ -3868,6 +3999,7 @@ The `smoke` suite runs in seven shards:
 | 3 | `window-result` | `window-result --nodes 3` | 8 |
 | 3 | `window-terminal` | `window-terminal --nodes 3` | 20 |
 | 4 | `stateful-partitions-3-owner-crash` | `stateful --nodes 3 --state-partitions 4 --fault owner-crash` | 25 |
+| 4 | `repartition-holder-crash` | `repartition --fault holder-crash` | 20 |
 | 5 | `binding-endpoints-1` | `binding-endpoints --nodes 1 --fault none` | 10 |
 | 5 | `binding-endpoints-3-owner-stop` | `binding-endpoints --nodes 3 --fault owner-stop` | 12 |
 | 5 | `binding-endpoints-3-owner-crash` | `binding-endpoints --nodes 3 --fault owner-crash` | 12 |
@@ -3913,13 +4045,13 @@ shards:
 | 9 | `stateful-3-owner-pause` 20; `stateful-3-owner-partition` 25; `stateful-3-cluster-restart` 22; `domain-time-3-voter-partition` 25 |
 | 10 | `backup-cycles-1` 10; `backup-cycles-3` 12; `restore-into-fresh-cluster` 12; `backup-under-owner-crash` 14; `restore-under-leader-crash` 12; `restore-under-owner-crash` 11; `restore-staging-volume` 11 |
 | 11 | `backup-under-leader-crash` 14; `backup-under-partition` 15; `rolling-restart-during-backup-stream` 20; `restore-under-leader-partition` 20; `restore-reclamation-under-owner-crash` 19 |
-| 12 | `endpoints-1` 10; `endpoints-1-cluster-restart` 12; `endpoints-3` 10; `endpoints-3-owner-crash`, `endpoints-3-owner-partition`, `endpoints-3-cluster-restart` 12 each |
-| 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22 |
+| 12 | `endpoints-1` 10; `endpoints-1-cluster-restart` 12; `endpoints-3` 10; `endpoints-3-owner-crash`, `endpoints-3-owner-partition`, `endpoints-3-cluster-restart` 12 each; `repartition-group-claimant-crash` (`--partitioning inherited-group --fault claimant-crash`) 21 |
+| 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22; `repartition-inherited-holder-crash` (`--partitioning inherited --fault holder-crash`) 20 |
 | 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each |
-| 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12 |
-| 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10 |
+| 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20 |
+| 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 21 |
 | 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `inspection-3-owner-crash` 30 |
-| 18 | `capability-roll` 10; `parameter-return` 9; `parameter-live` 7; `prerequisite-refusal` 10 |
+| 18 | `capability-roll` 10; `parameter-return` 9; `parameter-live` 7; `prerequisite-refusal` 10; `acknowledgements` 15; `inferencer-errors` 8; `repartition-holder-loss` (`--fault holder-crash --state-replicas 0`) 24 |
 
 A few soak entries need explanation:
 
@@ -3946,6 +4078,14 @@ A few soak entries need explanation:
   image of the base revision took under ten, more than five of them the wait for sources that never
   settle there, so the budget holds either image. The first runs on the CI worker against the image
   of the fix measure it again.
+- **The repartition entries.** The [repartition](#repartition) runs join smoke shard 4 and soak
+  shards 12, 13, 15, 16 and 18 with about two and a half times their duration.
+  `repartition-holder-crash` first took 7 minutes 58 seconds on the CI worker, so it has 20
+  minutes. On a developer worker, where it took 3 percent less, `repartition-inherited-holder-crash`
+  took as long and has 20 minutes, `repartition-group-claimant-crash` and
+  `repartition-claimant-crash` took up to 8 minutes and have 21, and `repartition-holder-loss`,
+  whose holders come back without a replica, took 9 minutes 19 seconds and has 24. The first soak
+  runs on the CI worker measure them again.
 - **Shard 18.** The [node-settings](#node-setting-changes) entries of smoke shard 7, with the same
   estimated budgets, so the soak still runs every delivered scenario.
 
@@ -4278,6 +4418,18 @@ Its limits:
 - **State publication.** A stateful run's durability verdicts for the deduplicator, window and
   materialized relay rest on a drained and held boundary, because the image exposes no publication
   milestone for them.
+- **Repartition.** The fault lands while every moving key still lies in its holding unit, before
+  any claim began, and the claims run during and after the outage. A kill inside one key's release,
+  installation and forget is left to the claim protocol's Cucumber and Shuttle checks. A holder
+  killed just after its keys' claims settled comes back from a replica that still holds them, and
+  the transition waits for their TTL ([Partition moves: keep no stale copy of a claimed key on a
+  promoted holder](https://app.clickup.com/t/1k5v1m772wz)). The
+  parametrizer's own units, which the scheduler places and `RELOCATE` cannot name, stay where they
+  were first placed, and `SHOW CLUSTER STATUS` does not list them, so whether a fault reached them is
+  not judged. The inherited variants grow both co-partitioned sources in one administration request,
+  so the leader never observes them with different counts; sources grown one after the other leave
+  their readers stopped ([Inherited partitions: publish the grown epoch once co-partitioned sources
+  agree again](https://app.clickup.com/t/1k5v1m772ur)).
 - **The clock authority.** It is unobservable, so the domain-time verdict identifies it by the round
   whose fault stalled every surviving observer.
 - **Node settings.** A node-settings run starts every node through `node-launch.sh` instead of the

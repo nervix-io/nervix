@@ -309,11 +309,23 @@ const DATA: u8 = 0x0;
 const HEADERS: u8 = 0x1;
 const RST_STREAM: u8 = 0x3;
 const SETTINGS: u8 = 0x4;
+const PING: u8 = 0x6;
 const GOAWAY: u8 = 0x7;
 const WINDOW_UPDATE: u8 = 0x8;
 
 /// The SETTINGS flag that acknowledges the other side's settings (RFC 9113 section 6.5).
 const ACK: u8 = 0x1;
+
+/// The HEADERS flag that ends a header block (RFC 9113 section 6.2).
+const END_HEADERS: u8 = 0x4;
+
+/// A response head of `:status: 200` alone: HPACK's static table entry 8 as an indexed field
+/// (RFC 7541 section 6.1 and Appendix A).
+const STATUS_OK_HEAD: &[u8] = &[0x88];
+
+/// The opaque data of the pings a scripted peer sends, so that their acknowledgements are told
+/// apart from the client's own keepalive pings.
+const PEER_PING: [u8; 8] = *b"scripted";
 
 /// A SETTINGS identifier (RFC 9113 section 6.5.2).
 const HEADER_TABLE_SIZE: u16 = 0x1;
@@ -417,6 +429,44 @@ impl ScriptedPeer {
     /// Sends a DATA frame on `stream` after the client cancelled the call it carried.
     async fn late_data(&mut self, stream: u32) {
         self.write_frame(DATA, 0, stream, b"late").await;
+    }
+
+    /// Answers the call on `stream` with a response head and leaves its body open.
+    async fn answer(&mut self, stream: u32) {
+        self.write_frame(HEADERS, END_HEADERS, stream, STATUS_OK_HEAD)
+            .await;
+    }
+
+    /// Whether the client still serves the connection after every frame sent before: it
+    /// acknowledges a ping sent now unless it ends the connection first, which it does with
+    /// GOAWAY(ENHANCE_YOUR_CALM).
+    async fn still_served(&mut self) -> bool {
+        self.write_frame(PING, 0, 0, &PEER_PING).await;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let frame = self.read_frame().await;
+            match frame.kind {
+                PING if frame.payload == PEER_PING => return true,
+                GOAWAY => {
+                    assert_eq!(frame.error_code(), h2::Reason::ENHANCE_YOUR_CALM);
+                    return false;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// How many DATA frames of `frame` the client takes on the answered call on `stream` before it
+    /// ends the connection, each sent once the client has acknowledged everything before it.
+    async fn frames_taken(&mut self, stream: u32, frame: &[u8], most: usize) -> usize {
+        for taken in 0..=most {
+            nervix_primitives::task::consume_budget().await;
+            self.write_frame(DATA, 0, stream, frame).await;
+            if !self.still_served().await {
+                return taken;
+            }
+        }
+        panic!("the client took more than {most} DATA frames without ending the connection")
     }
 
     async fn write_frame(&mut self, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
@@ -747,9 +797,9 @@ async fn calls_beyond_the_declared_queue_wait_while_the_connection_opens() {
     assert_eq!(calls_taken_while_connecting(declared).await, 4);
 }
 
-/// The client remembers the declared number of calls it cancelled: a frame for one of them is
-/// ignored, and a frame for a cancelled call beyond them is answered with RST_STREAM(STREAM_CLOSED),
-/// as for a stream the client never heard of.
+/// The client remembers the declared number of calls it most recently cancelled: a frame for one of
+/// them is ignored, and a frame for an earlier cancelled call, which a later one displaced, is
+/// answered with RST_STREAM(STREAM_CLOSED), as for a stream the client never heard of.
 #[nervix_primitives::test]
 async fn the_client_remembers_the_declared_number_of_cancelled_calls() {
     let defaults = ConnectOptions::default();
@@ -759,11 +809,11 @@ async fn the_client_remembers_the_declared_number_of_cancelled_calls() {
     for _ in 0..51 {
         cancelled.push(cancelled_call(&channel, &mut peer).await);
     }
-    let last_remembered = cancelled[49];
-    let first_forgotten = cancelled[50];
+    let first_forgotten = cancelled[0];
+    let oldest_remembered = cancelled[1];
     // A reset for the remembered call would come first: the client resets in the order frames
     // arrive.
-    peer.late_data(last_remembered).await;
+    peer.late_data(oldest_remembered).await;
     peer.late_data(first_forgotten).await;
     assert_eq!(
         peer.closed_resets_through(first_forgotten).await,
@@ -776,8 +826,8 @@ async fn the_client_remembers_the_declared_number_of_cancelled_calls() {
         ..ConnectOptions::default()
     };
     let (channel, mut peer) = channel_to_scripted_peer(declared).await;
-    let remembered = cancelled_call(&channel, &mut peer).await;
     let forgotten = cancelled_call(&channel, &mut peer).await;
+    let remembered = cancelled_call(&channel, &mut peer).await;
     peer.late_data(remembered).await;
     peer.late_data(forgotten).await;
     assert_eq!(peer.closed_resets_through(forgotten).await, vec![forgotten]);
@@ -794,16 +844,16 @@ async fn the_client_remembers_the_declared_number_of_cancelled_calls() {
 async fn the_client_forgets_a_cancelled_call_after_the_declared_duration() {
     let defaults = ConnectOptions::default();
     assert_eq!(defaults.reset_stream_duration, Duration::from_secs(1));
-    // An hour outlasts the test. With one call remembered, a second cancelled call is forgotten at
-    // once and marks where a reset for the first would have come.
+    // An hour outlasts the test. With one call remembered, a second cancelled call displaces the
+    // first, which then marks where a reset for the second would have come.
     let lasting = ConnectOptions {
         remembered_reset_streams: NonZeroU32::MIN,
         reset_stream_duration: Duration::from_secs(60 * 60),
         ..ConnectOptions::default()
     };
     let (channel, mut peer) = channel_to_scripted_peer(lasting).await;
-    let remembered = cancelled_call(&channel, &mut peer).await;
     let forgotten = cancelled_call(&channel, &mut peer).await;
+    let remembered = cancelled_call(&channel, &mut peer).await;
     peer.late_data(remembered).await;
     peer.late_data(forgotten).await;
     assert_eq!(peer.closed_resets_through(forgotten).await, vec![forgotten]);
@@ -831,11 +881,12 @@ async fn resets_before_the_client_gives_up(options: ConnectOptions, errors: usiz
         ..options
     };
     let (channel, mut peer) = channel_to_scripted_peer(remembering_one).await;
-    let _remembered = cancelled_call(&channel, &mut peer).await;
     let mut forgotten = Vec::with_capacity(errors);
     for _ in 0..errors {
         forgotten.push(cancelled_call(&channel, &mut peer).await);
     }
+    // The last cancelled call displaces every earlier one from the client's memory.
+    let _remembered = cancelled_call(&channel, &mut peer).await;
     let mut resets = 0;
     for stream in forgotten {
         nervix_primitives::task::consume_budget().await;
@@ -877,6 +928,64 @@ async fn the_client_ends_a_connection_after_the_declared_number_of_error_resets(
         ..ConnectOptions::default()
     };
     assert_eq!(resets_before_the_client_gives_up(declared, 3).await, 2);
+}
+
+/// How many DATA frames of `frame` the node may send on one answered call, whose body the caller
+/// never reads, before the client ends the connection.
+async fn frames_an_unread_call_takes(options: ConnectOptions, frame: &[u8]) -> usize {
+    let (channel, mut peer) = channel_to_scripted_peer(options).await;
+    let call = open_call(&channel).await;
+    let request = peer.next(HEADERS).await;
+    peer.answer(request.stream).await;
+    let taken = peer.frames_taken(request.stream, frame, 100_000).await;
+    drop(call);
+    drop(channel);
+    taken
+}
+
+/// The framing overhead of small DATA frames the client holds unread is bounded by the declared
+/// share of its connection window: every one-byte frame counts 255 bytes, its shortfall from 256,
+/// so a budget of `budget` bytes takes `budget / 255` of them and ends the connection with
+/// GOAWAY(ENHANCE_YOUR_CALM) at the next. The share scales with the window it is a share of.
+#[nervix_primitives::test]
+async fn small_unread_data_frames_end_a_connection_beyond_the_declared_share_of_its_window() {
+    let defaults = ConnectOptions::default();
+    assert_eq!(defaults.data_frame_budget_permille.get(), 500);
+    let narrow = |permille: u32, window: u32| ConnectOptions {
+        connection_window_bytes: NonZeroU32::new(window).assured("a positive window"),
+        data_frame_budget_permille: NonZeroU32::new(permille).assured("a positive share"),
+        ..ConnectOptions::default()
+    };
+    // Half of 65,535 bytes is 32,767, which 128 frames' 32,640 bytes fit and 129 exceed.
+    assert_eq!(
+        frames_an_unread_call_takes(narrow(500, 65_535), b"x").await,
+        128
+    );
+    // A tenth of the same window is 6,553 bytes: 25 frames.
+    assert_eq!(
+        frames_an_unread_call_takes(narrow(100, 65_535), b"x").await,
+        25
+    );
+    // A tenth of twice the window is 13,107 bytes: 51 frames.
+    assert_eq!(
+        frames_an_unread_call_takes(narrow(100, 131_070), b"x").await,
+        51
+    );
+}
+
+/// The node may send each call one empty DATA frame that ends nothing when it opens and again after
+/// each nonempty DATA frame, and the declared number of others over the connection's life; the
+/// client ends the connection with GOAWAY(ENHANCE_YOUR_CALM) at the next.
+#[nervix_primitives::test]
+async fn empty_data_frames_end_a_connection_beyond_the_declared_number() {
+    let defaults = ConnectOptions::default();
+    assert_eq!(defaults.max_empty_data_frames.get(), 100);
+    assert_eq!(frames_an_unread_call_takes(defaults, b"").await, 101);
+    let declared = ConnectOptions {
+        max_empty_data_frames: NonZeroU32::new(3).assured("a positive count"),
+        ..ConnectOptions::default()
+    };
+    assert_eq!(frames_an_unread_call_takes(declared, b"").await, 4);
 }
 
 /// Before the node's first SETTINGS frame says how many calls it allows, the client opens 100, the

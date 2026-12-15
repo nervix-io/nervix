@@ -124,6 +124,20 @@ const ZEROMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     ],
 };
 
+/// The most bytes of a PING command the driver of a ZEROMQ PUSH holds per connection while it
+/// skips a peer's heartbeats: one frame header and one PING body, each the longest its protocol
+/// allows.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "ZMTP 3.0 (RFC 23) gives a frame header at most 9 bytes, and ZMTP 3.1 (RFC 37) \
+                  gives a PING command's body at most 23: the name's length, PING, a 2-byte TTL \
+                  and at most 16 bytes of context"
+    )
+)]
+const ZEROMQ_PING_FRAME_BYTES: u64 = 9 + 23;
+
 /// What the connector of a ZEROMQ PUSH holds and how long it waits.
 const ZEROMQ_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
@@ -157,6 +171,15 @@ const ZEROMQ_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
                 overflow: BufferOverflow::CloseSession,
             },
         },
+        DeclaredBuffer {
+            holds: "a PING command a peer sends for its heartbeats once its handshake is done, \
+                    per connection, which the driver skips without answering; a frame that cannot \
+                    be a PING closes that peer's connection from its first bytes",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Bytes(ZEROMQ_PING_FRAME_BYTES),
+                overflow: BufferOverflow::CloseSession,
+            },
+        },
     ],
     waits: &[
         DeclaredWait {
@@ -175,7 +198,9 @@ const ZEROMQ_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
     ],
     driver_limits: &[
-        "The driver has no heartbeat.",
+        "The driver sends no heartbeat and answers none: it skips the PING commands a peer sends, \
+         so a peer with heartbeats on closes its connection when no record reaches it within its \
+         heartbeat timeout after a PING.",
         "Within `connect_timeout_ms` the driver retries a refused connection by itself, with no \
          setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s \
          apart. Any other failure to connect ends the attempt.",

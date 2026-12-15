@@ -1,6 +1,60 @@
 @backup_wait @deloxide_stress_restore
 Feature: Bounded multi-domain backup waits and exact recovery
 
+  Scenario Outline: A second backup waits for the same domain without writing refused acquisitions
+    Given a <cluster_size> node nervix cluster is started
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      START;
+      """
+    Then the current leader node is saved as placeholder "leader"
+    Given the backup cut for domain "{{domain}}" will pause once it holds its lease
+    When the CLI begins backing up "domain {{domain}} --timeout 3m" from node "{{leader}}" into "holding-lease.nvxb" in the background
+    Then the backup cut for domain "{{domain}}" has reached its lease pause
+    When a second backup waits quietly and completes when the first backup is released
+    Then the background CLI backup finishes
+    And the CLI backup succeeded with a JSON report naming domain "{{domain}}"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A backup starts when a local alteration gives back its guard
+    Given a <cluster_size> node nervix cluster is started
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      START;
+      """
+    Then the current leader node is saved as placeholder "leader"
+    Given a local alteration will hold the active domain while the backup tries to start
+    When the CLI begins backing up "domain {{domain}} --timeout 3m" from node "{{leader}}" into "after-alteration.nvxb" in the background
+    And that local alteration releases its guard after the backup has had time to wait
+    Then within "30s" the background CLI backup finishes
+    And the CLI backup succeeded with a JSON report naming domain "{{domain}}"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario: A backup that cannot take the alteration guard names that phase when it times out
+    Given a 1 node nervix cluster is started
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      START;
+      """
+    Then the current leader node is saved as placeholder "leader"
+    Given a local alteration will hold the active domain while the backup tries to start
+    When the CLI backs up "domain {{domain}} --timeout 10s" from node "{{leader}}" into "alteration-expired.nvxb" reporting JSON
+    Then the CLI backup failed with JSON error code "BACKUP_REFUSED"
+    And the CLI backup failure mentions "phase=alteration_guard"
+    And backup archive "alteration-expired.nvxb" does not exist
+    When that local alteration releases its guard after the backup has had time to wait
+
   Scenario Outline: A cluster backup recovers a first-domain lease release refused by a lapsed leader lease on <cluster_size> nodes
     Given a <cluster_size> node nervix cluster is started
     And the active domain is saved as placeholder "backup_base"

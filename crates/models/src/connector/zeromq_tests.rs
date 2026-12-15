@@ -193,9 +193,11 @@ fn a_pull_ingestor_holds_each_peers_message_to_the_clients_max_message_size() {
 /// A PUSH socket holds one message at a time, the record's own bytes, which a send hands to the
 /// driver and waits for it to write. It reads only the handshake from a peer, so its `READY`
 /// command is what the client's `max_message_size` holds on each connection, across at most
-/// `max_connections` connections of a listening socket.
+/// `max_connections` connections of a listening socket. After the handshake it reads only the
+/// PING commands of a peer's heartbeats, which it skips while it holds at most one of them, the
+/// longest ZMTP 3.1 allows, and anything else ends that peer's connection.
 #[test]
-fn a_push_emitter_holds_one_message_and_each_peers_handshake() {
+fn a_push_emitter_holds_one_message_and_each_peers_handshake_and_heartbeat() {
     let buffers = ZeroMqPushEmitter::CAPABILITIES.bounds.buffers;
 
     assert_eq!(
@@ -219,6 +221,10 @@ fn a_push_emitter_holds_one_message_and_each_peers_handshake() {
                 capacity: BufferCapacity::Setting("max_message_size"),
                 overflow: BufferOverflow::CloseSession,
             },
+            BufferBound::Bounded {
+                capacity: BufferCapacity::Bytes(32),
+                overflow: BufferOverflow::CloseSession,
+            },
         ]
     );
     assert!(buffers[0].holds.contains("without copying"));
@@ -228,6 +234,8 @@ fn a_push_emitter_holds_one_message_and_each_peers_handshake() {
             .holds
             .contains("at most max_connections connections")
     );
+    assert!(buffers[3].holds.contains("PING"));
+    assert!(buffers[3].holds.contains("without answering"));
 }
 
 /// No ZeroMQ entity declares data in transit without a bound.
