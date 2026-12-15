@@ -140,7 +140,9 @@ impl Runtime {
                 .force_flush_by_domain
                 .get(domain)
                 .map(|flushes| flushes.value().clone());
-            let flush_progress = flushes.as_ref().map(|flushes| flushes.observe_for_gate());
+            let flush_progress = flushes
+                .as_ref()
+                .map(|flushes| flushes.observe_completions());
             let owners = self.entity_drain_owners(scope);
             let mut last_flush = None;
             let counts = owners
@@ -221,7 +223,7 @@ impl Runtime {
                     .is_none_or(|before| motion.progressed_since(before))
                     && flushes
                         .as_ref()
-                        .is_some_and(|flushes| flushes.request_for_gate())
+                        .is_some_and(|flushes| flushes.request_for_drain())
                 {
                     tracing::trace!(%domain, %coordination, "entity gate requested a force flush");
                     last_flush = Some(motion);

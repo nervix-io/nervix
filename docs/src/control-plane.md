@@ -79,7 +79,9 @@ declarations, defaults and inspection of these capabilities.
 Coordination guarantees use the committed parameter record: forced-recovery budgets, handoff
 reconciliation polling, domain-drain polling and readiness propagation. An operation captures its
 applicable values at admission. A polling tick never restarts or extends the operation's deadline.
-An entity gate asks each participant to reply as soon as it drains. An exchange an operation sends
+An entity gate, a paused domain's drain, a backup cut's drain and a DROP's report ask every node
+at once, and each node replies, or announces its reading, as soon as it reaches the state they wait
+for. An exchange an operation sends
 waits for its peer for as long as the peer lives, bounded only by the operation's remaining budget, as
 [Liveness And Deadlines](./interconnect.md#liveness-and-deadlines) states. Startup reconciliation
 waits derive from the gossip round and remain cancellable during shutdown.

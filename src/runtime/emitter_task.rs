@@ -71,7 +71,7 @@ pub(in crate::runtime) struct EmitterConnectorContext {
     /// Cold observers retain this exact task's readiness, separately from pending-work errors.
     pub(super) readiness: Arc<AtomicBool>,
     /// Drain observers retain the registered counter independently of this context.
-    pub(super) confirmation_waits: Arc<AtomicUsize>,
+    pub(super) confirmation_waits: Arc<crate::runtime_drain_count::DrainCount>,
     /// The process-local metric store independently retains these children for inspection.
     pub(super) interactions: EmitterInteractionMetrics,
     pub(super) runtime: Runtime,

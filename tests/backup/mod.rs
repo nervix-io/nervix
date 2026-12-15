@@ -292,6 +292,69 @@ async fn then_backup_cut_paused(world: &mut ScenarioWorld, raw_domain: String) {
     .expect("the backup reaches the pause before its capture");
 }
 
+/// The cut reaches its pause before its capture within `bound` of this step, which a scenario takes
+/// right after it began the backup: its lease, its pause and its drain all fit in the bound.
+#[then(expr = "within {string} the backup cut for domain {string} reaches its pause")]
+async fn then_backup_cut_reaches_pause_within(
+    world: &mut ScenarioWorld,
+    bound: String,
+    raw_domain: String,
+) {
+    let bound = parse_duration_text(&bound).expect("step duration must be a valid duration");
+    let domain = scenario_domain(world, &raw_domain);
+    let started = Instant::now();
+    let reached = nervix_primitives::time::timeout(
+        bound,
+        world
+            .fault_injection
+            .wait_for_backup_cut_pause(&domain, BackupCutBoundary::Capture),
+    )
+    .await;
+    assert!(
+        reached.is_ok(),
+        "the backup cut for {domain} did not reach its capture within {bound:?}"
+    );
+    append_cucumber_log_line(&format!(
+        "the backup cut reached its capture {:?} after the step began",
+        started.elapsed()
+    ));
+}
+
+/// The cut reaches its pause before its capture within `bound` of the moment a preceding step
+/// released the work its drain was waiting for.
+#[then(
+    expr = "within {string} of the release the backup cut for domain {string} reaches its pause"
+)]
+async fn then_backup_cut_reaches_pause_after_release(
+    world: &mut ScenarioWorld,
+    bound: String,
+    raw_domain: String,
+) {
+    let bound = parse_duration_text(&bound).expect("step duration must be a valid duration");
+    let domain = scenario_domain(world, &raw_domain);
+    let released_at = world
+        .background_plexus_unblocked_at
+        .verified("a preceding step released the work the backup cut is waiting for");
+    let deadline = released_at
+        .checked_add(bound)
+        .assured("the scenario measures a short delay after the release");
+    let reached = nervix_primitives::time::timeout_at(
+        deadline,
+        world
+            .fault_injection
+            .wait_for_backup_cut_pause(&domain, BackupCutBoundary::Capture),
+    )
+    .await;
+    assert!(
+        reached.is_ok(),
+        "the backup cut for {domain} did not reach its capture within {bound:?} of the release"
+    );
+    append_cucumber_log_line(&format!(
+        "the backup cut reached its capture {:?} after the held work was released",
+        released_at.elapsed()
+    ));
+}
+
 /// Every cut waiting at the domain's capture continues, and every later one passes it.
 #[when(expr = "the backup cut pause for domain {string} is released")]
 fn when_backup_cut_pause_released(world: &mut ScenarioWorld, raw_domain: String) {

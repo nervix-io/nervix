@@ -91,8 +91,6 @@ use nervix_interconnect::{
     DescribeRelayResponse as RemoteDescribeRelayResponse, DiscardForcedOwnershipRecoveryRequest,
     DiscardOwnershipHandoffStateRequest as RemoteDiscardOwnershipHandoffStateRequest,
     DomainClockProgressRequest as RemoteDomainClockProgressRequest,
-    DomainDrainStatusRequest as RemoteDomainDrainStatusRequest,
-    DomainDrainStatusResponse as RemoteDomainDrainStatusResponse,
     EntityGateReleaseRequest as RemoteEntityGateReleaseRequest,
     EntityGateReleaseResponse as RemoteEntityGateReleaseResponse,
     EntityGateRequest as RemoteEntityGateRequest, EntityGateResponse as RemoteEntityGateResponse,
@@ -1081,7 +1079,7 @@ impl Application {
                 ),
                 subscription_sampler: SubscriptionSampler::default(),
                 interconnect: interconnect.clone(),
-                entity_drain_peers: Default::default(),
+                drain_peers: Default::default(),
                 completion_exchanges: completion_exchanges.clone(),
                 application_progress: application_progress.clone(),
                 domain_clock_attachments,
@@ -1862,9 +1860,6 @@ impl Application {
         service
             .register_domain_stop_handlers(&interconnect)
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
-        service
-            .register_entity_drop_handlers(&interconnect)
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
         interconnect
             .register_handler::<PublishResourceReplica, _, _>(move |context, request| {
                 let service = resource_replica_service.clone();
@@ -1975,29 +1970,6 @@ impl Application {
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 
-        let domain_drain_service = service.clone();
-        interconnect
-            .register_handler::<RemoteDomainDrainStatusRequest, _, _>(move |_context, request| {
-                let service = domain_drain_service.clone();
-                async move {
-                    let result = match service.apply_current_cluster_state().await {
-                        Ok(()) => {
-                            service
-                                .inner
-                                .runtime
-                                .force_flush_domain_if_idle(&request.domain);
-                            Ok(service.local_domain_drain_status(&request.domain))
-                        }
-                        Err(error) => Err(RemoteOperationFailure::failed(
-                            RemoteOperationSubject::domain(&request.domain),
-                            format!("{error:#}"),
-                        )),
-                    };
-                    RemoteDomainDrainStatusResponse { result }
-                }
-            })
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
-
         let entity_gate_service = service.clone();
         interconnect
             .register_handler::<RemoteEntityGateRequest, _, _>(move |_context, request| {
@@ -2044,7 +2016,7 @@ impl Application {
         service.register_partition_transition_retirement(shutdown.clone());
 
         service
-            .register_entity_drain_handler()
+            .register_drain_handler()
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 
         let entity_gate_release_service = service.clone();
@@ -2825,7 +2797,7 @@ impl Application {
         // still tracked, so none outlives the runtime.
         shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::ServiceTasks);
         service.inner.service_tasks.wait_stopped().await;
-        service.inner.entity_drain_peers.finish().await;
+        service.inner.drain_peers.finish().await;
         // An installation of the committed state that a background or service task, or a request
         // handler, began still runs in a task of the runtime admission, which holds the
         // installation turn until the installation ends. Taking the turn waits for the last one,

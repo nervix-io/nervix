@@ -12161,6 +12161,32 @@ async fn then_pending_entity_drain_is_observed(world: &mut ScenarioWorld, domain
     }
 }
 
+#[given(expr = "the next domain drain waiting for work in domain {string} is observed")]
+fn given_next_pending_domain_drain_is_observed(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    world
+        .fault_injection
+        .observe_next_pending_domain_drain(domain);
+}
+
+#[then(expr = "the domain drain waiting for work in domain {string} is observed")]
+async fn then_pending_domain_drain_is_observed(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    if nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world.fault_injection.wait_for_pending_domain_drain(&domain),
+    )
+    .await
+    .is_err()
+    {
+        panic!("no drain of {domain} found a node still holding work");
+    }
+}
+
 #[given(expr = "the next pending entity drain in domain {string} is forced to time out")]
 async fn given_next_pending_entity_drain_is_forced_to_time_out(
     world: &mut ScenarioWorld,
