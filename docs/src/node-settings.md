@@ -567,6 +567,10 @@ the time the process has to exit once its terminal teardown has finished, two se
 default, counted from the end of its save, which has no limit of its own; [Shutdown And
 Recovery](shutdown.md#the-shutdown-timeout) describes both, and [Process
 Exit](shutdown.md#process-exit) the exit.
+`--shutdown-fatal-timeout` (`NERVIX_SHUTDOWN_FATAL_TIMEOUT`) bounds the whole process after
+the first fatal service failure. Its default is `30s`. The startup log names the resolved
+setting, and `DESCRIBE CLUSTER` reports it for each admitted node. It is a node capability set
+at startup. [Fatal Shutdown](shutdown.md#fatal-shutdown) covers the phases and exit status.
 
 The complete parameter record stays allocation-free and `Copy`. Its validated parameter projection stores
 whole seconds and subsecond nanoseconds in eight bytes; every permitted duration, through
@@ -1655,7 +1659,7 @@ describes, defaults included.
 | `--transaction-idle-timeout`, `--transaction-tombstone-retention`, `--transaction-max-statements`, `--transaction-max-source-bytes`, `--transaction-max-open` | cluster parameter | transaction limits |
 | `--command-retry-validity`, `--command-outcome-retention-capacity` | cluster parameter | command execution |
 | `--memory-high-watermark`, `--memory-low-watermark`, `--memory-pressure-check-interval`, `--memory-pressure-resume-jitter` | node capability | memory pressure |
-| `--shutdown-timeout`, `--shutdown-task-grace-period` | node capability | shutdown |
+| `--shutdown-timeout`, `--shutdown-fatal-timeout`, `--shutdown-task-grace-period` | node capability | shutdown |
 | `--resource-max-archive-bytes`, `--resource-max-extracted-bytes`, `--resource-max-file-count` | cluster parameter | resources |
 | `--node-trace-export-sample-ratio`, `--node-trace-export-timeout`, `--node-trace-export-interval`, `--node-trace-export-queue-capacity`, `--node-trace-export-batch-spans` | node capability | trace export |
 | `--web-console-request-timeout`, `--web-console-connect-timeout`, `--web-console-retry-backoff`, `--web-console-retry-max-backoff`, `--web-console-restoration-backoff`, `--web-console-restore-frame-capacity` | node capability | [web console pacing](#web-console-pacing) |

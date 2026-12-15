@@ -37,7 +37,9 @@ use ubyte::ByteUnit;
 #[cfg(not(feature = "turmoil"))]
 use super::process_exit::{ProcessExit as _, ServerProcess};
 use super::{
-    NodeDetection, NodeSettings, client_link_bounds::ClientLinkBounds,
+    NodeDetection, NodeSettings,
+    client_link_bounds::ClientLinkBounds,
+    shutdown::{FatalCause, ShutdownCoordinator},
     startup::STORAGE_JOB_RESERVATION_BYTES,
 };
 use crate::{
@@ -169,6 +171,7 @@ pub(in crate::application) struct Preflight<'node> {
     pub(in crate::application) dns: &'node DnsConfiguration,
     pub(in crate::application) cpu_detection: crate::capacity::CpuDetection,
     pub(in crate::application) detection: &'node NodeDetection,
+    pub(in crate::application) shutdown: &'node ShutdownCoordinator,
 }
 
 /// One directory's facts: it exists, is writable, and lives on a volume of this capacity.
@@ -372,6 +375,8 @@ impl Preflight<'_> {
                 let refusal = unfinished.change_context(PreflightError::DetectionUnfinished {
                     timeout: detection_timeout,
                 });
+                self.shutdown
+                    .require_immediate_fatal_exit(FatalCause::NodePropertyDetection);
                 // A simulated node shares its process with the simulation, which supplies its
                 // properties, so its refusal returns as every other refusal does.
                 #[cfg(feature = "turmoil")]

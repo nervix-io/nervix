@@ -128,16 +128,25 @@ impl ServerProcessCluster {
     /// under the cluster's root, each in a file of its own.
     #[cfg(feature = "deloxide")]
     pub(crate) async fn start_diagnostic(node_count: usize) -> io::Result<Self> {
+        Self::start_diagnostic_with_options(node_count, &[]).await
+    }
+
+    #[cfg(feature = "deloxide")]
+    pub(crate) async fn start_diagnostic_with_options(
+        node_count: usize,
+        options: &[ServerProcessOption],
+    ) -> io::Result<Self> {
         let root = tempfile::Builder::new()
             .prefix("nervix-diagnostic-process-cluster-")
             .tempdir()?;
         let evidence = root.path().join(DEADLOCK_EVIDENCE_DIRECTORY);
         std::fs::create_dir(&evidence)?;
-        let option = ServerProcessOption::Written {
+        let mut options = options.to_vec();
+        options.push(ServerProcessOption::Written {
             option: "--deadlock-evidence-directory".to_string(),
             value: evidence.display().to_string(),
-        };
-        Self::start_in(root, node_count, &[option]).await
+        });
+        Self::start_in(root, node_count, &options).await
     }
 
     /// The directory every member of a cluster [`Self::start_diagnostic`] started records its
@@ -207,10 +216,29 @@ impl ServerProcessCluster {
         }
     }
 
-    /// What every launch of one member logged, a launch it relaunched after a lost bind included.
-    #[cfg(feature = "deloxide")]
+    /// What one member logged during its current launch.
     pub(crate) fn log(&self, node_id: &str) -> io::Result<String> {
-        self.member(node_id)?.whole_log()
+        self.member(node_id)?.log()
+    }
+
+    pub(crate) fn trigger_fatal_service_exit(&self, node: &str, service: &str) -> io::Result<()> {
+        self.member(node)?.trigger_fatal_service_exit(service)
+    }
+
+    pub(crate) async fn wait_for_log(&mut self, node: &str, fragment: &str) -> io::Result<()> {
+        self.member_mut(node)?.wait_for_log(fragment).await
+    }
+
+    pub(crate) async fn publish_http_eventually(
+        &mut self,
+        node: &str,
+        host: &str,
+        path: &str,
+        payload: &str,
+    ) -> io::Result<()> {
+        self.member_mut(node)?
+            .publish_http_eventually(host, path, payload)
+            .await
     }
 
     /// How many processes the members' current startups launched, a relaunch after a lost bind

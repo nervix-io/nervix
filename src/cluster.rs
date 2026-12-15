@@ -192,6 +192,7 @@ pub struct ClusterHandle {
     /// can close it before it asks the gossip server to stop.
     gossip_transport: InterconnectGossipTransport,
     chitchat_server: Mutex<Option<ChitchatHandle>>,
+    gossip_shutdown: CancellationToken,
     events: ClusterEvents,
     peer_health_state: watch::Sender<PeerHealthStateSnapshot>,
     /// What this node's probes found of every member's recorded run.
@@ -1658,6 +1659,7 @@ pub async fn start_cluster(settings: ClusterSettings) -> io::Result<ClusterHandl
         prerequisites,
         gossip_transport: transport,
         chitchat_server: Mutex::new(Some(chitchat)),
+        gossip_shutdown: CancellationToken::new(),
         events,
         peer_health_state: watch::channel(PeerHealthStateSnapshot::default()).0,
         run_probes: watch::channel(RunProbes::default()).0,
@@ -1680,6 +1682,11 @@ pub enum GossipServerEnd {
 }
 
 impl ClusterHandle {
+    /// This is cancelled immediately before the cluster intentionally stops its gossip server.
+    pub(crate) fn gossip_shutdown_token(&self) -> CancellationToken {
+        self.gossip_shutdown.clone()
+    }
+
     /// Waits for the gossip server to end, and returns how it did. The node's shutdown of it ends
     /// it as well, so the caller decides whether that end was expected.
     pub(crate) fn gossip_server_end(&self) -> impl Future<Output = GossipServerEnd> + use<> {
@@ -1705,12 +1712,9 @@ impl ClusterHandle {
     }
 
     pub async fn shutdown(&self) -> io::Result<()> {
+        self.gossip_shutdown.cancel();
         self.gossip_transport.close();
-        let chitchat_server = self.chitchat_server.lock().take();
-        let result = match chitchat_server {
-            Some(chitchat_server) => chitchat_server.shutdown().await.map_err(io::Error::other),
-            None => Ok(()),
-        };
+        let result = self.stop_gossip_server().await;
 
         let membership_task = self.membership_task.lock().take();
         if let Some(membership_task) = membership_task {
@@ -1723,6 +1727,14 @@ impl ClusterHandle {
         }
 
         result
+    }
+
+    pub(crate) async fn stop_gossip_server(&self) -> io::Result<()> {
+        let chitchat_server = self.chitchat_server.lock().take();
+        match chitchat_server {
+            Some(chitchat_server) => chitchat_server.shutdown().await.map_err(io::Error::other),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn subscribe_events(&self) -> broadcast::Receiver<MembershipChange> {

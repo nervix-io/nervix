@@ -2427,11 +2427,12 @@ a `CapacitySettingsError` beneath `AppError::InvalidCapacitySettings`. A
 setting that a test names for a node but that the server's command line does not read keeps clap's
 error beneath `AppError::ReadSettings`.
 
-A node whose gossip server ends while it runs stops with `AppError::GossipStopped` above a
-`GossipStopped`, whose reason is the server's own error, or that its task returned. The node logs it
-at `error` as `stopping this node` when it requests its own stop, and exits with it once the
-shutdown phases have run. A cluster identifier that is empty or longer than 128 bytes is a
-`ClusterIdError` beneath `AppError::InvalidClusterId`, and the node does not start.
+The unexpected end of a public listener or the gossip server is a `FatalCause` beneath
+`AppError::FatalShutdown`. The record identifies the service and whether it returned or failed.
+The node logs `fatal service failure; stopping this node` at `error` and exits with status `1`
+when safe shutdown finishes or its [fatal deadline](./shutdown.md#fatal-shutdown) expires. A
+cluster identifier that is empty or longer than 128 bytes is a `ClusterIdError` beneath
+`AppError::InvalidClusterId`, and the node does not start.
 
 The startup preflight runs once the settings have converted and before the node binds a listener
 or opens a store. Each check that fails is a `PreflightError` beneath `AppError::Preflight`, and

@@ -26,7 +26,7 @@ use ubyte::ByteUnit;
 use super::{Preflight, PreflightError, StagingDirectory};
 use crate::{
     application::{
-        NodeDetection, NodeSettings,
+        NodeDetection, NodeSettings, ShutdownCoordinator,
         client_link_bounds::{ClientLinkBounds, ClientLinkBoundsError},
     },
     capacity::{CapacitySettings, NodeMemory},
@@ -65,6 +65,7 @@ async fn refusal(
         dns: &dns,
         cpu_detection: crate::capacity::CpuDetection::Pending,
         detection: &detection,
+        shutdown: &ShutdownCoordinator::default(),
     };
     let Err(refusal) = preflight.run(None).await else {
         panic!("the preflight must refuse this node");
@@ -179,6 +180,7 @@ async fn a_quota_beyond_the_database_volume_refuses_the_node_naming_the_setting(
         dns: &DnsConfiguration::system(),
         cpu_detection: crate::capacity::CpuDetection::Pending,
         detection: &detection,
+        shutdown: &ShutdownCoordinator::default(),
     }
     .run(None)
     .await
@@ -231,6 +233,7 @@ async fn the_committed_claim_carries_the_database_volume_the_preflight_measured(
         dns: &DnsConfiguration::system(),
         cpu_detection: crate::capacity::CpuDetection::Pending,
         detection: &detection,
+        shutdown: &ShutdownCoordinator::default(),
     }
     .run(None)
     .await
@@ -322,6 +325,7 @@ async fn the_selected_policy_must_leave_this_node_time_for_its_health_probes() {
         dns: &DnsConfiguration::system(),
         cpu_detection: crate::capacity::CpuDetection::Pending,
         detection: &detection,
+        shutdown: &ShutdownCoordinator::default(),
     }
     .run(None)
     .await
@@ -483,6 +487,7 @@ async fn a_node_whose_relay_bounds_are_the_smallest_that_carry_a_client_link_fra
         dns: &DnsConfiguration::system(),
         cpu_detection: crate::capacity::CpuDetection::Pending,
         detection: &detection,
+        shutdown: &ShutdownCoordinator::default(),
     }
     .run(None)
     .await

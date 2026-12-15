@@ -27,6 +27,9 @@ use signal_hook::low_level;
 #[cfg(not(feature = "shuttle"))]
 use tracing::warn;
 
+#[cfg(not(feature = "shuttle"))]
+pub(in crate::application) mod fatal;
+
 /// How long a forced exit waits for its log record before exiting without it. Writing the record
 /// normally takes microseconds; the bound matters only when standard output has stopped draining.
 #[cfg_attr(

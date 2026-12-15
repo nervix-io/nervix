@@ -968,6 +968,7 @@ kind = "cucumber"
 package = "nervix-scenarios"
 selections = ["deloxide", "deloxide-order"]
 tags = [
+  "@fatal_shutdown_service_proof",
   "@inherited_partition_lifecycle",
   "@inferencer_state_inspection",
   "@joint_membership_recovery",
@@ -1715,6 +1716,16 @@ id = "scenario.diagnostic-server-processes"
 invariant = "Real diagnostic server processes on one and three nodes stop gracefully with status 0, keep the detector's start-up output out of their logs, and record a running detector with no findings."
 invocation = "scenarios"
 scenario = "Diagnostic server processes record a running detector and stop gracefully on a <nodes> node cluster"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Real one- and three-node processes encounter an unexpected listener or gossip service ending, then exercise the tracked shutdown and storage release paths. The native process deadline, channel and logging are untracked."
+examples = 2
+feature = "tests/features/cluster/fatal_shutdown.feature"
+id = "scenario.fatal-service-shutdown"
+invariant = "A node whose vital service ends cleanly completes its safe shutdown and exits with failure, while diagnostic evidence records no finding."
+invocation = "scenarios"
+scenario = "A failed service lets a healthy node save its work and exit with failure"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -2841,6 +2852,16 @@ id = "stress.diagnostic-server-processes"
 invariant = "Real diagnostic server processes on one and three nodes stop gracefully with status 0, keep the detector's start-up output out of their logs, and record a running detector with no findings."
 invocation = "stress-scenarios"
 scenario = "Diagnostic server processes record a running detector and stop gracefully on a <nodes> node cluster"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Under scheduling stress: Tracked shutdown and state-store locks when a listener or gossip service ends on real processes in one- and three-node clusters. The native deadline and output remain outside lock instrumentation."
+examples = 2
+feature = "tests/features/cluster/fatal_shutdown.feature"
+id = "stress.fatal-service-shutdown"
+invariant = "A node whose vital service ends cleanly completes its safe shutdown and exits with failure, while diagnostic evidence records no finding."
+invocation = "stress-scenarios"
+scenario = "A failed service lets a healthy node save its work and exit with failure"
 selections = ["deloxide-stress"]
 
 [[workload]]

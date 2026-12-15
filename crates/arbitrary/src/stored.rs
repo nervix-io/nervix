@@ -421,7 +421,7 @@ impl Arbitrary<'_> {
             ),
             replication_lag_threshold: self.entropy.any_u64(),
         };
-        nervix_models::NodeCapabilityRecord {
+        let mut record = nervix_models::NodeCapabilityRecord {
             operational: nervix_primitives::sync::StdArc::new(
                 self.entropy.node_operational_capabilities(),
             ),
@@ -442,10 +442,12 @@ impl Arbitrary<'_> {
                 memory_bytes: memory,
                 receive,
                 listeners: self.listener_bounds(),
-                // Drawn last, so every value drawn before it keeps its place in the input.
                 database_volume_bytes: self.entropy.boundary_biased(0..=u64::MAX),
             },
-        }
+        };
+        // Keep every earlier capacity in the same place in the input.
+        record.capabilities.shutdown.fatal_shutdown_timeout = self.physical_duration();
+        record
     }
 
     /// A current node record: a capacity claim, detected properties of every outcome and tags.

@@ -1,6 +1,49 @@
 @shutdown_qualification
 Feature: Process shutdown and its timeout
 
+  Scenario: A node reports its default fatal shutdown deadline
+    Given a nervix-server process is started
+    When these Plexus commands are executed on the server process
+      """
+      DESCRIBE CLUSTER;
+      """
+    Then the last command output contains
+      """
+      shutdown-fatal-timeout=30s
+      """
+
+  Scenario: A node reads its fatal shutdown deadline from the pod environment
+    Given a nervix-server process is started with these launch inputs
+      | source      | name                          | value |
+      | environment | NERVIX_SHUTDOWN_FATAL_TIMEOUT | 45s   |
+      | option      | --shutdown-timeout            | 60s   |
+    When these Plexus commands are executed on the server process
+      """
+      DESCRIBE CLUSTER;
+      """
+    Then the last command output contains
+      """
+      shutdown-fatal-timeout=45s
+      """
+    And the last command output contains
+      """
+      shutdown-timeout=60s
+      """
+
+  Scenario: A node's fatal shutdown deadline option wins over its environment
+    Given a nervix-server process is started with these launch inputs
+      | source      | name                          | value |
+      | environment | NERVIX_SHUTDOWN_FATAL_TIMEOUT | 45s   |
+      | option      | --shutdown-fatal-timeout      | 55s   |
+    When these Plexus commands are executed on the server process
+      """
+      DESCRIBE CLUSTER;
+      """
+    Then the last command output contains
+      """
+      shutdown-fatal-timeout=55s
+      """
+
   Scenario Outline: Graceful shutdown cancels an accepted resource upload <progress>
     Given a nervix-server process is started
     And the server process is configured with these Plexus commands
