@@ -104,7 +104,10 @@ use nervix_server::{
         TerminalTeardownStep, run_server_process,
     },
     memory_pressure::MemoryPressureConfig,
-    runtime::revision_index_inspection::{StoredRevisionIndex, read_stored_revision_index},
+    runtime::{
+        OnnxRuntimeTelemetry,
+        revision_index_inspection::{StoredRevisionIndex, read_stored_revision_index},
+    },
 };
 use nervix_test_environment::{
     ContainerMode, DependencyEnvironment, TestParallelism, TestParallelismArgs,
@@ -742,6 +745,9 @@ struct ScenarioWorld {
     zeromq_pushers: Vec<zeromq::PushSocket>,
     /// A ZeroMQ PULL peer holding a connection to the listening emission endpoint.
     zeromq_emission_puller: Option<zeromq_peers::ZeroMqEmissionPuller>,
+    /// A scripted ZeroMQ PULL peer that sends heartbeats, connected to the emission endpoint or
+    /// listening on it.
+    heartbeating_zeromq_puller: Option<zeromq_peers::HeartbeatingZeroMqPuller>,
     /// The address this scenario's nodes bind a syslog listener to.
     syslog_ingest: NodeBoundSlot,
     syslog_emit_addr: String,
@@ -6328,6 +6334,28 @@ fn then_server_process_log_does_not_contain(world: &mut ScenarioWorld, fragment:
         !log.contains(&fragment),
         "nervix-server logged {fragment:?}\n{}",
         process.log_tail()
+    );
+}
+
+/// Nothing the process loaded wrote to the cache directory its environment named, as ONNX
+/// Runtime's telemetry writes its device identifier and its queue of unsent events there.
+/// Asserted once the process has exited, so nothing can still write there.
+#[then("the server process wrote nothing to its cache directory")]
+fn then_server_process_wrote_nothing_to_its_cache_directory(world: &mut ScenarioWorld) {
+    let process = world
+        .server_process
+        .as_ref()
+        .expect("a nervix-server process must be started first");
+    assert!(
+        process.has_exited(),
+        "a directory is only known to stay empty for a process that has exited"
+    );
+    let entries = process.cache_directory_entries().unwrap_or_else(|error| {
+        panic!("the server process cache directory is unreadable: {error}")
+    });
+    assert!(
+        entries.is_empty(),
+        "nervix-server wrote to its cache directory: {entries:?}"
     );
 }
 
@@ -43418,6 +43446,10 @@ fn main() -> ExitCode {
         ProcessProgram::DependencyLifecycleHelper { scope } => Some(scope),
         ProcessProgram::Suite => None,
     };
+    // In-process nodes load ONNX Runtime as a server does, so the suite keeps the library's
+    // telemetry off for itself, and for the server processes that inherit its environment.
+    // SAFETY: the suite has started no thread yet; the runner and every runtime start below.
+    unsafe { OnnxRuntimeTelemetry::disable_before_any_thread() };
     // Cargo runs a test in its package's directory, and every path a scenario names is relative to
     // the workspace, as the paths given to `--input` are.
     std::env::set_current_dir(workspace_root())
@@ -43926,6 +43958,7 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 world.scripted_zeromq_listener = None;
                 world.zeromq_pushers.clear();
                 world.zeromq_emission_puller = None;
+                world.heartbeating_zeromq_puller = None;
                 // The ZeroMQ and syslog ports the scenario drew for itself were bound by its nodes
                 // and its observers, and both are gone by now, so the holds on the addresses its
                 // nodes bound let go, and the ports go back to the pool the next scenario draws

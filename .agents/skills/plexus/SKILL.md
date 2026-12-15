@@ -419,9 +419,10 @@ Keep an uncertain restore's original execution reference, statement and archive 
 a later local read failure or stream refusal does not settle it. Follow the native-client recovery
 contract in [Restoring](https://docs.nervix.io/client-library.html#restoring).
 
-`BACKUP ... TIMEOUT` bounds each running domain's cut independently. For a cut timeout, inspect its
-active phase and completed phase durations before choosing a new budget; the backup architecture's
-Observability section explains owner-side attribution. Native clients use a separate
+`BACKUP ... TIMEOUT` bounds each running domain's cut independently, including the wait for another
+command to finish changing that domain. For a cut timeout, inspect its active phase and completed
+phase durations before choosing a new budget. The backup architecture's Observability section
+explains owner-side attribution. Native clients use a separate
 bounded overall backup wait (CLI `--backup-wait-timeout`, default `10m`). If that wait is uncertain,
 retain its execution reference and recover with CLI `backup --execution-reference` and the same
 selected domain, scope, resources and capture options; the output file or stdout may change.
