@@ -50,6 +50,20 @@ impl RecordFlow {
         Self { deliveries, inputs }
     }
 
+    /// The nodes that deliver rows into each relay.
+    pub(in crate::registry) fn writers(&self) -> BTreeMap<RelayName, BTreeSet<NodeRef>> {
+        let mut writers = BTreeMap::<RelayName, BTreeSet<NodeRef>>::new();
+        for (node, deliveries) in &self.deliveries {
+            for delivery in deliveries {
+                writers
+                    .entry(delivery.relay.clone())
+                    .or_default()
+                    .insert(node.clone());
+            }
+        }
+        writers
+    }
+
     /// Every node whose rows reach one of `held`: a node that delivers into one of them, and every
     /// node that delivers rows to such a node, through any number of relays and nodes.
     pub(in crate::registry) fn nodes_reaching(&self, held: &[RelayName]) -> BTreeSet<NodeRef> {

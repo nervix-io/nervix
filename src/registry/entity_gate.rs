@@ -231,9 +231,11 @@ pub(crate) fn ownership_handoff_relays_for_schedule(
 }
 
 /// The nodes an ownership-handoff gate holds: every node on which the base or the target schedule
-/// runs an affected entity, one of the gated relays, or an entity that writes to one of them. Only
-/// those nodes can admit work into the moved scope, hold work it must drain, or run it once the
-/// handoff activates, so no other node has anything for the gate to hold.
+/// runs an affected entity, a relay the hold drains, or an entity that writes to a gated relay. The
+/// hold drains the gated relays and every other relay an affected entity reads, which only
+/// affected entities write and the hold leaves open so the work on them can drain. Only those
+/// nodes can admit work into the moved scope, hold work it must drain, or run it once the handoff
+/// activates, so no other node has anything for the gate to hold.
 pub(crate) fn ownership_handoff_gate_participants(
     base: &ScheduledDomain,
     target: &ScheduledDomain,
@@ -242,18 +244,23 @@ pub(crate) fn ownership_handoff_gate_participants(
 ) -> BTreeSet<ClusterNodeName> {
     let affected = affected_entities.iter().cloned().collect::<HashSet<_>>();
     let gated_relays = relays.iter().cloned().collect::<HashSet<_>>();
+    let mut drained_relays = gated_relays.clone();
+    drained_relays.extend(entity_pause_relays_for_schedule(
+        &base.schedule,
+        affected_entities,
+    ));
     let mut participants = BTreeSet::new();
     for scheduled in [base, target] {
         for placed in scheduled.nodes() {
             let identity = placed.identity();
             let is_affected = affected.contains(&identity);
-            let is_gated_relay = identity.kind == ModelKind::Relay
-                && gated_relays.contains(&RelayName::from(&identity.identifier));
+            let is_drained_relay = identity.kind == ModelKind::Relay
+                && drained_relays.contains(&RelayName::from(&identity.identifier));
             let writes_gated_relay = match placed.node.config.output_routes() {
                 Some(outputs) => outputs.relays().any(|output| gated_relays.contains(output)),
                 None => false,
             };
-            if is_affected || is_gated_relay || writes_gated_relay {
+            if is_affected || is_drained_relay || writes_gated_relay {
                 participants.extend(placed.execution_nodes());
             }
         }
@@ -413,6 +420,43 @@ mod tests {
             BTreeSet::from(["node-1", "node-3", "node-4"].map(named::<ClusterNodeName>)),
             "the owner of the fenced relay, the former owner and the destination hold the gate, \
              and node-2 runs none of the moved scope"
+        );
+    }
+
+    /// The relay between two moved junctions stays open, and the node that runs it holds what is
+    /// on its way from one to the other, so the hold drains it there too.
+    #[test]
+    fn ownership_participants_include_the_node_running_a_relay_between_moved_units() {
+        let base = ScheduledDomain::new(
+            named::<DomainName>("default"),
+            vec![
+                placed_on(relay("input", "event_schema"), &["node-1"]),
+                placed_on(relay("between", "event_schema"), &["node-2"]),
+                placed_on(relay("output", "event_schema"), &["node-1"]),
+                placed_on(junction("first", &["input"], "between"), &["node-3"]),
+                placed_on(junction("second", &["between"], "output"), &["node-3"]),
+            ],
+            Vec::new(),
+        );
+        let mut target = base.clone();
+        let moved = ["first", "second"]
+            .map(|name| NodeRef::new(ModelKind::Junction, named::<ModelName>(name)));
+        for junction in &moved {
+            target
+                .placement
+                .of_mut(junction)
+                .assured("the base schedule runs both moved junctions")
+                .place_every_unit(Some(named("node-4")), vec![named("node-4")]);
+        }
+        let relays = ownership_handoff_relays_for_schedule(&base.schedule, &moved);
+        assert_eq!(relays, [named::<RelayName>("input")]);
+
+        let participants = ownership_handoff_gate_participants(&base, &target, &moved, &relays);
+
+        assert_eq!(
+            participants,
+            BTreeSet::from(["node-1", "node-2", "node-3", "node-4"].map(named::<ClusterNodeName>)),
+            "node-2 runs the open relay between the moved junctions"
         );
     }
 

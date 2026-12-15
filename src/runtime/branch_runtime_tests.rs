@@ -548,6 +548,7 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
                     (std::slice::from_ref(&entity)).to_vec(),
                 ),
                 EntityGatePurpose::OwnershipHandoff,
+                1,
             )
             .expect("the exact handoff scope reports its drain")
             .is_drained()

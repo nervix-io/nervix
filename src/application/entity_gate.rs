@@ -25,8 +25,9 @@ use meticulous::OptionExt as _;
 use nervix_interconnect::{
     DomainDrainStatusEnvelope, DomainDrainStatusRequest as RemoteDomainDrainStatusRequest,
     EmitterPublishingDrainStateEnvelope, EmitterPublishingDrainStatusEnvelope,
-    EntityDrainStatusEnvelope, EntityDrainStatusRequest as RemoteEntityDrainStatusRequest,
-    EntityGatePurpose, EntityGateReleaseRequest as RemoteEntityGateReleaseRequest,
+    EntityDrainConfirmation, EntityDrainStatusEnvelope,
+    EntityDrainStatusRequest as RemoteEntityDrainStatusRequest, EntityGatePurpose,
+    EntityGateReleaseRequest as RemoteEntityGateReleaseRequest,
     EntityGateRequest as RemoteEntityGateRequest, ExchangeDeadline, RemoteOperationFailure,
     RemoteOperationSubject, RequestError,
 };
@@ -42,7 +43,7 @@ use super::{
     session_service::SessionServiceImpl,
     transaction::{QuiescenceAttempt, TransactionStepImpactRecorder},
 };
-use crate::runtime::EntityGateLease;
+use crate::runtime::{DrainConfirmation, EntityGateLease};
 
 #[derive(Debug, Clone, Copy, strum::Display)]
 pub(in crate::application) enum EntityGateControlOperation {
@@ -219,6 +220,16 @@ impl HoldRelease {
     }
 }
 
+/// Why a node holds an entity gate, as the leader names it to the node.
+fn engagement_reason(purpose: EntityGatePurpose) -> &'static str {
+    match purpose {
+        EntityGatePurpose::ModelAlteration => "leader-orchestrated entity alteration",
+        EntityGatePurpose::PartitionChange => "leader-orchestrated partition count change",
+        EntityGatePurpose::OwnershipHandoff => "leader-orchestrated ownership handoff",
+        EntityGatePurpose::WasmStateReset(_) => "leader-orchestrated WASM guest-state reset",
+    }
+}
+
 pub(in crate::application) struct ClusterEntityGate {
     /// What the gate's holds are kept for.
     pub(in crate::application) held_for: GateOperation,
@@ -312,6 +323,8 @@ struct EntityGateStatusQuery<'a> {
     targets: &'a EntityGateTargets,
     purpose: EntityGatePurpose,
     deadline: nervix_primitives::time::Instant,
+    /// The coordinator's round of readings this one belongs to.
+    round: u64,
 }
 
 impl ClusterEntityGate {
@@ -479,6 +492,7 @@ impl SessionServiceImpl {
         relays: &[RelayName],
         targets: &EntityGateTargets,
         purpose: EntityGatePurpose,
+        round: u64,
     ) -> Result<EntityDrainStatusEnvelope, RemoteOperationFailure> {
         // A drained reading takes the hold of a recorded move up, after which no deadline ends the
         // hold, so only the leadership this node sees leading may read it.
@@ -488,7 +502,7 @@ impl SessionServiceImpl {
         let status = self
             .inner
             .runtime
-            .entity_gate_operation_drain_status(held_for, domain, relays, targets, purpose)
+            .entity_gate_operation_drain_status(held_for, domain, relays, targets, purpose, round)
             .map_err(|error| {
                 error
                     .current_context()
@@ -501,11 +515,18 @@ impl SessionServiceImpl {
             .into_iter()
             .map(emitter_publishing_drain_status_envelope)
             .collect();
+        let confirmation = match status.confirmation {
+            Some(DrainConfirmation::Confirmed) => Some(EntityDrainConfirmation::Confirmed),
+            Some(DrainConfirmation::Unconfirmed) => Some(EntityDrainConfirmation::Unconfirmed),
+            None => None,
+        };
         Ok(EntityDrainStatusEnvelope {
             buffered_relay_batches: status.buffered_relay_batches.arch_into(),
             node_work_items: status.node_work_items.arch_into(),
             outstanding_acks: status.outstanding_acks.arch_into(),
             emitter_publishing,
+            admitting_relays: status.admitting_relays.arch_into(),
+            confirmation,
         })
     }
 
@@ -680,10 +701,11 @@ impl SessionServiceImpl {
             targets,
             purpose,
             deadline,
+            round,
         } = query;
         if node_id == self.inner.consensus.local_node_id() {
             let status = self
-                .local_entity_drain_status(held_for, domain, relays, targets, purpose)
+                .local_entity_drain_status(held_for, domain, relays, targets, purpose, round)
                 .map_err(|failure| {
                     Report::new(EntityGateControlError::Remote {
                         operation: EntityGateControlOperation::EntityDrainStatus,
@@ -708,6 +730,7 @@ impl SessionServiceImpl {
                     relays: relays.to_vec(),
                     targets: targets.clone(),
                     purpose,
+                    round,
                 },
                 ExchangeDeadline::OperationCeiling(deadline),
             )
@@ -1037,12 +1060,7 @@ impl SessionServiceImpl {
                 reason: reason.to_string(),
             }));
         }
-        let reason = match purpose {
-            EntityGatePurpose::ModelAlteration => "leader-orchestrated entity alteration",
-            EntityGatePurpose::PartitionChange => "leader-orchestrated partition count change",
-            EntityGatePurpose::OwnershipHandoff => "leader-orchestrated ownership handoff",
-            EntityGatePurpose::WasmStateReset(_) => "leader-orchestrated WASM guest-state reset",
-        };
+        let reason = engagement_reason(purpose);
         let mut engaged_node = false;
         for node in &nodes {
             nervix_primitives::task::consume_budget().await;
@@ -1106,6 +1124,58 @@ impl SessionServiceImpl {
         Ok(gate)
     }
 
+    /// Extends the hold of a planned move by the move's next wave. Every participant of the wave
+    /// is asked to hold the wave's whole scope: a node the hold already holds adds the relays and
+    /// units the wave adds, and a node the wave adds engages the hold as it stands with it. The
+    /// move's record ends the hold on every node it reached, so a wave that fails releases nothing
+    /// of its own.
+    pub(in crate::application) async fn extend_cluster_ownership_gate(
+        &self,
+        gate: &mut ClusterEntityGate,
+        scope: ClusterEntityGateScope<'_>,
+        deadline: nervix_primitives::time::Instant,
+    ) -> Result<(), Report<DomainAlterError>> {
+        let ClusterEntityGateScope {
+            domain,
+            relays,
+            targets,
+            purpose,
+            participants,
+            ..
+        } = scope;
+        let nodes = self.entity_gate_nodes(participants).await;
+        let held_for = gate.held_for.clone();
+        for node in &nodes {
+            nervix_primitives::task::consume_budget().await;
+            gate.record_attempt(node.clone());
+            let engagement = self
+                .engage_entity_gate_on_node(
+                    node,
+                    EntityGateEngagement {
+                        held_for: &held_for,
+                        domain,
+                        relays,
+                        targets,
+                        purpose,
+                        deadline,
+                        reason: engagement_reason(purpose),
+                    },
+                )
+                .await;
+            if !matches!(engagement, EntityGateEngagementOutcome::Confirmed) {
+                return Err(Report::new(DomainAlterError::EntityGate {
+                    domain: domain.clone(),
+                    operation: purpose.operation_name(),
+                    reason: format!(
+                        "failed to extend the ownership-handoff hold on node '{node}': {}",
+                        engagement.message()
+                    ),
+                }));
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::application) async fn wait_for_cluster_entity_drain(
         &self,
         gate: &ClusterEntityGate,
@@ -1124,9 +1194,18 @@ impl SessionServiceImpl {
         // gate could still wait for, so it is not asked again, as a node that had already left
         // when the gate engaged was never asked.
         let mut departed = BTreeSet::<ClusterNodeName>::new();
+        // A planned move's drain stands only once a second round confirms it, which the coordinator
+        // reads at once, without waiting for the next poll.
+        let mut round = 0_u64;
+        let mut confirming = false;
         loop {
             nervix_primitives::task::consume_budget().await;
-            polling.tick().await;
+            if !confirming {
+                polling.tick().await;
+            }
+            round = round
+                .checked_add(1)
+                .assured("a drain takes fewer rounds than a u64 counts");
             #[cfg(feature = "testing")]
             let force_timeout = self
                 .forced_entity_drain_timeout(domain, purpose, relays, targets)
@@ -1153,6 +1232,7 @@ impl SessionServiceImpl {
                 }
             }
             let mut all_drained = true;
+            let mut all_confirmed = true;
             for node in &gate.nodes {
                 nervix_primitives::task::consume_budget().await;
                 if departed.contains(node) {
@@ -1168,14 +1248,17 @@ impl SessionServiceImpl {
                             targets,
                             purpose,
                             deadline,
+                            round,
                         },
                     )
                     .await
                 {
-                    Ok(status)
-                        if status.buffered_relay_batches == 0
-                            && status.node_work_items == 0
-                            && status.outstanding_acks == 0 => {}
+                    Ok(status) if Self::reads_drained(&status) => {
+                        if status.confirmation == Some(EntityDrainConfirmation::Unconfirmed) {
+                            all_confirmed = false;
+                            last_status = Some((node.clone(), status));
+                        }
+                    }
                     Ok(status) => {
                         all_drained = false;
                         last_status = Some((node.clone(), status));
@@ -1210,9 +1293,13 @@ impl SessionServiceImpl {
                     }
                 }
             }
-            if all_drained && !force_timeout {
+            if all_drained && all_confirmed && !force_timeout {
                 return Ok(());
             }
+            // A round that drained everywhere but left a reading unconfirmed is confirmed at once.
+            // A confirming round that a batch moved under waits for the next poll, so batches that
+            // keep moving never make the coordinator read without pause.
+            confirming = all_drained && !confirming;
             if force_timeout || nervix_primitives::time::Instant::now() >= deadline {
                 let Some((pending_node, last_status)) = last_status.or_else(|| {
                     // A gate holding no nodes has nothing left to drain, so there is no pending
@@ -1224,6 +1311,8 @@ impl SessionServiceImpl {
                             node_work_items: 0,
                             outstanding_acks: 0,
                             emitter_publishing: Vec::new(),
+                            admitting_relays: 0,
+                            confirmation: None,
                         },
                     ))
                 }) else {
@@ -1236,12 +1325,22 @@ impl SessionServiceImpl {
                     buffered_relay_batches: last_status.buffered_relay_batches.arch_into(),
                     node_work_items: last_status.node_work_items.arch_into(),
                     outstanding_acks: last_status.outstanding_acks.arch_into(),
+                    admitting_relays: last_status.admitting_relays.arch_into(),
                     emitter_publishing: emitter_publishing_drain_summary(
                         &last_status.emitter_publishing,
                     ),
                 }));
             }
         }
+    }
+
+    /// Whether one node's reading found nothing the hold waits for: no relay batch, no unit work,
+    /// no outstanding acknowledgement, and no relay that admitted a batch while the node read.
+    fn reads_drained(status: &EntityDrainStatusEnvelope) -> bool {
+        status.buffered_relay_batches == 0
+            && status.node_work_items == 0
+            && status.outstanding_acks == 0
+            && status.admitting_relays == 0
     }
 
     /// Whether a scenario forced the entity drain this coordinator observes in `domain` to time
@@ -1504,6 +1603,7 @@ mod tests {
                     targets: &EntityGateTargets::default(),
                     purpose: EntityGatePurpose::ModelAlteration,
                     deadline: nervix_primitives::time::Instant::now() + Duration::from_secs(2),
+                    round: 1,
                 },
             )
             .await
@@ -1566,6 +1666,7 @@ mod tests {
             targets: &EntityGateTargets::default(),
             purpose: EntityGatePurpose::ModelAlteration,
             deadline: nervix_primitives::time::Instant::now() + Duration::from_secs(30),
+            round: 1,
         };
         let error = service
             .entity_drain_status_on_node(local, query)

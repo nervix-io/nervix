@@ -986,6 +986,77 @@ fn shuttle_an_ownership_handoff_freezes_only_after_admitted_route_flush_complete
     explore(handoff_freeze_follows_admitted_route_flush);
 }
 
+/// A batch that reaches a unit after a planned move read it drained and froze it, as one still on its
+/// way from another node does, is taken in once the move's next reading lifts the freeze: the unit's
+/// wait for its freeze never misses the lift, no reading finds the unit drained while it holds the
+/// batch, and the reading that finds it drained again freezes it.
+fn a_lifted_freeze_lets_a_frozen_unit_take_in_work_that_reached_it() {
+    shuttle::future::block_on(async {
+        let runtime = Runtime::default();
+        let domain = DomainName::parse("default").assured("the check names a valid domain");
+        let entity = NodeRef::new(
+            ModelKind::Deduplicator,
+            ModelName::parse("moved").assured("the check names a valid deduplicator"),
+        );
+        let targets =
+            EntityGateTargets::Units(vec![NodeUnitRef::new(entity.clone(), Unit::SINGLE)]);
+        let counters = runtime.node_quiesce_counters(&domain, entity.clone());
+        let freeze = Arc::new(OwnershipHandoffFreezeWatch::new(
+            &runtime,
+            entity.in_domain(&domain),
+        ));
+        assert!(
+            runtime
+                .freeze_drained_ownership_handoff(&coordination(), &domain, &[], &targets)
+                .is_drained(),
+            "the move reads the idle unit drained and freezes it"
+        );
+        // The unit's dispatcher took the late batch from its relay, which counts it as the
+        // unit's work, and the unit's branch waits while frozen before it runs the batch.
+        let work = NodeQuiesceWorkGuard::begin(counters);
+        // This records the unit taking the batch in without contributing a modeled ordering or
+        // wakeup.
+        let taken = StdArc::new(AtomicBool::new(false));
+        let unit = nervix_primitives::task::spawn({
+            let freeze = freeze.clone();
+            let taken = taken.clone();
+            async move {
+                wait_until_thawed(freeze).await;
+                taken.store(true, Ordering::SeqCst);
+                drop(work);
+            }
+        });
+        let reader = nervix_primitives::task::spawn({
+            let runtime = runtime.clone();
+            let domain = domain.clone();
+            let targets = targets.clone();
+            async move {
+                while !runtime
+                    .freeze_drained_ownership_handoff(&coordination(), &domain, &[], &targets)
+                    .is_drained()
+                {
+                    nervix_primitives::task::yield_now().await;
+                }
+                assert!(
+                    taken.load(Ordering::SeqCst),
+                    "no reading finds the unit drained while it holds the late batch"
+                );
+            }
+        });
+        unit.await.assured(CHECK_TASK_JOINS);
+        reader.await.assured(CHECK_TASK_JOINS);
+        assert!(
+            freeze.observe().is_frozen(),
+            "the reading that found the unit drained again froze it"
+        );
+    });
+}
+
+#[test]
+fn shuttle_a_lifted_freeze_lets_a_frozen_unit_take_in_work_that_reached_it() {
+    explore(a_lifted_freeze_lets_a_frozen_unit_take_in_work_that_reached_it);
+}
+
 fn taking_up_a_hold_as_its_deadline_ends_it_either_keeps_it_or_is_refused(anchor: Instant) {
     shuttle::future::block_on(async {
         let domain = DomainName::parse("default").assured("the check names a valid domain");

@@ -191,6 +191,7 @@ impl HeldJunction {
                 &[],
                 &self.targets,
                 EntityGatePurpose::OwnershipHandoff,
+                1,
             )
             .map(|_| ())
     }

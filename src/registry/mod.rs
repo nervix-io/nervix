@@ -40,6 +40,7 @@ mod node_capacity;
 mod node_rules;
 pub(crate) mod node_selector;
 mod ownership_fingerprint;
+mod ownership_hold_waves;
 mod partition_epochs;
 mod partition_topology;
 mod placement;
@@ -118,6 +119,7 @@ pub(crate) use node_rules::{
 };
 pub(in crate::registry) use ownership_fingerprint::OwnedModels;
 pub(crate) use ownership_fingerprint::OwnershipFingerprints;
+pub(crate) use ownership_hold_waves::{OwnershipHoldWave, OwnershipHoldWaves};
 pub(crate) use partition_topology::{
     KafkaPartitionSourcePlan, PartitionSourcePlan, PartitionSourceSpec, PulsarPartitionSourcePlan,
     decide as decide_partition_topology, source_specs as partition_source_specs,

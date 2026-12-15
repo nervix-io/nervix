@@ -906,6 +906,24 @@ pub struct EntityDrainStatusEnvelope {
     pub node_work_items: u64,
     pub outstanding_acks: u64,
     pub emitter_publishing: Vec<EmitterPublishingDrainStatusEnvelope>,
+    /// Relays the reading drains that admitted a batch while the node read them, so the reading
+    /// may have missed that batch.
+    pub admitting_relays: u64,
+    /// For a planned move's hold, whether this reading confirms the drained reading the node took
+    /// in the coordinator's previous round. Nothing for a hold one reading decides.
+    pub confirmation: Option<EntityDrainConfirmation>,
+}
+
+/// Whether a node's reading of a planned move's drain confirms its drained reading of the
+/// coordinator's previous round.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum EntityDrainConfirmation {
+    /// The node read the move drained in the previous round too, its moved units stayed frozen
+    /// since, and none of the relays the move drains admitted a batch in between.
+    Confirmed,
+    /// The node has no drained reading of the previous round, or a relay the move drains admitted
+    /// a batch since it.
+    Unconfirmed,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -915,6 +933,9 @@ pub struct EntityDrainStatusRequest {
     pub relays: Vec<RelayName>,
     pub targets: nervix_models::EntityGateTargets,
     pub purpose: EntityGatePurpose,
+    /// The coordinator's round of readings this one belongs to. A planned move's node confirms a
+    /// drained reading only by the reading of the very next round.
+    pub round: u64,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]

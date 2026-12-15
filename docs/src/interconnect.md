@@ -292,7 +292,9 @@ the same node.
 
 Entity-gate engagement binds that identity to one canonical domain, relay set, affected-entity set,
 and purpose. A retry succeeds only for the same identity and complete scope; using the identity for
-a different scope is rejected. Drain status and release carry the same identity, so a delayed
+a different scope is rejected. The one exception is a planned move's hold, which engages in waves:
+an engagement whose scope includes the hold's whole scope extends it by the relays and units it
+adds, and a repeated engagement of a wave the hold already covers observes it. Drain status and release carry the same identity, so a delayed
 message from another coordinator or process incarnation cannot observe or remove the hold. Planned
 ownership-handoff capture, preparation, confirmation, activation, and discard also carry this
 identity. Prepared handoff state persists it in the sole current stored shape and checks it again
@@ -395,6 +397,10 @@ Ownership-handoff engagement answers after admission is fenced and its force flu
 The coordinator then queries the exact operation's drain status. A participant publishes its capture
 freeze before returning a drained status, and capture requires that coordination identity's freeze
 in addition to its held gate. Pending status retains the work counts used by timeout diagnostics.
+Each query of an ownership handoff names the coordinator's round of readings, and the answer
+carries the relays that admitted a batch while the participant read them and whether the reading
+confirms the participant's drained reading of the round before. The coordinator counts the move
+drained only on a round whose every answer is drained and confirmed.
 Each engagement request, like each drain-status query, waits for its participant's answer until
 the gate's own deadline, `ENTITY_GATE_DEADLINE`: a participant that is slow while it lives, as one
 whose force flush waits for a full relay does, costs the engagement latency and never fails it. A

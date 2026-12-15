@@ -65,7 +65,8 @@ pub(in crate::application) enum DomainAlterError {
     #[error(
         "timed out draining domain '{domain}' for {operation}: pending_node={pending_node}, \
          relay_buffers={buffered_relay_batches}, node_work_items={node_work_items}, \
-         outstanding_acks={outstanding_acks}{emitter_publishing}"
+         outstanding_acks={outstanding_acks}, \
+         admitting_relays={admitting_relays}{emitter_publishing}"
     )]
     EntityQuiesceTimeout {
         domain: DomainName,
@@ -74,6 +75,7 @@ pub(in crate::application) enum DomainAlterError {
         buffered_relay_batches: usize,
         node_work_items: usize,
         outstanding_acks: usize,
+        admitting_relays: usize,
         emitter_publishing: String,
     },
     #[error("failed {operation} gate in domain '{domain}': {reason}")]

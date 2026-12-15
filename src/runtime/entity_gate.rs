@@ -106,13 +106,28 @@ impl TaskStopWait {
 }
 
 /// The complete logical scope one held_for operation fenced. A retry must name this exact
-/// scope before it can reuse the completed hold.
+/// scope before it can reuse the completed hold, apart from a planned move's waves: a move's hold
+/// grows by the relays and units of each wave it engages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct EntityGateScope {
     domain: DomainName,
     relays: SortedSet<RelayName>,
     targets: EntityGateTargets,
     purpose: EntityGatePurpose,
+}
+
+/// How a scope an engagement asks for relates to the scope a hold keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopeRelation {
+    /// The same scope: a repeated engagement, which observes the hold.
+    Same,
+    /// A planned move's earlier wave, which the hold already covers: a repeated engagement of that
+    /// wave, which observes the hold.
+    EarlierWave,
+    /// A planned move's next wave, which extends the hold by the relays and units it adds.
+    LaterWave,
+    /// Any other scope, which a hold kept for the same operation cannot take.
+    Conflicting,
 }
 
 impl EntityGateScope {
@@ -128,6 +143,53 @@ impl EntityGateScope {
             targets: targets.normalized(),
             purpose,
         }
+    }
+
+    /// How `requested` relates to this scope, the one a hold keeps. Only a planned move's hold has
+    /// waves, and every wave of a move holds the units and relays of the waves before it.
+    fn relation_to(&self, requested: &Self) -> ScopeRelation {
+        if self == requested {
+            return ScopeRelation::Same;
+        }
+        if self.domain != requested.domain
+            || self.purpose != requested.purpose
+            || self.purpose != EntityGatePurpose::OwnershipHandoff
+        {
+            return ScopeRelation::Conflicting;
+        }
+        let (EntityGateTargets::Units(kept), EntityGateTargets::Units(asked)) =
+            (&self.targets, &requested.targets)
+        else {
+            return ScopeRelation::Conflicting;
+        };
+        if Self::covers(&self.relays, kept, &requested.relays, asked) {
+            return ScopeRelation::EarlierWave;
+        }
+        if Self::covers(&requested.relays, asked, &self.relays, kept) {
+            return ScopeRelation::LaterWave;
+        }
+        ScopeRelation::Conflicting
+    }
+
+    /// Whether the relays and units of one scope include every relay and unit of another. Both
+    /// sides are sorted: the relays as a sorted set, and the units as normalized targets.
+    fn covers(
+        relays: &SortedSet<RelayName>,
+        units: &[NodeUnitRef],
+        other_relays: &SortedSet<RelayName>,
+        other_units: &[NodeUnitRef],
+    ) -> bool {
+        for relay in other_relays.iter() {
+            if relays.binary_search(relay).is_err() {
+                return false;
+            }
+        }
+        for unit in other_units {
+            if units.binary_search(unit).is_err() {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -208,12 +270,40 @@ impl EntityGateOperationError {
     )
 )]
 pub(super) struct EntityGateOperation {
-    scope: EntityGateScope,
+    /// What the hold keeps. A planned move's hold grows by the relays and units of each wave the
+    /// move engages, and is never replaced by a smaller one.
+    scope: ArcSwap<EntityGateScope>,
     state: Mutex<EntityGateOperationState>,
     state_changed: Notify,
     /// How long the hold may last, and who ends it.
     lease: Mutex<EntityGateLeaseState>,
     lease_changed: Notify,
+    /// Taken while a planned move's next wave extends the hold, so a repeated engagement of that
+    /// wave finds the hold extended and never fences the wave's relays a second time.
+    extension: nervix_primitives::sync::Mutex<()>,
+    /// The drained reading this node last took of a planned move's hold, which the coordinator's
+    /// next round confirms.
+    drained_reading: Mutex<Option<DrainedReading>>,
+}
+
+/// One drained reading of a planned move's hold: the coordinator's round that asked for it, and
+/// the admission sequence of every relay the hold drains as the reading ended.
+struct DrainedReading {
+    round: u64,
+    admissions: RelayAdmissions,
+}
+
+/// Whether a reading of a planned move's drain confirms the drained reading this node took in the
+/// coordinator's previous round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DrainConfirmation {
+    /// The node read the hold drained in the previous round too, its units stayed frozen since,
+    /// and none of the relays the hold drains admitted a batch in between: nothing moved on this
+    /// node between the two readings.
+    Confirmed,
+    /// The node has no drained reading of the previous round, or a relay the hold drains admitted
+    /// a batch since it.
+    Unconfirmed,
 }
 
 enum EntityGateOperationState {
@@ -242,13 +332,15 @@ enum EntityGateLeaseState {
 impl EntityGateOperation {
     fn new(scope: EntityGateScope, lease_deadline: Instant) -> Self {
         Self {
-            scope,
+            scope: ArcSwap::from_pointee(scope),
             state: Mutex::new(EntityGateOperationState::Engaging),
             state_changed: Notify::new(),
             lease: Mutex::new(EntityGateLeaseState::Runs {
                 until: lease_deadline,
             }),
             lease_changed: Notify::new(),
+            extension: nervix_primitives::sync::Mutex::new(()),
+            drained_reading: Mutex::new(None),
         }
     }
 
@@ -341,12 +433,69 @@ impl EntityGateOperation {
         }
     }
 
-    fn scope(&self) -> &EntityGateScope {
-        &self.scope
+    fn scope(&self) -> StdArc<EntityGateScope> {
+        self.scope.load_full()
     }
 
     fn scope_matches(&self, scope: &EntityGateScope) -> bool {
-        &self.scope == scope
+        *self.scope.load_full() == *scope
+    }
+
+    /// Adds a planned move's next wave to the hold: the relay gates it engaged, the ingestors it
+    /// quiesced and the scope it now keeps. A hold that is no longer held, because it was released
+    /// or its lease ended while the wave engaged, refuses the wave and hands it back, for the
+    /// caller to release.
+    fn extend(
+        &self,
+        scope: EntityGateScope,
+        wave: EntityAlterHoldWave,
+    ) -> Result<(), EntityAlterHoldWave> {
+        {
+            let mut state = self.state.lock();
+            let EntityGateOperationState::Held(hold) = &mut *state else {
+                return Err(wave);
+            };
+            let EntityAlterHoldWave {
+                gates,
+                quiesced_ingestors,
+            } = wave;
+            hold.gates.absorb(gates);
+            hold.quiesced_ingestors.extend(quiesced_ingestors);
+            hold.targets = scope.targets.clone();
+            self.scope.store(StdArc::new(scope));
+        }
+        // What the previous wave read drained says nothing of the relays and units this wave adds.
+        *self.drained_reading.lock() = None;
+        Ok(())
+    }
+
+    /// Records a drained reading of the coordinator's `round`, and answers whether it confirms the
+    /// drained reading of the round before: the units stayed frozen since that reading, because only
+    /// a reading that is not drained lifts the freeze and every such reading forgets the drained
+    /// one, so nothing moved on this node in between unless a relay the hold drains admitted a
+    /// batch.
+    fn confirm_drained_reading(
+        &self,
+        round: u64,
+        admissions: RelayAdmissions,
+    ) -> DrainConfirmation {
+        let mut drained_reading = self.drained_reading.lock();
+        let confirmation = match drained_reading.as_ref() {
+            Some(previous)
+                if previous.round.checked_add(1) == Some(round)
+                    && admissions.relays_admitting_since(&previous.admissions) == 0 =>
+            {
+                DrainConfirmation::Confirmed
+            }
+            Some(_) | None => DrainConfirmation::Unconfirmed,
+        };
+        *drained_reading = Some(DrainedReading { round, admissions });
+        confirmation
+    }
+
+    /// Forgets the drained reading, as a reading that found the hold not drained does.
+    fn forget_drained_reading(&self) {
+        *self.drained_reading.lock() = None;
     }
 
     fn complete(&self, hold: EntityAlterHold) {
@@ -484,11 +633,35 @@ pub(crate) struct EntityDrainStatus {
     pub(crate) node_work_items: usize,
     pub(crate) outstanding_acks: usize,
     pub(crate) emitter_publishing: Vec<EmitterPublishingDrainStatus>,
+    /// Relays the reading drains that admitted a batch while it read them. A batch that moved
+    /// between two of the counts the reading took can be in neither, so a reading that saw a relay
+    /// admit one is not drained.
+    pub(crate) admitting_relays: usize,
+    /// For a planned move's hold, whether this reading confirms the drained reading of the
+    /// coordinator's previous round. Nothing for a hold one reading decides.
+    pub(crate) confirmation: Option<DrainConfirmation>,
 }
 
 impl EntityDrainStatus {
     pub(in crate::runtime) fn is_drained(&self) -> bool {
-        self.buffered_relay_batches == 0 && self.node_work_items == 0 && self.outstanding_acks == 0
+        self.buffered_relay_batches == 0
+            && self.node_work_items == 0
+            && self.outstanding_acks == 0
+            && self.admitting_relays == 0
+    }
+}
+
+/// One reading of the drain a planned move's hold waits for on this node, with the admission
+/// sequence of every relay the hold drains as the reading ended.
+pub(in crate::runtime) struct OwnershipDrainReading {
+    status: EntityDrainStatus,
+    admissions: RelayAdmissions,
+}
+
+impl OwnershipDrainReading {
+    #[cfg(test)]
+    pub(in crate::runtime) fn is_drained(&self) -> bool {
+        self.status.is_drained()
     }
 }
 
@@ -523,6 +696,13 @@ pub(super) struct EntityAlterHold {
     /// up again. An ingestor that is dropped and rebuilt gets a fresh control with zero counts,
     /// so releasing by name could decrement a control that was never engaged.
     pub(super) quiesced_ingestors: Vec<QuiescedIngestorHold>,
+}
+
+/// What one wave of a planned move adds to the hold it extends: the gates of the relays it adds and
+/// the ingestors among the units it adds, quiesced.
+pub(super) struct EntityAlterHoldWave {
+    gates: EntityGateHold,
+    quiesced_ingestors: Vec<QuiescedIngestorHold>,
 }
 
 pub(super) struct QuiescedIngestorHold {
@@ -901,6 +1081,12 @@ impl EntityGateHold {
     pub(super) fn release_all(&mut self) {
         self.gates.clear();
         self.branch_gates.clear();
+    }
+
+    /// Takes over every lease `wave` holds, so this hold releases them with its own.
+    fn absorb(&mut self, mut wave: Self) {
+        self.gates.append(&mut wave.gates);
+        self.branch_gates.append(&mut wave.branch_gates);
     }
 }
 
@@ -1285,13 +1471,22 @@ impl Runtime {
         let operation = match self.inner.entity_gate_holds.entry(held_for.clone()) {
             nervix_primitives::collections::dash_map::Entry::Occupied(entry) => {
                 let operation = entry.get().clone();
-                if !operation.scope_matches(&scope) {
-                    return Err(Report::new(EntityGateOperationError::ScopeConflict {
-                        held_for: held_for.clone(),
-                    }));
+                drop(entry);
+                match operation.scope().relation_to(&scope) {
+                    ScopeRelation::Same | ScopeRelation::EarlierWave => {}
+                    ScopeRelation::LaterWave => {
+                        return self
+                            .extend_ownership_hold(held_for, &operation, scope, lease)
+                            .await;
+                    }
+                    ScopeRelation::Conflicting => {
+                        return Err(Report::new(EntityGateOperationError::ScopeConflict {
+                            held_for: held_for.clone(),
+                        }));
+                    }
                 }
-                // Another engagement of the same identity and scope is a retry: it observes the
-                // operation, and moves nothing of it.
+                // Another engagement of the same identity and scope, or of a wave the hold already
+                // covers, is a retry: it observes the operation, and moves nothing of it.
                 if operation.has_ended() {
                     return Err(Report::new(EntityGateOperationError::LeaseEnded {
                         held_for: held_for.clone(),
@@ -1327,6 +1522,140 @@ impl Runtime {
             }
         };
         operation.wait_until_held().await
+    }
+
+    /// Extends the hold `operation` keeps for a planned move by the move's next wave: fences the
+    /// wave's relays, quiesces the ingestors among its units and asks the domain to flush, as the
+    /// move's first wave did, once the hold of the waves before it is held.
+    ///
+    /// Waves are taken one at a time, so a repeated engagement of a wave waits for the one under
+    /// way and then finds the hold already extended.
+    async fn extend_ownership_hold(
+        &self,
+        held_for: &GateOperation,
+        operation: &Arc<EntityGateOperation>,
+        scope: EntityGateScope,
+        lease: EntityGateLease<'_>,
+    ) -> Result<(), Report<EntityGateOperationError>> {
+        operation.wait_until_held().await?;
+        let _extending = operation.extension.lock().await;
+        let kept = operation.scope();
+        match kept.relation_to(&scope) {
+            ScopeRelation::Same | ScopeRelation::EarlierWave => return Ok(()),
+            ScopeRelation::LaterWave => {}
+            ScopeRelation::Conflicting => {
+                return Err(Report::new(EntityGateOperationError::ScopeConflict {
+                    held_for: held_for.clone(),
+                }));
+            }
+        }
+        if operation.has_ended() {
+            return Err(Report::new(EntityGateOperationError::LeaseEnded {
+                held_for: held_for.clone(),
+            }));
+        }
+        let mut added_relays = Vec::new();
+        for relay in scope.relays.iter() {
+            if kept.relays.binary_search(relay).is_err() {
+                added_relays.push(relay.clone());
+            }
+        }
+        let mut gates = self.engage_entity_unit_gates(
+            &scope.domain,
+            &added_relays,
+            &scope.targets,
+            lease,
+            RelayDispatchGateHold::Producers,
+        );
+        if !gates.wait_quiescent().await {
+            gates.release();
+            return Err(Report::new(EntityGateOperationError::RelayFenceDeadline {
+                domain: scope.domain.clone(),
+            }));
+        }
+        let quiesced_ingestors = self
+            .quiesce_held_ingestors(
+                &scope.domain,
+                &scope.targets,
+                Some(&kept.targets),
+                IngestorQuiesceCause::OwnershipHandoff,
+            )
+            .await;
+        let domain = scope.domain.clone();
+        let wave = EntityAlterHoldWave {
+            gates,
+            quiesced_ingestors,
+        };
+        if let Err(wave) = operation.extend(scope, wave) {
+            let EntityAlterHoldWave {
+                gates,
+                quiesced_ingestors,
+            } = wave;
+            // The hold this wave would have joined has ended, so the wave ends at once. It froze
+            // nothing, so it names no unit whose freeze to lift.
+            Self::release_entity_alter_hold(
+                &self.inner.ingestors,
+                &self.inner.ingestor_quiescence,
+                &self.inner.frozen_ownership_handoff_entities,
+                &domain,
+                EntityAlterHold {
+                    held_for: held_for.clone(),
+                    gates,
+                    targets: EntityGateTargets::Units(Vec::new()),
+                    purpose: EntityGatePurpose::OwnershipHandoff,
+                    quiesced_ingestors,
+                },
+            )
+            .await;
+            return Err(Report::new(EntityGateOperationError::LeaseEnded {
+                held_for: held_for.clone(),
+            }));
+        }
+        self.force_flush_domain(&domain);
+        Ok(())
+    }
+
+    /// Quiesces the intake of every ingestor unit of `domain` among `targets`, apart from the units
+    /// `already` names, which the hold quiesced when an earlier wave engaged them.
+    async fn quiesce_held_ingestors(
+        &self,
+        domain: &DomainName,
+        targets: &EntityGateTargets,
+        already: Option<&EntityGateTargets>,
+        cause: IngestorQuiesceCause,
+    ) -> Vec<QuiescedIngestorHold> {
+        let mut keys = Vec::new();
+        for entry in self.inner.ingestors.iter() {
+            let key = entry.key();
+            if key.entity.domain != *domain {
+                continue;
+            }
+            let unit = NodeUnitRef::new(key.entity.node.clone(), key.unit);
+            if !targets.contains(&unit) {
+                continue;
+            }
+            if let Some(already) = already
+                && already.contains(&unit)
+            {
+                continue;
+            }
+            keys.push(key.clone());
+        }
+        let mut quiesced_ingestors = Vec::new();
+        for key in &keys {
+            nervix_primitives::task::consume_budget().await;
+            let ingestor = IngestorName::from(key.entity.identifier());
+            if let Some(control) = self.engage_ingestor_quiesce(domain, &ingestor, key.unit, cause)
+            {
+                quiesced_ingestors.push(QuiescedIngestorHold {
+                    ingestor,
+                    unit: key.unit,
+                    cause,
+                    control,
+                });
+            }
+        }
+        quiesced_ingestors
     }
 
     /// Ends an engagement this runtime's stop interrupted before it was held. Dropping the
@@ -1414,19 +1743,6 @@ impl Runtime {
                 .remove_if(&held_for, |_, current| Arc::ptr_eq(current, &operation));
             return;
         }
-        let ingestors = self
-            .inner
-            .ingestors
-            .iter()
-            .filter(|entry| {
-                entry.key().entity.domain == *domain
-                    && scope.targets.contains(&NodeUnitRef::new(
-                        entry.key().entity.node.clone(),
-                        entry.key().unit,
-                    ))
-            })
-            .map(|entry| entry.key().clone())
-            .collect::<Vec<_>>();
         let quiesce_cause = match purpose {
             EntityGatePurpose::ModelAlteration | EntityGatePurpose::PartitionChange => {
                 IngestorQuiesceCause::EntityHold
@@ -1434,21 +1750,9 @@ impl Runtime {
             EntityGatePurpose::OwnershipHandoff => IngestorQuiesceCause::OwnershipHandoff,
             EntityGatePurpose::WasmStateReset(_) => IngestorQuiesceCause::EntityHold,
         };
-        let mut quiesced_ingestors = Vec::new();
-        for key in &ingestors {
-            nervix_primitives::task::consume_budget().await;
-            let ingestor = IngestorName::from(key.entity.identifier());
-            if let Some(control) =
-                self.engage_ingestor_quiesce(domain, &ingestor, key.unit, quiesce_cause)
-            {
-                quiesced_ingestors.push(QuiescedIngestorHold {
-                    ingestor,
-                    unit: key.unit,
-                    cause: quiesce_cause,
-                    control,
-                });
-            }
-        }
+        let quiesced_ingestors = self
+            .quiesce_held_ingestors(domain, &scope.targets, None, quiesce_cause)
+            .await;
         let hold = EntityAlterHold {
             held_for: held_for.clone(),
             gates,
@@ -1525,18 +1829,40 @@ impl Runtime {
         }));
     }
 
-    /// Publishes the capture freeze only after this participant's affected work has drained.
-    /// The caller already owns closed intake and boundary gates, so no new admission can race
-    /// between the drained observation and publication.
+    /// Reads the drain of the planned move `held_for` on this node, freezing its units once the
+    /// reading finds them drained, and lifting the freeze of a unit that holds work again.
+    ///
+    /// The reading counts what the move's held relays and the relays its units read hold, among
+    /// them the relays only moved units write, which the hold leaves open so the work in them can
+    /// drain. It reads those relays' admission sequences before and after everything else: a batch
+    /// that moved between two counts while they were read entered a relay in between, so the
+    /// reading is not drained.
+    ///
+    /// A frozen unit takes nothing more in, so work that reaches it after it froze, as a batch
+    /// another node was still handing on does, stays put until the freeze is lifted. A reading that
+    /// finds a unit holding work lifts this hold's freeze of that unit, which then takes the work
+    /// in, and a later drained reading freezes it again. The caller already owns closed intake and
+    /// boundary gates, so no new admission can race between a drained reading and its freeze.
     pub(in crate::runtime) fn freeze_drained_ownership_handoff(
         &self,
         held_for: &GateOperation,
         domain: &DomainName,
         relays: &[RelayName],
         targets: &EntityGateTargets,
-    ) -> EntityDrainStatus {
-        let status =
+    ) -> OwnershipDrainReading {
+        let revision = self
+            .inner
+            .executions
+            .get(domain)
+            .map(|execution| execution.revision.clone());
+        let drained_relays = self.ownership_drain_relays(domain, relays, targets);
+        let before =
+            self.drain_relay_admissions(domain, revision.as_deref(), &drained_relays, targets);
+        let mut status =
             self.entity_drain_status(domain, relays, targets, EntityGatePurpose::OwnershipHandoff);
+        let admissions =
+            self.drain_relay_admissions(domain, revision.as_deref(), &drained_relays, targets);
+        status.admitting_relays = admissions.relays_admitting_since(&before);
         if status.is_drained() {
             for member in self.entity_gate_units(domain, targets) {
                 self.inner
@@ -1548,10 +1874,72 @@ impl Runtime {
                     .or_default()
                     .insert(held_for.clone());
             }
+        } else {
+            self.lift_ownership_freeze_of_busy_units(held_for, domain, targets);
         }
-        status
+        OwnershipDrainReading { status, admissions }
     }
 
+    /// Lifts the freeze `held_for` keeps on each of its units on this node that holds work, so the
+    /// unit takes that work in.
+    fn lift_ownership_freeze_of_busy_units(
+        &self,
+        held_for: &GateOperation,
+        domain: &DomainName,
+        targets: &EntityGateTargets,
+    ) {
+        for member in self.entity_gate_units(domain, targets) {
+            if self.unit_drain_work(domain, &member, EntityGatePurpose::OwnershipHandoff) == 0 {
+                continue;
+            }
+            let key = DomainNodeUnitRef::new(member.node.in_domain(domain), member.unit);
+            if let Some(freeze) = self.inner.frozen_ownership_handoff_entities.get(&key) {
+                freeze.remove(held_for);
+            }
+        }
+    }
+
+    /// The relays a planned move's hold drains on this node: the relays it holds and every relay
+    /// its units read, the relays only moved units write among them.
+    fn ownership_drain_relays(
+        &self,
+        domain: &DomainName,
+        relays: &[RelayName],
+        targets: &EntityGateTargets,
+    ) -> Vec<RelayName> {
+        let mut drained = relays.to_vec();
+        drained.extend(self.entity_pause_relays(domain, targets));
+        drained.sort();
+        drained.dedup();
+        drained
+    }
+
+    /// The admission sequence of each relay in `relays` on this node, read for the units of
+    /// `targets` that read it: the transit of each partition a moved unit reads, or the relay's
+    /// whole transit.
+    fn drain_relay_admissions(
+        &self,
+        domain: &DomainName,
+        revision: Option<&ExecutionRevision>,
+        relays: &[RelayName],
+        targets: &EntityGateTargets,
+    ) -> RelayAdmissions {
+        let mut admissions = RelayAdmissions::default();
+        for relay in relays {
+            let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone());
+            let Some(fanout) = self.inner.relay_boundary_fanouts.get(&key) else {
+                continue;
+            };
+            match Self::relay_partition_targets(revision, relay, targets) {
+                Some(units) => fanout.record_unit_admissions(&key, &units, &mut admissions),
+                None => admissions.record(key.clone(), fanout.transit().clone()),
+            }
+        }
+        admissions
+    }
+
+    /// Reads the drain of the hold kept for `held_for` on this node, for the coordinator's `round`
+    /// of readings, which confirms a planned move's drained reading of the round before.
     pub(crate) fn entity_gate_operation_drain_status(
         &self,
         held_for: &GateOperation,
@@ -1559,6 +1947,7 @@ impl Runtime {
         relays: &[RelayName],
         targets: &EntityGateTargets,
         purpose: EntityGatePurpose,
+        round: u64,
     ) -> Result<EntityDrainStatus, Report<EntityGateOperationError>> {
         let requested_scope = EntityGateScope::new(domain, relays, targets, purpose);
         let Some(operation) = self.inner.entity_gate_holds.get(held_for) else {
@@ -1582,18 +1971,27 @@ impl Runtime {
         // Keep the exact operation registered while publishing its freeze. Its release cannot
         // remove the hold between this drained observation and capture readiness.
         let status = if scope.purpose == EntityGatePurpose::OwnershipHandoff {
-            let status = self.freeze_drained_ownership_handoff(
+            let OwnershipDrainReading {
+                mut status,
+                admissions,
+            } = self.freeze_drained_ownership_handoff(
                 held_for,
                 &scope.domain,
                 &scope.relays,
                 &scope.targets,
             );
-            // The state may be captured from here on, so no deadline ends the hold any more. A hold
-            // whose end won against this reading lifts its freeze with its release.
-            if status.is_drained() && !operation.take_up() {
-                return Err(Report::new(EntityGateOperationError::LeaseEnded {
-                    held_for: held_for.clone(),
-                }));
+            if status.is_drained() {
+                // The state may be captured from here on, so no deadline ends the hold any more.
+                // A hold whose end won against this reading lifts its freeze with its release.
+                if !operation.take_up() {
+                    return Err(Report::new(EntityGateOperationError::LeaseEnded {
+                        held_for: held_for.clone(),
+                    }));
+                }
+                status.confirmation = Some(operation.confirm_drained_reading(round, admissions));
+            } else {
+                operation.forget_drained_reading();
+                status.confirmation = Some(DrainConfirmation::Unconfirmed);
             }
             status
         } else {
@@ -1884,7 +2282,15 @@ impl Runtime {
                 .map(|execution| execution.revision.clone()),
             EntityGateTargets::Entities(_) => None,
         };
-        let buffered_relay_batches = relays
+        let counted_relays = match purpose {
+            EntityGatePurpose::OwnershipHandoff => {
+                self.ownership_drain_relays(domain, relays, targets)
+            }
+            EntityGatePurpose::ModelAlteration
+            | EntityGatePurpose::PartitionChange
+            | EntityGatePurpose::WasmStateReset(_) => relays.to_vec(),
+        };
+        let buffered_relay_batches = counted_relays
             .iter()
             .filter_map(|relay| {
                 self.inner
@@ -1922,31 +2328,7 @@ impl Runtime {
         let units = self.entity_gate_units(domain, targets);
         let node_work_items = units
             .iter()
-            .map(|member| {
-                let work = match self
-                    .inner
-                    .node_quiesce_counters
-                    .get(&DomainNodeUnitRef::new(
-                        member.node.in_domain(domain),
-                        member.unit,
-                    )) {
-                    Some(counters) => counters.outstanding_work_for(purpose),
-                    None => 0,
-                };
-                let emitter_work = if member.node.kind == ModelKind::Emitter {
-                    match self.inner.emitter_buffers.get(&DomainNodeUnitRef::new(
-                        member.node.in_domain(domain),
-                        member.unit,
-                    )) {
-                        Some(messages) => messages.held(),
-                        None => 0,
-                    }
-                } else {
-                    0
-                };
-                work.checked_add(emitter_work)
-                    .assured("counts total work held in memory")
-            })
+            .map(|member| self.unit_drain_work(domain, member, purpose))
             .sum();
         let outstanding_acks = units
             .iter()
@@ -1987,7 +2369,34 @@ impl Runtime {
             node_work_items,
             outstanding_acks,
             emitter_publishing,
+            admitting_relays: 0,
+            confirmation: None,
         }
+    }
+
+    /// The work one held unit holds on this node: what its quiesce counters count for `purpose`,
+    /// and for an emitter the messages its buffer holds.
+    fn unit_drain_work(
+        &self,
+        domain: &DomainName,
+        member: &NodeUnitRef,
+        purpose: EntityGatePurpose,
+    ) -> usize {
+        let key = DomainNodeUnitRef::new(member.node.in_domain(domain), member.unit);
+        let work = match self.inner.node_quiesce_counters.get(&key) {
+            Some(counters) => counters.outstanding_work_for(purpose),
+            None => 0,
+        };
+        let emitter_work = if member.node.kind == ModelKind::Emitter {
+            match self.inner.emitter_buffers.get(&key) {
+                Some(messages) => messages.held(),
+                None => 0,
+            }
+        } else {
+            0
+        };
+        work.checked_add(emitter_work)
+            .assured("counts total work held in memory")
     }
 
     pub(super) fn emitter_publishing_drain_status(

@@ -2016,6 +2016,7 @@ impl Application {
                         &request.relays,
                         &request.targets,
                         request.purpose,
+                        request.round,
                     );
                     if let Ok(status) = &result
                         && (status.buffered_relay_batches != 0

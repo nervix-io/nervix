@@ -1088,7 +1088,7 @@ pub mod subscription_predicate_capability_compile_tests {
 /// `pub(in crate::runtime)` or narrower, so the layers above reach the runtime only through the
 /// names below.
 pub(crate) use entity_gate::{
-    EmitterPublishingDrainState, EmitterPublishingDrainStatus, EntityGateLease,
+    DrainConfirmation, EmitterPublishingDrainState, EmitterPublishingDrainStatus, EntityGateLease,
     EntityGateOperationError, OwnershipHold,
 };
 pub(crate) use error::{ApplicationWait, RuntimeError};

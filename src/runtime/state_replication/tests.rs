@@ -194,6 +194,7 @@ impl EmptyRelayHandoffFixture {
                         (std::slice::from_ref(&self.entity)).to_vec()
                     ),
                     EntityGatePurpose::OwnershipHandoff,
+                    1,
                 )
                 .expect("the empty relay should publish its capture freeze after draining")
                 .is_drained()

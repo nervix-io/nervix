@@ -23,8 +23,10 @@ use nervix_models::{
 use super::*;
 use crate::{
     CaptureOwnershipHandoffStateRequest, ConfirmOwnershipHandoffStateRequest,
-    DescribeIngestorRequest, EntityDrainStatusRequest, EntityGatePurpose, EntityGateReleaseRequest,
-    EntityGateRequest, OwnershipHandoffFailure, OwnershipHandoffResponse,
+    DescribeIngestorRequest, EmitterPublishingDrainStateEnvelope,
+    EmitterPublishingDrainStatusEnvelope, EntityDrainConfirmation, EntityDrainStatusEnvelope,
+    EntityDrainStatusRequest, EntityDrainStatusResponse, EntityGatePurpose,
+    EntityGateReleaseRequest, EntityGateRequest, OwnershipHandoffFailure, OwnershipHandoffResponse,
     PrepareOwnershipHandoffStateRequest, RemoteOperationSubject, TransportError,
     request::RkyvMessage,
 };
@@ -1046,6 +1048,51 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 relays: gate.relays.clone(),
                 targets: gate.targets.clone(),
                 purpose,
+                round: messages.number(),
+            };
+            let emitter_publishing = if messages.arbitrary.entropy().flag() {
+                vec![EmitterPublishingDrainStatusEnvelope {
+                    emitter: messages.arbitrary.rule_name(),
+                    unit: nervix_models::Unit::try_instance(u64::from(
+                        messages.arbitrary.entropy().byte(),
+                    ))
+                    .assured("the fixture index fits the execution-unit range"),
+                    state: match messages.arbitrary.entropy().byte() % 3 {
+                        0 => EmitterPublishingDrainStateEnvelope::AwaitingConfirmation,
+                        1 => EmitterPublishingDrainStateEnvelope::RetryingInfrastructure,
+                        _ => EmitterPublishingDrainStateEnvelope::RetryingCommit,
+                    },
+                    pending_messages: messages.number(),
+                    retry_backoff_millis: if messages.arbitrary.entropy().flag() {
+                        Some(messages.number())
+                    } else {
+                        None
+                    },
+                    retry_wait_millis: if messages.arbitrary.entropy().flag() {
+                        Some(messages.number())
+                    } else {
+                        None
+                    },
+                }]
+            } else {
+                Vec::new()
+            };
+            // A planned move's node confirms its drained reading or does not; any other hold's
+            // reading stands alone.
+            let confirmation = match messages.arbitrary.entropy().byte() % 3 {
+                0 => None,
+                1 => Some(EntityDrainConfirmation::Confirmed),
+                _ => Some(EntityDrainConfirmation::Unconfirmed),
+            };
+            let drained = EntityDrainStatusResponse {
+                result: Ok(EntityDrainStatusEnvelope {
+                    buffered_relay_batches: messages.number(),
+                    node_work_items: messages.number(),
+                    outstanding_acks: messages.number(),
+                    emitter_publishing,
+                    admitting_relays: messages.number(),
+                    confirmation,
+                }),
             };
             let release = EntityGateReleaseRequest {
                 operation,
@@ -1072,6 +1119,7 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
             runtime.block_on(async {
                 round_trip(&executor, EntityGateRequest::CLASS, &gate).await;
                 round_trip(&executor, EntityDrainStatusRequest::CLASS, &status).await;
+                round_trip(&executor, EntityDrainStatusRequest::CLASS, &drained).await;
                 round_trip(&executor, EntityGateReleaseRequest::CLASS, &release).await;
                 round_trip(&executor, DescribeIngestorRequest::CLASS, &describe).await;
             });

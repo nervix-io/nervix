@@ -837,10 +837,24 @@ not consult `ON QUIESCE`: an already admitted payload continues through its rout
 and endpoint admission stop. The drain includes relay rings, processor work, moved-ingestor ACK
 roots, emitter buffers and active publishing, and an Iceberg emitter's staged commit. Internal
 relays whose every producer moves with the same hard group remain open so admitted work can reach
-the group's output boundary.
+the group's output boundary. The drain counts what those relays still hold on its way to a moved
+unit, in transit on the node that runs the relay and queued for a moved unit that reads it, so the
+move copies no unit's state while a batch is still on its way to it.
+
+A unit that stays can sit between two moved units: rows of a moved unit reach it, and it writes a
+relay a moved unit reads. The hold fences that relay, but fencing it at once would stop the unit
+that stays from taking anything more in, and a relay hands a batch on only when every unit that
+reads it has room, so the moved units upstream could never drain. The hold therefore engages in
+waves. The first wave fences the relays no moved unit's rows reach, and drains and freezes the
+moved units that read only those relays and the open relays between moved units. Each later wave
+fences the relays the moved units of the waves before it reach, through units that stay, and
+drains and freezes the moved units that read them. A domain's graph has no loops, so the waves
+always exist, and a move whose units no unit that stays connects has one wave. Every wave grows
+the same hold, which the move's end releases whole.
 
 The hold's participants are the live nodes on which the current or the target schedule runs a
-moved entity, a relay the hold fences, or an entity that writes to such a relay. An ingestor that
+moved entity, a relay the hold drains, or an entity that writes to a relay the hold fences. The
+hold drains the relays it fences and every other relay a moved entity reads. An ingestor that
 runs on every node counts on each node it is assigned to. Only those nodes can admit work into the
 moved unit, hold work it must drain, or run the unit once the handoff activates. The coordinator
 asks no other node to hold anything and waits for none of them, so a live node that runs none of
@@ -855,7 +869,21 @@ Before publishing the ownership freeze, each participant requests a force flush 
 local affected work with the intake and boundary gates already closed. Routes and processors can
 therefore finish the obligations that make their state ready to capture. A held handoff denotes
 that completed drain and the installed freeze; frozen owners retain their state until capture and
-activation finish. Preparation retains its original deadline, which bounds neither the hold nor the
+activation finish.
+
+The coordinator reads the participants one after another, so a batch can leave a node it has not
+read yet and reach one it has already read, and a round of readings can find every node empty
+while that batch is on its way. Each reading therefore also reads the admission sequences of the
+relays the hold drains on its node, before and after everything else, and a participant freezes
+its moved units on a reading that finds them drained. A reading that finds a frozen unit holding
+work again, as when a batch still on its way from another node reaches it, lifts the freeze of
+that unit, which takes the work in and freezes again once a later reading finds it drained. The
+coordinator counts the move drained only when a whole round finds every participant drained and
+each reading confirms the node's drained reading of the round before: the node read drained in
+both rounds, its units stayed frozen in between, and none of the relays the hold drains admitted a
+batch. A batch that moves between nodes enters a relay on the node it reaches, so it either shows
+in a reading or breaks a confirmation. The coordinator reads the confirming round as soon as a
+round finds every participant drained, without waiting for its next poll. Preparation retains its original deadline, which bounds neither the hold nor the
 activation. An engagement request waits for its participant's answer until the gate's own deadline,
 and a repeated one uses the same coordination identity and scope, observes the operation, and
 creates no other flush.

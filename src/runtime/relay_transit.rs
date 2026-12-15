@@ -157,10 +157,12 @@ impl Drop for RelayRoutedAdmission<'_> {
     }
 }
 
-/// The admission sequence of each relay of one domain on this node, read in one pass.
+/// The admission sequence of each relay of one domain on this node, read in one pass: of a whole
+/// relay, or of single units of a partitioned relay when a drain reads only the units it selects.
 #[derive(Debug, Default)]
 pub(super) struct RelayAdmissions {
     relays: BTreeMap<DomainNodeRef, RelayAdmissionReading>,
+    units: BTreeMap<DomainNodeUnitRef, RelayAdmissionReading>,
 }
 
 #[derive(Debug)]
@@ -184,26 +186,28 @@ impl RelayAdmissions {
         );
     }
 
+    /// Records the admission sequence of one unit of a partitioned relay as it reads now.
+    pub(super) fn record_unit(&mut self, unit: DomainNodeUnitRef, transit: Arc<RelayTransit>) {
+        let admissions = transit.admissions();
+        self.units.insert(
+            unit,
+            RelayAdmissionReading {
+                transit,
+                admissions,
+            },
+        );
+    }
+
     /// The relays that admitted a batch between `earlier` and this reading, as
-    /// [`relays_admitting_since`](Self::relays_admitting_since) counts them.
+    /// [`relays_admitting_since`](Self::relays_admitting_since) counts them. A relay whose units
+    /// were read on their own is named once for each of those units that admitted one.
     pub(super) fn relays_admitted_since(&self, earlier: &Self) -> Vec<DomainNodeRef> {
         let mut admitted = Vec::new();
-        for (relay, reading) in &self.relays {
-            let unchanged = match earlier.relays.get(relay) {
-                Some(before) => {
-                    Arc::ptr_eq(&before.transit, &reading.transit)
-                        && before.admissions == reading.admissions
-                }
-                None => false,
-            };
-            if !unchanged {
-                admitted.push(relay.clone());
-            }
+        for relay in RelayAdmissionReading::changed_since(&self.relays, &earlier.relays) {
+            admitted.push(relay.clone());
         }
-        for relay in earlier.relays.keys() {
-            if !self.relays.contains_key(relay) {
-                admitted.push(relay.clone());
-            }
+        for unit in RelayAdmissionReading::changed_since(&self.units, &earlier.units) {
+            admitted.push(unit.entity.clone());
         }
         admitted
     }
@@ -213,7 +217,7 @@ impl RelayAdmissions {
     /// equality only.
     pub(super) fn total(&self) -> u64 {
         let mut total = 0_u64;
-        for reading in self.relays.values() {
+        for reading in self.relays.values().chain(self.units.values()) {
             total = nervix_primitives::expect_lint!(
                 nervix::clamped_arithmetic,
                 "the total is a movement witness compared only for equality, so it wraps",
@@ -224,11 +228,27 @@ impl RelayAdmissions {
     }
 
     /// How many relays admitted a batch between `earlier` and this reading. A relay only one of
-    /// the readings saw, or one replaced in between, counts as a relay that admitted.
+    /// the readings saw, or one replaced in between, counts as a relay that admitted, and each unit
+    /// of a partitioned relay read on its own counts as a relay of its own.
     pub(super) fn relays_admitting_since(&self, earlier: &Self) -> usize {
-        let mut admitting = 0_usize;
-        for (relay, reading) in &self.relays {
-            let unchanged = match earlier.relays.get(relay) {
+        let relays = RelayAdmissionReading::changed_since(&self.relays, &earlier.relays).len();
+        let units = RelayAdmissionReading::changed_since(&self.units, &earlier.units).len();
+        relays
+            .checked_add(units)
+            .assured("the count is bounded by the relays and units both readings hold")
+    }
+}
+
+impl RelayAdmissionReading {
+    /// The keys whose reading in `now` differs from the one in `earlier`: a key only one of them
+    /// read, one whose transit was replaced in between, or one whose transit admitted a batch.
+    fn changed_since<'a, K: Ord>(
+        now: &'a BTreeMap<K, Self>,
+        earlier: &'a BTreeMap<K, Self>,
+    ) -> Vec<&'a K> {
+        let mut changed = Vec::new();
+        for (key, reading) in now {
+            let unchanged = match earlier.get(key) {
                 Some(before) => {
                     Arc::ptr_eq(&before.transit, &reading.transit)
                         && before.admissions == reading.admissions
@@ -236,18 +256,14 @@ impl RelayAdmissions {
                 None => false,
             };
             if !unchanged {
-                admitting = admitting
-                    .checked_add(1)
-                    .assured("the count is bounded by the relays this reading holds");
+                changed.push(key);
             }
         }
-        for relay in earlier.relays.keys() {
-            if !self.relays.contains_key(relay) {
-                admitting = admitting
-                    .checked_add(1)
-                    .assured("the count is bounded by the relays both readings hold");
+        for key in earlier.keys() {
+            if !now.contains_key(key) {
+                changed.push(key);
             }
         }
-        admitting
+        changed
     }
 }

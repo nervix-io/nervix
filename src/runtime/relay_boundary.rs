@@ -1146,6 +1146,32 @@ impl RelayBoundaryFanout {
             .sum()
     }
 
+    /// Records, for a drain of selected units, the admission sequence of each of `units` that this
+    /// node keeps an audience for.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            observer,
+            reason = "a selected-unit drain observes the admission sequences of retained transits"
+        )
+    )]
+    pub(super) fn record_unit_admissions(
+        &self,
+        relay: &DomainNodeRef,
+        units: &BTreeSet<Unit>,
+        admissions: &mut RelayAdmissions,
+    ) {
+        let audiences = self.consumers().unit_audiences.lock();
+        for unit in units {
+            if let Some(audience) = audiences.get(unit) {
+                admissions.record_unit(
+                    DomainNodeUnitRef::new(relay.clone(), *unit),
+                    audience.transit.clone(),
+                );
+            }
+        }
+    }
+
     fn consumers(&self) -> &RelayConsumerFanout {
         match self {
             Self::Direct(fanout) => fanout,
