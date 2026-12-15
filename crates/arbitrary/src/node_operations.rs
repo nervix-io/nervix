@@ -145,7 +145,6 @@ impl Entropy<'_> {
                 queue_memory_bytes: NonZeroU64::new(queue_memory),
                 subscription_rows_per_frame: NonZeroU64::new(rows),
                 notice_capacity: Some(self.operational_count()),
-                leadership_check_interval: Some(self.operational_duration()),
                 snapshot_interval: Some(self.operational_duration()),
             })
             .assured(
