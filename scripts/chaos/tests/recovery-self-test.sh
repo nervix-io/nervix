@@ -335,27 +335,48 @@ inert_samples 200 6000 11000 16000 21000 26000 31000 36000 41000 46000 >"${tmp_d
 expect_rejected 'an observation from before the verified isolation' verify_pre_admission \
     "${tmp_dir}/pre-admission-early.ndjson" "${tmp_dir}/pre-admission-early-verdict.json"
 
-# Admission is logged after waiting for catch-up, and only once the isolation healed.
+# A passing observation of the isolated node must precede admission with a committed index.
 cat >"${tmp_dir}/node.log" <<'EOF'
 2026-10-05T16:05:59.393171Z  INFO nervix_consensus: raft transition: state=Follower leader=node-1 term=1 last_log_index=192 last_applied=192
 2026-10-05T16:06:04.395793Z  WARN nervix_server::application::runtime_admission: runtime execution is waiting for linearizable consensus catch-up error=failed to establish a linearizable consensus read
 2026-10-05T16:06:29.198981Z  INFO nervix_server::application::runtime_admission: runtime execution admitted after linearizable consensus catch-up committed_log_index=203
 EOF
 healed_ns="$(date -d 2026-10-05T16:06:27.770231560Z +%s%N)"
-"${verify}" admission --log "${tmp_dir}/node.log" --not-before-ns "${healed_ns}" \
-    --output "${tmp_dir}/admission.json"
+verify_admission() {
+    "${verify}" admission --log "$1" --pre-admission "$2" --not-before-ns "$3" --output "$4"
+}
+inert="${tmp_dir}/pre-admission-verdict.json"
+verify_admission "${tmp_dir}/node.log" "${inert}" "${healed_ns}" "${tmp_dir}/admission.json"
 jq -e '.verdict == "pass" and .committed_log_index == 203 and .admitted_after_boundary_ms == 1428' \
     "${tmp_dir}/admission.json" >/dev/null || fail 'admission after healing did not pass'
-expect_rejected 'admission before the isolation healed' "${verify}" admission --log "${tmp_dir}/node.log" \
-    --not-before-ns "$(date -d 2026-10-05T16:06:30Z +%s%N)" --output "${tmp_dir}/admission-early.json"
+expect_rejected 'admission before the isolation healed' verify_admission "${tmp_dir}/node.log" \
+    "${inert}" "$(date -d 2026-10-05T16:06:30Z +%s%N)" "${tmp_dir}/admission-early.json"
 jq -e '.failures == ["admitted_after_boundary"]' "${tmp_dir}/admission-early.json" >/dev/null \
     || fail 'early admission was not reported'
 grep -v 'waiting for linearizable' "${tmp_dir}/node.log" >"${tmp_dir}/node-no-wait.log"
-expect_rejected 'admission without waiting for catch-up' "${verify}" admission \
-    --log "${tmp_dir}/node-no-wait.log" --not-before-ns "${healed_ns}" --output "${tmp_dir}/admission-no-wait.json"
+verify_admission "${tmp_dir}/node-no-wait.log" "${inert}" "${healed_ns}" "${tmp_dir}/admission-no-wait.json"
+jq -e '.checks.inert_before_healing and .waiting_logged_ns == null' \
+    "${tmp_dir}/admission-no-wait.json" >/dev/null || fail 'a pending read required a failed-read warning'
+jq '.verdict = "fail"' "${inert}" >"${tmp_dir}/isolation-failed.json"
+expect_rejected 'admission without passing isolation evidence' verify_admission "${tmp_dir}/node-no-wait.log" \
+    "${tmp_dir}/isolation-failed.json" "${healed_ns}" "${tmp_dir}/admission-unproved.json"
+jq -e '.failures == ["inert_before_healing"]' "${tmp_dir}/admission-unproved.json" >/dev/null \
+    || fail 'missing isolation evidence was not reported'
+jq --argjson start_ms "$((healed_ns / 1000000))" '.isolated_at_ms = $start_ms' \
+    "${inert}" >"${tmp_dir}/isolation-too-late.json"
+expect_rejected 'isolation evidence sampled after the heal began' verify_admission "${tmp_dir}/node-no-wait.log" \
+    "${tmp_dir}/isolation-too-late.json" "${healed_ns}" "${tmp_dir}/admission-samples-too-late.json"
+sed 's/ committed_log_index=203//' "${tmp_dir}/node.log" >"${tmp_dir}/node-no-index.log"
+expect_rejected 'admission without a committed index' verify_admission "${tmp_dir}/node-no-index.log" \
+    "${inert}" "${healed_ns}" "${tmp_dir}/admission-no-index.json"
+jq -e '.failures == ["admission_reports_committed_index"]' "${tmp_dir}/admission-no-index.json" >/dev/null \
+    || fail 'a missing committed index was not reported'
+sed 's/16:06:04/16:06:30/' "${tmp_dir}/node.log" >"${tmp_dir}/node-late-warning.log"
+expect_rejected 'the catch-up warning follows admission' verify_admission "${tmp_dir}/node-late-warning.log" \
+    "${inert}" "${healed_ns}" "${tmp_dir}/admission-late-warning.json"
 grep -v 'execution admitted' "${tmp_dir}/node.log" >"${tmp_dir}/node-unadmitted.log"
-expect_rejected 'no admission after healing' "${verify}" admission \
-    --log "${tmp_dir}/node-unadmitted.log" --not-before-ns "${healed_ns}" --output "${tmp_dir}/admission-none.json"
+expect_rejected 'no admission after healing' verify_admission "${tmp_dir}/node-unadmitted.log" \
+    "${inert}" "${healed_ns}" "${tmp_dir}/admission-none.json"
 jq -e '.failures == ["admitted", "admitted_after_boundary"]' "${tmp_dir}/admission-none.json" >/dev/null \
     || fail 'a missing admission was not reported'
 

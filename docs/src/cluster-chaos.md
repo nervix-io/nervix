@@ -382,8 +382,8 @@ inspection where a verdict depends on them:
 
 | Setting | Default deployment | Changed for |
 | --- | --- | --- |
-| Raft heartbeat, and the election window derived from it | 250 ms, so 1.5 to 3 seconds | 1.5 seconds, so 9 to 18 seconds, for `pause-resume`, `--fault owner-pause` and `--fault voter-pause`; 1 second for the one refused process of `prerequisite-refusal` |
-| Node unavailability timeout | 10 seconds | 15 seconds for the same pause deployments |
+| Raft heartbeat, and the election window derived from it | 250 ms, so 1.5 to 3 seconds | 1.5 seconds, so 9 to 18 seconds, for `pause-resume`, `--fault owner-pause` and other `--fault voter-pause` deployments outside `domain-time`; 1 second for the one refused process of `prerequisite-refusal` |
+| Node unavailability timeout | 10 seconds | 15 seconds for `pause-resume`, `--fault owner-pause` and `--fault voter-pause` |
 | Raft snapshot entry threshold, covered log entries retained | 10,000; 1,000 | 64; 16 for `stale-follower` |
 | State snapshot interval, replica count | 30 seconds; 0 | 1 second, and on three nodes one replica, for `stateful` and `lifetimes`; one replica for `restore-fault` and `restore-volume` |
 | Command retry validity | 15 minutes | 3 minutes for `restore-fault --fault reclamation-owner-crash` |
@@ -1127,6 +1127,11 @@ the backup graph across the three nodes:
   state
 - the other follower runs the emitter
 
+Before injecting a fault, the controller waits for nine successful Kafka transport acknowledgements
+from the placed ingestor, as shown in its metrics. Every successful archive must still contain a
+next offset of at least nine. A row visible at the output broker can still be awaiting an
+acknowledgement.
+
 For the first three faults, an acknowledgement gate holds the cut open until the fault lands:
 
 - **The gate.** Pumba netem on the broker drops every packet the broker sends to the emitter's
@@ -1811,8 +1816,9 @@ The run proceeds in order:
    Its readiness and the schedule its own status reports are recorded. The survivors must keep
    delivering throughout the window.
 6. Healing must restore default rules and an open matrix. Within 90 seconds, the former owner must
-   then log runtime admission, no earlier than the start of the heal and after logging that it
-   waited for linearizable consensus catch-up.
+   log runtime admission with its committed index, no earlier than the start of healing. The
+   passing isolation samples prove that it waited. The first catch-up read can wait through the
+   isolation and succeed once the links reopen. A catch-up warning records a failed read attempt.
 7. Within 150 seconds, every node must agree on a caught-up leader with every peer connected, and
    the former owner must report the changed owners through `DESCRIBE` and its own schedule. The
    consumer group must run only on the scheduled ingestor owner, output must advance, and a canary
@@ -2824,10 +2830,13 @@ order:
 - `cluster-restart` kills every node and starts each from its own volume
 - `none` observes the healthy domain
 
-Before each round, one acknowledged `RELOCATE` moves the paced graph onto another node, or onto the
-voter itself for a graceful stop, and the cluster must be settled and connected. While a fault holds
-away from the graph, its windows must keep closing. After each round, the cluster must settle, every
-observer must tick again, and windows must close again.
+Before a crash, pause or partition, the controller drains the target voter, moving the branch
+ownership held by its parametrizer along with any other scheduled work. It uncordons the voter
+before the fault and uses `RELOCATE` to put the paced graph's readers, relays, window and writer on
+another node. A graceful stop starts with those components on the voter itself. The cluster must
+be settled and connected before the fault. While a fault holds away from the graph, its windows
+must keep closing. After each round, the cluster must settle, every observer must tick again, and
+windows must close again.
 
 **The clock verdict.** `verify-clock-evidence.sh` judges what the observers recorded, with these
 requirements:
@@ -3039,6 +3048,9 @@ Before the first fault, a step requires two settled observations in a row that r
 references identically. An observation reads every node's own `SHOW CLUSTER STATUS` and the owners
 of the ingestor, relay and emitter through every node. It is settled when every node is connected
 and free of warnings and all of them agree on leader, term, log position and owners.
+
+A step that includes a pause also records the policy installed by all nodes before the first fault.
+The pause verifier uses that record even if an earlier action has stopped a voter.
 
 **Quorum policy.** A kill, stop, pause or isolation takes its node out of a quorum, quorum loss takes
 every node, and a degraded link takes none. One-way loss takes out whichever of its two nodes is not

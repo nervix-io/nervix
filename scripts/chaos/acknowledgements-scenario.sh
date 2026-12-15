@@ -14,7 +14,7 @@ acknowledgements_refusal_observed() {
     node_id="$(owned_service_container nervix-1)" || return 1
     run_bounded 20 docker logs "${node_id}" >"${acknowledgements_dir}/node-1.log" 2>&1 \
         || return 1
-    rg -q "relay=\"chaos_ack_a_oversized\".*one relay row exceeds node 'node-2' receive bounds" \
+    grep -q "relay=\"chaos_ack_a_oversized\".*one relay row exceeds node 'node-2' receive bounds" \
         "${acknowledgements_dir}/node-1.log"
 }
 
