@@ -805,6 +805,7 @@ impl Application {
         let local_health_identity = cluster.local_node_identity().await;
         let application_progress =
             completion::ApplicationProgressState::new(local_health_identity.clone());
+        let completion_exchanges = completion::CompletionExchanges::new();
         let (domain_clock_attachments, mut clock_attachment_installation) =
             domain_clock::DomainClockAttachments::new(application_progress.identity());
         #[cfg(feature = "testing")]
@@ -1078,6 +1079,7 @@ impl Application {
                 subscription_sampler: SubscriptionSampler::default(),
                 interconnect: interconnect.clone(),
                 entity_drain_peers: Default::default(),
+                completion_exchanges: completion_exchanges.clone(),
                 application_progress: application_progress.clone(),
                 domain_clock_attachments,
                 client_producers: ClientProducerRouter::new(
@@ -1750,6 +1752,15 @@ impl Application {
             fault_injection.clone(),
             shutdown.clone(),
         ));
+        background_tasks.push(nervix_primitives::task::spawn({
+            let wire = completion::TransportWire::new(
+                interconnect.clone(),
+                consensus.observer(),
+                application_progress.identity(),
+            );
+            let shutdown = shutdown.clone();
+            async move { completion_exchanges.run(wire, shutdown).await }
+        }));
 
         let parameter_events = events.clone();
         let schedule_rx = consensus.observer().subscribe_schedule();

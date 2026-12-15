@@ -260,18 +260,25 @@ This shared view lets a connected follower finish control commands even when its
 still see another follower that the leader has already retired. The retired process catches up on
 reconnection before it can participate again.
 
-A barrier learns each required incarnation's progress from its report or from a direct query.
-Every node reports its record to the leader it observes whenever a phase advances, and the leader's
-barrier wakes as each report arrives. A follower's barrier reads the reports the leader holds
-through the same leader view that names its participants, and reads that view again every 250
-milliseconds while it waits. A barrier queries the required incarnations whose progress it has not
-received. While those queries are outstanding, the barrier continues observing reports, discovery
-and availability changes, and a report can satisfy the required phase without waiting for an
-earlier query to return its sampled revision. The query batch stays in flight across those changes,
-so frequent reports cannot starve queries by repeatedly cancelling them. An owned runtime task
-polls the batch while the barrier reads the leader's participant view: a probe can already hold the
-executor permit that the view request needs. Ending the barrier aborts that task. Every wake still
-checks the current leader tenure, required process incarnations, fixed revision and deadline.
+A barrier learns each required incarnation's progress from its report or from a direct query, and is
+told when either changes, so it never asks again on a timer. Every node reports its record to the
+leader it observes whenever a phase advances, and the leader's barrier wakes as each report
+arrives. A report that does not reach the leader stays owed: it is sent again when the link to the
+leader returns, or to the next leader the node observes. A follower's barrier reads the reports the
+leader holds through the same leader view that names its participants. Its node keeps one request
+for that view open with the leader, shared by all of its barriers: the leader answers once its view
+differs from the one the follower holds, as a report arrives, its own record advances or its
+availability view changes, and the follower then leaves the next request open. A barrier also
+follows the record of every required incarnation it still waits for, other than the leader's, which
+the leader's view carries, through one request per node, shared the same way, which the node
+answers once its record advances or records a failure, so a participant completes through
+whichever of its report and its own answer arrives first.
+While nothing changes, a waiting barrier sends nothing. A barrier that knows no leader, or whose
+leader changes while it waits, wakes on the election and moves to the new leader's view. Its
+deadline is its only timer. Every wake still checks the current leader tenure, required process
+incarnations, fixed revision and deadline. [Application
+Progress](./interconnect.md#application-progress) describes the exchanges and the progress slots
+they hold.
 
 A required incarnation whose record, held report or query reply shows that it failed to prepare the
 barrier's runtime revision, or a later one, and has not prepared it since, ends a prepared or ready
