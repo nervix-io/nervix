@@ -1859,10 +1859,8 @@ async fn a_grant_the_relay_budget_has_no_room_for_waits_and_is_granted_once_room
     };
     let data = executor_b.data_memory();
     let room_for_no_grant = executor_b.limits().relay_scratch_bytes.as_u64();
-    let room = data
-        .limits
-        .data
-        .as_u64()
+    let data_limit = data.limits.data.as_u64();
+    let room = data_limit
         .checked_sub(data.total_bytes)
         .expect("an idle receiver's total is within Data");
     let filled = room
