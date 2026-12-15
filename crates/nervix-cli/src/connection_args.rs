@@ -104,6 +104,16 @@ pub(crate) struct ConnectionArgs {
     /// How long each cancelled call is remembered.
     #[arg(long = client_caps::ClientResetStreamDuration::NAME, env = "NERVIX_CLI_RESET_STREAM_DURATION", global = true, default_value = humantime::format_duration(client_caps::ClientResetStreamDuration::default_value(&())).to_string(), value_parser = nervix_models::parse_duration_text)]
     pub(crate) reset_stream_duration: Duration,
+    /// DATA framing overhead one connection may hold unread before it is ended, in thousandths of
+    /// the connection window: every nonempty DATA frame shorter than 256 bytes counts its
+    /// shortfall from 256 until it is read.
+    #[arg(long = client_caps::ClientDataFrameBudgetPermille::NAME, env = "NERVIX_CLI_DATA_FRAME_BUDGET_PERMILLE", global = true, default_value = client_caps::ClientDataFrameBudgetPermille::default_value(&()).to_string())]
+    pub(crate) data_frame_budget_permille: NonZeroU32,
+    /// Empty DATA frames that end no call the node may send over the life of one connection,
+    /// beyond the one each call may receive when it opens and after each nonempty DATA frame,
+    /// before the connection is ended.
+    #[arg(long = client_caps::ClientMaxEmptyDataFrames::NAME, env = "NERVIX_CLI_MAX_EMPTY_DATA_FRAMES", global = true, default_value = client_caps::ClientMaxEmptyDataFrames::default_value(&()).to_string())]
+    pub(crate) max_empty_data_frames: NonZeroU32,
     /// How long a connection attempt to an address of one family runs before an address of the
     /// other family is tried too.
     #[arg(long = client_caps::ClientConnectionAttemptDelay::NAME, env = "NERVIX_CLI_CONNECTION_ATTEMPT_DELAY", global = true, default_value = humantime::format_duration(client_caps::ClientConnectionAttemptDelay::default_value(&())).to_string(), value_parser = nervix_models::parse_duration_text)]
@@ -139,6 +149,8 @@ impl ConnectionArgs {
             max_error_reset_streams: self.max_error_reset_streams,
             remembered_reset_streams: self.remembered_reset_streams,
             reset_stream_duration: self.reset_stream_duration,
+            data_frame_budget_permille: self.data_frame_budget_permille,
+            max_empty_data_frames: self.max_empty_data_frames,
             connection_attempt_delay: self.connection_attempt_delay,
             ..ConnectOptions::default()
         }
@@ -253,6 +265,14 @@ impl ConnectionArgs {
                 humantime::format_duration(self.reset_stream_duration).to_string(),
             ),
             (
+                client_caps::ClientDataFrameBudgetPermille::NAME,
+                self.data_frame_budget_permille.to_string(),
+            ),
+            (
+                client_caps::ClientMaxEmptyDataFrames::NAME,
+                self.max_empty_data_frames.to_string(),
+            ),
+            (
                 client_caps::ClientConnectionAttemptDelay::NAME,
                 humantime::format_duration(self.connection_attempt_delay).to_string(),
             ),
@@ -329,7 +349,8 @@ mod tests {
         };
         let stream_window_bytes = window(NonZeroU32::MIN.get());
         let connection_window_bytes = window(client_caps::INITIAL_CONNECTION_WINDOW_BYTES);
-        // Every positive 32-bit header list, send buffer and reset count is valid.
+        // Every positive 32-bit header list, send buffer, reset count, data frame budget share
+        // and empty frame count is valid.
         let mut http2_limit = || {
             let value = entropy.boundary_biased(1..=u64::from(u32::MAX));
             NonZeroU32::new(u32::try_from(value).assured("the bounded limit fits u32"))
@@ -339,6 +360,8 @@ mod tests {
         let send_buffer_bytes = http2_limit();
         let max_error_reset_streams = http2_limit();
         let remembered_reset_streams = http2_limit();
+        let data_frame_budget_permille = http2_limit();
+        let max_empty_data_frames = http2_limit();
         // Every delay within RFC 8305's bounds is valid, to the nanosecond.
         let shortest_delay =
             u64::try_from(client_caps::SHORTEST_CONNECTION_ATTEMPT_DELAY.as_nanos())
@@ -374,6 +397,8 @@ mod tests {
             max_error_reset_streams,
             remembered_reset_streams,
             reset_stream_duration,
+            data_frame_budget_permille,
+            max_empty_data_frames,
             connection_attempt_delay,
         }
     }
@@ -452,6 +477,14 @@ mod tests {
             connection.reset_stream_duration
         );
         assert_eq!(
+            actual.data_frame_budget_permille(),
+            connection.data_frame_budget_permille
+        );
+        assert_eq!(
+            actual.max_empty_data_frames(),
+            connection.max_empty_data_frames
+        );
+        assert_eq!(
             actual.connection_attempt_delay(),
             connection.connection_attempt_delay
         );
@@ -461,7 +494,7 @@ mod tests {
     fn bolero_client_capabilities_survive_their_command_line() {
         bolero::check!()
             .with_iterations(128)
-            .with_max_len(192)
+            .with_max_len(224)
             .for_each(|bytes: &[u8]| round_trip(generated(bytes)));
     }
 
@@ -469,8 +502,8 @@ mod tests {
     fn fractional_deadlines_and_capacity_boundaries_survive_the_command_line() {
         for bytes in [
             &[][..],
-            &[0; 192][..],
-            &[255; 192][..],
+            &[0; 224][..],
+            &[255; 224][..],
             &[1, 127, 255, 0][..],
         ] {
             round_trip(generated(bytes));
@@ -512,6 +545,8 @@ mod tests {
             "--send-buffer-bytes",
             "--max-error-reset-streams",
             "--remembered-reset-streams",
+            "--data-frame-budget-permille",
+            "--max-empty-data-frames",
         ] {
             assert!(
                 Options::try_parse_from(["nervix-cli", capacity, "0"]).is_err(),
@@ -583,6 +618,11 @@ mod tests {
         );
         assert_eq!(defaults.reset_stream_duration, native.reset_stream_duration);
         assert_eq!(
+            defaults.data_frame_budget_permille,
+            native.data_frame_budget_permille
+        );
+        assert_eq!(defaults.max_empty_data_frames, native.max_empty_data_frames);
+        assert_eq!(
             defaults.connection_attempt_delay,
             native.connection_attempt_delay
         );
@@ -605,6 +645,8 @@ mod tests {
         assert_eq!(options.max_error_reset_streams.get(), 1024);
         assert_eq!(options.remembered_reset_streams.get(), 50);
         assert_eq!(options.reset_stream_duration, Duration::from_secs(1));
+        assert_eq!(options.data_frame_budget_permille.get(), 500);
+        assert_eq!(options.max_empty_data_frames.get(), 100);
         assert_eq!(options.connection_attempt_delay, Duration::from_millis(300));
     }
 }

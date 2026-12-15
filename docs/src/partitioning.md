@@ -74,7 +74,11 @@ Co-producing topics must have equal observed partition counts. They must also pu
 consistently to its partition to preserve that key's source order. Nervix checks the observed
 counts; it does not reconstruct an undeclared publisher's hash function. A count mismatch is
 always reported as each ingestor's partition observation failure, suspends their intake and retains
-the last committed layout and state until coherent observations are available.
+the last committed layout and state until coherent observations are available. A suspended
+reader's units run no reader, and each keeps the offsets and branch lifecycle it had when its
+readers stopped. Once the counts agree, the topology is published from that kept state, so the
+readers resume from their committed positions whichever topic grew first: an operator may grow
+co-producing topics one after the other.
 
 ## Reader Placement
 
@@ -121,10 +125,12 @@ unit's requests. The whole transfer must finish within the entity gate deadline
 previous layout, and the leader publishes the topology again at its next observation.
 
 Every source unit must supply the checkpoints its current schedule requires. An offset table
-without any committed positions is a valid checkpoint. If a required checkpoint cannot be read
-from its source, the attempt fails and the previous layout stays in effect. Units in the new
-layout install their prepared state before their readers start, including units that stay on the
-same owner.
+without any committed positions is a valid checkpoint. A unit suspended by a count mismatch
+supplies the checkpoints it kept when its readers stopped: its branch lifecycle is the one a start
+of the unit would restore, and a unit that kept none has no branches. If a required checkpoint
+cannot be read from its source, the attempt fails and the previous layout stays in effect. Units in
+the new layout install their prepared state before their readers start, including units that stay
+on the same owner.
 
 Growing a topic from twelve to sixteen partitions advances the parametrizer's epoch. An automatic
 parametrizer then has sixteen partitions. A four-group parametrizer keeps four groups, and the new

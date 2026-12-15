@@ -58,6 +58,12 @@ def test_an_option_the_session_cannot_use_is_refused_before_anything_is_sent(
         with pytest.raises(nx.InvalidArgumentError) as remembered:
             nx.Session(server, remembered_reset_streams=limit)
         assert "remembered_reset_streams" in remembered.value.message
+        with pytest.raises(nx.InvalidArgumentError) as budget:
+            nx.Session(server, data_frame_budget_permille=limit)
+        assert "data_frame_budget_permille" in budget.value.message
+        with pytest.raises(nx.InvalidArgumentError) as empty_frames:
+            nx.Session(server, max_empty_data_frames=limit)
+        assert "max_empty_data_frames" in empty_frames.value.message
     with pytest.raises(nx.InvalidArgumentError) as duration:
         nx.Session(server, reset_stream_duration=float("nan"))
     assert "reset_stream_duration" in duration.value.message

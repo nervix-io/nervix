@@ -228,6 +228,7 @@ services:
       CHAOS_LOAD_TOPIC: chaos_state_input
       CHAOS_LOAD_STOP_FILE: stop-state-load
       CHAOS_LOAD_HOLD_FILE: hold-state-load
+      CHAOS_LOAD_KEYED: ${CHAOS_STATE_LOAD_KEYED:-false}
     volumes:
       - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/continuous-load.sh:/opt/chaos/continuous-load.sh:ro
       - ${CHAOS_STATE_LOAD_FILE:?CHAOS_STATE_LOAD_FILE is required}:/opt/chaos/input.ndjson:ro

@@ -46,7 +46,8 @@ module RubySuite
       end
       [0, -1, 1 << 32].each do |invalid|
         %i[header_list_bytes send_buffer_bytes max_error_reset_streams
-           remembered_reset_streams].each do |option|
+           remembered_reset_streams data_frame_budget_permille
+           max_empty_data_frames].each do |option|
           error = assert_raises(NX::InvalidArgumentError) do
             NX::Session.connect('http://127.0.0.1:1', **{option => invalid})
           end

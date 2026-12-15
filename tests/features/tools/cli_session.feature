@@ -127,7 +127,7 @@ Feature: CLI public session dispatch
       """
     Then the current leader node is saved as placeholder "leader"
     When the CLI executes "LIST DOMAINS;" on node "{{leader}}" with password "incorrect_password"
-    Then the CLI fails with "Unauthenticated"
+    Then the CLI fails with "The request does not have valid authentication credentials"
 
   Scenario Outline: CLI subscription keeps receiving after a high volume of rows
     Given a <cluster_size> node nervix cluster is started

@@ -492,6 +492,20 @@ pub(crate) struct DomainDrainStatus {
     pub(crate) emitter_publishing: Vec<EmitterPublishingDrainStatus>,
 }
 
+impl DomainDrainStatus {
+    /// Whether the paused domain's work in flight on this node is gone: no ingestor admits, no
+    /// generator produces, no acknowledgement root is unresolved and no emitter holds a message.
+    /// The coordinator judges this from the reading each node announces, and the checks of the
+    /// node's question judge it here.
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(crate) fn is_drained(&self) -> bool {
+        self.active_ingestors == 0
+            && self.active_generators == 0
+            && self.outstanding_acks == 0
+            && self.buffered_emitter_messages == 0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EntityDrainStatus {
     pub(crate) buffered_relay_batches: usize,
@@ -645,6 +659,11 @@ impl NodeQuiesceCounters {
                 .assured("both counts total work items this node already holds in memory");
         }
         self.outstanding_work()
+    }
+
+    /// The count of `admitted_work`, which wakes a drain registered with it when work leaves.
+    pub(super) fn admitted_count(&self) -> &DrainCount {
+        &self.admitted
     }
 
     pub(super) fn drain_count(&self, purpose: EntityGatePurpose) -> &DrainCount {
@@ -1070,12 +1089,14 @@ impl<'watch> OwnershipHandoffFreeze<'watch> {
 }
 
 pub(super) struct DomainActivityGuard {
-    pub(super) counter: Arc<AtomicUsize>,
+    /// The domain's count of active generators, which wakes a drain registered with it when a
+    /// generator stops.
+    pub(super) counter: Arc<DrainCount>,
     pub(super) active: bool,
 }
 
 impl DomainActivityGuard {
-    pub(super) fn new(counter: Arc<AtomicUsize>) -> Self {
+    pub(super) fn new(counter: Arc<DrainCount>) -> Self {
         Self {
             counter,
             active: false,
@@ -1087,9 +1108,9 @@ impl DomainActivityGuard {
             return;
         }
         if active {
-            self.counter.fetch_add(1, Ordering::AcqRel);
+            self.counter.add(1);
         } else {
-            self.counter.fetch_sub(1, Ordering::AcqRel);
+            self.counter.subtract(1);
         }
         self.active = active;
     }
@@ -1101,17 +1122,58 @@ impl Drop for DomainActivityGuard {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct ActiveDomainAlter;
+#[derive(Debug, Default)]
+struct ActiveDomainAlter {
+    /// Created only on contention. The guard owns the sender until its entry is removed.
+    released: Option<watch::Sender<()>>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct DomainAlterations {
+    active: Arc<DashMap<DomainName, ActiveDomainAlter, RandomState>>,
+}
+
+impl DomainAlterations {
+    fn try_begin(&self, domain: &DomainName) -> Option<DomainAlterGuard> {
+        match self.active.entry(domain.clone()) {
+            nervix_primitives::collections::dash_map::Entry::Occupied(_) => None,
+            nervix_primitives::collections::dash_map::Entry::Vacant(entry) => {
+                entry.insert(ActiveDomainAlter::default());
+                Some(DomainAlterGuard {
+                    domain: domain.clone(),
+                    alterations: self.clone(),
+                })
+            }
+        }
+    }
+
+    async fn wait_for_release(&self, domain: &DomainName) {
+        // Find the live guard and subscribe in its map entry. If it already left, the caller can
+        // proceed immediately. The watch closes after the entry has been removed.
+        let release = self.active.get_mut(domain).map(|mut active| {
+            active
+                .released
+                .get_or_insert_with(|| watch::channel(()).0)
+                .subscribe()
+        });
+        if let Some(mut release) = release {
+            let _closed = release.changed().await;
+        }
+    }
+
+    fn is_active(&self, domain: &DomainName) -> bool {
+        self.active.contains_key(domain)
+    }
+}
 
 pub(crate) struct DomainAlterGuard {
-    pub(super) domain: DomainName,
-    pub(super) active_domain_alters: Arc<DashMap<DomainName, ActiveDomainAlter, RandomState>>,
+    domain: DomainName,
+    alterations: DomainAlterations,
 }
 
 impl Drop for DomainAlterGuard {
     fn drop(&mut self) {
-        self.active_domain_alters.remove(&self.domain);
+        drop(self.alterations.active.remove(&self.domain));
     }
 }
 
@@ -2122,20 +2184,43 @@ impl Runtime {
     }
 
     pub(crate) fn try_begin_domain_alter(&self, domain: &DomainName) -> Option<DomainAlterGuard> {
-        match self.inner.active_domain_alters.entry(domain.clone()) {
-            nervix_primitives::collections::dash_map::Entry::Occupied(_) => None,
-            nervix_primitives::collections::dash_map::Entry::Vacant(entry) => {
-                entry.insert(ActiveDomainAlter);
-                Some(DomainAlterGuard {
-                    domain: domain.clone(),
-                    active_domain_alters: self.inner.active_domain_alters.clone(),
-                })
-            }
+        self.inner.active_domain_alters.try_begin(domain)
+    }
+
+    /// Resolves when the domain's current alteration guard is released, or immediately if free.
+    pub(crate) async fn wait_for_domain_alter_release(&self, domain: &DomainName) {
+        self.inner
+            .active_domain_alters
+            .wait_for_release(domain)
+            .await;
+    }
+
+    /// The scenario holds the real alteration guard independently of the cluster's mutation lease.
+    #[cfg(feature = "testing")]
+    pub(crate) fn hold_backup_alteration_guard_if_armed(&self, domain: &DomainName) {
+        let injection = &self.inner.fault_injection;
+        if !injection.backup_alteration_is_armed(domain) {
+            return;
         }
+        let Some(guard) = self.try_begin_domain_alter(domain) else {
+            return;
+        };
+        let injection = injection.clone();
+        let domain = domain.clone();
+        nervix_primitives::task::spawn(async move {
+            injection
+                .pause_backup_cut_if_armed(
+                    &domain,
+                    crate::fault_injection::BackupCutBoundary::AlterationGuard,
+                )
+                .await;
+            drop(guard);
+            tracing::info!(%domain, "the test alteration released its guard");
+        });
     }
 
     pub(crate) fn domain_alter_is_active(&self, domain: &DomainName) -> bool {
-        self.inner.active_domain_alters.contains_key(domain)
+        self.inner.active_domain_alters.is_active(domain)
     }
 
     #[cfg(feature = "testing")]

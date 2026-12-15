@@ -1,11 +1,11 @@
-//! The typed node-to-node request that collects what each node discarded when it destroyed the
+//! The typed node-to-node question that collects what each node discarded when it destroyed the
 //! entities a change dropped.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** The drop report wire contract and its pool, quota and coordination identity
-//!   declarations. The collecting coordinator names the request's deadline: its collection's
+//! - **Owns.** The drop report question and answer the drain exchange carries, and their
+//!   coordination identity. The collecting coordinator ends the question at its collection's
 //!   operation ceiling.
-//! - **Depends on.** The authenticated request surface and typed vocabulary identities.
+//! - **Depends on.** Typed vocabulary identities and the relay message span.
 //! - **Must not know.** How a node destroys an entity, what it counts, or how an answer presents
 //!   the report.
 
@@ -22,9 +22,7 @@ use nervix_models::{
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
-use crate::{
-    InterconnectRequest, PoolClass, RelayMessageSpan, RemoteOperationFailure, RequestSubquota,
-};
+use crate::RelayMessageSpan;
 
 /// The work discarded by one node. Relay messages carry their identity so the coordinator can
 /// count the union of copies discarded by different nodes.
@@ -57,8 +55,6 @@ pub struct DroppedRelayMessages {
 /// What a node discarded when it applied the runtime revision that dropped entities of a domain.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DropReportAnswer {
-    /// The node has not applied the revision yet.
-    Pending,
     /// The node can no longer report everything the request covers, for example after restarting
     /// or replacing an already collected report with a newer drop.
     Unknown,
@@ -68,7 +64,7 @@ pub enum DropReportAnswer {
 }
 
 /// The report the coordinator of a change collects from a node once the change's runtime revision
-/// is applied.
+/// is applied. The node holds the question until it applied the revision.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DropReportRequest {
     pub coordination: CoordinationIdentity,
@@ -78,17 +74,6 @@ pub struct DropReportRequest {
     /// Include installations up to this revision, if the coordinator has a terminal record.
     /// The installation may include the drop in a newer runtime revision.
     pub through_revision: Option<u64>,
-}
-
-impl InterconnectRequest for DropReportRequest {
-    type Response = Result<DropReportAnswer, RemoteOperationFailure>;
-    const NAME: &'static str = "entity_drop_report";
-    const CLASS: PoolClass = PoolClass::Management;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Liveness;
-
-    fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
-        Some(&self.coordination)
-    }
 }
 
 #[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]

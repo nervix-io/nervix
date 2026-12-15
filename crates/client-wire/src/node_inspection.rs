@@ -32,7 +32,6 @@ wire_enum!(NODE_UNDETECTED_REASONS: UndetectedReason => wire::NodeUndetectedReas
     LibraryUnavailable,
     DriverUnavailable,
     QueryFailed,
-    DeadlineExpired,
     DetectionFailed,
     ExceedsRecordBound,
 });

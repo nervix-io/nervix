@@ -36,10 +36,10 @@ use nervix_client_wire::{
     BufferedWasmStateRead, CancelRequest, ClientMessage, ClientRequest, CommandDisposition,
     CommandOutcome, CommandRequest, DetachDomainClockRequest, Diagnostic,
     DomainClockAttachmentEnded, DomainClockDetachDisposition, DomainClockObserved,
-    DomainClockTicked, LeaderRedirect, NodeEndpoints, NoticeLevel, OutcomeOrigin, Reply, ReplyBody,
-    RequestId, RestoreChunk, RestoreReply, RestoreStart, RowSchema, ServerEvent, ServerFrame,
-    ServerMessage, SessionEndReason, SessionLimits, SubscribeDisposition, SubscribeRequest,
-    SubscriptionEnded, SubscriptionHandle, SubscriptionType, TransferAssembly,
+    DomainClockTicked, LeaderRedirect, Leadership, NodeEndpoints, NoticeLevel, OutcomeOrigin,
+    Reply, ReplyBody, RequestId, RestoreChunk, RestoreReply, RestoreStart, RowSchema, ServerEvent,
+    ServerFrame, ServerMessage, SessionEndReason, SessionLimits, SubscribeDisposition,
+    SubscribeRequest, SubscriptionEnded, SubscriptionHandle, SubscriptionType, TransferAssembly,
     UnsubscribeDisposition, UnsubscribeRequest, UploadChunk, UploadReply, UploadStart,
     VerifiedFrame,
     grpc::{
@@ -195,10 +195,19 @@ pub(crate) struct TestSession {
     pending_clock_frames: VecDeque<TestClockFrame>,
     /// Every domain clock reply and frame, in the order the session read it.
     clock_log: Vec<TestClockLogEntry>,
+    /// Every leadership observation the session was told, in the order it read them.
+    leadership: Vec<TestLeadershipObservation>,
     /// Why the server said it ends the session, once it said so.
     ending: Option<SessionEndReason>,
     /// The status the server ended the call with, once it ended it.
     ended: Option<Status>,
+}
+
+/// One leadership observation a session was told, with the instant the harness read it.
+#[derive(Debug, Clone)]
+pub(crate) struct TestLeadershipObservation {
+    pub(crate) read_at: Instant,
+    pub(crate) leadership: Leadership,
 }
 
 /// The recovered transaction exchange; subscriptions and raw probes keep their original exchange.
@@ -323,6 +332,7 @@ pub(crate) async fn open_session_on_channel(
         pending_server_errors: VecDeque::new(),
         pending_clock_frames: VecDeque::new(),
         clock_log: Vec::new(),
+        leadership: Vec::new(),
         ending: None,
         ended: None,
     }))
@@ -1124,10 +1134,15 @@ impl TestSession {
             ServerEvent::DomainClockAttachmentEnded(ended) => {
                 self.file_clock_frame(TestClockFrame::Ended(ended));
             }
+            ServerEvent::Leadership(observed) => {
+                self.leadership.push(TestLeadershipObservation {
+                    read_at: Instant::now(),
+                    leadership: observed.leadership,
+                });
+            }
             // Producers are driven through the producer session, never through this one.
             ServerEvent::ProducerAdmissionChanged(_)
             | ServerEvent::ProducerEnded(_)
-            | ServerEvent::Leadership(_)
             | ServerEvent::Domains(_)
             | ServerEvent::DomainSnapshot(_)
             | ServerEvent::Cluster(_) => {}
@@ -1143,6 +1158,38 @@ impl TestSession {
     /// Every domain clock reply and frame, in the order the session read them.
     pub(crate) fn clock_log(&self) -> &[TestClockLogEntry] {
         &self.clock_log
+    }
+
+    /// Every leadership observation the session was told, in the order it read them.
+    pub(crate) fn leadership_log(&self) -> &[TestLeadershipObservation] {
+        &self.leadership
+    }
+
+    /// Reads frames until the session was told more than `seen` leadership observations, or until
+    /// `deadline` passes. `false` means none arrived in time; a session the server ends first is
+    /// an error, since it can never be told another one.
+    pub(crate) async fn read_leadership_beyond(
+        &mut self,
+        seen: usize,
+        deadline: Instant,
+    ) -> io::Result<bool> {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if self.leadership.len() > seen {
+                return Ok(true);
+            }
+            let read = nervix_primitives::time::timeout_at(deadline, self.read_frame()).await;
+            let open = match read {
+                Ok(open) => open?,
+                Err(_) => return Ok(false),
+            };
+            if !open {
+                return Err(io::Error::other(format!(
+                    "the session ended before it was told about leadership: {:?}",
+                    self.ended
+                )));
+            }
+        }
     }
 
     /// Drops unread frames for `domain` that were filed while waiting for a reply already read.

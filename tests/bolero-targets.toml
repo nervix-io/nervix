@@ -1648,10 +1648,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/entity_drop/__fuzz__/entity_drop__wire_properties__bolero_entity_drop_report_round_trip/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "entity-drop-report-wire"
-invariant = "A drop report's requests with zero, full-width and generated start and end revisions and every report answer, pending, unknown, empty and with scalar discard counts and relay message spans, including every refusal, retain complete values through the declared class's production wire codec."
+invariant = "A drop report's questions with zero, full-width and generated start and end revisions and every report answer, unknown, empty and with scalar discard counts and relay message spans, including every refusal, retain complete values as drain exchange frames through the exchange class's production wire codec."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-interconnect"
@@ -1663,10 +1663,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/backup/__fuzz__/backup__capture_properties__bolero_backup_capture_messages_round_trip/corpus"
-domain_version = 5
+domain_version = 6
 features = []
 id = "backup-capture-wire"
-invariant = "Capture, every drain action and counter, ordered inventories of every section kind and section fetch requests, including every success and refusal, retain complete values through their declared class's production wire codec, with zero/full-width counters and lengths, arbitrary digests and bounded Unicode paths."
+invariant = "Capture, every step of a cut's drain and every reading and answer counter as drain exchange frames, ordered inventories of every section kind and section fetch requests, including every success and refusal, retain complete values through their declared class's production wire codec, with zero/full-width counters and lengths, arbitrary digests and bounded Unicode paths."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-interconnect"
@@ -1678,10 +1678,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/backup/capture_properties/__fuzz__/backup__capture_properties__malformed__bolero_backup_capture_messages_refuse_damage_or_round_trip/corpus"
-domain_version = 5
+domain_version = 6
 features = []
 id = "backup-capture-wire-malformed"
-invariant = "Truncated, bit-flipped, overwritten and arbitrary capture/drain/inventory request and response bytes and section fetch request bytes either fail with a typed decode report or re-encode and decode with complete equality; management and bulk reservations are released."
+invariant = "Truncated, bit-flipped, overwritten and arbitrary capture and inventory request and response bytes, a cut's drain exchange question and answer bytes and section fetch request bytes either fail with a typed decode report or re-encode and decode with complete equality; management and bulk reservations are released."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-interconnect"
@@ -1708,10 +1708,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/request/__fuzz__/request__progress_properties__bolero_application_progress_messages_round_trip/corpus"
-domain_version = 30
+domain_version = 31
 features = []
 id = "application-progress-wire"
-invariant = "Every current application progress query answer, progress report with its addressed leader and term, report receipt and completion-peers answer with its held progress survives the production typed-request payload encoder and decoder."
+invariant = "Every current application progress query with the record its asker holds and its answer, progress report with its addressed leader and term, report receipt, and completion-peers query with the term it addresses and the view its follower holds and its answer with its held progress survives the production typed-request payload encoder and decoder."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-interconnect"
@@ -2003,6 +2003,21 @@ package = "nervix-connector-rabbitmq"
 random_iterations = 256
 source = "crates/connectors/rabbitmq/src/publisher/properties_tests.rs"
 test = "publisher::properties_tests::bolero_amqp_properties_preserve_every_declared_value_through_the_wire"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/rabbitmq/src/queue/__fuzz__/queue__ingestor__tests__bolero_an_ingestor_opens_with_exactly_the_max_message_size_its_declaration_accepts/corpus"
+domain_version = 1
+features = []
+id = "rabbitmq-ingestor-max-message-size"
+invariant = "Every max_message_size the RabbitMQ client declaration accepts for a queue ingestor, written as plain decimal digits from one byte to the largest u64 count with up to three leading zeroes, opens the ingestor with exactly that limit, and zero, the one count it refuses, the ingestor refuses too, naming the value."
+manifest = "Cargo.toml"
+max_input_bytes = 16
+package = "nervix-connector-rabbitmq"
+random_iterations = 256
+source = "crates/connectors/rabbitmq/src/queue/ingestor.rs"
+test = "queue::ingestor::tests::bolero_an_ingestor_opens_with_exactly_the_max_message_size_its_declaration_accepts"
 test_target = "lib"
 
 [[target]]
@@ -3118,7 +3133,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_consensus_state_records_recover_every_stored_value/corpus"
-domain_version = 136
+domain_version = 141
 features = []
 id = "consensus-state-records"
 invariant = "A generated replicated state holding records of every family, including each domain's Models with their parametrizer partition epochs and the record of each of its units, completed transaction drop publications and verdicts that a recorded run is lost, stored by the consensus state writer into a real keyspace, and a second revision stored as the changes from it each recover with complete equality of every record, index and metadata field."
@@ -3133,7 +3148,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_corrupt_consensus_state_records_fail_typed_or_recover_canonically/corpus"
-domain_version = 136
+domain_version = 141
 features = []
 id = "consensus-state-corruption"
 invariant = "Flipped, truncated, extended, rekeyed, copied, unknown and missing consensus state records free every decoding allocation and either fail recovery with the typed invalid-state failure or recover a state stored under its own canonical keys whose readers' invariants hold and which recovers again unchanged."
@@ -3148,7 +3163,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_consensus_raft_records_round_trip_through_the_storage_codec/corpus"
-domain_version = 137
+domain_version = 142
 features = []
 id = "consensus-raft-records"
 invariant = "Votes, log positions, log entries of every consensus command, current state metadata, snapshot manifests and sections restore with complete equality through the storage codec, and every log and section key names exactly the position or section it was built for."
@@ -3163,7 +3178,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_malformed_consensus_raft_records_fail_typed/corpus"
-domain_version = 117
+domain_version = 121
 features = []
 id = "consensus-raft-records-malformed"
 invariant = "Arbitrary bytes read as any Raft record, log key or section key free every decoding allocation and fail with the typed storage failure or name a value that stores back to the same record."
@@ -5593,7 +5608,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/application/cli/__fuzz__/application__cli__properties__bolero_node_settings_survive_their_command_line/corpus"
-domain_version = 50
+domain_version = 54
 features = []
 id = "node-settings-command-line"
 invariant = "Current node settings, complete positive listener bounds and optional capability requests of every group, including the node-wide connector blocking limit and the data-path, password and control permits, render as server options and read back without losing omission. Raft timings are ordered in whole milliseconds and explicit watermarks are paired and ordered. The derived blocking capability provides every semaphore permit, one consensus place and two ordinary I/O places beside the connector count. Generated node tags and human-readable duration and byte quantities read back as the same values."
@@ -5818,10 +5833,10 @@ test_target = "test:connectors"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/runtime_state__replication_properties__bolero_intake_unit_requests_preserve_their_selection/corpus"
-domain_version = 33
+domain_version = 34
 features = []
 id = "interconnect-intake-units"
-invariant = "The bounded unary and duplex codecs preserve the gate's whole-entity or exact-unit selection, the drain stream's opening, watch and cancellation identities, every pending, drained and failed answer, release's settled revision, and the unit of an ingestor describe request. All admission charges are released."
+invariant = "The bounded unary and duplex codecs preserve the gate's whole-entity or exact-unit selection, the drain exchange's opening, the question of every kind (entity, paused domain with its revision, every backup cut step, drop report with and without its end) and the cancellation identity, every pending and answered reading of every kind and every failed answer, release's settled revision, and the unit of an ingestor describe request. All admission charges are released."
 manifest = "Cargo.toml"
 max_input_bytes = 128
 package = "nervix-interconnect"
@@ -6495,7 +6510,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/__fuzz__/node_records__tests__bolero_node_records_preserve_every_committed_value/corpus"
-domain_version = 43
+domain_version = 48
 features = []
 id = "node-records"
 invariant = "Every bounded current committed node record, its incarnation-bound capacity claim with unknown host measurements, the measured database volume and complete transport, DNS, database, consensus, engine, connector host, membership, CPU permit, runtime, shutdown, receive and listener bounds, every detected and undetected property outcome, and tags at their key, value and count bounds, preserves every value through the production canonical storage codec, as do its announcement requests and every publication outcome."
@@ -6660,12 +6675,12 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/nervix-cli/src/__fuzz__/connection_args__tests__bolero_client_capabilities_survive_their_command_line/corpus"
-domain_version = 5
+domain_version = 6
 features = []
 id = "client-capabilities-command-line"
-invariant = "Every native client deadline, retry and restoration backoff bound, subscription and notice retention bound, request, upload or restore frame capacity, call queue capacity, keepalive interval and timeout, HTTP/2 receive window, header list and send buffer bound, error-reset and remembered-reset count, reset-stream duration and connection attempt delay survives CLI rendering, parsing and validated capability projection without loss, including fractional durations, the window bounds and RFC 8305's delay bounds."
+invariant = "Every native client deadline, retry and restoration backoff bound, subscription and notice retention bound, request, upload or restore frame capacity, call queue capacity, keepalive interval and timeout, HTTP/2 receive window, header list and send buffer bound, error-reset and remembered-reset count, reset-stream duration, data frame budget share, empty DATA frame count and connection attempt delay survives CLI rendering, parsing and validated capability projection without loss, including fractional durations, the window bounds and RFC 8305's delay bounds."
 manifest = "Cargo.toml"
-max_input_bytes = 192
+max_input_bytes = 224
 package = "nervix-cli"
 random_iterations = 128
 source = "crates/nervix-cli/src/connection_args.rs"
@@ -6754,7 +6769,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/node_inspection/__fuzz__/node_inspection__tests__bolero_node_inspection_preserves_every_committed_and_observed_fact/corpus"
-domain_version = 18
+domain_version = 19
 features = []
 id = "client-wire-node-inspection"
 invariant = "A typed command outcome preserves every membership flag, the presence or absence of each verdict, committed record and held memory, the lost run, time and term of a verdict, all revision and capacity bits, every typed detection, the exact ordered tags, a held memory report's full-width total and every line's holder and bytes in order, and an unavailable node's reason text."

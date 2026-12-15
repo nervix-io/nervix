@@ -65,6 +65,18 @@ Feature: The node record
     And the server process log does not contain "Loaded ONNX Runtime dylib from"
     And the server process log does not contain "the ONNX Runtime library did not load"
 
+  Scenario Outline: A server process stops at once when its <library> library never opens
+    When a nervix-server process is started whose <library> library never opens
+    Then the server process exits with status 1
+    And the server process refused its start within 1s because the <library> probe did not answer
+    And the server process log does not contain "the startup preflight passed"
+    And the server process log does not contain "panicked"
+
+    Examples:
+      | library      |
+      | ONNX Runtime |
+      | GPU          |
+
   Scenario Outline: Restarting a node with other tags replaces its record on a cluster of <cluster_size>
     Given node-1 starts with node-tags = pool=gpu,zone=eu
     And a <cluster_size> node nervix cluster is started
