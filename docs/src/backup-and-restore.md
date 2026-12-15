@@ -78,10 +78,12 @@ parked by `REQUIRED WAIT` do not hold the drain, and the rows a window retains h
 acknowledgement: the cut captures them as state, each window as a final copy that holds every row
 the window confirmed. The leader resumes the domain and releases its lease before it copies the
 staged state into the final archive, and other domains continue independently. A stopped domain
-needs no pause: its owners read their stored checkpoints. A stopping domain refuses the lease until
-its stop ends or is called off, so a backup that meets one is refused as one that meets any other
-held domain. A `WITHOUT PAUSE` capture takes no lease and reads the latest published checkpoints
-while the domain runs, and reports a live cut even for a stopped domain.
+needs no pause because its owners read their stored checkpoints. A backup waits for another command
+to release the domain's lease, or for a pending stop to finish or be called off. If its cut budget
+expires during the wait, the backup reports the phase where it stopped. After the cut, each staged
+section waits for room to stream for as long as the owning node stays live. A `WITHOUT PAUSE`
+capture takes no lease and reads the latest published checkpoints while the domain runs, and
+reports a live cut even for a stopped domain.
 
 Every state a cut archives comes from the node the domain's schedule names as that placement's
 primary, never from a replica's copy. A cut whose scheduled state owner the cluster does not report
@@ -550,9 +552,9 @@ without assembling a payload. The complete incoming checkpoint footprint must fi
 chunk is written; the installation barrier prevents concurrent jobs from oversubscribing the
 allowance. Staging a checkpoint again first removes the earlier attempt at the same placement in
 that generation, complete or not, and reuses its allowance. A node keeps its measurement for as long
-as it stays exact, so admission and an idle sweep read no staged entry; [Restore Staging
-Maintenance](./backup-and-restore-architecture.md#restore-staging-maintenance) describes when it
-measures again.
+as it stays exact, so admission and a sweep that deletes nothing read no staged entry; [Restore
+Staging Maintenance](./backup-and-restore-architecture.md#restore-staging-maintenance) describes
+when it measures again.
 Published checkpoint data is outside this quota; leftover receipts remain staging until removed.
 Lowering the allowance on restart preserves retained installations that already exceed it and
 refuses additional staging until usage fits or those attempts end.
@@ -562,17 +564,23 @@ uncertain applying restore is recovered by sending it again under its execution 
 Rust client's `restore_with_reference` does; `nervix-cli restore` starts every restore under a
 fresh reference. A terminal failed restore requires a fresh target domain for another restore.
 
-A sweep runs only when the node's bulk memory has room for its 2 MiB working set; under bulk memory
-pressure it is deferred to the next second rather than waiting for that room, so reclamation never
-holds up the node's other bulk work. The public `/metrics` endpoint reports these node-local series
-after completed sweeps, and reads zero until the first sweep completes:
+Maintenance runs no sweep on a timer. A node sweeps once at startup, when a domain's committed
+restore installation changes or a restore that installs state stops applying, and when it stages or
+publishes restored state itself. It reclaims a chunk set on its own when the last hold on it is
+released, so a node where nothing changes scans nothing; [Restore Staging
+Maintenance](./backup-and-restore-architecture.md#restore-staging-maintenance) lists every input. A
+round runs only when the node's bulk memory has room for its 2 MiB working set; under bulk memory
+pressure it is skipped and runs again after `--control-plane-restore-staging-memory-retry-interval`,
+one second by default, rather than waiting for that room, so reclamation never holds up the node's
+other bulk work. The public `/metrics` endpoint reports these node-local series. The gauges and the
+sweep count change when a sweep completes, and read zero until the first sweep completes:
 
 | Series | Meaning |
 | --- | --- |
 | `nervix_restore_staging_bytes` | Current unpublished checkpoint key and value bytes |
 | `nervix_restore_staging_keys` | Current unpublished checkpoint key count |
 | `nervix_restore_staging_limit_bytes` | Unpublished checkpoint allowance, as configured or derived from the database volume at startup |
-| `nervix_restore_staging_reclaimed_bytes_total` | Unpublished and unreferenced active checkpoint key/value bytes removed by completed sweeps since node start, including the chunk sets a newer checkpoint replaced, which its header switch removes and the next completed sweep reports |
+| `nervix_restore_staging_reclaimed_bytes_total` | Checkpoint key/value bytes maintenance removed since node start: unpublished and unreferenced active data that completed sweeps removed, released chunk sets it reclaimed outside a sweep, and the chunk sets a newer checkpoint replaced, which its header switch removes and the next maintenance round reports |
 | `nervix_restore_staging_sweeps_total` | Completed sweeps since node start |
 | `nervix_restore_keyspaces_disk_bytes` | SST allocation of shared checkpoint and publication keyspaces |
 
@@ -581,7 +589,7 @@ SST allocation includes initial and published checkpoints, retained snapshot dat
 awaiting compaction. Fjall reports its current LSM levels; files awaiting final unlink need not
 appear. It excludes the shared journal and other keyspaces. This quota bounds live
 unpublished data and does not impose a hard filesystem limit. Physical space falls as snapshots
-close and database compaction reclaims files. A cancelled or failed sweep updates no series and
+close and database compaction reclaims files. A cancelled or failed round updates no series and
 does not count its partial deletion; the next completed sweep reconstructs current usage, because
 a sweep forgets the kept measurement before it removes anything it counts.
 
@@ -692,8 +700,14 @@ no other command changes those domains while it applies.
   reference ends, 15 minutes by default, the new leader ends the restore as failed. The steps it
   recorded stay applied, and the outcome says how many.
 
-The staged archive is released when its restore's outcome is recorded, or when the retry validity
-of the execution reference ends; a dry run releases it when it answers.
+The staged archive is released as soon as the restore no longer applies, wherever it ended: the
+node that holds it releases it once that node applies the record that ended the restore, even when
+another leader ended it, so a former leader the archive was streamed to does not keep it until the
+retry validity of the execution reference ends. Otherwise the archive is released when that
+validity ends. A run still reading the archive keeps its file until that read ends, and a dry run
+releases the archive when it answers. `nervix_restore_archive_bytes` at `/metrics` reports the
+staged bytes of the restore archives a node retains for a restore to read or resume, as of its last
+archive retention pass.
 
 A malformed or oversized native restore reply leaves the outcome uncertain even if the restore
 already completed. Keep the original statement, archive and execution reference and repeat them
@@ -970,14 +984,14 @@ that compare restored and re-exported state.
 | Retention | Until a download has queued all of it, or the retry validity of the execution reference ends, counted from when the reference was issued |
 | Restore chunk | The smaller of 256 KiB and half the session frame limit the leader announced, from the Rust client and the console alike: 256 KiB at the default 4 MiB frame. The leader accepts any nonempty chunk within one frame |
 | Restore frames the Rust client queues ahead of the transport | 8 |
-| Restore archive retention | Until the restore's outcome is recorded, or the retry validity of the execution reference ends |
+| Restore archive retention | Until the restore no longer applies, wherever it ended, or the retry validity of the execution reference ends, whichever comes first; a read in progress keeps the file until it ends |
 | State section staging on an owner | Charged to the same node staging quota until fetched or released when the coordinator's fetch of the domain's sections ends, and otherwise until the coordinator's run ends or `COMMAND_RETRY_VALIDITY` passes; a Kafka offset or branch lifecycle section reserves the 64 MiB record limit while it is written |
 | One owner's capture inventory | One management reply of at most 68 KiB per owner and domain |
 | Inferencer tensors | One branch at a time, bounded by the declared snapshot-section footprint: live publications retain immutable native tensors; stored checkpoints decode under twice that bound, retain one bound and reuse that charge while staging. Capture reserves twice the footprint plus two 64 KiB blocks for projection and the staged writer's output buffer, one resolved bulk chunk of at least 64 KiB: 192 KiB beside the footprint at the default. Restore streams the raw archive slice through a 64 KiB reader, wrapping identical bits in the native frame under twice the footprint plus that reader and the same output buffer: 128 KiB beside the footprint at the default. |
 | WASM guest save capture | One selected save at a time: `restore_metadata` reserves three times its stored checkpoint size for the inline Fjall value and decoded reader; two 64 KiB bulk buffers cover segmented reads and transfer, and the staged writer's output buffer, one resolved bulk chunk (64 KiB at the default), covers staging. A save up to the 64 MiB guest limit can exceed the 32 MiB default bulk budget. |
 | Kafka offset or branch lifecycle section capture | One checkpoint at a time per owner: `restore_metadata` holds twice the stored checkpoint plus 64 KiB for the whole section, beside serializer scratch of one resolver per entry; the staged writer's output buffer, one resolved bulk chunk charged to `bulk`, streams the record |
 | One Kafka offset or branch lifecycle section | The 64 MiB record limit |
-| Native conversion I/O, checkpoint installation, complete generation publication and each maintenance sweep | Fixed 2 MiB bulk working-memory reservation per job; native conversion I/O reserves the staged writer's output buffer instead when one resolved bulk chunk is larger. 64 KiB buffers and checkpoint chunks |
+| Native conversion I/O, checkpoint installation, complete generation publication and each maintenance round | Fixed 2 MiB bulk working-memory reservation per job; native conversion I/O reserves the staged writer's output buffer instead when one resolved bulk chunk is larger. 64 KiB buffers and checkpoint chunks |
 | Retained archive metadata and preparation per node | 2 GiB default independent admission class; 16 times record bytes plus 64 times Plexus bytes plus 2 MiB |
 | Native conversion serializer scratch | Fixed-capacity entry resolvers plus the largest entry's nested resolvers, covered by the retained preparation charge |
 | Materialized identity group / Arrow group | 1 MiB / 8 MiB |

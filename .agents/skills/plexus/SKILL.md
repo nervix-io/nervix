@@ -419,9 +419,10 @@ Keep an uncertain restore's original execution reference, statement and archive 
 a later local read failure or stream refusal does not settle it. Follow the native-client recovery
 contract in [Restoring](https://docs.nervix.io/client-library.html#restoring).
 
-`BACKUP ... TIMEOUT` bounds each running domain's cut independently. For a cut timeout, inspect its
-active phase and completed phase durations before choosing a new budget; the backup architecture's
-Observability section explains owner-side attribution. Native clients use a separate
+`BACKUP ... TIMEOUT` bounds each running domain's cut independently, including the wait for another
+command to finish changing that domain. For a cut timeout, inspect its active phase and completed
+phase durations before choosing a new budget. The backup architecture's Observability section
+explains owner-side attribution. Native clients use a separate
 bounded overall backup wait (CLI `--backup-wait-timeout`, default `10m`). If that wait is uncertain,
 retain its execution reference and recover with CLI `backup --execution-reference` and the same
 selected domain, scope, resources and capture options; the output file or stdout may change.
@@ -452,7 +453,8 @@ For detected CPU/memory claims, capability rolls, peer receive bounds and placem
 [Node Settings](../../../docs/src/node-settings.md#committed-node-capabilities) and
 [Placement](../../../docs/src/placement.md#capacity-at-the-load-tier). Verify the committed
 incarnation with `DESCRIBE CLUSTER` before attributing a distribution to an override.
-For control-plane cadence, retries of resource copies, session-bound or client-link changes, read
+For control-plane cadence, retries of resource copies or skipped restore staging rounds,
+session-bound or client-link changes, read
 [Node Settings → Control-Plane And Session Capabilities](../../../docs/src/node-settings.md#control-plane-and-session-capabilities)
 and [Client Session Protocol → Session Limits](../../../docs/src/client-session-protocol.md#session-limits).
 Check each incarnation's committed values and reconnect clients to adopt the contacted node's
@@ -862,9 +864,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   until the application ACKs; `DETACHED` releases them earlier. Retries preserve the bytes
   and delivery identity but use a fresh reference. Consumers are volatile across owner and
   session loss; the Rust client may restore the same handle with a fresh attachment only when the
-  domain `START` generation and endpoint contract still match. The first read after a session gap
-  or endpoint relocation reports interruption, and an old delivery reference cannot ACK a
-  replacement attempt. Design
+  domain `START` generation and endpoint contract still match. `ACK TIMEOUT` runs from the moment
+  the emitter hands an attempt to the consumer, read or not, and the first attempt left unanswered
+  past it ends the consumer, so ask for a window the application answers within it. The first read
+  after a session gap, endpoint relocation or such an end reports interruption, and an old delivery
+  reference cannot ACK a replacement attempt. Design
   application effects for duplicates and uncertain ACK confirmation. Read `Emitters` → `Client emitters`,
   `Sessions` → `Emitter Consumers`, and the Client Implementation Manual for limits and recovery.
 - Use `MAX REQUESTS <positive count>` after an HTTP or ClickHouse client name to limit simultaneous

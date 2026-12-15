@@ -890,18 +890,20 @@ Choose checks relevant to the configured graph:
   `START` gate stays closed. The same maintenance also reclaims restored chunks made unreachable
   by resumed checkpoints, module rebinding or entity removal; existing snapshot readers can
   retain their disk data.
-  Size the server's `--restore-staging-max-bytes` or
-  `NERVIX_RESTORE_STAGING_MAX_BYTES` allowance for all concurrent unpublished checkpoints on that
-  node; it defaults to the smaller of `128GiB` and the node database's volume, a larger value
-  refuses the node's start, and it counts keys and values, including incomplete chunks. It is
-  separate from archive-file staging and does not bound snapshot retention or filesystem
-  overhead. Observe `nervix_restore_staging_bytes`, `nervix_restore_staging_limit_bytes` and
-  `nervix_restore_staging_reclaimed_bytes_total` at `/metrics`; the backup chapter distinguishes
-  logical usage from SST allocation. Recover an uncertain applying restore by sending it again
-  under its exact execution reference, as the Rust client's `restore_with_reference` does;
-  `nervix-cli restore` starts every run under a fresh reference, while a `RESTORE` statement the CLI
-  reported as not known yet is sent again under its reference when it runs again at the prompt or
-  with `--execution-reference`. After a terminal failed restore, restore into a fresh target name.
+  Size the server's `--restore-staging-max-bytes` or `NERVIX_RESTORE_STAGING_MAX_BYTES` allowance
+  for all concurrent unpublished checkpoints on that node; it defaults to the smaller of `128GiB`
+  and the node database's volume, a larger value refuses the node's start, and it counts keys and
+  values, including incomplete chunks. It is separate from archive-file staging and does not bound
+  snapshot retention or filesystem overhead. Observe `nervix_restore_staging_bytes`,
+  `nervix_restore_staging_limit_bytes` and `nervix_restore_staging_reclaimed_bytes_total` at
+  `/metrics`, and the staged restore archives a node still retains as
+  `nervix_restore_archive_bytes`; the backup chapter distinguishes logical usage from SST allocation
+  and says when a node releases a restore's archive. Recover an uncertain applying restore by
+  sending it again under its exact execution reference, as the Rust client's
+  `restore_with_reference` does; `nervix-cli restore` starts every run under a fresh reference,
+  while a `RESTORE` statement the CLI reported as not known yet is sent again under its reference
+  when it runs again at the prompt or with `--execution-reference`. After a terminal failed restore,
+  restore into a fresh target name.
   Restore metadata preparation has a separate per-node `restore_metadata` memory grant, defaulting
   to 2 GiB and admitted before decoding or planning. Native lifecycle, Kafka, deduplicator and
   window checkpoints stream through quota-owned files and 64 KiB windows with a fixed 2 MiB bulk

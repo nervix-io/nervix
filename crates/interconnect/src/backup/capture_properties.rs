@@ -1,7 +1,8 @@
 //! Backup capture messages through the bounded production wire codec.
 //!
 //! Layer: test harness.
-//! - **Owns.** Bounded current capture, drain, inventory and fetch cases and full-value oracles.
+//! - **Owns.** Bounded current capture, drain exchange, inventory and fetch cases and full-value
+//!   oracles.
 //! - **Depends on.** The backup wire contracts, typed identities and the bounded executor.
 //! - **Must not know.** Archive storage, runtime capture fencing or transport connections.
 
@@ -17,7 +18,20 @@ use nervix_execution::Executor;
 use nervix_models::ClusterNodeName;
 
 use super::*;
-use crate::{RemoteOperationSubject, request::RkyvMessage};
+use crate::{
+    DrainExchange, DrainProgress, DrainQuestion, DrainStatus, DrainUpdate, DrainWatch,
+    InterconnectDuplexRequest, RemoteOperationSubject, request::RkyvMessage,
+};
+
+/// The pool class of the drain exchange that carries a cut's drain questions and their answers.
+const DRAIN_CLASS: PoolClass = <DrainExchange as InterconnectDuplexRequest>::CLASS;
+
+/// Every step of a cut's drain a coordinator asks.
+const DRAIN_STEPS: [BackupCutDrainStep; 3] = [
+    BackupCutDrainStep::Quiet,
+    BackupCutDrainStep::Confirm,
+    BackupCutDrainStep::StillQuiet,
+];
 
 #[derive(Debug, bolero::TypeGenerator)]
 struct CaptureWireCase {
@@ -106,11 +120,20 @@ impl CaptureWireCase {
         }
     }
 
-    fn drain(&self, action: BackupDrainAction) -> BackupDrainStatusRequest {
-        BackupDrainStatusRequest {
+    /// The question of one step of the cut's drain, as the drain exchange carries it.
+    fn drain(&self, step: BackupCutDrainStep) -> DrainQuestion {
+        DrainQuestion::Watch(DrainWatch::BackupCut(BackupCutDrainRequest {
             coordination: self.coordination(),
             domain: self.domain(),
-            action,
+            step,
+        }))
+    }
+
+    /// A node's reading or answer of the cut's drain, as the drain exchange carries it.
+    fn drain_progress(&self, update: DrainUpdate) -> DrainProgress {
+        DrainProgress {
+            coordination: self.coordination(),
+            update,
         }
     }
 
@@ -204,28 +227,20 @@ fn bolero_backup_capture_messages_round_trip() {
                     assert_round_trip(&executor, class, request).await;
                 }
                 assert_round_trip(&executor, class, Ok::<(), RemoteOperationFailure>(())).await;
-                for action in [
-                    BackupDrainAction::FlushHeldWork,
-                    BackupDrainAction::Confirm,
-                    BackupDrainAction::Observe,
-                ] {
+                for step in DRAIN_STEPS {
                     nervix_primitives::task::consume_budget().await;
-                    assert_round_trip(
-                        &executor,
-                        BackupDrainStatusRequest::CLASS,
-                        case.drain(action),
-                    )
-                    .await;
+                    assert_round_trip(&executor, DRAIN_CLASS, case.drain(step)).await;
                 }
                 for counters in [[0; 10], [u64::MAX; 10], case.counters] {
                     nervix_primitives::task::consume_budget().await;
-                    let status = CaptureWireCase::drain_status(counters);
-                    assert_round_trip(
-                        &executor,
-                        BackupDrainStatusRequest::CLASS,
-                        Ok::<_, RemoteOperationFailure>(status),
-                    )
-                    .await;
+                    let status = DrainStatus::BackupCut(CaptureWireCase::drain_status(counters));
+                    for update in [
+                        DrainUpdate::Pending(status.clone()),
+                        DrainUpdate::Answered(Ok(status)),
+                    ] {
+                        assert_round_trip(&executor, DRAIN_CLASS, case.drain_progress(update))
+                            .await;
+                    }
                 }
                 assert_round_trip(
                     &executor,
@@ -247,8 +262,8 @@ fn bolero_backup_capture_messages_round_trip() {
                     assert_round_trip(&executor, class, Err::<(), _>(failure.clone())).await;
                     assert_round_trip(
                         &executor,
-                        BackupDrainStatusRequest::CLASS,
-                        Err::<BackupDrainStatus, _>(failure.clone()),
+                        DRAIN_CLASS,
+                        case.drain_progress(DrainUpdate::Answered(Err(failure.clone()))),
                     )
                     .await;
                     assert_round_trip(

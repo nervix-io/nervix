@@ -31,12 +31,13 @@ use std::{collections::BTreeMap, future::Future};
 
 use arch_into::ArchInto as _;
 use error_stack::Report;
+use meticulous::OptionExt as _;
 use nervix_client_wire::{
     BackupArchiveStart, BackupDownloadFailed, BackupDownloadFailure, BackupDownloadFrame,
     BackupDownloadMessage, EncodedFrame, SessionLimits,
 };
 use nervix_models::{CommandExecutionReference, Timestamp, UserName};
-use nervix_primitives::sync::{Arc, blocking::Mutex, mpsc};
+use nervix_primitives::sync::{Arc, blocking::Mutex, mpsc, watch};
 use nervix_recovery::Reported as _;
 use thiserror::Error;
 
@@ -90,6 +91,8 @@ pub(in crate::application) struct RetainedBackups<A> {
 
 struct RetainedBackupsInner<A> {
     archives: Mutex<BTreeMap<CommandExecutionReference, RetainedEntry<A>>>,
+    /// Changes after every retained archive, so archive retention re-arms its earliest instant.
+    additions: watch::Sender<u64>,
 }
 
 struct RetainedEntry<A> {
@@ -111,6 +114,7 @@ impl<A> Default for RetainedBackups<A> {
         Self {
             inner: Arc::new(RetainedBackupsInner {
                 archives: Mutex::new(BTreeMap::new()),
+                additions: watch::channel(0).0,
             }),
         }
     }
@@ -135,6 +139,18 @@ impl<A> RetainedBackups<A> {
         let replaced = self.inner.archives.lock().insert(reference, entry);
         // The replaced archive is released here, outside the lock, unless a download holds it.
         drop(replaced);
+        // The value only marks a change.
+        self.inner.additions.send_modify(|version| {
+            *version = version
+                .checked_add(1)
+                .assured("the process cannot retain u64::MAX backup archives");
+        });
+    }
+
+    /// Changes of the retained archives that move their earliest expiry. Subscribe before
+    /// [`Self::sweep`] reads them.
+    pub(in crate::application) fn subscribe_additions(&self) -> watch::Receiver<u64> {
+        self.inner.additions.subscribe()
     }
 
     /// Releases the archive retained under `reference`, which no download may take: the backup's
@@ -175,8 +191,11 @@ impl<A> RetainedBackups<A> {
 
     /// Releases every archive whose retry validity ended by `now`. A download still streaming one
     /// keeps it until it ends.
-    pub(in crate::application) fn sweep(&self, now: Timestamp) {
+    /// Releases the archives whose retry validity ended by `now`, and returns the instant the
+    /// earliest remaining one's ends.
+    pub(in crate::application) fn sweep(&self, now: Timestamp) -> Option<Timestamp> {
         let mut expired = Vec::new();
+        let mut next = None;
         {
             let mut archives = self.inner.archives.lock();
             // Every entry is visited: an archive is retained only while its backup's retry
@@ -193,10 +212,17 @@ impl<A> RetainedBackups<A> {
                     expired.push(entry);
                 }
             }
+            for entry in archives.values() {
+                next = Some(match next {
+                    Some(earlier) if earlier <= entry.retained_until => earlier,
+                    _ => entry.retained_until,
+                });
+            }
         }
         // Dropping the entries after the lock is released keeps a staging release, which removes
         // a file, off the registry's critical section.
         drop(expired);
+        next
     }
 
     /// Whether an archive is retained under `reference`.
@@ -418,7 +444,7 @@ pub(in crate::application) mod test_archives {
 
 #[cfg(test)]
 mod tests {
-    use meticulous::{OptionExt as _, ResultExt as _};
+    use meticulous::ResultExt as _;
     use nervix_client_wire::{BackupDownloadMessage, SessionLimits};
     use nervix_primitives::{
         sync::StdArc,

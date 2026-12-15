@@ -991,7 +991,11 @@ Feature: Plexus transactions
 
   @command_completion
   Scenario Outline: A resumed commit that reaches the leader after its transaction finished reports the commit
-    Given a <cluster_size> node nervix cluster is started
+    # A short tombstone retention makes the leader's maintenance reach the finished transaction, where
+    # the armed pause holds it before it removes the tombstone. The resumed COMMIT arrives while the
+    # maintenance holds the finished transaction, so the session's binding must still route it.
+    Given the transaction tombstone retention is configured as "2s"
+    And a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
     And the leader node is configured with these Plexus commands
       """
@@ -1021,13 +1025,13 @@ Feature: Plexus transactions
     When the transaction commit pause on node "{{leader}}" after 1 statement is released
     Then transaction "{{resumed_transaction_id}}" eventually has state "COMMITTED"
     And transaction tombstone cleanup for domain "{{domain}}" is paused on node "{{leader}}"
-    When transaction tombstone cleanup for domain "{{domain}}" is released on every node
-    And client "resumed" executes these Plexus commands
+    When client "resumed" executes these Plexus commands
       """
       COMMIT;
       """
     Then client "resumed" transaction state is "COMMITTED"
-    When client "observer" executes these Plexus commands
+    When transaction tombstone cleanup for domain "{{domain}}" is released on every node
+    And client "observer" executes these Plexus commands
       """
       DESCRIBE RESOURCE resumed_commit_resource;
       """

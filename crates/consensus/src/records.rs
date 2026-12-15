@@ -43,6 +43,11 @@ impl<K: Ord + Clone, V> Default for Records<K, V> {
 }
 
 impl<K: Ord + Clone, V: Clone> Records<K, V> {
+    /// Whether both revisions share the same persistent tree.
+    pub(crate) fn shares_entries(&self, other: &Self) -> bool {
+        self.entries.ptr_eq(&other.entries)
+    }
+
     pub(crate) fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
