@@ -217,7 +217,8 @@ so they add only their own layers. A run from this repository pushes all four to
 `<build>-al2023-arm64`, `<build>-cuda` and `<build>-chaos-client-amd64`. The CUDA image is amd64
 only, so its tag names no architecture. A pull request from a fork builds the images without
 pushing them and skips the chaos client image. Only the CPU images enter the multi-architecture
-`al2023-latest` manifest.
+`al2023-latest` manifest, which moves together with the operator's `latest` after both
+[deployment checks](installation-kubernetes.md#deployment-qualification) pass.
 
 The FIPS targets, `cpu-fips` and `cuda-fips`, take the same runtime bases. `just docker-build-fips`
 and `just docker-build-cuda-fips` run the builder with `NERVIX_CRYPTO_MODULE=fips`, which builds
