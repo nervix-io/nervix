@@ -976,6 +976,16 @@ schedule and runs none of the recovered branches. A later planned handoff onto i
 checkpoint it stored for that unit with the ones the handoff carries, so it never resumes from the
 tensors it held before.
 
+A forced recovery of a deduplicator or window processor likewise stages, for every branch of the
+lifecycle it recovers, the newest checkpoint that survives on the destination or on another node the
+unit is assigned to, so a promoted replica continues each branch from at least the copy it last
+received. An unparametrized processor offers its lifecycle to its replicas as soon as its one branch
+appears, so a promoted replica continues its work from the copy it holds even when the owner is lost
+before its first lifecycle snapshot: an unparametrized deduplicator keeps dropping the repeats of
+what its copy recorded. When no surviving node holds the lifecycle, every branch starts empty, and
+`SHOW CLUSTER STATUS` reports `state_recovery=reset` with `branch_lifecycle:missing_checkpoint` and
+`deduplicator:expired_branch_metadata` or `window_processor:expired_branch_metadata`.
+
 ## Topology Cases
 
 | Case | Behavior |

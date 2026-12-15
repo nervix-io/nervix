@@ -1,9 +1,10 @@
-//! A request retried over real connections, and the link to its member.
+//! A request or an envelope retried over real connections, and the link to its member.
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** The retry of a request a peer refuses until it registers its handler, the end of a
-//!   retry when its member leaves, and the link as connections come and go.
+//! - **Owns.** The retry of a request a peer refuses until it registers its handler, the delivery
+//!   of an envelope sent until its peer takes it, the end of a retry when its member leaves, and
+//!   the link as connections come and go.
 //! - **Depends on.** Two bound production transports and their typed requests.
 //! - **Must not know.** Gossip, consensus or what a request asks.
 
@@ -97,6 +98,78 @@ async fn a_request_to_a_member_that_left_ends_saying_why() {
         error.current_context(),
         RequestError::TargetLeft { .. }
     ));
+
+    fixture
+        .transport_a
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+    fixture
+        .transport_b
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+}
+
+#[nervix_primitives::test]
+async fn an_envelope_its_peer_takes_is_delivered_on_its_first_send() {
+    let mut fixture = connected_transports().await;
+    let sender = fixture.transport_a.clone();
+    let peer = fixture.node_b.clone();
+    let envelope = Envelope::Ack(registration(7, &peer).resolution(RemoteAckOutcome::Ack));
+
+    timeout(
+        Duration::from_secs(30),
+        sender
+            .retry_envelope(&peer, &envelope)
+            .until_delivered(|| sender.send(&peer, envelope.clone())),
+    )
+    .await
+    .assured("the peer takes the envelope within the test's bound")
+    .assured("an envelope its peer takes is delivered");
+    let received = timeout(Duration::from_secs(10), fixture.incoming_b.recv())
+        .await
+        .assured("the peer hands the envelope to its application")
+        .assured("the peer's incoming queue stays open");
+    let Envelope::Ack(ack) = received.envelope else {
+        panic!("the peer received another envelope than the acknowledgement");
+    };
+    assert_eq!(ack.registration.ack_id, 7);
+
+    fixture
+        .transport_a
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+    fixture
+        .transport_b
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+}
+
+#[nervix_primitives::test]
+async fn an_envelope_to_a_member_that_left_ends_unsent_saying_why() {
+    let mut fixture = connected_transports().await;
+    let sender = fixture.transport_a.clone();
+    sender.replace_live_nodes(&BTreeSet::from([sender.node_id().clone()]));
+    let peer = fixture.node_b.clone();
+    let envelope = Envelope::Control(ControlEnvelope::Terminate);
+
+    let ended = timeout(
+        Duration::from_secs(30),
+        sender
+            .retry_envelope(&peer, &envelope)
+            .until_delivered(|| sender.send(&peer, envelope.clone())),
+    )
+    .await
+    .assured("the member's departure ends the sends within the test's bound")
+    .expect_err("an envelope to a member that left is not delivered");
+    assert_eq!(ended.end, RetryEnd::MemberLeft);
+    assert!(
+        ended.failure.is_none(),
+        "the sends ended before any send failed: {ended:?}"
+    );
+    assert!(
+        fixture.incoming_b.try_recv().is_err(),
+        "an envelope to a member that left is never sent"
+    );
 
     fixture
         .transport_a

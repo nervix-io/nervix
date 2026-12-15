@@ -5,7 +5,7 @@
   "functions_over_complexity_30": 107,
   "non_aws_lc_crypto": 60,
   "testing_feature_struct_fields": 0,
-  "timer_expectations": 76,
+  "timer_expectations": 75,
   "branch_inversion_sites": [
     "nervix_interconnect::runtime_state::BranchCheckpointPage::removed",
     "nervix_interconnect::state_inspection::MaterializedPartitionFilter::excluded",
@@ -224,7 +224,6 @@
     "src/runtime/remote_ack_owner.rs | nervix_server::runtime::remote_ack_owner::{impl}::run | async::sleep_until | Registrar sweep. membership poll and admission bound. https://app.clickup.com/t/86bd5uj3h",
     "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::dispatch_admitted_relay_payload | async::sleep_until | The next delivery position waits on the resend delay after an interrupted body. https://app.clickup.com/t/86bd8220c",
     "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::dispatch_relay_payload | async::sleep_until | Resend after a capacity refusal or a failed send. https://app.clickup.com/t/86bd8220c",
-    "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::dispatch_until_delivered | async::sleep_until | Resend an envelope after a transport failure. https://app.clickup.com/t/86bd7cnbk",
     "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::resolve_failed_relay_admission | async::sleep_until | Re-ask the status of a cancelled relay delivery. https://app.clickup.com/t/86bd8220c",
     "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::wait_for_remote_stream_target | async::sleep_until | Held delivery waits for its relay to be instantiated. https://app.clickup.com/t/86bd8220c",
     "src/runtime/state_replication.rs | nervix_server::runtime::state_replication::{impl}::wait_for_state_replica_sync_trigger | async::sleep | Replica sync trigger (hybrid). https://app.clickup.com/t/86bd9gucu",
