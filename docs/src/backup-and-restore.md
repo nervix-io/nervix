@@ -78,10 +78,12 @@ parked by `REQUIRED WAIT` do not hold the drain, and the rows a window retains h
 acknowledgement: the cut captures them as state, each window as a final copy that holds every row
 the window confirmed. The leader resumes the domain and releases its lease before it copies the
 staged state into the final archive, and other domains continue independently. A stopped domain
-needs no pause: its owners read their stored checkpoints. A stopping domain refuses the lease until
-its stop ends or is called off, so a backup that meets one is refused as one that meets any other
-held domain. A `WITHOUT PAUSE` capture takes no lease and reads the latest published checkpoints
-while the domain runs, and reports a live cut even for a stopped domain.
+needs no pause because its owners read their stored checkpoints. A backup waits for another command
+to release the domain's lease, or for a pending stop to finish or be called off. If its cut budget
+expires during the wait, the backup reports the phase where it stopped. After the cut, each staged
+section waits for room to stream for as long as the owning node stays live. A `WITHOUT PAUSE`
+capture takes no lease and reads the latest published checkpoints while the domain runs, and
+reports a live cut even for a stopped domain.
 
 Every state a cut archives comes from the node the domain's schedule names as that placement's
 primary, never from a replica's copy. A cut whose scheduled state owner the cluster does not report

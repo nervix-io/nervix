@@ -4103,6 +4103,66 @@ impl Observer {
             .cloned()
     }
 
+    /// Wait until the current state lets this command acquire or rejoin the domain's lease.
+    /// The caller still proposes through consensus, which arbitrates concurrent acquisitions.
+    pub async fn wait_for_command_domain_mutation_turn(
+        &self,
+        domain: &DomainName,
+        reference: &nervix_models::CommandExecutionReference,
+    ) -> bool {
+        let store = &self.inner.store.inner;
+        domain_mutation::wait_for_mutation_turn(
+            store.domain_mutation_tx.subscribe(),
+            self.subscribe_domains(),
+            || {
+                let state = store.state_machine.read();
+                if state
+                    .command_executions
+                    .get(reference)
+                    .is_some_and(|execution| execution.domain_mutation(domain).is_some())
+                {
+                    return true;
+                }
+                state
+                    .domains
+                    .get(domain)
+                    .is_none_or(|domain| domain.status != DomainStatus::Stopping)
+                    && state.domain_mutations.get(domain).is_none_or(|lease| {
+                        matches!(lease.owner(), DomainMutationOwner::Command(current) if current == reference)
+                    })
+            },
+        )
+        .await
+    }
+
+    /// Counts committed acquisition requests from one backup, including entries that refused it.
+    #[cfg(feature = "testing")]
+    pub async fn test_mutation_acquisitions(
+        &self,
+        reference: &nervix_models::CommandExecutionReference,
+        revisions: std::ops::RangeInclusive<u64>,
+    ) -> io::Result<usize> {
+        use openraft::{entry::EntryPayload, storage::RaftLogReader as _};
+
+        let entries = self
+            .inner
+            .store
+            .log_reader()
+            .try_get_log_entries(revisions)
+            .await?;
+        Ok(entries
+            .into_iter()
+            .filter(|entry| {
+                matches!(
+                    &entry.payload,
+                    EntryPayload::Normal(ConsensusCommand::AcquireCommandDomainMutation {
+                        reference: acquired, ..
+                    }) if acquired == reference
+                )
+            })
+            .count())
+    }
+
     /// Runs a synchronous storage publication while the applied authority revision is held.
     /// A newer installation or START cannot be published between validation and the mutation.
     pub fn with_restore_state_installation<T>(
@@ -4565,15 +4625,41 @@ impl Proposer {
         request_digest: [u8; 32],
         domain: DomainName,
     ) -> Result<CommandExecution, Report<ConsensusError>> {
-        let response = self
-            .inner
-            .client_write(ConsensusCommand::AcquireCommandDomainMutation {
-                reference: reference.clone(),
-                owner,
-                request_digest,
-                domain,
-            })
-            .await?;
+        self.propose_command_domain_mutation(reference, owner, request_digest, domain, true)
+            .await
+    }
+
+    /// Attempts acquisition once, leaving a wait for log reclamation to the caller's deadline.
+    pub async fn try_acquire_command_domain_mutation(
+        &self,
+        reference: nervix_models::CommandExecutionReference,
+        owner: UserName,
+        request_digest: [u8; 32],
+        domain: DomainName,
+    ) -> Result<CommandExecution, Report<ConsensusError>> {
+        self.propose_command_domain_mutation(reference, owner, request_digest, domain, false)
+            .await
+    }
+
+    async fn propose_command_domain_mutation(
+        &self,
+        reference: nervix_models::CommandExecutionReference,
+        owner: UserName,
+        request_digest: [u8; 32],
+        domain: DomainName,
+        wait_for_log_room: bool,
+    ) -> Result<CommandExecution, Report<ConsensusError>> {
+        let command = ConsensusCommand::AcquireCommandDomainMutation {
+            reference: reference.clone(),
+            owner,
+            request_digest,
+            domain,
+        };
+        let response = if wait_for_log_room {
+            self.inner.client_write(command).await?
+        } else {
+            self.inner.try_client_write(command).await?
+        };
         match response.data {
             ConsensusResponse::Applied => self
                 .current_command_execution(&reference)
@@ -5885,6 +5971,23 @@ impl Administrator {
 }
 
 impl ConsensusState {
+    /// A caller with its own deadline can wait on reclamation before trying again.
+    async fn try_client_write(
+        &self,
+        command: ConsensusCommand,
+    ) -> error_stack::Result<openraft::raft::ClientWriteResponse<TypeConfig>, ConsensusError> {
+        let cap = self.raft_retention.retained_log_cap_bytes;
+        let retained = self.store.retained_log_bytes();
+        if retained > cap {
+            return Err(Report::new(ConsensusError::LogRetentionSaturated {
+                retained,
+                cap,
+                waited: Duration::ZERO,
+            }));
+        }
+        self.propose_client_write(command).await
+    }
+
     /// Propose one command once reclaiming the log has left room for it.
     ///
     /// A node whose retained log has reached its cap holds new mutations back rather than growing
@@ -7008,7 +7111,13 @@ fn apply_consensus_command_at(
                 let mutation_owner = DomainMutationOwner::command(reference.clone());
                 let lease = match admit_domain_mutation(state, domain, &mutation_owner) {
                     Ok(lease) => lease,
-                    Err(reason) => return AppliedConsensusCommand::conflict(reason.to_string()),
+                    Err(reason) => {
+                        return AppliedConsensusCommand::conflict(
+                            ConsensusConflict::DomainMutation {
+                                cause: Box::new(reason.current_context().clone()),
+                            },
+                        );
+                    }
                 };
                 execution.bind_domain_mutation(domain.clone(), lease);
                 state.command_executions.replace(execution);

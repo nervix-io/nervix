@@ -117,7 +117,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "7680d44fd3143b70", "_", $role)
+        concat!("raft_", "28b07d84e7ffe7c0", "_", $role)
     };
 }
 
@@ -293,7 +293,7 @@ fn keyspace_options() -> KeyspaceCreateOptions {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[repr(u8)]
 enum StateEncoding {
-    ClusterState = 89,
+    ClusterState = 90,
 }
 
 #[derive(Debug)]
@@ -856,6 +856,7 @@ pub(super) struct StoreState {
     pub(super) applied_tx: watch::Sender<u64>,
     pub(super) schedule_tx: watch::Sender<u64>,
     pub(super) domain_tx: watch::Sender<u64>,
+    pub(super) domain_mutation_tx: watch::Sender<u64>,
     pub(super) resource_tx: watch::Sender<u64>,
     pub(super) transaction_tx: watch::Sender<u64>,
     pub(super) placement_tx: watch::Sender<u64>,
@@ -1153,6 +1154,9 @@ impl StoreInner {
         }
         if changes.domains_changed {
             self.domain_tx.send_replace(revision);
+        }
+        if mutations_changed {
+            self.domain_mutation_tx.send_replace(revision);
         }
         if changes.resources_changed {
             self.resource_tx.send_replace(revision);
@@ -1716,6 +1720,7 @@ impl FjallStore {
                                 applied_tx: watch::channel(0).0,
                                 schedule_tx: watch::channel(0).0,
                                 domain_tx: watch::channel(0).0,
+                                domain_mutation_tx: watch::channel(0).0,
                                 resource_tx: watch::channel(0).0,
                                 transaction_tx: watch::channel(0).0,
                                 placement_tx: watch::channel(0).0,
@@ -1888,7 +1893,7 @@ impl FjallStore {
         self.inner.open_sealed_snapshot(manifest)
     }
 
-    fn log_reader(&self) -> FjallLogReader {
+    pub(super) fn log_reader(&self) -> FjallLogReader {
         FjallLogReader {
             inner: self.inner.clone(),
         }

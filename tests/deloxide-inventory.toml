@@ -2584,6 +2584,36 @@ scenario = "A second-domain quiesce expiry returns its failure and resumes both 
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
+coverage = "The backup reads a coherent mutation lease under the existing consensus storage lock. The lease and write-readiness watches are asynchronous."
+examples = 2
+feature = "tests/features/cluster/backup_wait.feature"
+id = "scenario.backup-mutation-lease-wait"
+invariant = "The second backup writes no refused acquisition while the first owns the lease and succeeds after release and renewed write readiness."
+invocation = "scenarios"
+scenario = "A second backup waits for the same domain without writing refused acquisitions"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "The backup acquires the mutation lease and captures through the existing storage locks. The alteration guard and its notification are separate from the tracked entity-hold locks."
+examples = 2
+feature = "tests/features/cluster/backup_wait.feature"
+id = "scenario.backup-alteration-guard-wait"
+invariant = "On one and three nodes, dropping an independent local guard lets the pending backup cut finish."
+invocation = "scenarios"
+scenario = "A backup starts when a local alteration gives back its guard"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "The backup checks consensus and releases the lease through the existing storage locks. Its guard subscription and cancellation are asynchronous."
+examples = 1
+feature = "tests/features/cluster/backup_wait.feature"
+id = "scenario.backup-alteration-guard-expiry"
+invariant = "A cut whose local guard stays held reports its alteration phase when it expires and publishes no archive."
+invocation = "scenarios"
+scenario = "A backup that cannot take the alteration guard names that phase when it times out"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
 coverage = "Native-client command recovery and archive download after the first domain's mutation lease release meets a one-shot lapsed-leader-lease refusal. Existing client, storage and cluster lifecycle locks are tracked; consensus refusal and command-retry asynchronous waits are untracked."
 examples = 2
 feature = "tests/features/cluster/backup_wait.feature"
@@ -3471,6 +3501,36 @@ id = "stress.backup-native-recovery"
 invariant = "A bounded native wait preserves the original multi-domain execution for recovery by a fresh client on one and three nodes, including expiry before the second cut."
 invocation = "stress-restore-scenarios"
 scenario = "A bounded native wait recovers the original multi-domain backup after a <first_cut_seconds> second first cut"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "Under scheduling stress: The backup reads a coherent mutation lease under the existing consensus storage lock. The lease and write-readiness watches are asynchronous."
+examples = 2
+feature = "tests/features/cluster/backup_wait.feature"
+id = "stress.backup-mutation-lease-wait"
+invariant = "The second backup writes no refused acquisition while the first owns the lease and succeeds after release and renewed write readiness."
+invocation = "stress-restore-scenarios"
+scenario = "A second backup waits for the same domain without writing refused acquisitions"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "Under scheduling stress: The backup acquires the mutation lease and captures through the existing storage locks. The alteration guard and its notification are separate from the tracked entity-hold locks."
+examples = 2
+feature = "tests/features/cluster/backup_wait.feature"
+id = "stress.backup-alteration-guard-wait"
+invariant = "On one and three nodes, dropping an independent local guard lets the pending backup cut finish."
+invocation = "stress-restore-scenarios"
+scenario = "A backup starts when a local alteration gives back its guard"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "Under scheduling stress: The backup checks consensus and releases the lease through the existing storage locks. Its guard subscription and cancellation are asynchronous."
+examples = 1
+feature = "tests/features/cluster/backup_wait.feature"
+id = "stress.backup-alteration-guard-expiry"
+invariant = "A cut whose local guard stays held reports its alteration phase when it expires and publishes no archive."
+invocation = "stress-restore-scenarios"
+scenario = "A backup that cannot take the alteration guard names that phase when it times out"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
@@ -4705,6 +4765,12 @@ workloads = [
 [[owner]]
 path = "crates/consensus/src/lib.rs"
 workloads = [
+  "scenario.backup-mutation-lease-wait",
+  "stress.backup-mutation-lease-wait",
+  "scenario.backup-alteration-guard-wait",
+  "stress.backup-alteration-guard-wait",
+  "scenario.backup-alteration-guard-expiry",
+  "stress.backup-alteration-guard-expiry",
   "scenario.inherited-kafka-readers",
   "stress.inherited-kafka-readers",
   "scenario.inherited-pulsar-readers",
@@ -4770,6 +4836,12 @@ workloads = [
 gap = "The listed workloads reach the consensus store's tracked locks and dispatch its persistence operations through the store-owned FIFO lane. The execution owner's workers.rs entry accounts for that lane's queue lock. Ordering of concurrently admitted batches is checked via Shuttle."
 path = "crates/consensus/src/storage.rs"
 workloads = [
+  "scenario.backup-mutation-lease-wait",
+  "stress.backup-mutation-lease-wait",
+  "scenario.backup-alteration-guard-wait",
+  "stress.backup-alteration-guard-wait",
+  "scenario.backup-alteration-guard-expiry",
+  "stress.backup-alteration-guard-expiry",
   "scenario.clock-takeover-after-backup",
   "stress.clock-takeover-after-backup",
   "scenario.entity-label-publication-4",

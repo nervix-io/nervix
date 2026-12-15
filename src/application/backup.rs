@@ -27,6 +27,7 @@ mod assembly;
 mod branch_state_sections;
 pub(in crate::application) mod cut_progress;
 pub(in crate::application) mod cut_reach;
+mod cut_wait;
 #[cfg(test)]
 mod failure_tests;
 mod inferencer_state_sections;
@@ -72,6 +73,7 @@ use self::{
     assembly::{PlannedContent, PlannedScope, PlannedSection, plan_sections},
     cut_progress::{CaptureContext, CompletedPhases, CutPhase, CutProgress},
     cut_reach::{CutReach, RequiredNode},
+    cut_wait::CutWait,
     interconnect::{
         CaptureDomainStateRequest, CaptureInventoryRequest, CapturedSectionInventory,
         FetchCapturedSection, ReleaseCapturedSections,
@@ -573,32 +575,15 @@ impl SessionServiceImpl {
                 }));
             }
         };
-        let acquired = loop {
-            nervix_primitives::task::consume_budget().await;
-            match self
-                .inner
-                .consensus
-                .acquire_command_domain_mutation(
-                    execution.reference.clone(),
-                    owner.clone(),
-                    digest,
-                    domain.clone(),
-                )
-                .await
-            {
-                Ok(acquired) => break acquired,
-                Err(error) if nervix_primitives::time::Instant::now() < deadline => {
-                    tracing::debug!(domain = %domain, error = %format_args!("{error:#}"), "waiting for backup domain mutation lease");
-                    nervix_primitives::expect_lint!(nervix::undeclared_timer, "Asks again for the domain mutation lease. https://app.clickup.com/t/86bd9guq6", nervix_primitives::time::sleep(
-                        self.inner.operational.control_plane.backup_retry_interval(),
-                    ))
-                    .await;
-                }
-                Err(error) => {
-                    return Err(error.change_context(progress.timeout()));
-                }
-            }
-        };
+        let acquired = CutWait {
+            consensus: &self.inner.consensus,
+            tenure: &coordinator_tenure,
+            domain,
+            progress: &progress,
+            deadline,
+        }
+        .acquire_lease(&execution.reference, &owner, digest)
+        .await?;
         let Some(mutation) = acquired.domain_mutation(domain).cloned() else {
             return Err(Report::new(BackupError::CaptureDomain {
                 domain: domain.clone(),
@@ -643,19 +628,19 @@ impl SessionServiceImpl {
                 ));
             }
             progress.enter_within(CutPhase::AlterationGuard, deadline)?;
-            let _alter_guard = loop {
-                nervix_primitives::task::consume_budget().await;
-                if let Some(guard) = self.inner.runtime.try_begin_domain_alter(domain) {
-                    break guard;
-                }
-                if nervix_primitives::time::Instant::now() >= deadline {
-                    return Err(Report::new(progress.timeout()));
-                }
-                nervix_primitives::expect_lint!(nervix::undeclared_timer, "Tries again to take the node's alteration guard. https://app.clickup.com/t/86bd9guq6", nervix_primitives::time::sleep(
-                    self.inner.operational.control_plane.backup_retry_interval(),
-                ))
-                .await;
-            };
+            #[cfg(feature = "testing")]
+            self.inner
+                .runtime
+                .hold_backup_alteration_guard_if_armed(domain);
+            let _alter_guard = CutWait {
+                consensus: &self.inner.consensus,
+                tenure: &coordinator_tenure,
+                domain,
+                progress: &progress,
+                deadline,
+            }
+            .acquire_alteration_guard(&self.inner.runtime)
+            .await?;
             #[cfg(feature = "testing")]
             self.inner
                 .runtime
@@ -666,10 +651,14 @@ impl SessionServiceImpl {
             self.refuse_unreached_quiesced_cut(domain, schedule.domain(domain))
                 .await?;
             progress.enter_within(CutPhase::OpeningCounters, deadline)?;
-            let before = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::timeout_at(
+            let before = nervix_primitives::declare_timer!(
                 deadline,
-                self.read_backup_quiesce_counters(domain, schedule.domain(domain)),
-            ))
+                "Bounds the wait by the operation's deadline",
+                nervix_primitives::time::timeout_at(
+                    deadline,
+                    self.read_backup_quiesce_counters(domain, schedule.domain(domain)),
+                )
+            )
             .await
             .map_err(|_| Report::new(progress.timeout()))??;
             progress.enter_within(CutPhase::Drain, deadline)?;
@@ -682,59 +671,63 @@ impl SessionServiceImpl {
             )
             .await
             .map_err(|error| progress.drain_failure(error))?;
-            let cut_result = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::timeout_at(deadline, async {
-                progress.enter_within(CutPhase::Capture, deadline)?;
-                #[cfg(feature = "testing")]
-                self.inner
-                    .runtime
-                    .pause_backup_cut_if_armed(
-                        domain,
-                        crate::fault_injection::BackupCutBoundary::Capture,
-                    )
-                    .await;
-                if self.inner.consensus.current_leader_tenure().as_ref()
-                    != Some(&coordinator_tenure)
-                {
-                    return Err(Report::new(BackupError::CoordinatorChanged {
-                        domain: domain.clone(),
-                    }));
-                }
-                progress.enter_within(CutPhase::ConfigurationCapture, deadline)?;
-                let capture = self
-                    .inner
-                    .consensus
-                    .configuration_capture()
-                    .await
-                    .ok_or_else(|| Report::new(BackupError::NoConfiguration))?;
-                let domain_captured_at = current_timestamp();
-                progress.enter_within(CutPhase::OwnerCapture, deadline)?;
-                let inventories = self
-                    .capture_owner_state(domain, &capture, CaptureHold::Quiesced, deadline)
-                    .await;
-                let inventories = match inventories {
-                    Ok(inventories) => inventories,
-                    Err(error) => {
-                        if nervix_primitives::time::Instant::now() >= deadline {
-                            return Err(error.change_context(progress.timeout()));
-                        }
-                        return Err(error);
+            let cut_result = nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                nervix_primitives::time::timeout_at(deadline, async {
+                    progress.enter_within(CutPhase::Capture, deadline)?;
+                    #[cfg(feature = "testing")]
+                    self.inner
+                        .runtime
+                        .pause_backup_cut_if_armed(
+                            domain,
+                            crate::fault_injection::BackupCutBoundary::Capture,
+                        )
+                        .await;
+                    if self.inner.consensus.current_leader_tenure().as_ref()
+                        != Some(&coordinator_tenure)
+                    {
+                        return Err(Report::new(BackupError::CoordinatorChanged {
+                            domain: domain.clone(),
+                        }));
                     }
-                };
-                progress.enter_within(CutPhase::ClosingCounters, deadline)?;
-                let after = self
-                    .read_backup_quiesce_counters(domain, schedule.domain(domain))
-                    .await?;
-                if self.inner.consensus.current_leader_tenure().as_ref()
-                    != Some(&coordinator_tenure)
-                {
-                    return Err(Report::new(BackupError::CoordinatorChanged {
-                        domain: domain.clone(),
-                    }));
-                }
-                progress.ensure_within(deadline)?;
-                progress.log_completed();
-                Ok::<_, Report<BackupError>>((capture, domain_captured_at, inventories, after))
-            }))
+                    progress.enter_within(CutPhase::ConfigurationCapture, deadline)?;
+                    let capture = self
+                        .inner
+                        .consensus
+                        .configuration_capture()
+                        .await
+                        .ok_or_else(|| Report::new(BackupError::NoConfiguration))?;
+                    let domain_captured_at = current_timestamp();
+                    progress.enter_within(CutPhase::OwnerCapture, deadline)?;
+                    let inventories = self
+                        .capture_owner_state(domain, &capture, CaptureHold::Quiesced, deadline)
+                        .await;
+                    let inventories = match inventories {
+                        Ok(inventories) => inventories,
+                        Err(error) => {
+                            if nervix_primitives::time::Instant::now() >= deadline {
+                                return Err(error.change_context(progress.timeout()));
+                            }
+                            return Err(error);
+                        }
+                    };
+                    progress.enter_within(CutPhase::ClosingCounters, deadline)?;
+                    let after = self
+                        .read_backup_quiesce_counters(domain, schedule.domain(domain))
+                        .await?;
+                    if self.inner.consensus.current_leader_tenure().as_ref()
+                        != Some(&coordinator_tenure)
+                    {
+                        return Err(Report::new(BackupError::CoordinatorChanged {
+                            domain: domain.clone(),
+                        }));
+                    }
+                    progress.ensure_within(deadline)?;
+                    progress.log_completed();
+                    Ok::<_, Report<BackupError>>((capture, domain_captured_at, inventories, after))
+                })
+            )
             .await
             .map_err(|_| Report::new(progress.timeout()));
             let resumed = self
@@ -1097,39 +1090,21 @@ impl SessionServiceImpl {
                 source: SectionSource::Captured(artifact),
             });
         }
-        // The immutable owner stage has not been consumed when admission refuses the opening, so
-        // a refusal for capacity alone waits and asks again rather than losing a completed cut.
-        // The cut has ended, so the opening has no ceiling of its own: it waits for the owner for
-        // as long as the owner lives. The fetch takes the bulk pool's shared stream and admission,
-        // apart from the Snapshot subquota that the replica catch-up this cut started fills.
-        let opening = async {
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                match self
-                    .inner
-                    .interconnect
-                    .request_stream(
-                        &inventory.node,
-                        FetchCapturedSection {
-                            coordination: inventory.coordination.clone(),
-                            domain: inventory.domain.clone(),
-                            path: section.path.clone(),
-                        },
-                    )
-                    .await
-                {
-                    Ok(body) => break Ok(body),
-                    Err(refused) if refused.current_context().is_capacity_exhaustion() => {
-                        nervix_primitives::expect_lint!(nervix::undeclared_timer, "Reopens a section stream its owner refused for capacity. https://app.clickup.com/t/86bd9guq6", nervix_primitives::time::sleep(
-                            self.inner.operational.control_plane.backup_retry_interval(),
-                        ))
-                        .await;
-                    }
-                    Err(failure) => break Err(failure),
-                }
-            }
-        };
-        let mut body = opening.await.change_context_lazy(failure_context)?;
+        // The cut has ended. Its immutable section waits for the bulk pool's shared stream and
+        // admission as long as its owner lives, independently of replica snapshot traffic.
+        let mut body = self
+            .inner
+            .interconnect
+            .request_stream(
+                &inventory.node,
+                FetchCapturedSection {
+                    coordination: inventory.coordination.clone(),
+                    domain: inventory.domain.clone(),
+                    path: section.path.clone(),
+                },
+            )
+            .await
+            .change_context_lazy(failure_context)?;
         if body.content_length() != section.length {
             return Err(error(
                 "captured section length differs from its inventory".to_string(),
