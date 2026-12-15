@@ -56,6 +56,34 @@ nervix_relay_buffer_len_bucket{direction="concrete",domain="benchmark_run",parti
 nervix_relay_buffer_len_count{direction="concrete",domain="benchmark_run",partition="-",instance="-",peer="",peer_kind="",physical_node_id="node-1",relay="ingested",target="ingested",target_kind="RELAY"} 4
 "#;
 
+#[test]
+fn placement_waits_until_the_relay_has_all_owned_partitions() {
+    let required = ScheduledRelayPartitions {
+        relay: nervix_models::RelayName::parse("benchmark_records").expect("fixture relay name"),
+        count: std::num::NonZeroU16::new(3).expect("the fixture has three partitions"),
+    };
+    let domain = "benchmark_run";
+    let delayed = "\
+[schedule]
+- domain=benchmark_run kind=relay name=benchmark_records unit=partition:0 owner=node-1 replicas=-
+- domain=benchmark_run kind=relay name=benchmark_records unit=partition:1 owner=- replicas=-
+- domain=other kind=relay name=benchmark_records unit=partition:1 owner=node-2 replicas=-
+- domain=benchmark_run kind=relay name=other unit=partition:2 owner=node-3 replicas=-";
+    assert!(!relay_partitions_are_scheduled(delayed, domain, &required));
+
+    let published = "\
+[schedule]
+- domain=benchmark_run kind=relay name=benchmark_records unit=partition:0 owner=node-1 replicas=-
+- domain=benchmark_run kind=relay name=benchmark_records unit=partition:1 owner=node-2 replicas=-
+- domain=benchmark_run kind=relay name=benchmark_records unit=partition:2 owner=node-3 replicas=-";
+    assert!(relay_partitions_are_scheduled(published, domain, &required));
+    let excess = format!(
+        "{published}\n- domain=benchmark_run kind=relay name=benchmark_records unit=partition:3 \
+         owner=node-1 replicas=-"
+    );
+    assert!(!relay_partitions_are_scheduled(&excess, domain, &required));
+}
+
 /// A repository whose catalog holds the benchmarks `slugs`.
 fn repository_with(slugs: &[&str]) -> tempfile::TempDir {
     let repository = tempfile::tempdir().expect("a temporary repository should be created");

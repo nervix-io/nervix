@@ -292,6 +292,7 @@ mod tests {
                     template: "graph.plexus".into(),
                     nodes: 1,
                     after_start: None,
+                    wait_for_relay_partitions: None,
                     require_consumer_group_membership: true,
                 }),
             )]),

@@ -572,9 +572,11 @@ output topic without waiting for a Kafka consumer-group assignment.
 | `kafka-branch-inherited` | `three-nodes-local` | One reader, relay partition and emitter on each server, with each relay and its emitter together |
 | `kafka-branch-inherited` | `three-nodes-remote` | The same readers and relays, with the emitter owners rotated so each record crosses one server-to-server link |
 
-Use identical load settings when comparing runs. The three-server inherited variants record the
-installed placement in `after-start.txt` before the load starts. The benchmark verifies the same
-input and output records in every variant.
+Use identical load settings when comparing runs. The three-server inherited variants wait for the
+Kafka topology to give all three relay partitions owners before requesting placement. They record
+the status before relocation in `relay-partition-status.txt` and the installed placement in
+`after-start.txt` before the load starts. The benchmark verifies the same input and output records
+in every variant.
 
 ## Results
 

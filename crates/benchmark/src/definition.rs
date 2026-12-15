@@ -1,11 +1,13 @@
 use std::{
     collections::BTreeMap,
     fmt,
+    num::NonZeroU16,
     path::{Path, PathBuf},
 };
 
 use error_stack::Report;
 use meticulous::OptionExt as _;
+use nervix_models::RelayName;
 use serde::{Deserialize, Deserializer, de};
 use thiserror::Error;
 
@@ -172,7 +174,16 @@ pub struct NervixImplementation {
     pub template: PathBuf,
     pub nodes: u8,
     pub after_start: Option<PathBuf>,
+    pub wait_for_relay_partitions: Option<ScheduledRelayPartitions>,
     pub require_consumer_group_membership: bool,
+}
+
+/// The exact set of relay partitions that must have owners before post-start commands run.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduledRelayPartitions {
+    pub relay: RelayName,
+    pub count: NonZeroU16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +207,8 @@ enum SerializedImplementation {
         nodes: u8,
         #[serde(default)]
         after_start: Option<PathBuf>,
+        #[serde(default)]
+        wait_for_relay_partitions: Option<ScheduledRelayPartitions>,
         #[serde(default = "default_nervix_consumer_group_membership")]
         require_consumer_group_membership: bool,
     },
@@ -221,11 +234,13 @@ impl<'de> Deserialize<'de> for Implementation {
                 template,
                 nodes,
                 after_start,
+                wait_for_relay_partitions,
                 require_consumer_group_membership,
             } => Self::Nervix(NervixImplementation {
                 template,
                 nodes,
                 after_start,
+                wait_for_relay_partitions,
                 require_consumer_group_membership,
             }),
             SerializedImplementation::Container {
@@ -636,6 +651,7 @@ mod tests {
                         template: "graph.plexus.upon".into(),
                         nodes: 1,
                         after_start: None,
+                        wait_for_relay_partitions: None,
                         require_consumer_group_membership: true,
                     }),
                 ),
@@ -842,6 +858,7 @@ mod tests {
                 template: "graph.plexus.upon".into(),
                 nodes: 4,
                 after_start: None,
+                wait_for_relay_partitions: None,
                 require_consumer_group_membership: true,
             }),
         );

@@ -70,6 +70,14 @@ fn kafka_partition_workloads_cover_single_node_scaling_and_controlled_relay_hops
             has_placement,
             "{variant}"
         );
+        assert_eq!(
+            implementation
+                .wait_for_relay_partitions
+                .as_ref()
+                .map(|required| (required.relay.as_str(), required.count.get())),
+            has_placement.then_some(("benchmark_records", 3)),
+            "{variant}"
+        );
         assert!(
             !implementation.require_consumer_group_membership,
             "{variant}"

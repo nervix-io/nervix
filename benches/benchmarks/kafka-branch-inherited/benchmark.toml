@@ -30,6 +30,7 @@ kind = "nervix"
 nodes = 3
 require_consumer_group_membership = false
 template = "nervix.plexus.upon"
+wait_for_relay_partitions = { count = 3, relay = "benchmark_records" }
 
 [implementations.three-nodes-remote]
 after_start = "remote.plexus.upon"
@@ -37,3 +38,4 @@ kind = "nervix"
 nodes = 3
 require_consumer_group_membership = false
 template = "nervix.plexus.upon"
+wait_for_relay_partitions = { count = 3, relay = "benchmark_records" }
