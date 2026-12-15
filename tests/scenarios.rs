@@ -24516,8 +24516,13 @@ async fn then_transaction_eventually_has_state(
 ) {
     // A state such as EXPIRED arrives only after a configured timer, and a loaded node reports it
     // later still. The wait ends as soon as the state is listed, so its bound is generous.
-    wait_for_transaction_state(world, transaction_id, expected_state, Duration::from_secs(60))
-        .await;
+    wait_for_transaction_state(
+        world,
+        transaction_id,
+        expected_state,
+        Duration::from_secs(60),
+    )
+    .await;
 }
 
 /// The state arrives within `bound` of this step, so a transaction whose deadline passes during
@@ -24557,10 +24562,6 @@ async fn then_node_has_no_applying_command_execution_within(
             .await
             .assured("every node reports its command execution history");
         if applying == 0.0 {
-            eprintln!(
-                "measurement: no applying command execution {:?} after the step began",
-                started.elapsed()
-            );
             return;
         }
         assert!(
@@ -24627,7 +24628,6 @@ async fn wait_for_transaction_state(
 ) {
     let transaction_id = expand_placeholders(world, &transaction_id);
     let expected_state = expand_placeholders(world, &expected_state).to_ascii_uppercase();
-    let started = Instant::now();
     let deadline = Instant::now() + bound;
     let leader = current_leader_node(world).await;
     let expected_id = format!("id={transaction_id}");
@@ -24649,10 +24649,6 @@ async fn wait_for_transaction_state(
                 if output.lines().any(|line| {
                     line.contains(&expected_id) && line.contains(&expected_state_fragment)
                 }) {
-                    eprintln!(
-                        "measurement: transaction reached {expected_state} {:?} after the step began",
-                        started.elapsed()
-                    );
                     world.last_command_output = Some(output);
                     return;
                 }

@@ -246,7 +246,11 @@ impl LeaderPass<'_> {
 
     /// Records that `work` failed with `failure`, which the caller reported. Returns whether every
     /// further write of the pass is held.
-    pub(in crate::application) fn failed(&mut self, work: LeaderWork, failure: StepFailure) -> bool {
+    pub(in crate::application) fn failed(
+        &mut self,
+        work: LeaderWork,
+        failure: StepFailure,
+    ) -> bool {
         let attempted_under = Some(self.writable.clone());
         self.state.record_failure(work, failure, attempted_under);
         matches!(failure, StepFailure::Leadership) || self.holds_writes()
@@ -259,7 +263,6 @@ impl LeaderPass<'_> {
             None => at,
         });
     }
-
 }
 
 /// The committed inputs a leader's pass reads: committed transactions, command executions and
@@ -330,7 +333,9 @@ pub(in crate::application) async fn run_leader_maintenance(
             service.inner.transaction_bindings.clear();
         }
         if !state.synchronized {
-            service.synchronize_registry(&mut state, leads.is_some()).await;
+            service
+                .synchronize_registry(&mut state, leads.is_some())
+                .await;
         }
         service
             .inner
@@ -488,7 +493,10 @@ impl SessionServiceImpl {
     /// Runs one leader maintenance pass at `now` and waits for every child task it starts: a test
     /// drives the work of a pass without the loop that waits between passes. Returns the instant
     /// the pass would wake at next.
-    pub(in crate::application) async fn run_leader_pass_at(&self, now: Timestamp) -> Option<Timestamp> {
+    pub(in crate::application) async fn run_leader_pass_at(
+        &self,
+        now: Timestamp,
+    ) -> Option<Timestamp> {
         let writable = self
             .inner
             .consensus

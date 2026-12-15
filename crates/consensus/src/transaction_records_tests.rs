@@ -44,7 +44,11 @@ fn finish(records: &mut TransactionRecords, id: &str, finished_seconds: i64) {
     records
         .update(id, |transaction| {
             transaction
-                .revert(&owner(), activity(finished_seconds, Duration::from_secs(60)), 1)
+                .revert(
+                    &owner(),
+                    activity(finished_seconds, Duration::from_secs(60)),
+                    1,
+                )
                 .assured("the fixture transaction is open and belongs to its owner");
         })
         .assured("the fixture transaction exists");
@@ -54,12 +58,21 @@ fn finish(records: &mut TransactionRecords, id: &str, finished_seconds: i64) {
 fn open_transactions_become_due_at_their_inactivity_deadlines_in_order() {
     let mut records = TransactionRecords::default();
     records.insert("late".to_string(), open("late", 1, Duration::from_secs(60)));
-    records.insert("early".to_string(), open("early", 1, Duration::from_secs(10)));
+    records.insert(
+        "early".to_string(),
+        open("early", 1, Duration::from_secs(10)),
+    );
 
     assert!(records.inactive_at(instant(10)).is_empty());
-    assert_eq!(records.next_inactivity_after(instant(10)), Some(instant(11)));
+    assert_eq!(
+        records.next_inactivity_after(instant(10)),
+        Some(instant(11))
+    );
     assert_eq!(records.inactive_at(instant(11)), vec!["early".to_string()]);
-    assert_eq!(records.next_inactivity_after(instant(11)), Some(instant(61)));
+    assert_eq!(
+        records.next_inactivity_after(instant(11)),
+        Some(instant(61))
+    );
     assert_eq!(
         records.inactive_at(instant(61)),
         vec!["early".to_string(), "late".to_string()]
@@ -70,11 +83,20 @@ fn open_transactions_become_due_at_their_inactivity_deadlines_in_order() {
 #[test]
 fn renewed_activity_moves_an_open_transaction_to_its_new_deadline() {
     let mut records = TransactionRecords::default();
-    records.insert("renewed".to_string(), open("renewed", 1, Duration::from_secs(10)));
-    records.insert("renewed".to_string(), open("renewed", 5, Duration::from_secs(10)));
+    records.insert(
+        "renewed".to_string(),
+        open("renewed", 1, Duration::from_secs(10)),
+    );
+    records.insert(
+        "renewed".to_string(),
+        open("renewed", 5, Duration::from_secs(10)),
+    );
 
     assert!(records.inactive_at(instant(11)).is_empty());
-    assert_eq!(records.next_inactivity_after(instant(11)), Some(instant(15)));
+    assert_eq!(
+        records.next_inactivity_after(instant(11)),
+        Some(instant(15))
+    );
     assert_eq!(records.len(), 1);
 }
 
@@ -88,7 +110,10 @@ fn a_finished_transaction_leaves_the_open_index_for_the_finished_one() {
     assert_eq!(records.next_inactivity_after(instant(0)), None);
     assert_eq!(records.finished_through(instant(2)).count(), 0);
     assert_eq!(records.next_finished_after(instant(2)), Some(instant(3)));
-    assert_eq!(records.finished_through(instant(3)).collect::<Vec<_>>(), ["done"]);
+    assert_eq!(
+        records.finished_through(instant(3)).collect::<Vec<_>>(),
+        ["done"]
+    );
     assert_eq!(records.next_finished_after(instant(3)), None);
     assert!(records.committing().is_empty());
 }

@@ -247,7 +247,9 @@ impl OperationalArgs {
                 settings.control_plane.runtime_state_retry_interval(),
             )),
             control_plane_restore_staging_memory_retry_interval: Some(HumanDuration(
-                settings.control_plane.restore_staging_memory_retry_interval(),
+                settings
+                    .control_plane
+                    .restore_staging_memory_retry_interval(),
             )),
             control_plane_transaction_recovery_concurrency: Some(
                 settings.control_plane.transaction_recovery_concurrency(),

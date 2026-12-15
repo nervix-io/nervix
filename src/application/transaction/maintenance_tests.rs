@@ -30,8 +30,10 @@ use super::{
     },
     SessionServiceImpl, TransactionLimits,
 };
-use crate::application::{domain_clock::current_timestamp, maintenance::StepFailure};
-use crate::captured_logs::CapturedLogs;
+use crate::{
+    application::{domain_clock::current_timestamp, maintenance::StepFailure},
+    captured_logs::CapturedLogs,
+};
 
 /// The deepest cause a storage fault of the consensus test probe reports.
 const INJECTED_STORAGE_FAILURE: &str = "injected consensus storage failure";

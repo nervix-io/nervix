@@ -31,12 +31,14 @@ use nervix_models::{
     CanonicalImpactSet, CommandExecutionReference, DomainLifecycleCommand, DomainName, DomainState,
     DomainStatus, ExecutionStepImpactReport, ImpactNodeCoverage, ImpactPlanningBasis, Model,
     ModelIndex, OwnershipMoveImpact, ResourceId, ResourceName, ResourceUploads, ScheduledDomain,
-    Statement, TransactionOperationAdmission, TransactionOperationNumber, TransactionPosition,
-    Timestamp, TransactionPreviewIdentity, TransactionStatus, UserName,
+    Statement, Timestamp, TransactionOperationAdmission, TransactionOperationNumber,
+    TransactionPosition, TransactionPreviewIdentity, TransactionStatus, UserName,
 };
 use nervix_plexus::client_statement::ClientStatement;
 use nervix_primitives::{
-    sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, StdArc, blocking::Mutex as ParkingMutex},
+    sync::{
+        OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, StdArc, blocking::Mutex as ParkingMutex,
+    },
     time::uuid_v7,
 };
 use serde::Serialize;
@@ -46,8 +48,8 @@ use tracing::{error, info, warn};
 use super::{
     command_result::{CommandDiagnostic, CommandDisposition, CommandResult, OutcomeUnknownCause},
     domain_clock::{current_timestamp, subtract_timestamp_duration},
-    maintenance::{LeaderPass, LeaderWork, StepFailure},
     entity_drop::dropped_entity_text,
+    maintenance::{LeaderPass, LeaderWork, StepFailure},
     model_mutation::{
         LatestResolutionReport, append_command_output, command_error, command_ok,
         command_ok_already_existed, quiesce_level_message, rebind_resource_message,
@@ -2476,7 +2478,10 @@ impl SessionServiceImpl {
                 .await
             {
                 Ok(expired)
-                    if matches!(expired.finished_outcome(), Some(TransactionOutcome::Expired)) =>
+                    if matches!(
+                        expired.finished_outcome(),
+                        Some(TransactionOutcome::Expired)
+                    ) =>
                 {
                     self.inner.transaction_bindings.remove(&id);
                     info!(

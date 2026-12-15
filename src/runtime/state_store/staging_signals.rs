@@ -40,11 +40,12 @@ pub(crate) struct RestoreStagingWork {
     nervix_lint,
     nervix::context(
         bounded,
-        reason = "a restore publication or staging, a released copy hold and a header switch record \
-                  what they made reclaimable, and the maintenance round takes it",
+        reason = "a restore publication or staging, a released copy hold and a header switch \
+                  record what they made reclaimable, and the maintenance round takes it",
         key = "one node's state store",
-        bound = "one guard for one insertion or take; the released set holds at most the chunk sets \
-                 whose holds were released between two rounds, each of which a hold registered"
+        bound = "one guard for one insertion or take; the released set holds at most the chunk \
+                 sets whose holds were released between two rounds, each of which a hold \
+                 registered"
     )
 )]
 pub(in crate::runtime) struct RestoreStagingSignals {

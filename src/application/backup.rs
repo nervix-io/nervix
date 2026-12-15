@@ -1370,8 +1370,6 @@ impl SessionServiceImpl {
         }
         Ok(())
     }
-
-
 }
 
 enum BackupFailureKind<'a> {

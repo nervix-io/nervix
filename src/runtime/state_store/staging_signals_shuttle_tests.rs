@@ -45,7 +45,11 @@ fn shuttle_a_release_between_the_take_and_the_wait_ends_the_wait() {
             }
             releaser.await.expect("the releaser ends");
             let distinct: BTreeSet<_> = taken.iter().cloned().collect();
-            assert_eq!(distinct.len(), 2, "each released chunk set is taken exactly once");
+            assert_eq!(
+                distinct.len(),
+                2,
+                "each released chunk set is taken exactly once"
+            );
             assert!(
                 signals.take().released.is_empty(),
                 "nothing released stays behind after both were taken"

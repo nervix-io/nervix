@@ -54,7 +54,8 @@ impl StateMachineData {
             .values()
             .any(|installation| match installation {
                 DomainRestoreInstallation::Installing(authority) => {
-                    self.command_executions.applies_restore(&authority.execution)
+                    self.command_executions
+                        .applies_restore(&authority.execution)
                         != preceding
                             .command_executions
                             .applies_restore(&authority.execution)

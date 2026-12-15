@@ -8296,9 +8296,9 @@ fn mutate_transaction(
         &mut ReplicatedTransaction,
     ) -> error_stack::Result<(), TransactionMutationError>,
 ) -> error_stack::Result<ReplicatedTransaction, TransactionMutationError> {
-    let mutated = state
-        .transactions
-        .update(id, |transaction| mutation(transaction).map(|()| transaction.clone()));
+    let mutated = state.transactions.update(id, |transaction| {
+        mutation(transaction).map(|()| transaction.clone())
+    });
     let Some(mutated) = mutated else {
         return Err(Report::new(TransactionMutationError::Unknown {
             id: id.to_string(),

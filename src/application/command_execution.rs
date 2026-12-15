@@ -606,7 +606,10 @@ impl SessionServiceImpl {
         self.inner
             .runtime
             .fault_injection()
-            .wait_for_command_reconciliation_release(self.inner.consensus.local_node_id(), &reference)
+            .wait_for_command_reconciliation_release(
+                self.inner.consensus.local_node_id(),
+                &reference,
+            )
             .await;
         let execution_guard = self.inner.command_executions.lock(reference.clone()).await;
         let execution = self

@@ -476,9 +476,9 @@ impl SessionServiceImpl {
             None => 0,
         };
         let message = format!(
-            "restore stopped after the steps it recorded: its archive was not sent to this \
-             leader again before the retry validity of execution reference '{}' ended; the \
-             {recorded} steps it applied stay applied",
+            "restore stopped after the steps it recorded: its archive was not sent to this leader \
+             again before the retry validity of execution reference '{}' ended; the {recorded} \
+             steps it applied stay applied",
             execution.reference
         );
         let result = CommandResult {

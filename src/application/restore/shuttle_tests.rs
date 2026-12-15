@@ -417,7 +417,11 @@ fn an_ended_restore_releases_its_archive_once_after_the_read() {
         Some(&1),
         "the archive's reservation is released exactly once: {released:?}"
     );
-    assert_eq!(released.len(), 1, "only the archive was reserved: {released:?}");
+    assert_eq!(
+        released.len(),
+        1,
+        "only the archive was reserved: {released:?}"
+    );
 }
 
 #[test]

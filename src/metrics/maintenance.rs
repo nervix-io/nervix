@@ -44,8 +44,8 @@ impl MaintenanceMetrics {
         let passes = IntCounterVec::new(
             Opts::new(
                 "nervix_control_plane_maintenance_passes_total",
-                "Passes each control-plane maintenance loop ran; a loop runs a pass only when \
-                 an event changed what it would do or something it keeps became due.",
+                "Passes each control-plane maintenance loop ran; a loop runs a pass only when an \
+                 event changed what it would do or something it keeps became due.",
             ),
             &["loop"],
         )
@@ -65,8 +65,6 @@ impl MaintenanceMetrics {
     }
 
     pub(super) fn record_pass(&self, maintenance: MaintenanceLoop) {
-        self.passes
-            .with_label_values(&[maintenance.as_str()])
-            .inc();
+        self.passes.with_label_values(&[maintenance.as_str()]).inc();
     }
 }

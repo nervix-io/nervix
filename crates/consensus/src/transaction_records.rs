@@ -182,7 +182,10 @@ impl TransactionRecords {
     }
 
     /// The finished transactions that finished at or before `finished_before`, earliest first.
-    pub(crate) fn finished_through(&self, finished_before: Timestamp) -> impl Iterator<Item = &str> {
+    pub(crate) fn finished_through(
+        &self,
+        finished_before: Timestamp,
+    ) -> impl Iterator<Item = &str> {
         self.finished
             .iter()
             .take_while(move |finished| finished.at <= finished_before)
