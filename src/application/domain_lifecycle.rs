@@ -1424,8 +1424,6 @@ mod tests {
     #[cfg(feature = "testing")]
     use nervix_consensus::{ConsensusError, ConsensusTestProbe, StorageBoundary};
     use nervix_models::{DomainConfig, DomainPace};
-    #[cfg(feature = "testing")]
-    use nervix_recovery::Discarded as _;
 
     #[cfg(feature = "testing")]
     use super::super::test_fixtures::{
