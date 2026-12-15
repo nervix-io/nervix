@@ -745,6 +745,9 @@ struct ScenarioWorld {
     zeromq_pushers: Vec<zeromq::PushSocket>,
     /// A ZeroMQ PULL peer holding a connection to the listening emission endpoint.
     zeromq_emission_puller: Option<zeromq_peers::ZeroMqEmissionPuller>,
+    /// A scripted ZeroMQ PULL peer that sends heartbeats, connected to the emission endpoint or
+    /// listening on it.
+    heartbeating_zeromq_puller: Option<zeromq_peers::HeartbeatingZeroMqPuller>,
     /// The address this scenario's nodes bind a syslog listener to.
     syslog_ingest: NodeBoundSlot,
     syslog_emit_addr: String,
@@ -43955,6 +43958,7 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 world.scripted_zeromq_listener = None;
                 world.zeromq_pushers.clear();
                 world.zeromq_emission_puller = None;
+                world.heartbeating_zeromq_puller = None;
                 // The ZeroMQ and syslog ports the scenario drew for itself were bound by its nodes
                 // and its observers, and both are gone by now, so the holds on the addresses its
                 // nodes bound let go, and the ports go back to the pool the next scenario draws
