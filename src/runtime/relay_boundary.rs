@@ -35,6 +35,9 @@ mod channels;
 mod sizing_position;
 use channels::{RelayBranchChannels, RelayChannels};
 pub(super) use sizing_position::UnusedRelayPosition;
+#[path = "relay_owner_routes.rs"]
+mod owner_routes;
+pub(super) use owner_routes::RelayOwnerRoutes;
 
 #[path = "relay_boundary_remote_consumers.rs"]
 mod remote_consumers;
@@ -158,51 +161,6 @@ impl RelayBranchPresences {
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (&Unit, &RelayBranchPresence)> {
         self.by_unit.iter()
-    }
-}
-
-/// Where the owner of each unit of one relay runs, as the committed schedule places it. A unit the
-/// table does not name is owned wherever the relay runs, as on a graph no schedule has placed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct RelayOwnerRoutes {
-    by_unit: BTreeMap<Unit, ClusterNodeName>,
-}
-
-impl RelayOwnerRoutes {
-    pub(super) fn new(by_unit: BTreeMap<Unit, ClusterNodeName>) -> Self {
-        Self { by_unit }
-    }
-
-    pub(super) fn owner_of(&self, unit: Unit) -> Option<&ClusterNodeName> {
-        self.by_unit.get(&unit)
-    }
-
-    pub(super) fn units(&self) -> impl Iterator<Item = Unit> + '_ {
-        self.by_unit.keys().copied()
-    }
-
-    /// The owner table of a relay that is not divided into partitions, owned on `owner`.
-    #[cfg(test)]
-    pub(super) fn single(owner: ClusterNodeName) -> Self {
-        Self {
-            by_unit: BTreeMap::from([(Unit::SINGLE, owner)]),
-        }
-    }
-
-    /// Whether a committed schedule places the relay's owners at all. Every unit of a relay is
-    /// placed by the same schedule, so either every unit has an owner here or none has.
-    pub(super) fn is_placed(&self) -> bool {
-        !self.by_unit.is_empty()
-    }
-
-    /// The units whose owner differs between this table and `other`.
-    fn changed_units(&self, other: &Self) -> Vec<Unit> {
-        let mut units = self.by_unit.keys().copied().collect::<BTreeSet<_>>();
-        units.extend(other.by_unit.keys().copied());
-        units
-            .into_iter()
-            .filter(|unit| self.by_unit.get(unit) != other.by_unit.get(unit))
-            .collect()
     }
 }
 
