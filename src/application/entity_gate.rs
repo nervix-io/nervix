@@ -1249,81 +1249,90 @@ impl SessionServiceImpl {
             sleep_until(deadline)
         );
         tokio::pin!(ceiling);
-        let required_owner_lost =
-            self.wait_for_drain_participant_loss(domain, purpose, required_live_nodes);
-        tokio::pin!(required_owner_lost);
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            #[cfg(feature = "testing")]
-            let test_observation = {
-                let armed = self
-                    .inner
-                    .runtime
-                    .fault_injection()
-                    .entity_drain_timeout_armed()
-                    .notified();
-                let progress = observed.notified();
-                if !force_timeout {
-                    force_timeout = self
-                        .forced_entity_drain_timeout(domain, purpose, relays, targets)
-                        .await;
-                }
-                if force_timeout && pending.values().all(|status| status.borrow().is_some()) {
-                    return entity_drain_timeout(domain, purpose, gate.nodes.first(), &pending);
-                }
-                async move {
-                    nervix_primitives::select! {
-                        () = armed => {}
-                        () = progress => {}
+        // The watch of the required former owners reads membership through this node's gossip
+        // state, as the read after the last answer below does. A released gossip state goes to the
+        // first task waiting for it, so the watch lives in this block only: it is dropped before
+        // that read, together with any wait for the state it was in, and the state can never be
+        // granted to a wait that nothing polls any more, which would keep that read, and every
+        // other reader of this node's gossip, waiting for good.
+        {
+            let required_owner_lost =
+                self.wait_for_drain_participant_loss(domain, purpose, required_live_nodes);
+            tokio::pin!(required_owner_lost);
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                #[cfg(feature = "testing")]
+                let test_observation = {
+                    let armed = self
+                        .inner
+                        .runtime
+                        .fault_injection()
+                        .entity_drain_timeout_armed()
+                        .notified();
+                    let progress = observed.notified();
+                    if !force_timeout {
+                        force_timeout = self
+                            .forced_entity_drain_timeout(domain, purpose, relays, targets)
+                            .await;
                     }
-                }
-            };
-            #[cfg(not(feature = "testing"))]
-            let test_observation = std::future::pending::<()>();
-            if pending.is_empty() {
-                if let Some(node) = self
-                    .unavailable_drain_participant(required_live_nodes)
-                    .await
-                {
-                    return Err(former_owner_unavailable(domain, purpose, node, None));
-                }
-                return Ok(());
-            }
-            nervix_primitives::select! {
-                biased;
-                () = &mut ceiling => {
-                    return entity_drain_timeout(domain, purpose, None, &pending);
-                }
-                error = &mut required_owner_lost => {
-                    return Err(error);
-                }
-                () = test_observation => {}
-                Some((node, answer)) = questions.next(), if !questions.is_empty() => {
-                    match answer {
-                        Ok(_) => {
-                            pending.remove(node);
+                    if force_timeout && pending.values().all(|status| status.borrow().is_some()) {
+                        return entity_drain_timeout(domain, purpose, gate.nodes.first(), &pending);
+                    }
+                    async move {
+                        nervix_primitives::select! {
+                            () = armed => {}
+                            () = progress => {}
                         }
-                        Err(error) if required_live_nodes.contains(node) => {
-                            return Err(former_owner_unavailable(domain, purpose, node, Some(error)));
-                        }
-                        Err(error) if Self::drain_status_target_left(&error) => {
-                            pending.remove(node);
-                        }
-                        Err(error) => {
-                            warn!(
-                                domain = domain.as_str(),
-                                %node, error = %format_args!("{error:#}"),
-                                "the entity drain ended without an answer"
-                            );
-                            questions.push(Box::pin(async move {
-                                self.inner.interconnect.target_left(node).await;
-                                (node, Ok(()))
-                            }));
+                    }
+                };
+                #[cfg(not(feature = "testing"))]
+                let test_observation = std::future::pending::<()>();
+                if pending.is_empty() {
+                    break;
+                }
+                nervix_primitives::select! {
+                    biased;
+                    () = &mut ceiling => {
+                        return entity_drain_timeout(domain, purpose, None, &pending);
+                    }
+                    error = &mut required_owner_lost => {
+                        return Err(error);
+                    }
+                    () = test_observation => {}
+                    Some((node, answer)) = questions.next(), if !questions.is_empty() => {
+                        match answer {
+                            Ok(_) => {
+                                pending.remove(node);
+                            }
+                            Err(error) if required_live_nodes.contains(node) => {
+                                return Err(former_owner_unavailable(domain, purpose, node, Some(error)));
+                            }
+                            Err(error) if Self::drain_status_target_left(&error) => {
+                                pending.remove(node);
+                            }
+                            Err(error) => {
+                                warn!(
+                                    domain = domain.as_str(),
+                                    %node, error = %format_args!("{error:#}"),
+                                    "the entity drain ended without an answer"
+                                );
+                                questions.push(Box::pin(async move {
+                                    self.inner.interconnect.target_left(node).await;
+                                    (node, Ok(()))
+                                }));
+                            }
                         }
                     }
                 }
             }
         }
+        if let Some(node) = self
+            .unavailable_drain_participant(required_live_nodes)
+            .await
+        {
+            return Err(former_owner_unavailable(domain, purpose, node, None));
+        }
+        Ok(())
     }
 
     async fn unavailable_drain_participant<'a>(
@@ -1956,6 +1965,87 @@ mod tests {
 
         // The departed peer's hold ended with it; the coordinator releases its own.
         gate.nodes.remove(&departed_peer);
+        service
+            .release_cluster_entity_gates_and_wait_recording(gate, None)
+            .await
+            .assured("the coordinator releases the gate it holds on itself");
+
+        drop(service);
+        drop(registry);
+        std::fs::remove_dir_all(path).assured("the test database is removed after the test");
+    }
+
+    /// The drain of a gate watches its required former owners through this node's gossip state,
+    /// and reads that state once more when the last participant has answered. Another task can
+    /// hold the state at that moment, as a gossip round or a status read briefly does, while the
+    /// watch already waits for it. The drain ends as soon as the state is free again, and it leaves
+    /// the state free: the state granted to the watch's wait, which the drain no longer polls, must
+    /// not stay taken and keep the drain's own read, and every other reader of this node's gossip,
+    /// waiting for good.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_drain_whose_last_answer_arrives_while_gossip_is_held_ends_once_it_is_free() {
+        use meticulous::ResultExt as _;
+
+        use super::super::test_fixtures::named;
+
+        let TestService {
+            service,
+            registry,
+            path,
+        } = build_test_service(false).await;
+        let domain: DomainName = named("default");
+        let coordinator = service.inner.consensus.local_node_id().clone();
+        let deadline = nervix_primitives::time::Instant::now() + Duration::from_secs(30);
+
+        let only_the_coordinator = BTreeSet::from([coordinator.clone()]);
+        let gate = service
+            .engage_cluster_entity_gates(
+                ClusterEntityGateScope {
+                    domain: &domain,
+                    relays: &[],
+                    targets: &EntityGateTargets::default(),
+                    purpose: EntityGatePurpose::OwnershipHandoff,
+                    participants: EntityGateParticipants::AvailableAmong(&only_the_coordinator),
+                },
+                deadline,
+                None,
+            )
+            .await
+            .assured("the coordinator engages the empty scope on itself");
+
+        // While another task holds the gossip state, the drain starts: its watch of the former
+        // owner waits for the state, the coordinator answers at once that its empty hold drained,
+        // and the drain's last read of membership waits for the state behind the watch.
+        let targets = EntityGateTargets::default();
+        let gossip = service.inner.cluster.hold_gossip_state().await;
+        {
+            let drain = service.wait_for_cluster_entity_drain(
+                &gate,
+                &[],
+                &targets,
+                EntityGatePurpose::OwnershipHandoff,
+                std::slice::from_ref(&coordinator),
+                deadline,
+            );
+            tokio::pin!(drain);
+            assert!(
+                futures_util::poll!(drain.as_mut()).is_pending(),
+                "the drain reads membership through the gossip state another task holds"
+            );
+            drop(gossip);
+
+            nervix_primitives::time::timeout(Duration::from_secs(60), drain)
+                .await
+                .assured("the drain ends once the gossip state is free")
+                .assured("the coordinator drained its empty hold and stays available");
+        }
+        nervix_primitives::time::timeout(
+            Duration::from_secs(60),
+            service.inner.cluster.status_lines(),
+        )
+        .await
+        .assured("the drain leaves this node's gossip state free for its other readers");
+
         service
             .release_cluster_entity_gates_and_wait_recording(gate, None)
             .await
