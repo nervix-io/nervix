@@ -2007,6 +2007,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/rabbitmq/src/queue/__fuzz__/queue__ingestor__tests__bolero_an_ingestor_opens_with_exactly_the_max_message_size_its_declaration_accepts/corpus"
+domain_version = 1
+features = []
+id = "rabbitmq-ingestor-max-message-size"
+invariant = "Every max_message_size the RabbitMQ client declaration accepts for a queue ingestor, written as plain decimal digits from one byte to the largest u64 count with up to three leading zeroes, opens the ingestor with exactly that limit, and zero, the one count it refuses, the ingestor refuses too, naming the value."
+manifest = "Cargo.toml"
+max_input_bytes = 16
+package = "nervix-connector-rabbitmq"
+random_iterations = 256
+source = "crates/connectors/rabbitmq/src/queue/ingestor.rs"
+test = "queue::ingestor::tests::bolero_an_ingestor_opens_with_exactly_the_max_message_size_its_declaration_accepts"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connectors/rabbitmq/src/answer/__fuzz__/answer__tests__bolero_broker_closes_keep_their_reply_and_the_outcome_declared_for_it/corpus"
 domain_version = 1
 features = []
