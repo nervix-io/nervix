@@ -27,7 +27,7 @@ Feature: Process shutdown and its timeout
       """
     And the last command output contains
       """
-      shutdown-timeout=60s
+      shutdown-timeout=1m
       """
 
   Scenario: A node's fatal shutdown deadline option wins over its environment
