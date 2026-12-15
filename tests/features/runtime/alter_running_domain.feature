@@ -170,11 +170,10 @@ Feature: Altering schemas on a running domain
       | 1            |
       | 3            |
 
-  # The drain poll interval is far longer than the bound, so only a node that answers as soon as its
-  # work in flight is gone lets the alteration continue within it. The bound stays when the poll
-  # interval is gone.
+  # Only a node that answers as soon as its work in flight is gone lets the alteration continue
+  # within the bound: no timer paces the answer.
   @alter_running_domain @alter_drain_answer
-  Scenario Outline: ALTER continues as soon as its paused domain drains, not at the next drain poll
+  Scenario Outline: ALTER continues as soon as its paused domain drains
     Given schema change drain timeout is configured as "3m"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started

@@ -125,8 +125,7 @@ Feature: Configuration backup into a public archive
       | 3            |
 
   # Each node answers each step of the cut's drain as soon as it reaches it: quiet, its confirming
-  # flush finished, still quiet. The drain poll interval is far longer than the bound, and the bound
-  # stays when the poll interval is gone.
+  # flush finished, still quiet. No timer paces the answers within the bound.
   @backup_drain_answer
   Scenario Outline: A quiesced cut of an idle domain is taken as soon as every node confirms it is quiet
     Given a <cluster_size> node nervix cluster is started
