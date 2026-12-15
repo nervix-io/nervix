@@ -186,7 +186,9 @@ beneath the client used before it declared them:
   hold unread, in thousandths of `connection_window_bytes`. HTTP/2 flow control counts the bytes
   DATA frames carry, not the frames, so every nonempty frame shorter than 256 bytes counts its
   shortfall from 256 until the client reads it, larger frames give budget back, and a node that
-  exceeds the budget is disconnected with `ENHANCE_YOUR_CALM`. As a share of the window, it lets
+  exceeds the budget is disconnected with `ENHANCE_YOUR_CALM`. A frame the client discards rather
+  than holds, for a call its caller cancelled or whose answer the caller stopped reading, costs the
+  budget nothing, however many arrive. As a share of the window, it lets
   the node fill any window with frames of the same average size, 256 / (1 + permille / 1000) bytes,
   about 171 bytes at the default: half the window, 2.5 MiB at the default window.
 - `max_empty_data_frames` (100): how many empty DATA frames that end no call the node may send over
