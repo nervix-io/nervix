@@ -2906,7 +2906,12 @@ of silence, while mixed intervals remain independent in both directions. Stream-
 the owner-answer and serving-writer capacities are node capabilities. One captured open deadline
 covers both transport setup and the first answer; silence expiry follows the peer's announced
 cadence independently of the local send timer. A lost stream detaches the owner's consumer, revokes
-its attempts and allows the retained batches to be reassigned. Output and ACK state stay volatile,
+its attempts and allows the retained batches to be reassigned. When the owner ends the consumer
+itself, at the first attempt the client leaves unanswered past `ACK TIMEOUT` or when the emitter
+endpoint ends, it sends `Ended` and ends the stream at once, whether or not a `Fetch` is
+outstanding. However the stream ends, the serving node drops the delivery its client has not read
+and answers the client's next read with the end, never with a delivery the owner took back. Output
+and ACK state stay volatile,
 so an owner loss can require upstream replay. [Client Session
 Protocol](./client-session-protocol.md#emitter-consumers) owns what clients observe.
 
@@ -2917,7 +2922,8 @@ damaged bytes fail with the typed decode failure or decode to a frame the codec 
 check each frame alone. Putting a delivery's chunks back together stays with the serving node's
 relay, and no property splits a delivery at arbitrary bytes; Shuttle checks hold that relay to
 asking for the next delivery only once its client took the last one, whether the client keeps
-reading, stops reading or the stream ends first. `client-emitter-deliveries` holds the Arrow IPC
+reading, stops reading or the stream ends first, and to withdrawing what waits for the client once
+the stream ends. `client-emitter-deliveries` holds the Arrow IPC
 stream those chunks carry, from the emitter that writes it to the client library that decodes it.
 
 ## Domain Clock Progress
