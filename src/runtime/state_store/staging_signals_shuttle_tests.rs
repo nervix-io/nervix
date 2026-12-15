@@ -25,7 +25,7 @@ fn shuttle_a_release_between_the_take_and_the_wait_ends_the_wait() {
             let signals = Arc::new(RestoreStagingSignals::default());
             let mut changes = signals.subscribe();
             let releasing = Arc::clone(&signals);
-            let releaser = shuttle::future::spawn(async move {
+            let releaser = nervix_primitives::task::spawn(async move {
                 releasing.copy_released(vec![1]);
                 releasing.copy_released(vec![2]);
             });
@@ -65,7 +65,7 @@ fn shuttle_an_owed_sweep_is_taken_once_whichever_round_sees_it() {
             let signals = Arc::new(RestoreStagingSignals::default());
             let mut changes = signals.subscribe();
             let publishing = Arc::clone(&signals);
-            let publisher = shuttle::future::spawn(async move { publishing.sweep_owed() });
+            let publisher = nervix_primitives::task::spawn(async move { publishing.sweep_owed() });
             let mut sweeps = 0_usize;
             loop {
                 if signals.take().sweep {

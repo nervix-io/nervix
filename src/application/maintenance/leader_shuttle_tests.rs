@@ -33,7 +33,7 @@ fn shuttle_a_transaction_committed_between_the_read_and_the_wait_re_arms_the_due
             let mut inputs = PassInputs::new(vec![subscribed]);
             let committing = {
                 let deadlines = Arc::clone(&deadlines);
-                shuttle::future::spawn(async move {
+                nervix_primitives::task::spawn(async move {
                     // A transaction opens with an earlier deadline, then its change is announced.
                     deadlines.lock().insert(10);
                     published.send_modify(|revision| *revision = revision.wrapping_add(1));
@@ -63,7 +63,7 @@ fn shuttle_a_burst_of_commits_during_a_pass_costs_one_more_pass() {
             inputs.mark_seen();
             // The pass runs while a burst of commits lands: it reads, in steps the burst can land
             // between, and ends only once the whole burst landed.
-            let burst = shuttle::future::spawn(async move {
+            let burst = nervix_primitives::task::spawn(async move {
                 for _ in 0..3 {
                     published.send_modify(|revision| *revision = revision.wrapping_add(1));
                     nervix_primitives::task::yield_now().await;
