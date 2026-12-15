@@ -31,6 +31,7 @@ use nervix_primitives::{
     sync::{
         Arc, StdArc,
         atomic::{AtomicU64, Ordering},
+        watch,
     },
 };
 
@@ -165,6 +166,9 @@ pub(super) struct ReplicatedMaterializedRelayState {
     installed_fence: AtomicU64,
     current_lsm: LsmSequence,
     last_persisted_lsm: AtomicU64,
+    /// Announces each raise of the persisted revision to the claims of rows this unit took from
+    /// other units, whose holders forget a row once its revision is persisted here.
+    persisted: watch::Sender<u64>,
     /// The most recent generation sealed here, retained so that a requester already holding this
     /// revision, or a second requester arriving for it, is answered without scanning or encoding
     /// the state again. Exactly one generation is retained, so no build pins unbounded history;
@@ -356,6 +360,7 @@ impl ReplicatedMaterializedRelayState {
             installed_fence: AtomicU64::new(0),
             current_lsm: LsmSequence::restored(0),
             last_persisted_lsm: AtomicU64::new(0),
+            persisted: watch::Sender::new(0),
             sealed: nervix_primitives::sync::blocking::Mutex::new(None),
             build: nervix_primitives::sync::Mutex::new(()),
             replication: CheckpointReplication::new(),
@@ -487,6 +492,12 @@ impl MaterializedRelayStateRead {
     /// The newest revision of this state persisted on this node.
     pub(super) fn persisted_lsm(&self) -> u64 {
         self.state.last_persisted_lsm.load(Ordering::SeqCst)
+    }
+
+    /// The announcements of every raise of the revision persisted on this node. A waiter
+    /// subscribes before it reads [`Self::persisted_lsm`].
+    pub(super) fn persisted_revisions(&self) -> watch::Receiver<u64> {
+        self.state.persisted.subscribe()
     }
 
     pub(super) fn primary_node(&self) -> Option<ClusterNodeName> {
@@ -1093,10 +1104,14 @@ impl MaterializedRelayStatePersistence {
     }
 
     pub(super) fn record_persisted(&self, lsm: u64) {
-        self.read
+        let previous = self
+            .read
             .state
             .last_persisted_lsm
             .fetch_max(lsm, Ordering::SeqCst);
+        if lsm > previous {
+            self.read.state.persisted.send_replace(lsm);
+        }
     }
 }
 

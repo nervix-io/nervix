@@ -107,7 +107,8 @@ pub(in crate::runtime) use preparation::{
 };
 pub(in crate::runtime) use published_branch_state::PublishedBranchState;
 use replica_branch_checkpoints::{BranchStep, Held, ReplicaBranchCheckpoints, StepOutcome};
-use replica_catch_up::RemoteStateOwner;
+use replica_catch_up::{CatchUpRound, RemoteStateOwner};
+pub(in crate::runtime) use replica_readiness::ReplicaReadinessLedger;
 use routing::ReplicatedState;
 pub(crate) use routing::StateReplicationRequest;
 pub(in crate::runtime) use tasks::{CheckpointWriter, StateSnapshotTasks};
@@ -690,34 +691,32 @@ impl Runtime {
         }));
     }
 
-    /// Wait for what should make a replica task synchronize again: the owner announcing a newer
-    /// checkpoint through `replication`, or the poll interval passing. Returns `false` once the
-    /// task should stop.
+    /// Wait for what should make a replica task synchronize again: its first synchronization, or
+    /// the owner offering a newer checkpoint through `replication`. Returns `false` once the task
+    /// should stop.
+    ///
+    /// Nothing else wakes the task. The owner offers each newer checkpoint until it is delivered,
+    /// and a replica that cannot take an offer tells the owner so and says when it can again, which
+    /// has the owner offer its newest checkpoint then.
     async fn wait_for_state_replica_sync_trigger(
         &self,
         shutdown_rx: &mut watch::Receiver<bool>,
         replication: &CheckpointReplication,
-        poll_interval: Duration,
         initial_sync_pending: bool,
     ) -> bool {
-        if initial_sync_pending && !self.inner.fault_injection.state_replica_polling_is_paused() {
+        if initial_sync_pending
+            && !self
+                .inner
+                .fault_injection
+                .state_replicas_skip_first_synchronization()
+        {
             return true;
         }
-        if self.inner.fault_injection.state_replica_polling_is_paused() {
-            nervix_primitives::select! {
-                changed = shutdown_rx.changed() => {
-                    changed.is_ok() && !*shutdown_rx.borrow()
-                }
-                _ = replication.next_announcement() => true,
+        nervix_primitives::select! {
+            changed = shutdown_rx.changed() => {
+                changed.is_ok() && !*shutdown_rx.borrow()
             }
-        } else {
-            nervix_primitives::select! {
-                changed = shutdown_rx.changed() => {
-                    changed.is_ok() && !*shutdown_rx.borrow()
-                }
-                _ = replication.next_announcement() => true,
-                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Replica sync trigger (hybrid). https://app.clickup.com/t/86bd9gucu", sleep(poll_interval)) => true,
-            }
+            _ = replication.next_announcement() => true,
         }
     }
 
@@ -2223,6 +2222,30 @@ impl Runtime {
         .map(Some)
     }
 
+    /// Send `attempt`, this replica's request to `owner`, until the owner
+    /// answers it. A request that fails on the way is sent again at once when a new connection to
+    /// the owner exists, with no timer while none does, and after the interconnect's shared back-off
+    /// while the connection that carried the failure stays. The owner leaving or its run ending,
+    /// and a failure no later send avoids, such as a damaged transfer, end the retries.
+    pub(super) async fn until_owner_answers<M, T, C, F, Fut>(
+        &self,
+        owner: &ClusterNodeName,
+        mut attempt: F,
+    ) -> error_stack::Result<T, C>
+    where
+        M: nervix_interconnect::InterconnectRequest,
+        C: error_stack::Context,
+        F: FnMut() -> Fut,
+        Fut: Future<Output = error_stack::Result<T, C>>,
+    {
+        // Without a dispatcher the attempt fails at once with its own failure, and nothing can
+        // send it again.
+        let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
+            return attempt().await;
+        };
+        dispatcher.retry::<M>(owner).until_answered(attempt).await
+    }
+
     /// [`Self::request_state_sync_with_deadline`] for a node that decodes the checkpoint at once,
     /// receiving it into one buffer charged to its exact length.
     pub(super) async fn request_state_snapshot_with_deadline(
@@ -2865,11 +2888,13 @@ impl Runtime {
 
 #[cfg(feature = "benchmarks")]
 pub mod benchmark;
+mod branch_offers;
 mod checkpoint_announcement;
 mod checkpoint_listing;
 mod lifecycle;
 mod replica_branch_checkpoints;
 mod replica_catch_up;
+mod replica_readiness;
 pub(in crate::runtime) mod routing;
 mod schedule_installation;
 mod tasks;

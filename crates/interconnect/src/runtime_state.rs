@@ -17,8 +17,8 @@
 )]
 
 use nervix_models::{
-    DomainName, InferencerModelFingerprint, ModelKind, ModelName, SchemaFingerprint, Unit,
-    WasmStateGeneration,
+    ClusterNodeIncarnation, DomainName, InferencerModelFingerprint, ModelKind, ModelName,
+    SchemaFingerprint, Unit, WasmStateGeneration,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 use strum::{FromRepr, IntoStaticStr};
@@ -261,10 +261,70 @@ pub struct StateReplicationAck {
     pub lsm: u64,
 }
 
+/// The owner's offer of a newer checkpoint of a placement to a replica that does not hold it yet.
+/// A replica that can take it pulls the checkpoint and acknowledges it; one that cannot answers
+/// with [`StateReplicaReadiness`].
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct StateCheckpointAvailable {
     pub placement: StatePlacementEnvelope,
-    pub lsm: u64,
+    pub checkpoint: OfferedCheckpoint,
+}
+
+/// What an offer says of the checkpoint it offers.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum OfferedCheckpoint {
+    /// The revision of the checkpoint, which the replica describes before it fetches it.
+    Revision(u64),
+    /// The stored checkpoint whole: its revision, length and digest, which the replica fetches
+    /// without describing it first.
+    Described(StateSnapshotEnvelope),
+}
+
+impl OfferedCheckpoint {
+    /// The revision of the checkpoint offered.
+    pub fn lsm(&self) -> u64 {
+        match self {
+            Self::Revision(lsm) => *lsm,
+            Self::Described(snapshot) => snapshot.lsm,
+        }
+    }
+}
+
+/// The owner's offer of what changed among the branches of a branch-keyed entity: the newest
+/// revision of the entity's branch lifecycle and how far the owner's catalog of the entity's branch
+/// checkpoints reached. A replica that already holds that lifecycle, or already read the catalog that
+/// far, asks for neither.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+pub struct BranchCheckpointsChanged {
+    /// The placement of the entity's branch lifecycle.
+    pub lifecycle: StatePlacementEnvelope,
+    /// The newest lifecycle revision the owner holds, or nothing before it holds one.
+    pub lifecycle_lsm: Option<u64>,
+    /// How far the owner's catalog reached.
+    pub catalog: BranchCheckpointCursor,
+}
+
+/// A replica's switch between taking a placement's offers and not, sent to the placement's owner.
+/// A replica that cannot take an offer says so, and says when it can again.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+pub struct StateReplicaReadiness {
+    /// The placement whose offers the replica takes or not: for the branch states of a
+    /// branch-keyed entity, the placement of the entity's branch lifecycle.
+    pub placement: StatePlacementEnvelope,
+    pub readiness: ReplicaReadiness,
+    /// The run of the replica's node that made the switch.
+    pub incarnation: ClusterNodeIncarnation,
+    /// The number the run gave the switch; a run numbers its switches in the order it makes them.
+    pub counter: u64,
+}
+
+/// Whether a replica takes a placement's offers.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ReplicaReadiness {
+    /// The replica takes offers again: the owner offers it its newest checkpoint.
+    Ready,
+    /// The replica cannot take offers: the owner offers it nothing until it is ready again.
+    NotReady,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]

@@ -541,8 +541,12 @@ impl Runtime {
                 moves,
             };
             let mut next_expiration_scan = Instant::now() + expiration_scan_interval;
+            // A claimed row's holder forgets it once its revision is persisted here, which this
+            // announcement of each raise of the persisted revision wakes the task for.
+            let mut persisted = run.state.read().persisted_revisions();
             'state_task: loop {
                 nervix_primitives::task::consume_budget().await;
+                persisted.borrow_and_update();
                 let freeze = freeze_watch.observe();
                 let frozen = freeze.is_frozen();
                 if !frozen
@@ -560,7 +564,7 @@ impl Runtime {
                         .next_wake()
                         .is_some_and(|wake_at| Instant::now() >= wake_at)
                 {
-                    moves.wake(&run.runtime, run.state.read());
+                    moves.wake(&run.runtime);
                     continue;
                 }
                 // A frozen unit scans for nothing to expire. Its freeze's change wakes it to look
@@ -608,9 +612,19 @@ impl Runtime {
                     Some(moves) => moves.is_full(),
                     None => false,
                 };
+                let awaits_persistence = match run.moves.as_ref() {
+                    Some(moves) => moves.awaits_persistence(),
+                    None => false,
+                };
                 let next = nervix_primitives::select! {
                     biased;
                     () = freeze.changed(), if frozen => None,
+                    _ = persisted.changed(), if awaits_persistence => {
+                        if let Some(moves) = run.moves.as_mut() {
+                            moves.persisted(&run.runtime, run.state.read());
+                        }
+                        None
+                    }
                     next = interaction.next_with_input(wake, !parked_full) => Some(next),
                 };
                 let Some(next) = next else {

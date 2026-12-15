@@ -6,7 +6,13 @@
 use error_stack::ResultExt as _;
 use nervix_checkpoint_replication::CheckpointReplication;
 use nervix_models::{ClusterNodeName, Unit};
-use nervix_primitives::sync::atomic::{AtomicU64, Ordering};
+use nervix_primitives::{
+    publication::ArcSwapOption,
+    sync::{
+        Notify, StdArc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use super::{
@@ -290,6 +296,15 @@ pub(super) struct ReplicatedBranchAggregatedState {
     /// What each replica reported holding and the offer of the newest snapshot to them while this
     /// node aggregates the metrics, and the owner's announcements while it replicates them.
     replication: CheckpointReplication,
+    /// Whether the totals changed since the owner last offered them to its replicas. Every task
+    /// recording metrics may set it; the checkpoint writer clears it as it offers.
+    changed_since_offer: AtomicBool,
+    /// Wakes the checkpoint writer when the totals change after it offered them. One that arrives
+    /// while the writer is busy is kept as its permit.
+    changed: Notify,
+    /// The newest checkpoint the owner offered described whole, kept for the replica task until
+    /// it takes it. Replaced whole, so an offer and the task's take never wait for each other.
+    offered: ArcSwapOption<nervix_interconnect::StateSnapshotEnvelope>,
 }
 
 impl ReplicatedBranchAggregatedState {
@@ -335,6 +350,9 @@ impl ReplicatedBranchAggregatedState {
                 units,
             }),
             replication: CheckpointReplication::new(),
+            changed_since_offer: AtomicBool::new(false),
+            changed: Notify::new(),
+            offered: ArcSwapOption::empty(),
         })
     }
 
@@ -397,7 +415,55 @@ impl ReplicatedBranchAggregatedState {
     }
 
     pub(super) fn mark_metrics_updated(&self) -> u64 {
-        self.current_lsm.advance()
+        let lsm = self.current_lsm.advance();
+        // A change while the totals are marked changed already costs one load. Of the tasks that
+        // find them unmarked, the one whose swap marks them wakes the writer.
+        if !self.changed_since_offer.load(Ordering::Relaxed)
+            && !self.changed_since_offer.swap(true, Ordering::AcqRel)
+        {
+            self.changed.notify_one();
+        }
+        lsm
+    }
+
+    /// Wakes the checkpoint writer when the totals change after it offered them. A waiter
+    /// registers for the next signal before it reads the mark, so a change in between is not
+    /// missed.
+    pub(super) fn changed(&self) -> &Notify {
+        &self.changed
+    }
+
+    /// Whether the totals changed since the owner last offered them.
+    pub(super) fn changed_since_offer(&self) -> bool {
+        self.changed_since_offer.load(Ordering::Acquire)
+    }
+
+    /// Record that the owner offers the totals as they stand now: a change after this marks them
+    /// changed again.
+    pub(super) fn offering(&self) {
+        self.changed_since_offer.store(false, Ordering::Release);
+    }
+
+    /// Keep `offered`, the newest checkpoint the owner described whole, for the replica task.
+    pub(super) fn hold_offered_checkpoint(
+        &self,
+        offered: nervix_interconnect::StateSnapshotEnvelope,
+    ) {
+        let offered = StdArc::new(offered);
+        self.offered.rcu(|held| match held {
+            Some(earlier) if earlier.lsm >= offered.lsm => Some(StdArc::clone(earlier)),
+            Some(_) | None => Some(StdArc::clone(&offered)),
+        });
+    }
+
+    /// Take the checkpoint the owner described whole that the replica task has not taken yet.
+    pub(super) fn take_offered_checkpoint(
+        &self,
+    ) -> Option<nervix_interconnect::StateSnapshotEnvelope> {
+        let taken = self
+            .offered
+            .rcu(|_| Option::<StdArc<nervix_interconnect::StateSnapshotEnvelope>>::None)?;
+        Some(StdArc::unwrap_or_clone(taken))
     }
 
     #[cfg_attr(

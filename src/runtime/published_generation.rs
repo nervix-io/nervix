@@ -15,7 +15,7 @@
 use nervix_primitives::{
     publication::ArcSwap,
     sync::{
-        StdArc,
+        Notify, StdArc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -47,6 +47,10 @@ pub(super) struct PublishedGenerations<T> {
     last_persisted_lsm: AtomicU64,
     /// Whether the owning task changed its live state after its last publication.
     live_dirty: AtomicBool,
+    /// Signals the task that keeps the state current for replicas and on disk: once when the live
+    /// state turns dirty after a publication, and at every publication. One that arrives while that
+    /// task is busy is kept as its permit.
+    changed: Notify,
 }
 
 impl<T> PublishedGenerations<T> {
@@ -70,12 +74,34 @@ impl<T> PublishedGenerations<T> {
             revisions: LsmSequence::restored(revision),
             last_persisted_lsm: AtomicU64::new(revision),
             live_dirty: AtomicBool::new(false),
+            changed: Notify::new(),
         }
     }
 
-    /// Record that the owning task changed its live state after its last publication.
+    /// Record that the owning task changed its live state after its last publication, and wake the
+    /// task that keeps the state current when this is the first change since then.
+    ///
+    /// Only the owning task marks its live state dirty and clears the mark as it publishes, so the
+    /// mark it reads is the one it wrote last, and a change while the state is dirty already costs
+    /// one load. The wake's own synchronization orders the mark before the woken task's read.
     pub(super) fn mark_live_dirty(&self) {
+        if self.live_dirty.load(Ordering::Relaxed) {
+            return;
+        }
         self.live_dirty.store(true, Ordering::SeqCst);
+        self.changed.notify_one();
+    }
+
+    /// Signals the first change of the live state after each publication, and every publication.
+    /// A waiter registers for the next signal before it reads the state, so a change in between
+    /// is not missed.
+    pub(super) fn changed(&self) -> &Notify {
+        &self.changed
+    }
+
+    /// Whether the generation published last is newer than the one persisted last.
+    pub(super) fn holds_unsaved_publication(&self) -> bool {
+        self.published.load().revision > self.last_persisted_lsm()
     }
 
     /// Whether the owning task changed its live state after its last publication.
@@ -107,6 +133,7 @@ impl<T> PublishedGenerations<T> {
             owner_bytes,
         }));
         self.live_dirty.store(false, Ordering::SeqCst);
+        self.changed.notify_one();
         revision
     }
 
@@ -153,3 +180,7 @@ impl<T> PublishedGenerations<T> {
         self.last_persisted_lsm.fetch_max(lsm, Ordering::SeqCst);
     }
 }
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "published_generation_shuttle_tests.rs"]
+mod shuttle_tests;

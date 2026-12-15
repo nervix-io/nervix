@@ -5,7 +5,7 @@
   "functions_over_complexity_30": 107,
   "non_aws_lc_crypto": 60,
   "testing_feature_struct_fields": 0,
-  "timer_expectations": 100,
+  "timer_expectations": 92,
   "branch_inversion_sites": [
     "nervix_interconnect::runtime_state::BranchCheckpointPage::removed",
     "nervix_interconnect::state_inspection::MaterializedPartitionFilter::excluded",
@@ -250,15 +250,7 @@
     "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::dispatch_relay_payload | async::sleep_until | Resend after a capacity refusal or a failed send. https://app.clickup.com/t/86bd8220c",
     "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::dispatch_until_delivered | async::sleep_until | Resend an envelope after a transport failure. https://app.clickup.com/t/86bd7cnbk",
     "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::resolve_failed_relay_admission | async::sleep_until | Re-ask the status of a cancelled relay delivery. https://app.clickup.com/t/86bd8220c",
-    "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::wait_for_remote_stream_target | async::sleep_until | Held delivery waits for its relay to be instantiated. https://app.clickup.com/t/86bd8220c",
-    "src/runtime/state_replication.rs | nervix_server::runtime::state_replication::{impl}::wait_for_state_replica_sync_trigger | async::sleep | Replica sync trigger (hybrid). https://app.clickup.com/t/86bd9gucu",
-    "src/runtime/state_replication/checkpoint_announcement.rs | nervix_server::runtime::state_replication::checkpoint_announcement::{impl}::offer_to_lagging_replicas | async::sleep | Re-offer a checkpoint to lagging replicas. https://app.clickup.com/t/86bd9gucu",
-    "src/runtime/state_replication/tasks.rs | nervix_server::runtime::state_replication::tasks::{impl}::spawn_branch_aggregated_snapshot_task | async::sleep | The branch aggregation checkpoint writer rechecks whether it is time to save or the interval changed. https://app.clickup.com/t/86bd9gucu",
-    "src/runtime/state_replication/tasks.rs | nervix_server::runtime::state_replication::tasks::{impl}::spawn_kafka_offset_snapshot_task | async::sleep | The Kafka offset checkpoint writer rechecks whether it is time to save or the interval changed. https://app.clickup.com/t/86bd9gucu",
-    "src/runtime/state_replication/tasks.rs | nervix_server::runtime::state_replication::tasks::{impl}::spawn_materialized_stream_snapshot_task | async::sleep | The materialized relay checkpoint writer rechecks whether it is time to save or the interval changed. https://app.clickup.com/t/86bd9gucu",
-    "src/runtime/state_replication/tasks.rs | nervix_server::runtime::state_replication::tasks::{impl}::spawn_published_branch_state_snapshot_task | async::sleep | The branch snapshot writer rechecks whether a checkpoint or publication is due. https://app.clickup.com/t/86bd9gucu",
-    "src/runtime/state_replication/wasm_processor_state.rs | nervix_server::runtime::state_replication::wasm_processor_state::{impl}::confirm_branch_lru_checkpoint | async::sleep | Wait for replicas to hold a branch lifecycle (hybrid). https://app.clickup.com/t/86bd9gucu",
-    "src/runtime/state_replication/wasm_processor_state.rs | nervix_server::runtime::state_replication::wasm_processor_state::{impl}::confirm_wasm_checkpoint | async::sleep | Wait for replicas to hold a WASM checkpoint (hybrid). https://app.clickup.com/t/86bd9gucu"
+    "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::wait_for_remote_stream_target | async::sleep_until | Held delivery waits for its relay to be instantiated. https://app.clickup.com/t/86bd8220c"
   ],
   "branch_inversion_renames": {
     "nervix_models::quiesce::impact::ConcreteBranchCoverage::Selected::keys": "nervix_models::quiesce::impact::BranchCoverage::Selected::keys",

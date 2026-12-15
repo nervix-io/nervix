@@ -54,7 +54,9 @@ use nervix_approx_into::{ApproxInto as _, CheckedApproxInto as _};
 use nervix_branches::{
     BranchPresence, BranchRegistry, BranchSnapshotEntry, GetOrCreateBranch, OwnedBranches,
 };
-use nervix_checkpoint_replication::{Announcer, AnnouncerStep, CheckpointReplication};
+use nervix_checkpoint_replication::{
+    Announcer, AnnouncerStep, CheckpointReplication, ReadinessSwitch,
+};
 use nervix_dns::DnsResolver;
 use nervix_execution::{ChargedBytes, Executor};
 use nervix_interconnect::{

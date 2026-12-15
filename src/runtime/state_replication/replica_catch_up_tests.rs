@@ -247,8 +247,18 @@ impl CaughtUpReplica {
         }
     }
 
-    /// One round of the replica task, returning the requests it sent the owner in order.
+    /// One round of the replica task that learns everything the owner holds, as the task's first
+    /// round does, returning the requests it sent the owner in order.
     async fn round(&mut self) -> Vec<OwnerRequest> {
+        self.round_started_by(CatchUpRound::First).await
+    }
+
+    /// One round the owner's offer starts, returning the requests it sent the owner in order.
+    async fn offered_round(&mut self) -> Vec<OwnerRequest> {
+        self.round_started_by(CatchUpRound::Offered).await
+    }
+
+    async fn round_started_by(&mut self, round: CatchUpRound) -> Vec<OwnerRequest> {
         self.replica
             .catch_up_replica_branches(
                 &self.owner,
@@ -256,9 +266,24 @@ impl CaughtUpReplica {
                 &self.lifecycle,
                 &mut self.checkpoints,
                 Some(RuntimeStateKind::Deduplicator),
+                round,
             )
             .await;
         std::mem::take(&mut *self.owner.requests.lock())
+    }
+
+    /// Leave with the replica's lifecycle the owner's offer of the entity's changes as the owner
+    /// holds them now: its newest lifecycle and how far its catalog reached.
+    fn offer_owner_changes(&self) {
+        let owner = self
+            .owner
+            .runtime
+            .branch_lifecycle(&self.branch_lru)
+            .expect("the owner keeps the entity's lifecycle");
+        self.lifecycle.announce_branches_changed(
+            owner.latest().map(|held| held.lsm()),
+            owner.catalog().cursor(),
+        );
     }
 
     /// Publish a new generation of the owner's state of branch `index`, without announcing it, and
@@ -314,6 +339,37 @@ async fn a_round_in_which_no_branch_changed_asks_the_owner_twice_however_many_br
             assert_eq!(replica.round().await, replica.quiet_round());
         }
     }
+}
+
+/// A round the owner's offer of the entity's changes alone starts asks the owner for neither the
+/// lifecycle nor the catalog when the replica holds both as far as the offer names, and reads only
+/// the catalog, then fetches only the changed branch, when the offer names a newer catalog.
+#[nervix_primitives::test]
+async fn an_offer_of_the_entitys_changes_asks_only_for_what_the_replica_lacks() {
+    let mut replica = CaughtUpReplica::new(16);
+    replica.round().await;
+    replica.offer_owner_changes();
+    assert_eq!(
+        replica.offered_round().await,
+        Vec::new(),
+        "an offer of nothing new costs the owner no request"
+    );
+
+    let revised = replica.revise(3);
+    assert!(revised > 0, "the branch published a new generation");
+    replica.offer_owner_changes();
+    assert_eq!(
+        replica.offered_round().await,
+        vec![
+            OwnerRequest::Listing,
+            OwnerRequest::Checkpoint {
+                branch: replica.branches[3].clone(),
+                after_lsm: Some(0),
+            },
+        ],
+        "an offer of a newer catalog reads it and fetches the branch that changed, and asks for \
+         no lifecycle the replica holds"
+    );
 }
 
 #[nervix_primitives::test]

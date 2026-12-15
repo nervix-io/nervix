@@ -365,14 +365,14 @@ node is reported durable and every later checkpoint there fails until the node r
 
 ### Replica Confirmation
 
-A replica acts on an announcement only while the placement is current on it and the announcing node
-is the owner its schedule names. The announcement wakes the replica task that keeps the processor's
-branches current, which fetches the checkpoint in its next round. While idle, the task also starts a
-round after the one-second replication poll interval, so a lost announcement is recovered by
-periodic synchronization. Lifecycle, catalog and checkpoint requests each wait for the owner's
-answer, time waiting for transport capacity included, for as long as the owner and its connection
-live; the poll interval never cancels a request in flight. A busy or failing replica can take
-longer than one interval to catch up. The subsequent bulk fetch waits for its chunks the same way,
+A replica takes an offer only while the placement is current on it and the offering node is the
+owner its schedule names; otherwise it answers that it is not ready, and says it is ready again once
+it installs that schedule or starts keeping the processor's branches, which has the owner offer it
+the processor's changes then. The offer wakes the replica task that keeps the processor's branches
+current, which fetches the checkpoint in its next round. Lifecycle, catalog and checkpoint requests
+each wait for the owner's answer, time waiting for transport capacity included, for as long as the
+owner and its connection live, and one that fails on the way is sent again when the connection to
+the owner returns. A busy replica costs latency, never a lost checkpoint. The subsequent bulk fetch waits for its chunks the same way,
 and the owner's whole checkpoint waits for the replica's confirmation for as long as the replica
 lives.
 The replica installs a revision newer than the one it holds, synchronizes its storage, and only then
@@ -382,14 +382,13 @@ round synchronizes the owner's branch lifecycle before it installs a branch chec
 replica refuses a checkpoint only when that lifecycle does not name the branch, as for an evicted
 branch. A node without stable storage acknowledges nothing.
 
-While the checkpoint waits, it wakes on each replica report and rereads the unit assignment
-publication the branch retains. The node's `--runtime-replica-confirmation-recheck` (100
-milliseconds by default) also wakes the wait to check the assignment between reports. The wait
-follows a replacement replica when a new schedule installs. It fails when the
+While the checkpoint waits, it wakes on each replica report and on each change of a state assignment
+this node publishes, and rereads the unit assignment publication the branch retains. The
+wait follows a replacement replica when a new schedule installs. It fails when the
 schedule assigns fewer replicas than the checkpoint was captured for, and when this node no longer
-executes the processor. A live replica that cannot install the checkpoint logs each refused
-installation and tries again in its next round, and the callback's acknowledgements wait for it
-until it confirms or the schedule replaces it.
+executes the processor. A live replica that cannot install the checkpoint logs the refused
+installation, and one whose store failed a write declines the processor's offers from then on; the
+callback's acknowledgements wait for it until it confirms or the schedule replaces it.
 
 ### Acknowledgement Holds
 

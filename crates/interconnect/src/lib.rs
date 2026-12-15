@@ -135,9 +135,10 @@ pub use retry::{LinkState, PeerRetry, RetryEnd};
 pub use runtime_state::{
     BranchCheckpointCursor, BranchCheckpointListing, BranchCheckpointListingRequest,
     BranchCheckpointListingResponse, BranchCheckpointPage, BranchCheckpointRevision,
-    DescribeKafkaOffsets, FetchStateCheckpoint, KafkaOffsetRevision, OwnershipHandoffCheckpoint,
-    RuntimeState, RuntimeStateKind, StateCheckpointAvailable, StateCheckpointRead,
-    StatePlacementEnvelope, StateReplicationAck, StateSchema, StateSnapshotEnvelope,
+    BranchCheckpointsChanged, DescribeKafkaOffsets, FetchStateCheckpoint, KafkaOffsetRevision,
+    OfferedCheckpoint, OwnershipHandoffCheckpoint, ReplicaReadiness, RuntimeState,
+    RuntimeStateKind, StateCheckpointAvailable, StateCheckpointRead, StatePlacementEnvelope,
+    StateReplicaReadiness, StateReplicationAck, StateSchema, StateSnapshotEnvelope,
     StateSyncRequest, StateSyncResponse, SyncKafkaOffsets,
 };
 pub use settings::{
@@ -464,6 +465,8 @@ pub enum ControlEnvelope {
     Terminate,
     StateReplicationAck(StateReplicationAck),
     StateCheckpointAvailable(StateCheckpointAvailable),
+    BranchCheckpointsChanged(BranchCheckpointsChanged),
+    StateReplicaReadiness(StateReplicaReadiness),
     Request(RequestEnvelope),
     Response(ResponseEnvelope),
     RuntimeErrorEvent(RuntimeErrorEvent),
@@ -1517,9 +1520,10 @@ impl ControlEnvelope {
     pub(crate) fn pool_class(&self) -> PoolClass {
         match self {
             Self::RuntimeErrorEvent(_) => PoolClass::Management,
-            Self::StateReplicationAck(_) | Self::StateCheckpointAvailable(_) => {
-                PoolClass::Replication
-            }
+            Self::StateReplicationAck(_)
+            | Self::StateCheckpointAvailable(_)
+            | Self::BranchCheckpointsChanged(_)
+            | Self::StateReplicaReadiness(_) => PoolClass::Replication,
             Self::Request(request) => request.class,
             Self::Response(response) => response.class,
             Self::Terminate => PoolClass::Commands,

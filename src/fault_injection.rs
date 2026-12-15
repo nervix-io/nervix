@@ -512,10 +512,12 @@ struct FaultInjectionState {
     wasm_checkpoint_pauses: DashMap<WasmCheckpointPausePoint, Arc<TestPause>, RandomState>,
     /// Wall time already elapsed when the next newly supplied mapping for a domain starts.
     domain_clock_initial_elapsed: DashMap<DomainName, Duration, RandomState>,
-    state_replica_polling_paused: AtomicBool,
-    /// While set, every node drops every runtime-state checkpoint announcement it receives, as if
-    /// each was lost on the way.
-    state_checkpoint_announcements_lost: AtomicBool,
+    /// While set, every replica task that starts waits for its owner's first offer instead of
+    /// synchronizing at once.
+    state_replicas_skip_first_synchronization: AtomicBool,
+    /// While set, every node answers every runtime-state checkpoint offer it receives that it is
+    /// not ready for it, and tells each owner it declined that it is ready again once cleared.
+    state_replicas_declining: watch::Sender<bool>,
     /// While set, every node's WASM guest-state checkpoint fails to reach its stable storage.
     wasm_checkpoint_storage_failing: AtomicBool,
     /// While set, every coordinated WASM reset fails while building its fresh guest instance.
@@ -773,8 +775,8 @@ impl Default for FaultInjection {
                 clock_authority_proposal_probes: DashMap::default(),
                 wasm_checkpoint_pauses: DashMap::default(),
                 domain_clock_initial_elapsed: DashMap::default(),
-                state_replica_polling_paused: AtomicBool::new(false),
-                state_checkpoint_announcements_lost: AtomicBool::new(false),
+                state_replicas_skip_first_synchronization: AtomicBool::new(false),
+                state_replicas_declining: watch::Sender::new(false),
                 wasm_checkpoint_storage_failing: AtomicBool::new(false),
                 wasm_state_reset_fresh_initialization_failing: AtomicBool::new(false),
                 state_replica_installation_failing: AtomicBool::new(false),
@@ -2114,18 +2116,24 @@ impl FaultInjection {
         }
     }
 
-    pub fn pause_state_replica_polling(&self) {
+    /// Make every replica task that starts wait for its owner's first offer instead of
+    /// synchronizing at once.
+    pub fn skip_state_replica_first_synchronization(&self) {
         self.inner
-            .state_replica_polling_paused
+            .state_replicas_skip_first_synchronization
             .store(true, Ordering::Release);
     }
 
-    /// Make every node drop every runtime-state checkpoint announcement it receives, so replicas
-    /// learn of new checkpoints only through their own catch-up rounds.
-    pub fn lose_state_checkpoint_announcements(&self) {
-        self.inner
-            .state_checkpoint_announcements_lost
-            .store(true, Ordering::Release);
+    /// Make every node answer every runtime-state checkpoint offer it receives that it is not
+    /// ready for it, until [`Self::accept_state_replica_offers`].
+    pub fn decline_state_replica_offers(&self) {
+        self.inner.state_replicas_declining.send_replace(true);
+    }
+
+    /// Let every node take runtime-state checkpoint offers again: each tells every owner it
+    /// declined that it is ready again.
+    pub fn accept_state_replica_offers(&self) {
+        self.inner.state_replicas_declining.send_replace(false);
     }
 
     /// Make every node's WASM guest-state checkpoint fail to reach its stable storage, as a failing
@@ -2802,16 +2810,28 @@ impl FaultInjection {
         configured
     }
 
-    pub(crate) fn state_replica_polling_is_paused(&self) -> bool {
+    pub(crate) fn state_replicas_skip_first_synchronization(&self) -> bool {
         self.inner
-            .state_replica_polling_paused
+            .state_replicas_skip_first_synchronization
             .load(Ordering::Acquire)
     }
 
-    pub(crate) fn state_checkpoint_announcements_are_lost(&self) -> bool {
-        self.inner
-            .state_checkpoint_announcements_lost
-            .load(Ordering::Acquire)
+    pub(crate) fn state_replicas_decline_offers(&self) -> bool {
+        *self.inner.state_replicas_declining.borrow()
+    }
+
+    /// Returns once nodes take runtime-state checkpoint offers again.
+    pub(crate) async fn state_replica_offer_declines_ended(&self) {
+        let mut declining = self.inner.state_replicas_declining.subscribe();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if !*declining.borrow_and_update() {
+                return;
+            }
+            if declining.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     pub(crate) fn wasm_checkpoint_storage_fails(&self) -> bool {

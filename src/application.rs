@@ -2679,6 +2679,23 @@ impl Application {
                                         checkpoint,
                                     );
                             }
+                            Envelope::Control(ControlEnvelope::BranchCheckpointsChanged(
+                                changed,
+                            )) => {
+                                service_for_interconnect
+                                    .inner
+                                    .runtime
+                                    .handle_branch_checkpoints_changed(
+                                        &message.peer_node_id,
+                                        changed,
+                                    );
+                            }
+                            Envelope::Control(ControlEnvelope::StateReplicaReadiness(said)) => {
+                                service_for_interconnect
+                                    .inner
+                                    .runtime
+                                    .handle_state_replica_readiness(&message.peer_node_id, said);
+                            }
                             Envelope::Control(ControlEnvelope::RuntimeErrorEvent(event)) => {
                                 service_for_interconnect
                                     .inner

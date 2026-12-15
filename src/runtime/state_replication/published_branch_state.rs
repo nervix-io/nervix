@@ -37,6 +37,43 @@ impl PublishedBranchState {
         }
     }
 
+    /// Signals the first change of the branch's live state after each publication, and every
+    /// publication.
+    pub(super) fn changed(&self) -> &Notify {
+        match self {
+            Self::Deduplicator(state) => state.generations.changed(),
+            Self::Inferencer(state) => state.generations.changed(),
+            Self::WindowProcessor(state) => state.generations.changed(),
+        }
+    }
+
+    /// Whether the branch task changed its live state after its last publication.
+    pub(super) fn is_live_dirty(&self) -> bool {
+        match self {
+            Self::Deduplicator(state) => state.generations.is_live_dirty(),
+            Self::Inferencer(state) => state.generations.is_live_dirty(),
+            Self::WindowProcessor(state) => state.generations.is_live_dirty(),
+        }
+    }
+
+    /// Whether the branch published a generation it has not saved yet.
+    pub(super) fn holds_unsaved_publication(&self) -> bool {
+        match self {
+            Self::Deduplicator(state) => state.generations.holds_unsaved_publication(),
+            Self::Inferencer(state) => state.generations.holds_unsaved_publication(),
+            Self::WindowProcessor(state) => state.generations.holds_unsaved_publication(),
+        }
+    }
+
+    /// The revision of the generation the branch published last.
+    pub(super) fn published_revision(&self) -> u64 {
+        match self {
+            Self::Deduplicator(state) => state.generations.load().revision,
+            Self::Inferencer(state) => state.generations.load().revision,
+            Self::WindowProcessor(state) => state.generations.load().revision,
+        }
+    }
+
     /// Ask the selected state owner to publish its branch task's changed live state.
     /// Whether the state published last asks to be persisted at the snapshot task's next poll
     /// rather than on its interval: a window's first running copy after a final one.

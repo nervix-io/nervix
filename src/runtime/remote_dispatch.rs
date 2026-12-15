@@ -605,6 +605,25 @@ impl RemoteDispatcher {
         self.interconnect.request(node_id, message).await
     }
 
+    /// Resolves once membership lists `node_id` as live again, at once when it does now.
+    pub(super) async fn target_returned(&self, node_id: &ClusterNodeName) {
+        self.interconnect.target_returned(node_id).await;
+    }
+
+    /// The retries of a request of kind `M` to `node_id`, sent until the node answers it: one that
+    /// fails on the way is sent again when a new connection to the node exists, with no timer
+    /// while none does, and after the interconnect's shared back-off while the connection that
+    /// carried the failure stays.
+    pub(super) fn retry<'a, M>(
+        &'a self,
+        node_id: &'a ClusterNodeName,
+    ) -> nervix_interconnect::PeerRetry<'a>
+    where
+        M: InterconnectRequest,
+    {
+        self.interconnect.retry::<M>(node_id)
+    }
+
     /// Send one typed request that also ends at `deadline`, the deadline its caller names and says
     /// the kind of.
     pub(super) async fn request_by<M>(

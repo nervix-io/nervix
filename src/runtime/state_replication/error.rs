@@ -13,6 +13,7 @@
 use nervix_models::ConnectorKind;
 
 use super::*;
+use crate::runtime::state_checkpoint_transfer::CheckpointTransferError;
 
 #[derive(Debug, Error)]
 pub(crate) enum StateReplicationError {
@@ -104,6 +105,27 @@ impl StateReplicationError {
                 failure: nervix_interconnect::RemoteOperationFailure::Rejected { .. },
                 ..
             } | Self::Superseded { .. }
+        )
+    }
+
+    /// Whether a replica's synchronization that failed with `report` ends its part in the
+    /// placement's offers: a copy that arrived damaged, whose length or digest differs from what
+    /// the owner described, or one this node's store failed to take, which refuses every later
+    /// write. Neither is fetched again, so the replica tells the owner it is not ready.
+    pub(crate) fn declines_later_offers(report: &Report<Self>) -> bool {
+        if report.current_context().is_local_persistence()
+            || report.downcast_ref::<RuntimePersistenceError>().is_some()
+        {
+            return true;
+        }
+        matches!(
+            report.downcast_ref::<CheckpointTransferError>(),
+            Some(
+                CheckpointTransferError::StreamLength { .. }
+                    | CheckpointTransferError::ExcessBytes { .. }
+                    | CheckpointTransferError::Truncated { .. }
+                    | CheckpointTransferError::DigestMismatch { .. }
+            )
         )
     }
 
