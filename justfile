@@ -953,6 +953,14 @@ test-inferencer-owners filter="runtime::inferencer" *args: build-deps
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-server --features testing --lib {{ quote(filter) }} -- {{ quote(args) }}
 
+# Run the command completion owner tests: the revision barrier, the held answers of a node's record
+# and of the leader's view, the exchanges a node keeps open for its barriers, and the reporter.
+test-completion-owners filter="application::completion" *args: build-deps
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-server --features testing --lib {{ quote(filter) }} -- {{ quote(args) }}
+
 # Run the processor unit owner tests: its supervisor loop and the heavy steps beside it, its branch
 # tasks and restores, its partition moves and its part in a WASM reset.
 test-processor-unit-owners filter="runtime::processor_" *args: build-deps
@@ -5936,6 +5944,11 @@ verify-chaos-clock *args:
 # Run the state, clock and window verifier controls without the other external harness checks.
 test-chaos-stateful-verifiers:
     exec bash scripts/chaos/tests/stateful-self-test.sh
+
+# Run the repartition scenario's option checks and its recovery and transition verifier controls
+# without the other external harness checks.
+test-chaos-repartition-verifiers:
+    exec bash scripts/chaos/tests/repartition-self-test.sh
 
 # Run the stateful scenario's state inspection option checks, observation reader and verifier
 # controls without the other external harness checks.

@@ -690,7 +690,11 @@ Feature: MQTT ingestion
     And physical time passes for "20s"
     Then within "5s" the MQTT broker reports client "nervix-cucumber-ingestor-waiting-in-{{test_id}}" connected with a keep-alive of 10 seconds
     When emitter "mqtt_forward" leaves stall mode
-    Then within "30s" the observed broker receives exactly 130 messages
+    # ACK SEQUENTIAL lets one message at a time await its acknowledgement, and the ingestor's route
+    # and the emitter each hold it for their FLUSH EACH 100ms. The 130 messages therefore leave at
+    # least 200 ms apart, about 26 seconds on an idle host, and the window leaves room for a
+    # loaded one.
+    Then within "120s" the observed broker receives exactly 130 messages
     And the last observed broker payload contains
       """
       "user_id":63

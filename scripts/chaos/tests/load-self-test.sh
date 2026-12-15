@@ -269,6 +269,10 @@ prepare_load named 12 600000 1000 CHAOS_LOAD_TOPIC=chaos_state_input \
 printf '2\n' >"${load_dir}/traffic/hold-state-load"
 printf '%s\n' '5 release' >"${load_dir}/clock/runner"
 printf '6\n' >"${load_dir}/clock/stop-after-call"
+# A keyed load's lines hold a key, a tab and the record.
+prepare_load keyed 4 700000 1000 CHAOS_LOAD_TOPIC=chaos_state_input CHAOS_LOAD_KEYED=true
+jq -r '.branch_name + "\t" + tojson' "${load_dir}/input.ndjson" >"${load_dir}/input.keyed"
+mv "${load_dir}/input.keyed" "${load_dir}/input.ndjson"
 
 docker image inspect "${chaos_kcat_image}" >/dev/null 2>&1 \
     || docker pull --quiet "${chaos_kcat_image}" >/dev/null
@@ -352,6 +356,18 @@ expect_produced named 6 chaos_state_input
 expected_starts=(600000 601000 603000 604010 605010 606010)
 [[ "${load_starts[*]}" == "${expected_starts[*]}" ]] \
     || fail "a load held by its own hold file left at ${load_starts[*]}, expected ${expected_starts[*]}"
+
+# A keyed load hands kcat each line whole, key and record, and asks for the consistent partitioner,
+# which places the record by its key.
+finish_load keyed
+[[ "${load_status}" -eq 0 ]] || fail "the keyed load exited ${load_status}"
+[[ "${#load_starts[@]}" -eq 4 ]] || fail "the keyed load started ${#load_starts[@]} kcat calls, expected 4"
+cmp -s <(cut -f 3- "${load_dir}/clock/calls") "${load_dir}/input.ndjson" \
+    || fail 'the keyed load did not hand kcat each key and record whole, one per call'
+# The literal backslash and t are kcat's own spelling of a tab delimiter.
+# shellcheck disable=SC2016
+[[ "$(cut -f 2 "${load_dir}/clock/calls" | sort -u)" == '-b broker:9092 -P -t chaos_state_input -K \t -X topic.partitioner=consistent' ]] \
+    || fail "the keyed load did not ask kcat to place each record by its key: $(cut -f 2 "${load_dir}/clock/calls" | sort -u)"
 
 # A scenario that finds its load stopped says why from the load's exit status. The scenario's own
 # Docker calls are stand-ins here, so the checks run in a subshell.

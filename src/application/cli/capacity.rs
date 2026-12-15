@@ -50,7 +50,7 @@ pub struct CapacityArgs {
         env = "NERVIX_NODE_PROPERTY_DETECTION_TIMEOUT",
         default_value_t = HumanDuration(NodeDetectionTimeout::default_value(&())),
         help = "How long startup waits for the node to detect its CPU model, GPUs and ONNX \
-                Runtime; a probe still running then leaves its properties undetected"
+                Runtime; a probe still running then refuses the start"
     )]
     pub node_detection_timeout: HumanDuration,
 }

@@ -372,7 +372,10 @@ restore_fault_reclamation_owner_crash() {
     restore_fault_source_continues "${case_dir}"
 }
 
-# True when HOST completed a sweep that measured no staging after the epoch millisecond SINCE_MS.
+# True when HOST reads no staging in two consecutive samples of one process after the epoch
+# millisecond SINCE_MS. A node sweeps when restore state changes, so staging a restore retained reads
+# above zero until the sweep that follows the restore's end; a sweep count that fell marks a restart
+# between the two samples.
 restore_fault_host_reclaimed() {
     local host="$1"
     local since_ms="$2"
@@ -383,9 +386,10 @@ restore_fault_host_reclaimed() {
         | [range(1; $after | length) as $index
            | $after[$index - 1] as $before
            | $after[$index] as $now
-           | $now.series.nervix_restore_staging_bytes == 0 and $now.series.nervix_restore_staging_keys == 0
+           | $before.series.nervix_restore_staging_bytes == 0 and $before.series.nervix_restore_staging_keys == 0
+             and $now.series.nervix_restore_staging_bytes == 0 and $now.series.nervix_restore_staging_keys == 0
              and $now.series.nervix_restore_staging_sweeps_total
-                 > $before.series.nervix_restore_staging_sweeps_total]
+                 >= $before.series.nervix_restore_staging_sweeps_total]
         | any
     ' "${restore_sampler_dir}/current.ndjson" >/dev/null 2>&1
 }

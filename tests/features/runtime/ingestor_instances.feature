@@ -152,7 +152,7 @@ Feature: Ingestor instances are independent placement units
       CREATE RABBITMQ CLIENT broker
         CONFIG {
           'addr' = '{{rabbitmq_addr}}'
-        };
+        } INGESTOR { 'max_message_size' = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR spread_ingestor
         FROM broker QUEUE 'instance_input_{{test_id}}' INSTANCES 3
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s

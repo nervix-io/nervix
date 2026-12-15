@@ -1365,6 +1365,7 @@ capability = "MODE ACK SEQUENTIAL"
 entity = "RABBITMQ QUEUE INGESTOR"
 scenarios = [
   { feature = "tests/features/runtime/rabbitmq_ingestion.feature", scenario = "RabbitMQ ACK SEQUENTIAL delivers again a delivery acknowledged after its connection was lost" },
+  { feature = "tests/features/runtime/rabbitmq_ingestion.feature", scenario = "A RabbitMQ ingestor refuses a message larger than its client allows and reads the next one" },
 ]
 
 [[capability]]
@@ -1963,6 +1964,7 @@ capability = "MODE NO ACK"
 entity = "RABBITMQ QUEUE INGESTOR"
 scenarios = [
   { feature = "tests/features/runtime/rabbitmq_ingestion.feature", scenario = "RabbitMQ NO ACK consumes automatically without prefetch or pending transport acknowledgements" },
+  { feature = "tests/features/runtime/rabbitmq_ingestion.feature", scenario = "A RabbitMQ ingestor refuses a message larger than its client allows and reads the next one" },
 ]
 
 [[capability]]
@@ -1972,6 +1974,7 @@ scenarios = [
   { feature = "tests/features/runtime/rabbitmq_ingestion.feature", scenario = "RabbitMQ ACK PARALLEL preserves all four deliveries when it must reject them after its connection was lost" },
   { feature = "tests/features/runtime/rabbitmq_ingestion.feature", scenario = "RabbitMQ ACK PARALLEL preserves all four deliveries when it must acknowledge them after its connection was lost" },
   { feature = "tests/features/runtime/rabbitmq_ingestion.feature", scenario = "RabbitMQ ACK PARALLEL settles successful deliveries while another delivery is rejected" },
+  { feature = "tests/features/runtime/rabbitmq_ingestion.feature", scenario = "A RabbitMQ ingestor refuses a message larger than its client allows and reads the next one" },
 ]
 
 [[capability]]

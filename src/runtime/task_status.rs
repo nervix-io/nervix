@@ -14,7 +14,7 @@
 use nervix_connector::BackoffHint;
 use nervix_primitives::{
     publication::ArcSwapOption,
-    sync::{Arc, StdArc},
+    sync::{Arc, Notify, StdArc, futures::Notified},
 };
 
 /// The safe error, its retry and the outside system's back-off hint the host honours for it are
@@ -98,13 +98,26 @@ impl<R> TaskFailures<R> {
 #[derive(Debug)]
 pub(super) struct TaskStatus<R> {
     failures: ArcSwapOption<TaskFailures<R>>,
+    /// Announces that a retry the task or its connector had published ended: its failure was
+    /// cleared, or a failure without a retry replaced it. A drain that counts the task as retrying
+    /// then reads it again. A healthy path ends no retry and announces nothing.
+    retry_ended: Notify,
 }
 
 impl<R> Default for TaskStatus<R> {
     fn default() -> Self {
         Self {
             failures: ArcSwapOption::empty(),
+            retry_ended: Notify::new(),
         }
+    }
+}
+
+impl<R> TaskStatus<R> {
+    /// Resolves once a published retry ends after this call. Register before reading the status,
+    /// so a retry that ends between the read and the wait still ends the wait.
+    pub(super) fn retry_ended(&self) -> Notified<'_> {
+        self.retry_ended.notified()
     }
 }
 
@@ -146,15 +159,16 @@ impl<R: Clone + PartialEq> TaskStatus<R> {
             retry,
             backoff_hint,
         };
-        let unchanged = self
-            .failures
-            .load()
-            .as_ref()
-            .and_then(|current| current.owned(owner))
-            .is_some_and(|current| current.as_ref() == &failure);
-        if unchanged {
+        let published = self.failures.load();
+        let current = published.as_ref().and_then(|current| current.owned(owner));
+        if current.is_some_and(|current| current.as_ref() == &failure) {
             return;
         }
+        // Only this owner's writer replaces its failure, so the retry it published is the one the
+        // replacement ends.
+        let ends_retry =
+            failure.retry.is_none() && current.is_some_and(|current| current.retry.is_some());
+        drop(published);
         let failure = Arc::new(failure);
         self.failures.rcu(|current| {
             if current
@@ -166,6 +180,9 @@ impl<R: Clone + PartialEq> TaskStatus<R> {
             }
             TaskFailures::replace(current.as_deref(), owner, Some(failure.clone()))
         });
+        if ends_retry {
+            self.retry_ended.notify_waiters();
+        }
     }
 
     pub(super) fn record_error(&self, error: String) {
@@ -232,6 +249,7 @@ impl<R: Clone + PartialEq> TaskStatus<R> {
                 current.clone()
             }
         });
+        self.retry_ended.notify_waiters();
     }
 }
 

@@ -90,6 +90,9 @@ use sorted_vec::SortedSet;
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
 
+mod announcements;
+#[cfg(test)]
+mod announcements_tests;
 mod append_submission_fault;
 mod application_hold;
 #[cfg(test)]
@@ -209,6 +212,9 @@ use replication::AppendPath;
 use storage::FjallLogReader;
 use storage::FjallStore;
 mod transaction;
+mod transaction_records;
+#[cfg(test)]
+mod transaction_records_tests;
 mod transaction_retention;
 #[cfg(test)]
 mod transaction_retention_tests;
@@ -1391,6 +1397,12 @@ pub struct LeaderTenure {
 }
 
 impl LeaderTenure {
+    /// The tenure of `leader_id` in `term`, as a node observes it. A tenure is an observation, not
+    /// an authority: whatever a tenure fences is checked against the tenure consensus holds.
+    pub fn new(leader_id: ClusterNodeName, term: u64) -> Self {
+        Self { leader_id, term }
+    }
+
     pub fn leader_id(&self) -> &ClusterNodeName {
         &self.leader_id
     }
@@ -1948,7 +1960,7 @@ struct StateMachineData {
     node_losses: Records<ClusterNodeName, nervix_models::NodeLoss>,
     domain_mutations: Records<DomainName, DomainMutationLease>,
     domain_restore_installations: Records<DomainName, restore::DomainRestoreInstallation>,
-    transactions: Records<String, ReplicatedTransaction>,
+    transactions: transaction_records::TransactionRecords,
     transaction_commit_plans: transaction_plan::TransactionCommitPlanRecords,
     transaction_reports: TransactionReportRecords,
     command_executions: command_execution::CommandExecutionRecords,
@@ -1984,7 +1996,7 @@ impl StateMachineData {
             node_losses: Records::default(),
             domain_mutations: Records::default(),
             domain_restore_installations: Records::default(),
-            transactions: Records::default(),
+            transactions: transaction_records::TransactionRecords::default(),
             transaction_commit_plans: transaction_plan::TransactionCommitPlanRecords::default(),
             transaction_reports: TransactionReportRecords::default(),
             command_executions: command_execution::CommandExecutionRecords::default(),
@@ -2764,6 +2776,14 @@ impl RaftTopologyWatcher {
             && metrics.current_leader == server.current_leader
             && metrics.membership_config == server.membership_config
             && metrics.committed_membership_config == server.committed_membership_config
+    }
+
+    /// The leader the newest server state names, marked seen so that [`Self::changed`] next waits
+    /// for a newer state. A waiter reads the leader here, from the state it waits on: the Raft core
+    /// announces a server state before it updates the metrics [`Observer::current_leader`] reads,
+    /// so that read can still name the previous leader just after this watch woke.
+    pub fn current_leader(&mut self) -> Option<ClusterNodeName> {
+        self.state.borrow_and_update().current_leader.clone()
     }
 }
 
@@ -3906,6 +3926,22 @@ impl Consensus {
     }
 }
 
+/// The transaction work due at one instant of one replicated revision, and when more becomes due.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransactionMaintenance {
+    /// Open transactions whose inactivity deadline has passed, earliest first.
+    pub inactive: Vec<String>,
+    /// The next inactivity deadline that has not passed yet.
+    pub next_inactivity: Option<nervix_models::Timestamp>,
+    /// Transactions whose commit is in progress, in id order.
+    pub committing: Vec<String>,
+    /// Aged tombstones no applying execution can resume through, in finish order.
+    pub removable: Vec<String>,
+    /// When the next retained transaction that has not aged out yet finished; it ages out once the
+    /// tombstone retention passed since then.
+    pub next_finished: Option<nervix_models::Timestamp>,
+}
+
 impl Observer {
     pub fn subscribe_events(&self) -> broadcast::Receiver<String> {
         self.inner.events.subscribe()
@@ -3939,6 +3975,26 @@ impl Observer {
 
     pub fn subscribe_transactions(&self) -> watch::Receiver<u64> {
         self.inner.store.inner.transaction_tx.subscribe()
+    }
+
+    /// The applied index of the last publication that admitted, advanced, finished, expired or
+    /// reclaimed a command execution. Store open and snapshot installation also publish. One
+    /// retained index coalesces a burst. Subscribe before reading command executions.
+    pub fn subscribe_command_executions(&self) -> watch::Receiver<u64> {
+        self.inner.store.inner.command_execution_tx.subscribe()
+    }
+
+    /// The applied index of the last publication that changed what restore staging retention
+    /// reads: a domain restore installation, or whether an installing restore still applies.
+    /// Subscribe before reading the retention.
+    pub fn subscribe_restore_retention(&self) -> watch::Receiver<u64> {
+        self.inner.store.inner.restore_retention_tx.subscribe()
+    }
+
+    /// The applied index of the last publication that changed the committed cluster parameters.
+    /// Subscribe before reading them.
+    pub fn subscribe_cluster_parameters(&self) -> watch::Receiver<u64> {
+        self.inner.store.inner.parameters_tx.subscribe()
     }
 
     /// The applied index of the last publication that changed a cordon, node record or loss
@@ -4005,18 +4061,22 @@ impl Observer {
     pub async fn current_transactions(&self) -> BTreeMap<String, ReplicatedTransaction> {
         (&self.inner.store.inner.state().transactions).into()
     }
-    /// Whether the current replicated state has an aged transaction no applying execution needs.
-    pub async fn has_removable_finished_transactions(
+    /// What the leader's transaction maintenance has to do at `now` in the current replicated
+    /// state, and when the next of it becomes due. It reads the indexes of due work, so it costs the
+    /// transactions that are active or due, never every retained tombstone.
+    pub async fn transaction_maintenance(
         &self,
+        now: nervix_models::Timestamp,
         finished_before: nervix_models::Timestamp,
-    ) -> bool {
-        !self
-            .inner
-            .store
-            .inner
-            .state()
-            .finished_transaction_removals(finished_before)
-            .is_empty()
+    ) -> TransactionMaintenance {
+        let state = self.inner.store.inner.state();
+        TransactionMaintenance {
+            inactive: state.transactions.inactive_at(now),
+            next_inactivity: state.transactions.next_inactivity_after(now),
+            committing: state.transactions.committing(),
+            removable: state.finished_transaction_removals(finished_before),
+            next_finished: state.transactions.next_finished_after(finished_before),
+        }
     }
     pub async fn current_transaction(&self, id: &str) -> Option<ReplicatedTransaction> {
         self.inner.store.inner.state().transactions.get(id).cloned()
@@ -4055,6 +4115,66 @@ impl Observer {
             .domain_mutations
             .get(domain)
             .cloned()
+    }
+
+    /// Wait until the current state lets this command acquire or rejoin the domain's lease.
+    /// The caller still proposes through consensus, which arbitrates concurrent acquisitions.
+    pub async fn wait_for_command_domain_mutation_turn(
+        &self,
+        domain: &DomainName,
+        reference: &nervix_models::CommandExecutionReference,
+    ) -> bool {
+        let store = &self.inner.store.inner;
+        domain_mutation::wait_for_mutation_turn(
+            store.domain_mutation_tx.subscribe(),
+            self.subscribe_domains(),
+            || {
+                let state = store.state_machine.read();
+                if state
+                    .command_executions
+                    .get(reference)
+                    .is_some_and(|execution| execution.domain_mutation(domain).is_some())
+                {
+                    return true;
+                }
+                state
+                    .domains
+                    .get(domain)
+                    .is_none_or(|domain| domain.status != DomainStatus::Stopping)
+                    && state.domain_mutations.get(domain).is_none_or(|lease| {
+                        matches!(lease.owner(), DomainMutationOwner::Command(current) if current == reference)
+                    })
+            },
+        )
+        .await
+    }
+
+    /// Counts committed acquisition requests from one backup, including entries that refused it.
+    #[cfg(feature = "testing")]
+    pub async fn test_mutation_acquisitions(
+        &self,
+        reference: &nervix_models::CommandExecutionReference,
+        revisions: std::ops::RangeInclusive<u64>,
+    ) -> io::Result<usize> {
+        use openraft::{entry::EntryPayload, storage::RaftLogReader as _};
+
+        let entries = self
+            .inner
+            .store
+            .log_reader()
+            .try_get_log_entries(revisions)
+            .await?;
+        Ok(entries
+            .into_iter()
+            .filter(|entry| {
+                matches!(
+                    &entry.payload,
+                    EntryPayload::Normal(ConsensusCommand::AcquireCommandDomainMutation {
+                        reference: acquired, ..
+                    }) if acquired == reference
+                )
+            })
+            .count())
     }
 
     /// Runs a synchronous storage publication while the applied authority revision is held.
@@ -4519,15 +4639,41 @@ impl Proposer {
         request_digest: [u8; 32],
         domain: DomainName,
     ) -> Result<CommandExecution, Report<ConsensusError>> {
-        let response = self
-            .inner
-            .client_write(ConsensusCommand::AcquireCommandDomainMutation {
-                reference: reference.clone(),
-                owner,
-                request_digest,
-                domain,
-            })
-            .await?;
+        self.propose_command_domain_mutation(reference, owner, request_digest, domain, true)
+            .await
+    }
+
+    /// Attempts acquisition once, leaving a wait for log reclamation to the caller's deadline.
+    pub async fn try_acquire_command_domain_mutation(
+        &self,
+        reference: nervix_models::CommandExecutionReference,
+        owner: UserName,
+        request_digest: [u8; 32],
+        domain: DomainName,
+    ) -> Result<CommandExecution, Report<ConsensusError>> {
+        self.propose_command_domain_mutation(reference, owner, request_digest, domain, false)
+            .await
+    }
+
+    async fn propose_command_domain_mutation(
+        &self,
+        reference: nervix_models::CommandExecutionReference,
+        owner: UserName,
+        request_digest: [u8; 32],
+        domain: DomainName,
+        wait_for_log_room: bool,
+    ) -> Result<CommandExecution, Report<ConsensusError>> {
+        let command = ConsensusCommand::AcquireCommandDomainMutation {
+            reference: reference.clone(),
+            owner,
+            request_digest,
+            domain,
+        };
+        let response = if wait_for_log_room {
+            self.inner.client_write(command).await?
+        } else {
+            self.inner.try_client_write(command).await?
+        };
         match response.data {
             ConsensusResponse::Applied => self
                 .current_command_execution(&reference)
@@ -5839,6 +5985,23 @@ impl Administrator {
 }
 
 impl ConsensusState {
+    /// A caller with its own deadline can wait on reclamation before trying again.
+    async fn try_client_write(
+        &self,
+        command: ConsensusCommand,
+    ) -> error_stack::Result<openraft::raft::ClientWriteResponse<TypeConfig>, ConsensusError> {
+        let cap = self.raft_retention.retained_log_cap_bytes;
+        let retained = self.store.retained_log_bytes();
+        if retained > cap {
+            return Err(Report::new(ConsensusError::LogRetentionSaturated {
+                retained,
+                cap,
+                waited: Duration::ZERO,
+            }));
+        }
+        self.propose_client_write(command).await
+    }
+
     /// Propose one command once reclaiming the log has left room for it.
     ///
     /// A node whose retained log has reached its cap holds new mutations back rather than growing
@@ -6962,7 +7125,13 @@ fn apply_consensus_command_at(
                 let mutation_owner = DomainMutationOwner::command(reference.clone());
                 let lease = match admit_domain_mutation(state, domain, &mutation_owner) {
                     Ok(lease) => lease,
-                    Err(reason) => return AppliedConsensusCommand::conflict(reason.to_string()),
+                    Err(reason) => {
+                        return AppliedConsensusCommand::conflict(
+                            ConsensusConflict::DomainMutation {
+                                cause: Box::new(reason.current_context().clone()),
+                            },
+                        );
+                    }
                 };
                 execution.bind_domain_mutation(domain.clone(), lease);
                 state.command_executions.replace(execution);
@@ -8250,13 +8419,15 @@ fn mutate_transaction(
         &mut ReplicatedTransaction,
     ) -> error_stack::Result<(), TransactionMutationError>,
 ) -> error_stack::Result<ReplicatedTransaction, TransactionMutationError> {
-    let Some(transaction) = state.transactions.get_mut(id) else {
+    let mutated = state.transactions.update(id, |transaction| {
+        mutation(transaction).map(|()| transaction.clone())
+    });
+    let Some(mutated) = mutated else {
         return Err(Report::new(TransactionMutationError::Unknown {
             id: id.to_string(),
         }));
     };
-    mutation(transaction)?;
-    Ok(transaction.clone())
+    mutated
 }
 
 fn validate_transaction_domain_mutation(
