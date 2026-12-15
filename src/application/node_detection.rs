@@ -176,8 +176,24 @@ struct ProbeCharges {
 
 impl ProbeCharges {
     /// The charge of the CPU model probe, and that of the GPU probe.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "a library probe is admitted as a small startup job is: its libraries own \
+                      their memory, so the charge only admits it"
+        )
+    )]
     const LIBRARY_PROBE_BYTES: u64 = STORAGE_JOB_RESERVATION_BYTES;
     /// The charges of all three probes.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "the probes are admitted together: the CPU model and GPU probes' charges \
+                      beside the ONNX Runtime probe's admission token"
+        )
+    )]
     const BYTES: u64 =
         Self::LIBRARY_PROBE_BYTES + Self::LIBRARY_PROBE_BYTES + ADMISSION_TOKEN_BYTES;
 
