@@ -1880,7 +1880,7 @@ union DescribeRecordBody {
 /// description, units in unit order.
 table DescribeRecord { body: DescribeRecordBody (required); }
 
-enum NodeUndetectedReason : ubyte { NotReported, LibraryUnavailable, DriverUnavailable, QueryFailed, DeadlineExpired, DetectionFailed, ExceedsRecordBound }
+enum NodeUndetectedReason : ubyte { NotReported, LibraryUnavailable, DriverUnavailable, QueryFailed, DetectionFailed, ExceedsRecordBound }
 enum NodeCudaRegistration : ubyte { Registered, NotInLibrary, RegistrationFailed }
 table NodeUndetected { reason: NodeUndetectedReason = null; }
 table NodeDetectedText { value: string (required); }

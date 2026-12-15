@@ -233,7 +233,7 @@ impl Runtime {
                 entity_gate_holds: Arc::new(DashMap::default()),
                 frozen_ownership_handoff_entities: Arc::new(DashMap::default()),
                 entity_gate_tasks: EntityGateTasks::default(),
-                active_domain_alters: Arc::new(DashMap::default()),
+                active_domain_alters: Default::default(),
                 state_identities: DashMap::default(),
                 state_replication_routing: Default::default(),
                 client_ingestors: DashMap::default(),

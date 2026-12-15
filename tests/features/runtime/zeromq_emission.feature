@@ -455,3 +455,107 @@ Feature: ZeroMQ emission
       | cluster_size |
       | 1            |
       | 3            |
+
+  # A ZeroMQ peer with heartbeats on, as libzmq has once ZMQ_HEARTBEAT_IVL is set, sends a PING
+  # command with its handshake and then at every interval. The emitter's socket skips each one
+  # without answering, so the peer keeps its one connection while records flow.
+  Scenario Outline: A listening ZeroMQ emitter keeps sending to a peer that sends heartbeats
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE VHOST edge zeromq-heartbeat-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
+      CREATE HTTP ENDPOINT INGESTOR http_notifications
+        FROM notifications_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE ZEROMQ CLIENT zeromq_main CONFIG {
+        'addr' = '{{zeromq_emit_addr}}',
+        'bind' = 'true',
+        'max_connections' = '1',
+        'max_message_size' = '16777216'
+      };
+      CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
+        TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 1s MAX 2s
+        ENCODE USING notification_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And a scripted ZeroMQ PULL peer that sends heartbeats connects to the emission endpoint
+    And http payload is posted to host "zeromq-heartbeat-{{test_id}}.example.com" path "/notifications"
+      """
+      {"user_id":41}
+      """
+    Then the scripted ZeroMQ PULL peer receives a payload containing '"user_id":41' within "30s"
+    When the scripted ZeroMQ PULL peer has sent 5 more heartbeats
+    And http payload is posted to host "zeromq-heartbeat-{{test_id}}.example.com" path "/notifications"
+      """
+      {"user_id":42}
+      """
+    Then the scripted ZeroMQ PULL peer receives a payload containing '"user_id":42' within "30s"
+    And the node still holds the scripted ZeroMQ PULL peer's first connection
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # The same peer listens, and the emitter connects to it. The peer's first PING arrives with its
+  # handshake, and the emitter keeps the one connection it opened.
+  Scenario Outline: A connect-mode ZeroMQ emitter keeps sending to a peer that sends heartbeats
+    Given a <cluster_size> node nervix cluster is started
+    And a scripted ZeroMQ PULL peer that sends heartbeats listens on the emission endpoint
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE VHOST edge zeromq-heartbeat-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
+      CREATE HTTP ENDPOINT INGESTOR http_notifications
+        FROM notifications_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE ZEROMQ CLIENT zeromq_main CONFIG {
+        'addr' = '{{zeromq_emit_addr}}',
+        'bind' = 'false',
+        'max_message_size' = '16777216'
+      };
+      CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
+        TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 1s MAX 2s
+        ENCODE USING notification_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And http payload is posted to host "zeromq-heartbeat-{{test_id}}.example.com" path "/notifications"
+      """
+      {"user_id":41}
+      """
+    Then the scripted ZeroMQ PULL peer receives a payload containing '"user_id":41' within "30s"
+    When the scripted ZeroMQ PULL peer has sent 5 more heartbeats
+    And http payload is posted to host "zeromq-heartbeat-{{test_id}}.example.com" path "/notifications"
+      """
+      {"user_id":42}
+      """
+    Then the scripted ZeroMQ PULL peer receives a payload containing '"user_id":42' within "30s"
+    And the node still holds the scripted ZeroMQ PULL peer's first connection
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

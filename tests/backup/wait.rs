@@ -2,9 +2,9 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** Delayed-cut workloads and assertions on command recovery and downloaded archives.
-//! - **Depends on.** The public Rust client, CLI, archive reader, and the controlled capture gates
-//!   of the fault injector, which hold every cut that reaches them as a scenario declares.
-//! - **Must not know.** Command storage, mutation leases or private checkpoint representations.
+//! - **Depends on.** The Rust client, CLI, archive reader, controlled capture gates, and the
+//!   consensus test observer that counts a backup's committed lease acquisitions.
+//! - **Must not know.** Command storage internals or private checkpoint representations.
 //!
 //! A backup whose outcome was not recorded runs again under its execution reference, and the
 //! outcome or archive a scenario observes may be that later run's. A gate therefore holds every
@@ -30,6 +30,134 @@ const CUT_ARRIVAL_TIMEOUT: Duration = Duration::from_secs(120);
 /// left a held cut less than several such refusals and a loaded drain could expire it while the
 /// product keeps its contract.
 const HELD_CUT_MARGIN: Duration = Duration::from_secs(18);
+
+#[given("a local alteration will hold the active domain while the backup tries to start")]
+fn given_backup_alteration_holds_the_guard(world: &mut ScenarioWorld) {
+    let domain = scenario_domain(world, &world.domain);
+    world
+        .fault_injection
+        .pause_backup_cut_on(domain, BackupCutBoundary::AlterationGuard);
+}
+
+#[when("that local alteration releases its guard after the backup has had time to wait")]
+async fn when_backup_alteration_releases_the_guard(world: &mut ScenarioWorld) {
+    let domain = scenario_domain(world, &world.domain);
+    let fault_injection = world.fault_injection.clone();
+    observe_off_the_runner(async move {
+        nervix_primitives::time::timeout(
+            CUT_ARRIVAL_TIMEOUT,
+            fault_injection.wait_for_backup_cut_pause(&domain, BackupCutBoundary::AlterationGuard),
+        )
+        .await
+        .assured("the local alteration holds its node's guard");
+        nervix_primitives::time::sleep(Duration::from_secs(1)).await;
+        fault_injection.release_backup_cut_pause(&domain, BackupCutBoundary::AlterationGuard);
+    })
+    .await;
+}
+
+#[when("a second backup waits quietly and completes when the first backup is released")]
+async fn when_second_backup_waits_for_lease(world: &mut ScenarioWorld) {
+    let domain = scenario_domain(world, &world.domain);
+    let leader = current_leader_node(world).await;
+    let uri = world
+        .cluster()
+        .grpc_uri(&leader)
+        .assured("the leader has an address");
+    let observer = world
+        .fault_injection
+        .consensus_observer(&crate::common::cluster::node_name(&leader));
+    let fault_injection = world.fault_injection.clone();
+    let archive = archive_path(world, "waiting-for-lease.nvxb");
+    let backup = nervix_models::Backup {
+        scope: nervix_models::BackupScope::Domain(Some(domain.clone())),
+        destination: archive.display().to_string(),
+        resources: nervix_models::BackupResources::Included,
+        capture: nervix_models::BackupCapture::Quiesced {
+            timeout: Some(Duration::from_secs(180)),
+        },
+    };
+    observe_off_the_runner(async move {
+        let client = Client::connect_with_options(
+            &uri,
+            client_domain(domain.as_str()),
+            client_connect_options(&uri).assured("the client is configured"),
+        )
+        .await
+        .assured("the second backup client connects");
+        let mut applied = observer.subscribe_applied();
+        let first_revision = applied
+            .borrow_and_update()
+            .checked_add(1)
+            .assured("the log can advance");
+        let execution = client.prepare_execution(backup.to_canonical_plexus()).await;
+        let reference = execution.reference().clone();
+        let acquire = nervix_consensus::CommandWrite::DomainMutationAcquisition;
+        fault_injection
+            .refuse_command_write_as_lapsed_lease(reference.clone(), acquire)
+            .await;
+        let task = AbortOnDropHandle::new(nervix_primitives::task::spawn(async move {
+            client.execute_prepared(&execution).await
+        }));
+        nervix_primitives::time::timeout(CUT_ARRIVAL_TIMEOUT, async {
+            while observer
+                .current_command_execution(&reference)
+                .await
+                .is_none()
+            {
+                applied
+                    .changed()
+                    .await
+                    .assured("the leader continues publishing its log");
+            }
+        })
+        .await
+        .assured("the second backup is admitted while the first holds the lease");
+        // The holder stays paused while the second backup could issue several retries at the
+        // original 50 ms interval. Count only that backup's acquisition entries.
+        let held = Duration::from_secs(1);
+        nervix_primitives::time::sleep(held).await;
+        let through = *applied.borrow_and_update();
+        let refused = observer
+            .test_mutation_acquisitions(&reference, first_revision..=through)
+            .await
+            .assured("the leader retains this short stretch of committed entries");
+        assert_eq!(
+            refused, 0,
+            "the waiting backup must not write acquisitions while the lease is held"
+        );
+        assert!(
+            !fault_injection
+                .command_write_refused_as_lapsed_lease(&reference, acquire)
+                .await,
+            "the backup must not even propose while the lease is held"
+        );
+        fault_injection.release_backup_cut_pause(&domain, BackupCutBoundary::Lease);
+        let outcome = nervix_primitives::time::timeout(Duration::from_secs(30), task)
+            .await
+            .assured("the second backup responds promptly after the first releases its lease")
+            .assured("the second backup task returns")
+            .assured("the second backup receives an outcome");
+        assert!(outcome.succeeded(), "{}", outcome.message);
+        assert!(
+            fault_injection
+                .command_write_refused_as_lapsed_lease(&reference, acquire)
+                .await,
+            "after release the first attempt meets a lapsed leader lease and waits for a write"
+        );
+        let through = *applied.borrow_and_update();
+        let acquisitions = observer
+            .test_mutation_acquisitions(&reference, first_revision..=through)
+            .await
+            .assured("the leader retains the entries through this cut");
+        assert_eq!(
+            acquisitions, 1,
+            "the backup acquires the lease once after it is free"
+        );
+        tracing::info!(%reference, ?held, refused, acquisitions, "backup lease waiting evidence");
+    })
+    .await;
+}
 
 /// The controlled capture gate of one domain's quiesced cuts, where each cut of the domain waits
 /// after draining it until the scenario releases the gate or the cut's timed hold ends.
@@ -579,6 +707,7 @@ async fn then_native_backup_completes(world: &mut ScenarioWorld) {
 
 #[when("a cluster backup recovers its first cut's refused mutation lease release")]
 async fn when_backup_recovers_refused_mutation_release(world: &mut ScenarioWorld) {
+    let write = nervix_consensus::CommandWrite::DomainMutationRelease;
     let archive = archive_path(world, "lease-release-recovered.nvxb");
     let leader = current_leader_node(world).await;
     let uri = world
@@ -594,10 +723,7 @@ async fn when_backup_recovers_refused_mutation_release(world: &mut ScenarioWorld
     let reference = execution.reference().clone();
     world
         .fault_injection
-        .refuse_command_write_as_lapsed_lease(
-            reference.clone(),
-            nervix_consensus::CommandWrite::DomainMutationRelease,
-        )
+        .refuse_command_write_as_lapsed_lease(reference.clone(), write)
         .await;
     let outcome = client
         .execute_prepared(&execution)
@@ -608,10 +734,7 @@ async fn when_backup_recovers_refused_mutation_release(world: &mut ScenarioWorld
     assert!(
         world
             .fault_injection
-            .command_write_refused_as_lapsed_lease(
-                &reference,
-                nervix_consensus::CommandWrite::DomainMutationRelease,
-            )
+            .command_write_refused_as_lapsed_lease(&reference, write)
             .await,
         "the first cut's mutation lease release met the armed refusal"
     );

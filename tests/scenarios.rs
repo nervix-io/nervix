@@ -745,6 +745,9 @@ struct ScenarioWorld {
     zeromq_pushers: Vec<zeromq::PushSocket>,
     /// A ZeroMQ PULL peer holding a connection to the listening emission endpoint.
     zeromq_emission_puller: Option<zeromq_peers::ZeroMqEmissionPuller>,
+    /// A scripted ZeroMQ PULL peer that sends heartbeats, connected to the emission endpoint or
+    /// listening on it.
+    heartbeating_zeromq_puller: Option<zeromq_peers::HeartbeatingZeroMqPuller>,
     /// The address this scenario's nodes bind a syslog listener to.
     syslog_ingest: NodeBoundSlot,
     syslog_emit_addr: String,
@@ -5238,6 +5241,111 @@ fn then_command_reports_the_linked_module(world: &mut ScenarioWorld) {
         reported["approved_mode"] == serde_json::Value::Bool(true),
         reported["mode"] == "fips",
         "{reported}"
+    );
+}
+
+/// A server process whose startup probe of `library` opens a FIFO nothing writes to. Opening it waits
+/// for a writer that never comes, as opening a library on storage that stopped answering does. The
+/// node detection timeout is short, so the start is given up well inside the exit bound.
+#[when(
+    regex = r"^a nervix-server process is started whose (ONNX Runtime|GPU) library never opens$"
+)]
+async fn when_server_process_whose_probe_library_never_opens(
+    world: &mut ScenarioWorld,
+    library: String,
+) {
+    assert!(
+        world.temp_root.is_none(),
+        "the stuck library is the only scenario file of a server process"
+    );
+    let root = crate::common::runner_offload::off_the_runner(|| {
+        tempfile::Builder::new()
+            .prefix("nervix-stuck-library-")
+            .tempdir()
+            .expect("the scenario owns its library directory")
+    })
+    .await;
+    let (fifo, environment) = match library.as_str() {
+        "ONNX Runtime" => {
+            let fifo = root.path().join("libonnxruntime.so");
+            let environment = ServerProcessOption::Environment {
+                variable: "ORT_DYLIB_PATH".to_owned(),
+                value: fifo.display().to_string(),
+            };
+            (fifo, environment)
+        }
+        "GPU" => {
+            // NVML is opened by its soname through the loader's search path, which tries the
+            // directories of LD_LIBRARY_PATH first.
+            let fifo = root.path().join("libnvidia-ml.so.1");
+            let environment = ServerProcessOption::Environment {
+                variable: "LD_LIBRARY_PATH".to_owned(),
+                value: root.path().display().to_string(),
+            };
+            (fifo, environment)
+        }
+        other => unreachable!("the step's pattern admits no library {other}"),
+    };
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU)
+        .unwrap_or_else(|error| panic!("failed to create {}: {error}", fifo.display()));
+    world.temp_root = Some(root);
+    let options = [
+        environment,
+        ServerProcessOption::Written {
+            option: "--node-property-detection-timeout".to_owned(),
+            value: "1s".to_owned(),
+        },
+    ];
+    start_server_process_without_waiting(world, ServerProcessLaunch::Direct, &options).await;
+}
+
+/// The refusal a server process logs when node property detection did not finish within its
+/// timeout names, among the probes that had not answered, the `probe` the scenario made stick. A
+/// probe stuck in the dynamic loader also holds back the other probes' library loads, so the
+/// refusal may name them as well.
+#[then(
+    regex = r"^the server process refused its start within (\S+) because the (CPU model|GPU|ONNX Runtime) probe did not answer$"
+)]
+fn then_server_process_refused_its_start_because_a_probe_did_not_answer(
+    world: &mut ScenarioWorld,
+    timeout: String,
+    probe: String,
+) {
+    let process = world
+        .server_process
+        .as_ref()
+        .expect("a nervix-server process must be started first");
+    let log = process
+        .log()
+        .unwrap_or_else(|error| panic!("the server process log is unreadable: {error}"));
+    let prefix = format!(
+        "the startup preflight refused this node: node property detection did not finish within \
+         node-property-detection-timeout ({timeout}): the "
+    );
+    let Some(named) = log
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix.as_str()))
+    else {
+        panic!(
+            "nervix-server did not log a detection refusal starting {prefix:?}\n{}",
+            process.log_tail()
+        );
+    };
+    let named = match named.strip_suffix(" probes did not answer") {
+        Some(several) => several,
+        None => named
+            .strip_suffix(" probe did not answer")
+            .unwrap_or_else(|| {
+                panic!("the detection refusal ends without naming its probes: {named:?}")
+            }),
+    };
+    let probes: Vec<&str> = named
+        .split(", ")
+        .flat_map(|part| part.split(" and "))
+        .collect();
+    assert!(
+        probes.contains(&probe.as_str()),
+        "the detection refusal names {probes:?}, not the {probe} probe"
     );
 }
 
@@ -44088,6 +44196,7 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 world.scripted_zeromq_listener = None;
                 world.zeromq_pushers.clear();
                 world.zeromq_emission_puller = None;
+                world.heartbeating_zeromq_puller = None;
                 // The ZeroMQ and syslog ports the scenario drew for itself were bound by its nodes
                 // and its observers, and both are gone by now, so the holds on the addresses its
                 // nodes bound let go, and the ports go back to the pool the next scenario draws

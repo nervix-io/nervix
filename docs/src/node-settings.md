@@ -523,11 +523,14 @@ again. The initial membership and scheduling pass delays derive from the gossip 
 detection starts its first health round immediately. Derived values have no independent flag.
 
 Local transaction-application and gate release/engagement retries, a receiver's clock attachment,
-backup retries and restore conversion admission have their own
+and restore conversion admission have their own
 `--control-plane-*` capabilities. Their defaults are 100ms for transaction application and for
 gate release and engagement, 200ms for a receiver's clock attachment
-(`--control-plane-domain-clock-progress-retry-interval`), 50ms for backups, and a 30s restore
+(`--control-plane-domain-clock-progress-retry-interval`), and a 30s restore
 conversion wait retried every 50ms. A change to the Raft heartbeat changes none of them.
+Backups wait for the domain's lease and local alteration guard to become available within each
+cut's budget. After the cut, a section waits for a stream while its owner is live.
+[The Quiesced Cut](backup-and-restore-architecture.md#the-quiesced-cut)
 A clock-progress delivery, a subscription's interest check and a joining node's clock probe that
 fail on the way are sent again on the interconnect's retry back-off instead, as soon as a connection
 can carry them ([Sending A Request Again](./interconnect.md#sending-a-request-again)):
@@ -663,12 +666,15 @@ The node detects its properties once, in the [startup preflight](#the-startup-pr
 every check that can refuse it: the CPU model, the GPUs and the ONNX Runtime each in their own
 probe, side by side, each a plain blocking call that holds no CPU permit, because a probe uses
 little CPU and may never return. `--node-property-detection-timeout` (`NERVIX_NODE_PROPERTY_DETECTION_TIMEOUT`,
-a node capability, `30s` by default) bounds how long the preflight waits for them. A probe that has
-not answered by then is recorded as `undetected (detection did not finish within the node detection
-timeout)`, and a probe that never returns keeps only its own blocking thread until the process
-exits. Detection
-never refuses the start. The ONNX Runtime probe loads the library every inferencer of the process
-uses. In an ordinary build it takes the path `ORT_DYLIB_PATH` supplies, or asks the dynamic loader
+a node capability, `30s` by default) bounds how long the preflight waits for them. A probe that
+fails, such as one whose library is not installed, records its property as `undetected` with the
+reason, and the node starts. A probe that has not answered by the timeout refuses the start: a probe
+that never returns is stuck in the operating system, typically opening a library on storage that
+stopped answering, and the dynamic loader holds one process-wide lock while it opens a library,
+which the rest of the node, and even its ordinary exit, would then wait on forever. A machine that
+cannot open a library is not usable, so the node stops at once, as the [startup
+preflight](#the-startup-preflight) describes. The ONNX Runtime probe loads the library every
+inferencer of the process uses. In an ordinary build it takes the path `ORT_DYLIB_PATH` supplies, or asks the dynamic loader
 for the platform's default library name. A library that fails to load leaves the `onnx` properties
 undetected with that reason. After loading the library, the probe
 uses the one ONNX Runtime environment every inferencer shares and makes one attempt to register the
@@ -1263,7 +1269,8 @@ It refuses to start at the first check that fails, exiting with status `1` and
 6. It loads its name resolver, as [Name Resolution](name-resolution.md#resolver-lifetime)
    describes.
 7. Once every check passed, it detects its [properties](#detected-properties), waiting at most its
-   `--node-property-detection-timeout`. Detection never refuses the start.
+   `--node-property-detection-timeout`. A probe that fails leaves its property undetected; a probe
+   that has not answered by then refuses the start.
 
 Each refusal names the setting or directory it judged, with the values involved:
 
@@ -1277,6 +1284,15 @@ Each refusal names the setting or directory it judged, with the values involved:
 | Volumes | `the capacity of the volume holding the database directory <path> cannot be read` |
 | Quotas | `restore-staging-max-bytes (128GiB) exceeds the 64GiB capacity of the volume holding the database directory <path>`, for a quota the operator gave, or `resource-max-extracted-bytes (16GiB) exceeds the 5GiB capacity of the volume holding the database directory <path>` |
 | Resolver | `failed to load the name resolver configuration`, above the cause that resolver loading reports |
+| Property detection | `node property detection did not finish within node-property-detection-timeout (30s)`, above `the ONNX Runtime probe did not answer`, naming every probe that had not answered (`the CPU model, GPU and ONNX Runtime probes did not answer`) |
+
+A probe that has not answered may hold the dynamic loader's process-wide lock forever, and the
+ordinary exit runs library destructors under that lock, so this one refusal ends the process at
+once: the refusal goes straight to the process's error output, and the process exits with status
+`1` without running its exit handlers, as [Process Exit](./shutdown.md#process-exit) describes.
+Nothing is lost, since the node has opened no store and bound no listener yet. Raise
+`--node-property-detection-timeout` only for a host whose probes are slow but answer, such as a GPU
+host whose CUDA libraries load slowly.
 
 Only the restore-staging quota, a node capability, follows the volume. The resource quotas are
 cluster parameters with fixed defaults, 4 GiB and 16 GiB, and the database volume must hold each of
