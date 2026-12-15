@@ -62,6 +62,10 @@ record. Policy describes what the cluster can do at that record's time.
   the state machine, independently of requests to the service. Apply, load and snapshot install
   use the recorded values. Outages and leadership changes preserve the signed deadlines.
 
+When a deadline passes while the leader cannot write, the next confirmation from a majority of
+nodes wakes its proposal. A new leader reads the latest committed licensing record and handles any
+deadline that is still due. Reclaiming log space wakes a proposal held back by a full log.
+
 The leader catches up with its predecessors' committed work before a licensing operation decides
 from the record. A pending operation may then resume from its committed state. Requests use
 stable operation identities so the cluster can recover a reply after the service acted and the
@@ -92,6 +96,10 @@ from missed hints or a quiet stream. Every permission change still follows the s
 and consensus path. Connectivity is observed separately from the activation and license
 validity.
 
+The notification stream waits for the leader to catch up before it asks the service for events.
+The committed activation and leadership determine which stream can run. A failed service
+connection keeps its reconnect backoff.
+
 A late refresh becomes overdue at the committed deadline. A persistent activation that exhausts
 its offline allowance freezes under the last verified decision, allowing existing uses and
 limiting new uses of capabilities. Base features remain available. A successful current refresh
@@ -119,6 +127,12 @@ leaves restored domains stopped. If the gate closes during a resuming restore, i
 the domains left stopped by licensing. A new activation opens the gate. Each stopped domain
 still needs an explicit `START`. [Control Plane](control-plane.md#stopping-a-domain) owns the stop
 operation, and [Backup And Restore](backup-and-restore.md#restoring) owns the restore clause.
+
+An incomplete stop is retried when the cluster can take its next step. The leader waits for
+consensus after a refused write, a committed update when another operation holds the domain,
+or a node's return or application progress after the stop request commits. A failed local
+installation uses the node's [runtime recovery interval](node-settings.md#control-plane-and-session-capabilities)
+until it can publish progress. Time spent waiting counts toward the same 60-second window.
 
 ## Operator Surfaces
 
