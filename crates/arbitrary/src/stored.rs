@@ -264,6 +264,24 @@ impl Arbitrary<'_> {
                     .assured("the listener generator restricts reset counts to 1..=65536"),
             )
             .assured("the listener generator restricts this quantity to a positive range"),
+            grpc_remembered_reset_streams: std::num::NonZeroU32::new(
+                u32::try_from(self.entropy.between(1..=65536))
+                    .assured("the listener generator restricts reset counts to 1..=65536"),
+            )
+            .assured("the listener generator restricts this quantity to a positive range"),
+            grpc_reset_stream_duration: std::time::Duration::from_millis(
+                self.entropy.between(1..=120_000),
+            ),
+            grpc_data_frame_budget_permille: std::num::NonZeroU32::new(
+                u32::try_from(self.entropy.boundary_biased(1..=u64::from(u32::MAX)))
+                    .assured("the listener generator restricts permilles to positive u32 values"),
+            )
+            .assured("the listener generator restricts this quantity to a positive range"),
+            grpc_max_empty_data_frames: std::num::NonZeroU32::new(
+                u32::try_from(self.entropy.between(1..=65536))
+                    .assured("the listener generator restricts frame counts to 1..=65536"),
+            )
+            .assured("the listener generator restricts this quantity to a positive range"),
             grpc_keepalive_interval: std::time::Duration::from_secs(self.entropy.between(1..=120)),
             grpc_keepalive_timeout: std::time::Duration::from_secs(self.entropy.between(1..=120)),
             tcp_keepalive_time: std::time::Duration::from_secs(self.entropy.between(1..=120)),
@@ -629,7 +647,6 @@ impl Arbitrary<'_> {
             nervix_models::UndetectedReason::LibraryUnavailable,
             nervix_models::UndetectedReason::DriverUnavailable,
             nervix_models::UndetectedReason::QueryFailed,
-            nervix_models::UndetectedReason::DeadlineExpired,
             nervix_models::UndetectedReason::DetectionFailed,
             nervix_models::UndetectedReason::ExceedsRecordBound,
         ])

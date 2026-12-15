@@ -669,6 +669,50 @@ impl Runtime {
         Ok(())
     }
 
+    /// Changes after the state store recorded work for restore staging maintenance, or `None`
+    /// when this runtime keeps no state store.
+    pub(crate) fn subscribe_restore_staging_signals(
+        &self,
+    ) -> Option<nervix_primitives::sync::watch::Receiver<u64>> {
+        let store = self.inner.state_store.as_ref()?;
+        Some(store.staging_signals().subscribe())
+    }
+
+    /// The work the state store recorded for restore staging maintenance since it was last taken.
+    pub(crate) fn take_restore_staging_work(&self) -> super::RestoreStagingWork {
+        match self.inner.state_store.as_ref() {
+            Some(store) => store.staging_signals().take(),
+            None => super::RestoreStagingWork::default(),
+        }
+    }
+
+    /// The bytes of the chunk sets header switches replaced since they were last taken.
+    pub(crate) fn take_replaced_chunk_bytes(&self) -> u64 {
+        match self.inner.state_store.as_ref() {
+            Some(store) => store.take_replaced_chunk_bytes(),
+            None => 0,
+        }
+    }
+
+    /// Reclaims the chunk sets whose last hold was released where nothing selects them, as
+    /// [`super::RuntimeStateStore::reclaim_released_copies`] does, and returns the bytes removed.
+    pub(crate) fn reclaim_released_copies(
+        &self,
+        addresses: &std::collections::BTreeSet<Vec<u8>>,
+        cancellation: &Cancellation,
+    ) -> error_stack::Result<u64, BackupStateCaptureError> {
+        let Some(store) = self.inner.state_store.as_ref() else {
+            return Ok(0);
+        };
+        store
+            .reclaim_released_copies(addresses, || {
+                cancellation
+                    .check()
+                    .change_context(RuntimePersistenceError::Cancelled)
+            })
+            .change_context(BackupStateCaptureError::Storage)
+    }
+
     pub(crate) fn reclaim_restore_checkpoint_staging(
         &self,
         retains: impl Fn(&DomainName, u64) -> bool,

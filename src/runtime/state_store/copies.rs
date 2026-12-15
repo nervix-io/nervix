@@ -28,7 +28,7 @@ use super::{generation::*, *};
 /// every sweep and every replaced header holds while it removes a chunk set, so neither removes a
 /// set that a registration it raced with is about to write. Releasing a hold needs only this map:
 /// it lets a later removal take the set.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -43,9 +43,19 @@ use super::{generation::*, *};
 )]
 pub(in crate::runtime) struct CopyHolds {
     held: DashMap<Vec<u8>, NonZeroUsize>,
+    /// Told of every chunk set whose last hold is released, which is reclaimable unless a header
+    /// selects it.
+    released: Arc<super::staging_signals::RestoreStagingSignals>,
 }
 
 impl CopyHolds {
+    pub(super) fn new(released: Arc<super::staging_signals::RestoreStagingSignals>) -> Self {
+        Self {
+            held: DashMap::default(),
+            released,
+        }
+    }
+
     pub(super) fn holds(&self, address: &[u8]) -> bool {
         self.held.contains_key(address)
     }
@@ -77,6 +87,7 @@ impl CopyHolds {
             }
             None => {
                 held.remove();
+                self.released.copy_released(address.to_vec());
             }
         }
     }

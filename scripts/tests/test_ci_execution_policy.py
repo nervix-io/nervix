@@ -62,7 +62,7 @@ class ExecutionPolicyTests(unittest.TestCase):
         primitives = step_section(job_section(workflow, "extra-tests"), "Primitive boundary conformance")
         self.assertIn("test-primitives-ordinary test-primitives-shuttle test-primitives-loom test-primitives-turmoil", primitives)
         compile_checks = step_section(job_section(workflow, "extra-tests"), "Primitive boundary compile and browser checks")
-        self.assertIn("run: just test-primitives-compile ''\n", compile_checks)
+        self.assertIn("run: just sized test-primitives-compile ''\n", compile_checks)
 
     def test_ci_primitive_documentation_recipe_preserves_ordinary_and_browser_checks(self) -> None:
         # Record the actual recipe's Cargo boundary, without compiling or executing any Rust test.

@@ -2461,9 +2461,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | written |
 | External outcomes | `403`: misconfigured<br>`404`: misconfigured |
-| Buffers | Lapin's receive and send buffers, each starting at 64 KiB and grown to hold one frame, up to the negotiated frame_max; frame_max is the smaller of the URI's frame_max query and the broker's (RabbitMQ's default is 131,072 bytes), and at most 16 MiB where the URI leaves it out: set by one frame_max each way, at least 64 KiB; when full, holds back what fills it<br>the body of one delivery Lapin assembles frame by frame; only the broker's maximum message size bounds it: unbounded<br>deliveries the broker sent that the host has not taken, in Lapin's consumer queue; broker prefetch bounds it in acknowledged modes, and under NO ACK Lapin stops reading the connection once the queue is full and reads again once half of it is taken: set by no_ack_buffer_messages under NO ACK, 8 by default; 1 under ACK SEQUENTIAL; ACK PARALLEL MAX otherwise; when full, holds back what fills it<br>deliveries gathered for one host read: set by 1 under NO ACK and ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 65,535; when full, holds back what fills it |
+| Buffers | Lapin's receive and send buffers, each starting at 64 KiB and grown to hold one frame, up to the negotiated frame_max; frame_max is the smaller of the URI's frame_max query and the broker's (RabbitMQ's default is 131,072 bytes), and at most 16 MiB where the URI leaves it out: set by one frame_max each way, at least 64 KiB; when full, holds back what fills it<br>the body of one delivery Lapin assembles frame by frame; a delivery whose content header announces a larger body is read past without being held, one frame at a time, then rejected without requeue in an acknowledged mode and reported as a LIMIT failure: set by max_message_size; when full, drops and counts what does not fit<br>deliveries the broker sent that the host has not taken, in Lapin's consumer queue; broker prefetch bounds it in acknowledged modes, and under NO ACK Lapin stops reading the connection once the queue is full and reads again once half of it is taken: set by no_ack_buffer_messages under NO ACK, 8 by default; 1 under ACK SEQUENTIAL; ACK PARALLEL MAX otherwise; when full, holds back what fills it<br>deliveries gathered for one host read: set by 1 under NO ACK and ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 65,535; when full, holds back what fills it |
 | Network waits | gathering further deliveries after the first under ACK PARALLEL; cancellation hands over every delivery already gathered: `BATCH TIMEOUT`<br>connection: name resolution, address attempts, TLS, the AMQP handshake, channel open and consume: `connect_timeout_ms`; 30s when omitted<br>a silent connection: driver default, twice the negotiated heartbeat |
-| Driver limits | Consumer prefetch is 1 under ACK SEQUENTIAL and ACK PARALLEL MAX under ACK PARALLEL, at most 65,535; the broker holds back deliveries beyond that window.<br>NO ACK has no prefetch window: while the deliveries Lapin holds wait for the host, Lapin reads nothing more from the connection, so TCP holds the broker back and what the broker has not sent stays in the queue. Heartbeats continue, and the unread connection does not count as a silent broker. What TCP and the broker's flow control hold in flight is lost with the connection, as every NO ACK delivery is.<br>A frame above the negotiated frame_max ends the connection. |
+| Driver limits | Consumer prefetch is 1 under ACK SEQUENTIAL and ACK PARALLEL MAX under ACK PARALLEL, at most 65,535; the broker holds back deliveries beyond that window.<br>NO ACK has no prefetch window: while the deliveries Lapin holds wait for the host, Lapin reads nothing more from the connection, so TCP holds the broker back and what the broker has not sent stays in the queue. Heartbeats continue, and the unread connection does not count as a silent broker. What TCP and the broker's flow control hold in flight is lost with the connection, as every NO ACK delivery is.<br>A frame above the negotiated frame_max ends the connection.<br>AMQP lets a client decline no message body, so the body of a delivery above max_message_size still crosses the network: Lapin reads it, one frame at a time, before the next delivery. The broker drops a rejected delivery, or routes it to the queue's dead-letter exchange where one is configured. |
 | Stalled-peer checks | `STALLED PEER connect_timeout_ms` |
 
 See the [RABBITMQ QUEUE capability and mirror reference](connector-capabilities.md#rabbitmq-queue-ingest).
@@ -2545,6 +2545,28 @@ A payload its codec refuses is consumed and acknowledged, and its decode rejecti
 ingestor's own error arms; see [When The Codec Refuses A
 Payload](#when-the-codec-refuses-a-payload).
 
+#### Messages larger than the client allows
+
+A `RABBITMQ QUEUE` ingestor never holds a message body larger than its client's
+`max_message_size`; see [RabbitMQ client](#rabbitmq-client). A delivery announces the size of its
+body before any of the body arrives. When it announces more than the limit, the client reads the
+body past one frame at a time and keeps none of it. AMQP gives a client no way to decline a body,
+so its bytes still cross the network, at no more than one frame in memory. The message never
+becomes a row, so no error arm sees it, and what happens to it depends on the mode:
+
+- In `ACK SEQUENTIAL` and `ACK PARALLEL`, the instance rejects the delivery without requeue. The
+  broker drops it, or routes it to the queue's dead-letter exchange where one is configured, and
+  never delivers it again. Give the queue a dead-letter exchange to keep such messages.
+- In `MODE NO ACK`, the broker removed the message when it sent it.
+
+Either way, Nervix counts the message in `nervix_ingestor_oversized_payloads_total`, which
+`DESCRIBE INGESTOR` shows, and always reports it as a `LIMIT` failure naming the queue, the body's
+size and the limit, for example `RABBITMQ delivery from queue 'orders' has a body of 307200 bytes,
+larger than the client's max_message_size of 65536 bytes`. The deliveries after it are read as
+usual; one read before it in the same `ACK PARALLEL` batch reaches the graph first. A message the
+broker itself refuses is larger than the broker's own `max_message_size`, which no client can
+raise.
+
 #### Queue verification and broker errors
 
 Nervix verifies the queue by starting a consumer on the configured name. The broker's answer to
@@ -2598,6 +2620,23 @@ client's `connect_timeout_ms`, 30 seconds when it is left out; the broker certif
 host `addr` names. A connection that fails or runs out of that deadline, including a name that does
 not resolve, cannot start a consumer or acknowledge any deliveries. For how Nervix reports and
 retries these failures, see [queue verification and broker errors](#queue-verification-and-broker-errors).
+
+Every `RABBITMQ QUEUE` ingestor reads `max_message_size` in the client's `INGESTOR` block: the
+largest message body, in bytes, the client assembles for an instance. It is a positive count with
+no default, and `CREATE RABBITMQ QUEUE INGESTOR` refuses a client that does not set it before commit,
+with `missing client config key 'max_message_size' in INGESTOR, required by RABBITMQ QUEUE
+ingestor`. A client used only by emitters needs none, and emitters do not read it. RabbitMQ never
+tells a client its own `max_message_size`, 16 MiB by default since RabbitMQ 4.0.1 and at most 512
+MiB, so choose the limit from the messages the queue carries and the memory the node can give
+them: every delivery an instance holds may be that large, up to `no_ack_buffer_messages` deliveries
+under `NO ACK`, one under `ACK SEQUENTIAL` and `MAX` under `ACK PARALLEL`. A larger message is
+handled as [Messages larger than the client allows](#messages-larger-than-the-client-allows)
+describes.
+
+```plexus
+CREATE RABBITMQ CLIENT orders_broker CONFIG { 'addr' = 'amqp://rabbitmq.example.net:5672' }
+  INGESTOR { 'max_message_size' = 1048576 };
+```
 
 A `RABBITMQ QUEUE` ingestor in `MODE NO ACK` reads `no_ack_buffer_messages` in the client's
 `INGESTOR` block: the most deliveries the client holds for an instance before it stops reading the

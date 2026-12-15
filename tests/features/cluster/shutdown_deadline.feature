@@ -33,13 +33,13 @@ Feature: Process shutdown and its timeout
     Then the server process exits with status 0 within "30s" of the last signal
     And the server process log contains "shutdown terminal-teardown phase finished outcome=Abandoned"
     And the server process log contains "the process did not exit within the task grace period after its node stopped; exiting now"
-    And the server process log contains "step=stopping the native runtime and its blocking threads grace_period=2s exit_status=0"
+    And the server process log contains "step=stopping the native runtime and its blocking threads shutdown_task_grace_period=2s exit_status=0"
 
   Scenario: A node exits within its task grace period once its teardown has finished, though an exit handler never returns
-    # Every node loads ONNX Runtime to detect what it can run. Once, the exit handler that library
-    # registers, which the C library runs after main returns, waited for a thread of the library
-    # that was stuck, and kept a stopped node alive. This process registers an exit handler that
-    # never returns in its place.
+    # The C library runs the exit handlers of the libraries a process loaded once main returns.
+    # ONNX Runtime's once waited there for its telemetry upload, which the server now keeps off
+    # (the next scenario); a handler that never returns must still not keep a stopped node alive.
+    # This process registers an exit handler that never returns.
     Given a nervix-server process is started with these launch inputs
       | source      | name                                   | value |
       | environment | NERVIX_TEST_EXIT_HANDLER_NEVER_RETURNS | 1     |
@@ -48,7 +48,24 @@ Feature: Process shutdown and its timeout
     Then the server process exits with status 0 within "30s" of the last signal
     And the server process log contains "shutdown terminal-teardown phase finished outcome=Completed"
     And the server process log contains "the process did not exit within the task grace period after its node stopped; exiting now"
-    And the server process log contains "step=running the exit handlers of the libraries the process loaded grace_period=3s exit_status=0"
+    And the server process log contains "step=running the exit handlers of the libraries the process loaded shutdown_task_grace_period=3s exit_status=0"
+
+  Scenario: A node keeps ONNX Runtime's telemetry off, so it sends nothing and its exit waits for no upload
+    # Every node loads ONNX Runtime to detect what it can run, and the official build sends
+    # telemetry to Microsoft by default: about nine seconds after the library starts, it uploads a
+    # report over HTTPS, and at exit its clean-up waits, without a limit, for an upload that has
+    # not finished. Every upload here goes through a proxy that never answers, so none would ever
+    # finish, and nothing in the server's environment turns the telemetry off: only the server
+    # can. The node runs past the first upload before it is stopped.
+    Given HTTP proxy "telemetry" is running and never answers
+    And a nervix-server process is started whose environment names HTTP proxy "telemetry" and holds no variable that turns ONNX Runtime's telemetry off
+    When physical time passes for "15s"
+    And the server process receives SIGTERM
+    Then the server process exits with status 0 within "30s" of the last signal
+    And the server process log contains "shutdown terminal-teardown phase finished outcome=Completed"
+    And the server process log does not contain "the process did not exit within the task grace period"
+    And HTTP proxy "telemetry" has carried no request
+    And the server process wrote nothing to its cache directory
 
   Scenario Outline: A node with nowhere to move saves what it holds and stops in a <pace> domain
     Given a nervix-server process is started with shutdown timeout "5s"

@@ -14,6 +14,9 @@ set -eu
 # stretch the interval. A call that returns later restarts the schedule from its return: the next
 # record leaves a whole interval after it, and the load never catches up with a burst.
 #
+# A keyed load reads each line as a key, a tab and the record, and lets the producer's consistent
+# partitioner place the record in the partition the CRC32 of its key selects.
+#
 # While the load's hold file exists and names a count of records the load has already produced,
 # the load waits, so the source stops at a known boundary; the runner moves the boundary by
 # rewriting the file and releases the load by removing it. An empty hold file holds the load where
@@ -22,6 +25,7 @@ topic="${CHAOS_LOAD_TOPIC:-chaos_input}"
 stop_file="/opt/chaos/traffic/${CHAOS_LOAD_STOP_FILE:-stop-load}"
 hold_file="/opt/chaos/traffic/${CHAOS_LOAD_HOLD_FILE:-hold-load}"
 interval_ms="${CHAOS_LOAD_INTERVAL_MS}"
+keyed="${CHAOS_LOAD_KEYED:-false}"
 catch_up_ms=$((interval_ms / 2))
 
 # Reads the uptime clock in milliseconds. /proc/uptime reports hundredths of a second, and reading
@@ -63,10 +67,15 @@ while IFS= read -r record; do
     if [ -e "${stop_file}" ]; then
         break
     fi
-    if ! printf '%s\n' "${record}" | kcat -b broker:9092 -P -t "${topic}"; then
+    if [ "${keyed}" = true ]; then
+        printf '%s\n' "${record}" \
+            | kcat -b broker:9092 -P -t "${topic}" -K '\t' -X topic.partitioner=consistent
+    else
+        printf '%s\n' "${record}" | kcat -b broker:9092 -P -t "${topic}"
+    fi || {
         printf 'load failure: kcat did not deliver record %d to %s\n' "$((produced + 1))" "${topic}" >&2
         exit 1
-    fi
+    }
     produced=$((produced + 1))
     read_clock
     if [ "$((clock_ms - due_ms))" -le "${catch_up_ms}" ]; then

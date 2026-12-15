@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use ahash::RandomState;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_interconnect::EntityGatePurpose;
+use nervix_interconnect::{EntityDrainRequest, EntityGatePurpose};
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::{
     ClusterNodeName, CoordinationIdentity, DomainName, DomainNodeRef, DomainNodeUnitRef,
@@ -33,10 +33,10 @@ use nervix_primitives::{
 };
 
 use super::{
-    BranchQuiesceDepths, BranchQuiesceGauges, EntityAlterHold, EntityGateHold, EntityGateOperation,
-    EntityGateOperationError, EntityGateScope, NodeQuiesceCounters, NodeQuiesceWorkGuard,
-    OutputBufferQuiesceGauge, OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch,
-    RelayDispatchGate, RelayDispatchGateLease, Runtime,
+    BranchQuiesceDepths, BranchQuiesceGauges, DomainAlterations, EntityAlterHold, EntityGateHold,
+    EntityGateOperation, EntityGateOperationError, EntityGateScope, NodeQuiesceCounters,
+    NodeQuiesceWorkGuard, OutputBufferQuiesceGauge, OwnershipHandoffFreezeState,
+    OwnershipHandoffFreezeWatch, RelayDispatchGate, RelayDispatchGateLease, Runtime,
 };
 
 const RANDOM_ITERATIONS: usize = 1_000;
@@ -80,6 +80,121 @@ where
 {
     check_random(invariant.clone(), RANDOM_ITERATIONS);
     check_pct(invariant, PCT_ITERATIONS, PCT_DEPTH);
+}
+
+#[test]
+fn shuttle_alteration_release_wakes_two_waiters_and_grants_one_guard_at_a_time() {
+    explore(|| {
+        nervix_primitives::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .assured("the modeled runtime needs no external resources")
+            .block_on(async {
+                let domain = DomainName::parse("backup").assured("the fixture domain is valid");
+                let alterations = DomainAlterations::default();
+                let owner = alterations
+                    .try_begin(&domain)
+                    .assured("the first operation holds the guard");
+                let entered = Arc::new(AtomicBool::new(false));
+                let waiter = |alterations: DomainAlterations,
+                              domain: DomainName,
+                              entered: Arc<AtomicBool>,
+                              subscribed: oneshot::Sender<()>| {
+                    nervix_primitives::task::spawn(async move {
+                        let mut first_release =
+                            std::pin::pin!(alterations.wait_for_release(&domain));
+                        assert!(futures_util::poll!(first_release.as_mut()).is_pending());
+                        subscribed
+                            .send(())
+                            .assured("the holder waits for both subscriptions");
+                        first_release.await;
+                        let guard = loop {
+                            nervix_primitives::task::consume_budget().await;
+                            if let Some(guard) = alterations.try_begin(&domain) {
+                                break guard;
+                            }
+                            alterations.wait_for_release(&domain).await;
+                        };
+                        assert!(
+                            !entered.swap(true, Ordering::SeqCst),
+                            "only one guard is live for the domain"
+                        );
+                        nervix_primitives::task::yield_now().await;
+                        entered.store(false, Ordering::SeqCst);
+                        drop(guard);
+                    })
+                };
+                let (first_subscribed, first_ready) = oneshot::channel();
+                let (second_subscribed, second_ready) = oneshot::channel();
+                let first = waiter(
+                    alterations.clone(),
+                    domain.clone(),
+                    entered.clone(),
+                    first_subscribed,
+                );
+                let second = waiter(
+                    alterations.clone(),
+                    domain.clone(),
+                    entered.clone(),
+                    second_subscribed,
+                );
+                first_ready.await.assured("the first waiter registered");
+                second_ready.await.assured("the second waiter registered");
+                assert!(!entered.load(Ordering::SeqCst));
+                drop(owner);
+                first.await.assured(CHECK_TASK_JOINS);
+                second.await.assured(CHECK_TASK_JOINS);
+                assert!(!alterations.is_active(&domain));
+            });
+    });
+}
+
+#[test]
+fn shuttle_cancelling_an_alteration_release_wait_removes_its_receiver() {
+    explore(|| {
+        nervix_primitives::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .assured("the modeled runtime needs no external resources")
+            .block_on(async {
+                let domain = DomainName::parse("backup").assured("the fixture domain is valid");
+                let alterations = DomainAlterations::default();
+                let guard = alterations
+                    .try_begin(&domain)
+                    .assured("the first operation holds the guard");
+                let (subscribed, observing) = oneshot::channel();
+                let observed = alterations.clone();
+                let observed_domain = domain.clone();
+                let waiter = nervix_primitives::task::spawn(async move {
+                    let mut waiting = std::pin::pin!(observed.wait_for_release(&observed_domain));
+                    assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+                    subscribed
+                        .send(())
+                        .assured("the caller waits for registration");
+                    waiting.await;
+                });
+                observing
+                    .await
+                    .assured("the task registered before cancellation");
+                waiter.abort();
+                assert!(waiter.await.is_err());
+                let active = alterations
+                    .active
+                    .get(&domain)
+                    .assured("the holder still has its guard");
+                assert_eq!(
+                    active
+                        .released
+                        .as_ref()
+                        .assured("the first wait creates the channel")
+                        .receiver_count(),
+                    0
+                );
+                drop(active);
+                drop(guard);
+                assert!(!alterations.is_active(&domain));
+            });
+    });
 }
 
 /// A fence deadline no check outlives, so only a release ends an engagement.
@@ -900,7 +1015,7 @@ fn shuttle_an_ownership_handoff_freeze_observation_registers_before_its_read() {
 
 /// The capture freeze follows the participant's real force-flush completion, even when the
 /// drain-status owner observes work between the route's output and obligation updates.
-fn handoff_freeze_follows_admitted_route_flush() {
+fn handoff_freeze_follows_admitted_route_flush(deadline: Instant) {
     shuttle::future::block_on(async {
         let runtime = Runtime::default();
         let domain = DomainName::parse("default").assured("valid domain");
@@ -913,7 +1028,6 @@ fn handoff_freeze_follows_admitted_route_flush() {
         let counters = runtime.node_quiesce_counters(&domain, entity.clone());
         let mut participant = runtime.force_flush_participant(&domain, counters.clone());
         counters.admit(1);
-        runtime.force_flush_domain(&domain);
         let observation = StdArc::new(AtomicBool::new(false));
         let freeze = Arc::new(OwnershipHandoffFreezeWatch::new(
             &runtime,
@@ -925,14 +1039,18 @@ fn handoff_freeze_follows_admitted_route_flush() {
                 .is_drained()
         );
         assert!(!freeze.observe().is_frozen());
+        let request = held_ownership_drain(&runtime, &domain, targets, deadline);
+        let held = runtime
+            .entity_drain(&request)
+            .assured("the observation names the held gate");
 
         let flushing_freeze = freeze.clone();
         let published_output = observation.clone();
         let flush = nervix_primitives::task::spawn(async move {
             let completion = participant
-                .pending_completion()
-                .assured("participant remains available")
-                .assured("this participant owes the requested generation");
+                .changed()
+                .await
+                .assured("the node driving the drain requests the participant's flush");
             assert!(!flushing_freeze.observe().is_frozen());
             // This records publication without contributing a modeled ordering or wakeup.
             published_output.store(true, Ordering::SeqCst);
@@ -945,33 +1063,15 @@ fn handoff_freeze_follows_admitted_route_flush() {
             assert!(completion.complete());
         });
         let freezing_runtime = runtime.clone();
-        let freezing_domain = domain.clone();
-        let freezing_targets = targets.clone();
         let freeze_task = nervix_primitives::task::spawn(async move {
-            while !freezing_runtime
-                .freeze_drained_ownership_handoff(
-                    &coordination(),
-                    &freezing_domain,
-                    &[],
-                    &freezing_targets,
-                )
-                .is_drained()
-            {
-                nervix_primitives::task::yield_now().await;
-            }
+            let status = freezing_runtime
+                .drain_held_entity_gate(held, |_, _, _| Ok(()), |_| {})
+                .await
+                .assured("the participant's completion answers the drain");
+            assert!(status.is_drained());
             assert!(
                 observation.load(Ordering::SeqCst),
                 "capture follows publication of admitted output"
-            );
-            assert!(
-                freezing_runtime
-                    .entity_drain_status(
-                        &freezing_domain,
-                        &[],
-                        &freezing_targets,
-                        EntityGatePurpose::OwnershipHandoff
-                    )
-                    .is_drained()
             );
         });
         flush.await.assured(CHECK_TASK_JOINS);
@@ -982,7 +1082,82 @@ fn handoff_freeze_follows_admitted_route_flush() {
 
 #[test]
 fn shuttle_an_ownership_handoff_freezes_only_after_admitted_route_flush_completes() {
-    explore(handoff_freeze_follows_admitted_route_flush);
+    let deadline = far_future_deadline(Instant::now());
+    explore(move || handoff_freeze_follows_admitted_route_flush(deadline));
+}
+
+fn held_ownership_drain(
+    runtime: &Runtime,
+    domain: &DomainName,
+    targets: EntityGateTargets,
+    deadline: Instant,
+) -> EntityDrainRequest {
+    let coordination = coordination();
+    let purpose = EntityGatePurpose::OwnershipHandoff;
+    let operation = Arc::new(EntityGateOperation::new(
+        EntityGateScope::new(domain, &[], &targets, purpose),
+        deadline,
+    ));
+    operation.complete(EntityAlterHold {
+        coordination: coordination.clone(),
+        gates: EntityGateHold {
+            gates: Vec::new(),
+            branch_gates: Vec::new(),
+        },
+        targets,
+        purpose,
+        quiesced_ingestors: Vec::new(),
+    });
+    runtime
+        .inner
+        .entity_gate_holds
+        .insert(coordination.clone(), operation);
+    EntityDrainRequest {
+        coordination,
+        domain: domain.clone(),
+    }
+}
+
+#[test]
+fn shuttle_a_released_entity_drain_leaves_no_capture_freeze() {
+    let deadline = far_future_deadline(Instant::now());
+    explore(move || {
+        shuttle::future::block_on(async move {
+            let runtime = Runtime::default();
+            let domain = DomainName::parse("default").assured("valid domain");
+            let entity = NodeRef::new(
+                ModelKind::Ingestor,
+                ModelName::parse("source").assured("valid source"),
+            );
+            let targets =
+                EntityGateTargets::Units(vec![NodeUnitRef::new(entity.clone(), Unit::SINGLE)]);
+            let freeze = OwnershipHandoffFreezeWatch::new(&runtime, entity.in_domain(&domain));
+            let request = held_ownership_drain(&runtime, &domain, targets, deadline);
+            let held = runtime
+                .entity_drain(&request)
+                .assured("the observation names the held gate");
+            let draining_runtime = runtime.clone();
+            let drain = nervix_primitives::task::spawn(async move {
+                draining_runtime
+                    .drain_held_entity_gate(held, |_, _, _| Ok(()), |_| {})
+                    .await
+            });
+            runtime
+                .release_entity_gate_operation(&request.coordination, &domain)
+                .await
+                .assured("the operation releases the held gate");
+            if let Ok(status) = drain.await.assured(CHECK_TASK_JOINS) {
+                assert!(
+                    status.is_drained(),
+                    "a completed observation took up the hold"
+                );
+            }
+            assert!(
+                !freeze.observe().is_frozen(),
+                "release clears the freeze whichever task observed first"
+            );
+        })
+    });
 }
 
 fn taking_up_a_hold_as_its_deadline_ends_it_either_keeps_it_or_is_refused(anchor: Instant) {

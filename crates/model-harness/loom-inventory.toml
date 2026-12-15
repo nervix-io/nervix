@@ -379,7 +379,7 @@ test = "runtime::client_ingestor::loom_models::loom_a_client_batch_racing_a_quie
 failure = "a client batch was admitted after a quiesce whose drain did not count it"
 id = "runtime.client-ingestor.drain-loads-the-roots"
 invariant = "runtime.client-ingestor.admission-fence"
-original = "self.outstanding.fetch_add(0, Ordering::AcqRel)"
+original = "self.outstanding.read()"
 path = "src/runtime_ack.rs"
 weakened = "self.outstanding.load(Ordering::Acquire)"
 
@@ -387,13 +387,9 @@ weakened = "self.outstanding.load(Ordering::Acquire)"
 failure = "a client batch was admitted after a quiesce whose drain did not count it"
 id = "runtime.client-ingestor.handoff-drain-loads-the-roots"
 invariant = "runtime.client-ingestor.admission-fence"
-original = """
-        self.ownership_handoff_outstanding
-            .fetch_add(0, Ordering::AcqRel)"""
+original = "self.ownership_handoff_outstanding.read()"
 path = "src/runtime_ack.rs"
-weakened = """
-        self.ownership_handoff_outstanding
-            .load(Ordering::Acquire)"""
+weakened = "self.ownership_handoff_outstanding.load(Ordering::Acquire)"
 
 [[invariant]]
 claim = "A batch a node publishes into a relay while a drain observes the domain is never missing from the observation: the relay admits the batch before the node lets it go, the observation reads every relay's admission sequence before and after the node's count, and acquiring the node's release makes the admission visible to the closing read."
@@ -437,9 +433,23 @@ test = "runtime::local_drain::loom_models::loom_a_batch_its_owner_hands_on_while
 failure = "a drain observation reported no work while a relay handed a batch on to its consumer"
 id = "runtime.local-drain.relaxed-hand-on"
 invariant = "runtime.local-drain.handed-on-batch"
-original = "self.handed_on.fetch_add(1, Ordering::Release);"
+original = "self.handed_on.hand_on(Ordering::Release);"
 path = "src/runtime/relay_transit.rs"
-weakened = "self.handed_on.fetch_add(1, Ordering::Relaxed);"
+weakened = "self.handed_on.hand_on(Ordering::Relaxed);"
+
+[[invariant]]
+claim = "A release either precedes the drain's armed reading and is visible to it, or sees the registration in the work-count word and wakes the observer."
+id = "runtime.entity-drain.registration"
+package = "nervix-server"
+test = "runtime_drain_count::loom_models::loom_a_drain_read_and_a_release_cannot_miss_each_other"
+
+[[qualification]]
+failure = "a drain saw outstanding work but the last release saw no observer"
+id = "runtime.entity-drain.omit-registration"
+invariant = "runtime.entity-drain.registration"
+original = "self.word.fetch_or(OBSERVED, Ordering::AcqRel);"
+path = "src/runtime_drain_count.rs"
+weakened = "self.word.fetch_or(0, Ordering::AcqRel);"
 
 [[invariant]]
 claim = "A message a force flush resumed is admitted work to a drain observation that sees the flush complete: the participant resumes the message before it completes its obligation, the observation reads the obligations before the node's work, and acquiring the completion makes the resumed message visible."

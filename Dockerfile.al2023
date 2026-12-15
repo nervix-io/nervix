@@ -29,7 +29,6 @@ ARG FLATBUFFERS_SHA256=f81c3162b1046fe8b84b9a0dbdd383e24fdbcf88583b9cb6028f90d04
 ARG SYSBENCH_VERSION=1.0.20
 ARG SYSBENCH_SHA256=e8ee79b1f399b2d167e6a90de52ccc90e52408f7ade1b9b7135727efe181347f
 
-ARG SONIC_PARALLELISM=2
 ARG SONIC_TARGET_CPUS=x86-64-v3
 # Empty builds the release artifacts. A Deloxide selection, deloxide, deloxide-order or
 # deloxide-stress, builds the artifacts of the diagnostic image instead, which only the diagnostic
@@ -69,7 +68,6 @@ ARG FLATBUFFERS_VERSION
 ARG FLATBUFFERS_SHA256
 ARG SYSBENCH_VERSION
 ARG SYSBENCH_SHA256
-ARG SONIC_PARALLELISM
 ARG SONIC_TARGET_CPUS
 ARG NERVIX_DIAGNOSTIC_SELECTION
 ARG KACHE_S3_BUCKET
@@ -126,6 +124,11 @@ RUN dnf --releasever=latest install -y --setopt=install_weak_deps=False --allowe
     && ln -s /usr/bin/gcc14-g++ /usr/local/bin/g++ \
     && ln -s /usr/bin/python3.13 /usr/local/bin/python3
 
+# The sizing owner of every local and CI build. Each build below asks it, right before it starts,
+# how many compilers to run, from the CPUs and memory this build container has then; a build that
+# runs several Cargo builds starts them in a run of it, which admits each when there is room.
+COPY --chmod=0755 scripts/build_parallelism.py /usr/local/bin/build-parallelism
+
 # The runner diagnostics' sysbench, which Amazon Linux 2023 does not package: its release, checked
 # against its pinned checksum, built with the GCC above.
 RUN curl -L --proto '=https' --tlsv1.2 -sSf --retry 5 \
@@ -137,7 +140,7 @@ RUN curl -L --proto '=https' --tlsv1.2 -sSf --retry 5 \
     && cd /tmp/sysbench \
     && ./autogen.sh \
     && ./configure --prefix=/usr/local --without-mysql \
-    && make -j"$(nproc)" \
+    && make -j"$(build-parallelism jobs sysbench)" \
     && make install \
     && cd / \
     && test "$(sysbench --version)" = "sysbench ${SYSBENCH_VERSION}" \
@@ -182,7 +185,7 @@ RUN curl -L --proto '=https' --tlsv1.2 -sSf \
         -DFLATBUFFERS_BUILD_SHAREDLIB=OFF \
         -DFLATBUFFERS_BUILD_TESTS=OFF \
         -DFLATBUFFERS_INSTALL=OFF \
-    && cmake --build /tmp/flatbuffers-build --target flatc --parallel \
+    && cmake --build /tmp/flatbuffers-build --target flatc --parallel "$(build-parallelism jobs flatc)" \
     && install -m 0755 /tmp/flatbuffers-build/flatc /usr/local/bin/flatc \
     && test "$(flatc --version)" = "flatc version ${FLATBUFFERS_VERSION}" \
     && rm -rf /tmp/flatbuffers.tar.gz /tmp/flatbuffers-src /tmp/flatbuffers-build
@@ -276,7 +279,7 @@ RUN case "${BUILDARCH}" in \
 # each crate published, so a later compatible release of one of their dependencies can neither
 # change nor break them. The build below mounts its own registry cache, so the sources fetched here
 # are not kept in the layer.
-RUN cargo install --locked \
+RUN build-parallelism cargo release-tools -- install --locked \
     "cargo-auditable@${CARGO_AUDITABLE_VERSION}" \
     "cargo-sonic@${CARGO_SONIC_VERSION}" \
     && rm -rf "${CARGO_HOME}/registry" "${CARGO_HOME}/git"
@@ -322,6 +325,11 @@ ARG NERVIX_CRYPTO_MODULE
 # new content and the image would carry older code under this revision. The build therefore makes
 # every copied file newer than any earlier build first, and kache answers each crate whose content
 # did not change from its cache.
+#
+# cargo-sonic builds one payload of the server for the baseline CPU and one for each target CPU. It
+# starts as many payload builds at once as there are payloads, through the Cargo it finds on PATH,
+# which inside the sizing owner's run admits each build when this container has room for it and
+# sizes its compilers. So no count of its own decides how many payloads build together.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/app/target,sharing=locked \
@@ -376,9 +384,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
       -type f -exec touch -c {} + \
     && python3 -m scripts.runner_diagnostics --label "${KACHE_MANIFEST_KEY}" --output /tmp/runner-diagnostics --storage-path /app/target \
     && rustup target add "${RUST_TARGET}" wasm32-unknown-unknown \
-    && wasm_bindgen_bin="$(python3 scripts/wasm_bindgen.py install)" \
+    && wasm_bindgen_bin="$(build-parallelism run --target-dir /app/target --recipe-jobs '' -- python3 scripts/wasm_bindgen.py install)" \
     && cd crates/web-console \
-    && PATH="${wasm_bindgen_bin}:${PATH}" RUSTFLAGS="-D warnings" trunk build --release --offline \
+    && PATH="${wasm_bindgen_bin}:${PATH}" RUSTFLAGS="-D warnings" build-parallelism run --target-dir /app/target --recipe-jobs '' -- trunk build --release --offline \
     && cd /app \
     && case "${NERVIX_LOCAL_BUILD}" in \
     "") \
@@ -391,9 +399,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
           && export AWS_LC_FIPS_SYS_USE_SYSTEM=0 ;; \
         *) echo "unknown NERVIX_CRYPTO_MODULE=${NERVIX_CRYPTO_MODULE}" >&2; exit 1 ;; \
         esac \
-        && cargo sonic --target-cpus="${SONIC_TARGET_CPUS}" --parallelism="${SONIC_PARALLELISM}" --loader bundle --auditable build --release --target "${RUST_TARGET}" --package nervix-server --bin nervix-server ${release_features:+--features ${release_features}} \
-        && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-cli ${release_features:+--features ${release_features}} \
-        && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-plexus-format \
+        && sonic_payloads="$(( $(printf '%s\n' "${SONIC_TARGET_CPUS}" | tr ',' '\n' | grep -c .) + 1 ))" \
+        && build-parallelism run --target-dir /app/target --recipe-jobs '' -- \
+          cargo-sonic sonic --target-cpus="${SONIC_TARGET_CPUS}" --parallelism="${sonic_payloads}" --loader bundle --auditable build --release --target "${RUST_TARGET}" --package nervix-server --bin nervix-server ${release_features:+--features ${release_features}} \
+        && build-parallelism cargo nervix-cli -- auditable build --release --target "${RUST_TARGET}" --package nervix-cli ${release_features:+--features ${release_features}} \
+        && build-parallelism cargo nervix-plexus-format -- auditable build --release --target "${RUST_TARGET}" --package nervix-plexus-format \
         && mkdir -p "${release_artifacts}" \
         && cp "/app/target/sonic/${RUST_TARGET}/release/nervix-server" "${release_artifacts}/nervix-server" \
         && cp -R "/app/target/sonic/${RUST_TARGET}/release/nervix-server.bundle" "${release_artifacts}/nervix-server.bundle" \
@@ -410,10 +420,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
             --output "${release_artifacts}/fips-build.toml"; \
         fi;; \
       deloxide | deloxide-order | deloxide-stress) \
-        cargo auditable build --release --target "${RUST_TARGET}" --package nervix-server --bin nervix-server --features "${NERVIX_DIAGNOSTIC_SELECTION}" \
-        && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-cli \
-        && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-plexus-format \
-        && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-deadlock --features report-tool --bin nervix-deadlock-report \
+        build-parallelism cargo nervix-server -- auditable build --release --target "${RUST_TARGET}" --package nervix-server --bin nervix-server --features "${NERVIX_DIAGNOSTIC_SELECTION}" \
+        && build-parallelism cargo nervix-cli -- auditable build --release --target "${RUST_TARGET}" --package nervix-cli \
+        && build-parallelism cargo nervix-plexus-format -- auditable build --release --target "${RUST_TARGET}" --package nervix-plexus-format \
+        && build-parallelism cargo nervix-deadlock-report -- auditable build --release --target "${RUST_TARGET}" --package nervix-deadlock --features report-tool --bin nervix-deadlock-report \
         && mkdir -p /artifacts/diagnostic \
         && cp "/app/target/${RUST_TARGET}/release/nervix-server" /artifacts/diagnostic/nervix-server \
         && cp "/app/target/${RUST_TARGET}/release/nervix-cli" /artifacts/diagnostic/nervix-cli \
@@ -425,18 +435,18 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
       unset CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS \
       && profile_flag= \
       && if [ "${NERVIX_LOCAL_BUILD}" = release ]; then profile_flag=--release; fi \
-      && CARGO_TARGET_DIR=/app/target/local cargo build ${profile_flag} --target "${RUST_TARGET}" \
+      && CARGO_TARGET_DIR=/app/target/local build-parallelism cargo local-server-and-cli -- build ${profile_flag} --target "${RUST_TARGET}" \
         --package nervix-server --bin nervix-server --package nervix-cli --bin nervix-cli \
       && mkdir -p /artifacts/local \
       && cp "/app/target/local/${RUST_TARGET}/${NERVIX_LOCAL_BUILD}/nervix-server" /artifacts/local/nervix-server \
       && cp "/app/target/local/${RUST_TARGET}/${NERVIX_LOCAL_BUILD}/nervix-cli" /artifacts/local/nervix-cli;; \
     deloxide | deloxide-order | deloxide-stress) \
       unset CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS \
-      && CARGO_TARGET_DIR=/app/target/local/deloxide cargo build --release --target "${RUST_TARGET}" \
+      && CARGO_TARGET_DIR=/app/target/local/deloxide build-parallelism cargo local-diagnostic-server -- build --release --target "${RUST_TARGET}" \
         --package nervix-server --bin nervix-server --features "${NERVIX_LOCAL_BUILD}" \
-      && CARGO_TARGET_DIR=/app/target/local cargo build --release --target "${RUST_TARGET}" \
+      && CARGO_TARGET_DIR=/app/target/local build-parallelism cargo local-cli -- build --release --target "${RUST_TARGET}" \
         --package nervix-cli --bin nervix-cli \
-      && CARGO_TARGET_DIR=/app/target/local cargo build --release --target "${RUST_TARGET}" \
+      && CARGO_TARGET_DIR=/app/target/local build-parallelism cargo local-deadlock-report -- build --release --target "${RUST_TARGET}" \
         --package nervix-deadlock --features report-tool --bin nervix-deadlock-report \
       && mkdir -p /artifacts/local \
       && cp "/app/target/local/deloxide/${RUST_TARGET}/release/nervix-server" /artifacts/local/nervix-server \
@@ -470,8 +480,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && export KACHE_CONFIG=/tmp/kache.toml KACHE_NAMESPACE="${KACHE_MANIFEST_KEY}" \
     && kache daemon start \
     && trap 'build_status=$?; python3 scripts/publish_kache_report.py /tmp/kache-report || true; kache stats || true; kache daemon stop >/dev/null 2>&1 || true; exit "${build_status}"' EXIT \
-    && cargo install --locked maturin --version 1.16.0 \
-    && maturin build --manifest-path crates/client-python/Cargo.toml --interpreter python3 \
+    && build-parallelism cargo maturin -- install --locked maturin --version 1.16.0 \
+    && build-parallelism run --target-dir /app/target --recipe-jobs '' -- \
+        maturin build --manifest-path crates/client-python/Cargo.toml --interpreter python3 \
         --target x86_64-unknown-linux-gnu ${wheel_profile} --auditwheel skip --out /artifacts/chaos-client \
     && python3 scripts/kache_remote.py publish --job-status success /tmp/kache-report
 

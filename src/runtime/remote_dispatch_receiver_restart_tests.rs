@@ -5,9 +5,11 @@
 //! - **Owns.** Focused tests of what a sender does with a delivery whose receiver returned as a new
 //!   run before membership removed it: a batch no run can have admitted reaches the new run once,
 //!   one the earlier run may have admitted ends as indeterminate, and neither waits for an answer
-//!   that no run can give.
-//! - **Depends on.** Production remote dispatch over authenticated loopback transports and the
-//!   runtime test fixtures.
+//!   that no run can give. It also owns the Deloxide lane's entry points for the interrupted-body
+//!   and cancelled-grant tests, which start the deadlock detector before the fixture binds its
+//!   transports.
+//! - **Depends on.** Production remote dispatch over authenticated loopback transports, the
+//!   runtime test fixtures and, in a `deloxide` build, the diagnostic run of `nervix-deadlock`.
 //! - **Must not know.** Relay graphs, placement or connector behavior.
 
 #![cfg_attr(
@@ -347,6 +349,19 @@ async fn a_body_broken_after_grant_is_resent_once_at_the_next_position() {
     receiver.stop().await;
 }
 
+/// Runs the interrupted-body test above in a fresh diagnostic process of the Deloxide lane. The
+/// detector starts first, because binding the fixture's transports constructs the tracked lock of
+/// their relay body faults.
+#[cfg(all(feature = "deloxide", feature = "testing"))]
+#[test]
+fn diagnostic_relay_body_interruption() {
+    let directory = std::env::var_os("NERVIX_DEADLOCK_EVIDENCE_DIRECTORY")
+        .map(nervix_deadlock::EvidenceDirectory::new);
+    nervix_deadlock::DiagnosticRun::start(directory)
+        .assured("this fresh diagnostic process starts its detector once, before its transports");
+    a_body_broken_after_grant_is_resent_once_at_the_next_position();
+}
+
 /// Cancellation can win the race against a broken body. Its terminal verdict likewise proves the
 /// receiver took nothing, so a live sender advances the held batch without losing its ACKs.
 #[cfg(feature = "testing")]
@@ -372,6 +387,19 @@ async fn a_grant_cancelled_before_its_body_is_resent_once_at_the_next_position()
         "the batch arrives once"
     );
     receiver.stop().await;
+}
+
+/// Runs the cancelled-grant test above in a fresh diagnostic process of the Deloxide lane. The
+/// detector starts first, because binding the fixture's transports constructs the tracked lock of
+/// their relay body faults.
+#[cfg(all(feature = "deloxide", feature = "testing"))]
+#[test]
+fn diagnostic_relay_body_cancellation() {
+    let directory = std::env::var_os("NERVIX_DEADLOCK_EVIDENCE_DIRECTORY")
+        .map(nervix_deadlock::EvidenceDirectory::new);
+    nervix_deadlock::DiagnosticRun::start(directory)
+        .assured("this fresh diagnostic process starts its detector once, before its transports");
+    a_grant_cancelled_before_its_body_is_resent_once_at_the_next_position();
 }
 
 /// A node that stops ends its application before its transport. The transport then takes no batch:

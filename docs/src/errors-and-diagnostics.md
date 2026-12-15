@@ -451,7 +451,9 @@ failed, and not whether the leader could not confirm its lease, lost its leaders
 saturated or could not store the entry. The compiler architecture gate refuses such a field, as
 [The Reported-Error Guard](#the-reported-error-guard) describes. The transaction maintenance pass
 and the command-history reclamation report a failed commit resume, inactive-transaction expiry,
-tombstone removal or history reclamation with that whole chain.
+tombstone removal or history reclamation with that whole chain: at `warn`, or at `error`, once, for
+a failure that no retry by the same leader tenure can clear, as [The Leader's
+Maintenance](./control-plane.md#the-leaders-maintenance) describes.
 
 Reports remain typed until these reporting decisions; sensitivity rules continue to apply to every
 context. A boundary renders a failure once and reuses the text: an error arm that fails

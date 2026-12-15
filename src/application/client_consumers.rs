@@ -3,9 +3,10 @@
 //! Layer: edges.
 //! - **Owns.** The local attachment or authenticated interconnect stream for one consumer,
 //!   forwarding its Arrow attempts in chunks one frame within both nodes' relay bounds carries,
-//!   which each node's startup preflight checked carry a chunk, asking the executing node for each
-//!   attempt only once the client took the one before, its settlement, and detaching it when
-//!   either peer disappears.
+//!   which each node's startup preflight checked carry a chunk, asking the delivery owner or the
+//!   executing node for each attempt only once the client took the one before, its settlement,
+//!   withdrawing what waits for the client once the consumer ends, and detaching it when either
+//!   peer disappears.
 //! - **Depends on.** The node's volatile emitter endpoint and the interconnect duplex contract.
 //! - **Must not know.** Session request frames, Plexus text, or graph processing.
 
@@ -32,7 +33,7 @@ use nervix_models::{
 use nervix_primitives::{
     stream::wrappers::ReceiverStream,
     sync::{
-        Arc,
+        Arc, CancellationToken, Mutex as AsyncMutex, StdArc, StdWeak,
         atomic::{AtomicBool, Ordering},
         mpsc, oneshot,
     },
@@ -45,8 +46,8 @@ use uuid::Uuid;
 
 use super::client_link_bounds::ClientLinkBounds;
 use crate::runtime::{
-    ClientEmitterAnswer, ClientEmitterDelivery, ClientEmitterDescription, ClientEmitterRefusal,
-    ClientEmitterResponder, Runtime,
+    ClientEmitterAnswer, ClientEmitterAttempts, ClientEmitterDelivery, ClientEmitterDescription,
+    ClientEmitterRefusal, ClientEmitterResponder, Runtime,
 };
 
 /// The most bytes one delivery chunk of a consumer stream carries. The executing node splits a
@@ -204,8 +205,134 @@ pub(in crate::application) struct ConsumerDelivery {
 pub(in crate::application) struct OpenedConsumerRoute {
     pub(in crate::application) description: ClientEmitterDescription,
     pub(in crate::application) responder: ConsumerResponder,
-    /// The deliveries the client reads, at most [`DELIVERIES_AHEAD`] waiting at a time.
-    pub(in crate::application) deliveries: mpsc::Receiver<ConsumerDelivery>,
+    /// The deliveries the client reads, at most [`DELIVERIES_AHEAD`] waiting at a time, and none
+    /// once the consumer ended.
+    pub(in crate::application) deliveries: ConsumerDeliveries,
+}
+
+/// What a consumer's client reads: the deliveries its route handed it, at most
+/// [`DELIVERIES_AHEAD`] waiting, and the consumer's end, after which it reads nothing more.
+pub(in crate::application) struct ConsumerDeliveries {
+    queue: StdArc<DeliveryQueue>,
+}
+
+/// The deliveries waiting for one consumer's client, which its route and its session share.
+struct DeliveryQueue {
+    /// The deliveries handed to the client that it has not read, which one read at a time takes.
+    waiting: AsyncMutex<mpsc::Receiver<ConsumerDelivery>>,
+    /// Cancelled once the consumer ended.
+    ended: CancellationToken,
+}
+
+/// Where a consumer's route hands deliveries to its client.
+struct DeliveryHandoff {
+    /// The client's queue, with room for [`DELIVERIES_AHEAD`].
+    sender: mpsc::Sender<ConsumerDelivery>,
+    /// The queue itself, to withdraw what waits there once the consumer ended. The route holds it
+    /// weakly, so a client that is gone closes the queue for the route.
+    queue: StdWeak<DeliveryQueue>,
+    /// The queue's end, which `ended` of [`delivery_queue`] also cancels.
+    ended: CancellationToken,
+}
+
+/// A queue for a consumer's client and the handoff its route fills it through. The client reads
+/// nothing more once `ended` or the handoff's own end is cancelled.
+fn delivery_queue(ended: CancellationToken) -> (DeliveryHandoff, ConsumerDeliveries) {
+    let (sender, waiting) = mpsc::channel(DELIVERIES_AHEAD);
+    let queue = StdArc::new(DeliveryQueue {
+        waiting: AsyncMutex::new(waiting),
+        ended: ended.clone(),
+    });
+    let handoff = DeliveryHandoff {
+        sender,
+        queue: StdArc::downgrade(&queue),
+        ended,
+    };
+    (handoff, ConsumerDeliveries { queue })
+}
+
+impl ConsumerDeliveries {
+    /// The next delivery handed to the client, or `None` once the consumer ended, also when a
+    /// delivery waited for the client then: its owner took it back with the consumer.
+    pub(in crate::application) async fn next(&self) -> Option<ConsumerDelivery> {
+        let queue = &self.queue;
+        let mut waiting = queue.waiting.lock().await;
+        let delivery = nervix_primitives::select! {
+            biased;
+            () = queue.ended.cancelled() => None,
+            delivery = waiting.recv() => delivery,
+        };
+        delivery.filter(|_| !queue.ended.is_cancelled())
+    }
+
+    /// Whether the consumer ended, after which no settlement of its attempts can take effect.
+    pub(in crate::application) fn has_ended(&self) -> bool {
+        self.queue.ended.is_cancelled()
+    }
+}
+
+impl DeliveryHandoff {
+    /// Ends the consumer for its client: the client's reads return nothing more, and the delivery
+    /// waiting for it is dropped now rather than at its next read, so its bytes do not outlive the
+    /// attempt its owner took back.
+    async fn end(self) {
+        let Self {
+            sender,
+            queue,
+            ended,
+        } = self;
+        ended.cancel();
+        drop(sender);
+        let Some(queue) = queue.upgrade() else {
+            return;
+        };
+        // A read holding the queue sees the end and lets it go.
+        let mut waiting = queue.waiting.lock().await;
+        waiting.close();
+        while let Ok(withdrawn) = waiting.try_recv() {
+            nervix_primitives::task::consume_budget().await;
+            drop(withdrawn);
+        }
+    }
+}
+
+/// The delivery a client reads for one attempt the delivery owner handed out.
+fn consumer_delivery(attempt: ClientEmitterDelivery) -> ConsumerDelivery {
+    let payload = attempt.payload;
+    ConsumerDelivery {
+        identity: payload.identity,
+        reference: attempt.reference,
+        source: payload.source,
+        branch_fingerprint: payload
+            .branch
+            .map(|branch| *branch.fingerprint().fingerprint()),
+        body: payload.body,
+        members: u32::try_from(payload.members).assured("client batch maximum is at most 65536"),
+        execution_now: payload.execution_now,
+    }
+}
+
+/// Hands the attempts of a consumer on the emitter's own node to its client. It asks the delivery
+/// owner for the next attempt only once the client's queue has room for it, so it never holds one
+/// itself, and once the consumer ended it withdraws what waits for the client.
+async fn route_local(mut attempts: ClientEmitterAttempts, handoff: DeliveryHandoff) {
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let place = nervix_primitives::select! {
+            biased;
+            () = handoff.ended.cancelled() => break,
+            place = handoff.sender.reserve() => match place {
+                Ok(place) => place,
+                // The session stopped reading the consumer.
+                Err(_) => break,
+            },
+        };
+        let Some(attempt) = attempts.next().await else {
+            break;
+        };
+        place.send(consumer_delivery(attempt));
+    }
+    handoff.end().await;
 }
 
 /// Why [`ClientConsumerRouter::open`] attached no consumer.
@@ -332,32 +459,14 @@ impl ClientConsumerRouter {
                 )
                 .await
                 .map_err(|refusal| ConsumerOpenFailure::Refused(refusal_for(refusal)))?;
-            let (responder, mut local) = consumer.split();
-            let (deliveries, received) = mpsc::channel(DELIVERIES_AHEAD);
-            nervix_primitives::task::spawn(async move {
-                while let Some(delivery) = local.recv().await {
-                    let payload = delivery.payload;
-                    let forwarded = ConsumerDelivery {
-                        identity: payload.identity,
-                        reference: delivery.reference,
-                        source: payload.source,
-                        branch_fingerprint: payload
-                            .branch
-                            .map(|branch| *branch.fingerprint().fingerprint()),
-                        body: payload.body,
-                        members: u32::try_from(payload.members)
-                            .assured("client batch maximum is at most 65536"),
-                        execution_now: payload.execution_now,
-                    };
-                    if deliveries.send(forwarded).await.is_err() {
-                        break;
-                    }
-                }
-            });
+            let (responder, attempts) = consumer.split();
+            // The client reads nothing more once the delivery owner ends the consumer.
+            let (handoff, deliveries) = delivery_queue(attempts.ended().child_token());
+            nervix_primitives::task::spawn(route_local(attempts, handoff));
             return Ok(OpenedConsumerRoute {
                 description,
                 responder: ConsumerResponder::Local(responder),
-                deliveries: received,
+                deliveries,
             });
         }
         // Peers rely on this node's committed relay batch bound, so the executing node splits a
@@ -395,7 +504,8 @@ impl ClientConsumerRouter {
             peer_heartbeat,
         } = attached.map_err(ConsumerOpenFailure::Refused)?;
         let (commands, incoming) = mpsc::unbounded_channel();
-        let (deliveries, received) = mpsc::channel(DELIVERIES_AHEAD);
+        // The client reads nothing more once the stream ends, which the relay announces.
+        let (handoff, deliveries) = delivery_queue(CancellationToken::new());
         // The executing node retains no delivery larger than its batch maximum, and the window the
         // consumer was granted holds that maximum.
         let bounds = DeliveryBounds {
@@ -406,7 +516,7 @@ impl ClientConsumerRouter {
             sender,
             receiver,
             incoming,
-            DeliveryRelay::new(deliveries, bounds),
+            DeliveryRelay::new(handoff, bounds),
             self.settings,
             peer_heartbeat,
         ));
@@ -419,7 +529,7 @@ impl ClientConsumerRouter {
         Ok(OpenedConsumerRoute {
             description,
             responder,
-            deliveries: received,
+            deliveries,
         })
     }
 
@@ -645,12 +755,13 @@ async fn serve_owner(
         serving_node = %request.serving_node,
         "attached a consumer another node forwarded"
     );
-    let (responder, deliveries) = consumer.split();
+    let (responder, attempts) = consumer.split();
+    let consumer_ended = attempts.ended();
     // The serving node asks for one delivery at a time, and for the next only once its client took
     // the last one.
     let (fetches, fetched) = mpsc::channel(DELIVERIES_AHEAD);
     let mut forward = nervix_primitives::task::spawn(forward_deliveries(
-        deliveries,
+        attempts,
         fetched,
         answers.clone(),
         largest_chunk,
@@ -677,7 +788,7 @@ async fn serve_owner(
                         Err(mpsc::error::TrySendError::Full(())) => {
                             break "the serving node asked for a delivery before it took the last one";
                         }
-                        Err(mpsc::error::TrySendError::Closed(())) => break "the emitter endpoint ended",
+                        Err(mpsc::error::TrySendError::Closed(())) => break "the consumer's deliveries ended",
                     }
                 }
                 Ok(Some(ChargedItem { item: ConsumerItem::Heartbeat, .. })) => last_heard = Instant::now(),
@@ -691,7 +802,8 @@ async fn serve_owner(
                 }
             }
             () = nervix_primitives::declare_timer!(silence, "Ends the stream when the serving node is silent", nervix_primitives::time::sleep_until(last_heard + request.heartbeat.silence_limit())) => break "the serving node fell silent",
-            _ = &mut forward => break "the emitter endpoint ended",
+            () = consumer_ended.cancelled() => break "the emitter ended the consumer",
+            _ = &mut forward => break "the consumer's deliveries ended",
         }
     };
     debug!(
@@ -702,14 +814,22 @@ async fn serve_owner(
         "detached a consumer another node forwarded"
     );
     forward.abort();
+    if consumer_ended.is_cancelled() {
+        // The serving node drops the delivery its client has not read as soon as it learns of the
+        // end, whether or not it asked for one.
+        answers
+            .try_send(ConsumerEvent::Ended)
+            .discarded("the end of the stream tells the serving node as well");
+    }
     responder.close();
 }
 
 /// Sends each delivery the serving node asks for: its header and then its bytes in chunks of at
 /// most `largest_chunk` bytes. Until it is asked for, a delivery stays on this node, retained by
-/// its emitter as every attempt is until the application settles it.
+/// its emitter as every attempt is until the application settles it. It returns once the
+/// consumer ended, which the stream's owner announces.
 async fn forward_deliveries(
-    mut deliveries: mpsc::UnboundedReceiver<ClientEmitterDelivery>,
+    mut attempts: ClientEmitterAttempts,
     mut fetches: mpsc::Receiver<()>,
     answers: mpsc::Sender<ConsumerEvent>,
     largest_chunk: NonZeroU32,
@@ -721,12 +841,12 @@ async fn forward_deliveries(
             // The stream ended, and nothing will be asked for again.
             return;
         }
-        let Some(delivery) = deliveries.recv().await else {
-            break;
+        let Some(delivery) = attempts.next().await else {
+            return;
         };
         let payload = delivery.payload;
         let Ok(bytes) = u32::try_from(payload.body.len()) else {
-            break;
+            return;
         };
         let event = ConsumerEvent::DeliveryStart {
             identity: *payload.identity.as_bytes(),
@@ -757,10 +877,6 @@ async fn forward_deliveries(
             }
         }
     }
-    answers
-        .send(ConsumerEvent::Ended)
-        .await
-        .means_peer_left("consumer stream receiver");
 }
 
 /// What the head of a delivery announces before its chunks.
@@ -817,9 +933,10 @@ struct DeliveryBounds {
 /// [`DELIVERIES_AHEAD`] delivery its client has not read, never the consumer's window, and it never
 /// stops reading the stream while its client is slow: the stream also carries the answers to the
 /// client's settlements, and its unread bytes would hold up the other streams of its connection.
+/// Once the stream ends, so has the consumer, and the relay withdraws what waits for the client.
 struct DeliveryRelay {
     /// Where the session reads the consumer's deliveries, with room for [`DELIVERIES_AHEAD`].
-    session: mpsc::Sender<ConsumerDelivery>,
+    session: DeliveryHandoff,
     bounds: DeliveryBounds,
     /// The place reserved for the delivery asked for, until that delivery arrives whole.
     asked: Option<mpsc::OwnedPermit<ConsumerDelivery>>,
@@ -846,7 +963,7 @@ impl RelayEnd {
 }
 
 impl DeliveryRelay {
-    fn new(session: mpsc::Sender<ConsumerDelivery>, bounds: DeliveryBounds) -> Self {
+    fn new(session: DeliveryHandoff, bounds: DeliveryBounds) -> Self {
         Self {
             session,
             bounds,
@@ -872,7 +989,7 @@ impl DeliveryRelay {
     fn place(
         &self,
     ) -> impl Future<Output = Result<mpsc::OwnedPermit<ConsumerDelivery>, RelayEnd>> + use<> {
-        let session = self.session.clone();
+        let session = self.session.sender.clone();
         async move {
             loop {
                 nervix_primitives::task::consume_budget().await;
@@ -952,11 +1069,26 @@ impl DeliveryRelay {
             .asked
             .take()
             .verified("a delivery is put together only once it was asked for");
-        if self.session.is_closed() {
+        if self.session.sender.is_closed() {
             return Err(RelayEnd::SessionGone);
         }
         drop(place.send(complete.into_delivery()));
         Ok(())
+    }
+
+    /// Ends the consumer for its client once the stream ended: the executing node took back every
+    /// attempt the consumer held, so the client reads nothing more, and the delivery that waits for
+    /// it and the one being put together are dropped now.
+    async fn end(self) {
+        let Self {
+            session,
+            asked,
+            assembly,
+            ..
+        } = self;
+        drop(asked);
+        drop(assembly);
+        session.end().await;
     }
 }
 
@@ -1016,7 +1148,7 @@ async fn serve_forwarded(
                             reply.send(outcome).means_peer_left("forwarded settlement requester");
                         }
                     }
-                    ConsumerEvent::Ended => break "the emitter endpoint ended",
+                    ConsumerEvent::Ended => break "the executing node ended the consumer",
                     ConsumerEvent::Heartbeat => {},
                     ConsumerEvent::Opened { .. } | ConsumerEvent::Refused(_) => break "the executing node broke the stream contract",
                 }
@@ -1063,8 +1195,9 @@ async fn serve_forwarded(
     };
     debug!(ended, "a forwarded consumer stream ended");
     writer.abort();
-    // Dropping the relay ends the session's reads once it has read what it was handed. The owner
-    // detaches the consumer and reassigns every unsettled attempt when this duplex stream ends.
+    // The owner detaches the consumer and offers every unsettled attempt again once this duplex
+    // stream ends, so the client reads nothing that waited for it.
+    relay.end().await;
 }
 
 #[cfg(test)]

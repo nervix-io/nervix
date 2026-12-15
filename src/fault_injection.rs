@@ -36,7 +36,7 @@ use nervix_models::{
 use nervix_primitives::{
     collections::DashMap,
     sync::{
-        Arc,
+        Arc, Notify,
         atomic::{AtomicBool, Ordering},
         blocking::RwLock,
         broadcast, mpsc, oneshot, watch,
@@ -59,6 +59,7 @@ mod command_reconciliation;
 mod command_reply;
 mod consensus;
 mod domain_clock;
+mod domain_drain;
 mod domain_resume;
 mod emitter_lifecycle;
 mod emitter_mode;
@@ -152,9 +153,11 @@ use command_reply::CommandReplyScript;
 pub use command_reply::ForeignExecutionObservation;
 pub use domain_clock::ClockAuthorityProposalProbe;
 use domain_clock::DomainClockProgressPausePoint;
+use domain_drain::DomainDrainFaults;
+pub use domain_drain::HeldDomainQuestion;
 pub use domain_resume::DomainResumeBoundary;
 use emitter_mode::EmitterFaultMode;
-use entity_drain::ForcedEntityDrainTimeout;
+use entity_drain::EntityDrainFaults;
 pub(crate) use entity_drain::ObservedEntityDrain;
 use entity_swap::{EntitySwapFaultKey, EntitySwapPauses};
 use execution::NodeExecution;
@@ -315,13 +318,10 @@ struct FaultInjectionState {
     /// One-shot, domain-scoped leader refusals of the next transaction model step publication and
     /// of the pause release after it, each keeping how far it was delivered.
     refused_model_publications: DashMap<DomainName, ModelPublicationRefusal, RandomState>,
-    /// Domain-scoped failures met at the entity drain observation boundary, each refusing the drain
-    /// that met it first whenever the execution owning it observes that drain again.
-    forced_entity_drain_timeouts: DashMap<DomainName, ForcedEntityDrainTimeout, RandomState>,
+    entity_drain: EntityDrainFaults,
+    domain_drain: DomainDrainFaults,
     /// A stale drain observation on one node omits already buffered relay-owner batches.
     stale_owner_buffer_drain_reports: DashMap<(DomainName, ClusterNodeName), (), RandomState>,
-    /// One-shot, domain-scoped timeouts consumed after the durable domain pause engages.
-    forced_domain_drain_timeouts: DashMap<DomainName, (), RandomState>,
     /// Entity-swap failures armed for one node and domain, met while a swap replaces the named
     /// processor, until the scenario clears them.
     entity_swap_replacement_failures: DashMap<EntitySwapFaultKey, NodeRef, RandomState>,
@@ -703,9 +703,9 @@ impl Default for FaultInjection {
                 lost_handoff_gate_engagements: DashMap::default(),
                 refused_relocation_commits: DashMap::default(),
                 refused_model_publications: DashMap::default(),
-                forced_entity_drain_timeouts: DashMap::default(),
+                entity_drain: EntityDrainFaults::default(),
+                domain_drain: DomainDrainFaults::default(),
                 stale_owner_buffer_drain_reports: DashMap::default(),
-                forced_domain_drain_timeouts: DashMap::default(),
                 entity_swap_replacement_failures: DashMap::default(),
                 window_swaps_on_relay_capacity: DashMap::default(),
                 entity_swap_replacement_pauses: EntitySwapPauses::default(),
@@ -1429,11 +1429,6 @@ impl FaultInjection {
         self.inner
             .stale_owner_buffer_drain_reports
             .insert((domain, node), ());
-    }
-
-    /// Forces the next domain drain to time out after the durable pause has engaged.
-    pub fn force_next_domain_drain_timeout(&self, domain: DomainName) {
-        self.inner.forced_domain_drain_timeouts.insert(domain, ());
     }
 
     pub fn drop_transaction_bindings_on(&self, node_id: ClusterNodeName) {
@@ -2292,13 +2287,6 @@ impl FaultInjection {
         self.inner
             .stale_owner_buffer_drain_reports
             .contains_key(&(domain.clone(), node.clone()))
-    }
-
-    pub(crate) fn take_forced_domain_drain_timeout(&self, domain: &DomainName) -> bool {
-        self.inner
-            .forced_domain_drain_timeouts
-            .remove(domain)
-            .is_some()
     }
 
     /// Consumes an armed listener failure for `node_id` at its next HTTPS listener installation.

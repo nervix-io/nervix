@@ -1,4 +1,4 @@
-//! Controlled failures of the production resource archive writer.
+//! The resource archive writer under controlled failures, and the reads that stream an archive.
 
 use std::{
     collections::BTreeMap,
@@ -11,7 +11,7 @@ use std::{
 use meticulous::ResultExt as _;
 use tokio::io::{AsyncReadExt as _, AsyncWrite};
 
-use super::UploadArchive;
+use super::{ArchiveReader, UploadArchive};
 
 #[nervix_primitives::test]
 async fn cancelling_an_archive_write_releases_its_writer() {
@@ -119,6 +119,48 @@ async fn a_file_that_disappears_during_archiving_returns_its_io_failure() {
         .await
         .expect_err("the collected file disappeared before it was opened");
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
+}
+
+#[nervix_primitives::test]
+async fn each_attempt_reads_the_whole_archive_in_order_in_buffer_sized_chunks() {
+    let directory = tempfile::tempdir().assured("the test can create a directory");
+    let path = directory.path().join("archive.tar");
+    // Three and a half buffers: the last read is short, and the read after it ends the archive.
+    let contents: Vec<u8> = (0..=u8::MAX).cycle().take(3 * 1024 + 512).collect();
+    std::fs::write(&path, &contents).assured("the test can write its archive");
+    for _attempt in 0..2 {
+        let mut reader = ArchiveReader::open(path.clone())
+            .await
+            .assured("the archive an attempt streams opens");
+        let mut buffer = vec![0_u8; 1024];
+        let mut streamed = Vec::new();
+        loop {
+            let read = reader
+                .read(buffer)
+                .await
+                .assured("every read of the archive succeeds");
+            reader = read.reader;
+            buffer = read.buffer;
+            if read.filled == 0 {
+                break;
+            }
+            assert!(
+                read.filled <= buffer.len(),
+                "a read fills at most its buffer"
+            );
+            streamed.extend_from_slice(&buffer[..read.filled]);
+        }
+        assert_eq!(streamed, contents, "each attempt streams the whole archive");
+    }
+}
+
+#[nervix_primitives::test]
+async fn an_archive_that_is_gone_fails_the_attempt_with_its_io_failure() {
+    let directory = tempfile::tempdir().assured("the test can create a directory");
+    match ArchiveReader::open(directory.path().join("missing.tar")).await {
+        Ok(_) => panic!("an archive that does not exist cannot be opened"),
+        Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
+    }
 }
 
 #[derive(Debug, bolero::TypeGenerator)]
