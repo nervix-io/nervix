@@ -1211,8 +1211,8 @@ mod archive_release_tests {
     fn applying_restore() -> CommandExecution {
         let reference = CommandExecutionReference::parse("018bcfe5-6800-7000-8000-000000000001")
             .assured("the fixture reference is a UUIDv7");
-        let owner =
-            UserName::parse("operator").assured("the fixture owner is an identifier-shaped literal");
+        let owner = UserName::parse("operator")
+            .assured("the fixture owner is an identifier-shaped literal");
         CommandExecution::applying(
             reference,
             owner,
