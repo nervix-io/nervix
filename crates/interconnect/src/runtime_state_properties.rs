@@ -30,6 +30,10 @@ use crate::{
     OwnershipHandoffFailure, OwnershipHandoffResponse, PausedDomainDrainRequest,
     PrepareOwnershipHandoffStateRequest, RemoteOperationSubject, TransportError,
     backup::{BackupCutDrainRequest, BackupCutDrainStep, BackupDrainStatus},
+    domain_stop::{
+        StopDrainRequest, StopDrainStatus, StopDrainStep, StopReportAnswer, StopReportRequest,
+        StopWaitEntry, StopWaitKind,
+    },
     entity_drop::{DropReportAnswer, DropReportRequest},
     request::RkyvMessage,
 };
@@ -1077,6 +1081,21 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                     None
                 },
             });
+            let stop_step = match messages.arbitrary.entropy().byte() % 3 {
+                0 => StopDrainStep::Release,
+                1 => StopDrainStep::Confirm,
+                _ => StopDrainStep::Settle,
+            };
+            let stop_drain = DrainWatch::StopDrain(StopDrainRequest {
+                coordination: coordination.clone(),
+                domain: domain.clone(),
+                step: stop_step,
+            });
+            let stop_report = DrainWatch::StopReport(StopReportRequest {
+                coordination: coordination.clone(),
+                domain: domain.clone(),
+                start_version: messages.number(),
+            });
             let cancel = DrainQuestion::Cancel(coordination.clone());
             let publishing = EmitterPublishingDrainStatusEnvelope {
                 emitter: messages.arbitrary.rule_name(),
@@ -1117,12 +1136,34 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 parked_required_waits: messages.number(),
                 force_flush_obligations: messages.number(),
             };
+            let publishing_emitter: nervix_models::ModelName = messages.arbitrary.rule_name();
+            let stop_status = StopDrainStatus {
+                entries: vec![
+                    StopWaitEntry {
+                        entity: None,
+                        kind: StopWaitKind::ActiveGenerator,
+                        items: messages.number(),
+                    },
+                    StopWaitEntry {
+                        entity: Some(nervix_models::NodeRef::new(
+                            nervix_models::ModelKind::Emitter,
+                            publishing_emitter,
+                        )),
+                        kind: StopWaitKind::PublishOnTheWire,
+                        items: messages.number(),
+                    },
+                ],
+                flush_obligations: messages.number(),
+                motion: messages.number(),
+            };
             let statuses = [
                 DrainStatus::Entity(pending),
                 DrainStatus::Entity(drained),
                 DrainStatus::PausedDomain(paused_status),
                 DrainStatus::BackupCut(cut_status),
                 DrainStatus::DropReport(DropReportAnswer::Unknown),
+                DrainStatus::StopDrain(stop_status),
+                DrainStatus::StopReport(StopReportAnswer::Unknown),
             ];
             let failed = messages.failure();
             let release = EntityGateReleaseRequest {
@@ -1151,7 +1192,7 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 round_trip(&executor, EntityGateRequest::CLASS, &gate).await;
                 let codec = DuplexCodec::of::<DrainExchange>(&executor);
                 round_trip_drain_frame(&codec, DrainExchange).await;
-                for watch in [entity, paused, cut, drop_report] {
+                for watch in [entity, paused, cut, drop_report, stop_drain, stop_report] {
                     round_trip_drain_frame(&codec, DrainQuestion::Watch(watch)).await;
                 }
                 round_trip_drain_frame(&codec, cancel).await;

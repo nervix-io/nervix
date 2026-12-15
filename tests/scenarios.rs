@@ -12199,7 +12199,8 @@ async fn then_stop_asks_no_further_question(
         "the stop of domain {domain} has asked {asked} questions, {counted} when counted"
     ));
     assert_eq!(
-        asked, counted,
+        asked,
+        counted,
         "the stop of domain '{domain}' asked {} further questions: commands that do not concern a \
          stopping domain ask none of its nodes anything",
         asked.saturating_sub(counted)

@@ -68,6 +68,13 @@ impl DrainCount {
         self.word.fetch_add(items.arch_into(), Ordering::AcqRel);
     }
 
+    /// Adds `items` that entered a buffer a force flush releases, and wakes the drains registered
+    /// with the count: a drain whose flush ran before the work arrived has to flush again.
+    pub(crate) fn add_announced(&self, items: usize) {
+        let previous = self.word.fetch_add(items.arch_into(), Ordering::AcqRel);
+        self.notify_if_observed(previous);
+    }
+
     pub(crate) fn subtract(&self, items: usize) {
         let previous = self.withdraw(items);
         self.notify_if_observed(previous);

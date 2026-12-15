@@ -293,7 +293,6 @@ node-unavailability-timeout (1s) must exceed node 'node-1' control-plane-health-
 | --- | --- | --- | --- |
 | `DOMAIN_DRAIN_TIMEOUT` | `30s` | Within every admitted node's shutdown timeout | How long a domain drain waits for the domain's admitted work |
 | `ENTITY_GATE_DEADLINE` | `30s` | Within every admitted node's shutdown timeout | How long a coordinated entity gate may take to engage and drain |
-| `DOMAIN_DRAIN_POLL_INTERVAL` | `50ms` | | How often a stopping domain's drain, its teardown reports and a node's local save observe the work they wait for |
 | `OWNERSHIP_HANDOFF_POLL_INTERVAL` | `250ms` | | How often planned ownership handoffs are reconciled |
 | `OWNERSHIP_FORCED_RECOVERY_BUDGET` | `5s` | | How long a forced ownership recovery gives its destination to prepare; an attempt that passes it is not published, every replica keeps its state, and the next scheduling pass prepares the recovery again |
 | `RUNTIME_READINESS_PROPAGATION_BOUND` | `30s` | | How long a live node has to report an applied revision ready; a completion barrier waits at most the node-unavailability timeout plus this bound |

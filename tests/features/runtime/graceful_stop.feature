@@ -1136,7 +1136,6 @@ Feature: A domain STOP lets the work already inside the domain finish
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
-      ALTER CLUSTER SET DOMAIN_DRAIN_POLL_INTERVAL = 1m;
       CREATE UNPACED DOMAIN {{domain}};
       """
     When these Plexus commands are executed on the leader node
@@ -1193,7 +1192,6 @@ Feature: A domain STOP lets the work already inside the domain finish
     And the active domain is saved as placeholder "stopping_domain"
     And the leader node is configured with these Plexus commands
       """
-      ALTER CLUSTER SET DOMAIN_DRAIN_POLL_INTERVAL = 1m;
       CREATE UNPACED DOMAIN {{stopping_domain}};
       CREATE UNPACED DOMAIN {{stopping_domain}}_other;
       """

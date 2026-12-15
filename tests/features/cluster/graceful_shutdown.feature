@@ -1877,7 +1877,6 @@ Feature: Graceful shutdown
     When these Plexus commands are executed through the client on node "node-1"
       """
       <cordons>
-      ALTER CLUSTER SET DOMAIN_DRAIN_POLL_INTERVAL = 1m;
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA saved_event ( sequence I64, tenant STRING );
       CREATE WIRE JSON SCHEMA saved_event_wire MODE STRICT ( sequence integer, tenant string );

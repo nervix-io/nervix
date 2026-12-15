@@ -181,11 +181,6 @@ impl DomainForceFlush {
         self.request_inner(false).0
     }
 
-    /// Requests a generation only when every participant finished the previous one.
-    pub(super) fn request_if_idle(&self) -> u64 {
-        self.request_inner(true).0
-    }
-
     /// Requests a generation for a drain when every participant finished the previous one, and
     /// answers whether this call started one.
     pub(super) fn request_for_drain(&self) -> bool {
@@ -599,14 +594,6 @@ impl Runtime {
             .or_insert_with(DomainForceFlush::new)
             .request()
     }
-
-    pub(crate) fn force_flush_domain_if_idle(&self, domain: &DomainName) -> u64 {
-        self.inner
-            .force_flush_by_domain
-            .entry(domain.clone())
-            .or_insert_with(DomainForceFlush::new)
-            .request_if_idle()
-    }
 }
 
 #[cfg(test)]
@@ -716,32 +703,44 @@ mod tests {
     }
 
     #[test]
-    fn idle_request_does_not_supersede_in_flight_work() {
+    fn a_drain_request_does_not_supersede_in_flight_work() {
         let coordinator = DomainForceFlush::new();
         let mut participant = DomainForceFlush::subscribe(&coordinator, None);
-        let first = coordinator.request_if_idle();
-        let same = coordinator.request_if_idle();
-        assert_eq!(same, first);
-
         assert!(
-            participant
-                .pending_completion()
-                .expect("participant must remain open")
-                .expect("completion must be ready")
-                .complete()
+            coordinator.request_for_drain(),
+            "an idle domain starts a generation"
         );
-        let second = coordinator.request_if_idle();
-        assert_ne!(second, first);
+        assert!(
+            !coordinator.request_for_drain(),
+            "a drain leaves the generation in flight alone"
+        );
+
+        let first = participant
+            .pending_completion()
+            .expect("participant must remain open")
+            .expect("completion must be ready");
+        let first_generation = first.generation();
+        assert!(first.complete());
+        assert!(
+            coordinator.request_for_drain(),
+            "once every participant completed, a drain starts the next generation"
+        );
+        let second = participant
+            .pending_completion()
+            .expect("participant must remain open")
+            .expect("completion must be ready");
+        assert_ne!(second.generation(), first_generation);
     }
 
     #[test]
     fn request_without_participants_completes_immediately() {
         let coordinator = DomainForceFlush::new();
 
-        let first = coordinator.request_if_idle();
-        let second = coordinator.request_if_idle();
-
-        assert_ne!(second, first);
+        assert!(coordinator.request_for_drain());
+        assert!(
+            coordinator.request_for_drain(),
+            "a generation no participant owes completes as it starts"
+        );
         assert_eq!(coordinator.pending(), 0);
     }
 
@@ -936,7 +935,10 @@ mod shuttle_tests {
 
             assert_eq!(coordinator.pending(), 1);
             assert_eq!(counters.force_flush_obligations(), 1);
-            assert_eq!(coordinator.request_if_idle(), generation);
+            assert!(
+                !coordinator.request_for_drain(),
+                "a drain leaves the redelivered generation alone"
+            );
 
             release_second
                 .send(())
@@ -947,7 +949,10 @@ mod shuttle_tests {
             assert_eq!(second_generation, generation);
             assert_eq!(coordinator.pending(), 0);
             assert_eq!(counters.force_flush_obligations(), 0);
-            assert_ne!(coordinator.request_if_idle(), generation);
+            assert!(
+                coordinator.request_for_drain(),
+                "once every obligation resolved, a drain starts the next generation"
+            );
         });
     }
 
@@ -1173,7 +1178,7 @@ mod shuttle_tests {
             };
             let idle_request = {
                 let coordinator = coordinator.clone();
-                nervix_primitives::task::spawn(async move { coordinator.request_if_idle() })
+                nervix_primitives::task::spawn(async move { coordinator.request_for_drain() })
             };
             let anchor_task = nervix_primitives::task::spawn(async move {
                 let completed = anchor_completion.complete();
@@ -1226,7 +1231,7 @@ mod shuttle_tests {
             };
             let closing_idle_request = {
                 let coordinator = coordinator.clone();
-                nervix_primitives::task::spawn(async move { coordinator.request_if_idle() })
+                nervix_primitives::task::spawn(async move { coordinator.request_for_drain() })
             };
             let close = {
                 let coordinator = coordinator.clone();

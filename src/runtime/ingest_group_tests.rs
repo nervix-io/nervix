@@ -31,7 +31,7 @@ use nervix_primitives::{
 use super::*;
 use crate::{
     runtime::{
-        branch_runtime::{BranchExecutionRuntime, ENFORCED_ROUTE_STOP},
+        branch_runtime::{BranchExecutionRuntime, BranchHandOver, ENFORCED_ROUTE_STOP},
         ingest_decoding::stopped_decoding,
         test_fixtures::{FilledCpuPlace, single_worker_executor},
     },
@@ -1745,19 +1745,21 @@ async fn branch_entrypoint_dispatches_an_ingestor_prepared_batch_immediately() {
         Duration::from_secs(30),
     );
 
-    parametrized_runtime
-        .sender()
-        .send(
-            RelayRecordBatch::single(
-                schema,
-                None,
-                test_runtime_row([("user_id".to_string(), RuntimeValue::U32(42))]),
-                AckSet::empty(),
-            )
-            .expect("ingestor output batch should build"),
-        )
-        .await
-        .expect("branch entrypoint should accept an ingestor-prepared batch");
+    let batch = RelayRecordBatch::single(
+        schema,
+        None,
+        test_runtime_row([("user_id".to_string(), RuntimeValue::U32(42))]),
+        AckSet::empty(),
+    )
+    .expect("ingestor output batch should build");
+    assert!(
+        parametrized_runtime
+            .sender()
+            .send(BranchHandOver::counted_apart(batch))
+            .await
+            .is_ok(),
+        "branch entrypoint should accept an ingestor-prepared batch"
+    );
 
     let batch = timeout(Duration::from_millis(100), fan_in.recv())
         .await
@@ -1847,11 +1849,12 @@ fn user_schema() -> Arc<CompiledSchema> {
     test_schema(&[("user_id", ParseAsType::U32)])
 }
 
-/// Hands `route` one row per user id and returns each row's acknowledgement completion, in the
-/// same order.
-async fn send_user_rows(
-    route: &mpsc::Sender<EntrypointInput>,
+/// Hands `route` one row per user id, each as the input `input` makes of its batch, and returns
+/// each row's acknowledgement completion, in the same order.
+async fn send_user_rows<Input>(
+    route: &mpsc::Sender<Input>,
     user_ids: std::ops::RangeInclusive<u32>,
+    input: impl Fn(RelayRecordBatch) -> Input,
 ) -> Vec<AckCompletion> {
     let schema = user_schema();
     let mut completions = Vec::new();
@@ -1864,10 +1867,10 @@ async fn send_user_rows(
             acks.attached(),
         )
         .expect("ingestor output batch should build");
-        route
-            .send(batch)
-            .await
-            .expect("the route takes input while it runs");
+        assert!(
+            route.send(input(batch)).await.is_ok(),
+            "the route takes input while it runs"
+        );
         acks.ack_success();
         completions.push(completion);
     }
@@ -1921,7 +1924,12 @@ impl UnreadEntrypoint {
     /// Hands the entrypoint one row per user id and returns each row's acknowledgement
     /// completion, in the same order.
     async fn send(&self, user_ids: std::ops::RangeInclusive<u32>) -> Vec<AckCompletion> {
-        send_user_rows(&self.parametrized.sender(), user_ids).await
+        send_user_rows(
+            &self.parametrized.sender(),
+            user_ids,
+            BranchHandOver::counted_apart,
+        )
+        .await
     }
 
     /// Reads rows from the relay until `count` arrived, acknowledging each batch, and returns
@@ -2115,11 +2123,11 @@ async fn an_enforced_route_stop_refuses_what_the_routes_flush_still_holds() {
         },
         Duration::from_secs(30),
     );
-    let mut completions = send_user_rows(&route.sender(), 1..=1).await;
+    let mut completions = send_user_rows(&route.sender(), 1..=1, std::convert::identity).await;
     // The route takes the first row into its flush buffer before the test goes on.
     nervix_primitives::time::sleep(Duration::from_millis(1)).await;
     // Nothing yields between this send and the stop, so the route has not taken this row yet.
-    completions.extend(send_user_rows(&route.sender(), 2..=2).await);
+    completions.extend(send_user_rows(&route.sender(), 2..=2, std::convert::identity).await);
 
     timeout(Duration::from_secs(1), route.stop(RouteStop::Now))
         .await

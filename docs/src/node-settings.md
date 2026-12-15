@@ -528,9 +528,8 @@ permits different operational cadences within one cluster without a uniform-hear
 [Client Session Protocol](client-session-protocol.md#session-limits) and
 [Cluster Interconnect](interconnect.md#client-producer-links) own the framing and failure rules.
 
-Forced-recovery budgets, handoff reconciliation polling, domain-drain polling and readiness
-propagation are committed cluster parameters. Their defaults are 5s, 250ms, 50ms and 30s
-respectively. First-bootstrap flags seed them; later changes use
+Forced-recovery budgets, handoff reconciliation polling and readiness propagation are committed
+cluster parameters. Their defaults are 5s, 250ms and 30s respectively. First-bootstrap flags seed them; later changes use
 `ALTER CLUSTER SET`. New operations capture the current committed values at their owning
 admission boundary. An expired forced-recovery budget fails that recovery attempt: the schedule is
 not published, every replica keeps its state, and the next scheduling pass prepares the recovery
@@ -1649,7 +1648,7 @@ describes, defaults included.
 | `--runtime-state-snapshot-interval` | cluster parameter | runtime |
 | `--domain-drain-timeout`, `--entity-gate-deadline`, `--remote-ack-*`, `--remote-relay-*` | cluster parameter | cluster policy |
 | `--runtime-delivery-capacity` and the data-plane runtime options above | node capability | data-plane capacity |
-| `--ownership-forced-recovery-budget`, `--ownership-handoff-poll-interval`, `--domain-drain-poll-interval`, `--runtime-readiness-propagation-bound` | cluster parameter | coordination guarantees |
+| `--ownership-forced-recovery-budget`, `--ownership-handoff-poll-interval`, `--runtime-readiness-propagation-bound` | cluster parameter | coordination guarantees |
 | `--emitter-batch-max-messages`, `--client-producer-session-bytes`, `--client-consumer-session-bytes`, `--udf-code-bytes`, `--udf-compile-budget`, `--connector-http-request-max-header-bytes`, `--connector-http-request-max-header-fields`, `--client-batch-rows` | cluster parameter | model and session policy |
 | `--restore-staging-max-bytes` | node capability | runtime |
 | `--transaction-idle-timeout`, `--transaction-tombstone-retention`, `--transaction-max-statements`, `--transaction-max-source-bytes`, `--transaction-max-open` | cluster parameter | transaction limits |

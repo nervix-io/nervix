@@ -13,7 +13,6 @@ fn parameters(input: &[u8; 384]) -> ClusterParameterValues {
     ClusterParameterValues::resolve(ClusterParameterSeedValues {
         forced_recovery_budget: Some(generated.forced_recovery_budget()),
         ownership_handoff_poll_interval: Some(generated.ownership_handoff_poll_interval()),
-        domain_drain_poll_interval: Some(generated.domain_drain_poll_interval()),
         runtime_readiness_propagation_bound: Some(generated.runtime_readiness_propagation_bound()),
         licensing_request_timeout: Some(generated.licensing_request_timeout()),
         licensing_retry_backoff_max: Some(generated.licensing_retry_backoff_max()),
@@ -118,7 +117,6 @@ fn every_duration_refuses_zero_at_its_definition_boundary() {
         ClusterParameterChange::RemoteRelayTotalTimeout(Duration::ZERO),
         ClusterParameterChange::ForcedRecoveryBudget(Duration::ZERO),
         ClusterParameterChange::OwnershipHandoffPollInterval(Duration::ZERO),
-        ClusterParameterChange::DomainDrainPollInterval(Duration::ZERO),
         ClusterParameterChange::RuntimeReadinessPropagationBound(Duration::ZERO),
         ClusterParameterChange::NodeUnavailabilityTimeout(Duration::ZERO),
         ClusterParameterChange::DomainDrainTimeout(Duration::ZERO),
@@ -515,13 +513,12 @@ fn the_unavailability_timeout_exceeds_each_node_health_probe_round() {
 
 #[test]
 fn bounded_durations_preserve_nanoseconds_at_both_ends_of_their_domain() {
-    let definitions: [fn(Duration) -> ClusterParameterChange; 15] = [
+    let definitions: [fn(Duration) -> ClusterParameterChange; 14] = [
         ClusterParameterChange::LicensingRequestTimeout,
         ClusterParameterChange::LicensingRetryBackoffMax,
         ClusterParameterChange::LicensingStreamIdleTimeout,
         ClusterParameterChange::ForcedRecoveryBudget,
         ClusterParameterChange::OwnershipHandoffPollInterval,
-        ClusterParameterChange::DomainDrainPollInterval,
         ClusterParameterChange::RuntimeReadinessPropagationBound,
         ClusterParameterChange::NodeUnavailabilityTimeout,
         ClusterParameterChange::DomainDrainTimeout,

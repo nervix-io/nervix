@@ -20,6 +20,12 @@
 //! counted since it was requested. The save puts no limit on that wait: work in motion ends on its
 //! own, and a save that never ends is ended by the platform supervising the node.
 //!
+//! The save looks at its domains again only when an owner of their work announces that work left,
+//! as a held domain question does, and never on a timer. While a domain holds work in motion it
+//! releases it with a force-flush generation, and with another only once work moved since it
+//! requested the previous one, so a publish on the wire costs the save one generation rather than
+//! one for each look.
+//!
 //! Once a domain rests, the save lets every publish on the wire run to its outcome and every
 //! ingestor finish confirming on its transport the positions its graph acknowledged. Held work
 //! whose kind has no saved form yet is cut, as a completed stop's teardown cuts it, and reported.
@@ -59,6 +65,14 @@ pub(in crate::runtime) enum NodeSave {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LocalSaveReport {
     pub(crate) cuts: BTreeMap<DomainName, StopCuts>,
+}
+
+/// What the save keeps between its passes over its domains: each domain's last logged view, and the
+/// motion each domain's last releasing generation was requested at.
+#[derive(Debug, Default)]
+struct SavePasses {
+    last_views: BTreeMap<DomainName, StopDrainStatus>,
+    last_flushes: BTreeMap<DomainName, super::domain_drain::DomainMotion>,
 }
 
 /// Where the save of one domain stands between two views of it.
@@ -129,25 +143,18 @@ impl Runtime {
             domains = drains.len(),
             "closed local intake; saving what this node holds"
         );
-        let mut last_views = BTreeMap::new();
-        loop {
-            nervix_primitives::task::consume_budget().await;
+        let domains = drains.keys().cloned().collect::<Vec<_>>();
+        let mut passes = SavePasses::default();
+        self.read_domains_until(&domains, |runtime| {
             let mut rested = true;
             for (domain, drain) in &mut drains {
-                if !self.advance_save_drain(domain, drain, &mut last_views) {
+                if !runtime.advance_save_drain(domain, drain, &mut passes) {
                     rested = false;
                 }
             }
-            if rested {
-                break;
-            }
-            nervix_primitives::expect_lint!(
-                nervix::undeclared_timer,
-                "Node save. poll until every domain rests. https://app.clickup.com/t/86bd9gqbz",
-                sleep(self.cluster_parameters().domain_drain_poll_interval())
-            )
-            .await;
-        }
+            rested.then_some(())
+        })
+        .await;
         info!(
             elapsed = ?started.elapsed(),
             "the work in motion on this node rests"
@@ -205,16 +212,16 @@ impl Runtime {
     }
 
     /// Takes the step a view of `domain` calls for, and reports whether the domain rests. A view
-    /// that differs from the last one `last_views` holds for the domain is logged, so a save that
-    /// does not end shows what it still waits for.
+    /// that differs from the last one `passes` holds for the domain is logged, so a save that does
+    /// not end shows what it still waits for.
     fn advance_save_drain(
         &self,
         domain: &DomainName,
         drain: &mut SaveDrain,
-        last_views: &mut BTreeMap<DomainName, StopDrainStatus>,
+        passes: &mut SavePasses,
     ) -> bool {
         let view = self.observe_stopping_domain(domain);
-        if last_views.get(domain) != Some(&view) {
+        if passes.last_views.get(domain) != Some(&view) {
             debug!(
                 domain = %domain,
                 drain = ?drain,
@@ -223,24 +230,30 @@ impl Runtime {
                 motion = view.motion,
                 "the save's view of a domain changed"
             );
-            last_views.insert(domain.clone(), view.clone());
+            passes.last_views.insert(domain.clone(), view.clone());
         }
         match drain.step(&view) {
             SaveDrainStep::Release => {
-                self.force_flush_domain_if_idle(domain);
+                self.release_saved_work(domain, passes);
                 *drain = SaveDrain::Releasing;
                 false
             }
             SaveDrainStep::Confirm => {
                 self.force_flush_domain(domain);
                 let confirming = self.observe_stopping_domain(domain);
-                *drain = if confirming.moving() {
-                    SaveDrain::Releasing
-                } else {
-                    SaveDrain::Confirming {
-                        motion: confirming.motion,
-                    }
+                if confirming.moving() {
+                    *drain = SaveDrain::Releasing;
+                    return false;
+                }
+                *drain = SaveDrain::Confirming {
+                    motion: confirming.motion,
                 };
+                // A generation that no participant owes completes as it starts, and nothing
+                // announces that, so the confirming view decides at once whether the domain rests.
+                if drain.step(&confirming) == SaveDrainStep::Rested {
+                    *drain = SaveDrain::Rested;
+                    return true;
+                }
                 false
             }
             SaveDrainStep::AwaitConfirmation => false,
@@ -251,11 +264,28 @@ impl Runtime {
         }
     }
 
+    /// Releases the work in motion `domain` holds with a force-flush generation while it holds any
+    /// a flush could move on, unless one is running, and with another only once work moved since
+    /// the save requested the previous one: a flush that moved nothing is not repeated until
+    /// something does.
+    fn release_saved_work(&self, domain: &DomainName, passes: &mut SavePasses) {
+        let motion = self.domain_motion(domain);
+        let moved = passes
+            .last_flushes
+            .get(domain)
+            .is_none_or(|before| motion.progressed_since(before));
+        if motion.holds_work() && moved && self.request_drain_flush(domain) {
+            passes.last_flushes.insert(domain.clone(), motion);
+        }
+    }
+
     /// Lets every ingestor of `domain` finish confirming on its transport the positions its graph
     /// acknowledged, such as a Kafka offset commit. The work in motion rested, so every
     /// acknowledgement that resolves has resolved, and each confirmation it started ends when its
     /// transport answers or the confirmation's own deadline passes, so the ingestor's stop that
-    /// follows has nothing left to confirm.
+    /// follows has nothing left to confirm. The wait registers with the tracker's count of
+    /// confirmations before it reads it, so the last one ending between the read and the wait still
+    /// ends the wait.
     async fn finish_transport_confirmations(&self, domain: &DomainName) {
         let tracker = match self.inner.in_flight_by_domain.get(domain) {
             Some(tracker) => tracker.value().clone(),
@@ -263,10 +293,13 @@ impl Runtime {
         };
         loop {
             nervix_primitives::task::consume_budget().await;
+            let confirmations = tracker.confirming_count().observe();
+            let ended = confirmations.signal().notified();
+            confirmations.synchronize();
             if tracker.confirming() == 0 {
                 return;
             }
-            nervix_primitives::expect_lint!(nervix::undeclared_timer, "Node save. poll until transport confirmations end. https://app.clickup.com/t/86bd9gqbz", sleep(self.cluster_parameters().domain_drain_poll_interval())).await;
+            ended.await;
         }
     }
 
@@ -276,6 +309,13 @@ impl Runtime {
         Some(entry.start_version)
     }
 }
+
+#[cfg(all(test, feature = "shuttle"))]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod shuttle_tests;
 
 #[cfg(test)]
 #[cfg_attr(
@@ -372,6 +412,22 @@ mod tests {
             SaveDrain::Confirming { motion: 7 }.step(&held),
             SaveDrainStep::Rested
         );
+    }
+
+    #[test]
+    fn a_domain_without_a_flush_participant_rests_in_the_pass_that_confirms_it() {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        let mut drain = SaveDrain::Releasing;
+        let mut passes = SavePasses::default();
+
+        // The confirming generation has no participant to wait for, so it completes as it starts,
+        // and nothing would announce that to a save waiting for its next look.
+        assert!(
+            runtime.advance_save_drain(&domain, &mut drain, &mut passes),
+            "a domain with nothing in motion and no participant rests in the pass that confirms it"
+        );
+        assert_eq!(drain, SaveDrain::Rested);
     }
 
     #[nervix_primitives::test]

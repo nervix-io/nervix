@@ -745,7 +745,6 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       """
     When these Plexus commands are executed on the leader node
       """
-      ALTER CLUSTER SET DOMAIN_DRAIN_POLL_INTERVAL = 1m;
       CREATE SCHEMA amount ( tenant STRING, amount I64 );
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;

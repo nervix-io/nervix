@@ -587,6 +587,13 @@ pub(super) struct NodeQuiesceCounters {
     /// Rows or records the node's processors hold until their time or their partner, which no
     /// drain or handoff waits for and a stop cuts.
     held: AtomicUsize,
+    /// How often work entered a buffer of this node that a force flush releases: a route's flush
+    /// buffer, or what a processor collects or buffers for its routes. It only rises, and a drain
+    /// that releases work with force flushes compares it across its flushes: work that arrived
+    /// after its flush ran waits for another one, even when its arrival left every count of work
+    /// where it was, as a batch an ingestor handed its route or a batch its relay handed a
+    /// processor that had already taken the flush does.
+    buffered_admissions: AtomicU64,
 }
 
 /// What one publisher of processor depths contributes to its node's quiesce accounting.
@@ -648,6 +655,11 @@ impl NodeQuiesceCounters {
         self.force_flushes.load(Ordering::Acquire)
     }
 
+    /// How often work entered a buffer of this node that a force flush releases.
+    pub(super) fn buffered_admissions(&self) -> u64 {
+        self.buffered_admissions.load(Ordering::Relaxed)
+    }
+
     pub(super) fn outstanding_work_for(&self, purpose: EntityGatePurpose) -> usize {
         if purpose.keeps_parked_work() {
             // A handoff carries parked messages to the destination, and a partition change to the
@@ -678,6 +690,19 @@ impl NodeQuiesceCounters {
     pub(super) fn admit(&self, items: usize) {
         self.outstanding.add(items);
         self.admitted.add(items);
+    }
+
+    /// Counts `items` of admitted work that entered a buffer a force flush releases, and wakes the
+    /// drains registered with this node's admitted work: one whose flush ran before the work
+    /// arrived flushes again, and it tells such an arrival by the change of
+    /// [`Self::buffered_admissions`].
+    fn admit_buffered(&self, items: usize) {
+        self.outstanding.add(items);
+        // A standalone count that orders nothing: a drain that sees it changed flushes again, and
+        // the flush releases whatever the buffers hold then. A billion arrivals a second take over
+        // five centuries to reach its limit.
+        self.buffered_admissions.fetch_add(1, Ordering::Relaxed);
+        self.admitted.add_announced(items);
     }
 
     /// Withdraws `items` of admitted work this node has finished.
@@ -733,7 +758,10 @@ impl NodeQuiesceCounters {
             self.outstanding.add(holding - held);
         }
         if next.admitted > previous.admitted {
-            self.admitted.add(next.admitted - previous.admitted);
+            // What a processor collects or buffers for its routes is released by a force flush.
+            self.buffered_admissions.fetch_add(1, Ordering::Relaxed);
+            self.admitted
+                .add_announced(next.admitted - previous.admitted);
         }
         Self::raise(&self.parked, previous.parked, next.parked);
         if previous.admitted > next.admitted {
@@ -844,7 +872,7 @@ impl OutputBufferQuiesceGauge {
             .output_buffers
             .checked_add(1)
             .assured("the count cannot exceed the batches this task holds in memory");
-        self.counters.admit(1);
+        self.counters.admit_buffered(1);
     }
 
     pub(super) fn remove_batches(&mut self, count: usize) {

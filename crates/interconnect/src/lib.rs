@@ -977,6 +977,10 @@ pub enum DrainWatch {
     BackupCut(backup::BackupCutDrainRequest),
     /// Settles once the node applied a drop, with what it discarded.
     DropReport(entity_drop::DropReportRequest),
+    /// One step of a stopping domain's drain, which stands or settles as the step says.
+    StopDrain(domain_stop::StopDrainRequest),
+    /// Settles once the node's teardown of a stopped domain ended, with what it cut.
+    StopReport(domain_stop::StopReportRequest),
 }
 
 impl DrainWatch {
@@ -986,6 +990,8 @@ impl DrainWatch {
             Self::PausedDomain(request) => &request.coordination,
             Self::BackupCut(request) => &request.coordination,
             Self::DropReport(request) => &request.coordination,
+            Self::StopDrain(request) => &request.coordination,
+            Self::StopReport(request) => &request.coordination,
         }
     }
 
@@ -995,6 +1001,8 @@ impl DrainWatch {
             Self::PausedDomain(request) => &request.domain,
             Self::BackupCut(request) => &request.domain,
             Self::DropReport(request) => &request.domain,
+            Self::StopDrain(request) => &request.domain,
+            Self::StopReport(request) => &request.domain,
         }
     }
 }
@@ -1013,6 +1021,8 @@ pub enum DrainStatus {
     PausedDomain(DomainDrainStatusEnvelope),
     BackupCut(backup::BackupDrainStatus),
     DropReport(entity_drop::DropReportAnswer),
+    StopDrain(domain_stop::StopDrainStatus),
+    StopReport(domain_stop::StopReportAnswer),
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]

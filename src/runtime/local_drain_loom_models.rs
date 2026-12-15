@@ -40,6 +40,7 @@ const HANDED_ON_BATCH: InvariantId = InvariantId::new("runtime.local-drain.hande
 const HANDOFF_FLUSH_COMPLETION: InvariantId =
     InvariantId::new("runtime.ownership-handoff.flush-completion");
 const FLUSH_COMPLETION: InvariantId = InvariantId::new("runtime.local-drain.flush-completion");
+const BUFFERED_ARRIVAL: InvariantId = InvariantId::new("runtime.local-drain.buffered-arrival");
 
 #[test]
 fn loom_a_batch_published_while_a_drain_observes_is_never_missing_from_it() {
@@ -159,5 +160,38 @@ fn loom_an_ownership_handoff_drain_sees_work_resumed_before_flush_completion() {
             "an ownership drain must see either the outstanding flush or the work it resumed"
         );
         drop(resumed);
+    });
+}
+
+/// A batch a route takes into its flush buffer while a drain registers, after the drain's flush
+/// ran, is either counted by the drain's armed reading of the buffer admissions, or sees the drain
+/// registered and wakes it, so the drain flushes again either way.
+#[test]
+fn loom_an_arrival_in_a_flushed_buffer_is_counted_by_a_drain_or_wakes_it() {
+    explore(BUFFERED_ARRIVAL, || {
+        let sources = Arc::new(OneRelayAndNode::new());
+        let mut output = OutputBufferQuiesceGauge::new(sources.counters.clone());
+        let arriving = spawn(move || {
+            output.add_batch();
+            output
+        });
+        let observation = sources.counters.admitted_count().observe();
+        let woken = observation.signal().notified();
+        let mut woken = std::pin::pin!(woken);
+        observation.synchronize();
+        let counted = sources.counters.buffered_admissions() != 0;
+        let mut output = arriving
+            .join()
+            .assured("the arriving side only takes one batch into its buffer");
+        let waker = std::task::Waker::noop();
+        let announced = woken
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(waker))
+            .is_ready();
+        assert!(
+            counted || announced,
+            "a drain read no arrival in a flushed buffer and the arrival woke no drain"
+        );
+        output.remove_batches(1);
     });
 }

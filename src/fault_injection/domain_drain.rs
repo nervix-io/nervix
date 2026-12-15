@@ -3,8 +3,9 @@
 //! Layer: test harness, outside the product layer order.
 //! - **Owns.** A scenario's observation that the drain of a paused domain, or of a backup cut,
 //!   found some node still holding work, a paused domain's drain a scenario forces to time out,
-//!   the questions of those drains, and of a drop's report, that a test holds on one node as they
-//!   arrive, and the count of questions a stopping domain's owner asked its nodes.
+//!   the questions of those drains, of a drop's report and of a domain's stop, that a test holds
+//!   on one node as they arrive, and the count of questions a stopping domain's owner asked its
+//!   nodes.
 //! - **Depends on.** Vocabulary identities, the drain exchange's questions and the shared test
 //!   pause.
 //! - **Must not know.** Domain pauses, backup cuts or the runtime.
@@ -16,7 +17,7 @@
 
 use ahash::RandomState;
 use meticulous::OptionExt as _;
-use nervix_interconnect::{DrainWatch, backup::BackupCutDrainStep};
+use nervix_interconnect::{DrainWatch, backup::BackupCutDrainStep, domain_stop::StopDrainStep};
 use nervix_models::{ClusterNodeName, DomainName};
 use nervix_primitives::collections::DashMap;
 
@@ -41,6 +42,8 @@ pub enum HeldDomainQuestion {
     PausedDomain,
     BackupCut(BackupCutDrainStep),
     DropReport,
+    StopDrain(StopDrainStep),
+    StopReport,
 }
 
 impl HeldDomainQuestion {
@@ -52,6 +55,8 @@ impl HeldDomainQuestion {
             DrainWatch::PausedDomain(_) => Some(Self::PausedDomain),
             DrainWatch::BackupCut(request) => Some(Self::BackupCut(request.step)),
             DrainWatch::DropReport(_) => Some(Self::DropReport),
+            DrainWatch::StopDrain(request) => Some(Self::StopDrain(request.step)),
+            DrainWatch::StopReport(_) => Some(Self::StopReport),
         }
     }
 }

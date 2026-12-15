@@ -185,7 +185,6 @@ Feature: Altering schemas on a running domain
     And ZeroMQ emission endpoint "{{zeromq_emit_addr}}" is observed
     When these Plexus commands are executed on the leader node
       """
-      ALTER CLUSTER SET DOMAIN_DRAIN_POLL_INTERVAL = 1m;
       CREATE SCHEMA drain_event ( seq I64 );
       CREATE WIRE JSON SCHEMA drain_event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC drain_event_codec

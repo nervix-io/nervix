@@ -234,7 +234,7 @@ impl Drop for PendingMaterializedBatch {
 pub(super) struct BranchExecutionRuntime {
     pub(super) domain: DomainName,
     pub(super) ingestor: IngestorName,
-    pub(super) sender: mpsc::Sender<EntrypointInput>,
+    pub(super) sender: mpsc::Sender<BranchHandOver>,
     pub(super) checkpoints:
         mpsc::Sender<oneshot::Sender<OwnershipHandoffResult<PersistedRuntimeStateEntry>>>,
     /// How the branch lifecycle task is asked to end; `None` while it runs.
@@ -264,7 +264,7 @@ pub(super) struct IngestorRouteTask {
     pub(super) domain: DomainName,
     pub(super) ingestor: IngestorName,
     pub(super) template: IngestorRouteTemplate,
-    pub(super) branch_sender: mpsc::Sender<EntrypointInput>,
+    pub(super) branch_sender: mpsc::Sender<BranchHandOver>,
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -310,10 +310,36 @@ type PendingBranchDispatch = BoxFuture<'static, BranchDispatchCompletion>;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct BranchAdmission(u64);
 
+/// A batch a route hands to its branch execution, which its node counts as work it holds until
+/// the branch dispatched it into its root relay.
+///
+/// The route counts a batch while it buffers it. The hand-over takes up that count before the route
+/// lowers its own, and keeps it until the root relay holds the batch, so a drain never reads the
+/// node as holding nothing while the batch waits in the hand-over channel or behind its branch's
+/// dispatch in hand.
+pub(super) struct BranchHandOver {
+    pub(super) batch: RelayRecordBatch,
+    pub(super) work: NodeQuiesceWorkGuard,
+}
+
+#[cfg(test)]
+impl BranchHandOver {
+    /// A hand-over counted by counters of its own, for a test that hands a branch runtime its input
+    /// without a route.
+    pub(super) fn counted_apart(batch: RelayRecordBatch) -> Self {
+        Self {
+            batch,
+            work: NodeQuiesceWorkGuard::begin(Arc::new(NodeQuiesceCounters::default())),
+        }
+    }
+}
+
 /// A hand-over the entry point accepted, with its place in the order of admissions.
 struct AdmittedBranchDispatch {
     admission: BranchAdmission,
-    batch: EntrypointInput,
+    batch: RelayRecordBatch,
+    /// The node's count of the batch, which the dispatch releases once the root relay holds it.
+    work: NodeQuiesceWorkGuard,
     /// While the hand-over queues behind its branch's dispatch in hand, which waits for the relay
     /// to take its batch: what it carries, in the node's line for what waits for room.
     waiting: Option<nervix_execution::HeldBytes>,
@@ -400,10 +426,12 @@ impl BranchDispatchLanes {
     }
 
     /// Gives an accepted hand-over its place in the order of admissions.
-    fn admit(&self, batch: EntrypointInput) -> AdmittedBranchDispatch {
+    fn admit(&self, hand_over: BranchHandOver) -> AdmittedBranchDispatch {
+        let BranchHandOver { batch, work } = hand_over;
         AdmittedBranchDispatch {
             admission: self.admission,
             batch,
+            work,
             waiting: None,
         }
     }
@@ -1523,8 +1551,12 @@ impl BranchExecutionRuntime {
             }
             let state = instance.state.clone();
             let dispatch_key = key.clone();
-            let admission = message.admission;
-            let batch = message.batch;
+            let AdmittedBranchDispatch {
+                admission,
+                batch,
+                work,
+                waiting: _,
+            } = message;
             let dispatch_acks = batch.acks.clone();
             let (started, started_rx) = oneshot::channel();
             let handle = AbortOnDropHandle::new(nervix_primitives::task::spawn(async move {
@@ -1533,6 +1565,9 @@ impl BranchExecutionRuntime {
                     .send(())
                     .means_shutdown("branch lifecycle dispatch scheduler");
                 branch.dispatch(batch).await;
+                // The root relay holds the batch now, or the dispatch refused it, so the node no
+                // longer holds it as hand-over work.
+                drop(work);
                 branch.next_deadline()
             }));
             started_rx
@@ -1606,7 +1641,7 @@ impl BranchExecutionRuntime {
     async fn end_route(
         context: BranchExecutionDispatchContext<'_>,
         stop: RouteStop,
-        input: &mut mpsc::Receiver<EntrypointInput>,
+        input: &mut mpsc::Receiver<BranchHandOver>,
         instances: &mut EntrypointBranches,
         lanes: &mut BranchDispatchLanes,
         next_deadline: &mut Option<Timestamp>,
@@ -1623,7 +1658,7 @@ impl BranchExecutionRuntime {
             RouteStop::Now => {
                 while let Some(message) = input.recv().await {
                     nervix_primitives::task::consume_budget().await;
-                    for ack in message.acks.iter() {
+                    for ack in message.batch.acks.iter() {
                         ack.no_ack(ENFORCED_ROUTE_STOP.to_string());
                     }
                 }
@@ -1719,7 +1754,10 @@ impl BranchExecutionRuntime {
                 .held_memory()
                 .line(nervix_models::HeldMemoryHolder::WaitingForRoom),
         );
-        let admitted = inputs.into_iter().map(|batch| lanes.admit(batch)).collect();
+        let admitted = inputs
+            .into_iter()
+            .map(|batch| lanes.admit(BranchHandOver::counted_apart(batch)))
+            .collect();
         Self::enqueue_prepared_inputs(
             BranchExecutionDispatchContext {
                 runtime_handle,
@@ -2250,7 +2288,7 @@ impl BranchExecutionRuntime {
         })?
     }
 
-    pub(super) fn sender(&self) -> mpsc::Sender<EntrypointInput> {
+    pub(super) fn sender(&self) -> mpsc::Sender<BranchHandOver> {
         self.sender.clone()
     }
 

@@ -438,6 +438,20 @@ path = "src/runtime/entity_gate.rs"
 weakened = "self.force_flushes.load(Ordering::Relaxed)"
 
 [[invariant]]
+claim = "A batch a route takes into a buffer a force flush releases is either counted by a drain's armed reading of the buffer admissions, or sees the drain registered in the work-count word and wakes it."
+id = "runtime.local-drain.buffered-arrival"
+package = "nervix-server"
+test = "runtime::local_drain::loom_models::loom_an_arrival_in_a_flushed_buffer_is_counted_by_a_drain_or_wakes_it"
+
+[[qualification]]
+failure = "a drain read no arrival in a flushed buffer and the arrival woke no drain"
+id = "runtime.local-drain.relaxed-announcement"
+invariant = "runtime.local-drain.buffered-arrival"
+original = "let previous = self.word.fetch_add(items.arch_into(), Ordering::AcqRel);"
+path = "src/runtime_drain_count.rs"
+weakened = "let previous = self.word.fetch_add(items.arch_into(), Ordering::Relaxed);"
+
+[[invariant]]
 claim = "The production ownership handoff counter reader sees either an unfinished flush or the admitted message it resumed, because it acquires flush completion before reading admitted work. Parked work is retained for transfer and does not hold this drain."
 id = "runtime.ownership-handoff.flush-completion"
 package = "nervix-server"

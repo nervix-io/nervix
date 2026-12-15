@@ -133,7 +133,6 @@ Feature: Configuration backup into a public archive
     And the active domain is "{{domain}}"
     When these Plexus commands are executed on the leader node
       """
-      ALTER CLUSTER SET DOMAIN_DRAIN_POLL_INTERVAL = 1m;
       CREATE UNPACED DOMAIN {{domain}};
       START;
       """
@@ -162,7 +161,6 @@ Feature: Configuration backup into a public archive
     And the active domain is "{{domain}}"
     When these Plexus commands are executed on the leader node
       """
-      ALTER CLUSTER SET DOMAIN_DRAIN_POLL_INTERVAL = 1m;
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (event_id STRING);
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
