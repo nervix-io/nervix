@@ -1085,10 +1085,14 @@ panic = "unwind"
 debug = "line-tables-only"
 
 # Loom's coordinator has a fixed coroutine stack before it can start our larger model stacks.
-# Reduce instrumented allocation frames while retaining the dev profile's diagnostics and checks,
-# with full debug information.
+# Reduce instrumented allocation frames while retaining the dev profile's checks. No debug
+# information: with it, the instrumented server build's parallel code generation needs more than the
+# loom CI job's 32 GB runner holds at the compilers the sizing owner gives it (line tables alone
+# left 2 GiB spare, none leaves 6.5 GiB; the human's decision of 2026-12-15). Panic locations,
+# Loom's location trace and replay checkpoints do not depend on it. A replay that needs backtrace
+# lines or a debugger sets CARGO_PROFILE_LOOM_DEBUG to line-tables-only or full.
 [profile.loom]
-debug = "full"
+debug = 0
 debug-assertions = true
 inherits = "dev"
 opt-level = 1
