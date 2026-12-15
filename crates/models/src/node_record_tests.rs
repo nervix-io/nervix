@@ -339,7 +339,6 @@ fn properties_read_back_their_json_form_and_every_outcome_has_its_own_text() {
         UndetectedReason::LibraryUnavailable,
         UndetectedReason::DriverUnavailable,
         UndetectedReason::QueryFailed,
-        UndetectedReason::DeadlineExpired,
         UndetectedReason::DetectionFailed,
         UndetectedReason::ExceedsRecordBound,
     ];

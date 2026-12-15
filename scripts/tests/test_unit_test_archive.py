@@ -599,7 +599,7 @@ class RecipeTests(unittest.TestCase):
         return re.split(r"\n\n", following, maxsplit=1)[0]
 
     def test_the_build_records_what_a_run_starts_and_the_run_starts_it_directly(self) -> None:
-        build = self.recipe("test-coverage-binaries:")
+        build = self.recipe("test-coverage-binaries-targets:")
         self.assertIn("--message-format=json-render-diagnostics", build)
         self.assertIn("python3 -m scripts.unit_test_archive plan", build)
         run = self.recipe("test-coverage-run:")
@@ -607,12 +607,12 @@ class RecipeTests(unittest.TestCase):
         self.assertNotIn("cargo llvm-cov --no-report", run)
 
     def test_the_messages_lie_where_the_plan_reads_them(self) -> None:
-        self.assertIn(archive.MESSAGES.as_posix(), self.recipe("test-coverage-binaries:"))
+        self.assertIn(archive.MESSAGES.as_posix(), self.recipe("test-coverage-binaries-targets:"))
 
     def test_ordinary_tests_and_coverage_separate_the_same_execution_mode_packages(self) -> None:
         exclusions = re.compile(r"^    mode_packages=\(\n(.*?)^    \)", re.MULTILINE | re.DOTALL)
         ordinary = exclusions.search(self.recipe("test:"))
-        coverage_recipe = self.recipe("test-coverage-binaries:")
+        coverage_recipe = self.recipe("test-coverage-binaries-targets:")
         coverage = exclusions.search(coverage_recipe)
         self.assertIsNotNone(ordinary)
         self.assertIsNotNone(coverage)
@@ -624,7 +624,7 @@ class RecipeTests(unittest.TestCase):
 
     def test_workspace_tests_prepare_the_embedded_jvm_inputs_before_running(self) -> None:
         self.assertIn("build-client-jvm-tests", self.recipe("test:").splitlines()[0])
-        build = self.recipe("test-coverage-binaries:")
+        build = self.recipe("test-coverage-binaries-targets:")
         self.assertLess(build.index("cargo llvm-cov show-env"), build.index("build-client-jvm-tests"))
         self.assertLess(build.index("build-client-jvm-tests"), build.index("coverage --all-targets"))
 

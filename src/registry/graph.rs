@@ -85,6 +85,22 @@ impl ActiveGraph {
             .map(std::borrow::Cow::into_owned)
     }
 
+    /// The graph with the partition topology a captured schedule published: an inherited
+    /// parametrizer's entities then have the units the schedule placed, which the local graph,
+    /// built before any observation, still awaits.
+    pub(crate) fn with_scheduled_partition_topology(
+        &self,
+        scheduled: &ScheduledDomain,
+    ) -> Result<std::borrow::Cow<'_, Self>, Report<RegistryError>> {
+        let schedule = &scheduled.schedule;
+        self.resolve_partition_topology(
+            &schedule.domain,
+            &schedule.partition_topology,
+            Some(scheduled),
+            None,
+        )
+    }
+
     /// Reuse the local graph when it represents the exact Models of the captured schedule.
     /// Automatic placement must plan from those Models, including labels, even while the local
     /// registry is still catching up. Leave topology resolution to the placement decision.

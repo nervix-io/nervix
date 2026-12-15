@@ -741,8 +741,11 @@ unfinished drain. The stopping node's shutdown timeout bounds its wait for a lea
 leader continues cleanup after the node stops waiting.
 
 A leader that is itself turning off acts for no other stopping node: it answers that it does not
-lead. A request the leader does not answer, as when it stops or leaves the cluster while it handles
-the request, is asked again of the leader the node observes next. Before each new request the node
+lead. It can still use peer drain exchanges while moving its own work. Terminal teardown ends any
+remaining exchanges.
+
+A request the leader does not answer, as when it stops or leaves the cluster while it handles the
+request, is asked again of the leader the node observes next. Before each new request the node
 checks again whether another live, schedulable node that is not terminating exists, and once none
 does it stops asking, logs `every node that could take this node's units began stopping or left, so
 it stopped asking the leader to move them`, and its moves report `NowhereToMove`. A leader's own stop
@@ -815,19 +818,18 @@ activate the destination only once every live node has prepared the revision and
 which is their completion barrier and has no stopping node's budget to keep.
 
 Each participant closes intake and boundary gates, requests a force flush and confirms its
-admission hold. The coordinator polls the exact operation's drain status while installed routes
-and processors finish the admitted work. Returning a drained ownership status publishes that
-participant's capture freeze under its retained hold. Capture verifies both the held operation and
-its exact freeze identity, so a pending flush cannot make mutable state ready for capture.
+admission hold. The coordinator asks all participants at once when their part of the hold drains.
+Each participant tracks its own admitted work and keeps flushing it as it moves. It publishes its
+capture freeze under the retained hold when it answers that the hold has drained. Capture verifies
+both the held operation and its exact freeze identity, so a pending flush cannot make mutable state
+ready for capture.
 Frozen owners retain state until capture and activation finish. Preparation retains its original
 deadline, which bounds neither the hold nor the activation. A pending-drain timeout reports its node
 and counts,
 releases every attempted hold, and leaves independent schedule units available for later moves.
-An engagement or drain-status request waits for its participant's answer until the gate's own
-deadline; a participant that is slow while it lives costs the unit latency and creates no
-additional flush. A request whose interconnect stream broke is retried with the same identity and
-scope within the preparation deadline, so one lost connection to any participant does not fail the
-unit while preparation time remains.
+Engagement and the drain wait share the gate's deadline. A live participant that drains slowly
+costs the unit latency. If the connection breaks, a replacement stream can carry outstanding drain
+questions with their original coordination identities within the preparation deadline.
 
 Every step of the handoff carries one coordination identity, composed of the coordinating node, its
 process incarnation, and a sequence. The receiver verifies that identity against the authenticated
@@ -1450,7 +1452,10 @@ that time it waits for the jobs its protected blocking threads still run, flushe
 when it has a collector, stops the native runtime, which waits for the blocking calls its blocking
 threads still run, and returns from `main`. The C library then runs the exit handlers of the
 libraries the process loaded, such as ONNX Runtime's, which every node loads to detect what it can
-run. These steps normally take milliseconds, and the process exits as soon as they end.
+run. That handler would wait, without a limit, for an upload of the library's telemetry that had not
+finished; a server keeps that telemetry off ([ONNX Runtime
+Telemetry](./node-settings.md#onnx-runtime-telemetry)), so it has no upload to wait for. These
+steps normally take milliseconds, and the process exits as soon as they end.
 
 All of them share that one bound, counted from the moment terminal teardown finished. The trace
 flush waits at most what is left of it for the collector to take the spans still queued, so the
@@ -1471,7 +1476,11 @@ teardown has already released the node's tasks, connections and storage. The ste
 
 A node whose run ends before its shutdown begins, such as one the [startup
 preflight](./node-settings.md#the-startup-preflight) refuses, exits within the same bound, counted
-from the end of its run.
+from the end of its run. The exception is a preflight that refuses the node because its property
+detection did not finish. A probe that never answered may hold the dynamic loader's lock, which this
+bound's watchdog, the native runtime's stop and the exit handlers can all wait for, so the process
+writes the refusal straight to standard error and exits with `1` at once, starting no watchdog and
+logging nothing. Standard error that has stopped draining holds that exit up.
 
 ## What Survives
 
@@ -1958,7 +1967,7 @@ Start from the outcome on each phase record.
   returned, such as a startup probe stuck in a driver or a read from storage that stopped answering.
   `flushing the trace export` names a collector that did not take the node's last spans in time,
   and those spans are lost. `running the exit handlers of the libraries the process loaded` names
-  an exit handler of a library the process loaded, such as ONNX Runtime's, that did not return.
+  an exit handler of a library the process loaded that did not return.
   Raise `--shutdown-task-grace-period` only when the wait legitimately needs longer, such as a
   collector that needs longer to take the last spans.
 - **`graceful shutdown cut held work that has no saved form yet`.** Expected for work that only a

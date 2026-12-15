@@ -74,7 +74,8 @@ carries a payload value.
 | Admission latency | `nervix_interconnect_relay_admission_wait_seconds_total` over `nervix_interconnect_relay_admissions_total` |
 | ACK age | `nervix_interconnect_unresolved_outcome_age_seconds` |
 | Health RTT | `nervix_interconnect_request_seconds_total{operation="liveness"}` over `nervix_interconnect_requests_total{operation="liveness"}` |
-| Clock progress | `nervix_interconnect_request_seconds_total{operation="progress"}` over `nervix_interconnect_requests_total{operation="progress"}` |
+| Clock progress | `nervix_interconnect_request_seconds_total{operation="progress"}` over `nervix_interconnect_requests_total{operation="progress"}`, which count only requests answered at once |
+| Held exchanges | `nervix_interconnect_held_requests_total` and `nervix_interconnect_held_request_seconds_total`, the completion exchanges a node holds until its answer would change |
 | Reconnect and reset reasons | `nervix_interconnect_connections_established_total`, `nervix_interconnect_connection_failures_total`, `nervix_interconnect_stream_resets_total` |
 | Bulk progress | `nervix_interconnect_bulk_bytes_total` |
 | Snapshot pins | `nervix_consensus_snapshot_pinned_generations`, `nervix_consensus_snapshot_pinned_readers`, `nervix_consensus_snapshot_unreferenced_generations` |

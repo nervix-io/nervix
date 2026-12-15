@@ -186,8 +186,7 @@ def decide(mode: Mode, readings: Readings, active_steps: int, *,
         if not share_fits:
             return Decision(False, jobs, CAUTIOUS_STEPS, "memory share does not fit")
         return Decision(True, jobs, CAUTIOUS_STEPS, "cautious mode")
-    if (not cpu_capacity_known or idle is None or left is None
-            or readings.memory_pressure is None):
+    if not cpu_capacity_known or idle is None or left is None:
         start = active_steps < CAUTIOUS_STEPS and share_fits
         return Decision(start, jobs, CAUTIOUS_STEPS, "readings unavailable")
     if active_steps == 0:
@@ -198,7 +197,9 @@ def decide(mode: Mode, readings: Readings, active_steps: int, *,
         return Decision(False, jobs, None, "no idle CPU")
     if left <= MEMORY_FLOOR_BYTES:
         return Decision(False, jobs, None, "low available memory")
-    if readings.memory_pressure >= MEMORY_PRESSURE_WARNING:
+    # A kernel without pressure stall information, as on Blacksmith's runners, leaves the step to
+    # its CPUs, memory and share (the human's decision of 2026-12-14, Build Parallelism 04).
+    if readings.memory_pressure is not None and readings.memory_pressure >= MEMORY_PRESSURE_WARNING:
         return Decision(False, jobs, None, "memory pressure")
     if share is not None and left < share:
         return Decision(False, jobs, None, "memory share does not fit")
@@ -910,6 +911,23 @@ def run_command(target: Path, jobs: str, arguments: list[str]) -> int:
                 return status
 
 
+def jobs_command(name: str) -> int:
+    """Print how many compiler jobs a build tool other than Cargo may start now, as `make -j` takes.
+
+    The count is the one a Cargo invocation of the same step would get, explicit override included.
+    """
+    mode = mode_from_environment()
+    readings = read_machine()
+    jobs = decide(mode, readings, 0, cargo_override=os.environ.get(CARGO_JOBS_ENV)).compiler_jobs
+    if unsigned(jobs) is None or int(jobs) == 0:
+        raise ValueError(f"{CARGO_JOBS_ENV}={jobs!r}; a build needs a positive number of jobs")
+    directory = os.environ.get(RUN_ENV)
+    decision = Decision(True, jobs, None, "compiler jobs of a build other than Cargo")
+    report(name, mode, readings, decision, Path(directory) if directory else None, cargo=True)
+    print(jobs, flush=True)
+    return 0
+
+
 # A decision line's fields: a quoted Python string, as the step and reason are written, or a word.
 DECISION_FIELD = re.compile(r"""(\w+)=('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|\S+)""")
 
@@ -1017,6 +1035,8 @@ def main(arguments: list[str]) -> int:
         command = commands.add_parser(operation)
         command.add_argument("name")
         command.add_argument("command", nargs=argparse.REMAINDER)
+    counted = commands.add_parser("jobs", help="print the compiler jobs a build other than Cargo may start now")
+    counted.add_argument("name")
     summary = commands.add_parser("summary", help="summarize a decision record in Markdown")
     summary.add_argument("record", type=Path)
     parsed = parser.parse_args(arguments)
@@ -1024,6 +1044,8 @@ def main(arguments: list[str]) -> int:
         size = size_runner(parsed.name)
         print(f"cpus={size.cpus} usable_cpus={size.usable_cpus}", flush=True)
         return 0
+    if parsed.operation == "jobs":
+        return jobs_command(parsed.name)
     if parsed.operation == "summary":
         # A job that ended before validation started has recorded nothing; that is not a failure.
         recorded = parsed.record.read_text(encoding="utf-8") if parsed.record.is_file() else ""

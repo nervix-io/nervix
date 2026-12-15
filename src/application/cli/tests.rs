@@ -54,7 +54,7 @@ const SETTINGS_HEADINGS: [&str; 22] = [
 ];
 
 /// Every setting the settings groups declare, by the name its definition gives it.
-const SETTING_NAMES: [&str; 246] = [
+const SETTING_NAMES: &[&str] = &[
     "runtime-delivery-capacity",
     "runtime-ingest-group-max-rows",
     "runtime-ingest-group-idle-flush",
@@ -217,6 +217,10 @@ const SETTING_NAMES: [&str; 246] = [
     "client-session-grpc-server-stream-send-buffer-bytes",
     "client-session-grpc-server-max-pending-reset-streams",
     "client-session-grpc-server-max-error-reset-streams",
+    "client-session-grpc-server-remembered-reset-streams",
+    "client-session-grpc-server-reset-stream-duration",
+    "client-session-grpc-server-data-frame-budget-permille",
+    "client-session-grpc-server-max-empty-data-frames",
     "client-session-grpc-server-keepalive-ping-interval",
     "client-session-grpc-server-keepalive-ping-timeout",
     "public-listener-tcp-keepalive-idle-time",
@@ -224,7 +228,6 @@ const SETTING_NAMES: [&str; 246] = [
     "public-listener-tcp-keepalive-probe-count",
     "ownership-forced-recovery-budget",
     "ownership-handoff-poll-interval",
-    "entity-gate-poll-interval",
     "domain-drain-poll-interval",
     "runtime-readiness-propagation-bound",
     "outward-tls-cipher-suites",
@@ -256,15 +259,13 @@ const SETTING_NAMES: [&str; 246] = [
     "control-plane-health-probe-interval",
     "control-plane-leadership-sync-retry",
     "control-plane-runtime-state-retry-interval",
-    "control-plane-transaction-sweep-interval",
-    "control-plane-restore-staging-sweep-interval",
+    "control-plane-restore-staging-memory-retry-interval",
     "control-plane-transaction-recovery-concurrency",
     "control-plane-resource-replication-concurrency",
     "control-plane-entity-gate-release-retry-interval",
     "control-plane-entity-gate-engagement-retry-interval",
     "control-plane-transaction-application-retry-interval",
     "control-plane-domain-clock-progress-retry-interval",
-    "control-plane-backup-retry-interval",
     "control-plane-restore-admission-wait",
     "control-plane-restore-admission-retry-interval",
     "control-plane-model-inspection-timeout",
@@ -282,7 +283,6 @@ const SETTING_NAMES: [&str; 246] = [
     "session-queue-memory-bytes",
     "session-subscription-rows-per-frame",
     "session-notice-capacity",
-    "session-leadership-check-interval",
     "session-snapshot-interval",
     "client-link-heartbeat-interval",
     "client-link-producer-open-timeout",
@@ -558,7 +558,10 @@ fn every_settings_option_is_named_by_its_definition_and_read_from_its_environmen
         names.insert(name);
     }
 
-    assert_eq!(names, SETTING_NAMES.into_iter().collect::<BTreeSet<_>>());
+    assert_eq!(
+        names,
+        SETTING_NAMES.iter().copied().collect::<BTreeSet<_>>()
+    );
 }
 
 #[test]
@@ -598,6 +601,10 @@ fn native_session_server_options_have_named_environment_twins_and_help() {
         "client-session-grpc-server-stream-send-buffer-bytes",
         "client-session-grpc-server-max-pending-reset-streams",
         "client-session-grpc-server-max-error-reset-streams",
+        "client-session-grpc-server-remembered-reset-streams",
+        "client-session-grpc-server-reset-stream-duration",
+        "client-session-grpc-server-data-frame-budget-permille",
+        "client-session-grpc-server-max-empty-data-frames",
         "client-session-grpc-server-keepalive-ping-interval",
         "client-session-grpc-server-keepalive-ping-timeout",
     ] {
@@ -826,7 +833,7 @@ fn every_node_setting_a_connector_declaration_names_is_a_settings_option() {
         "connector declarations name node settings, so this check is not vacuous"
     );
 
-    let options: BTreeSet<&str> = SETTING_NAMES.into_iter().collect();
+    let options: BTreeSet<&str> = SETTING_NAMES.iter().copied().collect();
     let undeclared: Vec<&str> = named.difference(&options).copied().collect();
     assert!(
         undeclared.is_empty(),

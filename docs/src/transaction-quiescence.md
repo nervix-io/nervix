@@ -362,10 +362,14 @@ engagement reply timeout, or a request whose interconnect stream broke, waits on
 receiver-owned identity, adds no pause attempt and extends no lease. Preparation retains its original deadline, and cleanup releases every attempted
 participant.
 
-Entity-gate and domain-drain polling use the operation's captured committed cluster parameters.
-Changing a polling interval does not alter its scope, begin another attempt, release a held gate
-or renew a lease. Participant RPC attempts use their remaining operation budget and the derived
-transport deadline; local retry cadence and recovery concurrency remain node capabilities.
+Entity-gate and paused-domain drain replies follow work leaving the nodes they wait for: the
+coordinator asks every node at once, over the [drain exchange](./interconnect.md#drain-exchange).
+A node answers an entity gate once its part drained, and announces its part of a paused domain each
+time it changes, releasing what it holds, until every node's part drained. It announces nothing
+before it applied the revision that paused the domain on the coordinator, and answering never
+installs runtime state. Participant exchanges use their remaining operation budget and the applicable
+transport deadline. Local retry cadence and recovery
+concurrency remain node capabilities.
 [Node Settings](node-settings.md#control-plane-and-session-capabilities) owns these values and
 their change procedures.
 
@@ -379,7 +383,14 @@ the command reports failure. [Command Completion](./command-completion.md#transa
 durable completion boundary; [Errors And Diagnostics](./errors-and-diagnostics.md) owns typed
 failure propagation and public diagnostic rendering.
 
-A new leader resumes a `COMMITTING` transaction from its recorded applying step and frozen plan.
+A new leader resumes a `COMMITTING` transaction from its recorded applying step and frozen plan as
+soon as it is elected. Each recovery waits for any commit attempt still running the transaction,
+including the attempt that admitted the commit, which holds the transaction's executor from before
+the transaction is committing; then, while the transaction is still committing, for one of its
+node's transaction recovery permits
+in the order recoveries asked for them, and a recovery whose domain drain spent
+`DOMAIN_DRAIN_TIMEOUT` starts again at once; [The Leader's Maintenance](./control-plane.md#the-leaders-maintenance)
+describes what else wakes it.
 
 For a WASM reset step, typed loss of publication leadership leaves that same step applying in both
 its initial attempt and recovery. Its reset coordinator releases the attempt's entity gates, and

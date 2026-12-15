@@ -32,8 +32,9 @@ use arch_into::ArchInto as _;
 use bytes::Bytes;
 use error_stack::Report;
 use futures_util::{Stream, StreamExt as _};
+use meticulous::OptionExt as _;
 use nervix_models::{CommandExecutionReference, RestoreArchive, Timestamp, UserName};
-use nervix_primitives::sync::{Arc, blocking::Mutex};
+use nervix_primitives::sync::{Arc, blocking::Mutex, watch};
 use nervix_recovery::Reported as _;
 use thiserror::Error;
 
@@ -212,6 +213,9 @@ pub(in crate::application) enum RetentionRefusal {
 /// `F` is the staged file of one, and `C` what its verification read of it.
 pub(in crate::application) struct RestoreArchives<F, C> {
     inner: Arc<Mutex<BTreeMap<CommandExecutionReference, RetainedRestore<F, C>>>>,
+    /// Changes after every retained archive: the leader resumes a restore whose archive arrived,
+    /// and archive retention re-arms its earliest instant.
+    additions: Arc<watch::Sender<u64>>,
 }
 
 struct RetainedRestore<F, C> {
@@ -234,6 +238,7 @@ impl<F, C> Clone for RestoreArchives<F, C> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
+            additions: self.additions.clone(),
         }
     }
 }
@@ -242,6 +247,7 @@ impl<F, C> Default for RestoreArchives<F, C> {
     fn default() -> Self {
         Self {
             inner: Arc::new(Mutex::new(BTreeMap::new())),
+            additions: Arc::new(watch::channel(0).0),
         }
     }
 }
@@ -274,7 +280,35 @@ impl<F, C> RestoreArchives<F, C> {
         drop(archives);
         // A replaced archive is released here, outside the lock, unless a restore still reads it.
         drop(replaced);
+        // The value only marks a change.
+        self.additions.send_modify(|version| {
+            *version = version
+                .checked_add(1)
+                .assured("the process cannot receive u64::MAX restore archives");
+        });
         Ok(())
+    }
+
+    /// Changes after every retained archive. Subscribe before reading the archives.
+    pub(in crate::application) fn subscribe_additions(&self) -> watch::Receiver<u64> {
+        self.additions.subscribe()
+    }
+
+    /// The executions whose archives this node retains.
+    pub(in crate::application) fn references(&self) -> Vec<CommandExecutionReference> {
+        self.inner.lock().keys().cloned().collect()
+    }
+
+    /// The bytes of the archives this node retains, each measured by `length`.
+    pub(in crate::application) fn retained_bytes(&self, length: impl Fn(&F) -> u64) -> u64 {
+        let archives = self.inner.lock();
+        let mut bytes = 0_u64;
+        for entry in archives.values() {
+            bytes = bytes
+                .checked_add(length(&entry.archive.file))
+                .assured("retained archives fit the node's staging quota, which fits u64");
+        }
+        bytes
     }
 
     /// The archive `owner`'s restore under `reference` retains, when it is `identity`, for a run of
@@ -330,8 +364,11 @@ impl<F, C> RestoreArchives<F, C> {
     }
 
     /// Releases every archive whose restore's retry validity ended by `now`.
-    pub(in crate::application) fn sweep(&self, now: Timestamp) {
+    /// Releases the archives whose retry validity ended by `now`, and returns the instant the
+    /// earliest remaining one's ends.
+    pub(in crate::application) fn sweep(&self, now: Timestamp) -> Option<Timestamp> {
         let mut expired = Vec::new();
+        let mut next = None;
         {
             let mut archives = self.inner.lock();
             // An archive is retained only while its restore's retry validity lasts, so the
@@ -347,9 +384,16 @@ impl<F, C> RestoreArchives<F, C> {
                     expired.push(entry);
                 }
             }
+            for entry in archives.values() {
+                next = Some(match next {
+                    Some(earlier) if earlier <= entry.retained_until => earlier,
+                    _ => entry.retained_until,
+                });
+            }
         }
         // Releasing a staged archive removes a file, so it happens after the lock is released.
         drop(expired);
+        next
     }
 }
 
@@ -480,7 +524,7 @@ mod tests {
     use std::num::NonZeroU64;
 
     use futures_util::stream;
-    use meticulous::{OptionExt as _, ResultExt as _};
+    use meticulous::ResultExt as _;
     use nervix_models::ArchiveDigest;
     use nervix_primitives::sync::{StdArc, atomic::Ordering};
 

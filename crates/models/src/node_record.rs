@@ -540,8 +540,6 @@ pub enum UndetectedReason {
     DriverUnavailable,
     /// The library loaded and refused the query.
     QueryFailed,
-    /// Detection did not finish within the node's detection timeout.
-    DeadlineExpired,
     /// The detection work failed before it reported anything.
     DetectionFailed,
     /// The reported value exceeds what the node record holds.
@@ -555,7 +553,6 @@ impl fmt::Display for UndetectedReason {
             Self::LibraryUnavailable => "the library that reports it did not load",
             Self::DriverUnavailable => "the driver the library talks to is not running",
             Self::QueryFailed => "the library refused the query",
-            Self::DeadlineExpired => "detection did not finish within the node detection timeout",
             Self::DetectionFailed => "the detection work failed before it reported",
             Self::ExceedsRecordBound => "the reported value exceeds what the node record holds",
         })

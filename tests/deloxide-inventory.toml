@@ -23,7 +23,7 @@ evidence = true
 features = ["testing"]
 id = "relay-body-interruption"
 kind = "libtest-each"
-marker = "runtime::remote_dispatch::receiver_restart_tests::a_body_broken_after_grant_is_resent_once_at_the_next_position"
+marker = "runtime::remote_dispatch::receiver_restart_tests::diagnostic_relay_body_interruption"
 package = "nervix-server"
 selections = [
   "deloxide",
@@ -44,7 +44,7 @@ selections = [
   "deloxide-stress",
   "deloxide-stress-restore",
 ]
-test = "runtime::remote_dispatch::receiver_restart_tests::a_body_broken_after_grant_is_resent_once_at_the_next_position"
+test = "runtime::remote_dispatch::receiver_restart_tests::diagnostic_relay_body_interruption"
 
 [[invocation]]
 bound_seconds = 120
@@ -52,7 +52,7 @@ evidence = true
 features = ["testing"]
 id = "relay-body-cancellation"
 kind = "libtest-each"
-marker = "runtime::remote_dispatch::receiver_restart_tests::a_grant_cancelled_before_its_body_is_resent_once_at_the_next_position"
+marker = "runtime::remote_dispatch::receiver_restart_tests::diagnostic_relay_body_cancellation"
 package = "nervix-server"
 selections = [
   "deloxide",
@@ -73,7 +73,7 @@ selections = [
   "deloxide-stress",
   "deloxide-stress-restore",
 ]
-test = "runtime::remote_dispatch::receiver_restart_tests::a_grant_cancelled_before_its_body_is_resent_once_at_the_next_position"
+test = "runtime::remote_dispatch::receiver_restart_tests::diagnostic_relay_body_cancellation"
 
 [[invocation]]
 bound_seconds = 600
@@ -2584,6 +2584,36 @@ scenario = "A second-domain quiesce expiry returns its failure and resumes both 
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
+coverage = "The backup reads a coherent mutation lease under the existing consensus storage lock. The lease and write-readiness watches are asynchronous."
+examples = 2
+feature = "tests/features/cluster/backup_wait.feature"
+id = "scenario.backup-mutation-lease-wait"
+invariant = "The second backup writes no refused acquisition while the first owns the lease and succeeds after release and renewed write readiness."
+invocation = "scenarios"
+scenario = "A second backup waits for the same domain without writing refused acquisitions"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "The backup acquires the mutation lease and captures through the existing storage locks. The alteration guard and its notification are separate from the tracked entity-hold locks."
+examples = 2
+feature = "tests/features/cluster/backup_wait.feature"
+id = "scenario.backup-alteration-guard-wait"
+invariant = "On one and three nodes, dropping an independent local guard lets the pending backup cut finish."
+invocation = "scenarios"
+scenario = "A backup starts when a local alteration gives back its guard"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "The backup checks consensus and releases the lease through the existing storage locks. Its guard subscription and cancellation are asynchronous."
+examples = 1
+feature = "tests/features/cluster/backup_wait.feature"
+id = "scenario.backup-alteration-guard-expiry"
+invariant = "A cut whose local guard stays held reports its alteration phase when it expires and publishes no archive."
+invocation = "scenarios"
+scenario = "A backup that cannot take the alteration guard names that phase when it times out"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
 coverage = "Native-client command recovery and archive download after the first domain's mutation lease release meets a one-shot lapsed-leader-lease refusal. Existing client, storage and cluster lifecycle locks are tracked; consensus refusal and command-retry asynchronous waits are untracked."
 examples = 2
 feature = "tests/features/cluster/backup_wait.feature"
@@ -3471,6 +3501,36 @@ id = "stress.backup-native-recovery"
 invariant = "A bounded native wait preserves the original multi-domain execution for recovery by a fresh client on one and three nodes, including expiry before the second cut."
 invocation = "stress-restore-scenarios"
 scenario = "A bounded native wait recovers the original multi-domain backup after a <first_cut_seconds> second first cut"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "Under scheduling stress: The backup reads a coherent mutation lease under the existing consensus storage lock. The lease and write-readiness watches are asynchronous."
+examples = 2
+feature = "tests/features/cluster/backup_wait.feature"
+id = "stress.backup-mutation-lease-wait"
+invariant = "The second backup writes no refused acquisition while the first owns the lease and succeeds after release and renewed write readiness."
+invocation = "stress-restore-scenarios"
+scenario = "A second backup waits for the same domain without writing refused acquisitions"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "Under scheduling stress: The backup acquires the mutation lease and captures through the existing storage locks. The alteration guard and its notification are separate from the tracked entity-hold locks."
+examples = 2
+feature = "tests/features/cluster/backup_wait.feature"
+id = "stress.backup-alteration-guard-wait"
+invariant = "On one and three nodes, dropping an independent local guard lets the pending backup cut finish."
+invocation = "stress-restore-scenarios"
+scenario = "A backup starts when a local alteration gives back its guard"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "Under scheduling stress: The backup checks consensus and releases the lease through the existing storage locks. Its guard subscription and cancellation are asynchronous."
+examples = 1
+feature = "tests/features/cluster/backup_wait.feature"
+id = "stress.backup-alteration-guard-expiry"
+invariant = "A cut whose local guard stays held reports its alteration phase when it expires and publishes no archive."
+invocation = "stress-restore-scenarios"
+scenario = "A backup that cannot take the alteration guard names that phase when it times out"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
@@ -4705,6 +4765,12 @@ workloads = [
 [[owner]]
 path = "crates/consensus/src/lib.rs"
 workloads = [
+  "scenario.backup-mutation-lease-wait",
+  "stress.backup-mutation-lease-wait",
+  "scenario.backup-alteration-guard-wait",
+  "stress.backup-alteration-guard-wait",
+  "scenario.backup-alteration-guard-expiry",
+  "stress.backup-alteration-guard-expiry",
   "scenario.inherited-kafka-readers",
   "stress.inherited-kafka-readers",
   "scenario.inherited-pulsar-readers",
@@ -4770,6 +4836,12 @@ workloads = [
 gap = "The listed workloads reach the consensus store's tracked locks and dispatch its persistence operations through the store-owned FIFO lane. The execution owner's workers.rs entry accounts for that lane's queue lock. Ordering of concurrently admitted batches is checked via Shuttle."
 path = "crates/consensus/src/storage.rs"
 workloads = [
+  "scenario.backup-mutation-lease-wait",
+  "stress.backup-mutation-lease-wait",
+  "scenario.backup-alteration-guard-wait",
+  "stress.backup-alteration-guard-wait",
+  "scenario.backup-alteration-guard-expiry",
+  "stress.backup-alteration-guard-expiry",
   "scenario.clock-takeover-after-backup",
   "stress.clock-takeover-after-backup",
   "scenario.entity-label-publication-4",
@@ -4934,6 +5006,16 @@ workloads = [
   "scenario.client-alter-drain",
   "stress.diagnostic-nodes",
   "stress.client-alter-drain",
+]
+
+[[owner]]
+gap = "The tracked lock guards only the set of chunk sets whose last copy hold was released: a release inserts one address and a staging maintenance round takes the whole set, each holding it for that one step and taking no other lock under it. A release racing a round's take is not forced by these public scenarios; the Shuttle check shuttle_a_release_between_the_take_and_the_wait_ends_the_wait covers that race. The watch that announces the change and the atomic sweep flag are async and atomic primitives these workloads make no lock-order claim about."
+path = "src/runtime/state_store/staging_signals.rs"
+workloads = [
+  "scenario.restore-staging-quota",
+  "stress.restore-staging-quota",
+  "scenario.wasm-large-handoff",
+  "stress.wasm-large-handoff",
 ]
 
 [[owner]]
@@ -5416,6 +5498,19 @@ workloads = [
   "scenario.shutdown-flush-before-freeze",
   "stress.shutdown-flush-before-freeze",
 ]
+
+[[owner]]
+path = "src/application/entity_gate/drain_exchange.rs"
+workloads = [
+  "scenario.client-alter-drain",
+  "scenario.shutdown-flush-before-freeze",
+  "stress.client-alter-drain",
+  "stress.shutdown-flush-before-freeze",
+]
+
+[[owner]]
+path = "src/runtime_drain_count.rs"
+workloads = ["scenario.client-alter-drain", "stress.client-alter-drain"]
 
 [[owner]]
 path = "src/runtime/entity_gate.rs"

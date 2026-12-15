@@ -8,13 +8,11 @@ Feature: Control-plane and session settings
       """
       ALTER CLUSTER SET OWNERSHIP_FORCED_RECOVERY_BUDGET = 7s,
         OWNERSHIP_HANDOFF_POLL_INTERVAL = 150ms,
-        ENTITY_GATE_POLL_INTERVAL = 20ms,
         DOMAIN_DRAIN_POLL_INTERVAL = 40ms,
         RUNTIME_READINESS_PROPAGATION_BOUND = 25s;
       """
     Then node "node-1" eventually reports status containing "ownership-forced-recovery-budget committed=7s"
     And node "node-<cluster_size>" eventually reports status containing "ownership-handoff-poll-interval committed=150ms"
-    And node "node-<cluster_size>" eventually reports status containing "entity-gate-poll-interval committed=20ms"
     And node "node-<cluster_size>" eventually reports status containing "domain-drain-poll-interval committed=40ms"
     And node "node-<cluster_size>" eventually reports status containing "runtime-readiness-propagation-bound committed=25s"
 
@@ -85,6 +83,7 @@ Feature: Control-plane and session settings
     Given node-1 starts with control-plane-membership-interval = 100ms
     And node-1 starts with control-plane-scheduling-interval = 200ms
     And node-1 starts with control-plane-resource-replication-retry-interval = 350ms
+    And node-1 starts with control-plane-restore-staging-memory-retry-interval = 3s
     And a <cluster_size> node nervix cluster is started
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -98,8 +97,13 @@ Feature: Control-plane and session settings
       """
       control-plane-resource-replication-retry-interval=350ms
       """
+    And the last command output contains
+      """
+      control-plane-restore-staging-memory-retry-interval=3s
+      """
     And node "node-1" control-plane cadence metric for "membership" eventually equals 0.1
     And node "node-1" control-plane cadence metric for "scheduling" eventually equals 0.2
+    And node "node-1" control-plane cadence metric for "restore_staging_memory_retry" eventually equals 3
     And node "node-1" observability metric "nervix_control_plane_cadence_seconds" with labels is eventually absent
       """
       operation="resource_replication"

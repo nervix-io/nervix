@@ -72,6 +72,7 @@ pub mod resource;
 pub(crate) mod resource_interconnect;
 pub mod runtime;
 pub mod runtime_ack;
+mod runtime_drain_count;
 pub mod runtime_schema;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_selection_tests;
@@ -86,7 +87,7 @@ mod test_allocator;
 #[cfg(feature = "testing")]
 pub use fault_injection::{
     BackupCutBoundary, ClockAuthorityProposalProbe, DomainResumeBoundary, FaultInjection,
-    ForeignExecutionObservation, LinkBreakRequest, ModelPublicationRefusalKind,
+    ForeignExecutionObservation, HeldDomainQuestion, LinkBreakRequest, ModelPublicationRefusalKind,
     ObservedOwnershipHandoffReconciliations, OwnershipHandoffReleaseEvent, RelayCapabilityRefusal,
     RestoreStagingKind, StandaloneTransactionBoundary, StartPlacementBoundary,
     WasmCheckpointWindow, WasmStatePageFault, WasmStateResetRequestError,

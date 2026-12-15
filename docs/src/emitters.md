@@ -411,7 +411,9 @@ MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s GIVE UP A
   passed first.
 - A `CLIENT CONSUMER` emitter retries each delivery by itself, so it measures the limit per delivery:
   a failed attempt is a consumer answering that it wants the delivery again, an attempt its
-  consumer leaves unanswered for `ACK TIMEOUT`, or a consumer detaching while it holds one. A
+  consumer leaves unanswered for `ACK TIMEOUT`, or an attempt its consumer still holds when the
+  consumer ends, because it detached or because the emitter ended it for leaving another attempt
+  unanswered. A
   delivery that waits for a consumer to attach has not been attempted. Once the limit has passed,
   the delivery is offered no more and its rows fail as above, the message naming how its latest
   attempt ended.
@@ -599,10 +601,18 @@ the batch bound. A delivery carries an opaque branch fingerprint, not the branch
 
 Consumers of one emitter compete for its output. `ACK SEQUENTIAL` permits one outstanding batch
 per source relay and branch; `ACK PARALLEL MAX <n>` permits at most `n` across all
-workers of that source and branch. The application may `ack`, `retry`, or `reject` a live attempt.
+workers of that source and branch. The emitter hands a consumer attempts up to its window as soon
+as they are ready, and an attempt's `ACK TIMEOUT` runs from that hand-out, including the time it
+waits on the server for the application's read, so an application asks for a window it answers
+within `ACK TIMEOUT`. The application may `ack`, `retry`, or `reject` a live attempt.
 Only `ack` confirms the batch. A retry keeps the original IPC bytes, member positions, identity,
-and execution snapshot and waits on physical backoff before a fresh attempt. A timeout or lost
-consumer revokes its ACK reference before reassignment. A later ACK for that reference is stale;
+and execution snapshot and waits on physical backoff before a fresh attempt. The first attempt a
+consumer leaves unanswered for `ACK TIMEOUT` ends that consumer, however the application was
+written: the emitter takes back every attempt the consumer holds, drops what waits for it on every
+node, and offers those batches again after the retry backoff. The application's next read reports
+the end; its session, other consumers and producers keep working; and the client libraries reopen
+the consumer on a later read. A consumer that closes or loses its session gives back its attempts
+the same way. A later ACK for a taken-back reference is stale, or answers that its consumer ended;
 repeating a confirmed ACK is idempotent while its bounded result is retained. `reject` applies the
 emitter's error arms to every batch member with a bounded, non-sensitive reason. With [`GIVE UP
 AFTER`](#giving-up), a batch whose attempts keep ending in a retry, a timeout or a lost consumer
@@ -3040,9 +3050,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | Not offered: A PUSH socket hands frames to its peer without any answer, so nothing refuses a record with a code. |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
-| Buffers | the message being sent to a peer: the record's own payload, which the driver writes without copying, and its frame headers; each send waits until the driver has written it: at most 1 message; when full, holds back what fills it<br>connections a listening socket holds from the peers that connect to it, each counted from its accept, handshake included, until it closes; one beyond the ceiling is accepted and closed at once: set by max_connections; when full, immediately refuses the request for its sender to retry<br>the READY command a peer sends in its handshake, per connection, across at most max_connections connections of a listening socket or the one connection of a connecting socket: set by max_message_size; when exceeded, closes only that peer's session |
+| Buffers | the message being sent to a peer: the record's own payload, which the driver writes without copying, and its frame headers; each send waits until the driver has written it: at most 1 message; when full, holds back what fills it<br>connections a listening socket holds from the peers that connect to it, each counted from its accept, handshake included, until it closes; one beyond the ceiling is accepted and closed at once: set by max_connections; when full, immediately refuses the request for its sender to retry<br>the READY command a peer sends in its handshake, per connection, across at most max_connections connections of a listening socket or the one connection of a connecting socket: set by max_message_size; when exceeded, closes only that peer's session<br>a PING command a peer sends for its heartbeats once its handshake is done, per connection, which the driver skips without answering; a frame that cannot be a PING closes that peer's connection from its first bytes: at most 32 bytes; when exceeded, closes only that peer's session |
 | Network waits | connecting and the ZMTP handshake: `connect_timeout_ms`; 30s when omitted<br>a send: `timeout_ms`; unbounded when omitted |
-| Driver limits | The driver has no heartbeat.<br>Within `connect_timeout_ms` the driver retries a refused connection by itself, with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
+| Driver limits | The driver sends no heartbeat and answers none: it skips the PING commands a peer sends, so a peer with heartbeats on closes its connection when no record reaches it within its heartbeat timeout after a PING.<br>Within `connect_timeout_ms` the driver retries a refused connection by itself, with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |
 
 See the [ZEROMQ PUSH capability and mirror reference](connector-capabilities.md#zeromq-push-emit).
@@ -3083,21 +3093,28 @@ moment the socket accepts it, its handshake included, until it closes. One more 
 closed at once, before the socket sends it anything, and the driver logs the peer's address and the
 limit at debug level; the peers already connected keep receiving. A ZeroMQ peer connects again by
 itself, libzmq every 100 ms by default, so a refused peer gets in once a place frees. The socket
-watches each connection for its end, though it reads nothing from its peers, so a peer that closes
-its connection gives its place back at once and is no longer sent to.
+watches each connection for its end, so a peer that closes its connection gives its place back at
+once and is no longer sent to.
 
-A PUSH socket reads nothing from its peers but their ZMTP handshake; a peer that sends anything
-after it loses its connection. Every `ZEROMQ` client sets
-`max_message_size`, which has no default, and the emitter holds each handshake frame a peer sends,
-its `READY` command included, to that many bytes, counting 32 bytes for the frame's handle as
-[Ingestors](ingestors.md#zeromq) describes. A frame begins with its length, and the socket checks
-that length before it reserves any room for the frame. A peer whose handshake announces more loses
-its connection: a bound socket keeps serving its other peers, and in connect mode the connect fails
-with the driver's refusal, which `DESCRIBE EMITTER` shows as the transient error `failed to connect
-the ZEROMQ PUSH socket to '<addr>': Codec Error: a message of at least <size> bytes exceeds the
-maximum message size of <limit> bytes` until a peer with an ordinary handshake listens there. A
-`READY` command is normally well under a kilobyte, so any `max_message_size` an ingestor of the
-same client needs also admits every ordinary peer.
+After a peer's ZMTP handshake, a PUSH socket reads from it only the PING commands of ZMTP 3.1
+heartbeats, which a libzmq peer sends at every `ZMQ_HEARTBEAT_IVL` once that option is set. The
+socket skips each PING without answering it and holds at most one, 32 bytes, per connection, so a
+peer with heartbeats on keeps its connection while records flow. Since no PING is answered, such a
+peer closes its connection when no record reaches it within its `ZMQ_HEARTBEAT_TIMEOUT` after a
+PING, as with any closed connection below. A peer that sends anything else after its handshake,
+such as a message or another command, loses its connection: the socket tells from a frame's first
+bytes that it is not a PING, without waiting for the rest of it.
+
+Every `ZEROMQ` client sets `max_message_size`, which has no default, and the emitter holds each
+handshake frame a peer sends, its `READY` command included, to that many bytes, counting 32 bytes
+for the frame's handle as [Ingestors](ingestors.md#zeromq) describes. A frame begins with its
+length, and the socket checks that length before it reserves any room for the frame. A peer whose
+handshake announces more loses its connection: a bound socket keeps serving its other peers, and in
+connect mode the connect fails with the driver's refusal, which `DESCRIBE EMITTER` shows as the
+transient error `failed to connect the ZEROMQ PUSH socket to '<addr>': Codec Error: a message of at
+least <size> bytes exceeds the maximum message size of <limit> bytes` until a peer with an ordinary
+handshake listens there. A `READY` command is normally well under a kilobyte, so any
+`max_message_size` an ingestor of the same client needs also admits every ordinary peer.
 
 A peer whose handshake carries something other than a well-formed `READY` command loses its
 connection the same way. Examples are a command the socket cannot parse, such as an empty one or one
@@ -3120,17 +3137,17 @@ runs out of it fails the publish, and the emitter opens a new socket and sends t
 since the one it left partly written on the old connection is never completed. Without `timeout_ms`
 a send waits for as long as the peer reads nothing.
 
-The driver has no heartbeat and never reconnects on its own; the emitter's retry is what replaces a
-socket. A send that finds its connection broken fails the publish, and the emitter opens a new
-socket on its retry policy, which connects again in connect mode. A record whose send completed is
-not sent again, even when its connection broke before the peer read it. A bound socket sends only
-to peers that have connected to it and finished their handshake, and with none a send fails at
-once, which `DESCRIBE EMITTER` shows as `no peer is connected to the ZEROMQ PUSH socket`. The
-emitter then retries through a new socket, which must bind the address again. That bind
-fails while the failed socket still holds the address; once a bind succeeds, the retried publish
-goes out at once, usually before any peer has reconnected, and fails the same way. A bound emitter
-can therefore keep failing after a single failed publish, such as one for a record that arrived
-before its first peer connected. Where you can, let the emitter connect to a bound peer instead.
+The driver sends no heartbeat, answers none and never reconnects on its own; the emitter's retry is
+what replaces a socket. A send that finds its connection broken fails the publish, and the emitter
+opens a new socket on its retry policy, which connects again in connect mode. A record whose send
+completed is not sent again, even when its connection broke before the peer read it. A bound socket
+sends only to peers that have connected to it and finished their handshake, and with none a send
+fails at once, which `DESCRIBE EMITTER` shows as `no peer is connected to the ZEROMQ PUSH socket`.
+The emitter then retries through a new socket, which must bind the address again. That bind fails
+while the failed socket still holds the address; once a bind succeeds, the retried publish goes out
+at once, usually before any peer has reconnected, and fails the same way. A bound emitter can
+therefore keep failing after a single failed publish, such as one for a record that arrived before
+its first peer connected. Where you can, let the emitter connect to a bound peer instead.
 
 A bind or a connect the driver refuses, and a send it fails, shows the step, the address where the
 step has one, and then the driver's cause, such as a bind of `tcp://127.0.0.1:5555` that the

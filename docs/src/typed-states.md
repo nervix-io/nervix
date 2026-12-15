@@ -391,8 +391,8 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_ac34e22655ba6477_` keyspaces and `ClusterState`
-metadata encoding 87 identify its stored shapes, including a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+Consensus's `raft_62d3e9979e15aefd_` keyspaces and `ClusterState`
+metadata encoding 92 identify its stored shapes, including a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,
@@ -1193,7 +1193,7 @@ archived representation is:
 
 | Boundary | Fallible contents inside archived containers |
 | --- | --- |
-| Interconnect | `ApplicationCompletionPeersResponse.peers`; `RelayMetadata.acks`; `PrepareOwnershipHandoffStateRequest.checkpoints`; the `relays` and `affected_entities` of `EntityGateRequest` and `EntityDrainStatusRequest`; the `emitter_publishing` lists of `DomainDrainStatusEnvelope` and `EntityDrainStatusEnvelope`; `DescribeRelayRequest.bindings`; ownership handoff checkpoint responses. These contain typed node, relay, emitter, model, or domain names. |
+| Interconnect | `ApplicationCompletionPeersResponse.peers`; `RelayMetadata.acks`; `PrepareOwnershipHandoffStateRequest.checkpoints`; the `relays` and `targets` of `EntityGateRequest`; the `emitter_publishing` lists of `DomainDrainStatusEnvelope` and `EntityDrainStatusEnvelope`; `DescribeRelayRequest.bindings`; ownership handoff checkpoint responses. These contain typed node, relay, emitter, model, or domain names. |
 | Consensus replication and persistence | `AppendEntriesRecord.entries`, including membership configurations and nodes; durable batches of Raft entries and consensus state; the `Vec` and `Box` descendants of `ConsensusCommand`, domain schedules, command execution, transaction plans and reports, and stored models. They contain typed names, references, limits, and operation ranges. |
 | Registry | Stored `Model` variants, including schema fields, nested `ParseAsType` boxes, processor routes and inputs, connector configuration, and recursive expression vectors and boxes. Their typed names and other checked vocabulary values may refuse after earlier members decode. |
 | Runtime state identity | `StoredHandoffPreparation.checkpoints` and `StoredForcedRecoveryPreparation.checkpoints` contain placement envelopes with checked domain and model names. |

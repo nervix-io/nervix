@@ -4,9 +4,10 @@
 //!
 //! - **Owns.** The AMQP connection, channel and consumer each ingestor instance reads through, the
 //!   queue its consumer finds missing or refused, what the broker's other answers mean for the
-//!   ingestor's setup, its declared consumer mode and prefetch window, AMQP headers as ingest
-//!   headers, the delivery's envelope and basic properties as its typed metadata, and per-delivery
-//!   acknowledgement and requeue.
+//!   ingestor's setup, its declared consumer mode and prefetch window, the largest delivery body
+//!   its client lets the consumer assemble and the settlement and report of a delivery refused
+//!   above it, AMQP headers as ingest headers, the delivery's envelope and basic properties as its
+//!   typed metadata, and per-delivery acknowledgement and requeue.
 //! - **Depends on.** The connector contract and the host handle through which an instance takes
 //!   the node resolver each time it connects, typed client configuration entries, the crate's
 //!   broker connection and answer owners, the outcomes the RabbitMQ vocabulary declares,
@@ -46,8 +47,10 @@ use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use lapin::{
     Acker, Channel, Connection, Consumer,
-    message::Delivery,
-    options::{BasicAckOptions, BasicConsumeOptions, BasicNackOptions, BasicQosOptions},
+    message::{Delivery, OversizedDelivery},
+    options::{
+        BasicAckOptions, BasicConsumeOptions, BasicNackOptions, BasicQosOptions, BasicRejectOptions,
+    },
     types::{AMQPValue, FieldTable, ShortString},
 };
 use meticulous::OptionExt as _;
@@ -55,14 +58,14 @@ use nervix_connector::{
     BrokerIngestorConnector, IngestMessageHeaders, IngestMessageMetadata, IngestMetadataRow,
     IngestMetadataValues, IngestRowHeaders, IngestorBatch, IngestorBatchRequest, IngestorConnector,
     IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation, IngestorResult,
-    IngestorResume, MissingExternalEntity, optional_client_config_value,
+    IngestorResume, MissingExternalEntity, client_config_value, optional_client_config_value,
 };
 use nervix_dns::DnsResolver;
 use nervix_models::{
     ClientConfigEntry, ConnectorKind, ConnectorOutcome, IngestorMetadataType,
-    RABBITMQ_NO_ACK_BUFFER_MESSAGES, RabbitMqQueueName, Timestamp,
+    RABBITMQ_MAX_MESSAGE_SIZE, RABBITMQ_NO_ACK_BUFFER_MESSAGES, RabbitMqQueueName, Timestamp,
 };
-use reader::RabbitMqBatchReader;
+use reader::{RabbitMqBatchReader, RabbitMqRead};
 use thiserror::Error;
 
 use crate::{
@@ -99,6 +102,25 @@ pub enum RabbitMqQueueIngestorError {
     Acknowledge,
     #[error("failed to requeue a {connector} delivery", connector = crate::CONNECTOR)]
     Requeue,
+    /// The consumer refused a delivery of `queue` whose content header announced a body of
+    /// `bytes` bytes, larger than the client's `max_message_size`: Lapin read the body past
+    /// without assembling it.
+    #[error(
+        "{connector} delivery from queue '{queue}' has a body of {bytes} bytes, larger than the \
+         client's {key} of {limit} bytes",
+        connector = crate::CONNECTOR,
+        key = RABBITMQ_MAX_MESSAGE_SIZE
+    )]
+    OversizedDelivery {
+        queue: String,
+        bytes: u64,
+        limit: NonZeroUsize,
+    },
+    #[error(
+        "failed to reject an oversized {connector} delivery without requeue",
+        connector = crate::CONNECTOR
+    )]
+    RejectOversized,
     #[error(
         "the {connector} delivery was already settled or its channel closed",
         connector = crate::CONNECTOR
@@ -116,6 +138,13 @@ pub enum RabbitMqQueueIngestorError {
         key = RABBITMQ_NO_ACK_BUFFER_MESSAGES
     )]
     NoAckBuffer { value: String },
+    /// The client's `max_message_size` is no byte count this node can hold.
+    #[error(
+        "invalid {connector} client config key '{key}' value '{value}'",
+        connector = crate::CONNECTOR,
+        key = RABBITMQ_MAX_MESSAGE_SIZE
+    )]
+    MaxMessageSize { value: String },
 }
 
 type RabbitMqQueueIngestorResult<T> = Result<T, Report<RabbitMqQueueIngestorError>>;
@@ -220,17 +249,36 @@ impl RabbitMqQueueIngestorPlan {
         }
     }
 
+    /// The client's `max_message_size`: the largest delivery body, in bytes, the consumer
+    /// assembles. A queue ingestor requires it.
+    fn max_message_size(&self) -> error_stack::Result<NonZeroUsize, IngestorError> {
+        let misconfigured = IngestorError::Misconfigured {
+            connector: crate::CONNECTOR.keyword(),
+        };
+        let value = client_config_value(&self.config, RABBITMQ_MAX_MESSAGE_SIZE, crate::CONNECTOR)
+            .change_context(misconfigured)?;
+        value
+            .parse::<NonZeroUsize>()
+            .change_context_lazy(|| RabbitMqQueueIngestorError::MaxMessageSize {
+                value: value.clone(),
+            })
+            .change_context(misconfigured)
+    }
+
     /// Connects and starts the consumer of one instance, resolving the broker host through `dns`,
     /// the node resolver the instance's host handle handed over, every step within the client's
-    /// `connect_timeout_ms`.
+    /// `connect_timeout_ms`. The consumer refuses a delivery whose body is larger than
+    /// `max_message_size` bytes without assembling it.
     async fn consume(
         &self,
         dns: DnsResolver,
         instance_index: u64,
+        max_message_size: NonZeroUsize,
     ) -> RabbitMqQueueIngestorResult<RabbitMqConsumer> {
         let broker = RabbitMqBroker::from_config(&self.config, dns)
             .change_context(RabbitMqQueueIngestorError::Connect)?
-            .with_consumer_buffer(self.mode.consumer_buffer());
+            .with_consumer_buffer(self.mode.consumer_buffer())
+            .with_max_delivery_size(max_message_size);
         let opening = broker
             .connect()
             .await
@@ -498,6 +546,8 @@ impl IngestorMessage for RabbitMqQueueIngestorMessage {
 pub struct RabbitMqQueueIngestor {
     plan: RabbitMqQueueIngestorPlan,
     instance_index: u64,
+    /// The client's `max_message_size`, read once when the instance opens.
+    max_message_size: NonZeroUsize,
     consumer: Option<RabbitMqConsumer>,
 }
 
@@ -518,9 +568,11 @@ impl IngestorConnector for RabbitMqQueueIngestor {
         instance_index: u64,
     ) -> impl Future<Output = IngestorResult<Self>> + Send {
         async move {
+            let max_message_size = plan.max_message_size()?;
             Ok(Self {
                 plan,
                 instance_index,
+                max_message_size,
                 consumer: None,
             })
         }
@@ -545,7 +597,11 @@ impl IngestorConnector for RabbitMqQueueIngestor {
                 connector: crate::CONNECTOR.keyword(),
             };
             let dns = host.dns().change_context(resuming)?;
-            match self.plan.consume(dns, self.instance_index).await {
+            match self
+                .plan
+                .consume(dns, self.instance_index, self.max_message_size)
+                .await
+            {
                 Ok(consumer) => self.consumer = Some(consumer),
                 Err(failure) => {
                     return Err(RabbitMqQueueIngestorError::beneath_operation(
@@ -580,7 +636,12 @@ impl BrokerIngestorConnector for RabbitMqQueueIngestor {
         let Some(consumer) = self.consumer.as_mut() else {
             return Ok(IngestorBatch::ResumeRequired);
         };
-        match consumer.reader.read(request, cancellation).await {
+        let read = match consumer.reader.read(request, cancellation).await {
+            Ok(RabbitMqRead::Batch(batch)) => return Ok(batch),
+            Ok(RabbitMqRead::Refused(refused)) => self.refuse(*refused).await,
+            Err(failure) => Err(failure),
+        };
+        match read {
             Ok(batch) => Ok(batch),
             Err(failure) => {
                 self.consumer = None;
@@ -626,7 +687,8 @@ impl BrokerIngestorConnector for RabbitMqQueueIngestor {
     }
 
     /// A rejected delivery is negatively acknowledged with requeue, so the broker delivers it
-    /// again rather than holding it against the prefetch window forever.
+    /// again rather than holding it against the prefetch window forever. A delivery the consumer
+    /// refused for its size never reaches the host, and [`Self::refuse`] settles it instead.
     async fn reject(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
         if let RabbitMqConsumerMode::NoAck { .. } = self.plan.mode {
             return Ok(());
@@ -656,6 +718,43 @@ impl BrokerIngestorConnector for RabbitMqQueueIngestor {
             }
         }
         Ok(())
+    }
+}
+
+impl RabbitMqQueueIngestor {
+    /// Settles a delivery the consumer refused for a body larger than the client's
+    /// `max_message_size`, and hands the host the rejection it counts and reports as a failure
+    /// that names no row.
+    ///
+    /// In an acknowledged mode the delivery is rejected without requeue, so the broker drops it,
+    /// or routes it to the queue's dead-letter exchange where one is configured, rather than
+    /// delivering it again. Under `NO ACK` the broker removed it when it sent it.
+    async fn refuse(
+        &self,
+        refused: OversizedDelivery,
+    ) -> RabbitMqQueueIngestorResult<IngestorBatch<RabbitMqQueueIngestorMessage>> {
+        if let RabbitMqConsumerMode::Ack { .. } = self.plan.mode {
+            let settled = refused
+                .acker
+                .reject(BasicRejectOptions { requeue: false })
+                .await
+                .map_err(|source| {
+                    BrokerAnswer::cause_beneath(source, RabbitMqQueueIngestorError::RejectOversized)
+                })?;
+            if !settled {
+                return Err(Report::new(RabbitMqQueueIngestorError::DeliverySettled)
+                    .change_context(RabbitMqQueueIngestorError::RejectOversized));
+            }
+        }
+        let rejection = Report::new(RabbitMqQueueIngestorError::OversizedDelivery {
+            queue: self.plan.queue.as_str().to_string(),
+            bytes: refused.body_size,
+            limit: refused.limit,
+        })
+        .change_context(IngestorError::Oversized {
+            connector: crate::CONNECTOR.keyword(),
+        });
+        Ok(IngestorBatch::OversizedRejection(rejection))
     }
 }
 
@@ -839,13 +938,26 @@ mod tests {
         assert!(row.position.is_none());
     }
 
-    /// An ingestor of the queue `orders` that reads through the client `config`.
+    /// The largest delivery body the fixtures' clients let a consumer assemble.
+    const MAX_MESSAGE_SIZE: usize = 1_048_576;
+
+    /// The client `config` with the `max_message_size` of `bytes` a queue ingestor requires.
+    fn limited_to(mut config: Vec<ClientConfigEntry>, bytes: usize) -> Vec<ClientConfigEntry> {
+        config.push(ClientConfigEntry {
+            key: RABBITMQ_MAX_MESSAGE_SIZE.to_string(),
+            value: bytes.to_string(),
+        });
+        config
+    }
+
+    /// An ingestor of the queue `orders` that reads through the client `config`, which lets its
+    /// consumer assemble bodies of up to [`MAX_MESSAGE_SIZE`] bytes.
     async fn ingestor_on(
         config: Vec<ClientConfigEntry>,
         host: &IngestorHost,
     ) -> RabbitMqQueueIngestor {
         let plan = RabbitMqQueueIngestorPlan::new(
-            config,
+            limited_to(config, MAX_MESSAGE_SIZE),
             RabbitMqQueueName::parse("orders").assured("a fixed queue name is valid"),
             "orders".to_string(),
             RabbitMqConsumerMode::Ack {
@@ -1003,7 +1115,7 @@ mod tests {
                 .with_dns(resolver.dns.clone())
                 .host();
             let plan = RabbitMqQueueIngestorPlan::new(
-                broker.client(),
+                limited_to(broker.client(), MAX_MESSAGE_SIZE),
                 RabbitMqQueueName::parse("orders").assured("a fixed queue name is valid"),
                 "orders".to_string(),
                 mode,
@@ -1050,6 +1162,384 @@ mod tests {
             assert_eq!(served.acknowledged, acknowledged, "{mode:?}");
             assert_eq!(served.rejected, rejected, "{mode:?}");
         }
+    }
+
+    /// A delivery whose body is larger than the client's `max_message_size` never reaches the host.
+    /// The consumer reads it past, the deliveries before it reach the host first, and the
+    /// ingestor's next read settles it and hands the host its rejection, naming the queue and both
+    /// sizes. In an acknowledged mode it is rejected without requeue, so the broker never delivers
+    /// it again; under `NO ACK` the broker already removed it. The delivery after it arrives as
+    /// usual.
+    #[nervix_primitives::test]
+    async fn a_delivery_above_the_client_limit_is_settled_for_good_reported_and_read_past() {
+        let resolver = LiteralAddressResolver::load().await;
+        let prefetch = NonZeroU16::new(4).assured("four is not zero");
+        // The second body, 21 bytes, is larger than the client's limit of 8.
+        const DELIVERED: &[&[u8]] = &[b"first", b"a body past the limit", b"after"];
+        let refused = basic::Reject {
+            delivery_tag: 2,
+            requeue: false,
+        };
+        for (mode, acknowledged, refusals) in [
+            (
+                RabbitMqConsumerMode::Ack { prefetch },
+                vec![1, 3],
+                vec![refused],
+            ),
+            (
+                RabbitMqConsumerMode::no_ack(&[]).expect("the declared default is a window"),
+                Vec::new(),
+                Vec::new(),
+            ),
+        ] {
+            let script = Script {
+                deliveries: DELIVERED,
+                ..Script::ACCEPTING
+            };
+            let broker = StandInBroker::start(vec![script]).await;
+            let host = nervix_connector_fake::FakeIngestorHost::default()
+                .with_dns(resolver.dns.clone())
+                .host();
+            let plan = RabbitMqQueueIngestorPlan::new(
+                limited_to(broker.client(), 8),
+                RabbitMqQueueName::parse("orders").assured("a fixed queue name is valid"),
+                "orders".to_string(),
+                mode,
+            );
+            let mut ingestor = RabbitMqQueueIngestor::open(plan, &host, 0)
+                .await
+                .assured("opening a RabbitMQ ingestor connects nothing");
+            let resumed = ingestor.resume(&host).await;
+            assert!(matches!(resumed, Ok(IngestorResume::Ready)), "{mode:?}");
+            let request = IngestorBatchRequest {
+                max_messages: NonZeroUsize::new(4).assured("four is not zero"),
+                batch_timeout: Some(Duration::from_secs(30)),
+            };
+            let cancellation = IngestorReadCancellation::new();
+
+            let Ok(IngestorBatch::Messages(before)) =
+                ingestor.next_batch(&host, request, &cancellation).await
+            else {
+                panic!("the delivery before the oversized one is read first: {mode:?}");
+            };
+            assert_eq!(
+                before
+                    .iter()
+                    .map(IngestorMessage::payload)
+                    .collect::<Vec<_>>(),
+                [b"first".as_slice()],
+                "{mode:?}"
+            );
+            let Ok(IngestorBatch::OversizedRejection(rejection)) =
+                ingestor.next_batch(&host, request, &cancellation).await
+            else {
+                panic!("the oversized delivery is settled and reported next: {mode:?}");
+            };
+            assert_eq!(
+                *rejection.current_context(),
+                IngestorError::Oversized {
+                    connector: RABBITMQ
+                }
+            );
+            assert_eq!(
+                rejection.current_context().outcome(),
+                ConnectorOutcome::RecordRejection
+            );
+            assert!(
+                matches!(
+                    rejection.downcast_ref::<RabbitMqQueueIngestorError>(),
+                    Some(RabbitMqQueueIngestorError::OversizedDelivery { queue, bytes: 21, limit })
+                        if queue == "orders" && limit.get() == 8
+                ),
+                "{rejection:?}"
+            );
+            assert!(
+                format!("{rejection:#}").contains(
+                    "delivery from queue 'orders' has a body of 21 bytes, larger than the \
+                     client's max_message_size of 8 bytes"
+                ),
+                "{rejection:#}"
+            );
+            // One message, so the read returns at once rather than at the batch timeout.
+            let last = IngestorBatchRequest {
+                max_messages: NonZeroUsize::MIN,
+                ..request
+            };
+            let Ok(IngestorBatch::Messages(after)) =
+                ingestor.next_batch(&host, last, &cancellation).await
+            else {
+                panic!("the delivery after the oversized one arrives as usual: {mode:?}");
+            };
+            assert_eq!(
+                after
+                    .iter()
+                    .map(IngestorMessage::payload)
+                    .collect::<Vec<_>>(),
+                [b"after".as_slice()],
+                "{mode:?}"
+            );
+            let positions = before
+                .iter()
+                .chain(&after)
+                .map(|message| message.position().clone())
+                .collect::<Vec<_>>();
+            ingestor
+                .acknowledge(&positions)
+                .await
+                .assured("the channel takes the acknowledgements");
+            ingestor
+                .close()
+                .await
+                .assured("closing an ingestor drops its consumer");
+            drop((before, after, ingestor));
+
+            let served = broker.every_connection_ended().await;
+            assert_eq!(
+                served
+                    .acknowledged
+                    .iter()
+                    .map(|ack| ack.delivery_tag)
+                    .collect::<Vec<_>>(),
+                acknowledged,
+                "{mode:?}"
+            );
+            assert_eq!(served.refused, refusals, "{mode:?}");
+            assert!(served.rejected.is_empty(), "nothing is requeued: {mode:?}");
+        }
+    }
+
+    /// A refused delivery whose acker can no longer settle it, because it was already used or its
+    /// channel closed, fails the refusal, so the read fails and the instance reconnects; the broker,
+    /// which still holds the delivery unacknowledged, delivers it again to be refused once more.
+    /// Under `NO ACK` the broker settled the delivery when it sent it, so nothing is written.
+    #[nervix_primitives::test]
+    async fn a_refusal_that_cannot_be_settled_fails_and_an_automatic_one_settles_nothing() {
+        let host = nervix_connector_fake::FakeIngestorHost::default().host();
+        let refused = || {
+            OversizedDelivery::mock(
+                2,
+                "".into(),
+                "orders".into(),
+                false,
+                21,
+                NonZeroUsize::new(8).assured("eight is not zero"),
+            )
+        };
+
+        let acknowledged = ingestor_on(Vec::new(), &host).await;
+        let settled_before = refused();
+        assert!(
+            settled_before
+                .acker
+                .reject(BasicRejectOptions { requeue: false })
+                .await
+                .assured("a mocked acker settles once"),
+        );
+        let Err(failure) = acknowledged.refuse(settled_before).await else {
+            panic!("an acker that cannot settle the delivery fails the refusal");
+        };
+        assert!(matches!(
+            failure.current_context(),
+            RabbitMqQueueIngestorError::RejectOversized
+        ));
+        assert!(
+            failure.frames().any(|frame| matches!(
+                frame.downcast_ref::<RabbitMqQueueIngestorError>(),
+                Some(RabbitMqQueueIngestorError::DeliverySettled)
+            )),
+            "{failure:?}"
+        );
+
+        let plan = RabbitMqQueueIngestorPlan::new(
+            limited_to(Vec::new(), MAX_MESSAGE_SIZE),
+            RabbitMqQueueName::parse("orders").assured("a fixed queue name is valid"),
+            "orders".to_string(),
+            RabbitMqConsumerMode::no_ack(&[]).expect("the declared default is a window"),
+        );
+        let automatic = RabbitMqQueueIngestor::open(plan, &host, 0)
+            .await
+            .assured("opening a RabbitMQ ingestor connects nothing");
+        let untouched = refused();
+        let batch = automatic
+            .refuse(untouched.clone())
+            .await
+            .assured("an automatic delivery needs no settlement");
+        assert!(matches!(batch, IngestorBatch::OversizedRejection(_)));
+        assert!(
+            untouched.acker.usable(),
+            "an automatic delivery has no rejection to send"
+        );
+    }
+
+    /// Every `max_message_size` the vocabulary's declaration accepts for a queue ingestor, written
+    /// as plain decimal digits from one byte to the largest count it admits, leading zeroes
+    /// included, opens the ingestor with exactly that limit. The one count it refuses, zero, the
+    /// ingestor refuses too.
+    #[test]
+    fn bolero_an_ingestor_opens_with_exactly_the_max_message_size_its_declaration_accepts() {
+        let schema = crate::CONNECTOR
+            .client()
+            .assured("the RabbitMQ connector declares its configured client")
+            .config;
+        let queue_ingestor =
+            nervix_models::ClientConfigEntity::Ingestor(RabbitMqQueueIngestor::KIND);
+        bolero::check!()
+            .with_iterations(256)
+            .with_max_len(16)
+            .with_type::<(u64, u8)>()
+            .for_each(|&(count, zeroes)| {
+                let value = format!("{}{count}", "0".repeat(usize::from(zeroes % 4)));
+                let config = vec![
+                    ClientConfigEntry {
+                        key: "addr".to_string(),
+                        value: "amqp://guest:guest@127.0.0.1:5672/%2f".to_string(),
+                    },
+                    ClientConfigEntry {
+                        key: RABBITMQ_MAX_MESSAGE_SIZE.to_string(),
+                        value: value.clone(),
+                    },
+                ];
+                let declared = schema.validate(&config).is_ok()
+                    && schema
+                        .validate_entity_requirements(&config, queue_ingestor)
+                        .is_ok();
+                assert_eq!(declared, count != 0, "{value}");
+                let plan = RabbitMqQueueIngestorPlan::new(
+                    config,
+                    RabbitMqQueueName::parse("orders").assured("a fixed queue name is valid"),
+                    "orders".to_string(),
+                    RabbitMqConsumerMode::Ack {
+                        prefetch: NonZeroU16::MIN,
+                    },
+                );
+                match plan.max_message_size() {
+                    Ok(limit) => {
+                        assert!(
+                            declared,
+                            "{value} opens although it is refused before commit"
+                        );
+                        assert_eq!(u64::try_from(limit.get()).ok(), Some(count), "{value}");
+                    }
+                    Err(error) => {
+                        assert!(!declared, "{value} is accepted before commit: {error:?}");
+                        assert!(
+                            matches!(
+                                error.downcast_ref::<RabbitMqQueueIngestorError>(),
+                                Some(RabbitMqQueueIngestorError::MaxMessageSize { value: refused })
+                                    if *refused == value
+                            ),
+                            "{error:?}"
+                        );
+                    }
+                }
+            });
+    }
+
+    /// A queue ingestor needs its client's `max_message_size` to start its consumer. Without it,
+    /// or with a value no node can hold, opening it is a misconfiguration that names the key.
+    #[nervix_primitives::test]
+    async fn an_ingestor_without_a_usable_max_message_size_is_misconfigured() {
+        let host = nervix_connector_fake::FakeIngestorHost::default().host();
+        let address = ClientConfigEntry {
+            key: "addr".to_string(),
+            value: "amqp://guest:guest@127.0.0.1:5672/%2f".to_string(),
+        };
+        for (config, invalid) in [
+            (vec![address.clone()], None),
+            (
+                vec![
+                    address.clone(),
+                    ClientConfigEntry {
+                        key: RABBITMQ_MAX_MESSAGE_SIZE.to_string(),
+                        value: "0".to_string(),
+                    },
+                ],
+                Some("0"),
+            ),
+        ] {
+            let plan = RabbitMqQueueIngestorPlan::new(
+                config,
+                RabbitMqQueueName::parse("orders").assured("a fixed queue name is valid"),
+                "orders".to_string(),
+                RabbitMqConsumerMode::Ack {
+                    prefetch: NonZeroU16::MIN,
+                },
+            );
+            let Err(error) = RabbitMqQueueIngestor::open(plan, &host, 0).await else {
+                panic!("an ingestor needs a usable max_message_size: {invalid:?}");
+            };
+            assert_eq!(
+                *error.current_context(),
+                IngestorError::Misconfigured {
+                    connector: RABBITMQ
+                }
+            );
+            assert!(
+                format!("{error:#}").contains("max_message_size"),
+                "{error:#}"
+            );
+            assert_eq!(
+                error.downcast_ref::<RabbitMqQueueIngestorError>().and_then(
+                    |failure| match failure {
+                        RabbitMqQueueIngestorError::MaxMessageSize { value } => {
+                            Some(value.as_str())
+                        }
+                        _ => None,
+                    }
+                ),
+                invalid
+            );
+        }
+    }
+
+    /// A connection lost after its deliveries hands those deliveries to the host first. The next
+    /// read reports the loss as a failed read and lets the consumer go, so the instance takes the
+    /// broker up again on its retry cadence.
+    #[nervix_primitives::test]
+    async fn a_lost_connection_fails_the_read_after_its_deliveries_and_needs_a_resume() {
+        let resolver = LiteralAddressResolver::load().await;
+        let script = Script {
+            deliveries: &[b"first", b"second"],
+            hang_up_after_deliveries: true,
+            ..Script::ACCEPTING
+        };
+        let broker = StandInBroker::start(vec![script]).await;
+        let host = nervix_connector_fake::FakeIngestorHost::default()
+            .with_dns(resolver.dns.clone())
+            .host();
+        let mut ingestor = ingestor_on(broker.client(), &host).await;
+        let resumed = ingestor.resume(&host).await;
+        assert!(matches!(resumed, Ok(IngestorResume::Ready)));
+        let request = IngestorBatchRequest {
+            max_messages: NonZeroUsize::new(4).assured("four is not zero"),
+            batch_timeout: Some(Duration::from_secs(30)),
+        };
+        let cancellation = IngestorReadCancellation::new();
+
+        let Ok(IngestorBatch::Messages(delivered)) =
+            ingestor.next_batch(&host, request, &cancellation).await
+        else {
+            panic!("the deliveries the broker sent before it hung up reach the host first");
+        };
+        assert_eq!(
+            delivered
+                .iter()
+                .map(IngestorMessage::payload)
+                .collect::<Vec<_>>(),
+            [b"first".as_slice(), b"second".as_slice()]
+        );
+        let Err(failure) = ingestor.next_batch(&host, request, &cancellation).await else {
+            panic!("the lost connection fails the next read");
+        };
+        assert_eq!(
+            *failure.current_context(),
+            IngestorError::Read {
+                connector: RABBITMQ
+            }
+        );
+        assert!(ingestor.needs_resume(), "the instance lets its consumer go");
+        drop(delivered);
+        broker.every_connection_ended().await;
     }
 
     /// A login the broker refuses needs the operator. A virtual host it does not have, and every
@@ -1170,10 +1660,13 @@ mod tests {
     #[nervix_primitives::test]
     async fn an_ingestor_on_a_node_without_its_resolver_fails_its_resume_and_names_the_resolver() {
         let plan = RabbitMqQueueIngestorPlan::new(
-            vec![ClientConfigEntry {
-                key: "addr".to_string(),
-                value: "amqp://guest:guest@127.0.0.1:5672/%2f".to_string(),
-            }],
+            limited_to(
+                vec![ClientConfigEntry {
+                    key: "addr".to_string(),
+                    value: "amqp://guest:guest@127.0.0.1:5672/%2f".to_string(),
+                }],
+                MAX_MESSAGE_SIZE,
+            ),
             RabbitMqQueueName::parse("orders").expect("a fixed queue name is valid"),
             "orders".to_string(),
             RabbitMqConsumerMode::Ack {
@@ -1249,7 +1742,7 @@ mod tests {
     #[nervix_primitives::test]
     async fn automatic_consumption_never_uses_a_deliveries_transport_acknowledgement() {
         let plan = RabbitMqQueueIngestorPlan::new(
-            Vec::new(),
+            limited_to(Vec::new(), MAX_MESSAGE_SIZE),
             RabbitMqQueueName::parse("orders").expect("a fixed queue name is valid"),
             "orders".into(),
             RabbitMqConsumerMode::no_ack(&[]).expect("the declared default is a window"),

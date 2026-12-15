@@ -41,7 +41,7 @@ expect_setup_rejection 'restore-fault needs three nodes' 'restore-fault requires
 expect_setup_rejection 'restore-volume needs three nodes' 'restore-volume requires --nodes 3' \
     "${chaos_dir}/run-baseline.sh" --scenario restore-volume --image fixture --nodes 1
 expect_setup_rejection 'restore-volume takes no fault' \
-    '--fault applies only to stateful, endpoints, binding-endpoints, lifetimes, domain-time, backup-fault and restore-fault' \
+    '--fault applies only to stateful, repartition, endpoints, binding-endpoints, lifetimes, domain-time, backup-fault and restore-fault' \
     "${chaos_dir}/run-baseline.sh" --scenario restore-volume --image fixture --fault owner-crash
 expect_setup_rejection 'restore-volume holds no outage' \
     'restore-volume injects no fault; --outage-seconds is for crash scenarios' \
@@ -140,9 +140,8 @@ cp "${tmp_dir}/early.txt" "${restore_sampler_dir}/samples.txt"
 restore_staging_on nervix-3 nervix-2 || fail 'staging on one of two hosts was not recognized'
 ! restore_staging_on_all nervix-1 nervix-2 || fail 'staging on every host was claimed for one'
 
-# Staging settles only through a completed sweep that measured zero: two consecutive zero samples of
-# one process whose sweep count rose. nervix-3 restarted between its samples, so its sweep count fell
-# and it has not settled.
+# Staging settles on two consecutive zero samples of one process: its sweep count did not fall.
+# nervix-3 restarted between its samples, so its sweep count fell and it has not settled.
 cp "${tmp_dir}/all.txt" "${restore_sampler_dir}/samples.txt"
 ! restore_staging_settled 999 || fail 'a node whose sweep count fell across its restart counted as settled'
 printf '%s\n' '1006 4 nervix-3 nervix_restore_staging_bytes 0' '1006 4 nervix-3 nervix_restore_staging_keys 0' \

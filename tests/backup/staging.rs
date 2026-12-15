@@ -60,7 +60,6 @@ fn given_restore_staging_limit(world: &mut ScenarioWorld, bytes: u64) {
 
 #[then("restore checkpoint staging usage is zero on every node")]
 async fn then_restore_staging_is_empty(world: &mut ScenarioWorld) {
-    wait_for_restore_sweeps(world).await;
     for node in world.cluster().node_ids() {
         nervix_primitives::task::consume_budget().await;
         world
@@ -77,38 +76,47 @@ async fn then_restore_staging_is_empty(world: &mut ScenarioWorld) {
     }
 }
 
+/// The staging gauges report the last completed sweep, and a node sweeps after it stages a
+/// restored checkpoint. Staged bytes in them are therefore bytes a completed sweep kept.
 #[then("an active restore retains its staging through completed maintenance sweeps on every node")]
 async fn then_active_restore_is_retained(world: &mut ScenarioWorld) {
-    wait_for_restore_sweeps(world).await;
-    let mut staged = 0.0;
-    for node in world.cluster().node_ids() {
+    let deadline = nervix_primitives::time::Instant::now() + Duration::from_secs(60);
+    loop {
         nervix_primitives::task::consume_budget().await;
-        let bytes = world
-            .cluster()
-            .read_observability_metric(&node, "nervix_restore_staging_bytes", &[])
-            .await
-            .assured("the retained staging is observable");
-        let limit = world
-            .cluster()
-            .read_observability_metric(&node, "nervix_restore_staging_limit_bytes", &[])
-            .await
-            .assured("the node quota is observable");
+        let mut staged = 0.0;
+        for node in world.cluster().node_ids() {
+            nervix_primitives::task::consume_budget().await;
+            let bytes = world
+                .cluster()
+                .read_observability_metric(&node, "nervix_restore_staging_bytes", &[])
+                .await
+                .assured("the retained staging is observable");
+            let limit = world
+                .cluster()
+                .read_observability_metric(&node, "nervix_restore_staging_limit_bytes", &[])
+                .await
+                .assured("the node quota is observable");
+            assert!(
+                bytes <= limit,
+                "active staging remains within its node's quota"
+            );
+            staged += bytes;
+        }
+        if staged > 0.0 {
+            return;
+        }
         assert!(
-            bytes <= limit,
-            "active staging remains within its node's quota"
+            nervix_primitives::time::Instant::now() < deadline,
+            "no completed sweep kept the active restore's unpublished checkpoint data"
         );
-        staged += bytes;
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(
-        staged > 0.0,
-        "active unpublished checkpoint data survived completed sweeps"
-    );
 }
 
+/// Reclamation follows the restore's end, with no periodic sweep: every node reports its staging
+/// released and the cluster reports reclaimed bytes within the bound.
 #[then("abandoned restore storage is reclaimed across every node")]
 async fn then_abandoned_restore_storage_is_reclaimed(world: &mut ScenarioWorld) {
-    wait_for_restore_sweeps(world).await;
-    let mut reclaimed = 0.0;
     for node in world.cluster().node_ids() {
         nervix_primitives::task::consume_budget().await;
         world
@@ -122,11 +130,6 @@ async fn then_abandoned_restore_storage_is_reclaimed(world: &mut ScenarioWorld) 
             )
             .await
             .assured("every node reclaims its unpublished checkpoint keys");
-        reclaimed += world
-            .cluster()
-            .read_observability_metric(&node, "nervix_restore_staging_reclaimed_bytes_total", &[])
-            .await
-            .assured("every node reports its reclaimed storage");
         let limit = world
             .cluster()
             .read_observability_metric(&node, "nervix_restore_staging_limit_bytes", &[])
@@ -137,37 +140,57 @@ async fn then_abandoned_restore_storage_is_reclaimed(world: &mut ScenarioWorld) 
             "the node enforces a finite positive staging quota"
         );
     }
-    assert!(
-        reclaimed > 0.0,
-        "the failed restore left positively observed reclaimed bytes"
-    );
+    let deadline = nervix_primitives::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        if reclaimed_restore_bytes(world).await > 0.0 {
+            return;
+        }
+        assert!(
+            nervix_primitives::time::Instant::now() < deadline,
+            "the failed restore left no positively observed reclaimed bytes"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
-async fn wait_for_restore_sweeps(world: &ScenarioWorld) {
-    let mut previous = Vec::new();
-    for node in world.cluster().node_ids() {
+/// The node stages the archive of a restore it coordinates, and reports its bytes.
+#[then(expr = "node {string} eventually retains a restore archive")]
+async fn then_node_retains_restore_archive(world: &mut ScenarioWorld, node: String) {
+    let node = expand_placeholders(world, &node);
+    let deadline = nervix_primitives::time::Instant::now() + Duration::from_secs(60);
+    loop {
         nervix_primitives::task::consume_budget().await;
-        let sweeps: i64 = world
+        let bytes = world
             .cluster()
-            .read_observability_metric(&node, "nervix_restore_staging_sweeps_total", &[])
+            .read_observability_metric(&node, "nervix_restore_archive_bytes", &[])
             .await
-            .assured("the maintenance counter is observable")
-            .checked_approx_into()
-            .assured("short scenario sweep counts fit i64");
-        previous.push((node, sweeps));
+            .assured("the node reports the restore archives it retains");
+        if bytes > 0.0 {
+            return;
+        }
+        assert!(
+            nervix_primitives::time::Instant::now() < deadline,
+            "node '{node}' reported no retained restore archive"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
     }
-    for (node, sweeps) in previous {
-        nervix_primitives::task::consume_budget().await;
-        world
-            .cluster()
-            .wait_for_observability_metric_at_least(
-                &node,
-                "nervix_restore_staging_sweeps_total",
-                &[],
-                sweeps + 2,
-                Some(Duration::from_secs(60)),
-            )
-            .await
-            .assured("every node completed two fresh maintenance sweeps");
-    }
+}
+
+/// The node released every restore archive it staged: the restore ended, wherever it ended,
+/// long before the retry validity of its execution reference.
+#[then(expr = "node {string} eventually retains no restore archive")]
+async fn then_node_retains_no_restore_archive(world: &mut ScenarioWorld, node: String) {
+    let node = expand_placeholders(world, &node);
+    world
+        .cluster()
+        .wait_for_observability_metric_value(
+            &node,
+            "nervix_restore_archive_bytes",
+            &[],
+            0,
+            Some(Duration::from_secs(60)),
+        )
+        .await
+        .assured("a node releases a restore's archive once the restore ended");
 }

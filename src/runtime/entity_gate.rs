@@ -19,6 +19,9 @@
 use nervix_primitives::sync::blocking::Mutex;
 
 use super::*;
+use crate::runtime_drain_count::DrainCount;
+
+mod drain;
 
 /// How the owner of a task it stops waits for that task. A task has no time limit of its own: only
 /// the operation that stops it has one, set by whoever started that operation, and the operation
@@ -150,6 +153,7 @@ pub(crate) enum EntityGateOperationError {
     LeaseEnded { coordination: CoordinationIdentity },
     #[error("entity gate coordination identity '{coordination}' is not held")]
     NotHeld { coordination: CoordinationIdentity },
+    #[cfg(test)]
     #[error("entity gate coordination identity '{coordination}' does not own the requested scope")]
     ScopeMismatch { coordination: CoordinationIdentity },
     #[error("entity gate coordination identity '{coordination}' has not completed engagement")]
@@ -177,10 +181,11 @@ impl EntityGateOperationError {
         subject: nervix_interconnect::RemoteOperationSubject,
     ) -> nervix_interconnect::RemoteOperationFailure {
         match self {
-            Self::NotHeld { .. }
-            | Self::ScopeConflict { .. }
-            | Self::ScopeMismatch { .. }
-            | Self::DomainMismatch { .. } => {
+            Self::NotHeld { .. } | Self::ScopeConflict { .. } | Self::DomainMismatch { .. } => {
+                nervix_interconnect::RemoteOperationFailure::Rejected { subject }
+            }
+            #[cfg(test)]
+            Self::ScopeMismatch { .. } => {
                 nervix_interconnect::RemoteOperationFailure::Rejected { subject }
             }
             Self::EngagementIncomplete { .. } => {
@@ -216,6 +221,13 @@ pub(super) struct EntityGateOperation {
     /// How long the hold may last, and who ends it.
     lease: Mutex<EntityGateLeaseState>,
     lease_changed: Notify,
+}
+
+/// The exact local operation identified by a drain question. Retaining it adds no second scope
+/// to the runtime, and it does not keep the hold active after release.
+pub(crate) struct HeldEntityDrain {
+    coordination: CoordinationIdentity,
+    operation: Arc<EntityGateOperation>,
 }
 
 enum EntityGateOperationState {
@@ -480,6 +492,20 @@ pub(crate) struct DomainDrainStatus {
     pub(crate) emitter_publishing: Vec<EmitterPublishingDrainStatus>,
 }
 
+impl DomainDrainStatus {
+    /// Whether the paused domain's work in flight on this node is gone: no ingestor admits, no
+    /// generator produces, no acknowledgement root is unresolved and no emitter holds a message.
+    /// The coordinator judges this from the reading each node announces, and the checks of the
+    /// node's question judge it here.
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(crate) fn is_drained(&self) -> bool {
+        self.active_ingestors == 0
+            && self.active_generators == 0
+            && self.outstanding_acks == 0
+            && self.buffered_emitter_messages == 0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EntityDrainStatus {
     pub(crate) buffered_relay_batches: usize,
@@ -550,10 +576,10 @@ pub(super) struct QuiescedIngestorHold {
 )]
 pub(super) struct NodeQuiesceCounters {
     /// Every work item this node holds in memory.
-    outstanding: AtomicUsize,
+    outstanding: DrainCount,
     /// Everything in `outstanding` apart from messages parked on `REQUIRED WAIT` and outstanding
     /// force-flush obligations, which a local drain weighs on their own.
-    admitted: AtomicUsize,
+    admitted: DrainCount,
     /// Messages parked on `REQUIRED WAIT`, which a drain that ran out of time reports separately.
     parked: AtomicUsize,
     /// Force-flush obligations this node has not completed, reported the same way.
@@ -635,47 +661,60 @@ impl NodeQuiesceCounters {
         self.outstanding_work()
     }
 
+    /// The count of `admitted_work`, which wakes a drain registered with it when work leaves.
+    pub(super) fn admitted_count(&self) -> &DrainCount {
+        &self.admitted
+    }
+
+    pub(super) fn drain_count(&self, purpose: EntityGatePurpose) -> &DrainCount {
+        if purpose.keeps_parked_work() {
+            &self.admitted
+        } else {
+            &self.outstanding
+        }
+    }
+
     /// Counts `items` of work this node has admitted.
     pub(super) fn admit(&self, items: usize) {
-        self.outstanding.fetch_add(items, Ordering::AcqRel);
-        self.admitted.fetch_add(items, Ordering::AcqRel);
+        self.outstanding.add(items);
+        self.admitted.add(items);
     }
 
     /// Withdraws `items` of admitted work this node has finished.
     pub(super) fn withdraw_admitted(&self, items: usize) {
-        self.admitted.fetch_sub(items, Ordering::AcqRel);
-        self.outstanding.fetch_sub(items, Ordering::AcqRel);
+        self.admitted.subtract(items);
+        self.outstanding.subtract(items);
     }
 
     /// Parks `items` of admitted work on required materialized state, which leaves the node
     /// holding them and a local drain no longer waiting for them.
     fn park(&self, items: usize) {
         self.parked.fetch_add(items, Ordering::AcqRel);
-        self.admitted.fetch_sub(items, Ordering::AcqRel);
+        self.admitted.subtract(items);
     }
 
     /// Returns `items` parked on required materialized state to admitted work.
     fn resume(&self, items: usize) {
-        self.admitted.fetch_add(items, Ordering::AcqRel);
+        self.admitted.add(items);
         self.parked.fetch_sub(items, Ordering::AcqRel);
     }
 
     /// Withdraws `items` this node parked on required materialized state and will not resume.
     fn withdraw_parked(&self, items: usize) {
         self.parked.fetch_sub(items, Ordering::AcqRel);
-        self.outstanding.fetch_sub(items, Ordering::AcqRel);
+        self.outstanding.subtract(items);
     }
 
     /// Counts one force-flush obligation this node has taken on.
     pub(super) fn begin_force_flush_obligation(&self) {
-        self.outstanding.fetch_add(1, Ordering::AcqRel);
+        self.outstanding.add(1);
         self.force_flushes.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Withdraws one force-flush obligation, answering how many this node held before it.
     pub(super) fn complete_force_flush_obligation(&self) -> usize {
         let held = self.force_flushes.fetch_sub(1, Ordering::AcqRel);
-        self.outstanding.fetch_sub(1, Ordering::AcqRel);
+        self.outstanding.complete_flush();
         held
     }
 
@@ -690,12 +729,20 @@ impl NodeQuiesceCounters {
     ) {
         let held = previous.total();
         let holding = next.total();
-        Self::raise(&self.outstanding, held, holding);
-        Self::raise(&self.admitted, previous.admitted, next.admitted);
+        if holding > held {
+            self.outstanding.add(holding - held);
+        }
+        if next.admitted > previous.admitted {
+            self.admitted.add(next.admitted - previous.admitted);
+        }
         Self::raise(&self.parked, previous.parked, next.parked);
-        Self::lower(&self.admitted, previous.admitted, next.admitted);
+        if previous.admitted > next.admitted {
+            self.admitted.subtract(previous.admitted - next.admitted);
+        }
         Self::lower(&self.parked, previous.parked, next.parked);
-        Self::lower(&self.outstanding, held, holding);
+        if held > holding {
+            self.outstanding.subtract(held - holding);
+        }
         Self::raise(&self.held, previous.held, next.held);
         Self::lower(&self.held, previous.held, next.held);
     }
@@ -1042,12 +1089,14 @@ impl<'watch> OwnershipHandoffFreeze<'watch> {
 }
 
 pub(super) struct DomainActivityGuard {
-    pub(super) counter: Arc<AtomicUsize>,
+    /// The domain's count of active generators, which wakes a drain registered with it when a
+    /// generator stops.
+    pub(super) counter: Arc<DrainCount>,
     pub(super) active: bool,
 }
 
 impl DomainActivityGuard {
-    pub(super) fn new(counter: Arc<AtomicUsize>) -> Self {
+    pub(super) fn new(counter: Arc<DrainCount>) -> Self {
         Self {
             counter,
             active: false,
@@ -1059,9 +1108,9 @@ impl DomainActivityGuard {
             return;
         }
         if active {
-            self.counter.fetch_add(1, Ordering::AcqRel);
+            self.counter.add(1);
         } else {
-            self.counter.fetch_sub(1, Ordering::AcqRel);
+            self.counter.subtract(1);
         }
         self.active = active;
     }
@@ -1073,17 +1122,58 @@ impl Drop for DomainActivityGuard {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct ActiveDomainAlter;
+#[derive(Debug, Default)]
+struct ActiveDomainAlter {
+    /// Created only on contention. The guard owns the sender until its entry is removed.
+    released: Option<watch::Sender<()>>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct DomainAlterations {
+    active: Arc<DashMap<DomainName, ActiveDomainAlter, RandomState>>,
+}
+
+impl DomainAlterations {
+    fn try_begin(&self, domain: &DomainName) -> Option<DomainAlterGuard> {
+        match self.active.entry(domain.clone()) {
+            nervix_primitives::collections::dash_map::Entry::Occupied(_) => None,
+            nervix_primitives::collections::dash_map::Entry::Vacant(entry) => {
+                entry.insert(ActiveDomainAlter::default());
+                Some(DomainAlterGuard {
+                    domain: domain.clone(),
+                    alterations: self.clone(),
+                })
+            }
+        }
+    }
+
+    async fn wait_for_release(&self, domain: &DomainName) {
+        // Find the live guard and subscribe in its map entry. If it already left, the caller can
+        // proceed immediately. The watch closes after the entry has been removed.
+        let release = self.active.get_mut(domain).map(|mut active| {
+            active
+                .released
+                .get_or_insert_with(|| watch::channel(()).0)
+                .subscribe()
+        });
+        if let Some(mut release) = release {
+            let _closed = release.changed().await;
+        }
+    }
+
+    fn is_active(&self, domain: &DomainName) -> bool {
+        self.active.contains_key(domain)
+    }
+}
 
 pub(crate) struct DomainAlterGuard {
-    pub(super) domain: DomainName,
-    pub(super) active_domain_alters: Arc<DashMap<DomainName, ActiveDomainAlter, RandomState>>,
+    domain: DomainName,
+    alterations: DomainAlterations,
 }
 
 impl Drop for DomainAlterGuard {
     fn drop(&mut self) {
-        self.active_domain_alters.remove(&self.domain);
+        drop(self.alterations.active.remove(&self.domain));
     }
 }
 
@@ -1554,6 +1644,7 @@ impl Runtime {
         status
     }
 
+    #[cfg(test)]
     pub(crate) fn entity_gate_operation_drain_status(
         &self,
         coordination: &CoordinationIdentity,
@@ -1573,6 +1664,14 @@ impl Runtime {
                 coordination: coordination.clone(),
             }));
         }
+        self.read_held_entity_gate(coordination, operation.value())
+    }
+
+    fn read_held_entity_gate(
+        &self,
+        coordination: &CoordinationIdentity,
+        operation: &EntityGateOperation,
+    ) -> Result<EntityDrainStatus, Report<EntityGateOperationError>> {
         if !operation.is_held() {
             return Err(Report::new(
                 EntityGateOperationError::EngagementIncomplete {
@@ -1581,8 +1680,8 @@ impl Runtime {
             ));
         }
         let scope = operation.scope();
-        // Keep the exact operation registered while publishing its freeze. Its release cannot
-        // remove the hold between this drained observation and capture readiness.
+        // The caller keeps the exact operation registered while publishing its freeze. Its
+        // release cannot remove the hold between this drained observation and capture readiness.
         let status = if scope.purpose == EntityGatePurpose::OwnershipHandoff {
             let status = self.freeze_drained_ownership_handoff(
                 coordination,
@@ -2085,20 +2184,43 @@ impl Runtime {
     }
 
     pub(crate) fn try_begin_domain_alter(&self, domain: &DomainName) -> Option<DomainAlterGuard> {
-        match self.inner.active_domain_alters.entry(domain.clone()) {
-            nervix_primitives::collections::dash_map::Entry::Occupied(_) => None,
-            nervix_primitives::collections::dash_map::Entry::Vacant(entry) => {
-                entry.insert(ActiveDomainAlter);
-                Some(DomainAlterGuard {
-                    domain: domain.clone(),
-                    active_domain_alters: self.inner.active_domain_alters.clone(),
-                })
-            }
+        self.inner.active_domain_alters.try_begin(domain)
+    }
+
+    /// Resolves when the domain's current alteration guard is released, or immediately if free.
+    pub(crate) async fn wait_for_domain_alter_release(&self, domain: &DomainName) {
+        self.inner
+            .active_domain_alters
+            .wait_for_release(domain)
+            .await;
+    }
+
+    /// The scenario holds the real alteration guard independently of the cluster's mutation lease.
+    #[cfg(feature = "testing")]
+    pub(crate) fn hold_backup_alteration_guard_if_armed(&self, domain: &DomainName) {
+        let injection = &self.inner.fault_injection;
+        if !injection.backup_alteration_is_armed(domain) {
+            return;
         }
+        let Some(guard) = self.try_begin_domain_alter(domain) else {
+            return;
+        };
+        let injection = injection.clone();
+        let domain = domain.clone();
+        nervix_primitives::task::spawn(async move {
+            injection
+                .pause_backup_cut_if_armed(
+                    &domain,
+                    crate::fault_injection::BackupCutBoundary::AlterationGuard,
+                )
+                .await;
+            drop(guard);
+            tracing::info!(%domain, "the test alteration released its guard");
+        });
     }
 
     pub(crate) fn domain_alter_is_active(&self, domain: &DomainName) -> bool {
-        self.inner.active_domain_alters.contains_key(domain)
+        self.inner.active_domain_alters.is_active(domain)
     }
 
     #[cfg(feature = "testing")]

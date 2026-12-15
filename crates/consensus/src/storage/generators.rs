@@ -905,8 +905,10 @@ fn replicated_transaction(arbitrary: &mut Arbitrary<'_>) -> ReplicatedTransactio
 }
 
 /// Up to three transactions, each keyed by its identity.
-fn transaction_records(arbitrary: &mut Arbitrary<'_>) -> Records<String, ReplicatedTransaction> {
-    let mut transactions = Records::default();
+fn transaction_records(
+    arbitrary: &mut Arbitrary<'_>,
+) -> crate::transaction_records::TransactionRecords {
+    let mut transactions = crate::transaction_records::TransactionRecords::default();
     for _ in 0..arbitrary.entropy().count(RECORDS) {
         let transaction = replicated_transaction(arbitrary);
         transactions.insert(transaction.id.clone(), transaction);

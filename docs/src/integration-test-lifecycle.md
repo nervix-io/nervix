@@ -3316,7 +3316,13 @@ the server. The options and environment variables a scenario gives the process a
 that removal, written exactly as the scenario states them, so a scenario can hand the node a value
 it must refuse; such a scenario starts the process without waiting for readiness and asserts how it
 exits. A scenario about what the node's log records hands it an operator's trace filter as
-`RUST_LOG` and waits for readiness as usual. A claim about a
+`RUST_LOG` and waits for readiness as usual. The suite keeps ONNX Runtime's telemetry off for
+itself before it starts any thread, as a server does ([ONNX Runtime
+Telemetry](node-settings.md#onnx-runtime-telemetry)), so neither its in-process nodes nor the
+server children that inherit its environment start the library's uploader. The scenario about the
+server's own switch removes every variable with which the library turns its telemetry off on its
+own, the CI markers included, and names a cache directory of the process's own in `XDG_CACHE_HOME`,
+where the library would keep its telemetry state. A claim about a
 node process dying while its peers keep running, such as what a client producer is told when the
 node that executes its ingestor or serves its session is killed or frozen, runs the three-process
 cluster and faults one member, because only a real process death closes, or stops answering on,
