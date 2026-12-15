@@ -747,6 +747,9 @@ struct ScenarioWorld {
     scripted_zeromq_listener: Option<zeromq_peers::ScriptedZeroMqListener>,
     /// ZeroMQ PUSH peers connected to the ingest endpoint, in the order they connected.
     zeromq_pushers: Vec<zeromq::PushSocket>,
+    /// Raw connections to a node's listening ZeroMQ endpoint that never send their greeting, in
+    /// the order they connected.
+    silent_zeromq_peers: Vec<zeromq_peers::SilentZeroMqPeer>,
     /// A ZeroMQ PULL peer holding a connection to the listening emission endpoint.
     zeromq_emission_puller: Option<zeromq_peers::ZeroMqEmissionPuller>,
     /// A scripted ZeroMQ PULL peer that sends heartbeats, connected to the emission endpoint or
@@ -7740,6 +7743,7 @@ impl IngestorLogicTransportFixture {
         CONFIG {
           'addr' = '{{zeromq_ingest_addr}}',
           'bind' = 'true',
+          'handshake_timeout_ms' = '30000',
           'max_connections' = '16',
           'max_message_size' = '16777216'
         };
@@ -26408,6 +26412,7 @@ impl UnacknowledgedSourceFixture {
       CREATE ZEROMQ CLIENT unacknowledged_client CONFIG {
         'addr' = '{{zeromq_ingest_addr}}',
         'bind' = 'true',
+        'handshake_timeout_ms' = '30000',
         'max_connections' = '16',
         'max_message_size' = '16777216'
       };"#

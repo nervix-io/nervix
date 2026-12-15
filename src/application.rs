@@ -615,6 +615,7 @@ impl Application {
                     restore_staging_max_bytes,
                     fault_injection: fault_injection.clone(),
                     temp_dir: temp_dir.clone(),
+                    listener_accept_retry_delay: settings.listeners.accept_retry_delay,
                 },
                 runtime_settings,
             );
