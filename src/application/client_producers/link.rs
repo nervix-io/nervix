@@ -45,7 +45,7 @@ use bytes::Bytes;
 use error_stack::Report;
 use futures_util::StreamExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{MemoryClass, Reservation};
+use nervix_execution::{Executor, MemoryClass, Reservation};
 use nervix_interconnect::{
     ChargedItem, DuplexItems, DuplexResponses, DuplexSender, HandlerRegistrationError,
     InterconnectDuplexRequest, PoolClass, RequestSubquota, StreamHandlerError, Transport,
@@ -1111,6 +1111,49 @@ struct SubmittedShare {
     charge: Reservation,
 }
 
+/// What reserving this node's share of one credit needs, on a task of its own so that a wait for
+/// memory never holds up the link's other frames.
+struct ReservingShare {
+    executor: Executor,
+    /// Ends the wait once the producer is released.
+    released: CancellationToken,
+    /// Where the share returns to the link.
+    held: mpsc::UnboundedSender<HeldShare>,
+}
+
+impl ReservingShare {
+    /// Reserves `bytes` for `credit` of the producer `key`, waiting for room in the intake pool
+    /// while holding nothing, and returns the share to the link. A producer released meanwhile
+    /// gets nothing reserved and nothing returned.
+    async fn hold(self, key: u64, credit: NonZeroU64, bytes: NonZeroU64) {
+        let ReservingShare {
+            executor,
+            released,
+            held,
+        } = self;
+        let reserved = nervix_primitives::select! {
+            reserved = executor.reserve(MemoryClass::Intake, bytes.get()) => reserved,
+            () = released.cancelled() => return,
+        };
+        let reservation = match reserved {
+            Ok(reservation) => Some(reservation),
+            Err(error) => {
+                debug!(
+                    error = %format_args!("{error:#}"),
+                    "a forwarded producer's credit could not be held on this node"
+                );
+                None
+            }
+        };
+        held.send(HeldShare {
+            key,
+            credit,
+            reservation,
+        })
+        .means_shutdown("client producer link");
+    }
+}
+
 impl OwnerLink {
     async fn run(
         mut self,
@@ -1323,31 +1366,12 @@ impl OwnerLink {
         let Some(producer) = self.producers.get(&key) else {
             return;
         };
-        let executor = self.runtime.executor().clone();
-        let released = producer.released.clone();
-        let held = self.held.clone();
-        nervix_primitives::task::spawn(async move {
-            let reserved = nervix_primitives::select! {
-                reserved = executor.reserve(MemoryClass::Intake, bytes.get()) => reserved,
-                () = released.cancelled() => return,
-            };
-            let reservation = match reserved {
-                Ok(reservation) => Some(reservation),
-                Err(error) => {
-                    debug!(
-                        error = %format_args!("{error:#}"),
-                        "a forwarded producer's credit could not be held on this node"
-                    );
-                    None
-                }
-            };
-            held.send(HeldShare {
-                key,
-                credit,
-                reservation,
-            })
-            .means_shutdown("client producer link");
-        });
+        let reserving = ReservingShare {
+            executor: self.runtime.executor().clone(),
+            released: producer.released.clone(),
+            held: self.held.clone(),
+        };
+        nervix_primitives::task::spawn(reserving.hold(key, credit, bytes));
     }
 
     /// Keeps a reserved share and tells the serving node, or tells it that nothing is held. A share
