@@ -36,6 +36,10 @@ use super::FaultInjection;
 /// Where a backup cut of a domain waits for a scenario to release it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::EnumIter)]
 pub enum BackupCutBoundary {
+    /// A separate test operation holds a running domain's node-local alteration guard.
+    AlterationGuard,
+    /// The section owner has received the opening and still holds its staged copy.
+    SectionOpening,
     /// Once a quiesced cut holds its domain's lease, before it checks the nodes it must reach and
     /// before it pauses the domain.
     Lease,
@@ -160,6 +164,13 @@ impl BackupCutGate {
 }
 
 impl FaultInjection {
+    pub(crate) fn backup_alteration_is_armed(&self, domain: &DomainName) -> bool {
+        self.inner.backup_cut_gates.contains_key(&BackupCutGateKey {
+            domain: domain.clone(),
+            boundary: BackupCutBoundary::AlterationGuard,
+        })
+    }
+
     /// Arms the gate of `domain`'s cuts at `boundary`: every cut that reaches it waits there until
     /// the scenario releases the gate or times its holds.
     pub fn pause_backup_cut_on(&self, domain: DomainName, boundary: BackupCutBoundary) {
