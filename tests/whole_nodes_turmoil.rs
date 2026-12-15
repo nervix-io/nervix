@@ -46,7 +46,7 @@ use nervix_primitives::{
 };
 use nervix_recovery::Discarded as _;
 use nervix_server::{
-    ConfiguredFaultInjection, SchedulerMode,
+    ConfiguredFaultInjection, HeldDomainQuestion, LinkBreakRequest, SchedulerMode,
     application::{Application, NodeIdentity, NodeSettings, SimulationSeeds},
     capacity::{CapacitySettings, CpuDetection},
 };
@@ -117,6 +117,40 @@ fn whole_nodes_replay_partition_restart_and_leader_loss_during_relocation() {
             .assured("the simulation provisions node directories and certificates")
             .run(run, Check::Disrupt)
     });
+}
+
+#[test]
+fn whole_nodes_hold_domain_drain_questions_across_partitions_restarts_and_departures() {
+    for (fault, plan) in [
+        (
+            DomainDrainFault::PausePartition,
+            "partition a node while it holds a paused domain's drain question, then repair it",
+        ),
+        (
+            DomainDrainFault::PauseAppliedLate,
+            "restart a node holding a paused domain's drain question; its new run applies the \
+             pause late",
+        ),
+        (
+            DomainDrainFault::CutRestart,
+            "restart a node between a backup cut's confirming flush and its last look",
+        ),
+        (
+            DomainDrainFault::DropReportDeparture,
+            "crash a node that owes a drop's report",
+        ),
+    ] {
+        Scenario {
+            name: plan,
+            fault_plan: plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::DomainDrain(fault))
+        });
+    }
 }
 
 #[test]
@@ -227,6 +261,37 @@ fn whole_nodes_resume_placement_work_after_a_partition_and_election() {
     });
 }
 
+#[test]
+fn whole_nodes_complete_waiting_barriers_through_held_progress_exchanges() {
+    for (fault, plan) in [
+        (
+            BarrierFault::LostLinks,
+            "break a follower's link to the leader while its view exchange is held, then the \
+             released peer completes it; cut that follower off from an unfinished peer; break a \
+             peer's link under its owed report",
+        ),
+        (
+            BarrierFault::LeaderChange,
+            "move leadership to a follower while barriers wait for a held peer, then release it",
+        ),
+        (
+            BarrierFault::Retirement,
+            "partition a peer until the leader's availability view retires it while barriers wait",
+        ),
+    ] {
+        Scenario {
+            name: plan,
+            fault_plan: plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::Barrier(fault))
+        });
+    }
+}
+
 fn configuration(seed: u64) -> SimulationConfig {
     SimulationConfig {
         seed,
@@ -255,12 +320,26 @@ enum Check {
     Start,
     Disrupt,
     Drain(DrainFault),
+    DomainDrain(DomainDrainFault),
     ClockWrite,
     Resources,
     ResourceJoin,
     ForwardedConsumers,
     Placement,
     BackupOwnerDeparture,
+    Barrier(BarrierFault),
+}
+
+/// What a barrier waits through while a relay creation applies on every node.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BarrierFault {
+    /// A follower's link to the leader breaks while its view exchange is held, a follower is cut
+    /// off from an unfinished peer, and a peer's owed report meets a broken link.
+    LostLinks,
+    /// Leadership moves to a follower while the barriers wait.
+    LeaderChange,
+    /// The leader's availability view retires a peer the barriers wait for.
+    Retirement,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -271,9 +350,25 @@ enum DrainFault {
     Ceiling,
 }
 
+/// A fault a node meets while it holds a question about a whole domain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DomainDrainFault {
+    /// The node is partitioned while it holds a paused domain's drain question.
+    PausePartition,
+    /// The node restarts holding a paused domain's drain question, and its new run applies the
+    /// pause only once the test lets it.
+    PauseAppliedLate,
+    /// The node restarts holding the last look of a backup cut's drain.
+    CutRestart,
+    /// The node crashes while it owes a drop's report.
+    DropReportDeparture,
+}
+
 enum Fault {
     Partition(&'static str),
     Repair(&'static str),
+    Sever(&'static str, &'static str),
+    Mend(&'static str, &'static str),
     Crash(&'static str),
     Restart(&'static str),
 }
@@ -296,6 +391,8 @@ impl Fault {
                     simulation.repair(node, peer);
                 }
             }
+            Self::Sever(node, peer) => simulation.partition(node, peer),
+            Self::Mend(node, peer) => simulation.repair(node, peer),
             Self::Crash(node) => {
                 handle.unregister_simulated_host(
                     &node.parse().assured("the fixture node name is valid"),
@@ -403,11 +500,13 @@ impl Fixture {
             Check::Start | Check::ForwardedConsumers => run.simulate(setup),
             Check::Disrupt
             | Check::Drain(_)
+            | Check::DomainDrain(_)
             | Check::ClockWrite
             | Check::Resources
             | Check::ResourceJoin
             | Check::BackupOwnerDeparture
-            | Check::Placement => run.simulate_with_control(setup, move |simulation| {
+            | Check::Placement
+            | Check::Barrier(_) => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                     fault.apply(simulation, &controls);
                     applied
@@ -468,6 +567,19 @@ impl Fixture {
         }
         if check == Check::ForwardedConsumers {
             settings.execution.bulk_memory_bytes = Some(ByteUnit::Mebibyte(FORWARDED_BULK_MIB));
+        }
+        if let Check::Barrier(_) = check {
+            // Both are longer than a barrier's whole deadline, so a barrier that waited on either
+            // would miss the bounds the plan measures, and a cut link starts no election.
+            settings.raft = nervix_consensus::RaftTimings::resolve(Some(BARRIER_PACE))
+                .assured("a one-minute Raft heartbeat is a valid timing");
+            settings.operational.control_plane = nervix_models::ControlPlaneCapabilities::resolve(
+                nervix_models::ControlPlaneCapabilityValues {
+                    runtime_state_retry_interval: Some(BARRIER_PACE),
+                    ..Default::default()
+                },
+            )
+            .assured("the long retry interval is a valid node capability");
         }
         if matches!(check, Check::Resources | Check::Placement) {
             settings.operational.control_plane = nervix_models::ControlPlaneCapabilities::resolve(
@@ -560,7 +672,22 @@ async fn exercise(
             return forwarded_consumers_plan(trace, &first, &second).await;
         }
         Check::Placement => return placement_fault_plan(trace, faults, pauses, leader).await,
-        Check::Start | Check::Disrupt | Check::Drain(_) | Check::BackupOwnerDeparture => {}
+        Check::Barrier(fault) => {
+            return barrier_fault_plan(
+                trace,
+                [&first, &second, &third],
+                faults,
+                pauses,
+                leader,
+                fault,
+            )
+            .await;
+        }
+        Check::Start
+        | Check::Disrupt
+        | Check::Drain(_)
+        | Check::DomainDrain(_)
+        | Check::BackupOwnerDeparture => {}
     }
     let initial_leader = host_name(&leader)?;
     command(&first, &format!("CORDON NODE {initial_leader};")).await?;
@@ -599,6 +726,9 @@ async fn exercise(
         Check::Drain(fault) => {
             return entity_drain_fault_plan(trace, &first, faults, pauses, leader, owner, fault)
                 .await;
+        }
+        Check::DomainDrain(fault) => {
+            return domain_drain_fault_plan(trace, faults, pauses, leader, owner, fault).await;
         }
         _ => {}
     }
@@ -918,6 +1048,250 @@ async fn placement_fault_plan(
         "the new leader withdrew the loss using its previous probe",
     );
     controls.release_health_round(&successor);
+    Ok(())
+}
+
+/// The Raft heartbeat and runtime-state retry interval of the barrier checks: longer than a
+/// barrier's deadline, so neither paces a barrier that completes within `BARRIER_BOUND`.
+const BARRIER_PACE: Duration = Duration::from_secs(60);
+
+/// How soon after the event that completes it a barrier's relay creation must answer: far below
+/// `BARRIER_PACE`, so only a barrier that is told about the event meets it.
+const BARRIER_BOUND: Duration = Duration::from_secs(5);
+
+/// The relay creation each barrier case runs, applied on every node behind their barriers.
+fn relay_creation(relay: &str) -> String {
+    format!("CREATE RELAY {relay} SCHEMA progress_event UNPARAMETRIZED;")
+}
+
+/// Starts creating `relay` through `session` and returns the creation's task.
+fn begin_relay_creation(session: &Client, relay: &str) -> AbortOnDropHandle<io::Result<()>> {
+    let session = session.clone();
+    let statement = relay_creation(relay);
+    AbortOnDropHandle::new(spawn(async move {
+        command(&session, &statement).await?;
+        Ok(())
+    }))
+}
+
+/// Waits for `creating` to answer within `BARRIER_BOUND` of `completed_by`, the instant of the
+/// event that lets its barriers complete.
+async fn creation_completes_after(
+    creating: AbortOnDropHandle<io::Result<()>>,
+    relay: &str,
+    completed_by: Instant,
+) -> io::Result<Duration> {
+    let deadline = completed_by
+        .checked_add(BARRIER_BOUND)
+        .assured("the bound after a simulated instant is representable");
+    let answered = nervix_primitives::time::timeout_at(deadline, creating)
+        .await
+        .map_err(|_| {
+            io::Error::other(format!(
+                "creating {relay} did not complete within {BARRIER_BOUND:?} of the event that \
+                 completes its barriers"
+            ))
+        })?;
+    answered.map_err(io::Error::other)??;
+    Ok(completed_by.elapsed())
+}
+
+/// Holds `node`'s progress reports and revision replies, so no barrier learns its progress until
+/// one of them is released, and waits until both are held.
+async fn hold_progress(
+    controls: &ConfiguredFaultInjection,
+    node: &ClusterNodeName,
+) -> io::Result<()> {
+    timeout(READY, async {
+        controls
+            .wait_for_application_progress_report_pause(node)
+            .await;
+        controls
+            .wait_for_application_revision_response_pause(node)
+            .await;
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("{node} never held a report and a revision reply")))
+}
+
+async fn wait_for_link_break(
+    controls: &ConfiguredFaultInjection,
+    receiver: &ClusterNodeName,
+) -> io::Result<()> {
+    timeout(READY, async {
+        while !controls.link_broke_under(receiver, LinkBreakRequest::ApplicationProgressReport) {
+            consume_budget().await;
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("no report broke its link to {receiver}")))
+}
+
+async fn barrier_fault_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; NODES.len()],
+    faults: mpsc::Sender<FaultRequest>,
+    controls: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+    fault: BarrierFault,
+) -> io::Result<()> {
+    let leader_host = host_name(&leader)?;
+    let mut followers = NODES.into_iter().filter(|name| *name != leader_host);
+    let follower_host = followers.next().assured("three nodes leave two followers");
+    let peer_host = followers.next().assured("three nodes leave two followers");
+    let follower: ClusterNodeName = follower_host.parse().assured("the follower is named");
+    let peer: ClusterNodeName = peer_host.parse().assured("the peer is named");
+    let mut by_host = BTreeMap::new();
+    for (name, session) in NODES.into_iter().zip(sessions) {
+        by_host.insert(name, session);
+    }
+    let leader_session = *by_host
+        .get(leader_host)
+        .assured("the fixture opened one client session on every host");
+    let follower_session = *by_host
+        .get(follower_host)
+        .assured("the fixture opened one client session on every host");
+    command(leader_session, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    for session in sessions {
+        session.set_domain(Some(domain())).await;
+    }
+    command(leader_session, "CREATE SCHEMA progress_event ( id I64 );").await?;
+    command(leader_session, "START;").await?;
+    trace.record(
+        "observer",
+        format!("leader {leader}, follower {follower}, peer {peer}"),
+    );
+
+    match fault {
+        BarrierFault::LostLinks => {
+            // The follower's view exchange is held by the leader while the peer's progress is
+            // held. Its link to the leader breaks under its own report, which ends the held
+            // exchange with it, and the released peer's reports then complete the barriers
+            // through the exchange sent again once the link returns.
+            controls.pause_application_progress_reports_from(peer.clone());
+            controls.pause_application_revision_responses_from(peer.clone());
+            controls.pause_application_progress_reports_from(follower.clone());
+            let creating = begin_relay_creation(follower_session, "lost_view_events");
+            hold_progress(&controls, &peer).await?;
+            timeout(
+                READY,
+                controls.wait_for_application_progress_report_pause(&follower),
+            )
+            .await
+            .map_err(|_| io::Error::other("the follower never held its report"))?;
+            controls
+                .break_link_under_next(leader.clone(), LinkBreakRequest::ApplicationProgressReport);
+            controls.release_application_progress_reports_from(&follower);
+            wait_for_link_break(&controls, &leader).await?;
+            trace.record(
+                "observer",
+                "the follower's link broke with its view exchange held",
+            );
+            let released = Instant::now();
+            controls.release_application_progress_reports_from(&peer);
+            let took = creation_completes_after(creating, "lost_view_events", released).await?;
+            controls.release_application_revision_responses_from(&peer);
+            trace.record(
+                "observer",
+                format!("the view sent again after the link returned completed it in {took:?}"),
+            );
+
+            // The follower cannot reach the peer, whose record it would follow, but the leader
+            // can: the peer's reports reach the follower through the leader's view.
+            request(&faults, Fault::Sever(follower_host, peer_host)).await?;
+            let started = Instant::now();
+            let creating = begin_relay_creation(follower_session, "cut_off_events");
+            let took = creation_completes_after(creating, "cut_off_events", started).await?;
+            request(&faults, Fault::Mend(follower_host, peer_host)).await?;
+            trace.record(
+                "observer",
+                format!(
+                    "the follower cut off from the peer completed through the leader's view in \
+                     {took:?}"
+                ),
+            );
+
+            // Only the peer's report can tell the barriers its progress. Its link to the leader
+            // breaks under it, and the report owed is sent again once the link returns.
+            controls.pause_application_progress_reports_from(peer.clone());
+            controls.pause_application_revision_responses_from(peer.clone());
+            controls.pause_application_progress_reports_from(follower.clone());
+            let creating = begin_relay_creation(leader_session, "owed_report_events");
+            hold_progress(&controls, &peer).await?;
+            timeout(
+                READY,
+                controls.wait_for_application_progress_report_pause(&follower),
+            )
+            .await
+            .map_err(|_| io::Error::other("the follower never held its report"))?;
+            controls
+                .break_link_under_next(leader.clone(), LinkBreakRequest::ApplicationProgressReport);
+            controls.release_application_progress_reports_from(&peer);
+            wait_for_link_break(&controls, &leader).await?;
+            let released = Instant::now();
+            controls.release_application_progress_reports_from(&follower);
+            let took = creation_completes_after(creating, "owed_report_events", released).await?;
+            controls.release_application_revision_responses_from(&peer);
+            trace.record(
+                "observer",
+                format!("the report owed after its link broke completed it in {took:?}"),
+            );
+        }
+        BarrierFault::LeaderChange => {
+            controls.pause_application_progress_reports_from(peer.clone());
+            controls.pause_application_revision_responses_from(peer.clone());
+            let creating = begin_relay_creation(follower_session, "leader_change_events");
+            hold_progress(&controls, &peer).await?;
+            controls.request_leadership_transfer(leader.clone(), follower.clone());
+            let observer = controls.consensus_observer(&peer);
+            timeout(READY, async {
+                loop {
+                    consume_budget().await;
+                    if let Some(tenure) = observer.current_leader_tenure()
+                        && tenure.leader_id() == &follower
+                    {
+                        return;
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .map_err(|_| io::Error::other("leadership never moved to the follower"))?;
+            trace.record(
+                "observer",
+                format!("leadership moved to {follower} while barriers wait"),
+            );
+            let released = Instant::now();
+            controls.release_application_progress_reports_from(&peer);
+            let took = creation_completes_after(creating, "leader_change_events", released).await?;
+            controls.release_application_revision_responses_from(&peer);
+            trace.record(
+                "observer",
+                format!("the barriers moved to the new leader's view and completed in {took:?}"),
+            );
+        }
+        BarrierFault::Retirement => {
+            request(&faults, Fault::Partition(peer_host)).await?;
+            let creating = begin_relay_creation(follower_session, "retired_peer_events");
+            sleep(BARRIER_BOUND).await;
+            if creating.is_finished() {
+                return Err(io::Error::other(
+                    "the creation completed while the leader still held the peer live",
+                ));
+            }
+            wait_for_node_lost(leader_session, peer_host).await?;
+            let retired = Instant::now();
+            let took = creation_completes_after(creating, "retired_peer_events", retired).await?;
+            trace.record(
+                "observer",
+                format!("the barriers stopped waiting for the retired peer within {took:?}"),
+            );
+            request(&faults, Fault::Repair(peer_host)).await?;
+            wait_for_node_live(leader_session, peer_host).await?;
+            trace.record("observer", "the retired peer returned");
+        }
+    }
     Ok(())
 }
 
@@ -1694,6 +2068,185 @@ async fn entity_drain_fault_plan(
     if fault == DrainFault::Partition {
         request(&faults, Fault::Repair(source)).await?;
     }
+    Ok(())
+}
+
+/// A change to the running graph that pauses its domain: a schema change.
+const PAUSING_CHANGE: &str = "ALTER SCHEMA event ADD FIELD note STRING OPTIONAL;";
+
+/// How long a partition lasts: past the interconnect's liveness bound, so the exchange that
+/// carried the question ends, and within the node unavailability timeout and the drain's own.
+const DRAIN_PARTITION: Duration = Duration::from_secs(8);
+
+/// How long the test watches an operation that must not finish while a node has not applied the
+/// state it waits for.
+const HELD_WINDOW: Duration = Duration::from_secs(5);
+
+/// The domain drain timeout, which every question here ends well within.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn domain_drain_fault_plan(
+    trace: SemanticTrace,
+    faults: mpsc::Sender<FaultRequest>,
+    pauses: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+    owner: ClusterNodeName,
+    fault: DomainDrainFault,
+) -> io::Result<()> {
+    let coordinator = host_name(&leader)?;
+    let held = host_name(&owner)?;
+    assert_ne!(
+        held, coordinator,
+        "the question crosses a real interconnect"
+    );
+    let domain = domain();
+    let client = ready(coordinator).await?;
+    client.set_domain(Some(domain.clone())).await;
+    let question = match fault {
+        DomainDrainFault::PausePartition | DomainDrainFault::PauseAppliedLate => {
+            HeldDomainQuestion::PausedDomain
+        }
+        DomainDrainFault::CutRestart => HeldDomainQuestion::BackupCut(
+            nervix_interconnect::backup::BackupCutDrainStep::StillQuiet,
+        ),
+        DomainDrainFault::DropReportDeparture => HeldDomainQuestion::DropReport,
+    };
+    pauses.pause_domain_question_on(owner.clone(), domain.clone(), question);
+    let archive = tempfile::tempdir()?;
+    let statement = match fault {
+        DomainDrainFault::PausePartition | DomainDrainFault::PauseAppliedLate => {
+            PAUSING_CHANGE.to_string()
+        }
+        DomainDrainFault::CutRestart => format!(
+            "BACKUP DOMAIN {DOMAIN} TO '{}' TIMEOUT 2m;",
+            archive.path().join("cut.nvxb").display()
+        ),
+        DomainDrainFault::DropReportDeparture => "DROP DEDUPLICATOR dedupe;".to_string(),
+    };
+    let running = AbortOnDropHandle::new(spawn(async move { client.execute(&statement).await }));
+    timeout(
+        READY,
+        pauses.wait_for_domain_question_pause(&owner, &domain, question),
+    )
+    .await
+    .map_err(|_| io::Error::other("the node did not receive the domain's question"))?;
+    trace.record(
+        "observer",
+        format!("the domain's question is held on {held}"),
+    );
+
+    match fault {
+        DomainDrainFault::PausePartition => {
+            request(&faults, Fault::Partition(held)).await?;
+            pauses.release_domain_question_pause(&owner, &domain, question);
+            sleep(DRAIN_PARTITION).await;
+            request(&faults, Fault::Repair(held)).await?;
+            trace.record("observer", format!("{held} was partitioned and repaired"));
+        }
+        DomainDrainFault::PauseAppliedLate => {
+            // The node's next run installs nothing until the test lets it.
+            pauses.pause_runtime_installation_on(owner.clone());
+            request(&faults, Fault::Crash(held)).await?;
+            pauses.release_domain_question_pause(&owner, &domain, question);
+            request(&faults, Fault::Restart(held)).await?;
+            timeout(READY, pauses.wait_for_runtime_installation_pause(&owner))
+                .await
+                .map_err(|_| {
+                    io::Error::other("the restarted node did not begin its installation")
+                })?;
+            sleep(HELD_WINDOW).await;
+            assert!(
+                !running.is_finished(),
+                "the alteration finished before the restarted node applied its pause"
+            );
+            trace.record(
+                "observer",
+                format!("the alteration waits for {held} to apply its pause"),
+            );
+            pauses.release_runtime_installation_pause(&owner);
+        }
+        DomainDrainFault::CutRestart => {
+            request(&faults, Fault::Crash(held)).await?;
+            pauses.release_domain_question_pause(&owner, &domain, question);
+            request(&faults, Fault::Restart(held)).await?;
+            trace.record(
+                "observer",
+                format!("{held} restarted before the cut's last look"),
+            );
+            // The cut asks the last look of the restarted run and its drain ends. The run lost what
+            // it held with its crash, so the capture either finds its state or refuses the cut,
+            // never taking a cut without it; the drain neither waits for the old run nor times out.
+            let outcome = timeout(READY, running)
+                .await
+                .map_err(|_| io::Error::other("the backup did not answer"))?
+                .map_err(io::Error::other)?
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            assert!(
+                !outcome.message.contains("timed out draining domain"),
+                "{}",
+                outcome.message
+            );
+            assert!(
+                outcome.succeeded() || outcome.message.contains("failed to capture domain"),
+                "{}",
+                outcome.message
+            );
+            let ended = if outcome.succeeded() {
+                "the backup succeeded"
+            } else {
+                "the backup was refused at its capture"
+            };
+            trace.record(
+                "observer",
+                format!("the cut's drain ended after the restart, and {ended}"),
+            );
+            return Ok(());
+        }
+        DomainDrainFault::DropReportDeparture => {
+            let crashed = Instant::now();
+            request(&faults, Fault::Crash(held)).await?;
+            pauses.release_domain_question_pause(&owner, &domain, question);
+            let outcome = timeout(READY, running)
+                .await
+                .map_err(|_| io::Error::other("the drop did not answer"))?
+                .map_err(io::Error::other)?
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            assert!(
+                outcome.succeeded(),
+                "the drop answered: {}",
+                outcome.message
+            );
+            assert!(
+                outcome.message.contains(&format!("not reported by {held}")),
+                "{}",
+                outcome.message
+            );
+            assert!(
+                crashed.elapsed() < DRAIN_TIMEOUT,
+                "the drop named the departed node only at its ceiling"
+            );
+            trace.record(
+                "observer",
+                format!("the drop named {held} as not reporting"),
+            );
+            return Ok(());
+        }
+    }
+
+    let outcome = timeout(READY, running)
+        .await
+        .map_err(|_| io::Error::other("the operation did not answer"))?
+        .map_err(io::Error::other)?
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    assert!(
+        outcome.succeeded(),
+        "the operation answered: {}",
+        outcome.message
+    );
+    trace.record(
+        "observer",
+        "the operation finished once every node answered",
+    );
     Ok(())
 }
 

@@ -137,7 +137,9 @@ fn statement_outcome(result: CommandResult) -> StatementOutcome {
 fn unknown_outcome_cause(cause: OutcomeUnknownCause) -> UnknownOutcomeCause {
     match cause {
         OutcomeUnknownCause::LeadershipLost => UnknownOutcomeCause::LeadershipLost,
-        OutcomeUnknownCause::StillApplying => UnknownOutcomeCause::StillApplying,
+        OutcomeUnknownCause::StillApplying | OutcomeUnknownCause::WriteRefused(_) => {
+            UnknownOutcomeCause::StillApplying
+        }
         OutcomeUnknownCause::NotYetAuthoritative => UnknownOutcomeCause::NotYetAuthoritative,
     }
 }

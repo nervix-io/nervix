@@ -1,20 +1,24 @@
-//! A drop's report request over the production transport while one of three nodes is partitioned
-//! from the coordinator across the drop: the coordinator asks again after the repair and collects
-//! what the node discarded once it applied the drop.
+//! A drop's report question over the production drain exchange while one of three nodes is
+//! partitioned from the coordinator across the drop: the late node holds the question until it
+//! applies the drop, the partition ends the exchange, and the coordinator asks the same question
+//! again over the repaired link and collects what the node discarded once it applied the drop.
 //!
 //! Layer: test harness outside the product layer order.
-//! - **Owns.** One coordinator and two nodes exchanging the production drop report request, a
-//!   partition on the late node's link, and the reports the coordinator collects.
-//! - **Depends on.** The authenticated transport fixture and the production drop report request
-//!   shape, the collection ceiling its coordinator names and its coordination identity.
-//! - **Must not know.** Raft, the server's coordinator, or how a node destroys an entity.
+//! - **Owns.** One coordinator and two nodes exchanging the production drain exchange's drop report
+//!   question and answer, a partition on the late node's link, and the reports the coordinator
+//!   collects.
+//! - **Depends on.** The authenticated transport fixture, the production drain exchange's frames
+//!   and the coordination identity of the drop's coordinator.
+//! - **Must not know.** Raft, the server's coordinator and its exchange bookkeeping, or how a node
+//!   destroys an entity.
 
+use futures_util::stream;
 use nervix_interconnect::{
-    RelayMessagePosition,
+    ChargedItem, DrainExchange, DrainProgress, DrainQuestion, DrainStatus, DrainUpdate, DrainWatch,
+    DuplexReceiver, DuplexResponses, RelayMessagePosition, StreamHandlerError,
     entity_drop::{DropReportAnswer, DropReportRequest, DroppedRelayMessages, NodeDropReport},
 };
 use nervix_models::{CoordinationIdentity, DiscardedWork, DiscardedWorkKind};
-use nervix_primitives::time::Instant;
 
 use super::*;
 
@@ -22,7 +26,7 @@ const COORDINATOR: &str = "coordinator";
 const PROMPT: &str = "prompt";
 const LATE: &str = "late";
 /// How long one host waits for another to reach a stage. A repaired partition can take most of
-/// the liveness recovery budget before the transport carries requests again, so a stage wait
+/// the liveness recovery budget before the transport carries exchanges again, so a stage wait
 /// spans it.
 const STAGE_DEADLINE: Duration = Duration::from_secs(75);
 /// How long the observer waits for every host to finish, within the fault configuration's 85
@@ -30,17 +34,16 @@ const STAGE_DEADLINE: Duration = Duration::from_secs(75);
 const RUN_DEADLINE: Duration = Duration::from_secs(80);
 /// The runtime revision that published the drop.
 const DROP_REVISION: u64 = 9;
-/// The ceiling a drop's coordinator gives its report requests in this fixture, as the
-/// collection's ceiling, the domain drain timeout, bounds them.
-const REPORT_CEILING: Duration = Duration::from_secs(5);
+/// How long the coordinator watches a held question for an answer the late node must not give
+/// before it applied the drop.
+const HELD_WINDOW: Duration = Duration::from_millis(500);
 
 /// What the coordinator lets the late node do next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum CoordinatorRequest {
     Nothing,
-    /// The link is repaired; the late node has not applied the drop yet.
-    Repaired,
-    /// The coordinator saw the late node's report pending; the late node applies the drop.
+    /// The coordinator saw the repaired link hold the question unanswered; the late node applies
+    /// the drop.
     ApplyDrop,
 }
 
@@ -122,61 +125,88 @@ where
     .assured("the peer reaches the expected stage within the simulated deadline");
 }
 
-/// Whether an exchange that started at `started` ended within `deadline`, allowing a quarter of the
-/// deadline for the simulated transport to report the failure.
-fn ended_within(started: Instant, deadline: Duration) -> bool {
-    started.elapsed() <= deadline + deadline / 4
-}
-
-/// Whether `outcome` is the failure a report request meets when its peer cannot answer: the
-/// collection's ceiling passed, or liveness ended the link before it.
-fn unanswered<T: std::fmt::Debug>(outcome: &Result<T, error_stack::Report<RequestError>>) -> bool {
-    match outcome {
-        Ok(_) => false,
-        Err(error) => matches!(
-            error.current_context(),
-            RequestError::DeadlinePassed {
-                deadline: nervix_interconnect::ExchangeDeadlineKind::OperationCeiling,
-                ..
-            } | RequestError::Transport { .. }
-        ),
-    }
-}
-
-fn report(coordination: &CoordinationIdentity) -> DropReportRequest {
-    DropReportRequest {
+fn question(coordination: &CoordinationIdentity) -> DrainQuestion {
+    DrainQuestion::Watch(DrainWatch::DropReport(DropReportRequest {
         coordination: coordination.clone(),
         domain: domain(),
         revision: DROP_REVISION,
         through_revision: Some(DROP_REVISION),
+    }))
+}
+
+/// The answer a node gives the drop report question.
+fn reported(coordination: &CoordinationIdentity, report: NodeDropReport) -> DrainProgress {
+    DrainProgress {
+        coordination: coordination.clone(),
+        update: DrainUpdate::Answered(Ok(DrainStatus::DropReport(DropReportAnswer::Reported(
+            report,
+        )))),
     }
 }
 
-/// Serves the drop report requests of a node whose answer `answer` decides.
-fn serve_drop_report<A>(transport: &Transport, answer: A)
-where
-    A: Fn() -> DropReportAnswer + Send + Sync + 'static,
-{
+/// Serves the drain exchange of a node that answers each drop report question once `applied`
+/// says it applied the drop, with `report`.
+fn serve_drop_reports(
+    transport: &Transport,
+    applied: watch::Receiver<bool>,
+    report: fn() -> NodeDropReport,
+) {
     transport
-        .register_handler::<DropReportRequest, _, _>(move |context, request| {
+        .register_duplex_handler::<DrainExchange, _, _>(move |context, _, items| {
             assert_eq!(context.peer_node_id(), &node(COORDINATOR));
-            assert_eq!(request.coordination.coordinator(), &node(COORDINATOR));
-            assert_eq!(request.domain, domain());
-            assert_eq!(request.revision, DROP_REVISION);
-            assert_eq!(request.through_revision, Some(DROP_REVISION));
-            let answer = answer();
-            async move { Ok(answer) }
+            let applied = applied.clone();
+            async move {
+                Ok(DuplexResponses::new(stream::unfold(
+                    (items, applied),
+                    move |(mut items, mut applied)| async move {
+                        let request = match items.next().await {
+                            Ok(Some(ChargedItem {
+                                item: DrainQuestion::Watch(DrainWatch::DropReport(request)),
+                                charge: _,
+                            })) => request,
+                            Ok(Some(_)) => {
+                                return Some((
+                                    Err(error_stack::Report::new(StreamHandlerError::new(
+                                        "the fixture answers only drop report questions",
+                                    ))),
+                                    (items, applied),
+                                ));
+                            }
+                            Ok(None) | Err(_) => return None,
+                        };
+                        assert_eq!(request.coordination.coordinator(), &node(COORDINATOR));
+                        assert_eq!(request.domain, domain());
+                        assert_eq!(request.revision, DROP_REVISION);
+                        assert_eq!(request.through_revision, Some(DROP_REVISION));
+                        // The node holds the question until it applied the drop.
+                        wait_until(&mut applied, true).await;
+                        let answer = reported(&request.coordination, report());
+                        Some((Ok(answer), (items, applied)))
+                    },
+                )))
+            }
         })
-        .assured("the fixture registers its drop report handler once");
+        .assured("the fixture registers its drain exchange handler once");
+}
+
+/// The next frame of an exchange, within a stage's deadline.
+async fn next_answer(
+    answers: &mut DuplexReceiver<DrainExchange>,
+) -> Result<Option<DrainProgress>, error_stack::Report<RequestError>> {
+    nervix_primitives::time::timeout(STAGE_DEADLINE, answers.next())
+        .await
+        .assured("the exchange ends or answers within the simulated stage deadline")
 }
 
 #[test]
-fn a_drop_report_reaches_a_node_partitioned_across_the_drop_after_repair() {
+fn a_held_drop_report_question_is_answered_over_the_repaired_link_once_its_node_applied_the_drop() {
     Scenario {
-        name: "a drop report reaches a node partitioned across the drop after repair",
-        fault_plan: "partition the late node from the coordinator across a drop report request \
-                     and repair; the late node reports pending until it applies the drop, while \
-                     the prompt node reports at once",
+        name: "a held drop report question is answered over the repaired link once its node \
+               applied the drop",
+        fault_plan: "partition the late node from the coordinator while it holds a drop report \
+                     question and repair; the prompt node answers at once, the partition ends the \
+                     late node's exchange, and the same question asked again over the repaired \
+                     link is answered only once the late node applied the drop",
         seeds: &[171, 173],
     }
     .check(fault_config, drop_with_a_partitioned_node);
@@ -225,71 +255,70 @@ fn drop_with_a_partitioned_node(run: ScenarioRun) -> Result<(), SimulationError>
                         .next_coordination_identity()
                         .assured("the fixture coordinator allocates its identity");
 
-                    // The prompt node applied the drop and reports at once.
-                    let prompt_answer = transport
-                        .request(&prompt, report(&coordination))
+                    // The prompt node applied the drop and answers at once.
+                    let (mut questions, mut answers) = transport
+                        .open_duplex_stream(&prompt, DrainExchange)
                         .await
-                        .assured("the prompt node answers its drop report request")
-                        .assured("the prompt node reports what it discarded");
-                    assert_eq!(prompt_answer, DropReportAnswer::Reported(prompt_report()));
-                    trace.record(COORDINATOR, "the prompt node reports at once");
+                        .assured("the prompt node accepts the drain exchange");
+                    questions
+                        .send(question(&coordination))
+                        .await
+                        .assured("the prompt node takes the question");
+                    let answer = next_answer(&mut answers)
+                        .await
+                        .assured("the prompt node's exchange carries its answer");
+                    assert_eq!(answer, Some(reported(&coordination, prompt_report())));
+                    trace.record(COORDINATOR, "the prompt node answers at once");
 
-                    // The late node is partitioned across the drop.
+                    // The late node holds the question; the partition ends the exchange.
+                    let (mut questions, mut answers) = transport
+                        .open_duplex_stream(&late, DrainExchange)
+                        .await
+                        .assured("the late node accepts the drain exchange");
+                    questions
+                        .send(question(&coordination))
+                        .await
+                        .assured("the late node takes the question");
                     turmoil::partition(COORDINATOR, LATE);
-                    let started = Instant::now();
-                    let partitioned = transport
-                        .request_by(
-                            &late,
-                            report(&coordination),
-                            nervix_interconnect::ExchangeDeadline::OperationCeiling(
-                                started + REPORT_CEILING,
-                            ),
-                        )
-                        .await;
+                    let partitioned = next_answer(&mut answers).await;
                     assert!(
-                        unanswered(&partitioned),
-                        "partitioned report outcome: {partitioned:?}"
+                        partitioned.is_err(),
+                        "a partition ends the exchange of a held question: {partitioned:?}"
                     );
-                    assert!(
-                        ended_within(started, REPORT_CEILING),
-                        "the partitioned report ended after {:?}",
-                        started.elapsed()
+                    trace.record(
+                        COORDINATOR,
+                        "the partition ends the held question's exchange",
                     );
-                    trace.record(COORDINATOR, "a report across the partition ends unanswered");
                     turmoil::repair(COORDINATOR, LATE);
-                    request.send_replace(CoordinatorRequest::Repaired);
                     wait_for_connection(&transport, &late).await;
                     wait_for_liveness_recovery(&transport, &late).await;
 
-                    // After the repair the late node has not applied the drop yet; once it has,
-                    // it reports what it discarded.
-                    let pending = transport
-                        .request(&late, report(&coordination))
+                    // The same question asked again over the repaired link is held until the late
+                    // node applied the drop, and answered then.
+                    let (mut questions, mut answers) = transport
+                        .open_duplex_stream(&late, DrainExchange)
                         .await
-                        .assured("the repaired late node answers its drop report request")
-                        .assured("the late node answers its drop report");
-                    assert_eq!(pending, DropReportAnswer::Pending);
+                        .assured("the repaired late node accepts the drain exchange");
+                    questions
+                        .send(question(&coordination))
+                        .await
+                        .assured("the repaired late node takes the question");
+                    let early = nervix_primitives::time::timeout(HELD_WINDOW, answers.next()).await;
+                    assert!(
+                        early.is_err(),
+                        "the late node answered before it applied the drop: {early:?}"
+                    );
                     request.send_replace(CoordinatorRequest::ApplyDrop);
-                    let mut late_answer = None;
-                    for _ in 0..8 {
-                        nervix_primitives::task::consume_budget().await;
-                        let answer = transport
-                            .request(&late, report(&coordination))
-                            .await
-                            .assured("the repaired late node answers its drop report request")
-                            .assured("the late node answers its drop report");
-                        if answer != DropReportAnswer::Pending {
-                            late_answer = Some(answer);
-                            break;
-                        }
-                        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
-                    }
+                    let answer = next_answer(&mut answers)
+                        .await
+                        .assured("the repaired exchange carries the late node's answer");
                     assert_eq!(
-                        late_answer,
-                        Some(DropReportAnswer::Reported(late_report())),
+                        answer,
+                        Some(reported(&coordination, late_report())),
                         "the late node reports what it discarded once it applied the drop"
                     );
                     trace.record(COORDINATOR, "every node's report is collected after repair");
+                    drop(questions);
                     done.send_replace(true);
                     transport.shutdown(super::teardown_ceiling()).await;
                     Ok::<(), io::Error>(())
@@ -313,7 +342,8 @@ fn drop_with_a_partitioned_node(run: ScenarioRun) -> Result<(), SimulationError>
                 let result = HostSupervisor::run(async move {
                     let transport = bind(PROMPT, credentials, seed + 1).await;
                     answer_liveness(&transport);
-                    serve_drop_report(&transport, || DropReportAnswer::Reported(prompt_report()));
+                    let (_applied, applied_rx) = watch::channel(true);
+                    serve_drop_reports(&transport, applied_rx, prompt_report);
                     transport.replace_live_nodes(&live());
                     ready.send_replace(true);
                     wait_for(&mut coordinator_ready).await;
@@ -344,13 +374,7 @@ fn drop_with_a_partitioned_node(run: ScenarioRun) -> Result<(), SimulationError>
                     let transport = bind(LATE, credentials, seed + 2).await;
                     answer_liveness(&transport);
                     let (applied, applied_rx) = watch::channel(false);
-                    serve_drop_report(&transport, move || {
-                        if *applied_rx.borrow() {
-                            DropReportAnswer::Reported(late_report())
-                        } else {
-                            DropReportAnswer::Pending
-                        }
-                    });
+                    serve_drop_reports(&transport, applied_rx, late_report);
                     transport.replace_live_nodes(&live());
                     ready.send_replace(true);
                     wait_for(&mut coordinator_ready).await;

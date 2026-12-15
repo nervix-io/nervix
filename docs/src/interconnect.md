@@ -415,12 +415,9 @@ observes its retained work and requests more flushes as the work moves. It strea
 pending counts for timeout diagnostics and eventually answers drained. Capture requires that
 coordination identity's freeze, published with the drained answer, and the held gate.
 
-The drain exchange uses one of the management connection's eight progress slots per peer for all
-concurrent holds, leaving the liveness subquota available to probes. Each question has its own
-coordination identity, and cancellation removes that question while the other questions continue.
-Each endpoint retains one record and at most one unsent progress update per question. The receiver
-observes only holds already registered under those identities. The progress updates use the existing
-stream flow control and replace older unsent counts for their question.
+The [drain exchange](#drain-exchange) carries these questions with every other drain the
+coordinator asks the participant about. The receiver observes only holds already registered under
+the questions' identities.
 
 The gate's `ENTITY_GATE_DEADLINE` bounds engagement and the drain. A participant that is slow while
 it lives costs time. Connection loss can move outstanding questions to the replacement connection
@@ -677,8 +674,9 @@ the revision, branch incarnation, tensor shapes and float bits. The interconnect
 bounded frame through the existing snapshot bulk quota; the inferencer codec validates its shape.
 The current fingerprint also covers materialized inspection page requests and their typed
 descriptors, so checkpoint identity and inspection operations advance as one wire contract. It also
-covers processor state pages whose sections name every one of their bounded bodies, the drop
-report request's revision bounds and its answers with the kinds of discarded work, the recorded
+covers processor state pages whose sections name every one of their bounded bodies, the drain
+exchange's questions with their progress and answers, among them the drop report's revision bounds
+and its answers with the kinds of discarded work, the recorded
 runtime publication of each transaction drop step, and the drop report and the stop report a
 command's replicated result carries, the stop report with one count of an entity for each kind a
 node's teardown cut, and the replicated command that calls off or forces through a waiting
@@ -707,8 +705,10 @@ carries for a unit whose ingestor writes `RATE LIMIT`. The fingerprint also incl
 retry policy's optional `GIVE UP AFTER`, the client emitter description a forwarded consumer
 receives with that limit, and the dataflow node status that says whether an emitter's retried
 failure is a misconfiguration and how long remains before it gives up its oldest retried unit,
-and the partition-transition holdings answer with each unit's held, claiming, waiting and claimed
-key counts. Peers must match it exactly.
+the partition-transition holdings answer with each unit's held, claiming, waiting and claimed
+key counts, and the [drain exchange](#drain-exchange)'s questions of every kind, an entity gate's
+drain, a paused domain's with the revision that paused it, each step of a backup cut's and a
+drop's report, with their readings and answers. Peers must match it exactly.
 
 Execution-unit identities use an eight-byte rank with four-byte archive alignment. Single and
 partition relay grants retain that bounded footprint when other entities declare external
@@ -1126,13 +1126,13 @@ state held for an entity, or one subscriber's interest in a relay. The caller th
 failed without retaining the request it sent, and it never has to parse a message to decide what to
 do. Only the failed class carries the answering node's own description, because a failure inside
 another node's subsystem is opaque to the caller and that text exists for the operator reading it.
-State snapshot exchange, dataflow node status, domain and entity drain status, entity gating, metric
-description, relay, hash map and ingestor description, hash map queries, and subscription-interest
-visibility all answer in these terms. A dataflow node status request names one execution unit of its
+State snapshot exchange, dataflow node status, the answers of the drain exchange, entity gating,
+metric description, relay, hash map and ingestor description, hash map queries, and
+subscription-interest visibility all answer in these terms. A dataflow node status request names one execution unit of its
 node, so an emitter with several [instances](emitters.md#emitter-instances) is asked about each
 instance at that instance's owner; a node scheduled as one unit is asked about its `Single` unit. A
-domain or entity drain status reports each publishing emitter with the unit that publishes, so
-instances of one emitter are reported apart. An emitter's dataflow node status carries its retried
+paused domain's or entity's drain progress reports each publishing emitter with the unit that
+publishes, so instances of one emitter are reported apart. An emitter's dataflow node status carries its retried
 failure with whether that failure is a misconfiguration, the destination's back-off hint it
 honours, and the milliseconds that remained before the owner gives up its oldest retried unit when
 the owner answered, so `DESCRIBE EMITTER` on any node shows the owner's `misconfigured:`,
@@ -1152,6 +1152,53 @@ lock. A request waiting for its target to leave registers for membership changes
 that set, so a change published between the read and the wait still ends the wait. Until discovery
 publishes its first set, every target counts as live so that bootstrap discovery can reach its
 peers.
+
+### Drain Exchange
+
+A coordinator that waits for nodes to reach a state asks each node once, and asks them all at
+once, over the drain exchange: an ordered duplex stream it keeps to each peer while it has a
+question outstanding there. The exchange carries four kinds of question, each with its own
+coordination identity. A question either settles, and the node answers it once it reaches the
+asked state, or stands, and the node announces each new reading until the coordinator withdraws
+it:
+
+- **Entity.** Settles once the node's part of an entity gate's hold drained, as
+  [The Hold Of A Planned Move](./control-plane.md#the-hold-of-a-planned-move) and the gates of
+  model changes use it.
+- **Paused domain.** Stands. The node announces its part of a paused domain: whether an ingestor
+  admits, a generator produces, an acknowledgement root is unresolved or an emitter holds a message.
+  The coordinator finishes once every node's newest reading shows none of them. The question names
+  the runtime revision whose application paused the domain on the coordinator, and the node
+  announces nothing until it applied that revision itself, so no reading comes from a state older
+  than the pause.
+- **Backup cut.** One step of a backup cut's drain: the quiet step stands, the confirming
+  force-flush generation and the last look settle.
+  [Backup And Restore Architecture](./backup-and-restore-architecture.md#the-quiesced-cut) owns the
+  steps.
+- **Drop report.** Settles once the node applied the runtime revision that dropped entities, with
+  what it discarded, as the DROP report described under [Remote Relay
+  Delivery](#remote-relay-delivery) collects it.
+
+The node holds each question registered with the owners of what it reads before it reads them, so
+the state changing between its read and its wait still wakes it, and it streams each new reading as
+progress. While it holds a paused domain's question or a cut's quiet step, it drives the force
+flushes that release the work it holds, including work another node's flush sends it after its
+own part drained; a standing question is how the coordinator keeps every node doing so until the
+last one drains. It takes a backup cut's or a drop report's question only from a coordinator it
+sees leading, and holds the question until it does. Answering never installs runtime state.
+
+The exchange uses one of the management connection's eight progress slots per peer for all of a
+coordinator's questions to that peer, leaving the liveness subquota to probes. Cancelling or
+withdrawing a question removes it while the others continue. Each endpoint retains one record and
+at most one unsent progress update per question, and a newer update replaces an older unsent one.
+Connection loss moves outstanding questions to the replacement connection with the same identities,
+so a node that restarted is asked the same question in its new run; a run still starting refuses
+the exchange until it registered its handler, and the coordinator opens it again as [a refused
+request is sent again](#sending-a-request-again). The coordinator's operation
+ceiling ends every question it asked. A question that ended without an answer is asked again, under
+a new identity, once its node can answer: once it is live again when it left, and once the run the
+question reached ended and the node is live after any other failure. Nothing is asked again on a
+timer.
 
 ## Liveness And Deadlines
 
@@ -1240,14 +1287,17 @@ The member leaving, for a request that requires a live target, the end of the ru
 addressed to, this node's transport stopping, the caller's stop or deadline, and a failure no later
 send avoids end them unanswered, and the caller receives the last failure with the `RetryEnd` that
 says which. A joining node's clock probe, a subscription's interest check and a domain clock's
-progress delivery are sent again this way.
+progress delivery are sent again this way, and `Transport::retry_duplex` opens a duplex stream again
+the same way, as the [drain exchange](#drain-exchange) does. A stream opening carries no typed
+failure, so a peer answers exactly the refusals a later send may avoid with 503 Service Unavailable,
+and its opener reads that status, never the refusal's text.
 
 | Failure on the way | Sent again | What clears it |
 | --- | --- | --- |
 | The connection under the request failed, closed or was reset (`RequestError::Transport` over a transient transport error) | Yes | A connection to the member that can carry the request, which the link announces; while the connection that failed stays, the retry back-off |
 | The peer sent a GOAWAY, so its connection refuses new requests until it closes | Yes | That connection closing and a new one, which the link announces; until it closes, the retry back-off |
 | A full pool on this node (`ConnectionCapacityExhausted`) or a full queue the peer reports | Yes | Room in the pool or the queue, which nothing announces to the sender: the retry back-off |
-| A peer that has not registered the request's handler yet, or that is stopping (`HandlerNotRegistered`, `MemoryBudgetClosed`, `ExecutionPoolClosed`) | Yes | The handler's registration, which nothing announces: the retry back-off; a stopping peer's connection then closes, which the link announces |
+| A peer that has not registered the request's handler yet, or that is stopping (`HandlerNotRegistered`, `MemoryBudgetClosed`, `ExecutionPoolClosed`, or a stream opening it refused with 503) | Yes | The handler's registration, which nothing announces: the retry back-off; a stopping peer's connection then closes, which the link announces |
 | No connection to the member | Not a failure | The request waits for a stream inside the transport until a connection exists |
 | The member left (`TargetLeft`) | No | Membership ends the retries of a request that requires a live target |
 | A newer run of the member, or a stale route (`PeerProcessChanged`) | No | The run's end, `Transport::peer_run_ended`, ends the retries of a request addressed to that run |
@@ -2285,8 +2335,8 @@ not it completed, the coordinator asks each owner whose inventory it read to rel
 coordination still has staged there with `backup_release_captured_sections`, a Management-class
 request that waits for the owner for as long as the owner lives. A stage that request does not
 reach, such as one an owner staged before another owner's capture failed, is released by the
-owner's sweep once
-the coordinator's run ends, as membership and the interconnect decide, or once the full
+owner's [archive retention](./backup-and-restore-architecture.md#archive-retention) as soon as the
+coordinator's run ends, as membership and the interconnect decide, or at the instant the full
 `COMMAND_RETRY_VALIDITY` has passed since staging, after which no retry of the command could fetch
 it. One owner's inventory of a
 domain's capture is one management reply, at most 68 KiB.
@@ -2376,11 +2426,12 @@ allows the fixture's 64 KiB fetch and install chunks to traverse a seeded link a
 maximum latency. The enclosing 320-second simulated horizon, 400,000-step cap and 90-second wall cap
 still fail a transfer that does not complete.
 
-The registered `backup-capture-wire` property checks complete drain, capture, inventory and fetch
-messages through the production payload codec under each request's declared class limit. It covers
-every drain action, all ten counters at zero, their full-width maximum and independent generated
-values, all fourteen inventory section kinds, ordered and empty inventories, arbitrary digests,
-bounded Unicode paths, and capture/drain/inventory success and refusal responses. The fetch response
+The registered `backup-capture-wire` property checks complete capture, inventory and fetch messages,
+and the cut's drain questions and answers as drain exchange frames, through the production payload
+codec under each declared class limit. It covers every step of the cut's drain, its readings and
+answers with all ten counters at zero, their full-width maximum and independent generated values,
+all fourteen inventory section kinds, ordered and empty inventories, arbitrary digests, bounded
+Unicode paths, and capture, drain and inventory success and refusal answers. The fetch response
 remains an opaque byte stream. `backup-capture-wire-malformed` separately
 checks typed refusal or complete stable re-encoding of damaged and arbitrary message bytes, and
 release of management and bulk reservations. `restore-installation-wire` covers every installation
@@ -2918,7 +2969,12 @@ of silence, while mixed intervals remain independent in both directions. Stream-
 the owner-answer and serving-writer capacities are node capabilities. One captured open deadline
 covers both transport setup and the first answer; silence expiry follows the peer's announced
 cadence independently of the local send timer. A lost stream detaches the owner's consumer, revokes
-its attempts and allows the retained batches to be reassigned. Output and ACK state stay volatile,
+its attempts and allows the retained batches to be reassigned. When the owner ends the consumer
+itself, at the first attempt the client leaves unanswered past `ACK TIMEOUT` or when the emitter
+endpoint ends, it sends `Ended` and ends the stream at once, whether or not a `Fetch` is
+outstanding. However the stream ends, the serving node drops the delivery its client has not read
+and answers the client's next read with the end, never with a delivery the owner took back. Output
+and ACK state stay volatile,
 so an owner loss can require upstream replay. [Client Session
 Protocol](./client-session-protocol.md#emitter-consumers) owns what clients observe.
 
@@ -2929,7 +2985,8 @@ damaged bytes fail with the typed decode failure or decode to a frame the codec 
 check each frame alone. Putting a delivery's chunks back together stays with the serving node's
 relay, and no property splits a delivery at arbitrary bytes; Shuttle checks hold that relay to
 asking for the next delivery only once its client took the last one, whether the client keeps
-reading, stops reading or the stream ends first. `client-emitter-deliveries` holds the Arrow IPC
+reading, stops reading or the stream ends first, and to withdrawing what waits for the client once
+the stream ends. `client-emitter-deliveries` holds the Arrow IPC
 stream those chunks carry, from the emitter that writes it to the client library that decodes it.
 
 ## Domain Clock Progress
@@ -3170,14 +3227,14 @@ for as long as its peer and the connection to it live:
 | Request | Direction | Result |
 | --- | --- | --- |
 | `application_progress` | Reporting incarnation to its observed leader and term | A typed receipt for its newest progress record |
-| `application_revision` | Barrier to a required incarnation | That answering incarnation's current progress record |
-| `application_completion_peers` | Barrier to the current leader | The leader's identity and term, required incarnations and received progress |
+| `application_revision` | A node's exchange with a node whose record its barriers follow | That node's progress record, once it differs from the record the request holds |
+| `application_completion_peers` | A follower's exchange with the leader of the term it observes | The leader's identity and term, required incarnations and received progress, once they differ from the view the request holds |
 | `domain_clock_attach` | Installed clock receiver to its authority | A typed attachment outcome for the addressed authority fence |
 
 The last operation establishes [clock delivery](#domain-clock-progress). The first three carry the
 observations the [command barrier](./command-completion.md#all-live-node-barriers) uses. The barrier
-keeps its command deadline, which bounds its whole wait: a slow live peer costs the barrier
-latency, and liveness ends a request to a peer that is gone.
+keeps its command deadline, which bounds its whole wait and is its only timer: a slow live peer
+costs the barrier latency, and liveness ends a request to a peer that is gone.
 
 Command completion reads the leader's effective availability view through the
 `application_completion_peers` management progress request. The response names the leader's
@@ -3205,28 +3262,51 @@ recorded, or the leadership it observes changes. The
 report carries the record and the leader and term it addressed. One report is in flight at a time
 and carries the newest record, so a burst of advances costs one report per round trip. The leader
 holds a report only when the connection's authenticated node is the node the report names and the
-leader leads the addressed term, and answers `Accepted`, `NotLeader` or `ForeignReporter`. It keeps
-the latest report of each incarnation, merges a late report without moving a phase back or taking
-an earlier failure, ends a held failure once a report prepared its revision, and keeps
-reports only from the incarnations its availability view holds live, besides the reporter. A
+leader leads the addressed term, and answers `Accepted`, `NotLeader` or `ForeignReporter`. A node
+learns of a leader only from that leader, which may lead a term before it observes that it does, so
+a node that observes no leader, or a term earlier than the addressed one, answers once it observes
+the addressed term or a later one, and `NotLeader` is final for the tenure the report addressed. The
+leader keeps the latest report of each incarnation, merges a late report without moving a phase
+back or taking an earlier failure, ends a held failure once a report prepared its revision, and
+keeps reports only from the incarnations its availability view holds live, besides the reporter. A
 barrier reads a report only for an incarnation its leader view names, so a late report from an
-earlier incarnation of that node completes nothing. A
-report the leader did not hold, or one that failed, is logged at debug level and not repeated,
-because a barrier queries a node whose report it lacks. A held report wakes the leader's barriers
-at once.
+earlier incarnation of that node completes nothing. A report stays owed until the leader of the
+tenure the node observes holds it. One that fails on the way is sent again when the link to the
+leader returns, as [Sending A Request Again](#sending-a-request-again) describes, and one the
+addressed node refused because it does not lead that tenure is owed to the next leader the node
+observes. A change of the observed leadership abandons the report in flight and owes the newest
+record to the new leader. A report refused as another node's is a defect, logged at warning level
+and not repeated. A held report wakes the leader's barriers at once.
 
-An `application_revision` progress query answers the answering incarnation's record, with every
-phase it has not reached absent. A completion barrier queries the required incarnations whose
-progress it has not received. It keeps observing reports and availability while its query batch is
-pending; a reply is unnecessary once received reports satisfy the barrier. A follower's barrier
-reads the reports the leader holds through its participant view and reads that view again every
-250 milliseconds while it waits, so it completes a revision whose other followers' query replies
-are held as long as their reports reach the leader. The batch is retained across state changes,
-rather than restarted on each report. Its owned runtime task keeps polling queries while the
-barrier reads the leader's participant view, so a probe granted an executor permit keeps
-progressing while that view request waits. Ending the barrier aborts its probe task. Queries and
-reports retain their transport deadlines, and the barrier retains its command deadline and
-leader-tenure and incarnation checks.
+Every node keeps open the exchanges its waiting barriers need, shared by all of them: one
+`application_completion_peers` exchange with the leader it observes, while it does not lead itself,
+and one `application_revision` exchange with each node whose record a barrier follows, addressed to
+the newest incarnation any barrier follows there. A barrier follows the record of every participant
+it still waits for, so a participant completes through whichever of its report to the leader and
+its own answer arrives first; the leader's own record travels in the leader's view, which answers
+each change of it, so no barrier follows it separately. Each request names what its node holds, the view or the record the
+last answer carried, and the answering node holds the request until its answer would differ. The
+leader registers for a report, an advance of its own record, a change of its availability view and
+a change of its leadership before it reads its view, and the asked node for an advance or a recorded
+failure before it reads its record, so a change between the read and the wait answers the request.
+A node answers a view request with nothing once it observes the addressed term, or a later one,
+without leading it, and holds one for a term it has not observed yet, as it holds such a report.
+One answer is in flight per exchange and carries the newest view or record, so a burst of reports
+costs one answer per round trip, and the exchange is sent again after every answer. A request that
+fails on the way is sent again when the link to its node returns. A record exchange ends once its
+node answers from another incarnation or leaves the cluster, and a view exchange follows each new
+leader the node observes. An exchange no barrier follows any more ends, which resets its stream, so
+the node that held it stops waiting on it. While nothing changes, a waiting barrier sends nothing,
+and an open exchange has no deadline of its own: it lives as long as its peer and the connection,
+as [Liveness And Deadlines](#liveness-and-deadlines) requires.
+
+An open exchange holds one of its connection's eight progress slots for as long as a barrier waits,
+and counts in `nervix_interconnect_held_requests_total` rather than among the progress requests
+whose round trip is latency.
+Whatever the number of its waiting barriers, a node holds at most one view exchange and one record
+exchange on each peer connection, and at most one report on the connection to the leader, so at
+least five progress slots of every connection stay with `domain_clock_attach`,
+`https_listener_installation`, relay status and entity drain exchanges.
 
 These progress shapes are part of the [wire contract](#wire-contract-and-payloads). A node of
 another wire contract is refused at join, so a cluster moves to them through a coordinated stop and
@@ -3235,7 +3315,8 @@ start with every node on the same version, never a rolling restart.
 The public progress-report qualification holds the two followers' revision replies after sampling
 and a peer's health reply. One client connects before those faults, then creates a user, creates a
 relay and reads cluster status in order within one twenty-second harness budget, through the
-reports the followers send the leader. The budget includes margin over the measured multi-stage
+reports the followers send the leader and the leader's view, which reaches the followers' barriers
+while the record exchanges stay held. The budget includes margin over the measured multi-stage
 completion under parallel bulk load; it is not a product deadline. The retained client status must
 name the new relay's owner before releasing any reply. A separate direct status request to node-1
 checks that node-3 is connected while the replies remain held, so a client redirect cannot
@@ -3245,7 +3326,18 @@ health-only qualification keeps its nine-second sequential probe.
 
 A second qualification holds both the followers' reports and their revision replies: a relay
 creation waits, and completes once either path is released, measured from the release rather than
-inferred from silence.
+inferred from silence. Released reports reach the leader's view and its held answer to the
+followers' view exchanges, and released replies answer the held record exchanges.
+
+Three qualifications cover the exchanges themselves. While a relay creation through a follower
+waits on a peer whose reports and replies are held, the follower completes at most two progress
+requests in three seconds, counted by `nervix_interconnect_requests_total` and
+`nervix_interconnect_held_requests_total`, and the creation
+completes once the peer's reports reach the leader. With the Raft heartbeat and
+`control-plane-runtime-state-retry-interval` both set to a minute on every node, the same creation
+is confirmed within three seconds of the release, so neither setting paces a barrier. When the link
+to the leader breaks under a follower's released report, the report is sent again once the link
+returns and the creation completes, measured from the second follower's release.
 
 ## Connection And Credential Lifecycle
 
@@ -3431,8 +3523,8 @@ waits for leases. Each blocked subquota names its outstanding leases, such as di
 management connection or append on a replication connection.
 
 Typed-request observations are labeled by the subquota a request uses: operation `liveness` counts
-application health together with the other requests of that subquota, including the drain-status
-polls of backups and domains, and operation `progress` counts replaceable domain-clock delivery
+application health together with the other requests of that subquota, and operation `progress`
+counts replaceable domain-clock delivery
 and HTTPS listener installation probes, so their request counts, outcomes and latency can
 be evaluated independently. Operation `branch_table` counts the reserved Commands page reads
 separately from shared placement requests. Only unary requests are counted there; a streamed

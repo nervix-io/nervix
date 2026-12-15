@@ -371,12 +371,6 @@ where
 
 capability_definition!(SessionNoticeCapacity, "session-notice-capacity", Count, 256);
 capability_definition!(
-    SessionLeadershipCheckInterval,
-    "session-leadership-check-interval",
-    Duration,
-    Duration::from_millis(250)
-);
-capability_definition!(
     SessionSnapshotInterval,
     "session-snapshot-interval",
     Duration,
@@ -443,9 +437,6 @@ pub struct SessionCapabilities {
     notice_capacity: Setting<SessionNoticeCapacity>,
     #[serde(with = "archive")]
     #[rkyv(with = archive::ValidatedSetting)]
-    leadership_check_interval: Setting<SessionLeadershipCheckInterval>,
-    #[serde(with = "archive")]
-    #[rkyv(with = archive::ValidatedSetting)]
     snapshot_interval: Setting<SessionSnapshotInterval>,
 }
 
@@ -455,7 +446,6 @@ pub struct SessionCapabilityValues {
     pub queue_memory_bytes: Option<NonZeroU64>,
     pub subscription_rows_per_frame: Option<NonZeroU64>,
     pub notice_capacity: Option<NonZeroU64>,
-    pub leadership_check_interval: Option<Duration>,
     pub snapshot_interval: Option<Duration>,
 }
 
@@ -470,7 +460,6 @@ impl SessionCapabilities {
                 &bounds.collection_entries,
             )?,
             notice_capacity: Setting::resolve(values.notice_capacity, &())?,
-            leadership_check_interval: Setting::resolve(values.leadership_check_interval, &())?,
             snapshot_interval: Setting::resolve(values.snapshot_interval, &())?,
             bounds,
         })
@@ -487,9 +476,6 @@ impl SessionCapabilities {
     }
     pub fn notice_capacity(&self) -> NonZeroU64 {
         *self.notice_capacity.value()
-    }
-    pub fn leadership_check_interval(&self) -> Duration {
-        *self.leadership_check_interval.value()
     }
     pub fn snapshot_interval(&self) -> Duration {
         *self.snapshot_interval.value()
@@ -517,7 +503,6 @@ impl SessionCapabilities {
             queue_memory_bytes: Some(self.queue_memory_bytes()),
             subscription_rows_per_frame: Some(self.subscription_rows_per_frame()),
             notice_capacity: Some(self.notice_capacity()),
-            leadership_check_interval: Some(self.leadership_check_interval()),
             snapshot_interval: Some(self.snapshot_interval()),
         }
     }
@@ -536,10 +521,6 @@ impl SessionCapabilities {
             (
                 SessionNoticeCapacity::NAME,
                 self.notice_capacity().to_string(),
-            ),
-            (
-                SessionLeadershipCheckInterval::NAME,
-                crate::timing_text(self.leadership_check_interval()),
             ),
             (
                 SessionSnapshotInterval::NAME,
@@ -567,7 +548,6 @@ impl<'de> Deserialize<'de> for SessionCapabilities {
             queue_memory_bytes: NonZeroU64,
             subscription_rows_per_frame: NonZeroU64,
             notice_capacity: NonZeroU64,
-            leadership_check_interval: Duration,
             snapshot_interval: Duration,
         }
         let fields = Fields::deserialize(deserializer)?;
@@ -576,7 +556,6 @@ impl<'de> Deserialize<'de> for SessionCapabilities {
             queue_memory_bytes: Some(fields.queue_memory_bytes),
             subscription_rows_per_frame: Some(fields.subscription_rows_per_frame),
             notice_capacity: Some(fields.notice_capacity),
-            leadership_check_interval: Some(fields.leadership_check_interval),
             snapshot_interval: Some(fields.snapshot_interval),
         })
         .map_err(|error| D::Error::custom(format_args!("{error:#}")))
@@ -596,9 +575,6 @@ where
                 self.subscription_rows_per_frame.deserialize(deserializer)?,
             ),
             notice_capacity: Some(self.notice_capacity.deserialize(deserializer)?),
-            leadership_check_interval: Some(
-                self.leadership_check_interval.deserialize(deserializer)?,
-            ),
             snapshot_interval: Some(self.snapshot_interval.deserialize(deserializer)?),
         })
         .map_err(|error| D::Error::new(error.into_error()))

@@ -34,7 +34,8 @@ Feature: A RabbitMQ emitter can choose what to do when a write loses its broker 
         TO events INHERIT ALL PARAMETRIZED BY by_branch SET branch = message.branch
         FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT cut_broker CONFIG { 'addr' = '{{rabbitmq_stallable_addr}}' };
-      CREATE RABBITMQ CLIENT direct_broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
+      CREATE RABBITMQ CLIENT direct_broker CONFIG { 'addr' = '{{rabbitmq_addr}}' }
+        INGESTOR { 'max_message_size' = 1048576 };
       CREATE RABBITMQ <entity> EMITTER rabbit_out FROM events WHERE input.branch = 'alpha' ATTACHED
         TO cut_broker <destination>
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT <action>

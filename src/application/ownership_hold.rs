@@ -61,6 +61,32 @@ impl SessionServiceImpl {
         ))
     }
 
+    /// Resolves once this node observes `coordinator` leading. A question only the leader may ask
+    /// waits here rather than being refused: this node's view of an election can lag the
+    /// coordinator's own, and a coordinator that no longer leads withdraws its question as its
+    /// operation ends. Refuses only once this node's observation of the leadership ends.
+    pub(in crate::application) async fn wait_for_leading_coordinator(
+        &self,
+        coordinator: &ClusterNodeName,
+        domain: &DomainName,
+    ) -> Result<(), RemoteOperationFailure> {
+        let mut topology = self.inner.consensus.subscribe_topology();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if let Some(tenure) = topology.leader_tenure()
+                && tenure.leader_id() == coordinator
+            {
+                return Ok(());
+            }
+            if !topology.changed().await {
+                return Err(RemoteOperationFailure::failed(
+                    RemoteOperationSubject::domain(domain),
+                    "this node stopped observing the cluster leadership",
+                ));
+            }
+        }
+    }
+
     /// Engages the hold another node asks this one to keep.
     pub(in crate::application) async fn engage_requested_entity_gate(
         &self,

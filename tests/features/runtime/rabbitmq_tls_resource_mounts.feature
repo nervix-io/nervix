@@ -44,7 +44,7 @@ Feature: RabbitMQ TLS resource mounts
           'tls_ca_file' = '{{dev_tls}}/ca.pem',
           'tls_cert_file' = '{{dev_tls}}/node.pem',
           'tls_key_file' = '{{dev_tls}}/node-key.pem'
-        };
+        } INGESTOR { 'max_message_size' = 1048576 };
         CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
         FROM rabbit_tls QUEUE 'notifications_{{test_id}}' INSTANCES 1 MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING notification_codec
@@ -98,7 +98,7 @@ Feature: RabbitMQ TLS resource mounts
       CREATE RABBITMQ CLIENT rabbit_tls MOUNT dev_tls VERSION 1 CONFIG {
         'addr' = '{{rabbitmq_tls_addr}}',
         'tls_ca_file' = '{{dev_tls}}/ca.pem'
-      };
+      } INGESTOR { 'max_message_size' = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_refused
       FROM rabbit_tls QUEUE 'refused_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
       ON QUIESCE SUSPEND DECODE USING notification_codec

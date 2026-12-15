@@ -228,6 +228,7 @@ mod correlator;
 mod deduplicator;
 mod deduplicator_archive;
 mod domain_clock;
+mod domain_drain;
 mod domain_execution;
 mod domain_rebuild;
 mod domain_stop;
@@ -272,7 +273,7 @@ mod held_rows_journal;
 mod inferencer;
 mod inferencer_admission;
 pub use inferencer::OnnxRuntimeTelemetry;
-pub(crate) use inferencer::{onnx_runtime_library_path, probe_onnx_runtime};
+pub(crate) use inferencer::{OnnxRuntimeProbeError, onnx_runtime_library_path, probe_onnx_runtime};
 mod inferencer_archive;
 #[cfg(any(test, feature = "benchmarks"))]
 #[doc(hidden)]
@@ -447,9 +448,12 @@ use branch_runtime::{
     publish_branch_lru_snapshot,
 };
 use capacity_attempt::AttemptProgress;
+#[cfg(test)]
+pub(crate) use client_emitter::ClientAttemptFailure;
 pub(crate) use client_emitter::{
-    ClientEmitterAnswer, ClientEmitterDelivery, ClientEmitterDescription, ClientEmitterEndpoint,
-    ClientEmitterPayload, ClientEmitterRefusal, ClientEmitterResponder, ClientEmitterResult,
+    ClientEmitterAnswer, ClientEmitterAttempts, ClientEmitterDelivery, ClientEmitterDescription,
+    ClientEmitterEndpoint, ClientEmitterPayload, ClientEmitterRefusal, ClientEmitterResponder,
+    ClientEmitterResult,
 };
 pub(crate) use client_ingestor::{
     ClientIngestorGauges, ClientProducerEvent, ClientProducerEvents, ClientProducerHandle,
@@ -588,6 +592,7 @@ use kafka_offset_state::{
     KafkaOffsetStateOriginator, KafkaOffsetStatePersistence, ReplicatedKafkaOffsetState,
     UnitOffsetOriginator,
 };
+pub(crate) use local_drain::LocalDomainDrainStatus;
 use local_drain::LocalIntake;
 use local_save::NodeSave;
 use lookup_hash_map::{
@@ -1088,8 +1093,8 @@ pub mod subscription_predicate_capability_compile_tests {
 /// `pub(in crate::runtime)` or narrower, so the layers above reach the runtime only through the
 /// names below.
 pub(crate) use entity_gate::{
-    DomainAlterGuard, EmitterPublishingDrainState, EmitterPublishingDrainStatus, EntityDrainStatus,
-    EntityGateLease, EntityGateOperationError, HeldEntityDrain, OwnershipHold,
+    DomainAlterGuard, DomainDrainStatus, EmitterPublishingDrainState, EmitterPublishingDrainStatus,
+    EntityDrainStatus, EntityGateLease, EntityGateOperationError, HeldEntityDrain, OwnershipHold,
 };
 pub(crate) use error::{ApplicationWait, RuntimeError};
 pub(crate) use events::RuntimeEvent;
@@ -1131,6 +1136,7 @@ pub(crate) use state_replication::StateSyncAck;
 pub(crate) use state_snapshot_transfer::{DescribeStateSnapshot, FetchStateSnapshot};
 pub(crate) use state_store::{
     PersistedRuntimeStateEntry, RuntimePersistenceError, RuntimeStatePlacement,
+    staging_signals::RestoreStagingWork,
 };
 pub(crate) use subscription_interests::{
     AdvertisedSubscriptionInterest, SubscriptionInterestIndex,

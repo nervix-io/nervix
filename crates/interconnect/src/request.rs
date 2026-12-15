@@ -58,7 +58,7 @@ use crate::{
         EncodedMessage, FrameReader, OutboundByteStreamRequest, PeerProcessFence, RawDuplexRequest,
         StreamLease,
     },
-    observation::{ConnectionDirection, RequestOutcome, TransportObservations},
+    observation::{ConnectionDirection, RequestAnswer, RequestOutcome, TransportObservations},
     settings::within,
 };
 
@@ -162,11 +162,14 @@ impl RemoteRequestFailure {
         Self::InvalidPayload(format!("{error:#}"))
     }
 
+    /// The status a refused stream opening answers with. A refusal a later send may avoid, and
+    /// only such a refusal, answers 503 Service Unavailable, because a stream opening carries no
+    /// typed failure: [`TransportError::refused_until_later`] reads it back.
     pub(crate) fn status(&self) -> http::StatusCode {
         match self {
-            Self::MemoryBudgetClosed { .. } | Self::ExecutionPoolClosed { .. } => {
-                http::StatusCode::SERVICE_UNAVAILABLE
-            }
+            Self::HandlerNotRegistered
+            | Self::MemoryBudgetClosed { .. }
+            | Self::ExecutionPoolClosed { .. } => http::StatusCode::SERVICE_UNAVAILABLE,
             Self::MemoryBudgetExceeded { .. } => http::StatusCode::PAYLOAD_TOO_LARGE,
             Self::PreconditionChanged => http::StatusCode::PRECONDITION_FAILED,
             _ => http::StatusCode::BAD_REQUEST,
@@ -412,6 +415,10 @@ pub trait InterconnectRequest: RkyvMessage {
     /// Asks the receiving connection to hold a capacity refusal open until it has a free slot.
     const CAPACITY_NOTICE: bool = false;
 
+    /// When the receiving node answers: at once, or once what it would answer changes. A request
+    /// whose answer may be held counts apart from the latency of the requests answered at once.
+    const ANSWER: RequestAnswer = RequestAnswer::Immediate;
+
     /// Coordination requests name their issuer so the transport can bind the identity to the
     /// authenticated connection before application code sees the request.
     fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
@@ -572,9 +579,17 @@ impl ApplicationProgress {
     }
 }
 
-/// Requests the current application progress from one authenticated node.
+/// Requests the application progress record of the incarnation one authenticated node runs, once
+/// that record differs from the one the asker holds.
+///
+/// The node answers at once when its record already differs from `held`, and otherwise holds the
+/// request until its record changes: a phase advances or a runtime failure is recorded. An asker
+/// follows an incarnation by asking again after every answer, naming the record it was answered.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ApplicationRevisionRequest;
+pub struct ApplicationRevisionRequest {
+    /// The record the asker holds for the incarnation the node runs, absent when it holds none.
+    pub held: Option<ApplicationProgress>,
+}
 
 impl InterconnectRequest for ApplicationRevisionRequest {
     type Response = ApplicationProgress;
@@ -582,6 +597,7 @@ impl InterconnectRequest for ApplicationRevisionRequest {
     const NAME: &'static str = "application_revision";
     const CLASS: PoolClass = PoolClass::Management;
     const SUBQUOTA: RequestSubquota = RequestSubquota::Progress;
+    const ANSWER: RequestAnswer = RequestAnswer::Held;
 }
 
 /// One process incarnation's application progress, reported to the Raft leader it observes.
@@ -625,10 +641,22 @@ pub struct ApplicationCompletionPeersResponse {
     pub progress: Vec<ApplicationProgress>,
 }
 
-/// Requests the current leader's effective application-health view. A follower must fence the
-/// response against its Raft leader and term before using it for a completion barrier.
+/// Requests the effective application-health view of the leader of `term`, once that view differs
+/// from the one the asking follower holds. A follower must fence the response against its Raft
+/// leader and term before using it for a completion barrier.
+///
+/// A node that leads `term` answers its view when that view differs from `held`, and otherwise
+/// holds the request until its participants or the progress it holds for them change. It answers
+/// nothing once it observes `term`, or a later term, without leading it. A node that has not
+/// observed `term` yet holds the request until it does, since a follower learns of a leader only
+/// from that leader, which may lead before it observes that it does.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ApplicationCompletionPeersRequest;
+pub struct ApplicationCompletionPeersRequest {
+    /// The Raft term in which the asking follower observes this node leading.
+    pub term: u64,
+    /// The view the asking follower holds from this leader, absent when it holds none.
+    pub held: Option<ApplicationCompletionPeersResponse>,
+}
 
 impl InterconnectRequest for ApplicationCompletionPeersRequest {
     type Response = Option<ApplicationCompletionPeersResponse>;
@@ -636,6 +664,7 @@ impl InterconnectRequest for ApplicationCompletionPeersRequest {
     const NAME: &'static str = "application_completion_peers";
     const CLASS: PoolClass = PoolClass::Management;
     const SUBQUOTA: RequestSubquota = RequestSubquota::Progress;
+    const ANSWER: RequestAnswer = RequestAnswer::Held;
 }
 
 /// Where one process incarnation's HTTPS listener stands against a requested runtime revision.
@@ -1126,10 +1155,11 @@ impl RequestState {
         &self,
         subquota: RequestSubquota,
         outcome: RequestOutcome,
+        answer: RequestAnswer,
         elapsed: Duration,
     ) {
         self.observations
-            .request_completed(subquota, outcome, elapsed);
+            .request_completed(subquota, outcome, answer, elapsed);
     }
 
     /// Requests admitted and not yet resolved, by direction and reserved subquota.
@@ -2299,9 +2329,12 @@ impl Transport {
             Ok(_) => RequestOutcome::Answered,
             Err(_) => RequestOutcome::Failed,
         };
-        self.inner
-            .requests()
-            .record_request(M::SUBQUOTA, outcome, submitted_at.elapsed());
+        self.inner.requests().record_request(
+            M::SUBQUOTA,
+            outcome,
+            M::ANSWER,
+            submitted_at.elapsed(),
+        );
         result
     }
 }

@@ -2,11 +2,12 @@
 //! change's coordinator collects it and the statement's answer reports it.
 //!
 //! Layer: control plane.
-//! - **Owns.** Answering the coordinator's drop report request only while it leads, collecting
-//!   every live node's report of a change's runtime revision into the change's drop report, and the
-//!   answer's text for each dropped entity of that report.
-//! - **Depends on.** The drop report vocabulary and its wire contract, consensus leadership, cluster
-//!   liveness and the runtime's drop ledger.
+//! - **Owns.** Answering the coordinator's drop report question once this node observes it
+//!   leading and applied the drop, collecting every live node's report of a change's runtime
+//!   revision into the change's drop report, and the answer's text for each dropped entity of that
+//!   report.
+//! - **Depends on.** The drop report vocabulary and its wire contract, the drain exchange that
+//!   carries the question, consensus leadership, cluster liveness and the runtime's drop ledger.
 //! - **Must not know.** How a node destroys an entity or what each kind holds.
 
 #![cfg_attr(
@@ -20,25 +21,27 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use error_stack::Report;
+use futures_util::{StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use meticulous::OptionExt as _;
 use nervix_interconnect::{
-    HandlerRegistrationError, RelayMessageSpan, RemoteOperationFailure, RemoteOperationSubject,
-    Transport,
+    RelayMessageSpan, RemoteOperationFailure,
     entity_drop::{DropReportAnswer, DropReportRequest},
 };
 use nervix_models::{
     ClusterNodeName, DiscardedWork, DiscardedWorkKind, DomainName, DropReport, ModelKind,
     ModelName, NodeRef,
 };
-use nervix_primitives::time::{Instant, sleep};
+use nervix_primitives::time::{Instant, sleep_until};
 
-use crate::application::session_service::SessionServiceImpl;
+use crate::application::{
+    entity_gate::{AskAgain, DrainAskError, UnansweredDrain},
+    session_service::SessionServiceImpl,
+};
 
-fn not_from_the_leader(domain: &DomainName) -> RemoteOperationFailure {
-    RemoteOperationFailure::failed(
-        RemoteOperationSubject::domain(domain),
-        "the drop report was asked by a node that is not the current leader".to_string(),
-    )
+/// A node's answer to the drop report question.
+struct NodeDropAnswer<'a> {
+    node: &'a ClusterNodeName,
+    answer: Result<DropReportAnswer, UnansweredDrain>,
 }
 
 /// The answer's clause for `entity`, which `report`'s change dropped.
@@ -69,40 +72,30 @@ pub(in crate::application) fn dropped_entity_text(report: &DropReport, entity: &
 }
 
 impl SessionServiceImpl {
-    pub(in crate::application) fn register_entity_drop_handlers(
+    /// Answers what this node discarded for `domain` from `revision` through the optional end,
+    /// once this node observes `coordinator` leading and applied `revision`: the question waits for
+    /// both rather than being refused or answered from an older state.
+    pub(in crate::application) async fn answer_drop_report(
         &self,
-        interconnect: &Transport,
-    ) -> Result<(), Report<HandlerRegistrationError>> {
-        let service = self.clone();
-        interconnect.register_handler::<DropReportRequest, _, _>(move |context, request| {
-            let service = service.clone();
-            let peer = context.peer_node_id().clone();
-            async move { service.handle_drop_report_request(&peer, request).await }
-        })?;
-        Ok(())
-    }
-
-    /// Answers what this node discarded for the requested domain and revisions, only to the
-    /// current leader.
-    pub(super) async fn handle_drop_report_request(
-        &self,
-        peer: &ClusterNodeName,
-        request: DropReportRequest,
+        coordinator: &ClusterNodeName,
+        domain: &DomainName,
+        revision: u64,
+        through_revision: Option<u64>,
     ) -> Result<DropReportAnswer, RemoteOperationFailure> {
-        if self.inner.consensus.current_leader().await.as_ref() != Some(peer) {
-            return Err(not_from_the_leader(&request.domain));
-        }
-        Ok(self.inner.runtime.drop_report(
-            &request.domain,
-            request.revision,
-            request.through_revision,
-        ))
+        self.wait_for_leading_coordinator(coordinator, domain)
+            .await?;
+        Ok(self
+            .inner
+            .runtime
+            .drop_report_once_applied(domain, revision, through_revision)
+            .await)
     }
 
     /// Collects what every live node discarded for the entities `dropped` of `domain` when it
-    /// applied the runtime `revision` that dropped them. A node that has not applied it yet is
-    /// asked again until the domain drain timeout passes; one that does not report by then, has
-    /// left or restarted since is named as not reporting.
+    /// applied the runtime `revision` that dropped them. Every node is asked once, all at once,
+    /// and answers once it applied the revision. A node that left, one whose run applied the
+    /// revision no more, and one that has not answered when the domain drain timeout passes are
+    /// named as not reporting.
     pub(in crate::application) async fn collect_drop_report(
         &self,
         domain: &DomainName,
@@ -111,82 +104,74 @@ impl SessionServiceImpl {
         dropped: &[NodeRef],
     ) -> DropReport {
         let mut report = DropReport::of(dropped.iter().cloned());
-        let Ok(coordination) = self.inner.interconnect.next_coordination_identity() else {
-            report.unreported.extend(self.cut_live_nodes().await);
-            return report;
-        };
+        let nodes = self.cut_live_nodes().await;
         let deadline = Instant::now() + self.cluster_parameters().domain_drain_timeout();
-        let mut waiting = self.cut_live_nodes().await;
+        let mut waiting = nodes.iter().collect::<BTreeSet<_>>();
         let mut relay_messages: BTreeMap<ModelName, Vec<RelayMessageSpan>> = BTreeMap::new();
+        let mut questions = nodes
+            .iter()
+            .map(|node| {
+                self.ask_drop_report(node, domain, revision, through_revision, AskAgain::Now)
+            })
+            .collect::<FuturesUnordered<_>>();
+        // The collection's deadline is the operation's ceiling, so it bounds every question too:
+        // a node that is live but has not answered by then is named as not reporting, as one that
+        // answers too late is.
+        let ceiling = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the collection of a drop's reports by the domain drain timeout",
+            sleep_until(deadline)
+        );
+        tokio::pin!(ceiling);
         loop {
             nervix_primitives::task::consume_budget().await;
-            let live = self.cut_live_nodes().await;
-            let mut still_waiting = BTreeSet::new();
-            for node in waiting {
-                nervix_primitives::task::consume_budget().await;
-                if !live.contains(&node) {
-                    report.unreported.insert(node);
-                    continue;
-                }
-                let request = DropReportRequest {
-                    coordination: coordination.clone(),
-                    domain: domain.clone(),
-                    revision,
-                    through_revision,
-                };
-                let answer = if &node == self.inner.consensus.local_node_id() {
-                    self.handle_drop_report_request(&node, request).await
-                } else {
-                    // The collection's deadline is the operation's ceiling, so it bounds each
-                    // request too: a node that is live but does not answer by then is named as
-                    // not reporting, as one that answers too late is.
-                    let answered = self
-                        .inner
-                        .interconnect
-                        .request_by(
-                            &node,
-                            request,
-                            nervix_interconnect::ExchangeDeadline::OperationCeiling(deadline),
-                        )
-                        .await;
-                    match answered {
-                        Ok(answer) => answer,
-                        Err(_) => {
-                            still_waiting.insert(node);
-                            continue;
-                        }
+            let answered = nervix_primitives::select! {
+                biased;
+                () = &mut ceiling => break,
+                answered = questions.next() => answered,
+            };
+            let Some(NodeDropAnswer { node, answer }) = answered else {
+                break;
+            };
+            match answer {
+                Ok(DropReportAnswer::Reported(discarded)) if discarded.is_well_formed() => {
+                    waiting.remove(node);
+                    for work in discarded.counts {
+                        report.add(work);
                     }
-                };
-                match answer {
-                    Ok(DropReportAnswer::Reported(discarded)) if discarded.is_well_formed() => {
-                        for work in discarded.counts {
-                            report.add(work);
-                        }
-                        for relay in discarded.relay_messages {
-                            relay_messages
-                                .entry(relay.relay)
-                                .or_default()
-                                .extend(relay.spans);
-                        }
-                    }
-                    Ok(DropReportAnswer::Unknown | DropReportAnswer::Reported(_)) => {
-                        report.unreported.insert(node);
-                    }
-                    Ok(DropReportAnswer::Pending) | Err(_) => {
-                        still_waiting.insert(node);
+                    for relay in discarded.relay_messages {
+                        relay_messages
+                            .entry(relay.relay)
+                            .or_default()
+                            .extend(relay.spans);
                     }
                 }
+                Ok(DropReportAnswer::Unknown | DropReportAnswer::Reported(_)) => {
+                    waiting.remove(node);
+                    report.unreported.insert(node.clone());
+                }
+                // What a node that left discarded left with it.
+                Err(ended) if ended.ask_again == AskAgain::OnceLive => {
+                    waiting.remove(node);
+                    report.unreported.insert(node.clone());
+                }
+                Err(ended) => {
+                    tracing::debug!(
+                        domain = domain.as_str(), %node,
+                        error = %format_args!("{:#}", ended.report),
+                        "a drop report question ended without an answer"
+                    );
+                    questions.push(self.ask_drop_report(
+                        node,
+                        domain,
+                        revision,
+                        through_revision,
+                        ended.ask_again,
+                    ));
+                }
             }
-            if still_waiting.is_empty() {
-                break;
-            }
-            if Instant::now() >= deadline {
-                report.unreported.extend(still_waiting);
-                break;
-            }
-            waiting = still_waiting;
-            nervix_primitives::expect_lint!(nervix::undeclared_timer, "The leader asks every node what it discarded until none answers Pending. https://app.clickup.com/t/86bd9gnh3", sleep(self.cluster_parameters().domain_drain_poll_interval())).await;
         }
+        report.unreported.extend(waiting.into_iter().cloned());
         for (relay, mut spans) in relay_messages {
             RelayMessageSpan::coalesce(&mut spans);
             for span in spans {
@@ -201,6 +186,45 @@ impl SessionServiceImpl {
             }
         }
         report
+    }
+
+    /// Asks `node`, once `ask_again` allows, what it discarded for the drop.
+    fn ask_drop_report<'a>(
+        &'a self,
+        node: &'a ClusterNodeName,
+        domain: &'a DomainName,
+        revision: u64,
+        through_revision: Option<u64>,
+        ask_again: AskAgain,
+    ) -> BoxFuture<'a, NodeDropAnswer<'a>> {
+        Box::pin(async move {
+            ask_again.wait(&self.inner.interconnect, node).await;
+            let answer = if node == self.inner.consensus.local_node_id() {
+                self.answer_drop_report(node, domain, revision, through_revision)
+                    .await
+                    .map_err(|failure| UnansweredDrain {
+                        report: Report::new(DrainAskError::Refused {
+                            node: node.clone(),
+                            failure,
+                        }),
+                        ask_again: AskAgain::AfterRunEnds(None),
+                    })
+            } else {
+                self.ask_peer_drain(
+                    node,
+                    |coordination| DropReportRequest {
+                        coordination,
+                        domain: domain.clone(),
+                        revision,
+                        through_revision,
+                    },
+                    |_| {},
+                )
+                .await
+                .answer
+            };
+            NodeDropAnswer { node, answer }
+        })
     }
 }
 

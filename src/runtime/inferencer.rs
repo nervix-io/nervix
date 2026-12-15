@@ -23,7 +23,7 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_crypto::provider::{ModuleMode, module_mode};
-use nervix_execution::{Cancellation, Executor, MemoryClass};
+use nervix_execution::{Cancellation, Cancelled, Executor, MemoryClass};
 use nervix_models::{
     CudaProviderRegistration, Detected, ExecutionProviders, InferencerTensorDimension,
     InferencerTensorSchema, OnnxRuntime, OnnxRuntimeDetection, PropertyText, UndetectedReason,
@@ -299,12 +299,13 @@ pub(crate) async fn probe_onnx_runtime(
         .reserve_admission(MemoryClass::Bulk)
         .await
         .change_context(OnnxRuntimeProbeError::Execution)?;
-    executor
+    let probed = executor
         .run_blocking(reservation, |_charge, cancellation| {
             OnnxRuntimeProbe::run(cancellation)
         })
         .await
-        .change_context(OnnxRuntimeProbeError::Execution)
+        .change_context(OnnxRuntimeProbeError::Execution)?;
+    probed.change_context(OnnxRuntimeProbeError::Cancelled)
 }
 
 /// Why the startup probe of the ONNX Runtime answered nothing.
@@ -312,31 +313,36 @@ pub(crate) async fn probe_onnx_runtime(
 pub(crate) enum OnnxRuntimeProbeError {
     #[error("the node's bounded execution did not run the ONNX Runtime probe")]
     Execution,
+    #[error("the caller of the ONNX Runtime probe stopped waiting before its CUDA step")]
+    Cancelled,
 }
 
 /// The steps of the startup probe, each reading the library this process loaded.
 struct OnnxRuntimeProbe;
 
 impl OnnxRuntimeProbe {
-    fn run(cancellation: &Cancellation) -> OnnxRuntimeDetection {
+    /// What the library reports, or the cancellation of a caller that stopped waiting, which only a
+    /// start given up makes: the CUDA step, which can load the provider library and the CUDA
+    /// runtime, is not begun then.
+    fn run(cancellation: &Cancellation) -> Result<OnnxRuntimeDetection, Cancelled> {
         let environment = match onnx_environment() {
             Ok(environment) => environment,
             Err(refusal) => {
                 Self::report_unavailable(&refusal);
-                return OnnxRuntimeDetection::Undetected(UndetectedReason::LibraryUnavailable);
+                return Ok(OnnxRuntimeDetection::Undetected(
+                    UndetectedReason::LibraryUnavailable,
+                ));
             }
         };
         let version = Self::version();
         let providers = Self::providers();
-        if cancellation.check().is_err() {
-            return OnnxRuntimeDetection::Undetected(UndetectedReason::DeadlineExpired);
-        }
+        cancellation.check()?;
         let cuda = Self::cuda(environment);
-        OnnxRuntimeDetection::Loaded(OnnxRuntime {
+        Ok(OnnxRuntimeDetection::Loaded(OnnxRuntime {
             version,
             providers,
             cuda,
-        })
+        }))
     }
 
     fn report_unavailable(refusal: &Report<OnnxEnvironmentError>) {

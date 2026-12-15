@@ -170,6 +170,89 @@ Feature: Altering schemas on a running domain
       | 1            |
       | 3            |
 
+  # The drain poll interval is far longer than the bound, so only a node that answers as soon as its
+  # work in flight is gone lets the alteration continue within it. The bound stays when the poll
+  # interval is gone.
+  @alter_running_domain @alter_drain_answer
+  Scenario Outline: ALTER continues as soon as its paused domain drains, not at the next drain poll
+    Given schema change drain timeout is configured as "3m"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And ZeroMQ emission endpoint "{{zeromq_emit_addr}}" is observed
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER CLUSTER SET DOMAIN_DRAIN_POLL_INTERVAL = 1m;
+      CREATE SCHEMA drain_event ( seq I64 );
+      CREATE WIRE JSON SCHEMA drain_event_wire MODE STRICT ( seq integer );
+      CREATE WIRE JSON CODEC drain_event_codec
+        FROM WIRE SCHEMA drain_event_wire
+        TO SCHEMA drain_event;
+      CREATE RELAY drain_events SCHEMA drain_event UNPARAMETRIZED;
+
+      CREATE ZEROMQ CLIENT drain_sink
+        CONFIG {
+          'addr' = '{{zeromq_emit_addr}}',
+          'bind' = 'false',
+          'max_message_size' = '16777216'
+        };
+      CREATE VHOST drain_edge http-{{test_id}}-alter-drain.example.com;
+      CREATE HTTP ENDPOINT drain_ingress
+        ON drain_edge PATH '/alter-drain';
+      CREATE HTTP ENDPOINT INGESTOR drain_ingestor
+        FROM drain_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING drain_event_codec
+        TO drain_events
+        INHERIT ALL
+        UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE ZEROMQ PUSH EMITTER drain_out
+        FROM drain_events
+        TO drain_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING drain_event_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE;
+      START;
+      """
+    And emitter "drain_out" enters stall mode
+    And http payload is posted to node "node-1" with host "http-{{test_id}}-alter-drain.example.com" path "/alter-drain"
+      """
+      {"seq":1}
+      """
+    Given client "operator" is connected to the leader node
+    And the next domain drain waiting for work in domain "{{domain}}" is observed
+    When client "operator" begins executing these Plexus commands in the background
+      """
+      BEGIN;
+      ALTER WIRE JSON SCHEMA drain_event_wire
+        ADD FIELD note string OPTIONAL;
+      ALTER SCHEMA drain_event
+        ADD FIELD note STRING OPTIONAL;
+      COMMIT;
+      """
+    Then the domain drain waiting for work in domain "{{domain}}" is observed
+    When emitter "drain_out" leaves stall mode
+    Then within "10s" the background Plexus execution succeeds after the release
+    And the observed broker receives a payload
+      """
+      "seq":1
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE SCHEMA drain_event;
+      """
+    Then the last command output contains
+      """
+      note
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @alter_state_invalidation
   Scenario Outline: ALTER clears affected materialized branches and preserves independent branches
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"

@@ -31,8 +31,8 @@ use thiserror::Error;
 use tracing::debug;
 
 use crate::{
-    InterconnectRequest, PoolClass, RemoteRequestFailure, RequestError, Transport, TransportError,
-    TransportOptions, connection::MemberLink,
+    InterconnectDuplexRequest, InterconnectRequest, PoolClass, RemoteRequestFailure, RequestError,
+    Transport, TransportError, TransportOptions, connection::MemberLink,
 };
 
 /// The pause before each retry towards another node: the first delay, doubling after each pause
@@ -110,7 +110,8 @@ impl RetryEnd {
     /// can avoid it, so the request is sent again, and otherwise why its retries end.
     ///
     /// A later send can avoid a failed or closed connection, a full pool or queue, and a refusal
-    /// by a peer that has not registered the request's handler yet or is stopping. Every other
+    /// by a peer that has not registered the request's handler yet or is stopping, whether it
+    /// refused a request or a stream opening. Every other
     /// failure ends the retries: this node stopping, the member leaving or its run ending, the
     /// caller's deadline, and a failure every later send meets the same way, such as a request or
     /// an answer that cannot be encoded or decoded.
@@ -135,10 +136,13 @@ impl RetryEnd {
             RequestError::TargetLeft { .. } => Some(Self::MemberLeft),
             RequestError::ShuttingDown { .. } => Some(Self::TransportStopped),
             RequestError::DeadlinePassed { .. } => Some(Self::DeadlinePassed),
+            RequestError::Stream { .. } => match error.downcast_ref::<TransportError>() {
+                Some(transport) if transport.refused_until_later() => None,
+                Some(_) | None => Some(Self::Unavoidable),
+            },
             RequestError::Encode { .. }
             | RequestError::Decode { .. }
             | RequestError::ResponseMismatch { .. }
-            | RequestError::Stream { .. }
             | RequestError::StreamPreconditionChanged { .. }
             | RequestError::StreamLengthMismatch { .. }
             | RequestError::StreamChunkBound { .. } => Some(Self::Unavoidable),
@@ -260,6 +264,24 @@ impl Transport {
 
     /// The retries of a request of kind `M` to `node`, sent until `node` answers it.
     pub fn retry<'a, M: InterconnectRequest>(&'a self, node: &'a ClusterNodeName) -> PeerRetry<'a> {
+        PeerRetry {
+            transport: self,
+            node,
+            request: M::NAME,
+            class: M::CLASS,
+            requires_live_target: M::REQUIRES_LIVE_TARGET,
+            run: None,
+            caller_stop: None,
+        }
+    }
+
+    /// The retries of opening a duplex stream of kind `M` to `node`, opened until `node` takes
+    /// it: an opening the peer refused because it has not registered the stream's handler yet,
+    /// as a peer that is starting has not, is opened again as a failed request is sent again.
+    pub fn retry_duplex<'a, M: InterconnectDuplexRequest>(
+        &'a self,
+        node: &'a ClusterNodeName,
+    ) -> PeerRetry<'a> {
         PeerRetry {
             transport: self,
             node,

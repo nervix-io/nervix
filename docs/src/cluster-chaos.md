@@ -1293,7 +1293,7 @@ The faults:
     applying, and its staging retained, until the retry validity of its execution reference ends.
     The next leader then ends it as failed.
   - Before then, the run SIGKILLs the follower that did not become leader. It starts that follower
-    again only once the new leader has reclaimed its own staging through a completed sweep. The
+    again only once the new leader reads no staging in two consecutive samples. The
     restarted follower therefore learns of the failure as it catches up, and reclaims its staging
     after its restart.
 - **`leader-partition`** stops the source domain and waits for its output to settle, cordons the
@@ -1339,8 +1339,10 @@ The run then judges what the fault left:
   publication generation and no count of refused requests, so the traffic is the only public
   evidence of that refusal.
 - **Staging returns to zero.** On every node, two consecutive samples taken after the restores ended
-  must report zero staging bytes and keys, with the count of completed sweeps rising between them.
-  A restart restarts that count, so a pair across a restart does not qualify.
+  must report zero staging bytes and keys. A node sweeps when restore state changes, so staging a
+  restore retained reads above zero until the sweep that follows the restore's end. A restart
+  restarts the count of completed sweeps, so a pair whose count fell, across a restart, does not
+  qualify.
 - **The source domain is unaffected.** After a crash, the cluster must settle and the ingestor and emitter
   must move past the boundaries recorded at the fault. Every fault ends with the exact ledger.
 - **Deduplicator and window outputs.** After `leader-partition`, which crashes no node, the
@@ -1395,8 +1397,8 @@ quiesced backup, the archive holds three such saves. The run then:
    A node that does not answer within the interval is recorded as unavailable for that sample.
 2. Waits for two answered samples of every node, then starts three restores at once through the
    three nodes in turn, as the stopped domains `chaos_volume_1` to `chaos_volume_3`.
-3. Requires every restore to complete, records each command's time, and waits until staging returns
-   to zero on every node through completed sweeps, as in [Restore Faults](#restore-faults).
+3. Requires every restore to complete, records each command's time, and waits until staging reads
+   zero on every node, as in [Restore Faults](#restore-faults).
 4. Takes two more samples of every node, stops the sampler and compares every restored domain with
    the archive.
 

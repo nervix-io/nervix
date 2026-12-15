@@ -12,7 +12,8 @@ Feature: RabbitMQ queue declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT broker CONFIG {'addr' = 'amqp://127.0.0.1:1'};
+      CREATE RABBITMQ CLIENT broker CONFIG {'addr' = 'amqp://127.0.0.1:1'}
+        INGESTOR { 'max_message_size' = 1048576 };
       """
     When these Plexus statements are executed on the leader node
       """

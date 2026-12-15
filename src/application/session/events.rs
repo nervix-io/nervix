@@ -5,10 +5,10 @@
 //! - **Owns.** The unsolicited events of one session and when they are sent: server notices and
 //!   runtime errors, leadership as the serving node observes it, the domain list, and the cluster
 //!   summary and live snapshot of the domain the session selected. It also ends a console session
-//!   whose node does not lead.
-//! - **Depends on.** Consensus observation, the registry, resource catalog and runtime statistics
-//!   a snapshot reads, the control semaphore a large snapshot is serialized behind, and the client
-//!   wire contract.
+//!   whose node does not lead, and keeps one its node serves open while no leader is known.
+//! - **Depends on.** The node's leadership publication, consensus observation, the registry,
+//!   resource catalog and runtime statistics a snapshot reads, the control semaphore a large
+//!   snapshot is serialized behind, and the client wire contract.
 //! - **Must not know.** How a transport carries frames, or anything about requests.
 //!
 //! Every session receives leadership first, then the domain list, then both again whenever they
@@ -40,7 +40,7 @@ use nervix_primitives::{
 };
 use tracing::{debug, warn};
 
-use super::{SessionShared, SessionTransport, outcome::node_endpoints};
+use super::{SessionShared, SessionTransport};
 use crate::{
     application::{observation::dataflow_metric_target, session_service::SessionServiceImpl},
     runtime::RuntimeEvent,
@@ -53,14 +53,8 @@ pub(super) async fn run_session_events(shared: Arc<SessionShared>) {
     let mut runtime_events = service.inner.runtime.subscribe_events();
     let mut domains = service.inner.consensus.subscribe_domains();
     let mut selection = shared.selection.subscribe();
-    let mut leadership_check = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Every session polls the Raft leader and its gossip endpoints four times a second. https://app.clickup.com/t/86bd9guuy", interval(
-        service
-            .inner
-            .operational
-            .session
-            .leadership_check_interval(),
-    ));
-    leadership_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut leadership = service.inner.leadership.follow();
+    let mut told = ToldLeadership::new(shared.transport);
     let mut snapshots = nervix_primitives::declare_timer!(
         measurement,
         "Periodic statistics snapshot of the selected domain; also the console feed's liveness",
@@ -68,14 +62,21 @@ pub(super) async fn run_session_events(shared: Arc<SessionShared>) {
     );
     snapshots.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
-    let mut leadership = service.observed_leadership().await;
-    if !shared.announce_leadership(&leadership).await {
+    // The node publishes its leadership once its owner has read both inputs, normally before the
+    // first session opens; a session that opens earlier waits here for that first value.
+    let first = nervix_primitives::select! {
+        biased;
+        _ = shared.ended() => return,
+        first = leadership.next() => first,
+    };
+    let first =
+        first.assured("the session's service holds the leadership publication while it runs");
+    if !shared.announce_leadership(&mut told, first).await {
         return;
     }
     if !shared.send_domains().await {
         return;
     }
-    leadership_check.reset();
 
     loop {
         nervix_primitives::task::consume_budget().await;
@@ -114,13 +115,10 @@ pub(super) async fn run_session_events(shared: Arc<SessionShared>) {
                 }
                 Err(RecvError::Closed) => return,
             },
-            _ = leadership_check.tick() => {
-                let current = service.observed_leadership().await;
-                if current == leadership {
-                    continue;
-                }
-                leadership = current;
-                if !shared.announce_leadership(&leadership).await {
+            observed = leadership.next() => {
+                let observed = observed
+                    .assured("the session's service holds the leadership publication while it runs");
+                if !shared.announce_leadership(&mut told, observed).await {
                     return;
                 }
             }
@@ -172,31 +170,24 @@ impl SessionShared {
         }
     }
 
-    /// Tells the session which node leads. A console session is served only by the leader, so a
-    /// console session on any other node is ended with a redirect instead. `false` means the
-    /// session ended.
-    async fn announce_leadership(&self, leadership: &Leadership) -> bool {
-        if let SessionTransport::Console = self.transport {
-            let redirect = match leadership {
-                Leadership::ServingNode(_) => None,
-                Leadership::Remote(leader) => Some(WireLeaderRedirect {
-                    leader: Some(leader.clone()),
-                }),
-                Leadership::Unknown => Some(WireLeaderRedirect { leader: None }),
-            };
-            if let Some(redirect) = redirect {
-                self.end(SessionEndReason::LeaderRedirect(redirect));
-                return false;
+    /// Takes the step the leadership this node observed now takes for the session: tells it, tells
+    /// it nothing, or ends a console session with a redirect. `false` means the session ended.
+    async fn announce_leadership(&self, told: &mut ToldLeadership, observed: Leadership) -> bool {
+        match told.step(observed) {
+            LeadershipStep::Tell(leadership) => {
+                let observed = LeadershipObserved { leadership };
+                match observed.encode(self.limits()) {
+                    Ok(frame) => self.send_event(frame).await,
+                    Err(error) => {
+                        warn!(error = %format_args!("{error:#}"), "a leadership observation does not fit a session frame");
+                        true
+                    }
+                }
             }
-        }
-        let observed = LeadershipObserved {
-            leadership: leadership.clone(),
-        };
-        match observed.encode(self.limits()) {
-            Ok(frame) => self.send_event(frame).await,
-            Err(error) => {
-                warn!(error = %format_args!("{error:#}"), "a leadership observation does not fit a session frame");
-                true
+            LeadershipStep::Nothing => true,
+            LeadershipStep::Redirect(redirect) => {
+                self.end(SessionEndReason::LeaderRedirect(redirect));
+                false
             }
         }
     }
@@ -251,6 +242,64 @@ impl SessionShared {
     }
 }
 
+/// The leadership a session was told last, which decides the step each leadership its node
+/// observes takes for it.
+struct ToldLeadership {
+    transport: SessionTransport,
+    last: Option<Leadership>,
+}
+
+/// What one leadership the serving node observed does to a session.
+#[derive(Debug, PartialEq, Eq)]
+enum LeadershipStep {
+    /// The session is told this leadership.
+    Tell(Leadership),
+    /// The session is told nothing: it was told this leadership last, or it is a console session
+    /// waiting for an election's outcome.
+    Nothing,
+    /// The console session ends with this redirect.
+    Redirect(WireLeaderRedirect),
+}
+
+impl ToldLeadership {
+    fn new(transport: SessionTransport) -> Self {
+        Self {
+            transport,
+            last: None,
+        }
+    }
+
+    /// The step `observed` takes. A session is told a leadership unless it was told that one
+    /// last. A console session is served only by the leader: it is redirected when its node
+    /// observes that another node leads, and when it opens while its node knows no leader. One
+    /// that its node serves stays open while no leader is known and is told nothing, so an
+    /// election ends it with one redirect, straight to the node that won, and leaves it served
+    /// when its node leads again.
+    fn step(&mut self, observed: Leadership) -> LeadershipStep {
+        if let SessionTransport::Console = self.transport {
+            match &observed {
+                Leadership::ServingNode(_) => {}
+                Leadership::Remote(leader) => {
+                    return LeadershipStep::Redirect(WireLeaderRedirect {
+                        leader: Some(leader.clone()),
+                    });
+                }
+                Leadership::Unknown => {
+                    if self.last.is_some() {
+                        return LeadershipStep::Nothing;
+                    }
+                    return LeadershipStep::Redirect(WireLeaderRedirect { leader: None });
+                }
+            }
+        }
+        if self.last.as_ref() == Some(&observed) {
+            return LeadershipStep::Nothing;
+        }
+        self.last = Some(observed.clone());
+        LeadershipStep::Tell(observed)
+    }
+}
+
 impl SessionServiceImpl {
     /// Every domain as this node's replica of the cluster state describes it.
     pub(in crate::application) async fn domain_infos(&self) -> Vec<DomainInfo> {
@@ -270,21 +319,6 @@ impl SessionServiceImpl {
             });
         }
         infos
-    }
-
-    /// Leadership as this node currently observes it, with the endpoints discovery established
-    /// for a remote leader.
-    async fn observed_leadership(&self) -> Leadership {
-        let local = self.inner.consensus.local_node_id();
-        let leader = self.inner.consensus.current_leader().await;
-        let Some(leader) = leader else {
-            return Leadership::Unknown;
-        };
-        if &leader == local {
-            return Leadership::ServingNode(leader);
-        }
-        let location = self.node_location(leader).await;
-        Leadership::Remote(node_endpoints(location))
     }
 
     async fn cluster_observation(&self) -> ClusterObserved {
@@ -463,3 +497,6 @@ enum SnapshotEncodingError {
     #[error("the snapshot does not fit a session frame")]
     Frame,
 }
+
+#[cfg(test)]
+mod tests;
