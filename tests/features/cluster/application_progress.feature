@@ -72,7 +72,8 @@ Feature: Application progress by request
 
   # A follower learns the progress other nodes report to the leader through the leader's view. While
   # nothing changes, a barrier waiting on it asks no node again: the leader answers once its view
-  # changes, and an unfinished node once its record does.
+  # changes, and an unfinished node once its record does. Those held exchanges count apart from the
+  # latency of the progress requests answered at once.
   @command_completion @slots_2
   Scenario: A statement waiting on a follower asks no node again while nothing changes, and completes once the leader holds the last report
     Given the production sticky scheduler is configured
@@ -96,6 +97,7 @@ Feature: Application progress by request
     And node "node-2" completes at most 2 progress requests in the next "3s"
     When application progress reports from node "node-3" are released
     Then within "20s" the background Plexus execution succeeds after the release
+    And node "node-2" completed at least 1 held progress requests
     When application revision responses from node "node-3" are released
     Then node "node-1" eventually observes a stable leader
 

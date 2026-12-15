@@ -15139,9 +15139,29 @@ async fn when_application_progress_reports_are_released(
         .release_application_progress_reports_from(&node_id);
 }
 
-/// Counts the progress requests `node` sends and gets an answer or a failure for, the reports and
-/// queries of command completion among them, across `window`. A barrier that waits while nothing
-/// changes asks nothing again, so only a request a change causes counts.
+/// The progress requests `node` sent and got an answer or a failure for so far, those answered at
+/// once and those whose answer was held, the reports and exchanges of command completion among them.
+async fn completed_progress_requests(world: &ScenarioWorld, node_id: &str) -> f64 {
+    const FAMILIES: [&str; 2] = [
+        "nervix_interconnect_requests_total",
+        "nervix_interconnect_held_requests_total",
+    ];
+    let progress = [String::from("operation=\"progress\"")];
+    let mut completed = 0.0;
+    for family in FAMILIES {
+        completed += world
+            .cluster()
+            .sum_observability_metric(node_id, family, &progress)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("node '{node_id}' did not expose its {family}: {error}")
+            });
+    }
+    completed
+}
+
+/// Counts the progress requests `node` completes across `window`. A barrier that waits while
+/// nothing changes asks nothing again, so only a request a change causes counts.
 #[then(expr = "node {string} completes at most {int} progress requests in the next {string}")]
 async fn then_node_completes_at_most_progress_requests(
     world: &mut ScenarioWorld,
@@ -15149,25 +15169,11 @@ async fn then_node_completes_at_most_progress_requests(
     at_most: u32,
     window: String,
 ) {
-    const REQUESTS: &str = "nervix_interconnect_requests_total";
     let node_id = expand_placeholders(world, &node_id);
     let window = parse_duration_text(&window).expect("step duration must be a valid duration");
-    let progress = [String::from("operation=\"progress\"")];
-    let before = world
-        .cluster()
-        .sum_observability_metric(&node_id, REQUESTS, &progress)
-        .await
-        .unwrap_or_else(|error| {
-            panic!("node '{node_id}' did not expose its progress requests: {error}")
-        });
+    let before = completed_progress_requests(world, &node_id).await;
     nervix_primitives::time::sleep(window).await;
-    let after = world
-        .cluster()
-        .sum_observability_metric(&node_id, REQUESTS, &progress)
-        .await
-        .unwrap_or_else(|error| {
-            panic!("node '{node_id}' did not expose its progress requests: {error}")
-        });
+    let after = completed_progress_requests(world, &node_id).await;
     let completed = after - before;
     append_cucumber_log_line(&format!(
         "node {node_id} completed {completed} progress requests in {window:?}"
@@ -15176,6 +15182,36 @@ async fn then_node_completes_at_most_progress_requests(
         completed <= f64::from(at_most),
         "node '{node_id}' completed {completed} progress requests in {window:?}, more than \
          {at_most}: a barrier that waits while nothing changes asks no node again"
+    );
+}
+
+/// Checks that `node` completed at least `at_least` progress requests whose answer was held, the
+/// completion exchanges it kept open while a barrier waited.
+#[then(expr = "node {string} completed at least {int} held progress requests")]
+async fn then_node_completed_held_progress_requests(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    at_least: u32,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let progress = [String::from("operation=\"progress\"")];
+    let held = world
+        .cluster()
+        .sum_observability_metric(
+            &node_id,
+            "nervix_interconnect_held_requests_total",
+            &progress,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            panic!("node '{node_id}' did not expose its held progress requests: {error}")
+        });
+    append_cucumber_log_line(&format!(
+        "node {node_id} completed {held} held progress requests"
+    ));
+    assert!(
+        held >= f64::from(at_least),
+        "node '{node_id}' completed {held} held progress requests, fewer than {at_least}"
     );
 }
 
