@@ -1789,6 +1789,13 @@ impl ClusterHandle {
         }
     }
 
+    /// Holds this node's gossip state until the returned guard drops, as a gossip round or a status
+    /// read briefly does, so a test can queue another task's read of that state behind it.
+    #[cfg(test)]
+    pub(crate) async fn hold_gossip_state(&self) -> impl Send + 'static {
+        StdArc::clone(&self.chitchat).lock_owned().await
+    }
+
     pub async fn status_lines(&self) -> Vec<String> {
         let chitchat_handle = self.chitchat.clone();
         let chitchat = chitchat_handle.lock().await;
