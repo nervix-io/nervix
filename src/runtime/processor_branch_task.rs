@@ -989,7 +989,13 @@ impl FirstBatch {
         // branch acknowledges nothing before its replicas hold its checkpoint. Offering the new
         // branch to them now, rather than on the next lifecycle snapshot, keeps the branch's first
         // checkpoint from waiting on that snapshot.
-        if template.owner.node.kind == ModelKind::WasmProcessor
+        // An unparametrized processor's one branch is all of its work, and its replicas copy that
+        // branch's state before they hold any lifecycle. A forced recovery continues only the
+        // branches a surviving lifecycle names, so the branch is offered as it appears too, and a
+        // promoted replica continues from the copy it holds.
+        let offers_lifecycle =
+            template.owner.node.kind == ModelKind::WasmProcessor || template.parametrizer.is_none();
+        if offers_lifecycle
             && let Err(error) =
                 publish_branch_lru_snapshot(runtime_handle, domain, template, instances)
         {

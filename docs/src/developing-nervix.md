@@ -144,8 +144,10 @@ backtraces keep their files and lines, and debuggers step by source line, but va
 are not described. Full type information for every generic instantiation made the test binaries
 several gigabytes and was the largest code-generation and linking cost of an incremental rebuild.
 For a debugger session that needs variables, build with `CARGO_PROFILE_DEV_DEBUG=full`, which
-rebuilds the dependency graph under that setting. The `loom` profile keeps full debug information,
-and the `fuzz` profile sets its own.
+rebuilds the dependency graph under that setting. The `loom` profile carries no debug information,
+so the `loom` job's instrumented server build fits its runner ([CI runners](#ci-runners)). A Loom
+failure still reports its panic location, Loom's location trace and its replay checkpoint, and its
+backtraces name functions without their files and lines. The `fuzz` profile sets its own.
 
 ## Build Container Images
 
@@ -215,7 +217,8 @@ so they add only their own layers. A run from this repository pushes all four to
 `<build>-al2023-arm64`, `<build>-cuda` and `<build>-chaos-client-amd64`. The CUDA image is amd64
 only, so its tag names no architecture. A pull request from a fork builds the images without
 pushing them and skips the chaos client image. Only the CPU images enter the multi-architecture
-`al2023-latest` manifest.
+`al2023-latest` manifest, which moves together with the operator's `latest` after both
+[deployment checks](installation-kubernetes.md#deployment-qualification) pass.
 
 The FIPS targets, `cpu-fips` and `cuda-fips`, take the same runtime bases. `just docker-build-fips`
 and `just docker-build-cuda-fips` run the builder with `NERVIX_CRYPTO_MODULE=fips`, which builds
@@ -736,7 +739,7 @@ beside the measurements.
 | --- | --- | --- |
 | Recipe bodies, such as the lint lanes of the `[parallel]` groups | `scripts/build_parallelism.py` for validation, linting and the CI build recipes. Just applies an explicit recipe `jobs` argument, `--jobs` or `JUST_JOBS`. | Validation, linting and the CI build recipes use measured sizing by default, and the `checks` shards pass no count. The scenario coverage build starts its builds together, and the owner admits each. |
 | Memory a step holds while it compiles the server | `scripts/build_parallelism.py`, for validation, linting and the CI build recipes | 11 GiB for a step that checks all of `nervix-server`'s or `nervix-scenarios`' targets, 7 GiB for one that checks only the library or one test target, each the smallest whole GiB above the peak measured on 2026-12-14 |
-| Compiler processes of one Cargo invocation | `scripts/build_parallelism.py` for validation, linting, every CI job's builds and the image builds. Cargo honors explicit `--jobs` and `CARGO_BUILD_JOBS`. | Validation, linting and every CI job's and image's builds use measured sizing by default. The `loom` job sets 8, by the human's decision of 2026-12-14, because its instrumented server build ran out of the runner's 32 GB with the 14 to 16 the owner measured. Other recipes use Cargo's usual CPU allowance unless a count is set. |
+| Compiler processes of one Cargo invocation | `scripts/build_parallelism.py` for validation, linting, every CI job's builds and the image builds. Cargo honors explicit `--jobs` and `CARGO_BUILD_JOBS`. | Validation, linting and every CI job's and image's builds use measured sizing by default, and no job sets a count. The `loom` job's instrumented server build fits its runner at the owner's count because the `loom` profile carries no debug information (the human's decision of 2026-12-15). Other recipes use Cargo's usual CPU allowance unless a count is set. |
 | Scenarios | `TestParallelism` in `crates/test-environment`: the CPUs it detects times `--concurrency-factor` | A factor of 1 locally; `NERVIX_TEST_CONCURRENCY_FACTOR` sets 3 in the `scenarios` job and 2 in `client-conformance`; focused recipes pass `--concurrency` 1, 2 or 4 |
 | Shuttle checks | `--jobs` of `scripts/shuttle_checks.py` | One per CPU the process may run on |
 | Typed ratchet configurations | `--jobs` or `NERVIX_TYPED_RATCHET_JOBS` | 4, beside the ratchet's own host memory queue |
@@ -778,11 +781,9 @@ since a Boat machine has only 2 GB of memory per CPU, with 4 GB of swap beside i
   lane, the Bolero randomized properties, the image builds and the benchmarks. In October 2026 the
   extra checks used about 95 GiB of disk and the amd64 image build lost its runner on a 16 GB
   machine.
-  Sixteen compilers of the instrumented Loom build exceed the machine's 32 GB, so the `loom` job
-  sets `CARGO_BUILD_JOBS` to eight; its build peaked at 21 GiB in October 2026, and the job at
-  29,521 of 32,093 MiB in Check 49083020574. When the sizing owner gave that build 14 to 16
-  compilers in Check 49233376445, its server compilation ran out of memory although kache weighed
-  each compilation by its memory, so the human kept the eight on 2026-12-14.
+  The `loom` job's instrumented server build takes the owner's 14 to 16 compilers like every other
+  build, and it fits the machine only because the `loom` profile carries no debug information:
+  [The Loom build's memory](#the-loom-builds-memory) has the measurements.
 - `boat-large`, with 8 CPUs, 16 GB and 111 GB, runs Turmoil and the Kani proofs. A proof runs the
   solver on one CPU, so more CPUs would only shorten the verifier's build.
 
@@ -827,17 +828,17 @@ machines, and the US bucket on GitHub's hosted runners and on Blacksmith's US ru
 [What Runs Where](integration-test-lifecycle.md#what-runs-where) names their settings.
 
 How much a job runs at once on its runner is not part of the runner's choice. It comes from the
-sizing owner, which measures the runner before each step, and no job sets a count but the `loom`
-job's eight compilers above. Only the human directing the session changes the owner's policy or that
-count, as a change for every run and never inside a change made for another purpose. [How much runs
-at once](#how-much-runs-at-once) lists what decides it.
+sizing owner, which measures the runner before each step, and no job sets a count. Only the human
+directing the session changes the owner's policy, as a change for every run and never inside a change
+made for another purpose. [How much runs at once](#how-much-runs-at-once) lists what decides it.
 
 The runs of #1866 on 2026-12-14 set each build job's baseline under the sizing owner. They came
 right after main changed the server, so many of the server's compiles missed the cache, as in the
 third row of the `checks` table above, and a job whose compiles hit the cache finishes sooner. Times
 are whole jobs, memory is the peak of the job's runner-load record, and compilers are the counts the
 owner gave each Cargo command. No job lost a process to memory, and the owner held back no step. The
-Loom build and the arm64 image build come within about 1 GiB of their runner's 31.3 GiB. A step
+Loom build, which then carried full debug information at eight compilers, and the arm64 image build
+came within about 1 GiB of their runner's 31.3 GiB. A step
 keeps the compilers it started with: the scenario suite's build, which starts beside the other five
 builds of its group, ran with 11. Other branches' scenario builds on the same main took 54.8 to 74.9
 minutes.
@@ -845,7 +846,7 @@ minutes.
 | Job | Runner | Run | Time | Peak memory | Compilers |
 | --- | --- | --- | --- | --- | --- |
 | `diagnostic-evidence` | `boat-xlarge` | check 49315550341 | 1.8 min | 2.7 of 31.3 GiB | 16 |
-| `loom` | `boat-xlarge` | check 49315550341 | 23.3 min | 30.2 of 31.3 GiB | 8, the human's count |
+| `loom` | `boat-xlarge` | check 49315550341 | 23.3 min | 30.2 of 31.3 GiB | 8, the count the job then set |
 | `shuttle` | `boat-xlarge` | check 49315550341 | 81.2 min | 27.9 of 31.3 GiB | 14 to 16 |
 | `turmoil` | `boat-large` | check 49339348665 | 14.2 min | 9.3 of 15.6 GiB | 6 to 8 |
 | `extra-tests`, every `extra-*` step | `boat-xlarge` | check 49315550341 | 90.0 min | 17.1 of 31.3 GiB | 11 to 16 |
@@ -856,6 +857,32 @@ minutes.
 | `build-al2023-amd64` | `boat-xlarge` | Docker Build 49315550336 | 36.2 min | 26.2 of 31.3 GiB | 13 to 16, two server payloads at once |
 | `build-al2023-arm64` | `boat-xlarge` | Docker Build 49315550336 | 35.0 min | 30.2 of 31.3 GiB | 14 to 16 |
 | `benchmarks` | `boat-xlarge` | Docker Build 49315550336 | 68.6 min | not sampled beside the measurements | 16 |
+
+#### The Loom build's memory
+
+The `loom` job's peak sits in one compile, the server's library tests in Loom's test mode with
+coverage instrumentation, which misses the cache on almost every run. The compiler's front end runs
+on one CPU at about 7 GiB for some eight minutes. It then generates the code of the server's 16
+code-generation units, since CI builds are not incremental, in two waves of parallel threads, one
+thread per compiler slot, and the second wave is the job's peak. Debug information is most of what
+each thread holds, so the `loom` profile carries none, by the human's decision of 2026-12-15
+([Build Parallelism 09](https://app.clickup.com/t/1k5v1m7731u)), and the job takes the owner's
+compilers like every other job. A Loom failure keeps its panic location, Loom's location trace and
+its replay checkpoint, which do not depend on debug information.
+
+Memory is the peak of the `loom` job's runner-load record on `boat-xlarge`, which every run reached
+inside the server's compile, and the server compile is kache's time for it. The runs of the last
+three profiles were cold builds, since a profile setting changes every unit's cache key. Every run
+that finished passed its 33 models, and the Loom coverage report did not change without debug
+information.
+
+| `loom` profile | Compilers | Run | Peak memory | Server compile | Server in the cache |
+| --- | --- | --- | --- | --- | --- |
+| Full debug information | 8 | check 49315550341 | 30.2 of 31.3 GiB, and 3 of 7 runs on 2026-12-14 ran out of memory | 739 s | 4.39 GiB |
+| Full debug information | 14 to 16 | check 49233376445 | out of memory | | |
+| Line tables only | 15 to 16 | check 49395786959 | 29.2 of 31.3 GiB | 665 s | 1.92 GiB |
+| Full debug information, 256 code-generation units | 15 to 16 | check 49401149219 | 30.1 of 31.3 GiB | 745 s | 5.51 GiB |
+| No debug information | 14 to 16 | check 49406650126 | 24.8 of 31.3 GiB | 602 s | 0.77 GiB |
 
 ### CI artifacts
 
@@ -1193,6 +1220,13 @@ model leaves its Loom checkpoint, output and `metadata.json` below
 
 ```bash
 just test-loom-replay target/loom-failures/<package>/<invariant>
+```
+
+The `loom` profile carries no debug information, so a backtrace in a failure names its functions
+without their files and lines. A replay built with them runs the same execution:
+
+```bash
+CARGO_PROFILE_LOOM_DEBUG=line-tables-only just test-loom-replay target/loom-failures/<package>/<invariant>
 ```
 
 `just test-loom-qualification` applies each registered weakening to a copy of the working tree and
