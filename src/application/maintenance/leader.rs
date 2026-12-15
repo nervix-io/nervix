@@ -21,7 +21,7 @@
 use std::{collections::BTreeSet, future::Future, pin::Pin, time::Duration};
 
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::WritableTenure;
 use nervix_models::{CommandExecutionReference, Timestamp};
 use nervix_primitives::{
@@ -107,8 +107,11 @@ impl LeaderState {
             return false;
         }
         self.observed = Some(leads);
-        // The count only tells leaderships apart, so wrapping past the end is its meaning.
-        self.generation = self.generation.wrapping_add(1);
+        // The count only tells leaderships apart.
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .assured("the process cannot observe u64::MAX leadership changes");
         self.synchronized = false;
         self.sync_retry_owed = false;
         self.awaiting_inputs.clear();

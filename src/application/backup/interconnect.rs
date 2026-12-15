@@ -979,10 +979,12 @@ impl SessionServiceImpl {
     }
 
     fn announce_backup_stage(&self) {
-        // The value only marks a change, so wrapping past the end is its meaning.
-        self.inner
-            .backup_stage_additions
-            .send_modify(|version| *version = version.wrapping_add(1));
+        // The value only marks a change.
+        self.inner.backup_stage_additions.send_modify(|version| {
+            *version = version
+                .checked_add(1)
+                .assured("the process cannot capture u64::MAX backup stages");
+        });
     }
 
     /// Whether the run that coordinates `coordination` still lives: this node's own run, or a

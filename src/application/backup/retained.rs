@@ -31,6 +31,7 @@ use std::{collections::BTreeMap, future::Future};
 
 use arch_into::ArchInto as _;
 use error_stack::Report;
+use meticulous::OptionExt as _;
 use nervix_client_wire::{
     BackupArchiveStart, BackupDownloadFailed, BackupDownloadFailure, BackupDownloadFrame,
     BackupDownloadMessage, EncodedFrame, SessionLimits,
@@ -138,10 +139,12 @@ impl<A> RetainedBackups<A> {
         let replaced = self.inner.archives.lock().insert(reference, entry);
         // The replaced archive is released here, outside the lock, unless a download holds it.
         drop(replaced);
-        // The value only marks a change, so wrapping past the end is its meaning.
-        self.inner
-            .additions
-            .send_modify(|version| *version = version.wrapping_add(1));
+        // The value only marks a change.
+        self.inner.additions.send_modify(|version| {
+            *version = version
+                .checked_add(1)
+                .assured("the process cannot retain u64::MAX backup archives");
+        });
     }
 
     /// Changes of the retained archives that move their earliest expiry. Subscribe before

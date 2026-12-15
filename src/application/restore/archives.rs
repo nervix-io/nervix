@@ -280,9 +280,12 @@ impl<F, C> RestoreArchives<F, C> {
         drop(archives);
         // A replaced archive is released here, outside the lock, unless a restore still reads it.
         drop(replaced);
-        // The value only marks a change, so wrapping past the end is its meaning.
-        self.additions
-            .send_modify(|version| *version = version.wrapping_add(1));
+        // The value only marks a change.
+        self.additions.send_modify(|version| {
+            *version = version
+                .checked_add(1)
+                .assured("the process cannot receive u64::MAX restore archives");
+        });
         Ok(())
     }
 

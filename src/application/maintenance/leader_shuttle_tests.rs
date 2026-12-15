@@ -15,6 +15,7 @@
 use std::collections::BTreeSet;
 
 use futures_util::FutureExt as _;
+use meticulous::OptionExt as _;
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_primitives::sync::{Arc, blocking::Mutex, watch};
 use shuttle::future::block_on;
@@ -36,7 +37,11 @@ fn shuttle_a_transaction_committed_between_the_read_and_the_wait_re_arms_the_due
                 nervix_primitives::task::spawn(async move {
                     // A transaction opens with an earlier deadline, then its change is announced.
                     deadlines.lock().insert(10);
-                    published.send_modify(|revision| *revision = revision.wrapping_add(1));
+                    published.send_modify(|revision| {
+                        *revision = revision
+                            .checked_add(1)
+                            .assured("the check commits one transaction");
+                    });
                     published
                 })
             };
@@ -65,7 +70,11 @@ fn shuttle_a_burst_of_commits_during_a_pass_costs_one_more_pass() {
             // between, and ends only once the whole burst landed.
             let burst = nervix_primitives::task::spawn(async move {
                 for _ in 0..3 {
-                    published.send_modify(|revision| *revision = revision.wrapping_add(1));
+                    published.send_modify(|revision| {
+                        *revision = revision
+                            .checked_add(1)
+                            .assured("the burst commits three changes");
+                    });
                     nervix_primitives::task::yield_now().await;
                 }
                 published
