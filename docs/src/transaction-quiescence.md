@@ -381,7 +381,9 @@ failure propagation and public diagnostic rendering.
 
 A new leader resumes a `COMMITTING` transaction from its recorded applying step and frozen plan as
 soon as it is elected. Each recovery waits for any commit attempt still running the transaction,
-then, while the transaction is still committing, for one of its node's transaction recovery permits
+including the attempt that admitted the commit, which holds the transaction's executor from before
+the transaction is committing; then, while the transaction is still committing, for one of its
+node's transaction recovery permits
 in the order recoveries asked for them, and a recovery whose domain drain spent
 `DOMAIN_DRAIN_TIMEOUT` starts again at once; [The Leader's Maintenance](./control-plane.md#the-leaders-maintenance)
 describes what else wakes it.
