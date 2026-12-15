@@ -226,6 +226,7 @@ mod correlator;
 mod deduplicator;
 mod deduplicator_archive;
 mod domain_clock;
+mod domain_drain;
 mod domain_execution;
 mod domain_rebuild;
 mod domain_stop;
@@ -589,6 +590,7 @@ use kafka_offset_state::{
     KafkaOffsetStateOriginator, KafkaOffsetStatePersistence, ReplicatedKafkaOffsetState,
     UnitOffsetOriginator,
 };
+pub(crate) use local_drain::LocalDomainDrainStatus;
 use local_drain::LocalIntake;
 use local_save::NodeSave;
 use lookup_hash_map::{
@@ -1089,8 +1091,8 @@ pub mod subscription_predicate_capability_compile_tests {
 /// `pub(in crate::runtime)` or narrower, so the layers above reach the runtime only through the
 /// names below.
 pub(crate) use entity_gate::{
-    DomainAlterGuard, EmitterPublishingDrainState, EmitterPublishingDrainStatus, EntityDrainStatus,
-    EntityGateLease, EntityGateOperationError, HeldEntityDrain, OwnershipHold,
+    DomainAlterGuard, DomainDrainStatus, EmitterPublishingDrainState, EmitterPublishingDrainStatus,
+    EntityDrainStatus, EntityGateLease, EntityGateOperationError, HeldEntityDrain, OwnershipHold,
 };
 pub(crate) use error::{ApplicationWait, RuntimeError};
 pub(crate) use events::RuntimeEvent;

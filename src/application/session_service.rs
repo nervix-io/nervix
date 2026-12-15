@@ -229,7 +229,7 @@ pub(in crate::application) struct SessionServiceInner {
     /// The draws every subscription on this node samples its rows with.
     pub(in crate::application) subscription_sampler: SubscriptionSampler,
     pub(in crate::application) interconnect: Transport,
-    pub(in crate::application) entity_drain_peers: super::entity_gate::EntityDrainPeers,
+    pub(in crate::application) drain_peers: super::entity_gate::DrainPeers,
     /// The exchanges this node keeps open with other nodes for its revision barriers, shared by
     /// every barrier of the node. Also held by the task that keeps them open.
     pub(in crate::application) completion_exchanges: super::completion::CompletionExchanges,

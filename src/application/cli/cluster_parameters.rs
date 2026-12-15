@@ -21,7 +21,7 @@ pub struct ClusterParameterArgs {
     pub forced_recovery_budget: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = nervix_models::OwnershipHandoffPollInterval::NAME, env = "NERVIX_OWNERSHIP_HANDOFF_POLL_INTERVAL", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::OwnershipHandoffPollInterval, "How often planned ownership handoffs are reconciled"))]
     pub ownership_handoff_poll_interval: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, long = nervix_models::DomainDrainPollInterval::NAME, env = "NERVIX_DOMAIN_DRAIN_POLL_INTERVAL", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::DomainDrainPollInterval, "How often a domain drain observes the work it waits for"))]
+    #[arg(value_name = super::value_kind::DURATION, long = nervix_models::DomainDrainPollInterval::NAME, env = "NERVIX_DOMAIN_DRAIN_POLL_INTERVAL", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::DomainDrainPollInterval, "How often a stopping domain's drain, its teardown reports and a node's local save observe the work they wait for"))]
     pub domain_drain_poll_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = nervix_models::RuntimeReadinessPropagationBound::NAME, env = "NERVIX_RUNTIME_READINESS_PROPAGATION_BOUND", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::RuntimeReadinessPropagationBound, "How long a live node has to report an applied revision ready"))]
     pub runtime_readiness_propagation_bound: Option<HumanDuration>,
