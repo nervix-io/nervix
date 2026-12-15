@@ -117,7 +117,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "5a1496ded97fbf88", "_", $role)
+        concat!("raft_", "62d3e9979e15aefd", "_", $role)
     };
 }
 
@@ -293,7 +293,7 @@ fn keyspace_options() -> KeyspaceCreateOptions {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[repr(u8)]
 enum StateEncoding {
-    ClusterState = 91,
+    ClusterState = 92,
 }
 
 #[derive(Debug)]

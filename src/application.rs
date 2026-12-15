@@ -1070,6 +1070,7 @@ impl Application {
                 admission_shutdown: shutdown_coordinator.admission_token(),
                 drain_support_shutdown: shutdown.clone(),
                 events: events.clone(),
+                leadership: session::leadership::LeadershipPublication::new(),
                 subscription_interests: SubscriptionInterests::new(
                     cluster.clone(),
                     runtime.metrics(),
@@ -1119,6 +1120,14 @@ impl Application {
                 restore_archives: Default::default(),
             }),
         };
+        service
+            .inner
+            .service_tasks
+            .spawn(session::leadership::observe_leadership(
+                service.inner.leadership.clone(),
+                consensus.observer(),
+                cluster.clone(),
+            ));
         info!(
             client_session_grpc_server_listen_addr = %grpc_listen_addr,
             client_session_grpc_server_transport_mode = grpc_mode.scheme(),

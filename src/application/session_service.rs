@@ -221,6 +221,9 @@ pub(in crate::application) struct SessionServiceInner {
     /// Keeps internal coordination available until admitted work has drained.
     pub(in crate::application) drain_support_shutdown: CancellationToken,
     pub(in crate::application) events: SessionEvents,
+    /// Leadership as this node observes it, which every session follows. Also held by the task
+    /// that publishes it.
+    pub(in crate::application) leadership: super::session::leadership::LeadershipPublication,
     /// Also held by every subscription delivery, whose interest lease releases into it.
     pub(in crate::application) subscription_interests: SubscriptionInterests,
     /// The draws every subscription on this node samples its rows with.

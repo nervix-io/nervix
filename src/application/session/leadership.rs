@@ -1,0 +1,222 @@
+//! Leadership as this node observes it, published once for all of its sessions.
+//!
+//! Layer: edges.
+//!
+//! - **Owns.** The one value of leadership this node observes, the owner that works it out again
+//!   when consensus announces a leader or gossip announces the endpoints a node advertises, and
+//!   each session's subscription to that value.
+//! - **Depends on.** The Raft topology watch for the leader, the gossip live-node watch and the
+//!   endpoints discovery established for a node, and governed watch channels.
+//! - **Must not know.** Frames, transports, consoles or what a session does with a change.
+//!
+//! The owner subscribes to both inputs before it reads either, reads the leader from the watch it
+//! waits on, and publishes only a value that differs from the published one, so its own pass
+//! converges. A session takes the first published value and then each later one that differs from
+//! the one it took last; a session that has nothing to take waits and does nothing.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(edge, reason = "owns the edges boundary declared above")
+)]
+
+use std::future::Future;
+
+use nervix_client_wire::{Leadership, NodeEndpoints};
+use nervix_consensus::{Observer, RaftTopologyWatcher};
+use nervix_models::ClusterNodeName;
+use nervix_primitives::sync::{Arc, watch};
+use tracing::debug;
+
+use super::outcome::node_endpoints;
+use crate::{
+    application::command_result::NodeLocation,
+    cluster::{ClusterHandle, LiveNodeWatcher},
+};
+
+/// Leadership as this node observes it: nothing until the owner's first pass, then the value its
+/// latest pass worked out.
+#[derive(Clone)]
+pub(in crate::application) struct LeadershipPublication {
+    sender: watch::Sender<Option<Leadership>>,
+}
+
+impl LeadershipPublication {
+    pub(in crate::application) fn new() -> Self {
+        Self {
+            sender: watch::channel(None).0,
+        }
+    }
+
+    /// A session's subscription to this node's leadership.
+    pub(super) fn follow(&self) -> LeadershipFollower {
+        LeadershipFollower {
+            published: self.sender.subscribe(),
+            taken: None,
+        }
+    }
+
+    /// Publishes `observed` unless it is the published value already, and says whether it did.
+    fn publish(&self, observed: Leadership) -> bool {
+        self.sender.send_if_modified(|published| {
+            if published.as_ref() == Some(&observed) {
+                return false;
+            }
+            *published = Some(observed);
+            true
+        })
+    }
+}
+
+/// One session's subscription to the leadership its node publishes.
+pub(super) struct LeadershipFollower {
+    published: watch::Receiver<Option<Leadership>>,
+    /// The value the session took last.
+    taken: Option<Leadership>,
+}
+
+impl LeadershipFollower {
+    /// What the session takes next: the first value its node published, then each later one that
+    /// differs from the one it took last. Every call reads the published value afresh, so a call
+    /// dropped while it waits loses nothing. `None` once the publication ended.
+    pub(super) async fn next(&mut self) -> Option<Leadership> {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let published = self.published.borrow_and_update().clone();
+            if let Some(published) = published
+                && self.taken.as_ref() != Some(&published)
+            {
+                self.taken = Some(published.clone());
+                return Some(published);
+            }
+            if self.published.changed().await.is_err() {
+                return None;
+            }
+        }
+    }
+}
+
+/// What leadership is observed from. Both inputs are subscribed to before the owner reads either.
+trait LeadershipInputs {
+    /// Waits until an input changed after it was last read. `false` once the leadership input
+    /// ended, after which nothing on this node changes leadership.
+    fn changed(&mut self) -> impl Future<Output = bool> + Send;
+
+    /// The leader the leadership input names now, read from the watch [`Self::changed`] waits on.
+    fn leader(&mut self) -> Option<ClusterNodeName>;
+
+    /// The endpoints discovery established for `node`, each absent until discovery has it.
+    fn endpoints(&self, node: ClusterNodeName) -> impl Future<Output = NodeEndpoints> + Send;
+}
+
+/// Works out this node's leadership whenever an input changes, and publishes it for every session.
+struct LeadershipOwner<I> {
+    inputs: I,
+    local: ClusterNodeName,
+    publication: LeadershipPublication,
+}
+
+impl<I: LeadershipInputs> LeadershipOwner<I> {
+    /// `inputs` are already subscribed, so a change after the owner's first read wakes it.
+    fn new(inputs: I, local: ClusterNodeName, publication: LeadershipPublication) -> Self {
+        Self {
+            inputs,
+            local,
+            publication,
+        }
+    }
+
+    /// Publishes leadership after each change of an input, one pass at a time; changes during a
+    /// pass wake the next one. Ends once the leadership input ended.
+    async fn run(mut self) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let observed = self.observe().await;
+            let published = self.publication.publish(observed);
+            debug!(
+                published,
+                "the leadership owner worked out this node's leadership"
+            );
+            if !self.inputs.changed().await {
+                return;
+            }
+        }
+    }
+
+    async fn observe(&mut self) -> Leadership {
+        let Some(leader) = self.inputs.leader() else {
+            return Leadership::Unknown;
+        };
+        if leader == self.local {
+            return Leadership::ServingNode(leader);
+        }
+        Leadership::Remote(self.inputs.endpoints(leader).await)
+    }
+}
+
+/// Leadership's inputs on a running node: the Raft leadership watch and the gossip live set.
+struct NodeLeadershipInputs {
+    topology: RaftTopologyWatcher,
+    live_nodes: LiveNodeWatcher,
+    /// Gossip stopped publishing the live set, so only the leadership input can change.
+    gossip_ended: bool,
+    /// Also held by the application, which starts and stops it.
+    cluster: Arc<ClusterHandle>,
+}
+
+impl NodeLeadershipInputs {
+    /// Subscribes to both inputs, so every change after this wakes the owner.
+    async fn subscribe(consensus: &Observer, cluster: Arc<ClusterHandle>) -> Self {
+        let topology = consensus.subscribe_topology();
+        let live_nodes = cluster.watch_live_nodes().await;
+        Self {
+            topology,
+            live_nodes,
+            gossip_ended: false,
+            cluster,
+        }
+    }
+}
+
+impl LeadershipInputs for NodeLeadershipInputs {
+    async fn changed(&mut self) -> bool {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let gossip_open = !self.gossip_ended;
+            nervix_primitives::select! {
+                running = self.topology.changed() => return running,
+                publishing = self.live_nodes.changed(), if gossip_open => {
+                    if publishing {
+                        return true;
+                    }
+                    self.gossip_ended = true;
+                }
+            }
+        }
+    }
+
+    fn leader(&mut self) -> Option<ClusterNodeName> {
+        self.topology.current_leader()
+    }
+
+    async fn endpoints(&self, node: ClusterNodeName) -> NodeEndpoints {
+        node_endpoints(NodeLocation::discovered(&self.cluster, node).await)
+    }
+}
+
+/// Publishes this node's leadership into `publication` until consensus stops.
+pub(in crate::application) async fn observe_leadership(
+    publication: LeadershipPublication,
+    consensus: Observer,
+    cluster: Arc<ClusterHandle>,
+) {
+    let inputs = NodeLeadershipInputs::subscribe(&consensus, cluster).await;
+    let local = consensus.local_node_id().clone();
+    LeadershipOwner::new(inputs, local, publication).run().await;
+}
+
+#[cfg(test)]
+mod modeled_inputs;
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests;
+#[cfg(test)]
+mod tests;

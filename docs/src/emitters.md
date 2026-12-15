@@ -411,7 +411,9 @@ MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s GIVE UP A
   passed first.
 - A `CLIENT CONSUMER` emitter retries each delivery by itself, so it measures the limit per delivery:
   a failed attempt is a consumer answering that it wants the delivery again, an attempt its
-  consumer leaves unanswered for `ACK TIMEOUT`, or a consumer detaching while it holds one. A
+  consumer leaves unanswered for `ACK TIMEOUT`, or an attempt its consumer still holds when the
+  consumer ends, because it detached or because the emitter ended it for leaving another attempt
+  unanswered. A
   delivery that waits for a consumer to attach has not been attempted. Once the limit has passed,
   the delivery is offered no more and its rows fail as above, the message naming how its latest
   attempt ended.
@@ -599,10 +601,18 @@ the batch bound. A delivery carries an opaque branch fingerprint, not the branch
 
 Consumers of one emitter compete for its output. `ACK SEQUENTIAL` permits one outstanding batch
 per source relay and branch; `ACK PARALLEL MAX <n>` permits at most `n` across all
-workers of that source and branch. The application may `ack`, `retry`, or `reject` a live attempt.
+workers of that source and branch. The emitter hands a consumer attempts up to its window as soon
+as they are ready, and an attempt's `ACK TIMEOUT` runs from that hand-out, including the time it
+waits on the server for the application's read, so an application asks for a window it answers
+within `ACK TIMEOUT`. The application may `ack`, `retry`, or `reject` a live attempt.
 Only `ack` confirms the batch. A retry keeps the original IPC bytes, member positions, identity,
-and execution snapshot and waits on physical backoff before a fresh attempt. A timeout or lost
-consumer revokes its ACK reference before reassignment. A later ACK for that reference is stale;
+and execution snapshot and waits on physical backoff before a fresh attempt. The first attempt a
+consumer leaves unanswered for `ACK TIMEOUT` ends that consumer, however the application was
+written: the emitter takes back every attempt the consumer holds, drops what waits for it on every
+node, and offers those batches again after the retry backoff. The application's next read reports
+the end; its session, other consumers and producers keep working; and the client libraries reopen
+the consumer on a later read. A consumer that closes or loses its session gives back its attempts
+the same way. A later ACK for a taken-back reference is stale, or answers that its consumer ended;
 repeating a confirmed ACK is idempotent while its bounded result is retained. `reject` applies the
 emitter's error arms to every batch member with a bounded, non-sensitive reason. With [`GIVE UP
 AFTER`](#giving-up), a batch whose attempts keep ending in a retry, a timeout or a lost consumer

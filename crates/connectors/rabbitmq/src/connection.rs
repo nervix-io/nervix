@@ -458,6 +458,10 @@ pub(crate) struct RabbitMqBroker {
     /// How many deliveries a consumer of each connection may buffer before Lapin stops reading the
     /// connection, so that TCP holds the broker back; unbounded where the owner sets none.
     consumer_buffer: Option<NonZeroUsize>,
+    /// The largest delivery body, in bytes, a consumer of each connection assembles: Lapin reads a
+    /// larger one past frame by frame and yields its refusal instead. Unbounded where the owner
+    /// sets none.
+    max_delivery_size: Option<NonZeroUsize>,
 }
 
 /// How a connection to the broker is carried, as the scheme of its address says.
@@ -563,6 +567,7 @@ impl RabbitMqBroker {
             dns,
             connect_timeout,
             consumer_buffer: None,
+            max_delivery_size: None,
         })
     }
 
@@ -574,14 +579,25 @@ impl RabbitMqBroker {
         self
     }
 
-    /// What Lapin is told about a connection: the bound on what a consumer of it buffers, where its
-    /// owner sets one.
+    /// The broker whose connections' consumers refuse a delivery whose body is larger than `limit`
+    /// bytes without assembling it: Lapin drops each frame of that body as it arrives and yields
+    /// the refusal in the delivery's place.
+    pub(crate) fn with_max_delivery_size(mut self, limit: NonZeroUsize) -> Self {
+        self.max_delivery_size = Some(limit);
+        self
+    }
+
+    /// What Lapin is told about a connection: the bounds on what a consumer of it buffers, how many
+    /// deliveries and how large a body, where its owner sets them.
     fn connection_properties(&self) -> ConnectionProperties {
-        let properties = ConnectionProperties::default();
-        match self.consumer_buffer {
-            Some(capacity) => properties.with_max_buffered_deliveries(capacity),
-            None => properties,
+        let mut properties = ConnectionProperties::default();
+        if let Some(capacity) = self.consumer_buffer {
+            properties = properties.with_max_buffered_deliveries(capacity);
         }
+        if let Some(limit) = self.max_delivery_size {
+            properties = properties.with_max_delivery_size(limit);
+        }
+        properties
     }
 
     /// The PEM CA chain of the client's `tls_ca_file`, when it names one.

@@ -864,9 +864,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   until the application ACKs; `DETACHED` releases them earlier. Retries preserve the bytes
   and delivery identity but use a fresh reference. Consumers are volatile across owner and
   session loss; the Rust client may restore the same handle with a fresh attachment only when the
-  domain `START` generation and endpoint contract still match. The first read after a session gap
-  or endpoint relocation reports interruption, and an old delivery reference cannot ACK a
-  replacement attempt. Design
+  domain `START` generation and endpoint contract still match. `ACK TIMEOUT` runs from the moment
+  the emitter hands an attempt to the consumer, read or not, and the first attempt left unanswered
+  past it ends the consumer, so ask for a window the application answers within it. The first read
+  after a session gap, endpoint relocation or such an end reports interruption, and an old delivery
+  reference cannot ACK a replacement attempt. Design
   application effects for duplicates and uncertain ACK confirmation. Read `Emitters` → `Client emitters`,
   `Sessions` → `Emitter Consumers`, and the Client Implementation Manual for limits and recovery.
 - Use `MAX REQUESTS <positive count>` after an HTTP or ClickHouse client name to limit simultaneous

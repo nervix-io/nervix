@@ -306,6 +306,7 @@ mod pulsar_subscription_types;
 mod pulsar_subscriptions;
 mod rabbitmq_access;
 mod rabbitmq_envelope;
+mod rabbitmq_message_size;
 mod rabbitmq_no_ack_window;
 mod rabbitmq_properties;
 mod redis_tls;
@@ -313,6 +314,7 @@ mod relay_partitions;
 mod restarted_voter;
 mod runtime_settings;
 mod schedule_records;
+mod session_leadership;
 mod session_protocol;
 mod session_settings;
 mod session_tls;
@@ -554,6 +556,8 @@ struct ScenarioWorld {
         Option<nervix_test_environment::restartable_rabbitmq::RestartableRabbitMq>,
     rabbitmq_publisher_connection: Option<String>,
     kafka_producers: kafka_producers::KafkaProducers,
+    /// The sessions the scenario watches leadership through.
+    session_leadership: session_leadership::LeadershipWatchers,
     pulsar_producers: pulsar_producers::PulsarProducers,
     mqtt_fixture_publication: Option<mqtt_fixtures::Publication>,
     postgres_fixture_locks: Option<postgres_fixtures::HeldLocks>,
@@ -26204,7 +26208,7 @@ impl UnacknowledgedSourceFixture {
                 r#"
       CREATE RABBITMQ CLIENT unacknowledged_client CONFIG {
         'addr' = '{{rabbitmq_addr}}'
-      };"#
+      } INGESTOR { 'max_message_size' = 1048576 };"#
             }
             Self::RedisPubSub => {
                 r#"
