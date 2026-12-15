@@ -46,7 +46,7 @@ use nervix_primitives::{
 };
 use nervix_recovery::Discarded as _;
 use nervix_server::{
-    ConfiguredFaultInjection, LinkBreakRequest, SchedulerMode,
+    ConfiguredFaultInjection, HeldDomainQuestion, LinkBreakRequest, SchedulerMode,
     application::{Application, NodeIdentity, NodeSettings, SimulationSeeds},
     capacity::{CapacitySettings, CpuDetection},
 };
@@ -117,6 +117,40 @@ fn whole_nodes_replay_partition_restart_and_leader_loss_during_relocation() {
             .assured("the simulation provisions node directories and certificates")
             .run(run, Check::Disrupt)
     });
+}
+
+#[test]
+fn whole_nodes_hold_domain_drain_questions_across_partitions_restarts_and_departures() {
+    for (fault, plan) in [
+        (
+            DomainDrainFault::PausePartition,
+            "partition a node while it holds a paused domain's drain question, then repair it",
+        ),
+        (
+            DomainDrainFault::PauseAppliedLate,
+            "restart a node holding a paused domain's drain question; its new run applies the \
+             pause late",
+        ),
+        (
+            DomainDrainFault::CutRestart,
+            "restart a node between a backup cut's confirming flush and its last look",
+        ),
+        (
+            DomainDrainFault::DropReportDeparture,
+            "crash a node that owes a drop's report",
+        ),
+    ] {
+        Scenario {
+            name: plan,
+            fault_plan: plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::DomainDrain(fault))
+        });
+    }
 }
 
 #[test]
@@ -286,6 +320,7 @@ enum Check {
     Start,
     Disrupt,
     Drain(DrainFault),
+    DomainDrain(DomainDrainFault),
     ClockWrite,
     Resources,
     ResourceJoin,
@@ -313,6 +348,20 @@ enum DrainFault {
     Restart,
     LeaderLoss,
     Ceiling,
+}
+
+/// A fault a node meets while it holds a question about a whole domain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DomainDrainFault {
+    /// The node is partitioned while it holds a paused domain's drain question.
+    PausePartition,
+    /// The node restarts holding a paused domain's drain question, and its new run applies the
+    /// pause only once the test lets it.
+    PauseAppliedLate,
+    /// The node restarts holding the last look of a backup cut's drain.
+    CutRestart,
+    /// The node crashes while it owes a drop's report.
+    DropReportDeparture,
 }
 
 enum Fault {
@@ -451,6 +500,7 @@ impl Fixture {
             Check::Start | Check::ForwardedConsumers => run.simulate(setup),
             Check::Disrupt
             | Check::Drain(_)
+            | Check::DomainDrain(_)
             | Check::ClockWrite
             | Check::Resources
             | Check::ResourceJoin
@@ -633,7 +683,11 @@ async fn exercise(
             )
             .await;
         }
-        Check::Start | Check::Disrupt | Check::Drain(_) | Check::BackupOwnerDeparture => {}
+        Check::Start
+        | Check::Disrupt
+        | Check::Drain(_)
+        | Check::DomainDrain(_)
+        | Check::BackupOwnerDeparture => {}
     }
     let initial_leader = host_name(&leader)?;
     command(&first, &format!("CORDON NODE {initial_leader};")).await?;
@@ -672,6 +726,9 @@ async fn exercise(
         Check::Drain(fault) => {
             return entity_drain_fault_plan(trace, &first, faults, pauses, leader, owner, fault)
                 .await;
+        }
+        Check::DomainDrain(fault) => {
+            return domain_drain_fault_plan(trace, faults, pauses, leader, owner, fault).await;
         }
         _ => {}
     }
@@ -2011,6 +2068,185 @@ async fn entity_drain_fault_plan(
     if fault == DrainFault::Partition {
         request(&faults, Fault::Repair(source)).await?;
     }
+    Ok(())
+}
+
+/// A change to the running graph that pauses its domain: a schema change.
+const PAUSING_CHANGE: &str = "ALTER SCHEMA event ADD FIELD note STRING OPTIONAL;";
+
+/// How long a partition lasts: past the interconnect's liveness bound, so the exchange that
+/// carried the question ends, and within the node unavailability timeout and the drain's own.
+const DRAIN_PARTITION: Duration = Duration::from_secs(8);
+
+/// How long the test watches an operation that must not finish while a node has not applied the
+/// state it waits for.
+const HELD_WINDOW: Duration = Duration::from_secs(5);
+
+/// The domain drain timeout, which every question here ends well within.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn domain_drain_fault_plan(
+    trace: SemanticTrace,
+    faults: mpsc::Sender<FaultRequest>,
+    pauses: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+    owner: ClusterNodeName,
+    fault: DomainDrainFault,
+) -> io::Result<()> {
+    let coordinator = host_name(&leader)?;
+    let held = host_name(&owner)?;
+    assert_ne!(
+        held, coordinator,
+        "the question crosses a real interconnect"
+    );
+    let domain = domain();
+    let client = ready(coordinator).await?;
+    client.set_domain(Some(domain.clone())).await;
+    let question = match fault {
+        DomainDrainFault::PausePartition | DomainDrainFault::PauseAppliedLate => {
+            HeldDomainQuestion::PausedDomain
+        }
+        DomainDrainFault::CutRestart => HeldDomainQuestion::BackupCut(
+            nervix_interconnect::backup::BackupCutDrainStep::StillQuiet,
+        ),
+        DomainDrainFault::DropReportDeparture => HeldDomainQuestion::DropReport,
+    };
+    pauses.pause_domain_question_on(owner.clone(), domain.clone(), question);
+    let archive = tempfile::tempdir()?;
+    let statement = match fault {
+        DomainDrainFault::PausePartition | DomainDrainFault::PauseAppliedLate => {
+            PAUSING_CHANGE.to_string()
+        }
+        DomainDrainFault::CutRestart => format!(
+            "BACKUP DOMAIN {DOMAIN} TO '{}' TIMEOUT 2m;",
+            archive.path().join("cut.nvxb").display()
+        ),
+        DomainDrainFault::DropReportDeparture => "DROP DEDUPLICATOR dedupe;".to_string(),
+    };
+    let running = AbortOnDropHandle::new(spawn(async move { client.execute(&statement).await }));
+    timeout(
+        READY,
+        pauses.wait_for_domain_question_pause(&owner, &domain, question),
+    )
+    .await
+    .map_err(|_| io::Error::other("the node did not receive the domain's question"))?;
+    trace.record(
+        "observer",
+        format!("the domain's question is held on {held}"),
+    );
+
+    match fault {
+        DomainDrainFault::PausePartition => {
+            request(&faults, Fault::Partition(held)).await?;
+            pauses.release_domain_question_pause(&owner, &domain, question);
+            sleep(DRAIN_PARTITION).await;
+            request(&faults, Fault::Repair(held)).await?;
+            trace.record("observer", format!("{held} was partitioned and repaired"));
+        }
+        DomainDrainFault::PauseAppliedLate => {
+            // The node's next run installs nothing until the test lets it.
+            pauses.pause_runtime_installation_on(owner.clone());
+            request(&faults, Fault::Crash(held)).await?;
+            pauses.release_domain_question_pause(&owner, &domain, question);
+            request(&faults, Fault::Restart(held)).await?;
+            timeout(READY, pauses.wait_for_runtime_installation_pause(&owner))
+                .await
+                .map_err(|_| {
+                    io::Error::other("the restarted node did not begin its installation")
+                })?;
+            sleep(HELD_WINDOW).await;
+            assert!(
+                !running.is_finished(),
+                "the alteration finished before the restarted node applied its pause"
+            );
+            trace.record(
+                "observer",
+                format!("the alteration waits for {held} to apply its pause"),
+            );
+            pauses.release_runtime_installation_pause(&owner);
+        }
+        DomainDrainFault::CutRestart => {
+            request(&faults, Fault::Crash(held)).await?;
+            pauses.release_domain_question_pause(&owner, &domain, question);
+            request(&faults, Fault::Restart(held)).await?;
+            trace.record(
+                "observer",
+                format!("{held} restarted before the cut's last look"),
+            );
+            // The cut asks the last look of the restarted run and its drain ends. The run lost what
+            // it held with its crash, so the capture either finds its state or refuses the cut,
+            // never taking a cut without it; the drain neither waits for the old run nor times out.
+            let outcome = timeout(READY, running)
+                .await
+                .map_err(|_| io::Error::other("the backup did not answer"))?
+                .map_err(io::Error::other)?
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            assert!(
+                !outcome.message.contains("timed out draining domain"),
+                "{}",
+                outcome.message
+            );
+            assert!(
+                outcome.succeeded() || outcome.message.contains("failed to capture domain"),
+                "{}",
+                outcome.message
+            );
+            let ended = if outcome.succeeded() {
+                "the backup succeeded"
+            } else {
+                "the backup was refused at its capture"
+            };
+            trace.record(
+                "observer",
+                format!("the cut's drain ended after the restart, and {ended}"),
+            );
+            return Ok(());
+        }
+        DomainDrainFault::DropReportDeparture => {
+            let crashed = Instant::now();
+            request(&faults, Fault::Crash(held)).await?;
+            pauses.release_domain_question_pause(&owner, &domain, question);
+            let outcome = timeout(READY, running)
+                .await
+                .map_err(|_| io::Error::other("the drop did not answer"))?
+                .map_err(io::Error::other)?
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            assert!(
+                outcome.succeeded(),
+                "the drop answered: {}",
+                outcome.message
+            );
+            assert!(
+                outcome.message.contains(&format!("not reported by {held}")),
+                "{}",
+                outcome.message
+            );
+            assert!(
+                crashed.elapsed() < DRAIN_TIMEOUT,
+                "the drop named the departed node only at its ceiling"
+            );
+            trace.record(
+                "observer",
+                format!("the drop named {held} as not reporting"),
+            );
+            return Ok(());
+        }
+    }
+
+    let outcome = timeout(READY, running)
+        .await
+        .map_err(|_| io::Error::other("the operation did not answer"))?
+        .map_err(io::Error::other)?
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    assert!(
+        outcome.succeeded(),
+        "the operation answered: {}",
+        outcome.message
+    );
+    trace.record(
+        "observer",
+        "the operation finished once every node answered",
+    );
     Ok(())
 }
 

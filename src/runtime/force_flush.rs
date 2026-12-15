@@ -86,7 +86,8 @@ struct DomainForceFlushState {
     active_generation: Option<u64>,
     next_participant: u64,
     sender: Option<watch::Sender<u64>>,
-    gate_observers: usize,
+    /// Drains registered for each participant's completion, which only then is announced.
+    completion_observers: usize,
     /// Participant-ID order keeps publication reproducible across executions and model replays.
     participants: BTreeMap<u64, ForceFlushParticipantState>,
 }
@@ -122,7 +123,7 @@ impl DomainForceFlush {
                 active_generation: None,
                 next_participant: 0,
                 sender: Some(sender),
-                gate_observers: 0,
+                completion_observers: 0,
                 participants: BTreeMap::new(),
             }),
         })
@@ -185,17 +186,20 @@ impl DomainForceFlush {
         self.request_inner(true).0
     }
 
-    pub(super) fn request_for_gate(&self) -> bool {
+    /// Requests a generation for a drain when every participant finished the previous one, and
+    /// answers whether this call started one.
+    pub(super) fn request_for_drain(&self) -> bool {
         self.request_inner(true).1
     }
 
-    pub(super) fn observe_for_gate(&self) -> ForceFlushGateObserver<'_> {
-        self.state.lock().gate_observers += 1;
-        ForceFlushGateObserver(self)
+    /// Registers a drain for every participant's completion until the observer drops.
+    pub(super) fn observe_completions(&self) -> ForceFlushCompletionObserver<'_> {
+        self.state.lock().completion_observers += 1;
+        ForceFlushCompletionObserver(self)
     }
 
     fn publish_completion(&self, state: &DomainForceFlushState) {
-        if state.gate_observers != 0 {
+        if state.completion_observers != 0 {
             self.completed.notify_waiters();
         }
     }
@@ -359,19 +363,19 @@ impl DomainForceFlush {
     }
 }
 
-pub(super) struct ForceFlushGateObserver<'a>(&'a DomainForceFlush);
+pub(super) struct ForceFlushCompletionObserver<'a>(&'a DomainForceFlush);
 
-impl ForceFlushGateObserver<'_> {
+impl ForceFlushCompletionObserver<'_> {
     /// A selected unit's flush can finish while another unit in the domain is still working.
-    /// Wake the gate for that completion as well as for the end of the whole generation.
+    /// Wake the drain for that completion as well as for the end of the whole generation.
     pub(super) fn signal(&self) -> &Notify {
         &self.0.completed
     }
 }
 
-impl Drop for ForceFlushGateObserver<'_> {
+impl Drop for ForceFlushCompletionObserver<'_> {
     fn drop(&mut self) {
-        self.0.state.lock().gate_observers -= 1;
+        self.0.state.lock().completion_observers -= 1;
     }
 }
 

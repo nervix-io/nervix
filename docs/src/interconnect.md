@@ -415,12 +415,9 @@ observes its retained work and requests more flushes as the work moves. It strea
 pending counts for timeout diagnostics and eventually answers drained. Capture requires that
 coordination identity's freeze, published with the drained answer, and the held gate.
 
-The drain exchange uses one of the management connection's eight progress slots per peer for all
-concurrent holds, leaving the liveness subquota available to probes. Each question has its own
-coordination identity, and cancellation removes that question while the other questions continue.
-Each endpoint retains one record and at most one unsent progress update per question. The receiver
-observes only holds already registered under those identities. The progress updates use the existing
-stream flow control and replace older unsent counts for their question.
+The [drain exchange](#drain-exchange) carries these questions with every other drain the
+coordinator asks the participant about. The receiver observes only holds already registered under
+the questions' identities.
 
 The gate's `ENTITY_GATE_DEADLINE` bounds engagement and the drain. A participant that is slow while
 it lives costs time. Connection loss can move outstanding questions to the replacement connection
@@ -677,8 +674,9 @@ the revision, branch incarnation, tensor shapes and float bits. The interconnect
 bounded frame through the existing snapshot bulk quota; the inferencer codec validates its shape.
 The current fingerprint also covers materialized inspection page requests and their typed
 descriptors, so checkpoint identity and inspection operations advance as one wire contract. It also
-covers processor state pages whose sections name every one of their bounded bodies, the drop
-report request's revision bounds and its answers with the kinds of discarded work, the recorded
+covers processor state pages whose sections name every one of their bounded bodies, the drain
+exchange's questions with their progress and answers, among them the drop report's revision bounds
+and its answers with the kinds of discarded work, the recorded
 runtime publication of each transaction drop step, and the drop report and the stop report a
 command's replicated result carries, the stop report with one count of an entity for each kind a
 node's teardown cut, and the replicated command that calls off or forces through a waiting
@@ -707,8 +705,10 @@ carries for a unit whose ingestor writes `RATE LIMIT`. The fingerprint also incl
 retry policy's optional `GIVE UP AFTER`, the client emitter description a forwarded consumer
 receives with that limit, and the dataflow node status that says whether an emitter's retried
 failure is a misconfiguration and how long remains before it gives up its oldest retried unit,
-and the partition-transition holdings answer with each unit's held, claiming, waiting and claimed
-key counts. Peers must match it exactly.
+the partition-transition holdings answer with each unit's held, claiming, waiting and claimed
+key counts, and the [drain exchange](#drain-exchange)'s questions of every kind, an entity gate's
+drain, a paused domain's with the revision that paused it, each step of a backup cut's and a
+drop's report, with their readings and answers. Peers must match it exactly.
 
 Execution-unit identities use an eight-byte rank with four-byte archive alignment. Single and
 partition relay grants retain that bounded footprint when other entities declare external
@@ -1126,13 +1126,13 @@ state held for an entity, or one subscriber's interest in a relay. The caller th
 failed without retaining the request it sent, and it never has to parse a message to decide what to
 do. Only the failed class carries the answering node's own description, because a failure inside
 another node's subsystem is opaque to the caller and that text exists for the operator reading it.
-State snapshot exchange, dataflow node status, domain and entity drain status, entity gating, metric
-description, relay, hash map and ingestor description, hash map queries, and subscription-interest
-visibility all answer in these terms. A dataflow node status request names one execution unit of its
+State snapshot exchange, dataflow node status, the answers of the drain exchange, entity gating,
+metric description, relay, hash map and ingestor description, hash map queries, and
+subscription-interest visibility all answer in these terms. A dataflow node status request names one execution unit of its
 node, so an emitter with several [instances](emitters.md#emitter-instances) is asked about each
 instance at that instance's owner; a node scheduled as one unit is asked about its `Single` unit. A
-domain or entity drain status reports each publishing emitter with the unit that publishes, so
-instances of one emitter are reported apart. An emitter's dataflow node status carries its retried
+paused domain's or entity's drain progress reports each publishing emitter with the unit that
+publishes, so instances of one emitter are reported apart. An emitter's dataflow node status carries its retried
 failure with whether that failure is a misconfiguration, the destination's back-off hint it
 honours, and the milliseconds that remained before the owner gives up its oldest retried unit when
 the owner answered, so `DESCRIBE EMITTER` on any node shows the owner's `misconfigured:`,
@@ -1152,6 +1152,53 @@ lock. A request waiting for its target to leave registers for membership changes
 that set, so a change published between the read and the wait still ends the wait. Until discovery
 publishes its first set, every target counts as live so that bootstrap discovery can reach its
 peers.
+
+### Drain Exchange
+
+A coordinator that waits for nodes to reach a state asks each node once, and asks them all at
+once, over the drain exchange: an ordered duplex stream it keeps to each peer while it has a
+question outstanding there. The exchange carries four kinds of question, each with its own
+coordination identity. A question either settles, and the node answers it once it reaches the
+asked state, or stands, and the node announces each new reading until the coordinator withdraws
+it:
+
+- **Entity.** Settles once the node's part of an entity gate's hold drained, as
+  [The Hold Of A Planned Move](./control-plane.md#the-hold-of-a-planned-move) and the gates of
+  model changes use it.
+- **Paused domain.** Stands. The node announces its part of a paused domain: whether an ingestor
+  admits, a generator produces, an acknowledgement root is unresolved or an emitter holds a message.
+  The coordinator finishes once every node's newest reading shows none of them. The question names
+  the runtime revision whose application paused the domain on the coordinator, and the node
+  announces nothing until it applied that revision itself, so no reading comes from a state older
+  than the pause.
+- **Backup cut.** One step of a backup cut's drain: the quiet step stands, the confirming
+  force-flush generation and the last look settle.
+  [Backup And Restore Architecture](./backup-and-restore-architecture.md#the-quiesced-cut) owns the
+  steps.
+- **Drop report.** Settles once the node applied the runtime revision that dropped entities, with
+  what it discarded, as the DROP report described under [Remote Relay
+  Delivery](#remote-relay-delivery) collects it.
+
+The node holds each question registered with the owners of what it reads before it reads them, so
+the state changing between its read and its wait still wakes it, and it streams each new reading as
+progress. While it holds a paused domain's question or a cut's quiet step, it drives the force
+flushes that release the work it holds, including work another node's flush sends it after its
+own part drained; a standing question is how the coordinator keeps every node doing so until the
+last one drains. It takes a backup cut's or a drop report's question only from a coordinator it
+sees leading, and holds the question until it does. Answering never installs runtime state.
+
+The exchange uses one of the management connection's eight progress slots per peer for all of a
+coordinator's questions to that peer, leaving the liveness subquota to probes. Cancelling or
+withdrawing a question removes it while the others continue. Each endpoint retains one record and
+at most one unsent progress update per question, and a newer update replaces an older unsent one.
+Connection loss moves outstanding questions to the replacement connection with the same identities,
+so a node that restarted is asked the same question in its new run; a run still starting refuses
+the exchange until it registered its handler, and the coordinator opens it again as [a refused
+request is sent again](#sending-a-request-again). The coordinator's operation
+ceiling ends every question it asked. A question that ended without an answer is asked again, under
+a new identity, once its node can answer: once it is live again when it left, and once the run the
+question reached ended and the node is live after any other failure. Nothing is asked again on a
+timer.
 
 ## Liveness And Deadlines
 
@@ -1240,14 +1287,17 @@ The member leaving, for a request that requires a live target, the end of the ru
 addressed to, this node's transport stopping, the caller's stop or deadline, and a failure no later
 send avoids end them unanswered, and the caller receives the last failure with the `RetryEnd` that
 says which. A joining node's clock probe, a subscription's interest check and a domain clock's
-progress delivery are sent again this way.
+progress delivery are sent again this way, and `Transport::retry_duplex` opens a duplex stream again
+the same way, as the [drain exchange](#drain-exchange) does. A stream opening carries no typed
+failure, so a peer answers exactly the refusals a later send may avoid with 503 Service Unavailable,
+and its opener reads that status, never the refusal's text.
 
 | Failure on the way | Sent again | What clears it |
 | --- | --- | --- |
 | The connection under the request failed, closed or was reset (`RequestError::Transport` over a transient transport error) | Yes | A connection to the member that can carry the request, which the link announces; while the connection that failed stays, the retry back-off |
 | The peer sent a GOAWAY, so its connection refuses new requests until it closes | Yes | That connection closing and a new one, which the link announces; until it closes, the retry back-off |
 | A full pool on this node (`ConnectionCapacityExhausted`) or a full queue the peer reports | Yes | Room in the pool or the queue, which nothing announces to the sender: the retry back-off |
-| A peer that has not registered the request's handler yet, or that is stopping (`HandlerNotRegistered`, `MemoryBudgetClosed`, `ExecutionPoolClosed`) | Yes | The handler's registration, which nothing announces: the retry back-off; a stopping peer's connection then closes, which the link announces |
+| A peer that has not registered the request's handler yet, or that is stopping (`HandlerNotRegistered`, `MemoryBudgetClosed`, `ExecutionPoolClosed`, or a stream opening it refused with 503) | Yes | The handler's registration, which nothing announces: the retry back-off; a stopping peer's connection then closes, which the link announces |
 | No connection to the member | Not a failure | The request waits for a stream inside the transport until a connection exists |
 | The member left (`TargetLeft`) | No | Membership ends the retries of a request that requires a live target |
 | A newer run of the member, or a stale route (`PeerProcessChanged`) | No | The run's end, `Transport::peer_run_ended`, ends the retries of a request addressed to that run |
@@ -2376,11 +2426,12 @@ allows the fixture's 64 KiB fetch and install chunks to traverse a seeded link a
 maximum latency. The enclosing 320-second simulated horizon, 400,000-step cap and 90-second wall cap
 still fail a transfer that does not complete.
 
-The registered `backup-capture-wire` property checks complete drain, capture, inventory and fetch
-messages through the production payload codec under each request's declared class limit. It covers
-every drain action, all ten counters at zero, their full-width maximum and independent generated
-values, all fourteen inventory section kinds, ordered and empty inventories, arbitrary digests,
-bounded Unicode paths, and capture/drain/inventory success and refusal responses. The fetch response
+The registered `backup-capture-wire` property checks complete capture, inventory and fetch messages,
+and the cut's drain questions and answers as drain exchange frames, through the production payload
+codec under each declared class limit. It covers every step of the cut's drain, its readings and
+answers with all ten counters at zero, their full-width maximum and independent generated values,
+all fourteen inventory section kinds, ordered and empty inventories, arbitrary digests, bounded
+Unicode paths, and capture, drain and inventory success and refusal answers. The fetch response
 remains an opaque byte stream. `backup-capture-wire-malformed` separately
 checks typed refusal or complete stable re-encoding of damaged and arbitrary message bytes, and
 release of management and bulk reservations. `restore-installation-wire` covers every installation
@@ -3461,8 +3512,8 @@ waits for leases. Each blocked subquota names its outstanding leases, such as di
 management connection or append on a replication connection.
 
 Typed-request observations are labeled by the subquota a request uses: operation `liveness` counts
-application health together with the other requests of that subquota, including the drain-status
-polls of backups and domains, and operation `progress` counts replaceable domain-clock delivery
+application health together with the other requests of that subquota, and operation `progress`
+counts replaceable domain-clock delivery
 and HTTPS listener installation probes, so their request counts, outcomes and latency can
 be evaluated independently. Operation `branch_table` counts the reserved Commands page reads
 separately from shared placement requests. Only unary requests are counted there; a streamed

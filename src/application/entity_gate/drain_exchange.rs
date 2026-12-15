@@ -1,16 +1,19 @@
-//! The one exchange a coordinator uses for all entity drains on a peer.
+//! The one exchange a coordinator uses for every drain it asks a peer about.
 //!
 //! Layer: control plane.
-//! - **Owns.** Multiplexing gate identities, answers, and cancellation on a management stream.
-//! - **Depends on.** Typed interconnect streams and the local gate owner.
+//! - **Owns.** Multiplexing questions, their progress, answers and cancellation on a management
+//!   stream, and the dispatch of each question to the local owner that answers it.
+//! - **Depends on.** Typed interconnect streams, the local gate owner, the runtime's domain drain
+//!   and drop report owners, and leadership.
 //! - **Must not know.** The work types the node counts while it drains.
 
 #![cfg_attr(
     nervix_lint,
-    nervix::layer(control_plane, reason = "coordinates entity gates across peers"),
+    nervix::layer(control_plane, reason = "coordinates drains across peers"),
     nervix::context(
         lifecycle,
-        reason = "one registration per held gate for each peer, with no queued status history"
+        reason = "one registration per outstanding question for each peer, with no queued status \
+                  history"
     )
 )]
 
@@ -21,9 +24,12 @@ use futures_util::{
     stream::{self, FuturesUnordered},
 };
 use nervix_interconnect::{
-    ChargedItem, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSender, EntityDrainExchange,
-    EntityDrainProgress, EntityDrainQuestion, EntityDrainRequest, HandlerRegistrationError,
-    InterconnectDuplexRequest as _, RequestContext, StreamHandlerError, Transport, TransportError,
+    ChargedItem, DomainDrainStatusEnvelope, DrainExchange, DrainProgress, DrainQuestion,
+    DrainStatus, DrainUpdate, DrainWatch, DuplexItems, DuplexReceiver, DuplexResponses,
+    DuplexSender, HandlerRegistrationError, InterconnectDuplexRequest as _,
+    PausedDomainDrainRequest, RequestContext, StreamHandlerError, Transport, TransportError,
+    backup::{BackupCutDrainRequest, BackupDrainStatus},
+    entity_drop::{DropReportAnswer, DropReportRequest},
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken, Notify, blocking::Mutex, watch},
@@ -32,26 +38,130 @@ use nervix_primitives::{
 
 use super::*;
 
-type DrainAnswer = Result<EntityDrainStatusEnvelope, RemoteOperationFailure>;
+type DrainAnswer = Result<DrainStatus, RemoteOperationFailure>;
 
+/// A question the drain exchange carries, and the status its node reads while it holds the
+/// question and answers it with.
+pub(in crate::application) trait AskedDrain: Clone {
+    type Status;
+
+    /// What the question asks about, as the coordinator's log names it.
+    const KIND: &'static str;
+
+    fn domain(&self) -> &DomainName;
+
+    fn into_watch(self) -> DrainWatch;
+
+    /// The status of this question that `status` carries, or nothing when it belongs to another
+    /// kind of question.
+    fn status_of(status: DrainStatus) -> Option<Self::Status>;
+}
+
+impl AskedDrain for EntityDrainRequest {
+    type Status = EntityDrainStatusEnvelope;
+
+    const KIND: &'static str = "entity gate drain";
+
+    fn domain(&self) -> &DomainName {
+        &self.domain
+    }
+
+    fn into_watch(self) -> DrainWatch {
+        DrainWatch::Entity(self)
+    }
+
+    fn status_of(status: DrainStatus) -> Option<Self::Status> {
+        match status {
+            DrainStatus::Entity(status) => Some(status),
+            _ => None,
+        }
+    }
+}
+
+impl AskedDrain for PausedDomainDrainRequest {
+    type Status = DomainDrainStatusEnvelope;
+
+    const KIND: &'static str = "paused domain drain";
+
+    fn domain(&self) -> &DomainName {
+        &self.domain
+    }
+
+    fn into_watch(self) -> DrainWatch {
+        DrainWatch::PausedDomain(self)
+    }
+
+    fn status_of(status: DrainStatus) -> Option<Self::Status> {
+        match status {
+            DrainStatus::PausedDomain(status) => Some(status),
+            _ => None,
+        }
+    }
+}
+
+impl AskedDrain for BackupCutDrainRequest {
+    type Status = BackupDrainStatus;
+
+    const KIND: &'static str = "backup cut drain";
+
+    fn domain(&self) -> &DomainName {
+        &self.domain
+    }
+
+    fn into_watch(self) -> DrainWatch {
+        DrainWatch::BackupCut(self)
+    }
+
+    fn status_of(status: DrainStatus) -> Option<Self::Status> {
+        match status {
+            DrainStatus::BackupCut(status) => Some(status),
+            _ => None,
+        }
+    }
+}
+
+impl AskedDrain for DropReportRequest {
+    type Status = DropReportAnswer;
+
+    const KIND: &'static str = "drop report";
+
+    fn domain(&self) -> &DomainName {
+        &self.domain
+    }
+
+    fn into_watch(self) -> DrainWatch {
+        DrainWatch::DropReport(self)
+    }
+
+    fn status_of(status: DrainStatus) -> Option<Self::Status> {
+        match status {
+            DrainStatus::DropReport(answer) => Some(answer),
+            _ => None,
+        }
+    }
+}
+
+/// What a coordinator retains about one question: the latest progress until the answer, or how
+/// the connection that carried it ended.
 #[derive(Clone)]
-enum DrainUpdate {
-    Answer(DrainAnswer),
+enum QuestionUpdate {
+    Pending(DrainStatus),
+    Answered(DrainAnswer),
     ConnectionEnded(String),
 }
 
-impl DrainUpdate {
+impl QuestionUpdate {
     fn is_terminal(&self) -> bool {
         match self {
-            Self::Answer(Ok(status)) => status.is_drained(),
-            Self::Answer(Err(_)) | Self::ConnectionEnded(_) => true,
+            Self::Pending(_) => false,
+            Self::Answered(_) | Self::ConnectionEnded(_) => true,
         }
     }
 }
 
 struct PendingQuestion {
-    request: EntityDrainRequest,
-    answer: watch::Sender<Option<DrainUpdate>>,
+    watch: DrainWatch,
+    answer: watch::Sender<Option<QuestionUpdate>>,
 }
 
 impl PendingQuestion {
@@ -59,7 +169,7 @@ impl PendingQuestion {
         matches!(self.answer.borrow().as_ref(), Some(update) if update.is_terminal())
     }
 
-    fn publish(&self, update: DrainUpdate) {
+    fn publish(&self, update: QuestionUpdate) {
         self.answer.send_if_modified(|current| {
             if matches!(current, Some(update) if update.is_terminal()) {
                 return false;
@@ -76,10 +186,10 @@ struct PeerQuestions {
     changed: Notify,
 }
 
-/// One progress slot per peer, regardless of how many gates are engaged. A map entry owns one
-/// request and one replaceable answer per outstanding gate. No update has a separate queue.
+/// One progress slot per peer, regardless of how many drains are outstanding. A map entry owns one
+/// question and one replaceable update per outstanding drain. No update has a separate queue.
 #[derive(Default)]
-pub(in crate::application) struct EntityDrainPeers {
+pub(in crate::application) struct DrainPeers {
     peers: Arc<Mutex<BTreeMap<ClusterNodeName, Arc<PeerQuestions>>>>,
     exchanges: TaskTracker,
 }
@@ -94,12 +204,152 @@ impl Drop for RegisteredQuestion {
         self.peer
             .pending
             .lock()
-            .remove(&self.question.request.coordination);
+            .remove(self.question.watch.coordination());
         self.peer.changed.notify_waiters();
     }
 }
 
-impl EntityDrainPeers {
+/// When a coordinator asks a node again after the node's question ended without an answer.
+/// Nothing is asked again on a timer: the operation's own ceiling ends a wait for an event that
+/// never comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::application) enum AskAgain {
+    /// At once.
+    Now,
+    /// Once membership lists the node live again: its question ended because it left.
+    OnceLive,
+    /// Once the node's run that the question reached ended, by a restart or by leaving, and the
+    /// node is live again: the question failed in a way that repeats while that run lasts. With
+    /// no run known, once the node left and returned.
+    AfterRunEnds(Option<u64>),
+}
+
+impl AskAgain {
+    pub(in crate::application) async fn wait(
+        self,
+        interconnect: &Transport,
+        node: &ClusterNodeName,
+    ) {
+        match self {
+            Self::Now => {}
+            Self::OnceLive => interconnect.target_returned(node).await,
+            Self::AfterRunEnds(Some(run)) => {
+                interconnect.peer_run_ended(node, run).await;
+                interconnect.target_returned(node).await;
+            }
+            Self::AfterRunEnds(None) => {
+                interconnect.target_left(node).await;
+                interconnect.target_returned(node).await;
+            }
+        }
+    }
+}
+
+/// Why a node's question ended without its answer.
+#[derive(Debug, thiserror::Error)]
+pub(in crate::application) enum DrainAskError {
+    /// The exchange's report is beneath.
+    #[error("the drain question to node '{node}' ended without an answer")]
+    Unanswered { node: ClusterNodeName },
+    #[error("node '{node}' refused the drain question: {failure}")]
+    Refused {
+        node: ClusterNodeName,
+        failure: RemoteOperationFailure,
+    },
+    #[error("node '{node}' answered a drain question that stands until it is withdrawn")]
+    AnsweredStanding { node: ClusterNodeName },
+    /// The interconnect's report is beneath.
+    #[error("this node could not identify a drain question to node '{node}'")]
+    Identity { node: ClusterNodeName },
+}
+
+/// A question that ended without its answer, and when to ask its node again.
+pub(in crate::application) struct UnansweredDrain {
+    pub(in crate::application) report: Report<DrainAskError>,
+    pub(in crate::application) ask_again: AskAgain,
+}
+
+impl UnansweredDrain {
+    /// A standing question that `node`'s run `run` answered, which a node never does.
+    pub(in crate::application) fn answered_standing(
+        node: &ClusterNodeName,
+        run: Option<u64>,
+    ) -> Self {
+        Self {
+            report: Report::new(DrainAskError::AnsweredStanding { node: node.clone() }),
+            ask_again: AskAgain::AfterRunEnds(run),
+        }
+    }
+}
+
+/// A question asked of a peer, with the run of the peer it reached.
+pub(in crate::application) struct AskedPeer<Status> {
+    pub(in crate::application) run: Option<u64>,
+    pub(in crate::application) answer: Result<Status, UnansweredDrain>,
+}
+
+impl SessionServiceImpl {
+    /// Asks peer `node` the question `question` builds from a fresh coordination identity, and
+    /// waits for its answer, reporting each reading the node announces meanwhile to `observe`.
+    pub(in crate::application) async fn ask_peer_drain<Asked: AskedDrain>(
+        &self,
+        node: &ClusterNodeName,
+        question: impl FnOnce(CoordinationIdentity) -> Asked,
+        observe: impl FnMut(Asked::Status),
+    ) -> AskedPeer<Asked::Status> {
+        // The run is read before the question goes out: a restart after it ends the run the
+        // question reached, so a failure asks again at once rather than waiting for the next run.
+        let run = self.inner.interconnect.peer_run(node);
+        let coordination = match self.inner.interconnect.next_coordination_identity() {
+            Ok(coordination) => coordination,
+            Err(error) => {
+                return AskedPeer {
+                    run,
+                    answer: Err(UnansweredDrain {
+                        report: error
+                            .change_context(DrainAskError::Identity { node: node.clone() }),
+                        ask_again: AskAgain::AfterRunEnds(run),
+                    }),
+                };
+            }
+        };
+        let question = question(coordination);
+        tracing::debug!(
+            %node,
+            domain = question.domain().as_str(),
+            kind = Asked::KIND,
+            "drain question asked"
+        );
+        let answer = match self
+            .inner
+            .drain_peers
+            .ask(self, node, question, observe)
+            .await
+        {
+            Ok(Ok(status)) => Ok(status),
+            Ok(Err(failure)) => Err(UnansweredDrain {
+                report: Report::new(DrainAskError::Refused {
+                    node: node.clone(),
+                    failure,
+                }),
+                ask_again: AskAgain::AfterRunEnds(run),
+            }),
+            Err(error) => {
+                let ask_again = match error.current_context() {
+                    RequestError::TargetLeft { .. } => AskAgain::OnceLive,
+                    _ => AskAgain::AfterRunEnds(run),
+                };
+                Err(UnansweredDrain {
+                    report: error.change_context(DrainAskError::Unanswered { node: node.clone() }),
+                    ask_again,
+                })
+            }
+        };
+        AskedPeer { run, answer }
+    }
+}
+
+impl DrainPeers {
     /// The node can still ask its peers while moving its own work. Reap the exchange tasks after
     /// the move phase ends and the drain-support signal is cancelled.
     pub(in crate::application) async fn finish(&self) {
@@ -114,7 +364,7 @@ impl EntityDrainPeers {
         &self,
         service: &SessionServiceImpl,
         node: &ClusterNodeName,
-        request: EntityDrainRequest,
+        watch: DrainWatch,
     ) -> Result<RegisteredQuestion, Report<RequestError>> {
         use std::collections::btree_map::Entry;
 
@@ -130,18 +380,19 @@ impl EntityDrainPeers {
             ),
         };
         let (answer, _) = watch::channel(None);
-        let question = Arc::new(PendingQuestion { request, answer });
+        let question = Arc::new(PendingQuestion { watch, answer });
         {
             let mut pending = peer.pending.lock();
-            match pending.entry(question.request.coordination.clone()) {
+            match pending.entry(question.watch.coordination().clone()) {
                 Entry::Vacant(entry) => {
                     entry.insert(question.clone());
                 }
                 Entry::Occupied(_) => {
                     return Err(Report::new(RequestError::Stream {
                         node: node.clone(),
-                        request: EntityDrainExchange::NAME,
-                        reason: "a drain question for this gate is already outstanding".to_owned(),
+                        request: DrainExchange::NAME,
+                        reason: "a drain question with this identity is already outstanding"
+                            .to_owned(),
                     }));
                 }
             }
@@ -160,33 +411,45 @@ impl EntityDrainPeers {
         Ok(RegisteredQuestion { peer, question })
     }
 
-    pub(super) async fn ask(
+    /// Asks `node` the `question` and waits for its answer, reporting each reading the node
+    /// announces meanwhile to `observe`. The question is cancelled on the peer when the caller
+    /// drops the future.
+    pub(in crate::application) async fn ask<Asked: AskedDrain>(
         &self,
         service: &SessionServiceImpl,
         node: &ClusterNodeName,
-        request: EntityDrainRequest,
-        mut observe: impl FnMut(EntityDrainStatusEnvelope),
-    ) -> Result<DrainAnswer, Report<RequestError>> {
+        question: Asked,
+        mut observe: impl FnMut(Asked::Status),
+    ) -> Result<Result<Asked::Status, RemoteOperationFailure>, Report<RequestError>> {
         let target_left = service.inner.interconnect.target_left(node);
         tokio::pin!(target_left);
         if !service.inner.interconnect.target_is_live(node) {
             return Err(target_left_error(node));
         }
-        let registered = self.register(service, node, request)?;
+        let registered = self.register(service, node, question.into_watch())?;
         let mut answers = registered.question.answer.subscribe();
         loop {
             nervix_primitives::task::consume_budget().await;
             let answer = answers.borrow_and_update().clone();
             match answer {
-                Some(DrainUpdate::Answer(Ok(status))) if !status.is_drained() => observe(status),
-                Some(DrainUpdate::Answer(result)) => return Ok(result),
-                Some(DrainUpdate::ConnectionEnded(reason)) => {
+                Some(QuestionUpdate::Pending(status)) => match Asked::status_of(status) {
+                    Some(status) => observe(status),
+                    None => return Err(foreign_status_error(node)),
+                },
+                Some(QuestionUpdate::Answered(Ok(status))) => {
+                    return match Asked::status_of(status) {
+                        Some(status) => Ok(Ok(status)),
+                        None => Err(foreign_status_error(node)),
+                    };
+                }
+                Some(QuestionUpdate::Answered(Err(failure))) => return Ok(Err(failure)),
+                Some(QuestionUpdate::ConnectionEnded(reason)) => {
                     if !service.inner.interconnect.target_is_live(node) {
                         return Err(target_left_error(node));
                     }
                     return Err(Report::new(RequestError::Stream {
                         node: node.clone(),
-                        request: EntityDrainExchange::NAME,
+                        request: DrainExchange::NAME,
                         reason,
                     }));
                 }
@@ -209,14 +472,24 @@ impl EntityDrainPeers {
 fn target_left_error(node: &ClusterNodeName) -> Report<RequestError> {
     Report::new(RequestError::TargetLeft {
         node: node.clone(),
-        request: EntityDrainExchange::NAME,
+        request: DrainExchange::NAME,
+    })
+}
+
+/// A peer that answered a question with the status of another kind of question broke the
+/// exchange's contract.
+fn foreign_status_error(node: &ClusterNodeName) -> Report<RequestError> {
+    Report::new(RequestError::Stream {
+        node: node.clone(),
+        request: DrainExchange::NAME,
+        reason: "the peer answered a drain question with another question's status".to_owned(),
     })
 }
 
 fn shutting_down_error(node: &ClusterNodeName) -> Report<RequestError> {
     Report::new(RequestError::ShuttingDown {
         node: node.clone(),
-        request: EntityDrainExchange::NAME,
+        request: DrainExchange::NAME,
     })
 }
 
@@ -282,7 +555,7 @@ fn retire_peer_exchange(
     registry.remove(node);
     let reason = format!("{error:#}");
     for question in pending.values() {
-        question.publish(DrainUpdate::ConnectionEnded(reason.clone()));
+        question.publish(QuestionUpdate::ConnectionEnded(reason.clone()));
     }
     true
 }
@@ -292,8 +565,12 @@ async fn exchange_with_peer(
     node: &ClusterNodeName,
     peer: &PeerQuestions,
 ) -> Result<(), Report<RequestError>> {
+    // A peer that is starting can take the stream before it registered the exchange's handler. It
+    // refuses the opening until it has, and the opening is made again as a refused request is sent
+    // again: at once on a new connection, or after the pause every retry towards a node waits.
     let (requests, mut answers) = transport
-        .open_duplex_stream(node, EntityDrainExchange)
+        .retry_duplex::<DrainExchange>(node)
+        .until_answered(|| transport.open_duplex_stream(node, DrainExchange))
         .await?;
     nervix_primitives::select! {
         result = send_questions(requests, peer) => result,
@@ -302,7 +579,7 @@ async fn exchange_with_peer(
 }
 
 async fn send_questions(
-    mut requests: DuplexSender<EntityDrainExchange>,
+    mut requests: DuplexSender<DrainExchange>,
     peer: &PeerQuestions,
 ) -> Result<(), Report<RequestError>> {
     let mut sent = BTreeMap::<CoordinationIdentity, Arc<PendingQuestion>>::new();
@@ -313,14 +590,14 @@ async fn send_questions(
         for (identity, question) in &sent {
             if !pending.contains_key(identity) && !question.answered() {
                 requests
-                    .send(EntityDrainQuestion::Cancel(identity.clone()))
+                    .send(DrainQuestion::Cancel(identity.clone()))
                     .await?;
             }
         }
         for (identity, question) in &pending {
             if !sent.contains_key(identity) && !question.answered() {
                 requests
-                    .send(EntityDrainQuestion::Watch(question.request.clone()))
+                    .send(DrainQuestion::Watch(question.watch.clone()))
                     .await?;
             }
         }
@@ -330,32 +607,42 @@ async fn send_questions(
 }
 
 async fn receive_answers(
-    answers: &mut DuplexReceiver<EntityDrainExchange>,
+    answers: &mut DuplexReceiver<DrainExchange>,
     peer: &PeerQuestions,
     node: &ClusterNodeName,
 ) -> Result<(), Report<RequestError>> {
-    while let Some(EntityDrainProgress {
+    while let Some(DrainProgress {
         coordination,
-        result,
+        update,
     }) = answers.next().await?
     {
         nervix_primitives::task::consume_budget().await;
         let question = peer.pending.lock().get(&coordination).cloned();
         if let Some(question) = question {
-            question.publish(DrainUpdate::Answer(result));
+            question.publish(match update {
+                DrainUpdate::Pending(status) => QuestionUpdate::Pending(status),
+                DrainUpdate::Answered(result) => QuestionUpdate::Answered(result),
+            });
         }
     }
     Err(Report::new(RequestError::Stream {
         node: node.clone(),
-        request: EntityDrainExchange::NAME,
+        request: DrainExchange::NAME,
         reason: "the peer closed its drain answers".to_owned(),
     }))
 }
 
 #[derive(Default)]
 struct PendingProgress {
-    latest: Mutex<BTreeMap<CoordinationIdentity, EntityDrainStatusEnvelope>>,
+    latest: Mutex<BTreeMap<CoordinationIdentity, DrainStatus>>,
     changed: Notify,
+}
+
+impl PendingProgress {
+    fn report(&self, identity: &CoordinationIdentity, status: DrainStatus) {
+        self.latest.lock().insert(identity.clone(), status);
+        self.changed.notify_waiters();
+    }
 }
 
 type LocalDrain = BoxFuture<'static, (CoordinationIdentity, Option<DrainAnswer>)>;
@@ -363,57 +650,38 @@ type LocalDrain = BoxFuture<'static, (CoordinationIdentity, Option<DrainAnswer>)
 struct IncomingExchange {
     service: SessionServiceImpl,
     context: RequestContext,
-    items: DuplexItems<EntityDrainQuestion>,
+    items: DuplexItems<DrainQuestion>,
     cancellation: BTreeMap<CoordinationIdentity, CancellationToken>,
     drains: FuturesUnordered<LocalDrain>,
     progress: Arc<PendingProgress>,
 }
 
 impl IncomingExchange {
-    fn start_question(
-        &mut self,
-        identity: CoordinationIdentity,
-        hold: HeldEntityDrain,
-        #[cfg(feature = "testing")] domain: DomainName,
-    ) {
+    /// Answers `watch` on this node, reporting its progress to the exchange until the answer.
+    fn start_question(&mut self, watch: DrainWatch) {
+        let identity = watch.coordination().clone();
         let service = self.service.clone();
         let progress = self.progress.clone();
         let cancelled = CancellationToken::new();
         self.cancellation
             .insert(identity.clone(), cancelled.clone());
         self.drains.push(Box::pin(async move {
+            let report = |status| progress.report(&identity, status);
             let result = cancelled
-                .run_until_cancelled_owned(async {
-                    #[cfg(feature = "testing")]
-                    service
-                        .inner
-                        .runtime
-                        .fault_injection()
-                        .pause_entity_drain_if_armed(
-                            service.inner.consensus.local_node_id(),
-                            &domain,
-                        )
-                        .await;
-                    service
-                        .answer_local_entity_drain(hold, |status| {
-                            progress.latest.lock().insert(identity.clone(), status);
-                            progress.changed.notify_waiters();
-                        })
-                        .await
-                })
+                .run_until_cancelled_owned(service.answer_drain_question(watch, report))
                 .await;
             (identity, result)
         }));
     }
 
-    async fn next(&mut self) -> Option<Result<EntityDrainProgress, Report<StreamHandlerError>>> {
+    async fn next(&mut self) -> Option<Result<DrainProgress, Report<StreamHandlerError>>> {
         loop {
             nervix_primitives::task::consume_budget().await;
             let changed = self.progress.changed.notified();
             if let Some((coordination, status)) = self.progress.latest.lock().pop_first() {
-                return Some(Ok(EntityDrainProgress {
+                return Some(Ok(DrainProgress {
                     coordination,
-                    result: Ok(status),
+                    update: DrainUpdate::Pending(status),
                 }));
             }
             nervix_primitives::select! {
@@ -422,33 +690,23 @@ impl IncomingExchange {
                     self.progress.latest.lock().remove(&coordination);
                     self.cancellation.remove(&coordination);
                     if let Some(result) = result {
-                        return Some(Ok(EntityDrainProgress { coordination, result }));
+                        return Some(Ok(DrainProgress {
+                            coordination,
+                            update: DrainUpdate::Answered(result),
+                        }));
                     }
                 }
                 item = self.items.next() => match item {
-                    Ok(Some(ChargedItem { item: EntityDrainQuestion::Watch(request), charge }))
-                        if self.context.authenticates(&request.coordination) =>
+                    Ok(Some(ChargedItem { item: DrainQuestion::Watch(watch), charge }))
+                        if self.context.authenticates(watch.coordination()) =>
                     {
-                        if self.cancellation.contains_key(&request.coordination) {
+                        drop(charge);
+                        if self.cancellation.contains_key(watch.coordination()) {
                             continue;
                         }
-                        let hold = self.service.inner.runtime.entity_drain(&request);
-                        let identity = request.coordination;
-                        drop(charge);
-                        match hold {
-                            Ok(hold) => self.start_question(
-                                identity,
-                                hold,
-                                #[cfg(feature = "testing")]
-                                request.domain,
-                            ),
-                            Err(failure) => return Some(Ok(EntityDrainProgress {
-                                coordination: identity,
-                                result: Err(failure),
-                            })),
-                        }
+                        self.start_question(watch);
                     }
-                    Ok(Some(ChargedItem { item: EntityDrainQuestion::Cancel(coordination), charge: _ }))
+                    Ok(Some(ChargedItem { item: DrainQuestion::Cancel(coordination), charge: _ }))
                         if self.context.authenticates(&coordination) =>
                     {
                         if let Some(cancel) = self.cancellation.get(&coordination) {
@@ -456,7 +714,7 @@ impl IncomingExchange {
                         }
                     }
                     Ok(Some(_)) => return Some(Err(Report::new(StreamHandlerError::new(
-                        "the gate does not belong to the authenticated coordinator process",
+                        "the question does not belong to the authenticated coordinator process",
                     )))),
                     Ok(None) => return None,
                     Err(error) => return Some(Err(error)),
@@ -468,13 +726,13 @@ impl IncomingExchange {
 }
 
 impl SessionServiceImpl {
-    pub(in crate::application) fn register_entity_drain_handler(
+    pub(in crate::application) fn register_drain_handler(
         &self,
     ) -> Result<(), Report<HandlerRegistrationError>> {
         let service = self.clone();
         self.inner
             .interconnect
-            .register_duplex_handler::<EntityDrainExchange, _, _>(move |context, _, items| {
+            .register_duplex_handler::<DrainExchange, _, _>(move |context, _, items| {
                 let exchange = IncomingExchange {
                     service: service.clone(),
                     context,
@@ -493,5 +751,163 @@ impl SessionServiceImpl {
                     )))
                 }
             })
+    }
+
+    /// Answers one drain question a peer coordinator asked this node, announcing each new reading
+    /// to `progress` until the answer. The exchange authenticated the question's coordination
+    /// identity as the peer's, so its coordinator is the asking node.
+    async fn answer_drain_question(
+        &self,
+        watch: DrainWatch,
+        mut progress: impl FnMut(DrainStatus),
+    ) -> DrainAnswer {
+        #[cfg(feature = "testing")]
+        if let Some(question) = crate::fault_injection::HeldDomainQuestion::of(&watch) {
+            self.inner
+                .runtime
+                .fault_injection()
+                .pause_domain_question_if_armed(
+                    self.inner.consensus.local_node_id(),
+                    watch.domain(),
+                    question,
+                )
+                .await;
+        }
+        match watch {
+            DrainWatch::Entity(request) => {
+                // The question binds to the real gate before a test may hold it.
+                let hold = self.inner.runtime.entity_drain(&request)?;
+                #[cfg(feature = "testing")]
+                self.inner
+                    .runtime
+                    .fault_injection()
+                    .pause_entity_drain_if_armed(
+                        self.inner.consensus.local_node_id(),
+                        &request.domain,
+                    )
+                    .await;
+                self.answer_local_entity_drain(hold, |status| {
+                    progress(DrainStatus::Entity(status));
+                })
+                .await
+                .map(DrainStatus::Entity)
+            }
+            DrainWatch::PausedDomain(request) => {
+                // A standing question: the node announces its readings until the coordinator
+                // withdraws it, and never answers.
+                match self
+                    .answer_paused_domain_drain(&request.domain, request.revision, |status| {
+                        progress(DrainStatus::PausedDomain(status));
+                    })
+                    .await {}
+            }
+            DrainWatch::BackupCut(request) => self
+                .answer_backup_cut_drain(
+                    request.coordination.coordinator(),
+                    &request.domain,
+                    request.step,
+                    |status| progress(DrainStatus::BackupCut(status)),
+                )
+                .await
+                .map(DrainStatus::BackupCut),
+            DrainWatch::DropReport(request) => self
+                .answer_drop_report(
+                    request.coordination.coordinator(),
+                    &request.domain,
+                    request.revision,
+                    request.through_revision,
+                )
+                .await
+                .map(DrainStatus::DropReport),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nervix_interconnect::{
+        DomainDrainStatusEnvelope, DrainStatus, EntityDrainRequest, EntityDrainStatusEnvelope,
+        PausedDomainDrainRequest,
+        backup::{BackupCutDrainRequest, BackupDrainStatus},
+        entity_drop::{DropReportAnswer, DropReportRequest},
+    };
+
+    use super::AskedDrain;
+
+    /// Which questions take `status` as theirs, in the order entity gate, paused domain, backup
+    /// cut and drop report.
+    fn takers(status: &DrainStatus) -> [bool; 4] {
+        [
+            EntityDrainRequest::status_of(status.clone()).is_some(),
+            PausedDomainDrainRequest::status_of(status.clone()).is_some(),
+            BackupCutDrainRequest::status_of(status.clone()).is_some(),
+            DropReportRequest::status_of(status.clone()).is_some(),
+        ]
+    }
+
+    /// A question takes only the status of its own kind, unchanged. A status of another kind is
+    /// no answer to it, which ends the exchange as a broken contract.
+    #[test]
+    fn a_question_takes_only_the_status_of_its_own_kind() {
+        let entity = EntityDrainStatusEnvelope {
+            buffered_relay_batches: 1,
+            node_work_items: 2,
+            outstanding_acks: 3,
+            emitter_publishing: Vec::new(),
+        };
+        let paused = DomainDrainStatusEnvelope {
+            active_ingestors: 1,
+            active_generators: 2,
+            outstanding_acks: 3,
+            buffered_emitter_messages: 4,
+            emitter_publishing: Vec::new(),
+        };
+        let cut = BackupDrainStatus {
+            admitting_ingestors: 1,
+            active_generators: 2,
+            admitted_acks: 3,
+            admitting_relays: 4,
+            buffered_relay_batches: 5,
+            node_work_items: 6,
+            buffered_emitter_messages: 7,
+            publishing_emitters: 8,
+            parked_required_waits: 9,
+            force_flush_obligations: 10,
+        };
+        let dropped = DropReportAnswer::Unknown;
+
+        assert_eq!(
+            takers(&DrainStatus::Entity(entity.clone())),
+            [true, false, false, false]
+        );
+        assert_eq!(
+            takers(&DrainStatus::PausedDomain(paused.clone())),
+            [false, true, false, false]
+        );
+        assert_eq!(
+            takers(&DrainStatus::BackupCut(cut.clone())),
+            [false, false, true, false]
+        );
+        assert_eq!(
+            takers(&DrainStatus::DropReport(dropped.clone())),
+            [false, false, false, true]
+        );
+
+        assert_eq!(
+            EntityDrainRequest::status_of(DrainStatus::Entity(entity.clone())),
+            Some(entity)
+        );
+        assert_eq!(
+            PausedDomainDrainRequest::status_of(DrainStatus::PausedDomain(paused.clone())),
+            Some(paused)
+        );
+        assert_eq!(
+            BackupCutDrainRequest::status_of(DrainStatus::BackupCut(cut.clone())),
+            Some(cut)
+        );
+        assert_eq!(
+            DropReportRequest::status_of(DrainStatus::DropReport(dropped.clone())),
+            Some(dropped)
+        );
     }
 }
