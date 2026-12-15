@@ -652,7 +652,16 @@ impl SessionServiceImpl {
             .execute_persistent_command(&execution, &mut subscriptions)
             .await;
         if command_awaits_recovery(&result) {
-            return Some(command_failure(&result));
+            let failure = command_failure(&result);
+            if failure.is_fatal() {
+                error!(
+                    reference = %execution.reference,
+                    error = %result.message,
+                    "failed to resume command execution; not retried until a later tenure or a \
+                     restart"
+                );
+            }
+            return Some(failure);
         }
         match self
             .record_command_outcome(execution.reference.clone(), owner, request_digest, &result)
@@ -1576,6 +1585,9 @@ fn command_failure(result: &CommandResult) -> StepFailure {
         | CommandDisposition::OutcomeUnknown(OutcomeUnknownCause::LeadershipLost) => {
             StepFailure::Leadership
         }
+        CommandDisposition::OutcomeUnknown(OutcomeUnknownCause::WriteRefused(refusal)) => {
+            StepFailure::from(*refusal)
+        }
         _ => StepFailure::Inputs,
     }
 }
@@ -1765,8 +1777,9 @@ mod tests {
     use nervix_recovery::Discarded as _;
 
     use super::*;
-    use crate::application::test_fixtures::{
-        TestService, build_test_service, test_execution_reference,
+    use crate::application::{
+        maintenance::{ApplyingRefusal, FatalCause},
+        test_fixtures::{TestService, build_test_service, test_execution_reference},
     };
     #[cfg(feature = "testing")]
     use crate::{
@@ -2418,6 +2431,7 @@ mod tests {
         for cause in [
             OutcomeUnknownCause::LeadershipLost,
             OutcomeUnknownCause::StillApplying,
+            OutcomeUnknownCause::WriteRefused(ApplyingRefusal::LogFull),
             OutcomeUnknownCause::NotYetAuthoritative,
         ] {
             let result = outcome_unknown(cause, "the admitted command needs recovery".to_string());
@@ -2425,6 +2439,37 @@ mod tests {
             assert_eq!(
                 durable_command_result(&result, &holder()),
                 Err(Box::new(result))
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_kept_applying_by_a_refused_write_waits_for_what_clears_the_refusal() {
+        let cases = [
+            (OutcomeUnknownCause::StillApplying, StepFailure::Inputs),
+            (
+                OutcomeUnknownCause::WriteRefused(ApplyingRefusal::LogFull),
+                StepFailure::LogRoom,
+            ),
+            (
+                OutcomeUnknownCause::WriteRefused(ApplyingRefusal::Fatal(FatalCause::Storage)),
+                StepFailure::Fatal(FatalCause::Storage),
+            ),
+            (
+                OutcomeUnknownCause::WriteRefused(ApplyingRefusal::Fatal(
+                    FatalCause::BrokenInvariant,
+                )),
+                StepFailure::Fatal(FatalCause::BrokenInvariant),
+            ),
+            (OutcomeUnknownCause::LeadershipLost, StepFailure::Leadership),
+        ];
+        for (cause, expected) in cases {
+            let result =
+                outcome_unknown(cause, "the admitted command is still applying".to_string());
+            assert_eq!(
+                command_failure(&result),
+                expected,
+                "a resumed command left {cause:?}"
             );
         }
     }

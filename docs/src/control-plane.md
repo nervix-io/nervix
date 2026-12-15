@@ -156,14 +156,15 @@ off from the majority, attempts no maintenance write and logs nothing on a timer
 consensus confirms its lease again or another node leads. A retained log without room for a write
 holds the maintenance's writes until a purge or truncation makes room. A recovery whose domain drain
 spent its `DOMAIN_DRAIN_TIMEOUT` starts again at once. Any other failed step runs again when one of
-the inputs above changes. An expiry, a tombstone removal, a history reclamation or a commit recovery
-that fails in one of two ways is reported once, as an error, and never retried by the tenure that
-saw it: a failure that only a defect in Nervix can cause, such as recorded commit progress that
-contradicts its plan, a commit or maintenance task that panicked, or consensus answering a write
-with a response of the wrong kind; and a failure of consensus storage. Its work stays where it
-stopped until a later leader tenure or a restart takes it up. A resumed command reports only the
-outcome its client would see, so a resumption that fails for another reason than leadership runs
-again when an input changes; a failed consensus store commits nothing more, so no input follows.
+the inputs above changes. An expiry, a tombstone removal, a history reclamation, a commit recovery
+or a resumed command that fails in one of two ways is reported once, as an error, and never retried
+by the tenure that saw it: a failure that only a defect in Nervix can cause, such as recorded commit
+progress that contradicts its plan, a commit or maintenance task that panicked, or consensus
+answering a write with a response of the wrong kind; and a failure of consensus storage. Its work
+stays where it stopped until a later leader tenure or a restart takes it up. A resumed command keeps
+the consensus failure beneath the outcome its client would see: when consensus refuses the record of
+its outcome, or the recovery of an orphaned domain pause it needs, the command waits for log room or
+is reported and parked as above, while its client still sees it applying.
 
 ## Replicated Plexus Transactions
 

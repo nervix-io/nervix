@@ -18,7 +18,7 @@ use error_stack::Report;
 use nervix_consensus::{ConsensusError, LeadershipObservation};
 use thiserror::Error;
 
-use super::{FatalCause, StepFailure};
+use super::{ApplyingRefusal, FatalCause, StepFailure};
 
 /// An operation above the consensus failure, as the caller of a write adds one.
 #[derive(Debug, Error)]
@@ -94,6 +94,48 @@ fn a_report_is_classified_by_the_consensus_failure_beneath_its_operation() {
     assert_eq!(
         StepFailure::of_report(&local),
         StepFailure::Inputs,
+        "a failure without a consensus cause waits for a new input"
+    );
+}
+
+#[test]
+fn a_refusal_that_keeps_a_command_applying_names_only_what_no_committed_change_announces() {
+    let refusals = [
+        (ApplyingRefusal::LogFull, log_full()),
+        (
+            ApplyingRefusal::Fatal(FatalCause::Storage),
+            ConsensusError::RaftWrite,
+        ),
+        (
+            ApplyingRefusal::Fatal(FatalCause::BrokenInvariant),
+            ConsensusError::UnexpectedResponse,
+        ),
+    ];
+    for (refusal, error) in refusals {
+        let report = Report::new(error).change_context(MaintenanceWrite);
+        assert_eq!(
+            ApplyingRefusal::of_report(&report),
+            Some(refusal),
+            "the refusal a still-applying command keeps"
+        );
+        assert_eq!(
+            StepFailure::from(refusal),
+            StepFailure::of_report(&report),
+            "{refusal:?} waits for what clears the write it refused"
+        );
+    }
+    let lease = Report::new(ConsensusError::LeadershipLost {
+        observed: LeadershipObservation::UnconfirmedLease { term: 3 },
+    });
+    assert_eq!(
+        ApplyingRefusal::of_report(&lease),
+        None,
+        "write readiness announces that a lease refusal cleared"
+    );
+    let conflict = Report::new(MaintenanceWrite);
+    assert_eq!(
+        ApplyingRefusal::of_report(&conflict),
+        None,
         "a failure without a consensus cause waits for a new input"
     );
 }

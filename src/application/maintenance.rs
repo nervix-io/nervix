@@ -23,6 +23,6 @@ mod leader;
 mod staging;
 
 pub(in crate::application) use archives::run_archive_retention;
-pub(in crate::application) use failure::StepFailure;
+pub(in crate::application) use failure::{ApplyingRefusal, FatalCause, StepFailure};
 pub(in crate::application) use leader::{LeaderPass, LeaderWork, run_leader_maintenance};
 pub(in crate::application) use staging::{StagingRound, run_restore_staging_maintenance};

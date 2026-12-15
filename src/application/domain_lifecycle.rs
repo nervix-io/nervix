@@ -38,6 +38,7 @@ use super::{
     command_result::{CommandDisposition, CommandResult, OutcomeUnknownCause},
     domain_clock::current_timestamp,
     entity_gate::DrainOutstanding,
+    maintenance::ApplyingRefusal,
     model_mutation::{command_error, command_ok, command_ok_already_existed},
     session_service::{ApplicationBound, SessionServiceImpl},
     transaction::{QuiescenceAttempt, TransactionStepImpactRecorder},
@@ -930,8 +931,13 @@ impl SessionServiceImpl {
                     .consensus_error_response(error.current_context(), format!("{error:#}"))
                     .await;
                 if let CommandDisposition::Failed = response.disposition {
-                    response.disposition =
-                        CommandDisposition::OutcomeUnknown(OutcomeUnknownCause::StillApplying);
+                    // What clears the refusal decides when the leader resumes the command; a
+                    // session sees it still applying either way.
+                    let cause = match ApplyingRefusal::of_report(&error) {
+                        Some(refusal) => OutcomeUnknownCause::WriteRefused(refusal),
+                        None => OutcomeUnknownCause::StillApplying,
+                    };
+                    response.disposition = CommandDisposition::OutcomeUnknown(cause);
                     response.message.push_str(
                         "; orphaned pause recovery was not confirmed; retry with the same \
                          execution reference",

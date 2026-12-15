@@ -104,6 +104,42 @@ impl StepFailure {
     }
 }
 
+/// Why a durably admitted command stays applying after consensus refused a write its application
+/// needs, when no committed change announces that the refusal cleared. The command's result keeps
+/// it, since the session's result renders every such refusal as the command still applying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::application) enum ApplyingRefusal {
+    /// The retained log is full; room in it clears the refusal.
+    LogFull,
+    /// Nothing this tenure does clears the refusal.
+    Fatal(FatalCause),
+}
+
+impl ApplyingRefusal {
+    /// The refusal a failed write's report records, unless a committed change, a new tenure or
+    /// write readiness announces that it cleared.
+    pub(in crate::application) fn of_report<C>(report: &Report<C>) -> Option<Self> {
+        match StepFailure::of_report(report) {
+            StepFailure::LogRoom => Some(Self::LogFull),
+            StepFailure::Fatal(cause) => Some(Self::Fatal(cause)),
+            StepFailure::Refused { .. }
+            | StepFailure::Leadership
+            | StepFailure::RegistrySync
+            | StepFailure::Inputs
+            | StepFailure::Again => None,
+        }
+    }
+}
+
+impl From<ApplyingRefusal> for StepFailure {
+    fn from(refusal: ApplyingRefusal) -> Self {
+        match refusal {
+            ApplyingRefusal::LogFull => Self::LogRoom,
+            ApplyingRefusal::Fatal(cause) => Self::Fatal(cause),
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "failure_tests.rs"]
 mod tests;
