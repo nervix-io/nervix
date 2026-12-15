@@ -1628,10 +1628,15 @@ impl SessionServiceImpl {
         let Some(current) = self.inner.consensus.current_transaction(&id).await else {
             return command_error(format!("transaction '{id}' is unknown"));
         };
+        // The attempt that admits the commit holds the transaction's executor from before the
+        // transaction is committing, so the leader's recovery of the committing transaction waits
+        // for this attempt instead of executing the commit in its place.
+        let mut execution = None;
         let started = match &current.state {
             TransactionState::Open(_) => match self.prepare_transaction_commit(&current).await {
                 Ok(prepared) => {
                     let fenced_preview = expected_preview.unwrap_or(prepared.expected_preview);
+                    let executor = self.transaction_executor(&id).lock_owned().await;
                     match self
                         .inner
                         .consensus
@@ -1645,8 +1650,12 @@ impl SessionServiceImpl {
                         )
                         .await
                     {
-                        Ok(transaction) => transaction,
+                        Ok(transaction) => {
+                            execution = Some(executor);
+                            transaction
+                        }
                         Err(error) => {
+                            self.release_unexecuted_commit(&id, executor);
                             return self.transaction_commit_admission_response(error).await;
                         }
                     }
@@ -1672,15 +1681,23 @@ impl SessionServiceImpl {
             }
         };
         let finished = if matches!(started.state, TransactionState::Finished(_)) {
+            if let Some(execution) = execution.take() {
+                self.release_unexecuted_commit(&id, execution);
+            }
             Ok(started)
         } else {
             if started.statements.is_empty() {
                 self.pause_transaction_commit_if_armed(&started).await;
-                self.inner
+                let finished = self
+                    .inner
                     .consensus
                     .finish_empty_transaction_commit(id.clone(), current_timestamp())
                     .await
-                    .change_context(TransactionCommitError::Proposal)
+                    .change_context(TransactionCommitError::Proposal);
+                if let Some(execution) = execution.take() {
+                    self.release_unexecuted_commit(&id, execution);
+                }
+                finished
             } else {
                 // A replicated commit owns its execution independently of the session. Keep its
                 // model-mutation future off the session's poll stack as well.
@@ -1689,7 +1706,16 @@ impl SessionServiceImpl {
                 let commit = self
                     .inner
                     .service_tasks
-                    .spawn(async move { service.execute_replicated_commit(&commit_id).await })
+                    .spawn(async move {
+                        match execution {
+                            Some(execution) => {
+                                service
+                                    .execute_replicated_commit_locked(&commit_id, execution)
+                                    .await
+                            }
+                            None => service.execute_replicated_commit(&commit_id).await,
+                        }
+                    })
                     .await;
                 match commit {
                     Ok(Some(result)) => result,
@@ -1790,15 +1816,29 @@ impl SessionServiceImpl {
         &self,
         id: &str,
     ) -> Result<ReplicatedTransaction, Report<TransactionCommitError>> {
-        let execution = self
-            .inner
+        let execution_guard = self.transaction_executor(id).lock_owned().await;
+        self.execute_replicated_commit_locked(id, execution_guard)
+            .await
+    }
+
+    /// The executor of transaction `id`'s commit: only the attempt that holds it runs the commit.
+    fn transaction_executor(&self, id: &str) -> StdArc<nervix_primitives::sync::Mutex<()>> {
+        self.inner
             .transaction_executions
             .entry(id.to_string())
             .or_insert_with(|| StdArc::new(nervix_primitives::sync::Mutex::new(())))
-            .clone();
-        let execution_guard = execution.lock_owned().await;
-        self.execute_replicated_commit_locked(id, execution_guard)
-            .await
+            .clone()
+    }
+
+    /// Ends an attempt that held transaction `id`'s executor without running its commit. The
+    /// executor goes with it unless another attempt holds it or waits for it: the map's own
+    /// reference is then its only one, and a new attempt takes a reference only under the same
+    /// shard lock.
+    fn release_unexecuted_commit(&self, id: &str, execution: OwnedMutexGuard<()>) {
+        drop(execution);
+        self.inner
+            .transaction_executions
+            .remove_if(id, |_, executor| StdArc::strong_count(executor) == 1);
     }
 
     async fn execute_replicated_commit_locked(
@@ -2569,13 +2609,7 @@ impl SessionServiceImpl {
     /// and a permit held while waiting for that commit would hold back the recovery of a
     /// transaction nobody runs.
     async fn recover_committing_transaction(&self, id: String) -> Option<StepFailure> {
-        let execution = self
-            .inner
-            .transaction_executions
-            .entry(id.clone())
-            .or_insert_with(|| StdArc::new(nervix_primitives::sync::Mutex::new(())))
-            .clone();
-        let execution_guard = execution.lock_owned().await;
+        let execution_guard = self.transaction_executor(&id).lock_owned().await;
         let state = self
             .inner
             .consensus
