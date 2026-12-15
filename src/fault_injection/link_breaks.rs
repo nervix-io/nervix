@@ -25,6 +25,8 @@ pub enum LinkBreakRequest {
     SubscriptionInterestVisibility,
     /// The delivery of a domain clock's progress to a node that follows it.
     DomainClockProgress,
+    /// A node's report of its application progress to the leader it observes.
+    ApplicationProgressReport,
 }
 
 /// One-shot link breaks under the next request of one kind sent to a node, each keeping whether a

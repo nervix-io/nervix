@@ -295,7 +295,7 @@ fn progress_through_partition_and_hold(run: ScenarioRun) -> Result<(), Simulatio
                     let outcome = transport
                         .request_by(
                             &reporter,
-                            ApplicationRevisionRequest,
+                            ApplicationRevisionRequest { held: None },
                             partitioned_deadline(started),
                         )
                         .await;
@@ -318,7 +318,8 @@ fn progress_through_partition_and_hold(run: ScenarioRun) -> Result<(), Simulatio
                     wait_for_liveness_recovery(&transport, &reporter).await;
                     trace.record(LEADER, "reaches the reporter again after the repair");
                     let started = Instant::now();
-                    let held_query = transport.request(&reporter, ApplicationRevisionRequest);
+                    let held_query =
+                        transport.request(&reporter, ApplicationRevisionRequest { held: None });
                     let mut held_query = std::pin::pin!(held_query);
                     // A held reply on a live link costs the query latency, never an answer.
                     let early =
@@ -372,7 +373,7 @@ fn progress_through_partition_and_hold(run: ScenarioRun) -> Result<(), Simulatio
                     wait_for_connection(&transport, &failing).await;
                     wait_for_liveness_recovery(&transport, &failing).await;
                     let answer = transport
-                        .request(&failing, ApplicationRevisionRequest)
+                        .request(&failing, ApplicationRevisionRequest { held: None })
                         .await
                         .assured("the repaired failing reporter answers its revision query");
                     assert_eq!(answer.identity, failing_identity());

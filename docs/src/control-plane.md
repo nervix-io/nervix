@@ -439,7 +439,9 @@ health targets it establishes or retires, are no input, so neither changing disc
 
 The leader's effective availability view also defines the required process incarnations for
 authoritative visibility, runtime preparation and readiness, and HTTPS listener installation.
-Connected followers fetch that view with the leader's Raft term before completing a command. If
+Connected followers follow that view, with the leader's Raft term, through a request the leader
+answers each time the view changes, and use it only while that leader and term are the ones they
+observe ([Application Progress](interconnect.md#application-progress)). If
 the leader has retired an unreachable node, a follower's independent healthy observation of that
 node does not keep its runtime barrier open. The local incarnation must still finish its own work.
 

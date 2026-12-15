@@ -3165,14 +3165,14 @@ for as long as its peer and the connection to it live:
 | Request | Direction | Result |
 | --- | --- | --- |
 | `application_progress` | Reporting incarnation to its observed leader and term | A typed receipt for its newest progress record |
-| `application_revision` | Barrier to a required incarnation | That answering incarnation's current progress record |
-| `application_completion_peers` | Barrier to the current leader | The leader's identity and term, required incarnations and received progress |
+| `application_revision` | A node's exchange with a node whose record its barriers follow | That node's progress record, once it differs from the record the request holds |
+| `application_completion_peers` | A follower's exchange with the leader of the term it observes | The leader's identity and term, required incarnations and received progress, once they differ from the view the request holds |
 | `domain_clock_attach` | Installed clock receiver to its authority | A typed attachment outcome for the addressed authority fence |
 
 The last operation establishes [clock delivery](#domain-clock-progress). The first three carry the
 observations the [command barrier](./command-completion.md#all-live-node-barriers) uses. The barrier
-keeps its command deadline, which bounds its whole wait: a slow live peer costs the barrier
-latency, and liveness ends a request to a peer that is gone.
+keeps its command deadline, which bounds its whole wait and is its only timer: a slow live peer
+costs the barrier latency, and liveness ends a request to a peer that is gone.
 
 Command completion reads the leader's effective availability view through the
 `application_completion_peers` management progress request. The response names the leader's
@@ -3200,28 +3200,49 @@ recorded, or the leadership it observes changes. The
 report carries the record and the leader and term it addressed. One report is in flight at a time
 and carries the newest record, so a burst of advances costs one report per round trip. The leader
 holds a report only when the connection's authenticated node is the node the report names and the
-leader leads the addressed term, and answers `Accepted`, `NotLeader` or `ForeignReporter`. It keeps
-the latest report of each incarnation, merges a late report without moving a phase back or taking
-an earlier failure, ends a held failure once a report prepared its revision, and keeps
-reports only from the incarnations its availability view holds live, besides the reporter. A
+leader leads the addressed term, and answers `Accepted`, `NotLeader` or `ForeignReporter`. A node
+learns of a leader only from that leader, which may lead a term before it observes that it does, so
+a node that observes no leader, or a term earlier than the addressed one, answers once it observes
+the addressed term or a later one, and `NotLeader` is final for the tenure the report addressed. The
+leader keeps the latest report of each incarnation, merges a late report without moving a phase
+back or taking an earlier failure, ends a held failure once a report prepared its revision, and
+keeps reports only from the incarnations its availability view holds live, besides the reporter. A
 barrier reads a report only for an incarnation its leader view names, so a late report from an
-earlier incarnation of that node completes nothing. A
-report the leader did not hold, or one that failed, is logged at debug level and not repeated,
-because a barrier queries a node whose report it lacks. A held report wakes the leader's barriers
-at once.
+earlier incarnation of that node completes nothing. A report stays owed until the leader of the
+tenure the node observes holds it. One that fails on the way is sent again when the link to the
+leader returns, as [Sending A Request Again](#sending-a-request-again) describes, and one the
+addressed node refused because it does not lead that tenure is owed to the next leader the node
+observes. A change of the observed leadership abandons the report in flight and owes the newest
+record to the new leader. A report refused as another node's is a defect, logged at warning level
+and not repeated. A held report wakes the leader's barriers at once.
 
-An `application_revision` progress query answers the answering incarnation's record, with every
-phase it has not reached absent. A completion barrier queries the required incarnations whose
-progress it has not received. It keeps observing reports and availability while its query batch is
-pending; a reply is unnecessary once received reports satisfy the barrier. A follower's barrier
-reads the reports the leader holds through its participant view and reads that view again every
-250 milliseconds while it waits, so it completes a revision whose other followers' query replies
-are held as long as their reports reach the leader. The batch is retained across state changes,
-rather than restarted on each report. Its owned runtime task keeps polling queries while the
-barrier reads the leader's participant view, so a probe granted an executor permit keeps
-progressing while that view request waits. Ending the barrier aborts its probe task. Queries and
-reports retain their transport deadlines, and the barrier retains its command deadline and
-leader-tenure and incarnation checks.
+Every node keeps open the exchanges its waiting barriers need, shared by all of them: one
+`application_completion_peers` exchange with the leader it observes, while it does not lead itself,
+and one `application_revision` exchange with each node whose record a barrier follows, addressed to
+the newest incarnation any barrier follows there. A barrier follows the record of every participant
+it still waits for, so a participant completes through whichever of its report to the leader and
+its own answer arrives first; the leader's own record travels in the leader's view, which answers
+each change of it, so no barrier follows it separately. Each request names what its node holds, the view or the record the
+last answer carried, and the answering node holds the request until its answer would differ. The
+leader registers for a report, an advance of its own record, a change of its availability view and
+a change of its leadership before it reads its view, and the asked node for an advance or a recorded
+failure before it reads its record, so a change between the read and the wait answers the request.
+A node answers a view request with nothing once it observes the addressed term, or a later one,
+without leading it, and holds one for a term it has not observed yet, as it holds such a report.
+One answer is in flight per exchange and carries the newest view or record, so a burst of reports
+costs one answer per round trip, and the exchange is sent again after every answer. A request that
+fails on the way is sent again when the link to its node returns. A record exchange ends once its
+node answers from another incarnation or leaves the cluster, and a view exchange follows each new
+leader the node observes. An exchange no barrier follows any more ends, which resets its stream, so
+the node that held it stops waiting on it. While nothing changes, a waiting barrier sends nothing,
+and an open exchange has no deadline of its own: it lives as long as its peer and the connection,
+as [Liveness And Deadlines](#liveness-and-deadlines) requires.
+
+An open exchange holds one of its connection's eight progress slots for as long as a barrier waits.
+Whatever the number of its waiting barriers, a node holds at most one view exchange and one record
+exchange on each peer connection, and at most one report on the connection to the leader, so at
+least five progress slots of every connection stay with `domain_clock_attach`,
+`https_listener_installation`, relay status and entity drain exchanges.
 
 These progress shapes are part of the [wire contract](#wire-contract-and-payloads). A node of
 another wire contract is refused at join, so a cluster moves to them through a coordinated stop and
@@ -3230,7 +3251,8 @@ start with every node on the same version, never a rolling restart.
 The public progress-report qualification holds the two followers' revision replies after sampling
 and a peer's health reply. One client connects before those faults, then creates a user, creates a
 relay and reads cluster status in order within one twenty-second harness budget, through the
-reports the followers send the leader. The budget includes margin over the measured multi-stage
+reports the followers send the leader and the leader's view, which reaches the followers' barriers
+while the record exchanges stay held. The budget includes margin over the measured multi-stage
 completion under parallel bulk load; it is not a product deadline. The retained client status must
 name the new relay's owner before releasing any reply. A separate direct status request to node-1
 checks that node-3 is connected while the replies remain held, so a client redirect cannot
@@ -3240,7 +3262,17 @@ health-only qualification keeps its nine-second sequential probe.
 
 A second qualification holds both the followers' reports and their revision replies: a relay
 creation waits, and completes once either path is released, measured from the release rather than
-inferred from silence.
+inferred from silence. Released reports reach the leader's view and its held answer to the
+followers' view exchanges, and released replies answer the held record exchanges.
+
+Three qualifications cover the exchanges themselves. While a relay creation through a follower
+waits on a peer whose reports and replies are held, the follower completes at most two progress
+requests in three seconds, counted by `nervix_interconnect_requests_total`, and the creation
+completes once the peer's reports reach the leader. With the Raft heartbeat and
+`control-plane-runtime-state-retry-interval` both set to a minute on every node, the same creation
+is confirmed within three seconds of the release, so neither setting paces a barrier. When the link
+to the leader breaks under a follower's released report, the report is sent again once the link
+returns and the creation completes, measured from the second follower's release.
 
 ## Connection And Credential Lifecycle
 
