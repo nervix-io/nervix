@@ -360,7 +360,6 @@ mod relay_interaction;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
 pub mod relay_interaction_benchmark;
-mod relay_memory_hold;
 mod relay_processor_node;
 mod relay_refusal;
 mod relay_repartition;
@@ -379,6 +378,7 @@ mod resources;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub mod revision_index_inspection;
+mod transfer_hold;
 pub(crate) use resources::RuntimeResourceError;
 mod connector_host_settings;
 mod runtime_lifecycle;
@@ -759,7 +759,7 @@ use test_fixtures::{
     window_aggregate, window_outputs, window_plan, with_inherit_all,
 };
 #[cfg(test)]
-pub(crate) use test_fixtures::{FilledCpuPlace, single_worker_executor};
+pub(crate) use test_fixtures::{FilledCpuPlace, fill_room_for, single_worker_executor};
 pub(in crate::runtime) use vm_compile::{
     CompiledEmitterFilterMapProgram, CompiledParametrizationProgram, EmitterHeaders, KeyPartErrors,
     KeyProjectionKind, MaterializedFieldInterest, MaterializedLookupKeyMode,

@@ -217,7 +217,7 @@ impl ClientConnection {
                         .is_some_and(|value| value == "1");
                 let message = read_body(
                     &state.executor,
-                    response_class.memory_class(),
+                    response_class.charge(),
                     declared,
                     response.into_body(),
                 )
@@ -235,7 +235,7 @@ impl ClientConnection {
             // decoding never waits for room behind the answer the caller holds.
             read_body_to_decode(
                 &state.executor,
-                response_class.memory_class(),
+                response_class.charge(),
                 declared,
                 response.into_body(),
             )

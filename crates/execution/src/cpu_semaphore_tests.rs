@@ -22,7 +22,8 @@ use meticulous::ResultExt as _;
 use nervix_primitives::sync::oneshot;
 
 use crate::{
-    CpuPermitCounts, CpuSemaphore, ExecutionConfig, ExecutionError, Executor, MemoryClass,
+    Charge, CpuPermitCounts, CpuSemaphore, DataKind, ExecutionConfig, ExecutionError, Executor,
+    MemoryClass,
 };
 
 /// An executor whose semaphores have one permit each, so one held job fills a semaphore.
@@ -38,12 +39,12 @@ fn executor() -> Executor {
     .assured("one permit for each semaphore keeps the default budgets and operation limits")
 }
 
-/// The memory class a job behind `semaphore` is charged to in production.
-fn charged_class(semaphore: CpuSemaphore) -> MemoryClass {
+/// What a job behind `semaphore` is charged to in production.
+fn charged_class(semaphore: CpuSemaphore) -> Charge {
     match semaphore {
-        CpuSemaphore::DataPath => MemoryClass::Relay,
-        CpuSemaphore::Password => MemoryClass::Credentials,
-        CpuSemaphore::Control => MemoryClass::Bulk,
+        CpuSemaphore::DataPath => DataKind::Completion.into(),
+        CpuSemaphore::Password => MemoryClass::Credentials.into(),
+        CpuSemaphore::Control => MemoryClass::Bulk.into(),
     }
 }
 
@@ -53,7 +54,7 @@ const CHARGE_BYTES: u64 = 64;
 fn reserved_bytes(executor: &Executor, semaphore: CpuSemaphore) -> u64 {
     let snapshot = executor.snapshot();
     match semaphore {
-        CpuSemaphore::DataPath => snapshot.relay_memory.reserved_bytes,
+        CpuSemaphore::DataPath => snapshot.data.total_bytes,
         CpuSemaphore::Password => snapshot.credentials_memory.reserved_bytes,
         CpuSemaphore::Control => snapshot.bulk_memory.reserved_bytes,
     }
@@ -98,7 +99,7 @@ async fn a_job_runs_behind_each_semaphore_off_the_async_worker_and_gives_its_per
 async fn a_job_that_panics_is_reported_by_its_semaphore_and_gives_its_permit_back() {
     let executor = executor();
     let charge = executor
-        .try_reserve(MemoryClass::Relay, CHARGE_BYTES)
+        .try_reserve(DataKind::Completion, CHARGE_BYTES)
         .assured("an untouched class has room for one small charge");
     let outcome = executor
         .run_behind(
@@ -134,7 +135,7 @@ impl HeldDataPath {
         let (started, has_started) = oneshot::channel::<()>();
         let (release, released) = oneshot::channel::<()>();
         let charge = executor
-            .try_reserve(MemoryClass::Relay, CHARGE_BYTES)
+            .try_reserve(DataKind::Completion, CHARGE_BYTES)
             .assured("an untouched class has room for one small charge");
         let holder = executor.clone();
         let running = nervix_primitives::task::spawn(async move {
@@ -175,7 +176,7 @@ async fn a_carrying_job_withdrawn_while_it_waits_hands_its_state_back_and_return
     let executor = executor();
     let held = HeldDataPath::hold(&executor).await;
     let charge = executor
-        .try_reserve(MemoryClass::Relay, CHARGE_BYTES)
+        .try_reserve(DataKind::Completion, CHARGE_BYTES)
         .assured("the class has room for a second small charge");
     let mut home: Option<&'static str> = None;
     {
@@ -225,7 +226,7 @@ async fn a_carrying_job_that_waited_runs_with_its_state_and_hands_it_back_with_i
     let executor = executor();
     let held = HeldDataPath::hold(&executor).await;
     let charge = executor
-        .try_reserve(MemoryClass::Relay, CHARGE_BYTES)
+        .try_reserve(DataKind::Completion, CHARGE_BYTES)
         .assured("the class has room for a second small charge");
     let mut home: Option<Vec<u32>> = None;
     let value = {

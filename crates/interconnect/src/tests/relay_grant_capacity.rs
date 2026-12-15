@@ -1,8 +1,8 @@
-//! Grant requests a receiver answers while its relay budget has no room for them.
+//! Grant requests a receiver answers while its total has no room for them.
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Assertions that a grant request a full relay budget has no room for waits for that
+//! - **Owns.** Assertions that a grant request a full Data has no room for waits for that
 //!   room rather than being refused, and that the delivery is granted once room returns.
 //! - **Depends on.** The authenticated interconnect test fixture, the wire codec and the executor
 //!   snapshot.
@@ -44,7 +44,7 @@ async fn receive_bound_refusal_creates_no_attempt_and_a_revised_claim_is_adopted
         unit: nervix_models::Unit::SINGLE,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: executor
-            .try_charge_owned(MemoryClass::Relay, vec![1; 16])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1; 16])
             .expect("body charge"),
         metadata: Vec::new(),
         acks: Vec::new(),
@@ -69,7 +69,7 @@ async fn receive_bound_refusal_creates_no_attempt_and_a_revised_claim_is_adopted
         Err(mpsc::error::TryRecvError::Empty)
     ));
     payload.batch_ipc = executor
-        .try_charge_owned(MemoryClass::Relay, vec![1; 8])
+        .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1; 8])
         .expect("smaller body charge");
     let mut record = nervix_models::NodeCapabilityRecord {
         operational: Default::default(),
@@ -117,6 +117,13 @@ async fn receive_bound_refusal_creates_no_attempt_and_a_revised_claim_is_adopted
                 password: std::num::NonZeroU64::MIN,
                 control: std::num::NonZeroU64::MIN,
             },
+            data_memory: nervix_models::DataMemoryCapabilities {
+                data: std::num::NonZeroU64::MIN,
+                completion_extra: std::num::NonZeroU64::MIN,
+                transfer_extra: std::num::NonZeroU64::MIN,
+                emitting_extra: std::num::NonZeroU64::MIN,
+                quiesce_extra: std::num::NonZeroU64::MIN,
+            },
             memory_bytes: None,
             database_volume_bytes: 1 << 40,
             receive: receive.bounds(),
@@ -156,7 +163,7 @@ async fn receive_bound_refusal_creates_no_attempt_and_a_revised_claim_is_adopted
         .await;
 }
 
-/// A receiver whose relay budget has no room left at all holds a grant request back until room
+/// A receiver whose Data has no room left at all holds a grant request back until room
 /// returns, rather than refusing it for capacity, and grants the delivery then.
 #[nervix_primitives::test]
 async fn a_grant_asked_while_the_relay_budget_is_full_waits_and_is_granted_once_room_returns() {
@@ -182,20 +189,22 @@ async fn a_grant_asked_while_the_relay_budget_is_full_waits_and_is_granted_once_
         unit: nervix_models::Unit::SINGLE,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
         metadata: Vec::new(),
         acks: Vec::new(),
         admission: Some(registration(1, &node_a)),
     };
-    let relay_memory = executor_b.memory(MemoryClass::Relay);
-    let room = relay_memory
-        .capacity_bytes
-        .checked_sub(relay_memory.reserved_bytes)
-        .expect("a budget never reserves more than its capacity");
+    let data = executor_b.data_memory();
+    let room = data
+        .limits
+        .data
+        .as_u64()
+        .checked_sub(data.total_bytes)
+        .expect("an idle receiver's total is within Data");
     let occupied = executor_b
-        .try_reserve(MemoryClass::Relay, room)
-        .expect("an idle receiver's relay budget takes all of its room");
+        .try_reserve(nervix_execution::DataKind::Source, room)
+        .expect("an idle receiver's Data takes all of its room");
 
     let sender = transport_a.clone();
     let sending = nervix_primitives::task::spawn(async move {
@@ -251,7 +260,7 @@ async fn a_grant_request_larger_than_the_free_relay_room_waits_and_is_granted_on
         unit: nervix_models::Unit::SINGLE,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
         metadata: vec![
             RemoteRuntimeRecordMetadata {
@@ -265,17 +274,19 @@ async fn a_grant_request_larger_than_the_free_relay_room_waits_and_is_granted_on
     };
     // The request and its decoding need more than what is left.
     let left = 8 * 1024;
-    let relay_memory = executor_b.memory(MemoryClass::Relay);
-    let room = relay_memory
-        .capacity_bytes
-        .checked_sub(relay_memory.reserved_bytes)
-        .expect("a budget never reserves more than its capacity");
+    let data = executor_b.data_memory();
+    let room = data
+        .limits
+        .data
+        .as_u64()
+        .checked_sub(data.total_bytes)
+        .expect("an idle receiver's total is within Data");
     let taken = room
         .checked_sub(left)
-        .expect("an idle receiver's relay budget has more room than the test leaves");
+        .expect("an idle receiver's Data has more room than the test leaves");
     let occupied = executor_b
-        .try_reserve(MemoryClass::Relay, taken)
-        .expect("an idle receiver's relay budget takes the rest of its room");
+        .try_reserve(nervix_execution::DataKind::Transfer, taken)
+        .expect("an idle receiver's Data takes the rest of its room");
 
     let sender = transport_a.clone();
     let sending = nervix_primitives::task::spawn(async move {
@@ -308,7 +319,7 @@ async fn a_grant_request_larger_than_the_free_relay_room_waits_and_is_granted_on
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
 
-/// A grant whose receiver's relay budget stays full for as long as its sender lets the receiver hold
+/// A grant whose receiver's total stays full for as long as its sender lets the receiver hold
 /// it, the delivery's retry ceiling, is answered with the capacity refusal the delivery is held back
 /// on, which both ends count, and the same delivery is granted once room returns.
 #[nervix_primitives::test]
@@ -340,20 +351,22 @@ async fn a_grant_still_without_room_when_its_wait_ends_is_refused_for_capacity_a
         unit: nervix_models::Unit::SINGLE,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .expect("the test relay body should fit its budget"),
         metadata: Vec::new(),
         acks: Vec::new(),
         admission: Some(registration(1, &node_a)),
     };
-    let relay_memory = executor_b.memory(MemoryClass::Relay);
-    let room = relay_memory
-        .capacity_bytes
-        .checked_sub(relay_memory.reserved_bytes)
-        .expect("a budget never reserves more than its capacity");
+    let data = executor_b.data_memory();
+    let room = data
+        .limits
+        .data
+        .as_u64()
+        .checked_sub(data.total_bytes)
+        .expect("an idle receiver's total is within Data");
     let occupied = executor_b
-        .try_reserve(MemoryClass::Relay, room)
-        .expect("an idle receiver's relay budget takes all of its room");
+        .try_reserve(nervix_execution::DataKind::Source, room)
+        .expect("an idle receiver's Data takes all of its room");
     let refused = |snapshot: TransportSnapshot, direction: ConnectionDirection| {
         snapshot.counters.relay_grant_refusals[direction.index()][RelayGrantRefusal::Memory.index()]
     };

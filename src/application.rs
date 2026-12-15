@@ -297,6 +297,10 @@ pub struct Application {
     pub detection: NodeDetection,
     #[builder(default)]
     pub cpu_detection: crate::capacity::CpuDetection,
+    /// Detects the node's memory from its host unless the composition root supplies what the
+    /// platform reported.
+    #[builder(default)]
+    pub memory_detection: crate::capacity::MemoryDetection,
     #[builder(default)]
     #[doc(hidden)]
     pub fault_injection: ConfiguredFaultInjection,
@@ -465,6 +469,7 @@ impl Application {
             temp_dir: &temp_dir,
             dns: &dns_configuration,
             cpu_detection: self.cpu_detection,
+            memory_detection: self.memory_detection,
             detection: &self.detection,
         }
         .run(protected_blocking)

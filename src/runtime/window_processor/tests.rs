@@ -1374,6 +1374,8 @@ async fn accepted_work_window_keeps_rows_and_accumulators_while_waiting() {
     );
     assert_eq!(window.state.entries.len(), 1025);
     let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
+    // The node's total also counts the emitted batch this test still holds.
+    let total_before_waiting = executor.snapshot().data.total_bytes;
     let mut waiting = Box::pin(window.admit(vec![int64([Some(100)])], &[1026]));
     assert!(futures_util::poll!(waiting.as_mut()).is_pending());
     drop(waiting);
@@ -1382,7 +1384,11 @@ async fn accepted_work_window_keeps_rows_and_accumulators_while_waiting() {
         1025,
         "abandoning a wait does not partially admit rows"
     );
-    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+    assert_eq!(
+        executor.snapshot().data.total_bytes,
+        total_before_waiting,
+        "abandoning a wait gives back everything it took"
+    );
     filled.release().await;
 }
 
@@ -1416,11 +1422,17 @@ async fn accepted_work_window_emission_keeps_rows_and_accumulators_while_waiting
     );
     assert_eq!(window.state.entries.len(), 2);
     let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
+    // The node's total also counts the emitted batch this test still holds.
+    let total_before_waiting = executor.snapshot().data.total_bytes;
     let mut waiting = Box::pin(window.emit());
     assert!(futures_util::poll!(waiting.as_mut()).is_pending());
     drop(waiting);
     assert_eq!(window.state.entries.len(), 2);
-    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+    assert_eq!(
+        executor.snapshot().data.total_bytes,
+        total_before_waiting,
+        "abandoning a wait gives back everything it took"
+    );
     filled.release().await;
 }
 

@@ -231,7 +231,7 @@ fn opening_identities_holds_at_most_what_their_opening_charges() {
             u64::try_from(keys.len()).assured("a test group fits"),
             1,
             RestoredRows::Window,
-            executor.memory(MemoryClass::Relay).capacity_bytes,
+            executor.data_limits().data.as_u64(),
         )
         .assured("a test group's views are counted")
         .metadata_bytes;

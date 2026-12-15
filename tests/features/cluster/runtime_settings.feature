@@ -5,7 +5,7 @@ Feature: Declared data-plane runtime settings
   validated group, while local capacities are resolved before the node starts.
 
   @deloxide_stress
-  Scenario Outline: Relay and replica rechecks have independent defaults on <cluster_size> nodes
+  Scenario Outline: Replica rechecks have independent defaults on <cluster_size> nodes
     Given node-1 starts with runtime-replication-poll = 5s
     And a <cluster_size> node nervix cluster is started
     When these Plexus statements are executed on the leader node
@@ -15,7 +15,7 @@ Feature: Declared data-plane runtime settings
       """
     Then the last command output contains
       """
-      runtime-replication-poll=5s runtime-relay-memory-recheck=10ms runtime-checkpoint-announcement-retry=100ms runtime-replica-confirmation-recheck=100ms
+      runtime-replication-poll=5s runtime-checkpoint-announcement-retry=100ms runtime-replica-confirmation-recheck=100ms
       """
 
     Examples:
@@ -24,9 +24,8 @@ Feature: Declared data-plane runtime settings
       | 3            |
 
   @deloxide_stress
-  Scenario Outline: A node publishes its relay and replica cadence overrides on <cluster_size> nodes
-    Given node-<cluster_size> starts with runtime-relay-memory-recheck = 14ms
-    And node-<cluster_size> starts with runtime-checkpoint-announcement-retry = 130ms
+  Scenario Outline: A node publishes its replica cadence overrides on <cluster_size> nodes
+    Given node-<cluster_size> starts with runtime-checkpoint-announcement-retry = 130ms
     And node-<cluster_size> starts with runtime-replica-confirmation-recheck = 160ms
     And a <cluster_size> node nervix cluster is started
     When these Plexus statements are executed on the leader node
@@ -35,7 +34,7 @@ Feature: Declared data-plane runtime settings
       """
     Then the last command output contains
       """
-      runtime-relay-memory-recheck=14ms runtime-checkpoint-announcement-retry=130ms runtime-replica-confirmation-recheck=160ms
+      runtime-checkpoint-announcement-retry=130ms runtime-replica-confirmation-recheck=160ms
       """
 
     Examples:

@@ -12,8 +12,7 @@ use h2::{RecvStream, SendStream, server};
 use http::{Response, StatusCode, Version};
 use meticulous::OptionExt as _;
 use nervix_execution::{
-    AdmissionError, BudgetedBuffer, ChargedBytes, ExecutionError, Executor, MemoryClass,
-    Reservation,
+    AdmissionError, BudgetedBuffer, Charge, ChargedBytes, ExecutionError, Executor, Reservation,
 };
 
 use super::BODY_CHUNK_BYTES;
@@ -52,14 +51,7 @@ pub(super) async fn read_error_response(
         Ok(declared) => declared,
         Err(error) => return error,
     };
-    let message = match read_body(
-        executor,
-        class.memory_class(),
-        declared,
-        response.into_body(),
-    )
-    .await
-    {
+    let message = match read_body(executor, class.charge(), declared, response.into_body()).await {
         Ok(message) => message,
         Err(error) => return error,
     };
@@ -359,7 +351,7 @@ pub(super) struct ReceivedBody {
 )]
 pub(super) async fn read_body(
     executor: &Executor,
-    class: MemoryClass,
+    class: Charge,
     declared: u64,
     body: RecvStream,
 ) -> Result<ChargedBytes, Report<TransportError>> {
@@ -382,7 +374,7 @@ pub(super) async fn read_body(
 )]
 pub(super) async fn read_body_to_decode(
     executor: &Executor,
-    class: MemoryClass,
+    class: Charge,
     declared: u64,
     body: RecvStream,
 ) -> Result<ReceivedBody, Report<TransportError>> {

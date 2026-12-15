@@ -44,9 +44,12 @@ pub(super) use routed::{
     RemoteRuntimeConsumer, RoutedDelivery, RuntimeConsumerDispatch, routed_payload,
 };
 
+#[path = "relay_boundary_delivery_channel.rs"]
+mod delivery_channel;
+pub(super) use delivery_channel::RelayDeliveryChannel;
 #[path = "relay_boundary_owner_delivery.rs"]
 mod owner_delivery;
-pub(super) use owner_delivery::OwnerDelivery;
+pub(super) use owner_delivery::{DeliveryProducer, OwnerDelivery};
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "relay_boundary_shuttle_tests.rs"]
@@ -217,6 +220,9 @@ pub(super) struct ConcreteRelayRuntime {
     unit: Result<Unit, RelayPartitionError>,
     channels: RelayProducerChannels,
     delivery_lifetime: CancellationToken,
+    /// The producing unit's executor, bound to its quiesce scope, which this producer's deliveries
+    /// to another node reserve through.
+    executor: Executor,
 }
 
 enum RelayProducerChannels {
@@ -231,6 +237,8 @@ pub(super) struct ConcreteRelayRuntimeBuild {
     pub(super) relay: RelayName,
     pub(super) services: Arc<RelayBoundaryServices>,
     pub(super) delivery_lifetime: CancellationToken,
+    /// The producing unit's executor, bound to its quiesce scope.
+    pub(super) executor: Executor,
 }
 
 #[derive(Debug)]
@@ -656,8 +664,17 @@ pub(super) struct RelayOwnerBranchState {
     /// and the handle stays valid for as long as the owner runs: rebuilding a domain execution
     /// stops its relay owners and spawns new ones.
     domain_clock: Option<DomainClock>,
-    /// Turns true when this owner is told to stop; a fan-out a swap holds back stops waiting then.
-    pub(super) owner_stop: watch::Receiver<bool>,
+    /// What this owner hands its accepted batches on to the relay's consumers within.
+    pub(super) hand_on: OwnerHandOn,
+}
+
+/// What a relay owner hands an accepted batch on to the relay's consumers within.
+pub(super) struct OwnerHandOn {
+    /// Turns true when the owner is told to stop; a fan-out a swap holds back stops waiting then.
+    pub(super) stop: watch::Receiver<bool>,
+    /// The relay unit's executor, bound to its quiesce scope, which the owner's deliveries to the
+    /// relay's consumers on other nodes reserve through.
+    pub(super) executor: Executor,
 }
 
 impl RelayOwnerBranchState {
@@ -2155,10 +2172,10 @@ impl RelayBoundaryServices {
     ///
     /// A swap that changes the routes this reads holds hand-on back, and the batch waits for the
     /// swap to end and then goes on with the routes the swap published: an accepted batch is never
-    /// refused because the relay is being changed. Only `owner_stop` ends that wait without a
-    /// delivery. A stopping owner cannot wait for a swap that waits for the owner to stop, so it
-    /// fails the batch's acknowledgements and its source delivers it again; carrying what a
-    /// stopping owner holds is the work of a relay that saves its content through a stop.
+    /// refused because the relay is being changed. Only the owner's stop, in `hand_on`, ends that
+    /// wait without a delivery. A stopping owner cannot wait for a swap that waits for the owner to
+    /// stop, so it fails the batch's acknowledgements and its source delivers it again; carrying
+    /// what a stopping owner holds is the work of a relay that saves its content through a stop.
     pub(super) async fn fanout_owner_batch(
         &self,
         domain: &DomainName,
@@ -2166,7 +2183,7 @@ impl RelayBoundaryServices {
         unit: Unit,
         batch: &RelayRecordBatch,
         fault_injection: &ConfiguredFaultInjection,
-        owner_stop: &watch::Receiver<bool>,
+        hand_on: &OwnerHandOn,
     ) -> RelayDispatchResult {
         fault_injection
             .pause_owner_relay_fanout_if_armed(domain)
@@ -2174,7 +2191,7 @@ impl RelayBoundaryServices {
         fault_injection
             .pause_owner_relay_partition_fanout_if_armed(domain, relay, unit)
             .await;
-        let _permits = match self.acquire_owner_hand_on(unit, owner_stop).await {
+        let _permits = match self.acquire_owner_hand_on(unit, &hand_on.stop).await {
             Ok(permits) => permits,
             Err(refusal) => {
                 let refused = RelayRejection::refuse(batch, refusal.refusal());
@@ -2193,7 +2210,7 @@ impl RelayBoundaryServices {
             return Err(failed);
         }
         let result = self
-            .dispatch_remote_runtime_consumers(domain, unit, batch)
+            .dispatch_remote_runtime_consumers(domain, unit, batch, &hand_on.executor)
             .await;
         batch.ack_success();
         result
@@ -2261,6 +2278,7 @@ impl ConcreteRelayRuntime {
             relay,
             services,
             delivery_lifetime,
+            executor,
         } = build;
         let unit = services
             .partitioning
@@ -2279,6 +2297,7 @@ impl ConcreteRelayRuntime {
             unit,
             channels,
             delivery_lifetime,
+            executor,
         }
     }
 
@@ -2386,7 +2405,10 @@ impl ConcreteRelayRuntime {
                     unit,
                     pending,
                     channels,
-                    Some(&self.delivery_lifetime),
+                    DeliveryProducer {
+                        lifetime: Some(&self.delivery_lifetime),
+                        executor: &self.executor,
+                    },
                 )
                 .await;
             match delivery {
@@ -2552,7 +2574,7 @@ impl Runtime {
                 unit,
                 batch,
                 &self.inner.fault_injection,
-                &branches.owner_stop,
+                &branches.hand_on,
             )
             .await;
         self.inner
@@ -2711,6 +2733,12 @@ impl Runtime {
         );
         let (mut receiver, owner_buffer) =
             services.activate_owner_buffer(unit, global_metrics.clone());
+        // The owner's deliveries are work in motion behind the relay unit's gates: while a quiesce
+        // holds the unit, they may go into the Quiesce Extra.
+        let executor = self.unit_executor(&self.unit_quiesce_counters(
+            domain,
+            NodeUnitRef::new(NodeRef::new(ModelKind::Relay, relay), unit),
+        ));
         let runtime = self.clone();
         let domain = domain.clone();
         let relay = relay.clone();
@@ -2756,7 +2784,10 @@ impl Runtime {
                 physical_node_id,
                 capacity: branch_capacity,
                 domain_clock: None,
-                owner_stop: shutdown_rx.clone(),
+                hand_on: OwnerHandOn {
+                    stop: shutdown_rx.clone(),
+                    executor,
+                },
             };
             let mut next_expiration_scan = Instant::now() + expiration_scan_interval;
             loop {
@@ -2890,63 +2921,6 @@ impl Drop for RelayOwnerRelease {
             .inner
             .metrics
             .remove_relay_unit(&self.domain, &self.relay, self.unit);
-    }
-}
-
-/// The ordered channel shared by senders and the optional lifetime of this particular sender.
-#[derive(Clone, Copy)]
-pub(super) struct RelayDeliveryChannel<'a> {
-    pub(super) slot: &'a RelayOutboundSlot,
-    producer_lifetime: Option<&'a CancellationToken>,
-}
-
-impl<'a> RelayDeliveryChannel<'a> {
-    pub(super) fn new(
-        slot: &'a RelayOutboundSlot,
-        producer_lifetime: Option<&'a CancellationToken>,
-    ) -> Self {
-        Self {
-            slot,
-            producer_lifetime,
-        }
-    }
-
-    pub(super) fn producer_ended(self) -> bool {
-        self.producer_lifetime
-            .is_some_and(|token| token.is_cancelled())
-    }
-
-    pub(super) fn has_producer(self) -> bool {
-        self.producer_lifetime.is_some()
-    }
-
-    fn cancellation_refusal(self) -> RelayRefusal {
-        if self.producer_ended() {
-            RelayRefusal::ProducerLifetimeEnded
-        } else {
-            RelayRefusal::ChannelRetired
-        }
-    }
-
-    pub(super) async fn while_producer_lives<T>(
-        self,
-        work: impl std::future::Future<Output = T>,
-    ) -> Option<T> {
-        match self.producer_lifetime {
-            Some(lifetime) => lifetime.run_until_cancelled(work).await,
-            None => Some(work.await),
-        }
-    }
-
-    pub(super) async fn cancelled(self) {
-        if let Some(lifetime) = self.producer_lifetime {
-            nervix_primitives::select! {
-                () = lifetime.cancelled() => {},
-                () = self.slot.cancellation().cancelled() => {},
-            }
-        } else {
-            self.slot.cancellation().cancelled().await;
-        }
     }
 }
 

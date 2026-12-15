@@ -444,7 +444,9 @@ impl SessionServiceImpl {
         let (description, room) = held
             .split(description)
             .verified("the charge holds the description beside the room");
-        let conversions = executor.allowance_of(room);
+        let conversions = executor
+            .allowance_of(room)
+            .verified("the room was split from a charge of the restore metadata class");
         let archive = self.open_restore_archive(artifact, description).await?;
         Ok(ReopenedArchive {
             archive,

@@ -18,8 +18,8 @@
         bounded,
         key = "one authenticated peer transport and its process epochs",
         bound = "configured incoming capacity bounds attempts, grants and outbound correlations, \
-                 and the relay memory class bounds the watermarks retained after them; no guard \
-                 crosses await",
+                 and the node's total bounds the watermarks retained after them; no guard crosses \
+                 await",
         reason = "the retained peer owner serializes admission identity and channel ordering \
                   transitions"
     )
@@ -253,7 +253,7 @@ enum RelayPeerRun {
 }
 
 /// How much work in flight one peer's relay protocol owner may hold. The channel watermarks it
-/// keeps after that work resolved are charged to the relay memory class instead of counted here.
+/// keeps after that work resolved are reserved in the node's total instead of counted here.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RelayPeerCapacity {
     /// Grants, attempts, active channels and admission records at once: the transport's incoming
@@ -274,7 +274,7 @@ pub(super) enum RelayControl {
     /// The attempt's status.
     Status,
     /// Cancel the attempt. `fence` is the charge of the watermark that fencing a position the
-    /// owner never granted records there, or `None` when the relay memory class could not take
+    /// owner never granted records there, or `None` when the node's total could not take
     /// it, which only a closed budget leaves.
     Cancel { fence: Option<Reservation> },
 }
@@ -534,10 +534,9 @@ impl RelayPeerOwner {
         if state.watermarks.get(&record.attempt.channel).is_some()
             && let Some(note) = record.take_note()
         {
-            grant.reservation = grant
-                .reservation
-                .merge(note)
-                .verified("a grant's charges come from one memory class within its capacity");
+            grant.reservation = grant.reservation.merge(note).verified(
+                "a grant's watermark charge was split from the grant's own arriving charge",
+            );
         }
         state
             .active_channels

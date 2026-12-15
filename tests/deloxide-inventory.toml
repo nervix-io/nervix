@@ -2204,7 +2204,7 @@ scenario = "A restore publication pause follows the admitted coordinator after t
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "A remote generator repeatedly describes and reads a stable materialized generation, holds no relay memory beside its retained view while its source owner refuses relay grants, then reads its replacement through authenticated snapshot transfer. Sealing exercises the existing tracked assignment and sealed-cache locks; transport waits, async memory admission and task-local reuse are outside the detector."
+coverage = "A remote generator repeatedly describes and reads a stable materialized generation, holds no transfer memory beside its retained view while its source owner refuses relay grants, then reads its replacement through authenticated snapshot transfer. Sealing exercises the existing tracked assignment and sealed-cache locks; transport waits, async memory admission and task-local reuse are outside the detector."
 examples = 1
 feature = "tests/features/cluster/backup_materialized.feature"
 id = "scenario.materialized-read-reuse"
@@ -2764,13 +2764,13 @@ scenario = "A node whose heartbeat is outside the compatibility bound is refused
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "A node whose memory limit cannot hold its memory budgets is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's capacity detection, and on the accepted start its directory probes, run as ordinary blocking calls, which hand each job to a blocking thread through the tracked queued-work lock in crates/execution/src/blocking.rs."
+coverage = "A node whose memory cannot hold Data, the four extras and the database caches is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's capacity detection, and on the accepted start its directory probes, run as ordinary blocking calls, which hand each job to a blocking thread through the tracked queued-work lock in crates/execution/src/blocking.rs."
 examples = 2
 feature = "tests/features/cluster/node_prerequisites.feature"
 id = "scenario.prerequisite-preflight-refusal"
-invariant = "A refused preflight leaves nothing behind that keeps the same node from starting again with a limit that holds its budgets."
+invariant = "A refused preflight leaves nothing behind that keeps the same node from starting again with a memory limit that holds Data, the extras and the caches."
 invocation = "scenarios"
-scenario = "A node whose memory limit cannot hold its memory budgets refuses to start at preflight on a cluster of <cluster_size>"
+scenario = "A node whose memory cannot hold Data, the four extras and the database caches refuses to start at preflight on a cluster of <cluster_size>"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -3114,13 +3114,13 @@ scenario = "A node whose heartbeat is outside the compatibility bound is refused
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "Under scheduling stress: a node whose memory limit cannot hold its memory budgets is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's capacity detection, and on the accepted start its directory probes, run as ordinary blocking calls, which hand each job to a blocking thread through the tracked queued-work lock in crates/execution/src/blocking.rs."
+coverage = "Under scheduling stress: a node whose memory cannot hold Data, the four extras and the database caches is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's capacity detection, and on the accepted start its directory probes, run as ordinary blocking calls, which hand each job to a blocking thread through the tracked queued-work lock in crates/execution/src/blocking.rs."
 examples = 2
 feature = "tests/features/cluster/node_prerequisites.feature"
 id = "stress.prerequisite-preflight-refusal"
-invariant = "A refused preflight leaves nothing behind that keeps the same node from starting again with a limit that holds its budgets."
+invariant = "A refused preflight leaves nothing behind that keeps the same node from starting again with a memory limit that holds Data, the extras and the caches."
 invocation = "stress-scenarios"
-scenario = "A node whose memory limit cannot hold its memory budgets refuses to start at preflight on a cluster of <cluster_size>"
+scenario = "A node whose memory cannot hold Data, the four extras and the database caches refuses to start at preflight on a cluster of <cluster_size>"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -3334,7 +3334,7 @@ scenario = "A restore publication pause follows the admitted coordinator after t
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
-coverage = "Under scheduling stress: a remote generator reads and reuses a stable complete generation, holds no relay memory beside its retained view while its source owner refuses relay grants, then reads its replacement; existing assignment and sealed-cache locks are tracked. Async transport waits, memory admission and task-local reuse remain outside Deloxide."
+coverage = "Under scheduling stress: a remote generator reads and reuses a stable complete generation, holds no transfer memory beside its retained view while its source owner refuses relay grants, then reads its replacement; existing assignment and sealed-cache locks are tracked. Async transport waits, memory admission and task-local reuse remain outside Deloxide."
 examples = 1
 feature = "tests/features/cluster/backup_materialized.feature"
 id = "stress.materialized-read-reuse"
@@ -4545,6 +4545,10 @@ workloads = [
   "scenario.inferencer-branch-batches",
   "stress.inferencer-branch-batches",
 ]
+
+[[owner]]
+gap = "The total's admission lock is taken by a request that finds the total at Data or other requests waiting, by a release or a quiesce engagement while something waits, by the release of a grant that went past Data, and by every snapshot of the total for metrics and DESCRIBE CLUSTER. A waiting request's grant and its withdrawal take the admission lock and then the request's own lock, the one nested order in this file, never the reverse. No registered workload holds a node at Data, so the lane reaches no waiting request and not that nested order; the Shuttle checks in data::shuttle_checks race a release, a hold's end, an engagement and a withdrawal against waiting requests over this owner. The lane makes no lock-order claim about this file."
+path = "crates/execution/src/data.rs"
 
 [[owner]]
 gap = "Interruption of the consensus lane's worker between simulated callbacks belongs to the mutually exclusive Turmoil mode. Native blocking-task teardown before its first callback is not deterministically reached by these public scenarios. Native workloads reach the lane's normal FIFO admission, cancellation and draining; the ordinary interrupted-worker regression covers selected and waiting destructor cleanup without claiming tracked-lock interleavings."
@@ -7805,9 +7809,9 @@ coverage = "The cluster policy commit, committed node capability reads, and tear
 examples = 2
 feature = "tests/features/cluster/runtime_settings.feature"
 id = "scenario.runtime-settings-independent-cadences"
-invariant = "Changing the delivery deadline and replication poll leaves the independent relay and replica cadences at their defaults."
+invariant = "Changing the delivery deadline and replication poll leaves the independent replica cadences at their defaults."
 invocation = "scenarios"
-scenario = "Relay and replica rechecks have independent defaults on <cluster_size> nodes"
+scenario = "Replica rechecks have independent defaults on <cluster_size> nodes"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -7815,9 +7819,9 @@ coverage = "Under scheduling stress: The policy commit, capability reads, and te
 examples = 2
 feature = "tests/features/cluster/runtime_settings.feature"
 id = "stress.runtime-settings-independent-cadences"
-invariant = "Changing the delivery deadline and replication poll leaves the independent relay and replica cadences at their defaults."
+invariant = "Changing the delivery deadline and replication poll leaves the independent replica cadences at their defaults."
 invocation = "stress-scenarios"
-scenario = "Relay and replica rechecks have independent defaults on <cluster_size> nodes"
+scenario = "Replica rechecks have independent defaults on <cluster_size> nodes"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -7825,9 +7829,9 @@ coverage = "Node capability publication and teardown reach tracked control-plane
 examples = 2
 feature = "tests/features/cluster/runtime_settings.feature"
 id = "scenario.runtime-settings-cadence-overrides"
-invariant = "A node commits and describes all three explicit relay and replica cadences."
+invariant = "A node commits and describes both explicit replica cadences."
 invocation = "scenarios"
-scenario = "A node publishes its relay and replica cadence overrides on <cluster_size> nodes"
+scenario = "A node publishes its replica cadence overrides on <cluster_size> nodes"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -7835,9 +7839,9 @@ coverage = "Under scheduling stress: Capability publication and teardown reach t
 examples = 2
 feature = "tests/features/cluster/runtime_settings.feature"
 id = "stress.runtime-settings-cadence-overrides"
-invariant = "A node commits and describes all three explicit relay and replica cadences."
+invariant = "A node commits and describes both explicit replica cadences."
 invocation = "stress-scenarios"
-scenario = "A node publishes its relay and replica cadence overrides on <cluster_size> nodes"
+scenario = "A node publishes its replica cadence overrides on <cluster_size> nodes"
 selections = ["deloxide-stress"]
 
 [[workload]]

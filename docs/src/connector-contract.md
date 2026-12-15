@@ -1335,11 +1335,12 @@ A connector that refuses a request it cannot hold declares which refusal it give
 pool refuses the request for its sender to retry. A request above its size limit is refused as too
 large, and that refusal is final: the same request sent again is refused again. An `HTTP ENDPOINT`
 request passes the node's [Listener Bounds](node-settings.md#listener-bounds) before the endpoint
-dispatches it, so the endpoint's declaration names node settings. `endpoint-http-max-request-body-bytes` refuses a larger
-request body as too large. The `execution-intake-memory-bytes` pool, which every HTTP endpoint
-connection on the node shares, refuses request input it cannot back, for its sender to retry.
-`public-listener-http1-request-head-timeout` closes a connection whose request head is unfinished, without an answer,
-and `endpoint-http-request-body-timeout` refuses a request whose body does not arrive in time.
+dispatches it, so the endpoint's declaration names node settings.
+`endpoint-http-max-request-body-bytes` refuses a larger request body as too large. Data, which
+every HTTP endpoint connection on the node shares as a source, refuses request input it cannot
+back, for its sender to retry. `public-listener-http1-request-head-timeout` closes a connection
+whose request head is unfinished, without an answer, and `endpoint-http-request-body-timeout`
+refuses a request whose body does not arrive in time.
 
 A wait ends at a client deadline key, a statement clause such as `ACK TIMEOUT`, a protocol interval
 another client key sets, such as MQTT's `keep_alive_ms`, a node setting such as a listener's
@@ -2323,13 +2324,13 @@ Remote delivery retains that host-owned ACK share in a bounded delivery owner, w
 row outcomes and an exact generation identity. Admission refusal or cancellation before admission
 returns the share negatively; admitted records remain pending through keepalives and required
 waits until their terminal outcome, or until the receiving node leaves the cluster or the run of it
-that admitted them ends. A delivery that finds no relay memory for
+that admitted them ends. A delivery that finds no room in the node's total for
 it, on the receiving node for its grant or its acknowledgement watches, or on the sending node for
 its acknowledgement records, is held back rather than refused, within one five-minute bound;
 [Ingestor loops while a delivery is held](#ingestor-loops-while-a-delivery-is-held) describes what that
 means for the ingestor. Relay construction retains the domain's
 ACK-root tracker, so intake does not resolve a mutable domain registry for each row. Receiver
-watchers retain the sender's full process identity and charge their memory to the relay budget;
+watchers retain the sender's full process identity and reserve their memory in the node's total;
 sender replacement or shutdown ends them. These correlations remain volatile and are never a
 connector position or persisted commit. [Cluster Interconnect](./interconnect.md) owns their
 capacity and deadline contracts.
@@ -2561,10 +2562,10 @@ replay.
 
 ### Ingestor loops while a delivery is held
 
-A remote delivery waits, instead of failing, while relay memory has no room for it. The receiving
-node holds an unadmitted delivery back while its relay memory has no room for the delivery's
+A remote delivery waits, instead of failing, while the node's total has no room for it. The
+receiving node holds an unadmitted delivery back while its total has no room for the delivery's
 acknowledgement watches; the sending node holds a delivery back while the receiver refuses its
-grant for capacity; and the sending node waits for room in its own relay memory to store the
+grant for capacity; and the sending node waits for room in its own total to store the
 delivery's acknowledgement records. The host's dispatch waits through each of these within the
 delivery's five-minute bound, as [Held Deliveries](./interconnect.md#held-deliveries) describes.
 

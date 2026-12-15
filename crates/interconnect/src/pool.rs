@@ -16,7 +16,7 @@
 )]
 
 use meticulous::OptionExt as _;
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::{Charge, DataKind, Executor, MemoryClass};
 use rkyv::{Archive, Deserialize, Serialize};
 use strum::{AsRefStr, EnumCount};
 
@@ -114,12 +114,15 @@ impl PoolClass {
         }
     }
 
-    pub(crate) const fn memory_class(self) -> MemoryClass {
+    /// What a frame of this pool is charged to. Relay frames, the grants and acknowledgements of
+    /// transfers between nodes included, are transfer bytes in the node's total: they may use the
+    /// Transfer Extra, so an acknowledgement that frees a sender's memory moves on a full node.
+    pub(crate) const fn charge(self) -> Charge {
         match self {
-            Self::Management => MemoryClass::Management,
-            Self::Commands | Self::Replication => MemoryClass::Commands,
-            Self::Relay => MemoryClass::Relay,
-            Self::Bulk => MemoryClass::Bulk,
+            Self::Management => Charge::Class(MemoryClass::Management),
+            Self::Commands | Self::Replication => Charge::Class(MemoryClass::Commands),
+            Self::Relay => Charge::Data(DataKind::Transfer),
+            Self::Bulk => Charge::Class(MemoryClass::Bulk),
         }
     }
 

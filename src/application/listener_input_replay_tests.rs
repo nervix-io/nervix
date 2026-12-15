@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** A scripted peer that hands Hyper's HTTP/1 server one chosen byte segment per read,
 //!   through the production accounting reader and body collection, and what each replay observes:
-//!   every read window, the intake charge at each read and the collected body.
+//!   every read window, the input's charge in the node's total at each read and the collected body.
 //! - **Depends on.** The listener input owner, the production HTTP builder and the executor.
 //! - **Must not know.** Routes, codecs or graph dispatch.
 
@@ -27,7 +27,7 @@ use http_body_util::Empty;
 use hyper::{Request, Response, StatusCode, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{ExecutionConfig, Executor, MemoryClass};
+use nervix_execution::{ExecutionConfig, Executor, OperationLimits};
 use nervix_primitives::{
     sync::{Arc, blocking::Mutex},
     time::timeout,
@@ -54,9 +54,8 @@ const PAYLOAD_VALUE_BYTES: usize = 768 * 1024;
 struct ReadWindow {
     start: usize,
     capacity: usize,
-    /// The intake class's charge when the read reached the transport, after its window was
-    /// admitted.
-    intake_reserved: u64,
+    /// The node's total when the read reached the transport, after its window was admitted.
+    input_reserved: u64,
 }
 impl ReadWindow {
     fn end(self) -> usize {
@@ -76,8 +75,8 @@ impl ReadWindow {
 struct CollectedBody {
     len: usize,
     address: usize,
-    /// The intake class's charge while the collected body alone is held.
-    intake_reserved: u64,
+    /// The node's total while the collected body alone is held.
+    input_reserved: u64,
 }
 
 #[derive(Default)]
@@ -106,7 +105,7 @@ impl AsyncRead for ScriptedPeer {
         let window = ReadWindow {
             start: buf.filled().as_ptr().addr(),
             capacity: buf.capacity(),
-            intake_reserved: this.executor.memory(MemoryClass::Intake).reserved_bytes,
+            input_reserved: this.executor.data_memory().total_bytes,
         };
         let mut observations = this.observations.lock();
         let Some(segment) = this.segments.front_mut() else {
@@ -226,7 +225,7 @@ struct Replay {
     outcome: Result<CollectedBody, String>,
     windows: Vec<ReadWindow>,
     reads_before_collection: usize,
-    intake_after: u64,
+    input_after: u64,
 }
 impl Replay {
     /// The read allocations Hyper moved to after the endpoint began collecting. A window that
@@ -247,10 +246,10 @@ impl Replay {
         allocations
     }
 
-    fn peak_intake_at_reads(&self) -> u64 {
+    fn peak_input_at_reads(&self) -> u64 {
         let mut peak = 0_u64;
         for window in &self.windows {
-            peak = peak.max(window.intake_reserved);
+            peak = peak.max(window.input_reserved);
         }
         peak
     }
@@ -267,10 +266,17 @@ fn settings(read_buffer: ByteUnit) -> ListenerSettings {
     .assured("the replay's listener settings are valid")
 }
 
+/// A node whose Data is 4 MiB, with relay operations small enough for it to hold two of them.
 fn executor() -> Executor {
     let mut config = ExecutionConfig::default();
-    config.budgets.intake = ByteUnit::Mebibyte(4);
-    Executor::new(config).assured("the replay's 4 MiB intake pool is valid")
+    config.data.data = ByteUnit::Mebibyte(4);
+    config.limits = OperationLimits {
+        relay_encoded_bytes: ByteUnit::Kibibyte(512),
+        relay_decoded_bytes: ByteUnit::Kibibyte(512),
+        relay_scratch_bytes: ByteUnit::Kibibyte(256),
+        ..config.limits
+    };
+    Executor::new(config).assured("the replay's 4 MiB Data is valid")
 }
 
 async fn replay(
@@ -302,7 +308,7 @@ async fn replay(
                     let collected = CollectedBody {
                         len: body.len(),
                         address: body.as_ref().as_ptr().addr(),
-                        intake_reserved: executor.memory(MemoryClass::Intake).reserved_bytes,
+                        input_reserved: executor.data_memory().total_bytes,
                     };
                     (StatusCode::ACCEPTED, Ok(collected))
                 }
@@ -325,7 +331,7 @@ async fn replay(
         .await
         .assured("a scripted request is served without waiting on real I/O")
         .assured("the scripted connection completes its one exchange");
-    let intake_after = executor.memory(MemoryClass::Intake).reserved_bytes;
+    let input_after = executor.data_memory().total_bytes;
     let mut observations = observations.lock();
     let status = hyper_status(&observations.response);
     Replay {
@@ -338,7 +344,7 @@ async fn replay(
         reads_before_collection: observations
             .reads_before_collection
             .assured("the endpoint began collecting the body"),
-        intake_after,
+        input_after,
     }
 }
 
@@ -375,7 +381,7 @@ async fn a_body_in_ethernet_sized_reads_is_admitted_within_its_bounds() {
             replay.status,
             Some(StatusCode::ACCEPTED),
             "a {} byte body in {ETHERNET_SEGMENT} byte reads is within a 1 MiB limit and a 4 MiB \
-             pool with a {read_buffer} read buffer: {reason}",
+             Data with a {read_buffer} read buffer: {reason}",
             request.payload_len,
         );
         let collected = replay
@@ -394,7 +400,7 @@ async fn a_body_in_ethernet_sized_reads_is_admitted_within_its_bounds() {
             replay.windows.len(),
         );
         assert_eq!(
-            replay.intake_after, 0,
+            replay.input_after, 0,
             "the request returns its whole charge"
         );
     }
@@ -414,7 +420,7 @@ async fn streamed_pieces_read_whole_are_admitted_within_their_bounds() {
     ] {
         let replay = replay(settings(read_buffer), &request, Packetization::PerChunk).await;
         assert_eq!(replay.status, Some(StatusCode::ACCEPTED));
-        assert_eq!(replay.intake_after, 0);
+        assert_eq!(replay.input_after, 0);
     }
 }
 
@@ -434,7 +440,7 @@ async fn a_declared_length_body_keeps_exactly_its_own_charge() {
         .assured("the asserted status reports a collected body");
     assert_eq!(collected.len, request.payload_len);
     assert_eq!(
-        collected.intake_reserved,
+        collected.input_reserved,
         u64::try_from(request.payload_len).assured("the fixture's length fits a byte count"),
         "a body copied out of several reads holds exactly its declared length while dispatched"
     );
@@ -447,12 +453,12 @@ async fn a_declared_length_body_keeps_exactly_its_own_charge() {
         .and_then(|bytes| bytes.checked_add(2 * 8192))
         .assured("the bound of a 1 MiB fixture fits a byte count");
     assert!(
-        replay.peak_intake_at_reads() <= bound,
+        replay.peak_input_at_reads() <= bound,
         "the charge while receiving follows the declared body, not the number of reads: peak {} \
          above {bound}",
-        replay.peak_intake_at_reads(),
+        replay.peak_input_at_reads(),
     );
-    assert_eq!(replay.intake_after, 0);
+    assert_eq!(replay.input_after, 0);
 }
 
 #[nervix_primitives::test]
@@ -477,5 +483,5 @@ async fn a_body_read_whole_keeps_its_read_buffer_without_a_copy() {
             .any(|window| window.holds(collected.address)),
         "a single data frame is handed on inside the read buffer it arrived in"
     );
-    assert_eq!(replay.intake_after, 0);
+    assert_eq!(replay.input_after, 0);
 }

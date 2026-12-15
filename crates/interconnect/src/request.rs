@@ -130,8 +130,9 @@ impl RemoteRequestFailure {
     /// Project a decoder report at the fixed remote boundary. Admission judged no input, so it
     /// retains its class and dimensions instead of claiming malformed bytes. A full class is not
     /// among the outcomes: every decoder waits for its room, holding nothing of the class, so none
-    /// reports `BudgetExhausted`, and a charge drawn from the wrong budget is a decoder defect. Both
-    /// render as an invalid payload with their whole cause.
+    /// reports `BudgetExhausted`, and a charge drawn from the wrong budget or made an allowance of
+    /// the wrong budget is a decoder defect. Each renders as an invalid payload with its whole
+    /// cause.
     pub(crate) fn decode(error: Report<TransportError>, class: PoolClass) -> Self {
         use nervix_execution::{AdmissionError, ExecutionError};
 
@@ -151,7 +152,9 @@ impl RemoteRequestFailure {
                 return Self::MemoryBudgetClosed { class };
             }
             Some(
-                AdmissionError::BudgetExhausted { .. } | AdmissionError::DifferentBudget { .. },
+                AdmissionError::BudgetExhausted { .. }
+                | AdmissionError::DifferentBudget { .. }
+                | AdmissionError::NoAllowance { .. },
             )
             | None => {}
         }
@@ -272,7 +275,7 @@ where
         class: PoolClass,
         limit: u64,
     ) -> Result<(Vec<u8>, Reservation), Report<TransportError>> {
-        wire::encode_rkyv_payload(&executor, class.memory_class(), limit, self)
+        wire::encode_rkyv_payload(&executor, class.charge(), limit, self)
             .await
             .map(wire::EncodedPayload::into_parts)
     }
@@ -305,7 +308,7 @@ where
         class: PoolClass,
         payload: Vec<u8>,
     ) -> Result<(Self, Reservation), Report<TransportError>> {
-        wire::decode_rkyv_payload::<Self>(&executor, class.memory_class(), payload)
+        wire::decode_rkyv_payload::<Self>(&executor, class.charge(), payload)
             .await
             .map(wire::Decoded::into_parts)
     }
@@ -1888,7 +1891,7 @@ impl Transport {
         };
         let body = wire::encode_rkyv(
             self.inner.executor(),
-            M::CLASS.memory_class(),
+            M::CLASS.charge(),
             M::CLASS.control_body_limit(self.inner.executor()),
             opening,
         )

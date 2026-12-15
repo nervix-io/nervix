@@ -100,7 +100,7 @@ impl<'a> MakeWriter<'a> for CapturedLogs {
 
 mod tests {
     use meticulous::ResultExt as _;
-    use nervix_execution::{CpuSemaphore, Executor, MemoryClass};
+    use nervix_execution::{CpuSemaphore, DataKind, Executor};
 
     use super::CapturedLogs;
 
@@ -115,7 +115,7 @@ mod tests {
         let dispatch = tracing::Dispatch::new(logs.subscriber());
         let executor = Executor::default();
         let charge = executor
-            .try_reserve(MemoryClass::Relay, 1)
+            .try_reserve(DataKind::Completion, 1)
             .assured("a fresh executor admits a one-byte charge");
         // A blocking thread behind the data-path semaphore, which captures nothing, reaches the
         // callsite first, while this capture is the only dispatcher that wants it.

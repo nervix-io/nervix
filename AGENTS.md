@@ -198,8 +198,8 @@ ownership. State the target contract and name any contradiction and the layer it
 - Every public listener enforces its declared
   [listener bounds](docs/src/node-settings.md#listener-bounds), node capabilities logged at startup
   and shown in `DESCRIBE CLUSTER`: a connection ceiling, request-head, TLS-handshake and idle
-  deadlines, keepalive, and body and message caps charged to an executor memory class before the
-  bytes are held. Excess gets a typed refusal. An accept failure never stops an accept loop, the
+  deadlines, keepalive, and body and message caps reserved in Data, as new work from a source,
+  before the bytes are held. Excess gets a typed refusal. An accept failure never stops an accept loop, the
   interconnect's included, and a node-local one waits the declared pause. The replacement for
   class-based buffer charges is specified in [Node memory and CPU](#node-memory-and-cpu).
 - A consensus append-stream adapter consumes the caller's first request before attempting peer
@@ -421,8 +421,9 @@ real primitives in [Execution Primitives](docs/src/execution-primitives.md).
   Only a cluster disruption may lose work.
   [Planned operations cost backpressure, never data](#planned-operations-cost-backpressure-never-data)
 - **Memory admission.** Admit the full working set before spending and while holding none of
-  that class. A queued charge takes each freed byte, so holding a partial charge while waiting
-  can deadlock. Wait for room until the owner's limit, such as the caller's deadline, and refuse
+  that budget. Work in motion reserves in the node's total by its kind (`DataKind`); other memory
+  is charged to a class. A queued charge of a class takes each freed byte, and a request of the
+  total waits for its whole size, so holding a partial charge while waiting can deadlock. Wait for room until the owner's limit, such as the caller's deadline, and refuse
   only an impossible size immediately (`AdmissionError::ExceedsBudget`). Use one charge or
   `Executor::within_allowance` for that class, with all steps drawing from it without waiting or
   failing for memory. `try_reserve` and `Reservation::try_grow_to` serve optional extras only,
@@ -942,8 +943,9 @@ precedent.
   class holds back what feeds it rather than dropping or refusing what it was handed.
 - Backpressure is the one control of data-plane resources, and the data plane has no magic limits.
   What a data-plane path holds, the bookkeeping that keeps its processing correct included (channel
-  watermarks, acknowledgement and admission state, outcomes kept for reconciliation), is charged to
-  an executor memory class or to a bound declared with its capacity and overflow. A full bound holds
+  watermarks, acknowledgement and admission state, outcomes kept for reconciliation), is reserved
+  in the node's total, charged to an executor memory class or held within a bound declared with its
+  capacity and overflow. A full bound holds
   back the work that would fill it, as a capacity refusal its sender retries, a held delivery or a
   wait for a place, until room returns. No count, cap, budget, quota or eviction of its own drops,
   forgets, refuses or invalidates work or that bookkeeping when it fills, and work fails only when
@@ -1002,9 +1004,11 @@ in the same change.
   external systems. The Quiesce Extra supports draining behind a closed gate when Data and the
   Data Completion Extra are full, and capturing and saving state and unprocessed input locally.
   Work can reserve above Data within the unused allowance of its kind. Every reservation counts
-  in the same total, and using one extra leaves the others' allowance available. As memory frees,
-  the use of the extra taken first shrinks first. An extra admits no work of its own and never
-  sets the size of a batch or buffer.
+  in the same total, and using one extra leaves the others' allowance available. A reservation
+  keeps how many of its bytes its extra let it take above Data and gives exactly those back to that
+  extra when it ends. Whenever memory frees and the extras' use adds up to more than the total
+  holds above Data, the use leaks back into Data, the extra taken first first. An extra admits no
+  work of its own and never sets the size of a batch or buffer.
 - **Admission order.** Work this node has accepted comes first, then a batch arriving from another
   node, then what a source brings in, including an ingestor's read or a generator's output. While
   the total is above Data, freed memory goes to no request without an extra. A query's input
@@ -1067,7 +1071,6 @@ apply throughout the transition.
 
 | Current mechanism | Removed by |
 | --- | --- |
-| The `relay` and `intake` memory pools | [Node Memory 05](https://app.clickup.com/t/86bd821rz) |
 | The `state_read` and `state_read_cache` pools | [Node Memory 06](https://app.clickup.com/t/86bd821t8) |
 | The `bulk`, `bulk_window` and `restore_metadata` pools | [Node Memory 07](https://app.clickup.com/t/86bd821tg) |
 | The `management`, `commands` and `credentials` pools and the memory-class machinery | [Node Memory 08](https://app.clickup.com/t/86bd821tw) |

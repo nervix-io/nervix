@@ -277,6 +277,7 @@ impl TransformedEncodingBenchmark {
                 task_end: nervix_primitives::sync::CancellationToken::new(),
                 client_stop: nervix_connector::ClientReceiveStop::default(),
                 lost_in_flight: None,
+                executor: node_runtime.executor().clone(),
                 runtime: node_runtime,
                 domain,
                 emitter,

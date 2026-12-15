@@ -121,7 +121,7 @@ async fn a_nested_decode_waits_for_its_whole_charge_holding_nothing() {
         .assured("the rest of the class is held");
     let mut decoding = Box::pin(super::decode_rkyv_payload::<RequestEnvelope>(
         &executor,
-        MemoryClass::Bulk,
+        MemoryClass::Bulk.into(),
         bytes,
     ));
     assert!(
@@ -181,7 +181,7 @@ async fn nested_decode_cancellation_keeps_its_own_input_charge() {
         .assured("the caller owns the outer envelope");
     let mut decoding = Box::pin(super::decode_rkyv_payload::<RequestEnvelope>(
         &executor,
-        MemoryClass::Bulk,
+        MemoryClass::Bulk.into(),
         bytes,
     ));
     assert!(decoding.as_mut().now_or_never().is_none());
@@ -207,7 +207,7 @@ async fn nested_decode_cancellation_keeps_its_own_input_charge() {
     assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
     let (value, charge) = super::decode_rkyv_payload::<RequestEnvelope>(
         &executor,
-        MemoryClass::Bulk,
+        MemoryClass::Bulk.into(),
         rkyv::to_bytes::<rkyv::rancor::Error>(&request())
             .assured("the current fixture serializes")
             .to_vec(),
@@ -289,7 +289,7 @@ async fn a_held_data_path_semaphore_holds_large_frames_encoding_and_decoding_bac
 
     let mut request_encoding = std::pin::pin!(super::encode_rkyv(
         &executor,
-        MemoryClass::Bulk,
+        MemoryClass::Bulk.into(),
         1024 * 1024,
         request(),
     ));
@@ -307,7 +307,7 @@ async fn a_held_data_path_semaphore_holds_large_frames_encoding_and_decoding_bac
     ));
     let mut response_encoding = std::pin::pin!(super::encode_rkyv(
         &executor,
-        MemoryClass::Bulk,
+        MemoryClass::Bulk.into(),
         1024 * 1024,
         response(),
     ));
@@ -484,7 +484,7 @@ async fn an_ended_exchange_ends_its_answers_wait_for_room() {
     let (end, ended) = nervix_primitives::sync::oneshot::channel::<()>();
     let mut encoding = std::pin::pin!(super::encode_answer(
         &executor,
-        MemoryClass::Bulk,
+        MemoryClass::Bulk.into(),
         1024 * 1024,
         answer(),
         async move {
@@ -528,7 +528,7 @@ async fn an_answer_takes_the_room_once_it_frees() {
     let held = hold_all_but_a_first_charge(&executor);
     let mut encoding = std::pin::pin!(super::encode_answer(
         &executor,
-        MemoryClass::Bulk,
+        MemoryClass::Bulk.into(),
         1024 * 1024,
         answer(),
         std::future::pending(),
@@ -560,7 +560,7 @@ async fn an_ended_exchange_ends_its_answers_wait_for_a_permit() {
     let (end, ended) = nervix_primitives::sync::oneshot::channel::<()>();
     let mut encoding = std::pin::pin!(super::encode_answer(
         &executor,
-        MemoryClass::Bulk,
+        MemoryClass::Bulk.into(),
         1024 * 1024,
         answer(),
         async move {
@@ -608,7 +608,7 @@ async fn an_answer_takes_the_permit_once_it_frees() {
     let full = HeldDataPath::hold(&executor).await;
     let mut encoding = std::pin::pin!(super::encode_answer(
         &executor,
-        MemoryClass::Bulk,
+        MemoryClass::Bulk.into(),
         1024 * 1024,
         answer(),
         std::future::pending(),
@@ -737,7 +737,7 @@ fn shuttle_an_answer_waiting_for_a_permit_ends_with_its_exchange_or_takes_the_fr
         let encoding = nervix_primitives::task::spawn(async move {
             super::encode_answer(
                 &executor,
-                MemoryClass::Bulk,
+                MemoryClass::Bulk.into(),
                 1024 * 1024,
                 answer(),
                 async move {
@@ -843,7 +843,7 @@ fn shuttle_a_received_body_waiting_for_a_permit_ends_with_its_exchange_or_takes_
     }
 
     async fn received(executor: &Executor) -> ReceivedBody {
-        let bytes = super::encode_rkyv(executor, MemoryClass::Bulk, 1024 * 1024, answer())
+        let bytes = super::encode_rkyv(executor, MemoryClass::Bulk.into(), 1024 * 1024, answer())
             .await
             .assured("an idle executor encodes the answer");
         let decoding = executor
@@ -1014,7 +1014,7 @@ async fn an_encoding_that_outgrows_a_full_class_waits_for_room_and_completes() {
     };
     let encoder = executor.clone();
     let encoding = nervix_primitives::task::spawn(async move {
-        super::encode_rkyv(&encoder, MemoryClass::Bulk, 1024 * 1024, envelope).await
+        super::encode_rkyv(&encoder, MemoryClass::Bulk.into(), 1024 * 1024, envelope).await
     });
     // The first attempt is granted its charge and runs inline, then gives the charge back to wait
     // for a larger one.

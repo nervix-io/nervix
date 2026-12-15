@@ -1259,8 +1259,10 @@ pub(crate) struct TestClusterConfig {
     pub raft_heartbeat_interval: Duration,
     pub raft_retention: RaftRetentionSettings,
     pub temp_dir: Option<PathBuf>,
-    /// Settings a scenario names for one node, applied over the cluster's own when that node
-    /// next starts.
+    /// Settings a scenario names for every node it starts, applied over the cluster's own.
+    pub every_node_setting_overrides: Vec<SettingOverride>,
+    /// Settings a scenario names for one node, applied over the cluster's own and those named for
+    /// every node when that node next starts.
     pub node_setting_overrides: BTreeMap<String, Vec<SettingOverride>>,
     /// The tags a scenario provisions one node with, written as `--node-tags` takes them, read
     /// when that node next starts.
@@ -1268,6 +1270,8 @@ pub(crate) struct TestClusterConfig {
     /// The properties a scenario has one node's detection double report, by name, from that
     /// node's next start.
     pub node_reports: BTreeMap<String, BTreeMap<String, String>>,
+    /// The nodes whose platform a scenario has report no memory, from their next start.
+    pub nodes_reporting_no_memory: BTreeSet<String>,
     pub dependencies: DependencyEndpoints,
     pub peer_addressing: PeerAddressing,
     /// What every node's name begins with: the n-th node is `<prefix>-<n>`. A scenario that runs a
@@ -1306,9 +1310,11 @@ impl Default for TestClusterConfig {
             raft_heartbeat_interval: TEST_RAFT_HEARTBEAT_INTERVAL,
             raft_retention: RaftRetentionSettings::default(),
             temp_dir: None,
+            every_node_setting_overrides: Vec::new(),
             node_setting_overrides: BTreeMap::new(),
             node_tags: BTreeMap::new(),
             node_reports: BTreeMap::new(),
+            nodes_reporting_no_memory: BTreeSet::new(),
             storage_keys_file: None,
             dependencies: DependencyEndpoints::default(),
             peer_addressing: PeerAddressing::default(),
@@ -1358,11 +1364,15 @@ impl TestClusterConfig {
         settings.runtime.data_plane =
             nervix_models::DataPlaneSettings::resolve(self.runtime_capabilities)
                 .map_err(|report| io::Error::other(format!("{report:#}")))?;
-        let Some(overrides) = self.node_setting_overrides.get(node_id) else {
+        let mut overrides = self.every_node_setting_overrides.clone();
+        if let Some(own) = self.node_setting_overrides.get(node_id) {
+            overrides.extend(own.iter().cloned());
+        }
+        if overrides.is_empty() {
             return Ok(settings);
-        };
+        }
         settings
-            .with_overrides(overrides)
+            .with_overrides(&overrides)
             .map_err(|report| io::Error::other(format!("{report:#}")))
     }
 
@@ -1373,6 +1383,17 @@ impl TestClusterConfig {
         };
         tags.parse::<NodeTags>()
             .map_err(|report| io::Error::other(format!("{report:#}")))
+    }
+
+    /// The memory the platform reports to `node_id` as it starts: what the host reports, unless a
+    /// scenario had its platform report none.
+    fn memory_detection(&self, node_id: &str) -> nervix_server::capacity::MemoryDetection {
+        if self.nodes_reporting_no_memory.contains(node_id) {
+            return nervix_server::capacity::MemoryDetection::Resolved(
+                nervix_server::capacity::DetectedMemory { limit: None },
+            );
+        }
+        nervix_server::capacity::MemoryDetection::Pending
     }
 
     /// The detection double `node_id` starts with: a CPU-only host unless a scenario named what
@@ -1631,6 +1652,18 @@ impl Cluster {
                 deadline.elapsed()
             ))),
         }
+    }
+
+    /// Has the platform of the member `node_id` report no memory from its next launch on.
+    pub(crate) fn report_no_memory(&mut self, node_id: &str) {
+        let handle = self
+            .nodes
+            .get_mut(node_id)
+            .expect("a scenario has the platform of a member it started report no memory");
+        handle
+            .config
+            .nodes_reporting_no_memory
+            .insert(node_id.to_string());
     }
 
     /// Names a setting `node_id` starts with from its next launch on, over the cluster's own. A
@@ -5556,6 +5589,7 @@ impl NodeHandle {
             .identity(identity)
             .settings(settings)
             .detection(self.config.node_detection(&self.spec.node_id)?)
+            .memory_detection(self.config.memory_detection(&self.spec.node_id))
             .fault_injection(self.fault_injection.clone())
             .licensing_test_support(self.config.licensing_test_support.clone())
             .build();

@@ -1,5 +1,9 @@
 @connector_held_memory
 Feature: Connector buffers contribute to the node's held memory
+  Once a scenario's work ends, every node gives back what it held for it. A node that received
+  deliveries from another node still keeps a relay channel watermark for each channel until the
+  channel's retention passes, and that bookkeeping counts in its total, so each node's total
+  returns to what its retained watermarks hold.
 
   Scenario Outline: A partial Syslog frame is counted until the connection releases it on <nodes> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -43,7 +47,7 @@ Feature: Connector buffers contribute to the node's held memory
       """
       STOP;
       """
-    Then every node eventually reports held memory "total" between 0 and 0 bytes
+    Then every node eventually holds nothing in its total but the relay channel watermarks it retains
 
     Examples:
       | nodes |
@@ -89,7 +93,7 @@ Feature: Connector buffers contribute to the node's held memory
       """
       STOP;
       """
-    Then every node eventually reports held memory "total" between 0 and 0 bytes
+    Then every node eventually holds nothing in its total but the relay channel watermarks it retains
 
     Examples:
       | nodes |
@@ -136,7 +140,7 @@ Feature: Connector buffers contribute to the node's held memory
       """
       STOP;
       """
-    Then every node eventually reports held memory "total" between 0 and 0 bytes
+    Then every node eventually holds nothing in its total but the relay channel watermarks it retains
 
     Examples:
       | nodes |
@@ -182,7 +186,7 @@ Feature: Connector buffers contribute to the node's held memory
       """
       STOP;
       """
-    Then every node eventually reports held memory "total" between 0 and 0 bytes
+    Then every node eventually holds nothing in its total but the relay channel watermarks it retains
 
     Examples:
       | nodes |
@@ -234,7 +238,7 @@ Feature: Connector buffers contribute to the node's held memory
       """
       STOP;
       """
-    Then every node eventually reports held memory "total" between 0 and 0 bytes
+    Then every node eventually holds nothing in its total but the relay channel watermarks it retains
 
     Examples:
       | nodes |

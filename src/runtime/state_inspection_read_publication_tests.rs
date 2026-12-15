@@ -30,7 +30,8 @@ use crate::{
         RelayBoundaryServices, RelayBranchPresences, RelayPartitioning, RelayRecordBatch,
         RelayRetention, RelayRuntimeFanIn, RelayStateTaskSpec, Runtime,
         RuntimeMaterializedRelaySpec, RuntimeState, RuntimeStatePlacement, VmSchemaSensitivity,
-        domain, install_unpaced_test_domain, named, publish_state_identity, test_schema,
+        domain, install_unpaced_test_domain, named, publish_state_identity,
+        relay_boundary::OwnerHandOn, test_schema,
     },
     runtime_ack::AckSet,
     runtime_schema::{RuntimeValue, test_runtime_row},
@@ -143,7 +144,10 @@ async fn subscription_delivery_can_precede_the_materialized_inspection_generatio
                 Unit::SINGLE,
                 &batch,
                 &runtime.inner.fault_injection,
-                &watch::channel(false).1,
+                &OwnerHandOn {
+                    stop: watch::channel(false).1,
+                    executor: nervix_execution::Executor::default(),
+                },
             )
             .await
             .assured("the owner fans out to both independent consumers");

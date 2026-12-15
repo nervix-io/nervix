@@ -148,7 +148,7 @@ impl TransportState {
         let class = control.pool_class();
         let bytes = wire::encode_rkyv(
             &self.executor,
-            class.memory_class(),
+            class.charge(),
             class.control_body_limit(&self.executor),
             control,
         )

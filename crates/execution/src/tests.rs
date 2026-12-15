@@ -8,8 +8,8 @@ use ubyte::ByteUnit;
 
 use crate::{
     ADMISSION_TOKEN_BYTES, AdmissionError, BudgetedBuffer, BufferGrowthError, BufferLimitExceeded,
-    CpuPermitCounts, CpuSemaphore, ExecutionConfig, ExecutionConfigError, Executor, MemoryBudgets,
-    MemoryClass, OperationLimits,
+    CpuPermitCounts, CpuSemaphore, DataKind, DataLimits, ExecutionConfig, ExecutionConfigError,
+    Executor, MemoryBudgets, MemoryClass, OperationLimits,
 };
 
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
@@ -29,6 +29,7 @@ fn small_config() -> ExecutionConfig {
         },
         connector_blocking_permits: Some(one()),
         budgets: MemoryBudgets::default(),
+        data: ExecutionConfig::default().data,
         limits: OperationLimits::default(),
     }
 }
@@ -42,103 +43,68 @@ async fn default_limits_validate_together() {
     let executor = Executor::new(ExecutionConfig::default()).expect("defaults are consistent");
     let snapshot = executor.snapshot();
     assert_eq!(
-        snapshot.relay_memory.capacity_bytes,
-        ByteUnit::Mebibyte(192).as_u64()
+        snapshot.data.limits,
+        DataLimits {
+            data: ByteUnit::Mebibyte(256),
+            completion_extra: ByteUnit::Mebibyte(16),
+            transfer_extra: ByteUnit::Mebibyte(16),
+            emitting_extra: ByteUnit::Mebibyte(16),
+            quiesce_extra: ByteUnit::Mebibyte(16),
+        },
+        "a standalone executor's graphs may hold 320 MiB, Data four fifths of it"
     );
     assert_eq!(snapshot.control.permits, 1);
     assert_eq!(executor.connector_blocking().available, 256);
 }
 
 #[test]
-fn request_input_capacity_is_validated_before_pools_are_constructed() {
-    for budget in [0, u64::from(u32::MAX) + 1] {
-        let mut config = ExecutionConfig::default();
-        config.budgets.intake = ByteUnit::Byte(budget);
-        let Err(error) = Executor::new(config) else {
-            panic!("an unenforceable intake budget must refuse executor construction");
-        };
-        match (budget, error.current_context()) {
-            (0, ExecutionConfigError::EmptyBudget { class: "intake" }) => {}
-            (
-                requested,
-                ExecutionConfigError::BudgetTooLarge {
-                    class: "intake",
-                    budget,
-                },
-            ) if *budget == requested => {}
-            _ => panic!("the refusal must identify the intake budget: {error:#}"),
-        }
-    }
-}
-
-/// Each configured pool and both equally sized derived read pools count in the total.
-#[test]
-fn the_memory_total_counts_every_class_once() {
-    let budgets = MemoryBudgets {
-        intake: ByteUnit::Byte(128),
-        management: ByteUnit::Byte(1),
-        commands: ByteUnit::Byte(2),
-        relay: ByteUnit::Byte(4),
-        state_read: ByteUnit::Byte(4),
-        state_read_cache: ByteUnit::Byte(4),
-        bulk: ByteUnit::Byte(8),
-        bulk_window: ByteUnit::Byte(16),
-        restore_metadata: ByteUnit::Byte(32),
-        credentials: ByteUnit::Byte(64),
-    };
-
-    assert_eq!(budgets.total(), Some(ByteUnit::Byte(263)));
-}
-
-/// Budgets whose sum does not fit a byte count have no total, rather than one that wrapped.
-#[test]
-fn memory_budgets_beyond_a_byte_count_have_no_total() {
-    let budgets = MemoryBudgets {
-        relay: ByteUnit::Byte(u64::MAX),
-        ..MemoryBudgets::default()
-    };
-
-    assert_eq!(budgets.total(), None);
-}
-
-/// The startup preflight refuses a memory limit below the total, so the total is what the executor
-/// can reserve: the capacity of every memory class together, 2,851 MiB by default.
-#[nervix_primitives::test]
-async fn the_default_memory_total_is_what_the_executor_can_reserve() {
-    use meticulous::ResultExt as _;
-
-    let config = ExecutionConfig::default();
-    let executor = Executor::new(config).assured("the default budgets hold the default limits");
-    let mut reservable = 0_u64;
-    for class in [
-        MemoryClass::Intake,
-        MemoryClass::Management,
-        MemoryClass::Commands,
-        MemoryClass::Relay,
-        MemoryClass::StateRead,
-        MemoryClass::StateReadCache,
-        MemoryClass::Bulk,
-        MemoryClass::BulkWindow,
-        MemoryClass::RestoreMetadata,
-        MemoryClass::Credentials,
-    ] {
-        reservable = reservable
-            .checked_add(executor.memory(class).capacity_bytes)
-            .assured("ten budgets that each fit a u32 permit count add up within a u64");
-    }
-
-    assert_eq!(config.budgets.total(), Some(ByteUnit::Byte(reservable)));
-    assert_eq!(reservable, ByteUnit::Mebibyte(2851).as_u64());
-}
-
-#[nervix_primitives::test]
-async fn active_reads_retained_reads_and_live_relays_have_independent_capacity() {
-    let executor = small_executor();
-    let capacity = executor.memory(MemoryClass::Relay).capacity_bytes;
+fn data_and_its_extras_are_validated_before_the_executor_is_built() {
+    let defaults = ExecutionConfig::default();
+    let below_relay_pair = Executor::new(ExecutionConfig {
+        data: DataLimits {
+            data: ByteUnit::Mebibyte(96),
+            ..defaults.data
+        },
+        ..defaults
+    })
+    .expect_err("Data that cannot hold two maximum relay operations is refused");
     assert_eq!(
-        executor.memory(MemoryClass::StateRead).capacity_bytes,
-        capacity
+        *below_relay_pair.current_context(),
+        ExecutionConfigError::DataBelowOperation {
+            data: ByteUnit::Mebibyte(96).as_u64(),
+            required: ByteUnit::Mebibyte(160).as_u64(),
+        }
     );
+    let empty_extra = Executor::new(ExecutionConfig {
+        data: DataLimits {
+            emitting_extra: ByteUnit::Byte(0),
+            ..defaults.data
+        },
+        ..defaults
+    })
+    .expect_err("an extra that admits nothing is refused");
+    assert_eq!(
+        *empty_extra.current_context(),
+        ExecutionConfigError::EmptyExtra { extra: "emitting" }
+    );
+    let unaddressable = Executor::new(ExecutionConfig {
+        data: DataLimits {
+            quiesce_extra: ByteUnit::Byte(u64::MAX),
+            ..defaults.data
+        },
+        ..defaults
+    })
+    .expect_err("Data and extras beyond a byte count are refused");
+    assert_eq!(
+        *unaddressable.current_context(),
+        ExecutionConfigError::UnaddressableData
+    );
+}
+
+#[nervix_primitives::test]
+async fn active_reads_retained_reads_and_work_in_motion_have_independent_capacity() {
+    let executor = small_executor();
+    let capacity = executor.memory(MemoryClass::StateRead).capacity_bytes;
     let active = executor
         .try_reserve(MemoryClass::StateRead, capacity)
         .expect("active source views can fill their own pool");
@@ -156,51 +122,52 @@ async fn active_reads_retained_reads_and_live_relays_have_independent_capacity()
         exhausted.current_context(),
         AdmissionError::BudgetExhausted { .. }
     ));
+    let data = executor.data_limits().data.as_u64();
     let live = executor
-        .try_reserve(MemoryClass::Relay, capacity)
-        .expect("a full cache leaves all live relay capacity available");
+        .try_reserve(DataKind::Arriving, data)
+        .expect("full read classes leave all of Data to work in motion");
     drop(cached);
     assert_eq!(
         executor.memory(MemoryClass::StateReadCache).reserved_bytes,
         0
     );
-    assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, capacity);
+    assert_eq!(executor.data_memory().total_bytes, data);
     drop(active);
     assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
     drop(live);
-    assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
+    assert_eq!(executor.data_memory().total_bytes, 0);
 }
 
 #[test]
 fn charged_bytes_keep_their_own_size_and_the_room_their_only_holder_keeps() {
     let executor = Executor::default();
     let operation = executor
-        .try_reserve(MemoryClass::Relay, 10_000)
-        .expect("an empty relay budget takes a small operation");
+        .try_reserve(DataKind::Arriving, 10_000)
+        .expect("an empty node takes a small operation");
     let mut body = crate::ChargedBytes::from_owned(vec![7; 100], operation);
     let shared = body.clone();
 
     body.keep_charge_for(250);
     assert_eq!(
-        executor.memory(MemoryClass::Relay).reserved_bytes,
+        executor.data_memory().total_bytes,
         10_000,
         "an allocation another handle shares keeps its whole charge"
     );
 
     drop(shared);
     body.keep_charge_for(250);
-    assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 350);
+    assert_eq!(executor.data_memory().total_bytes, 350);
     assert_eq!(&*body, &[7; 100][..]);
 
     body.keep_charge_for(u64::MAX);
     body.keep_charge_for(1000);
     assert_eq!(
-        executor.memory(MemoryClass::Relay).reserved_bytes,
+        executor.data_memory().total_bytes,
         350,
         "keeping more room than the charge holds returns nothing and takes nothing"
     );
     drop(body);
-    assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
+    assert_eq!(executor.data_memory().total_bytes, 0);
 }
 
 #[test]
@@ -358,27 +325,6 @@ async fn bulk_receive_windows_are_admitted_independently_of_bulk_buffers() {
         .assured("a returned window admits the next stream although bulk buffers are full");
     drop(window);
     drop(chunk);
-}
-
-#[nervix_primitives::test]
-async fn a_relay_budget_below_two_maximum_operations_fails_to_start() {
-    let error = Executor::new(ExecutionConfig {
-        budgets: MemoryBudgets {
-            relay: ByteUnit::Mebibyte(96),
-            ..MemoryBudgets::default()
-        },
-        ..ExecutionConfig::default()
-    })
-    .expect_err("a relay budget that cannot hold two maximum operations is rejected");
-    assert_eq!(
-        *error.current_context(),
-        ExecutionConfigError::BudgetBelowOperation {
-            class: "relay",
-            operation: "pair of relay operations",
-            budget: ByteUnit::Mebibyte(96).as_u64(),
-            required: ByteUnit::Mebibyte(160).as_u64(),
-        }
-    );
 }
 
 #[nervix_primitives::test]
@@ -730,7 +676,7 @@ async fn a_growing_job_that_outgrows_an_inline_job_runs_again_behind_its_semapho
     let small = executor
         .run_growing(
             crate::CpuForm::BySize(CpuSemaphore::DataPath),
-            MemoryClass::Relay,
+            DataKind::Completion,
             4096,
             vec![7_u8; 1024],
             |input, charge, _cancellation| write_growing(input, charge),
@@ -751,7 +697,7 @@ async fn a_growing_job_that_outgrows_an_inline_job_runs_again_behind_its_semapho
     let large = executor
         .run_growing(
             crate::CpuForm::BySize(CpuSemaphore::DataPath),
-            MemoryClass::Relay,
+            DataKind::Completion,
             4096,
             vec![7_u8; output_bytes],
             |input, charge, _cancellation| write_growing(input, charge),
@@ -766,7 +712,7 @@ async fn a_growing_job_that_outgrows_an_inline_job_runs_again_behind_its_semapho
         "the attempt that outgrew an inline job ran again behind the data-path semaphore"
     );
     drop(large);
-    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+    assert_eq!(executor.snapshot().data.total_bytes, 0);
 }
 
 /// A job whose need is larger than its whole class fails rather than waiting for room that could
@@ -834,12 +780,12 @@ async fn an_allowance_draws_without_waiting_and_reports_the_operation_s_whole_ne
         8192,
         "draws come out of the share, not out of the class"
     );
-    // Other classes are the executor's own.
+    // Other classes, and the node's total, are the executor's own.
     let other = allowance
-        .reserve(MemoryClass::Relay, 4096)
+        .reserve(DataKind::Completion, 4096)
         .await
-        .expect("the relay class has room");
-    assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 4096);
+        .expect("the node's total has room");
+    assert_eq!(executor.data_memory().total_bytes, 4096);
     drop(other);
     drop(first);
     drop(second);
@@ -1041,7 +987,9 @@ async fn an_allowance_of_a_part_of_one_charge_draws_from_that_part_alone() {
         .await
         .expect("the empty bulk class grants the charge");
     let (kept, share) = held.split(4096).expect("the charge holds both parts");
-    let allowance = executor.allowance_of(share);
+    let allowance = executor
+        .allowance_of(share)
+        .expect("a share of a memory class is an allowance");
     let drawn = allowance
         .reserve(MemoryClass::Bulk, 8192)
         .await
@@ -1275,8 +1223,8 @@ async fn a_job_runs_inline_or_behind_its_semaphore_as_its_form_says() {
         "an inline job runs on the calling task's thread"
     );
     let charge = executor
-        .try_reserve(MemoryClass::Relay, crate::INLINE_JOB_BYTES)
-        .expect("the inline bound fits the relay class");
+        .try_reserve(DataKind::Completion, crate::INLINE_JOB_BYTES)
+        .expect("the inline bound fits Data");
     executor
         .run(
             crate::CpuForm::BySize(CpuSemaphore::DataPath),
@@ -1294,8 +1242,8 @@ async fn a_job_runs_inline_or_behind_its_semaphore_as_its_form_says() {
         "a job at the inline bound takes no permit"
     );
     let charge = executor
-        .try_reserve(MemoryClass::Relay, crate::INLINE_JOB_BYTES + 1)
-        .expect("one byte beyond the inline bound fits the relay class");
+        .try_reserve(DataKind::Completion, crate::INLINE_JOB_BYTES + 1)
+        .expect("one byte beyond the inline bound fits Data");
     let observed = executor.clone();
     let running_inside = executor
         .run(
@@ -1645,7 +1593,6 @@ mod shuttle_checks {
         for (class, budget) in [
             ("management", snapshot.management_memory),
             ("commands", snapshot.commands_memory),
-            ("relay", snapshot.relay_memory),
             ("state_read", snapshot.state_read_memory),
             ("state_read_cache", snapshot.state_read_cache_memory),
             ("bulk", snapshot.bulk_memory),
@@ -1660,6 +1607,16 @@ mod shuttle_checks {
                 budget.capacity_bytes
             );
         }
+        let ceiling = snapshot
+            .data
+            .limits
+            .total()
+            .assured("validated limits add up to a byte count");
+        assert!(
+            snapshot.data.total_bytes <= ceiling.as_u64(),
+            "the node's total holds {} bytes past Data and every extra, {ceiling}",
+            snapshot.data.total_bytes
+        );
     }
 
     fn assert_every_permit_returned(executor: &Executor) {
@@ -1681,7 +1638,6 @@ mod shuttle_checks {
         for (class, budget) in [
             ("management", snapshot.management_memory),
             ("commands", snapshot.commands_memory),
-            ("relay", snapshot.relay_memory),
             ("state_read", snapshot.state_read_memory),
             ("state_read_cache", snapshot.state_read_cache_memory),
             ("bulk", snapshot.bulk_memory),
@@ -1694,6 +1650,10 @@ mod shuttle_checks {
                 "{class} must return every memory permit"
             );
         }
+        assert_eq!(
+            snapshot.data.total_bytes, 0,
+            "the node's total must get every grant back"
+        );
     }
 
     async fn announce_after_first_pending<F>(
@@ -1720,15 +1680,14 @@ mod shuttle_checks {
     fn saturated_class_invariant() {
         shuttle::future::block_on(async {
             let executor = small_executor();
-            let relay_capacity = executor.snapshot().relay_memory.capacity_bytes;
-            let relay = executor
-                .try_reserve(MemoryClass::Relay, relay_capacity)
-                .assured("the untouched relay class starts with every permit available");
+            let data = executor.data_limits().data.as_u64();
+            let full = executor
+                .try_reserve(DataKind::Source, data)
+                .assured("the untouched node's total starts with all of Data free");
             assert_live_reservations_fit(&executor);
 
             let mut probes = Vec::new();
             for class in [
-                MemoryClass::Intake,
                 MemoryClass::Management,
                 MemoryClass::Commands,
                 MemoryClass::StateRead,
@@ -1741,7 +1700,7 @@ mod shuttle_checks {
                 let task = nervix_primitives::task::spawn(async move {
                     let reservation = probe_executor
                         .try_reserve(class, 1024)
-                        .assured("a saturated relay class cannot consume another class's permits");
+                        .assured("a full Data cannot consume a class's permits");
                     assert_live_reservations_fit(&probe_executor);
                     started
                         .send(())
@@ -1767,20 +1726,20 @@ mod shuttle_checks {
             }
 
             let snapshot = executor.snapshot();
-            assert_eq!(snapshot.relay_memory.reserved_bytes, relay_capacity);
+            assert_eq!(snapshot.data.total_bytes, data);
             assert_eq!(snapshot.management_memory.reserved_bytes, 1024);
             assert_eq!(snapshot.commands_memory.reserved_bytes, 1024);
             assert_eq!(snapshot.state_read_memory.reserved_bytes, 1024);
             assert_eq!(snapshot.state_read_cache_memory.reserved_bytes, 1024);
             assert_eq!(snapshot.bulk_memory.reserved_bytes, 1024);
 
-            let Err(error) = executor.try_reserve(MemoryClass::Relay, 1) else {
-                panic!("a saturated relay class must refuse another byte");
+            let Err(error) = executor.try_reserve(DataKind::Source, 1) else {
+                panic!("a full Data must refuse another byte of new work");
             };
             assert_eq!(
                 *error.current_context(),
                 AdmissionError::BudgetExhausted {
-                    class: "relay",
+                    class: "data (source)",
                     requested: 1,
                 }
             );
@@ -1798,7 +1757,7 @@ mod shuttle_checks {
                     .assured("an independent reservation task does not panic");
                 assert_live_reservations_fit(&executor);
             }
-            drop(relay);
+            drop(full);
             assert_every_permit_returned(&executor);
         });
     }
@@ -2069,8 +2028,8 @@ async fn a_budgeted_buffer_returns_its_bytes_with_the_charge_that_backs_them() {
 async fn an_operation_limit_stops_a_writer_before_its_class_does() {
     let executor = small_executor();
     let reservation = executor
-        .try_reserve(MemoryClass::Relay, 64 * 1024)
-        .expect("the relay class is empty");
+        .try_reserve(DataKind::Completion, 64 * 1024)
+        .expect("the node's total is empty");
     let mut buffer = crate::BudgetedBuffer::with_limit(reservation, 100 * 1024);
     let chunk = vec![3_u8; 64 * 1024];
     buffer.write_all(&chunk).expect("the first chunk fits");
@@ -2087,7 +2046,7 @@ async fn an_operation_limit_stops_a_writer_before_its_class_does() {
         "the failure names the operation limit: {error}"
     );
     assert!(
-        executor.snapshot().relay_memory.reserved_bytes < 100 * 1024,
+        executor.snapshot().data.total_bytes < 100 * 1024,
         "the writer never charged past the operation limit"
     );
 }
@@ -2098,20 +2057,22 @@ async fn an_operation_limit_stops_a_writer_before_its_class_does() {
 async fn a_typed_append_tells_a_full_class_from_an_operation_limit() {
     let executor = small_executor();
     let reservation = executor
-        .try_reserve(MemoryClass::Relay, 4096)
-        .expect("the relay class is empty");
+        .try_reserve(DataKind::Completion, 4096)
+        .expect("the node's total is empty");
     let mut buffer = BudgetedBuffer::with_limit(reservation, 100 * 1024);
     buffer
         .try_extend_from_slice(&[5_u8; 4096])
         .expect("the first chunk fits its charge");
-    let relay_memory = executor.snapshot().relay_memory;
-    let room = relay_memory
-        .capacity_bytes
-        .checked_sub(relay_memory.reserved_bytes)
-        .expect("a class never reserves more than its capacity");
+    let limits = executor.data_limits();
+    let room = limits
+        .data
+        .as_u64()
+        .checked_add(limits.completion_extra.as_u64())
+        .and_then(|ceiling| ceiling.checked_sub(executor.data_memory().total_bytes))
+        .expect("the total holds less than Data and the completion extra");
     let occupied = executor
-        .try_reserve(MemoryClass::Relay, room)
-        .expect("the rest of the relay class is free");
+        .try_reserve(DataKind::Completion, room)
+        .expect("the rest of Data and the completion extra is free");
 
     let refusal = buffer
         .try_extend_from_slice(&[5_u8; 4096])

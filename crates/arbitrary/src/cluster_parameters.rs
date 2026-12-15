@@ -131,7 +131,6 @@ impl Arbitrary<'_> {
             reconnect_max: Some(unit * 2),
             branch_expiration_scan: Some(unit),
             replication_poll: Some(unit),
-            relay_memory_recheck: Some(unit * 2),
             checkpoint_announcement_retry: Some(unit * 3),
             replica_confirmation_recheck: Some(unit * 4),
             stop_report_after: Some(unit * 5),

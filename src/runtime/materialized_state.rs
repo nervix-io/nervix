@@ -595,7 +595,7 @@ impl MaterializedRelayStateRead {
                 .ok_or_else(|| Report::new(MaterializedSnapshotError::MetadataTooLarge))?;
             let bytes = u64::try_from(bytes)
                 .map_err(|_| Report::new(MaterializedSnapshotError::MetadataTooLarge))?;
-            if bytes > executor.memory(MemoryClass::Relay).capacity_bytes {
+            if bytes > executor.data_limits().data.as_u64() {
                 return Err(Report::new(MaterializedSnapshotError::MetadataTooLarge));
             }
             let charge = executor

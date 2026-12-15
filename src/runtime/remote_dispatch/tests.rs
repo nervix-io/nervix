@@ -16,7 +16,7 @@ use nervix_primitives::{
 
 use super::*;
 use crate::{
-    runtime::remote_ack_owner::TestMembership,
+    runtime::{relay_boundary::OwnerHandOn, remote_ack_owner::TestMembership},
     runtime_ack::{AckCompletion, AckOutcome, AckSet, AckWaitOutcome},
 };
 
@@ -281,6 +281,7 @@ async fn a_cancelled_remote_delivery_resolves_its_records_and_returns_its_owner(
     let (acks, completion) = AckSet::root();
     let storage = dispatcher
         .store_pending_acks(
+            dispatcher.executor(),
             &receiving_node(),
             vec![acks],
             Instant::now() + REMOTE_RELAY_TOTAL_TIMEOUT,
@@ -302,10 +303,7 @@ async fn a_cancelled_remote_delivery_resolves_its_records_and_returns_its_owner(
         AckOutcome::NoAck("remote delivery ended before admission".to_string())
     );
     assert!(!dispatcher.registry.holds_ack(registration.ack_id));
-    assert_eq!(
-        dispatcher.executor.snapshot().relay_memory.reserved_bytes,
-        0
-    );
+    assert_eq!(dispatcher.executor.snapshot().data.total_bytes, 0);
     runtime.shutdown().await;
 }
 
@@ -329,10 +327,7 @@ async fn remote_ack_watcher_memory_is_released_when_the_registrar_run_differs() 
     })
     .await
     .assured("the published registrar incarnation ends the stale watcher");
-    assert_eq!(
-        dispatcher.executor.snapshot().relay_memory.reserved_bytes,
-        0
-    );
+    assert_eq!(dispatcher.executor.snapshot().data.total_bytes, 0);
     acks.ack_success();
     runtime.shutdown().await;
 }
@@ -359,7 +354,7 @@ async fn wide_remote_ack_batch_owns_one_charged_task_and_releases_it_on_shutdown
             nervix_models::RemoteRelayTotalTimeout::DEFAULT,
         )
         .await
-        .assured("the wide batch fits its relay budget")
+        .assured("the wide batch fits the room for transfer work")
     else {
         panic!("a joined runtime charges the watches of a wide batch at once");
     };
@@ -375,25 +370,19 @@ async fn wide_remote_ack_batch_owns_one_charged_task_and_releases_it_on_shutdown
         nervix_models::RemoteAckTiming::default(),
     );
     assert_eq!(runtime.inner.remote_ack_watcher_tasks.len(), 2);
-    assert_eq!(
-        executor.snapshot().relay_memory.reserved_bytes,
-        expected_bytes,
-    );
+    assert_eq!(executor.snapshot().data.total_bytes, expected_bytes,);
     runtime.shutdown().await;
-    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0,);
+    assert_eq!(executor.snapshot().data.total_bytes, 0,);
     drop(roots);
 }
 
-/// A watcher that finds the relay budget full waits for room instead of being refused, and
-/// starts with its charge once the memory that filled the budget returns.
+/// A watcher that finds no room for transfer work waits in line for it instead of being refused,
+/// and starts with its charge as soon as the memory that filled the total returns.
 #[nervix_primitives::test]
-async fn a_watcher_held_by_a_full_relay_budget_starts_once_room_returns() {
+async fn a_watcher_held_by_a_full_total_starts_once_room_returns() {
     let (runtime, dispatcher) = joined_runtime().await;
-    let capacity = dispatcher.executor.snapshot().relay_memory.capacity_bytes;
-    let occupied = dispatcher
-        .executor
-        .try_reserve(nervix_execution::MemoryClass::Relay, capacity)
-        .assured("the fixture reserves exactly its relay budget");
+    let occupied =
+        crate::runtime::fill_room_for(&dispatcher.executor, nervix_execution::DataKind::Transfer);
     let (acks, completion) = AckSet::root();
     let watcher = runtime.spawn_remote_ack_watcher(
         named::<DomainName>("watcher"),
@@ -403,24 +392,18 @@ async fn a_watcher_held_by_a_full_relay_budget_starts_once_room_returns() {
     let mut watcher = std::pin::pin!(watcher);
     assert!(watcher.as_mut().now_or_never().is_none());
     assert_eq!(runtime.inner.remote_ack_watcher_tasks.len(), 1);
-    assert_eq!(dispatcher.executor.snapshot().relay_memory.refused, 0);
+    assert_eq!(dispatcher.executor.snapshot().data.refused, 0);
 
     drop(occupied);
     timeout(ASYNC_EVENT_FAILSAFE, watcher)
         .await
-        .assured("the watcher takes its charge at its first recheck after room returns")
-        .assured("one watch fits the emptied relay budget");
+        .assured("the watcher takes its charge as soon as room returns")
+        .assured("one watch fits the emptied total");
     assert_eq!(runtime.inner.remote_ack_watcher_tasks.len(), 2);
-    assert_eq!(
-        dispatcher.executor.snapshot().relay_memory.reserved_bytes,
-        1024 + 4096
-    );
+    assert_eq!(dispatcher.executor.snapshot().data.total_bytes, 1024 + 4096);
     acks.ack_success();
     runtime.shutdown().await;
-    assert_eq!(
-        dispatcher.executor.snapshot().relay_memory.reserved_bytes,
-        0
-    );
+    assert_eq!(dispatcher.executor.snapshot().data.total_bytes, 0);
 }
 
 /// A registration the fixture's registering node handed out in its run `incarnation`.
@@ -971,6 +954,7 @@ async fn relay_gate_holds_nonowner_dispatch_before_the_remote_slot() {
                 &named("orders"),
                 &quiesce_test_batch(),
                 Unit::SINGLE,
+                &nervix_execution::Executor::default(),
             )
             .await
     });
@@ -1033,7 +1017,10 @@ async fn an_owner_batch_waits_for_a_swap_and_reaches_the_consumer_it_installed()
                 Unit::SINGLE,
                 &batch,
                 &ConfiguredFaultInjection::default(),
-                &owner_stop,
+                &OwnerHandOn {
+                    stop: owner_stop.clone(),
+                    executor: nervix_execution::Executor::default(),
+                },
             )
             .await
     });
@@ -1088,7 +1075,10 @@ async fn a_producers_hold_lets_an_owner_batch_reach_its_consumer() {
             Unit::SINGLE,
             &batch,
             &ConfiguredFaultInjection::default(),
-            &watch::channel(false).1,
+            &OwnerHandOn {
+                stop: watch::channel(false).1,
+                executor: nervix_execution::Executor::default(),
+            },
         ),
     )
     .await
@@ -1128,7 +1118,10 @@ async fn a_stopping_owner_fails_a_batch_a_swap_holds_back() {
             Unit::SINGLE,
             &batch,
             &ConfiguredFaultInjection::default(),
-            &owner_stop,
+            &OwnerHandOn {
+                stop: owner_stop.clone(),
+                executor: nervix_execution::Executor::default(),
+            },
         ),
     )
     .await

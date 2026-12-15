@@ -42,7 +42,8 @@ use super::{
 };
 use crate::{
     capacity::{
-        DetectedMemory, NodeDetectionTimeout, NodeMemory, VolumeCapacityError, volume_capacity,
+        DetectedMemory, MemoryLimit, NodeDetectionTimeout, NodeMemory, VolumeCapacityError,
+        volume_capacity,
     },
     memory_pressure::MemoryHighWatermark,
     runtime::RestoreStagingMaxBytes,
@@ -74,7 +75,7 @@ pub enum PreflightError {
     ConsensusCapacity,
     #[error("the executor's memory budgets cannot hold the operations its limits admit")]
     ExecutionLimits,
-    #[error("the listener bounds do not fit intake memory")]
+    #[error("the listener bounds do not fit Data")]
     ListenerLimits,
     #[error("the peer receive bounds do not fit the resolved executor")]
     PeerReceiveLimits,
@@ -90,9 +91,14 @@ pub enum PreflightError {
     MemoryPressure,
     #[error("the preflight's filesystem work could not be admitted")]
     Execution,
-    #[error("the node's memory budgets do not add up to a byte count")]
+    #[error("Data, the four extras and the database caches do not add up to a byte count")]
     UnaddressableBudgets,
-    #[error("{memory} cannot hold the node's memory budgets of {budgets}")]
+    #[error(
+        "the node's memory is unknown: the platform reports none, so {setting} must name it",
+        setting = MemoryLimit::NAME
+    )]
+    MemoryUnknown,
+    #[error("{memory} cannot hold Data, the four extras and the database caches, {budgets}")]
     MemoryBelowBudgets {
         memory: NodeMemory,
         budgets: ByteUnit,
@@ -168,6 +174,7 @@ pub(in crate::application) struct Preflight<'node> {
     pub(in crate::application) temp_dir: &'node Path,
     pub(in crate::application) dns: &'node DnsConfiguration,
     pub(in crate::application) cpu_detection: crate::capacity::CpuDetection,
+    pub(in crate::application) memory_detection: crate::capacity::MemoryDetection,
     pub(in crate::application) detection: &'node NodeDetection,
 }
 
@@ -237,9 +244,13 @@ impl Preflight<'_> {
             .change_context(PreflightError::ExecutionLimits)?;
 
         let cpu_detection = self.cpu_detection;
+        let memory_detection = self.memory_detection;
         let (detected, detected_cpu) = run_filesystem_work(&executor, move || {
             (
-                DetectedMemory::detect(),
+                match memory_detection {
+                    crate::capacity::MemoryDetection::Pending => DetectedMemory::detect(),
+                    crate::capacity::MemoryDetection::Resolved(memory) => memory,
+                },
                 match cpu_detection {
                     crate::capacity::CpuDetection::Pending => crate::capacity::CpuCount::detect(),
                     crate::capacity::CpuDetection::Resolved(cpu) => cpu,
@@ -249,17 +260,17 @@ impl Preflight<'_> {
         .await?;
         let memory = self.settings.capacity.effective_memory_limit(detected);
         let cpu_count = self.settings.capacity.effective_cpu_count(detected_cpu);
-        let memory_bytes = memory
-            .limit()
-            .and_then(|limit| std::num::NonZeroU64::new(limit.as_u64()));
+        let memory_bytes = Some(known_memory(memory)?);
         let execution =
             ExecutionSettings::resolve(self.settings.execution, cpu_count, memory_bytes)
                 .change_context(PreflightError::ExecutionLimits)?;
         let cpu_permits = execution.permits.capabilities();
+        let data_memory = execution.data_capabilities();
         let config = execution.config();
+        // An endpoint's request input reserves in Data, as new work from a source.
         self.settings
             .listeners
-            .validate_intake(config.budgets.intake)
+            .validate_intake(config.data.data)
             .change_context(PreflightError::ListenerLimits)?;
         let runtime_threads = super::RuntimeThreadSettings::resolve(
             self.settings.runtime_threads,
@@ -270,7 +281,7 @@ impl Preflight<'_> {
         )
         .change_context(PreflightError::RuntimeCapacity)?;
         let budgets = config
-            .budgets
+            .data
             .total()
             .ok_or_else(|| Report::new(PreflightError::UnaddressableBudgets))?;
         drop(executor);
@@ -348,6 +359,7 @@ impl Preflight<'_> {
             connector_host: self.settings.runtime.connector_host.capabilities(),
             membership: self.settings.membership.capabilities(),
             cpu_permits,
+            data_memory,
             listeners: self.settings.listeners.bounds(),
             cpu_count,
             memory_bytes,
@@ -404,6 +416,20 @@ impl Preflight<'_> {
             memory_pressure,
             restore_staging_max_bytes,
         })
+    }
+}
+
+/// The node's memory, which Data and the extras are shares of. A node whose memory nothing names,
+/// the platform or `node-memory-limit`, cannot size them, so it refuses to start and names the
+/// setting to supply.
+fn known_memory(memory: NodeMemory) -> Result<std::num::NonZeroU64, Report<PreflightError>> {
+    let Some(limit) = memory.limit() else {
+        return Err(Report::new(PreflightError::MemoryUnknown));
+    };
+    // `node-memory-limit` refuses zero, so only a platform that reports no memory at all gives one.
+    match std::num::NonZeroU64::new(limit.as_u64()) {
+        Some(bytes) => Ok(bytes),
+        None => Err(Report::new(PreflightError::MemoryUnknown)),
     }
 }
 

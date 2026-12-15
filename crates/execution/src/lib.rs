@@ -11,7 +11,8 @@
 //!   hashing, compilation, program execution, snapshot construction, synchronous filesystem or
 //!   database work and admitted connector control I/O. It also owns the node's total of the memory
 //!   its graphs hold, with a line for each kind of holder, which holders report to through handles
-//!   they resolve when they are bound. It also declares the caller-driven native
+//!   they resolve when they are bound, and the node's limit on that total, Data, with the four
+//!   extras beyond it and the order in which waiting work is served. It also declares the caller-driven native
 //!   runtime profile, validating its threads and stacks against the same CPU, semaphore and
 //!   connector capacities before constructing a runtime. Work that consumes CPU and cannot yield,
 //!   password hashing and connector driver calls run behind semaphores of their own because they
@@ -28,15 +29,22 @@
 //! reservation with it; a submission already running keeps its reservation until the work actually
 //! exits, because the memory is still allocated until then.
 //!
-//! A full class is backpressure, never a refusal. A memory charge waits for room in its class, and
+//! Work in motion reserves in the node's total, by its kind ([`DataKind`]): a source's new work and
+//! a batch arriving from another node within Data, work the node has accepted within Data and its
+//! own extra. Accepted work is served first, then arriving batches, then sources, so a source whose
+//! read finds no room stops reading while the work the node took in finishes. Other memory is
+//! charged to a memory class.
+//!
+//! A full class or total is backpressure, never a refusal. A memory charge waits for room, and
 //! a job that finds every permit of its semaphore held waits for one, ahead of any job asking
 //! afterwards. Nothing bounds how many jobs wait. The caller bounds either wait
 //! by dropping the future, which gives up its place in line and returns what it holds. Admission
-//! fails only for an operation larger than its whole class, which could never fit, and once the
-//! executor admits no more work.
+//! fails only for an operation larger than its whole class or than its kind may ever hold of the
+//! total, which could never fit, and once the executor admits no more work.
 //!
-//! Nothing waits for room while it holds part of the same class: a queued charge takes every byte
-//! its class frees until it is satisfied, so it could stall behind the very bytes it holds. An
+//! Nothing waits for room while it holds part of the same budget: a queued charge of a class takes
+//! every byte its class frees until it is satisfied, and a request of the total waits for its whole
+//! size, so either could stall behind the very bytes its owner holds. An
 //! owner takes the whole charge an operation needs at once, and a synchronous job, which cannot
 //! wait at all, that outgrows its charge gives everything back and reports the charge it needs: its
 //! owner waits for that charge while holding nothing and runs the job again under it
@@ -86,6 +94,7 @@ mod cancellation;
 mod capacity_waits;
 mod cooperative;
 mod cpu_semaphore;
+mod data;
 mod executor;
 mod growing;
 mod held;
@@ -100,11 +109,12 @@ pub use runtime_capacity::{
     RuntimeWorkerThreads,
 };
 pub use settings::{
-    BulkChunkBytes, BulkMemory, BulkWindowMemory, CommandsMemory, ControlPermits,
-    CredentialsMemory, DataPathPermits, ExecutionOverrides, ExecutionSettings, IntakeMemory,
-    ManagementMemory, PasswordPermits, PermitSettings, RelayDecodedBytes, RelayEncodedBytes,
-    RelayMemory, RelayScratchBytes, ResidentReplicationBatches, RestoreMetadataMemory,
-    StateReadCacheMemory, StateReadMemory,
+    BulkChunkBytes, BulkMemory, BulkWindowMemory, CommandsMemory, CompletionExtra, ControlPermits,
+    CredentialsMemory, DataMemory, DataPathPermits, EmittingExtra, ExecutionOverrides,
+    ExecutionSettings, GraphMemory, ManagementMemory, PasswordPermits, PermitSettings,
+    QuiesceExtra, RelayDecodedBytes, RelayEncodedBytes, RelayScratchBytes,
+    ResidentReplicationBatches, RestoreMetadataMemory, StateReadCacheMemory, StateReadMemory,
+    TransferExtra,
 };
 
 pub use crate::{
@@ -116,6 +126,7 @@ pub use crate::{
     capacity_waits::CapacityWaits,
     cooperative::{COOPERATIVE_UNIT_BYTES, COOPERATIVE_UNIT_ITEMS, CooperativeUnits, yield_unit},
     cpu_semaphore::{CpuSemaphore, CpuSemaphoreSnapshot},
+    data::{DataExtra, DataKind, DataLimits, DataSnapshot, QuiesceEngagement, QuiesceScope},
     executor::{
         ADMISSION_TOKEN_BYTES, CpuForm, DeferredBlockingCleanup, ExecutionFailure, Executor,
         ExecutorSnapshot, INLINE_JOB_BYTES,
@@ -127,8 +138,8 @@ pub use crate::{
         OperationLimits,
     },
     memory::{
-        AdmissionError, BudgetedBuffer, BufferGrowthError, BufferLimitExceeded, ChargedBytes,
-        GrowingCharge, MemoryBudgetSnapshot, Reservation, Shortfall,
+        AdmissionError, BudgetedBuffer, BufferGrowthError, BufferLimitExceeded, Charge,
+        ChargedBytes, GrowingCharge, MemoryBudgetSnapshot, Reservation, Shortfall,
     },
     workers::{ExecutionError, OrderedConsensusIo, OrderedLaneSnapshot},
 };

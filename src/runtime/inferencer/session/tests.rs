@@ -277,7 +277,7 @@ async fn a_model_loads_and_runs_behind_the_data_path_semaphore() {
     assert_eq!(data_path.admitted, 2);
     assert_eq!(data_path.completed, 2);
     assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
-    assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
+    assert_eq!(snapshot.data.total_bytes, 0);
 }
 
 /// The identity model's definition, whose sessions keep `working_memory`.
@@ -807,7 +807,7 @@ async fn abandoning_a_wait_for_a_held_permit_keeps_the_branch_session_and_its_st
     let (release, released) = nervix_primitives::sync::oneshot::channel();
     let occupied = executor.clone();
     let occupying_charge = executor
-        .try_reserve(MemoryClass::Relay, 1)
+        .try_reserve(nervix_execution::DataKind::Completion, 1)
         .expect("the occupying job has a charge");
     let occupying = nervix_primitives::task::spawn(async move {
         occupied
@@ -828,7 +828,7 @@ async fn abandoning_a_wait_for_a_held_permit_keeps_the_branch_session_and_its_st
         .expect("the sole data-path permit is held");
     let queued_executor = executor.clone();
     let queued_charge = executor
-        .try_reserve(MemoryClass::Relay, 1)
+        .try_reserve(nervix_execution::DataKind::Completion, 1)
         .expect("the queued job has a charge");
     let queued = nervix_primitives::task::spawn(async move {
         queued_executor
@@ -909,7 +909,7 @@ async fn a_native_refusal_reaches_the_log_without_tensor_values() {
     let batch = features(&[[314159.0, 10.0]]);
     let limit = executor.limits().relay_decoded_bytes.as_u64();
     let charge = executor
-        .try_reserve(MemoryClass::Relay, 4096)
+        .try_reserve(nervix_execution::DataKind::Completion, 4096)
         .expect("the tiny diagnostic invocation has bounded working memory");
     let outcome = executor
         .run_behind(

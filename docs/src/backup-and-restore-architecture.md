@@ -767,9 +767,9 @@ cluster.
 Decoded materialized containers keep their metadata and column charges in the independent
 `state_read` pool until a unit's state is built from them or their last source reader ends. A unit's
 state is built as soon as its container is open, so a relay of several units never keeps one unit's
-charges while the next one opens. Its capacity
-equals the relay budget and counts separately in startup sizing, leaving relay work the capacity
-it needs to evaluate, encode and dispatch while those source columns remain admitted.
+charges while the next one opens. Its capacity is its own, 1/16 of the node's memory by default,
+leaving Data to the work that evaluates, encodes and dispatches while those source columns remain
+admitted.
 
 Partitioned processors restore each archived branch under the partition unit the restored count
 places its key in, including that unit's generation and ownership fence. Each unit starts its own
@@ -803,8 +803,8 @@ Running generators enumerate only their own source partition and keep remote sou
 their task-local read cache. They describe
 the selected owner's complete sealed identity before each reuse and replace a changed view even
 when its revision equals or precedes the one they observed before restart or restore. Cached
-rows carry their admission charges in the separate bounded `state_read_cache` pool, whose
-capacity equals the relay budget and is included in the startup total. Optional retention never
+rows carry their admission charges in the separate bounded `state_read_cache` pool, 1/16 of the
+node's memory by default. Optional retention never
 waits for space: a full pool returns the complete current read uncached. Cached references are
 released before replacement admission and on
 quiescence or failure. They neither persist nor select a restore generation; complete publication,

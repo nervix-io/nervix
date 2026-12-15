@@ -454,9 +454,9 @@ Relay admission:
   has not been retired, and transfer grants issued and not yet spent. These aggregate bounded
   authenticated peer owners. Ending a peer releases its protocol capacity immediately, including
   when the application still borrows an admitted intake; that intake's retained metadata stays
-  charged to relay memory until its last borrow ends. A delivery the receiver holds back because
-  its relay memory has no room for the delivery's acknowledgement watches stays an unresolved
-  attempt here, with its relay memory near `nervix_execution_memory_capacity_bytes`, and counts no
+  reserved in the node's total until its last borrow ends. A delivery the receiver holds back
+  because its total has no room for the delivery's acknowledgement watches stays an unresolved
+  attempt here, with `nervix_data_requests_waiting{kind="transfer"}` above zero, and counts no
   rejection until it is admitted
 - `nervix_interconnect_relay_grant_refusals_total`: relay grants refused, by `direction` and
   `reason`. `direction="inbound"` counts the grants this node refused other nodes and
@@ -473,7 +473,7 @@ Relay admission:
 - `nervix_interconnect_unresolved_outcome_age_seconds`: how long the oldest unacknowledged relay
   outcome has been waiting. A rising value means acknowledgements are not coming back
 - `nervix_interconnect_relay_channel_watermarks`: the relay channel watermarks this node retains for
-  the channels its peers opened, across every peer. Each is charged to the relay memory class while
+  the channels its peers opened, across every peer. Each is reserved in the node's total while
   it is retained and is forgotten only once its own retention has passed; see
   [Bounded Correlation And Peer Owners](./interconnect.md#bounded-correlation-and-peer-owners)
 
@@ -493,7 +493,12 @@ lifetimes when a broker stops answering.
   what they prepared from them, and generators' output. A buffer counts from the moment its batch
   is made or reaches its first counted holder until the buffer is freed, so memory that work
   outside these holders still keeps alive, such as a processor working on a batch, stays in it.
-  The total also covers resident state and the temporary reservation for a lookup's long line.
+  The total also covers resident state and every reservation of work in motion, by its kind, in
+  the node's total, which [Data](execution-primitives.md#data-admission) limits. That includes
+  the copies the host makes of a WASM guest's buffers: the input it hands the guest, reserved as
+  accepted work until the guest call ends, and what it reads back, each emitted envelope under
+  `buffers` until the last batch built from its bytes is dropped, and a saved state, a state
+  description or an error reason under `state` while the host reads it.
 - `nervix_held_memory_by_holder_bytes`: what the holders of one kind hold now, by `holder`
   (`ingest`, `buffers`, `relays`, `waiting_for_room`, `deliveries`, `emitters`, `generators`,
   `state`). A line counts the bytes a batch's columns carry, the visible part of each column and its
@@ -509,6 +514,26 @@ lifetimes when a broker stops answering.
   units of that graph node on the server. Each graph node retaining part of the same input
   reports that allocation independently. The server reports its physical bytes once in
   `nervix_held_memory_bytes`.
+- `nervix_data_limit_bytes`: Data, the limit on `nervix_held_memory_bytes` for every request
+  without an extra.
+- `nervix_data_extra_bytes` and `nervix_data_extra_used_bytes`: how far each extra lets its kind of
+  work take the total above Data, and how much of that its work holds now, by `extra`
+  (`completion`, `transfer`, `emitting`, `quiesce`). A reservation gives back to its extra exactly
+  what the extra let it take when it ends, and whenever memory frees and the extras' use adds up to
+  more than the total holds above Data, the use leaks back into Data, the extra taken first first,
+  so every use returns to zero once the total is back within Data.
+- `nervix_data_extra_grants_total`: reservations an extra let past Data, by `extra`.
+- `nervix_data_requests_waiting`: requests that wait in line for room in the total, holding
+  nothing, by `kind`: `completion`, `transfer`, `emitting` and `quiesce` for work the node has
+  accepted, `arriving` for a batch arriving from another node and `source` for what a source brings
+  in. Nothing bounds how many wait, so a nonzero value is backpressure, never loss: accepted work is
+  served first, in the order each kind asked, then arriving batches, then sources.
+- `nervix_data_waits_total` and `nervix_data_wait_seconds_total`: requests granted after waiting
+  for room, and how long they waited, by `kind`. A request given up while it waits counts in
+  neither.
+- `nervix_data_reservations_total` and `nervix_data_rejections_total`: reservations granted, and
+  requests refused at once because they were larger than everything their kind may ever hold:
+  Data, and for accepted work its own extra beside it.
 - `nervix_execution_memory_capacity_bytes` and `nervix_execution_memory_reserved_bytes`: the
   transient memory reserved for one class, and what it is currently holding
 - `nervix_execution_memory_reservations_total` and `nervix_execution_memory_rejections_total`:
@@ -521,7 +546,7 @@ For `state_read_cache`, an optional retained view that finds no room is not reta
 generator still returns a complete uncached read using `state_read` admission. Active decoded
 snapshots hold that class until a state is built from them, or through source evaluation and
 dispatch, and a reopened window until its rows are the running window's. Both read
-classes default to the relay budget, accept independent overrides and count separately in the startup total.
+classes default to 1/16 of the node's memory and accept independent overrides.
 
 - `nervix_execution_permits` and `nervix_execution_permit_jobs_running`: how many jobs one CPU
   semaphore lets run on the blocking pool at once, and how many permits are held now, by running
@@ -1215,8 +1240,8 @@ stopped ingestor is restarted, and never substitutes one sibling's measurements 
 ## Listener Capacity Observations
 
 Startup logs and each node's committed `DESCRIBE CLUSTER` claim expose every
-[Listener Bound](node-settings.md#listener-bounds). The existing execution memory metrics include
-`class="intake"`: its capacity is independent of `relay`, reserved bytes follow retained HTTP input
-and body-assembly workers, and the reservation/rejection counters retain their direct-admission meaning. A refused oversize
-body leaves no retained intake reservation or admitted relay payload. `nervix_sessions` returns to
+[Listener Bound](node-settings.md#listener-bounds). Retained HTTP input and body-assembly workers
+reserve in Data as a source's new work, which `nervix_held_memory_bytes`,
+`nervix_data_requests_waiting{kind="source"}` and the Data counters show. A refused oversize body
+leaves no retained reservation or admitted relay payload. `nervix_sessions` returns to
 its preceding value when HTTP/2 keepalive reaps an unresponsive gRPC session.

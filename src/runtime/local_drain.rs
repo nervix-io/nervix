@@ -196,6 +196,12 @@ impl Runtime {
         if previous == LocalIntake::Closed {
             return;
         }
+        // The node drains for good: every unit it runs stays held, so the work the drain finishes
+        // may go on into the Quiesce Extra.
+        let held = self.engage_domain_quiesce(None);
+        if let Err(again) = self.inner.local_drain_quiesce.set(held) {
+            drop(again);
+        }
         let ingestors = self
             .inner
             .ingestor_quiescence

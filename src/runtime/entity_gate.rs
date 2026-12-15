@@ -221,6 +221,9 @@ pub(super) struct EntityGateOperation {
     /// How long the hold may last, and who ends it.
     lease: Mutex<EntityGateLeaseState>,
     lease_changed: Notify,
+    /// The quiesce engagement of every unit of the domain on this node, held from the engagement
+    /// until the hold ends, so the work the hold drains may go on into the Quiesce Extra.
+    quiesce: Mutex<Vec<nervix_execution::QuiesceEngagement>>,
 }
 
 /// The exact local operation identified by a drain question. Retaining it adds no second scope
@@ -263,7 +266,19 @@ impl EntityGateOperation {
                 until: lease_deadline,
             }),
             lease_changed: Notify::new(),
+            quiesce: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Hold `engagements` until the hold ends.
+    fn hold_quiesce(&self, engagements: Vec<nervix_execution::QuiesceEngagement>) {
+        *self.quiesce.lock() = engagements;
+    }
+
+    /// The hold ended: the units it engaged are no longer held by it.
+    fn end_quiesce(&self) {
+        let ended = std::mem::take(&mut *self.quiesce.lock());
+        drop(ended);
     }
 
     /// Takes the hold up for the coordinator of its planned move, whose state may be captured from
@@ -319,6 +334,7 @@ impl EntityGateOperation {
     /// Ends the lease now, as a release, the runtime stopping or an engagement failing does.
     fn end_lease(&self) {
         *self.lease.lock() = EntityGateLeaseState::Ended;
+        self.end_quiesce();
         self.lease_changed.notify_waiters();
     }
 
@@ -337,6 +353,8 @@ impl EntityGateOperation {
                     EntityGateLeaseState::Runs { until } => {
                         if Instant::now() >= until {
                             *lease = EntityGateLeaseState::Ended;
+                            drop(lease);
+                            self.end_quiesce();
                             return;
                         }
                         Some(until)
@@ -370,6 +388,7 @@ impl EntityGateOperation {
 
     fn fail(&self, error: EntityGateOperationError) {
         *self.state.lock() = EntityGateOperationState::Failed(error);
+        self.end_quiesce();
         self.state_changed.notify_waiters();
     }
 
@@ -566,7 +585,11 @@ pub(super) struct QuiescedIngestorHold {
 /// total it reads is a counter of its own rather than a sum taken across several. A sum can miss an
 /// item that is between two counters at the moment they are read, and a drain that misses the last
 /// item reports a node holding no work while it still holds one.
-#[derive(Debug, Default)]
+///
+/// The counters also carry the unit's quiesce scope: engaged while a quiesce holds the unit, so the
+/// work the unit has accepted may go on into the Quiesce Extra once its own extra is full, and a
+/// pause completes on a node whose Data is stalled.
+#[derive(Debug)]
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -587,6 +610,16 @@ pub(super) struct NodeQuiesceCounters {
     /// Rows or records the node's processors hold until their time or their partner, which no
     /// drain or handoff waits for and a stop cuts.
     held: AtomicUsize,
+    /// The unit's quiesce scope, which every quiesce holding the unit engages.
+    quiesce: nervix_execution::QuiesceScope,
+}
+
+impl Default for NodeQuiesceCounters {
+    /// Counters of no node's executor: engaging their scope lets nothing through, for an owner
+    /// built without one.
+    fn default() -> Self {
+        Self::with_scope(nervix_execution::QuiesceScope::detached())
+    }
 }
 
 /// What one publisher of processor depths contributes to its node's quiesce accounting.
@@ -703,6 +736,28 @@ impl NodeQuiesceCounters {
     fn withdraw_parked(&self, items: usize) {
         self.parked.fetch_sub(items, Ordering::AcqRel);
         self.outstanding.subtract(items);
+    }
+
+    /// Counters that hold nothing yet, for a unit whose quiesces engage `quiesce`.
+    pub(super) fn with_scope(quiesce: nervix_execution::QuiesceScope) -> Self {
+        Self {
+            outstanding: DrainCount::default(),
+            admitted: DrainCount::default(),
+            parked: AtomicUsize::new(0),
+            force_flushes: AtomicUsize::new(0),
+            held: AtomicUsize::new(0),
+            quiesce,
+        }
+    }
+
+    /// The unit's quiesce scope.
+    pub(super) fn quiesce_scope(&self) -> &nervix_execution::QuiesceScope {
+        &self.quiesce
+    }
+
+    /// Hold the unit for one quiesce until the returned engagement is dropped.
+    pub(super) fn engage_quiesce(&self) -> nervix_execution::QuiesceEngagement {
+        self.quiesce.engage()
     }
 
     /// Counts one force-flush obligation this node has taken on.
@@ -1393,6 +1448,7 @@ impl Runtime {
             }
             nervix_primitives::collections::dash_map::Entry::Vacant(entry) => {
                 let operation = Arc::new(EntityGateOperation::new(scope.clone(), deadline));
+                operation.hold_quiesce(self.engage_domain_quiesce(Some(domain)));
                 entry.insert(operation.clone());
                 let runtime = self.clone();
                 let coordination = coordination.clone();
@@ -2179,8 +2235,41 @@ impl Runtime {
                 member.node.in_domain(domain),
                 member.unit,
             ))
-            .or_insert_with(|| Arc::new(NodeQuiesceCounters::default()))
+            .or_insert_with(|| {
+                Arc::new(NodeQuiesceCounters::with_scope(
+                    self.executor().quiesce_scope(),
+                ))
+            })
             .clone()
+    }
+
+    /// The executor the work of the unit `counters` count runs through: its charges against the
+    /// node's total belong to the unit's quiesce scope.
+    pub(super) fn unit_executor(&self, counters: &NodeQuiesceCounters) -> Executor {
+        self.executor()
+            .within_quiesce_scope(counters.quiesce_scope())
+    }
+
+    /// Engage the quiesce scope of every unit of `domain` on this node, or of every unit when no
+    /// domain is named, until the returned engagements are dropped.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(lifecycle, reason = "a quiesce engages its units once, as it begins")
+    )]
+    pub(super) fn engage_domain_quiesce(
+        &self,
+        domain: Option<&DomainName>,
+    ) -> Vec<nervix_execution::QuiesceEngagement> {
+        let mut engagements = Vec::new();
+        for counters in self.inner.node_quiesce_counters.iter() {
+            if let Some(domain) = domain
+                && &counters.key().entity.domain != domain
+            {
+                continue;
+            }
+            engagements.push(counters.value().engage_quiesce());
+        }
+        engagements
     }
 
     pub(crate) fn try_begin_domain_alter(&self, domain: &DomainName) -> Option<DomainAlterGuard> {

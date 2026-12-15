@@ -242,6 +242,34 @@ pub struct CpuPermitCapabilities {
     pub control: NonZeroU64,
 }
 
+/// How much of one node's total of the memory its graphs hold they may hold: Data, the limit for
+/// every request without an extra, and the room each of the four extras gives its kind of work this
+/// node has accepted beyond it.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct DataMemoryCapabilities {
+    /// Data, in bytes.
+    pub data: NonZeroU64,
+    /// The Data Completion Extra, which lets accepted work finish.
+    pub completion_extra: NonZeroU64,
+    /// The Transfer Extra, which covers transfer bytes on both nodes.
+    pub transfer_extra: NonZeroU64,
+    /// The Emitting Extra, which supports sends to external systems.
+    pub emitting_extra: NonZeroU64,
+    /// The Quiesce Extra, which lets a quiesce drain and keep what it holds.
+    pub quiesce_extra: NonZeroU64,
+}
+
 /// What one node can carry. Unknown host measurements stay explicit.
 ///
 /// This is also the sealed class of node-local capacity settings. Further sizing derivations
@@ -265,6 +293,7 @@ pub struct NodeCapabilities {
     pub connector_host: ConnectorHostCapabilities,
     pub membership: MembershipCapabilities,
     pub cpu_permits: CpuPermitCapabilities,
+    pub data_memory: DataMemoryCapabilities,
     pub cpu_count: Option<NonZeroU64>,
     pub memory_bytes: Option<NonZeroU64>,
     /// The total size of the volume that holds the node's database directory, measured when this

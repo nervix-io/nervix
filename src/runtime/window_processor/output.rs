@@ -42,7 +42,7 @@ pub(super) async fn build_window_output(
         })?;
     let output = Arc::new(
         evaluate_window_aggregate(
-            dispatch.branch.runtime.executor(),
+            &dispatch.branch.executor,
             program,
             state,
             &schema,

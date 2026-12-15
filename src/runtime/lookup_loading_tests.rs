@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, time::Duration};
 
-use nervix_execution::{CapacityWaits, ExecutionConfig, MemoryBudgets, OperationLimits};
+use nervix_execution::{CapacityWaits, DataLimits, ExecutionConfig, OperationLimits};
 use nervix_models::{
     CodecJaqFormat, CodecJaqTransformations, CodecWireFormat, CreateCodec, CreateSchema,
     CreateWireSchema, HeldMemoryHolder, JsonType, ParseAsType, ResolvedCodecWireFormat, ResourceId,
@@ -119,13 +119,13 @@ fn wire_json_codec(optional_zip: bool) -> Arc<CompiledCodec> {
     .expect("the WIRE JSON codec compiles over the entry schema")
 }
 
-/// A node whose relay class holds `relay`, whose relay operations, and so the decoding's largest
-/// sized piece, are `piece` bytes, and whose read buffers hold `chunk` bytes.
-fn executor(relay: ByteUnit, piece: ByteUnit, chunk: ByteUnit) -> Executor {
+/// A node whose Data holds `data`, whose relay operations, and so the decoding's largest sized
+/// piece, are `piece` bytes, and whose read buffers hold `chunk` bytes.
+fn executor(data: ByteUnit, piece: ByteUnit, chunk: ByteUnit) -> Executor {
     Executor::new(ExecutionConfig {
-        budgets: MemoryBudgets {
-            relay,
-            ..MemoryBudgets::default()
+        data: DataLimits {
+            data,
+            ..ExecutionConfig::default().data
         },
         limits: OperationLimits {
             relay_encoded_bytes: piece,
@@ -136,7 +136,7 @@ fn executor(relay: ByteUnit, piece: ByteUnit, chunk: ByteUnit) -> Executor {
         },
         ..ExecutionConfig::default()
     })
-    .assured("a relay class that holds two of these relay operations is consistent")
+    .assured("a Data that holds two of these relay operations is consistent")
 }
 
 /// A lookup file, removed with the test.
@@ -244,7 +244,7 @@ async fn values_written_over_several_lines_load_with_values_split_across_reads()
 
     assert_eq!(loaded, expected);
     assert_eq!(
-        executor.memory(MemoryClass::Relay).reserved_bytes,
+        executor.data_memory().total_bytes,
         0,
         "every piece's charge goes back once its messages are in the batch"
     );
@@ -642,11 +642,11 @@ async fn a_line_longer_than_the_read_buffer_is_read_whole_and_counted() {
             ("94105", "San Francisco"),
         ])
     );
-    let relay = executor.memory(MemoryClass::Relay);
-    assert_eq!(relay.reserved_bytes, 0, "a long line's charge goes back");
+    let data = executor.data_memory();
+    assert_eq!(data.total_bytes, 0, "a long line's charge goes back");
     assert!(
-        relay.granted > 0,
-        "a long line is counted in the relay class while it is held"
+        data.granted > 0,
+        "a long line is counted in the node's total while it is held"
     );
 }
 
@@ -674,7 +674,7 @@ async fn a_long_line_of_a_codec_that_unfolds_it_is_read_again_from_the_file() {
         loaded,
         cities(&[("10001", new_york.as_str()), ("60601", "Chicago")])
     );
-    assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
+    assert_eq!(executor.data_memory().total_bytes, 0);
 }
 
 #[nervix_primitives::test]
@@ -702,7 +702,7 @@ async fn a_blank_line_longer_than_the_read_buffer_holds_no_entry() {
             cities(&[("10001", "New York"), ("60601", "Chicago")])
         );
     }
-    assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
+    assert_eq!(executor.data_memory().total_bytes, 0);
 }
 
 #[nervix_primitives::test]
@@ -735,7 +735,7 @@ async fn a_long_line_that_fails_to_decode_names_its_line() {
             "{failed:#}"
         );
     }
-    assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
+    assert_eq!(executor.data_memory().total_bytes, 0);
 }
 
 #[nervix_primitives::test]
@@ -752,7 +752,7 @@ async fn a_line_its_memory_class_could_never_hold_is_refused_at_once() {
 
     let failed = load(&executor, &codec, &file, 1024)
         .await
-        .expect_err("a line larger than its class is refused");
+        .expect_err("a line larger than Data is refused");
 
     assert!(
         matches!(
@@ -764,17 +764,20 @@ async fn a_line_its_memory_class_could_never_hold_is_refused_at_once() {
     assert!(
         matches!(
             failed.downcast_ref::<AdmissionError>(),
-            Some(AdmissionError::ExceedsBudget { class: "relay", .. })
+            Some(AdmissionError::ExceedsBudget {
+                class: "data (source)",
+                ..
+            })
         ),
-        "the refusal names the class beneath: {failed:?}"
+        "the refusal names Data beneath: {failed:?}"
     );
-    assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
+    assert_eq!(executor.data_memory().total_bytes, 0);
 }
 
-/// A long line waits for room the relay class does not have now, holding nothing of it while it
-/// waits, and loads once room frees: a full class holds the load back and never fails it.
+/// A long line waits for room Data does not have now, holding nothing of it while it waits, and
+/// loads once room frees: a full Data holds the load back and never fails it.
 #[nervix_primitives::test]
-async fn a_long_line_waits_for_room_while_it_holds_none_of_the_class() {
+async fn a_long_line_waits_for_room_while_it_holds_none_of_data() {
     let mut contents = padded_line("60601", "Chicago", 8 * 1024);
     contents.push_str("{\"zip\":\"10001\",\"city\":\"New York\"}\n");
     let file = lookup_file(contents.as_bytes());
@@ -784,16 +787,15 @@ async fn a_long_line_waits_for_room_while_it_holds_none_of_the_class() {
         ByteUnit::Kibibyte(4),
         ByteUnit::Byte(256),
     );
-    let capacity = executor.memory(MemoryClass::Relay).capacity_bytes;
+    let data = executor.data_limits().data.as_u64();
     // Room for the line's first read and none for the rest of it.
     let held = executor
         .try_reserve(
-            MemoryClass::Relay,
-            capacity
-                .checked_sub(256)
-                .assured("the relay class holds more than one read buffer"),
+            DataKind::Source,
+            data.checked_sub(256)
+                .assured("Data holds more than one read buffer"),
         )
-        .assured("the test holds the relay class but one read buffer");
+        .assured("the test holds all of Data but one read buffer");
     let waits = CapacityWaits::new();
     let reporting = executor.reporting_waits_to(&waits);
     let loading = nervix_primitives::task::spawn(async move {
@@ -802,15 +804,15 @@ async fn a_long_line_waits_for_room_while_it_holds_none_of_the_class() {
     });
     nervix_primitives::time::timeout(Duration::from_secs(30), waits.began())
         .await
-        .assured("the long line waits for relay room");
+        .assured("the long line waits for room in Data");
     assert!(
         !loading.is_finished(),
         "the load waits for room rather than failing"
     );
     assert_eq!(
-        executor.memory(MemoryClass::Relay).refused,
+        executor.data_memory().refused,
         0,
-        "a line its class can hold is never refused, however full the class is now"
+        "a line Data can hold is never refused, however full Data is now"
     );
     drop(held);
 
@@ -903,7 +905,7 @@ async fn lines_match_tokios_line_reader_at_every_buffer_size() {
                 "lines of {:?} read through a buffer of {chunk} bytes",
                 String::from_utf8_lossy(input)
             );
-            assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
+            assert_eq!(executor.data_memory().total_bytes, 0);
         }
     }
 }

@@ -13,9 +13,15 @@ Feature: Capability-derived execution capacity
       """
       nervix_execution_permits{semaphore="control"}
       """
-    And node "node-1" observability metric "nervix_execution_memory_capacity_bytes" with labels eventually equals 67108864
+    # Data and the four extras are 70% of the node's memory: Data takes 80% of that and each extra
+    # 5%, each share rounded down to a byte.
+    And node "node-1" observability metric "nervix_data_limit_bytes" with labels eventually equals 601295420
       """
-      nervix_execution_memory_capacity_bytes{class="relay"}
+      nervix_data_limit_bytes
+      """
+    And node "node-1" observability metric "nervix_data_extra_bytes" with labels eventually equals 37580963
+      """
+      nervix_data_extra_bytes{extra="quiesce"}
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -24,6 +30,10 @@ Feature: Capability-derived execution capacity
     Then the last command output contains
       """
       blocking execution: threads=512 connector_permits=256 data_path_permits=8 password_permits=1 control_permits=1
+      """
+    And the last command output contains
+      """
+      data memory: data=601295420 completion_extra=37580963 transfer_extra=37580963 emitting_extra=37580963 quiesce_extra=37580963
       """
 
     Examples:

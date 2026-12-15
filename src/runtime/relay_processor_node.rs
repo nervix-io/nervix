@@ -550,7 +550,7 @@ impl RelayProcessorNode {
         };
         let plan = match plan_filter_map_messages(
             ProgramRun {
-                executor: branch.runtime.executor(),
+                executor: &branch.executor,
                 now: execution_now,
                 ack_timing: &self.remote_ack_timing,
             },
@@ -726,6 +726,10 @@ impl RelayProcessorNode {
             else {
                 return;
             };
+            // Each operation that awaits several steps runs them in an async block of its own. The
+            // block is part of this future, so nothing more is allocated, and a debug build's frame
+            // for this function holds one future for that operation rather than a temporary for
+            // every future each operation awaits, which together outgrow a test thread's stack.
             match &mut self.operation {
                 RelayProcessorOperationNode::Deduplicator {
                     output_routes,
@@ -734,186 +738,191 @@ impl RelayProcessorNode {
                     compiled_key_program,
                     keyspace,
                 } => {
-                    let key_input_batch = batch.batch.clone();
-                    let key_input_keys = batch.keys.clone();
-                    let Some(key_program) = compiled_key_program.as_ref() else {
-                        branch.runtime.handle_internal_processor_error_for_acks(
-                            &branch.domain,
-                            self.kind,
-                            &self.processor,
-                            batch.acks.iter(),
-                            &Report::new(RelayProcessorError::MissingKeyProgram {
-                                projection: KeyProjectionKind::Deduplicator,
-                            }),
-                        );
-                        return;
-                    };
-                    let lookup_columns = HashMap::default();
-                    let vm_batch = match project_vm_input_batch(
-                        &key_program.program.input_schema,
-                        &VmInputProjectionSources {
-                            carrier: &key_input_batch,
-                            namespace_batches: &[],
-                            strict_namespaces: &[],
-                            keys: &key_input_keys,
-                            side_inputs: &materialized_values,
-                            ingest_metadata: None,
-                            lookup_columns: &lookup_columns,
-                            uninitialized: None,
-                        },
-                        None,
-                    ) {
-                        Ok(batch) => batch,
-                        Err(error) => {
+                    async {
+                        let key_input_batch = batch.batch.clone();
+                        let key_input_keys = batch.keys.clone();
+                        let Some(key_program) = compiled_key_program.as_ref() else {
                             branch.runtime.handle_internal_processor_error_for_acks(
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
                                 batch.acks.iter(),
-                                &error.change_context(RelayProcessorError::KeyInput {
+                                &Report::new(RelayProcessorError::MissingKeyProgram {
                                     projection: KeyProjectionKind::Deduplicator,
                                 }),
                             );
                             return;
+                        };
+                        let lookup_columns = HashMap::default();
+                        let vm_batch = match project_vm_input_batch(
+                            &key_program.program.input_schema,
+                            &VmInputProjectionSources {
+                                carrier: &key_input_batch,
+                                namespace_batches: &[],
+                                strict_namespaces: &[],
+                                keys: &key_input_keys,
+                                side_inputs: &materialized_values,
+                                ingest_metadata: None,
+                                lookup_columns: &lookup_columns,
+                                uninitialized: None,
+                            },
+                            None,
+                        ) {
+                            Ok(batch) => batch,
+                            Err(error) => {
+                                branch.runtime.handle_internal_processor_error_for_acks(
+                                    &branch.domain,
+                                    self.kind,
+                                    &self.processor,
+                                    batch.acks.iter(),
+                                    &error.change_context(RelayProcessorError::KeyInput {
+                                        projection: KeyProjectionKind::Deduplicator,
+                                    }),
+                                );
+                                return;
+                            }
+                        };
+                        let key_result = self
+                            .remote_ack_timing
+                            .keep_alive_while_pending(
+                                &batch,
+                                execute_program_with_selection_in_context(
+                                    &branch.executor,
+                                    &key_program.program,
+                                    &vm_batch,
+                                    &VmExecutionContext {
+                                        now: execution_now,
+                                        injector: None,
+                                    },
+                                ),
+                            )
+                            .await;
+                        let key_result = match key_result {
+                            Ok(result) => result,
+                            Err(error) => {
+                                branch.runtime.handle_internal_processor_error_for_acks(
+                                    &branch.domain,
+                                    self.kind,
+                                    &self.processor,
+                                    batch.acks.iter(),
+                                    &error.change_context(RelayProcessorError::EvaluateKey {
+                                        projection: KeyProjectionKind::Deduplicator,
+                                    }),
+                                );
+                                return;
+                            }
+                        };
+
+                        let mut batch = batch;
+                        let row_count = batch.acks.len();
+                        let mut keys = Vec::with_capacity(row_count);
+                        let mut failed = Vec::new();
+                        for row in 0..row_count {
+                            trace!(
+                                processor = self.processor.as_str(),
+                                operator = "deduplicator",
+                                "parametrized relay operator received message"
+                            );
+                            match row_key(
+                                &key_result.batch,
+                                key_program.key_column_offset,
+                                key_program.key_count,
+                                row,
+                            ) {
+                                RowKey::Parts(parts) => {
+                                    keys.push(AdmittedKey::Computed(DeduplicatorKey::new(parts)));
+                                }
+                                RowKey::Failed(side_error) => {
+                                    keys.push(AdmittedKey::Failed);
+                                    failed.push(FailedKeyRow {
+                                        row,
+                                        error: key_program
+                                            .part_errors
+                                            .raise(side_error, execution_now),
+                                    });
+                                }
+                            }
                         }
-                    };
-                    let key_result = self
-                        .remote_ack_timing
-                        .keep_alive_while_pending(
-                            &batch,
-                            execute_program_with_selection_in_context(
-                                branch.runtime.executor(),
-                                &key_program.program,
-                                &vm_batch,
-                                &VmExecutionContext {
-                                    now: execution_now,
-                                    injector: None,
-                                },
-                            ),
+                        let refused = refuse_failed_keys(
+                            branch,
+                            KeyFailureContext {
+                                node_kind: self.kind,
+                                processor: &self.processor,
+                                projection: KeyProjectionKind::Deduplicator,
+                                materialized_state: &materialized_values,
+                                execution_now,
+                            },
+                            &mut batch,
+                            failed,
                         )
                         .await;
-                    let key_result = match key_result {
-                        Ok(result) => result,
-                        Err(error) => {
-                            branch.runtime.handle_internal_processor_error_for_acks(
-                                &branch.domain,
-                                self.kind,
-                                &self.processor,
-                                batch.acks.iter(),
-                                &error.change_context(RelayProcessorError::EvaluateKey {
-                                    projection: KeyProjectionKind::Deduplicator,
-                                }),
-                            );
+                        if !refused {
                             return;
                         }
-                    };
 
-                    let mut batch = batch;
-                    let row_count = batch.acks.len();
-                    let mut keys = Vec::with_capacity(row_count);
-                    let mut failed = Vec::new();
-                    for row in 0..row_count {
-                        trace!(
-                            processor = self.processor.as_str(),
-                            operator = "deduplicator",
-                            "parametrized relay operator received message"
-                        );
-                        match row_key(
-                            &key_result.batch,
-                            key_program.key_column_offset,
-                            key_program.key_count,
-                            row,
-                        ) {
-                            RowKey::Parts(parts) => {
-                                keys.push(AdmittedKey::Computed(DeduplicatorKey::new(parts)));
-                            }
-                            RowKey::Failed(side_error) => {
-                                keys.push(AdmittedKey::Failed);
-                                failed.push(FailedKeyRow {
-                                    row,
-                                    error: key_program.part_errors.raise(side_error, execution_now),
-                                });
+                        let admission = keyspace.admit(keys, execution_now, *max_time);
+                        let mut forwarded_rows = Vec::new();
+                        for (row, (admitted, acks)) in
+                            admission.rows.iter().zip(batch.acks.iter()).enumerate()
+                        {
+                            match admitted {
+                                RowAdmission::Forward => forwarded_rows.push(row),
+                                RowAdmission::Repeat => {
+                                    debug!(
+                                        deduplicator = self.processor.as_str(),
+                                        "parametrized deduplicator dropped duplicate message"
+                                    );
+                                    acks.ack_success();
+                                }
+                                RowAdmission::Failed => {}
                             }
                         }
-                    }
-                    let refused = refuse_failed_keys(
-                        branch,
-                        KeyFailureContext {
-                            node_kind: self.kind,
-                            processor: &self.processor,
-                            projection: KeyProjectionKind::Deduplicator,
-                            materialized_state: &materialized_values,
-                            execution_now,
-                        },
-                        &mut batch,
-                        failed,
-                    )
-                    .await;
-                    if !refused {
-                        return;
-                    }
 
-                    let admission = keyspace.admit(keys, execution_now, *max_time);
-                    let mut forwarded_rows = Vec::new();
-                    for (row, (admitted, acks)) in
-                        admission.rows.iter().zip(batch.acks.iter()).enumerate()
-                    {
-                        match admitted {
-                            RowAdmission::Forward => forwarded_rows.push(row),
-                            RowAdmission::Repeat => {
-                                debug!(
-                                    deduplicator = self.processor.as_str(),
-                                    "parametrized deduplicator dropped duplicate message"
+                        if forwarded_rows.is_empty() {
+                            return;
+                        }
+
+                        let forwarded = match batch.take(&forwarded_rows) {
+                            Ok(batch) => batch,
+                            Err(failure) => {
+                                branch.runtime.handle_internal_processor_error_for_acks(
+                                    &branch.domain,
+                                    self.kind,
+                                    &self.processor,
+                                    failure.preserved.iter(),
+                                    &failure
+                                        .error
+                                        .change_context(RelayProcessorError::DeduplicatedBatch),
                                 );
-                                acks.ack_success();
+                                return;
                             }
-                            RowAdmission::Failed => {}
-                        }
-                    }
+                        };
 
-                    if forwarded_rows.is_empty() {
-                        return;
-                    }
-
-                    let forwarded = match batch.take(&forwarded_rows) {
-                        Ok(batch) => batch,
-                        Err(failure) => {
-                            branch.runtime.handle_internal_processor_error_for_acks(
-                                &branch.domain,
-                                self.kind,
-                                &self.processor,
-                                failure.preserved.iter(),
-                                &failure
-                                    .error
-                                    .change_context(RelayProcessorError::DeduplicatedBatch),
-                            );
+                        let Some(dispatched_acks) = dispatch_processor_outputs(
+                            ProcessorOutputDispatchContext {
+                                branch,
+                                node_kind: self.kind,
+                                entity_kind: self.kind,
+                                processor: &self.processor,
+                                materialized_state: ProcessorMaterializedState::Admitted(
+                                    &materialized_values,
+                                ),
+                                execution_now,
+                            },
+                            output_routes,
+                            forwarded,
+                        )
+                        .await
+                        else {
+                            keyspace.remove_reserved_keys(&admission.reserved);
                             return;
+                        };
+
+                        for ack in dispatched_acks {
+                            ack.ack_success();
                         }
-                    };
-
-                    let Some(dispatched_acks) = dispatch_processor_outputs(
-                        ProcessorOutputDispatchContext {
-                            branch,
-                            node_kind: self.kind,
-                            entity_kind: self.kind,
-                            processor: &self.processor,
-                            materialized_state: ProcessorMaterializedState::Admitted(
-                                &materialized_values,
-                            ),
-                            execution_now,
-                        },
-                        output_routes,
-                        forwarded,
-                    )
-                    .await
-                    else {
-                        keyspace.remove_reserved_keys(&admission.reserved);
-                        return;
-                    };
-
-                    for ack in dispatched_acks {
-                        ack.ack_success();
                     }
+                    .await
                 }
                 RelayProcessorOperationNode::WindowProcessor {
                     output_routes,
@@ -928,189 +937,195 @@ impl RelayProcessorNode {
                     result_roots,
                     ..
                 } => {
-                    let messages = match batch.try_into_messages() {
-                        Ok(messages) => messages,
-                        Err(error_and_batch) => {
-                            let failure = *error_and_batch;
-                            let batch = failure.preserved;
-                            branch.runtime.handle_internal_processor_error_for_acks(
-                                &branch.domain,
-                                self.kind,
-                                &self.processor,
-                                batch.acks.iter(),
-                                &failure
-                                    .error
-                                    .change_context(RelayProcessorError::DecodeInput),
-                            );
-                            return;
-                        }
-                    };
-                    let Some(first_message) = messages.first() else {
-                        return;
-                    };
-                    // Every route's aggregate arguments are evaluated over the whole batch once.
-                    let evaluated = self
-                        .remote_ack_timing
-                        .keep_alive_while_pending(
-                            messages.as_slice(),
-                            evaluate_window_arguments(
-                                branch.runtime.executor(),
-                                plan,
-                                compiled_aggregates,
-                                first_message.record.batch(),
-                                execution_now,
-                            ),
-                        )
-                        .await;
-                    let mut evaluated = match evaluated {
-                        Ok(evaluated) => evaluated,
-                        Err(failure) => {
-                            // A failure of the whole batch fails every one of its messages.
-                            for message in messages {
-                                nervix_primitives::task::consume_budget().await;
-                                branch
-                                    .runtime
-                                    .handle_message_error(
-                                        MessageErrorSourceContext {
-                                            routing: branch.routing_snapshot.as_deref(),
-                                            domain: &branch.domain,
-                                            node_kind: self.kind,
-                                            node: &self.processor,
-                                            execution_now,
-                                        },
-                                        message,
-                                        MessageErrorFailure::new(
-                                            Some(ErrorArmsSite::Node),
-                                            MessageErrorClass::EVALUATION,
-                                            format!(
-                                                "window processor '{}' aggregate input failed: \
-                                                 {failure:#}",
-                                                self.processor.as_str(),
-                                            ),
-                                            MessageErrorOperation::Window,
-                                        ),
-                                    )
-                                    .await;
+                    async {
+                        let messages = match batch.try_into_messages() {
+                            Ok(messages) => messages,
+                            Err(error_and_batch) => {
+                                let failure = *error_and_batch;
+                                let batch = failure.preserved;
+                                branch.runtime.handle_internal_processor_error_for_acks(
+                                    &branch.domain,
+                                    self.kind,
+                                    &self.processor,
+                                    batch.acks.iter(),
+                                    &failure
+                                        .error
+                                        .change_context(RelayProcessorError::DecodeInput),
+                                );
+                                return;
                             }
-                            return;
-                        }
-                    };
-                    let mut pending = VecDeque::with_capacity(messages.len());
-                    for (row, message) in messages.into_iter().enumerate() {
-                        nervix_primitives::task::consume_budget().await;
-                        let Some(refusal) = evaluated.take_refusal(row) else {
-                            pending.push_back(WindowAdmission { message, row });
-                            continue;
                         };
-                        branch
-                            .runtime
-                            .handle_message_error(
-                                MessageErrorSourceContext {
-                                    routing: branch.routing_snapshot.as_deref(),
-                                    domain: &branch.domain,
-                                    node_kind: self.kind,
-                                    node: &self.processor,
+                        let Some(first_message) = messages.first() else {
+                            return;
+                        };
+                        // Every route's aggregate arguments are evaluated over the whole batch
+                        // once.
+                        let evaluated = self
+                            .remote_ack_timing
+                            .keep_alive_while_pending(
+                                messages.as_slice(),
+                                evaluate_window_arguments(
+                                    &branch.executor,
+                                    plan,
+                                    compiled_aggregates,
+                                    first_message.record.batch(),
                                     execution_now,
-                                },
-                                message,
-                                MessageErrorFailure::new(
-                                    Some(ErrorArmsSite::Node),
-                                    MessageErrorClass::EVALUATION,
-                                    format!(
-                                        "window processor '{}' aggregate input failed: {refusal:#}",
-                                        self.processor.as_str(),
-                                    ),
-                                    MessageErrorOperation::Window,
                                 ),
                             )
                             .await;
-                    }
-                    // Rows are admitted in runs that end where the window fills, so every
-                    // emission covers exactly the rows admitted before it.
-                    let mut budget_limited = false;
-                    while !pending.is_empty() {
-                        nervix_primitives::task::consume_budget().await;
-                        let run_len = if budget_limited {
-                            1
-                        } else {
-                            state.admission_run_len(&pending, *width_messages, *width_duration)
-                        };
-                        let run = pending.drain(..run_len).collect::<Vec<_>>();
-                        if let Err(error) =
-                            state.check_admission(plan, Some(&evaluated.columns), &run)
-                        {
-                            if run.len() > 1 {
-                                // Retry one row at a time so a large batch cannot cause rows
-                                // that individually fit to be refused with the oversized run.
-                                for admission in run.into_iter().rev() {
-                                    pending.push_front(admission);
+                        let mut evaluated = match evaluated {
+                            Ok(evaluated) => evaluated,
+                            Err(failure) => {
+                                // A failure of the whole batch fails every one of its messages.
+                                for message in messages {
+                                    nervix_primitives::task::consume_budget().await;
+                                    branch
+                                        .runtime
+                                        .handle_message_error(
+                                            MessageErrorSourceContext {
+                                                routing: branch.routing_snapshot.as_deref(),
+                                                domain: &branch.domain,
+                                                node_kind: self.kind,
+                                                node: &self.processor,
+                                                execution_now,
+                                            },
+                                            message,
+                                            MessageErrorFailure::new(
+                                                Some(ErrorArmsSite::Node),
+                                                MessageErrorClass::EVALUATION,
+                                                format!(
+                                                    "window processor '{}' aggregate input \
+                                                     failed: {failure:#}",
+                                                    self.processor.as_str(),
+                                                ),
+                                                MessageErrorOperation::Window,
+                                            ),
+                                        )
+                                        .await;
                                 }
-                                budget_limited = true;
+                                return;
+                            }
+                        };
+                        let mut pending = VecDeque::with_capacity(messages.len());
+                        for (row, message) in messages.into_iter().enumerate() {
+                            nervix_primitives::task::consume_budget().await;
+                            let Some(refusal) = evaluated.take_refusal(row) else {
+                                pending.push_back(WindowAdmission { message, row });
+                                continue;
+                            };
+                            branch
+                                .runtime
+                                .handle_message_error(
+                                    MessageErrorSourceContext {
+                                        routing: branch.routing_snapshot.as_deref(),
+                                        domain: &branch.domain,
+                                        node_kind: self.kind,
+                                        node: &self.processor,
+                                        execution_now,
+                                    },
+                                    message,
+                                    MessageErrorFailure::new(
+                                        Some(ErrorArmsSite::Node),
+                                        MessageErrorClass::EVALUATION,
+                                        format!(
+                                            "window processor '{}' aggregate input failed: \
+                                             {refusal:#}",
+                                            self.processor.as_str(),
+                                        ),
+                                        MessageErrorOperation::Window,
+                                    ),
+                                )
+                                .await;
+                        }
+                        // Rows are admitted in runs that end where the window fills, so every
+                        // emission covers exactly the rows admitted before it.
+                        let mut budget_limited = false;
+                        while !pending.is_empty() {
+                            nervix_primitives::task::consume_budget().await;
+                            let run_len = if budget_limited {
+                                1
+                            } else {
+                                state.admission_run_len(&pending, *width_messages, *width_duration)
+                            };
+                            let run = pending.drain(..run_len).collect::<Vec<_>>();
+                            if let Err(error) =
+                                state.check_admission(plan, Some(&evaluated.columns), &run)
+                            {
+                                if run.len() > 1 {
+                                    // Retry one row at a time so a large batch cannot cause rows
+                                    // that individually fit to be refused with the oversized run.
+                                    for admission in run.into_iter().rev() {
+                                        pending.push_front(admission);
+                                    }
+                                    budget_limited = true;
+                                    continue;
+                                }
+                                for admission in run {
+                                    nervix_primitives::task::consume_budget().await;
+                                    branch
+                                        .runtime
+                                        .handle_message_error(
+                                            MessageErrorSourceContext {
+                                                routing: branch.routing_snapshot.as_deref(),
+                                                domain: &branch.domain,
+                                                node_kind: self.kind,
+                                                node: &self.processor,
+                                                execution_now,
+                                            },
+                                            admission.message,
+                                            // The row is fine, but the window's retention bound
+                                            // cannot hold it.
+                                            MessageErrorFailure::new(
+                                                Some(ErrorArmsSite::Node),
+                                                MessageErrorClass::LIMIT,
+                                                format!(
+                                                    "window processor '{}' cannot admit row: \
+                                                     {error:#}",
+                                                    self.processor.as_str(),
+                                                ),
+                                                MessageErrorOperation::Window,
+                                            ),
+                                        )
+                                        .await;
+                                }
                                 continue;
                             }
-                            for admission in run {
-                                nervix_primitives::task::consume_budget().await;
-                                branch
-                                    .runtime
-                                    .handle_message_error(
-                                        MessageErrorSourceContext {
-                                            routing: branch.routing_snapshot.as_deref(),
-                                            domain: &branch.domain,
-                                            node_kind: self.kind,
-                                            node: &self.processor,
-                                            execution_now,
-                                        },
-                                        admission.message,
-                                        // The row is fine, but the window's retention bound
-                                        // cannot hold it.
-                                        MessageErrorFailure::new(
-                                            Some(ErrorArmsSite::Node),
-                                            MessageErrorClass::LIMIT,
-                                            format!(
-                                                "window processor '{}' cannot admit row: {error:#}",
-                                                self.processor.as_str(),
-                                            ),
-                                            MessageErrorOperation::Window,
-                                        ),
-                                    )
-                                    .await;
-                            }
-                            continue;
-                        }
-                        let last_timestamp = run
-                            .last()
-                            .map(|admission| message_timestamp(&admission.message));
-                        state.admit(&evaluated.columns, run);
-                        replicated_state.generations.mark_live_dirty();
-                        let Some(now) = last_timestamp else {
-                            continue;
-                        };
-                        let changed = flush_ready_window_processor(
-                            WindowFlushContext {
-                                node_kind: self.kind,
-                                processor: &self.processor,
-                                branch,
-                                output_routes,
-                                materialized_state: &self.materialized_state,
-                                result_roots,
-                                execution_now,
-                            },
-                            state,
-                            plan,
-                            compiled_aggregates,
-                            WindowBounds {
-                                width_messages: *width_messages,
-                                step_messages: *step_messages,
-                                width_duration: *width_duration,
-                                step_duration: *step_duration,
-                            },
-                            now,
-                        )
-                        .await;
-                        if changed {
+                            let last_timestamp = run
+                                .last()
+                                .map(|admission| message_timestamp(&admission.message));
+                            state.admit(&evaluated.columns, run);
                             replicated_state.generations.mark_live_dirty();
+                            let Some(now) = last_timestamp else {
+                                continue;
+                            };
+                            let changed = flush_ready_window_processor(
+                                WindowFlushContext {
+                                    node_kind: self.kind,
+                                    processor: &self.processor,
+                                    branch,
+                                    output_routes,
+                                    materialized_state: &self.materialized_state,
+                                    result_roots,
+                                    execution_now,
+                                },
+                                state,
+                                plan,
+                                compiled_aggregates,
+                                WindowBounds {
+                                    width_messages: *width_messages,
+                                    step_messages: *step_messages,
+                                    width_duration: *width_duration,
+                                    step_duration: *step_duration,
+                                },
+                                now,
+                            )
+                            .await;
+                            if changed {
+                                replicated_state.generations.mark_live_dirty();
+                            }
                         }
                     }
+                    .await
                 }
                 RelayProcessorOperationNode::Reorderer {
                     output_routes,
@@ -1120,231 +1135,243 @@ impl RelayProcessorNode {
                     output_buffers,
                     arrival_sequence,
                 } => {
-                    let Some(program) = compiled_program.as_ref() else {
-                        branch.runtime.handle_internal_processor_error_for_acks(
-                            &branch.domain,
-                            self.kind,
-                            &self.processor,
-                            batch.acks.iter(),
-                            &Report::new(RelayProcessorError::MissingKeyProgram {
-                                projection: KeyProjectionKind::Reorderer,
-                            }),
-                        );
-                        return;
-                    };
-                    let lookup_columns = HashMap::default();
-                    let vm_batch = match project_vm_input_batch(
-                        &program.program.input_schema,
-                        &VmInputProjectionSources {
-                            carrier: &batch.batch,
-                            namespace_batches: &[],
-                            strict_namespaces: &[],
-                            keys: &batch.keys,
-                            side_inputs: &materialized_values,
-                            ingest_metadata: None,
-                            lookup_columns: &lookup_columns,
-                            uninitialized: None,
-                        },
-                        None,
-                    ) {
-                        Ok(batch) => batch,
-                        Err(error) => {
+                    async {
+                        let Some(program) = compiled_program.as_ref() else {
                             branch.runtime.handle_internal_processor_error_for_acks(
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
                                 batch.acks.iter(),
-                                &error.change_context(RelayProcessorError::KeyInput {
+                                &Report::new(RelayProcessorError::MissingKeyProgram {
                                     projection: KeyProjectionKind::Reorderer,
                                 }),
                             );
                             return;
-                        }
-                    };
-                    let key_result = self
-                        .remote_ack_timing
-                        .keep_alive_while_pending(
-                            &batch,
-                            self.remote_ack_timing.keep_alive_while_pending(
-                                output_buffers.as_slice(),
-                                execute_program_with_selection_in_context(
-                                    branch.runtime.executor(),
-                                    &program.program,
-                                    &vm_batch,
-                                    &VmExecutionContext {
-                                        now: execution_now,
-                                        injector: None,
-                                    },
-                                ),
-                            ),
-                        )
-                        .await;
-                    let key_result = match key_result {
-                        Ok(result) => result,
-                        Err(error) => {
-                            branch.runtime.handle_internal_processor_error_for_acks(
-                                &branch.domain,
-                                self.kind,
-                                &self.processor,
-                                batch.acks.iter(),
-                                &error.change_context(RelayProcessorError::EvaluateKey {
-                                    projection: KeyProjectionKind::Reorderer,
-                                }),
-                            );
-                            return;
-                        }
-                    };
-                    if output_buffers.len() != output_routes.routes.len() {
-                        branch.runtime.handle_internal_processor_error_for_acks(
-                            &branch.domain,
-                            self.kind,
-                            &self.processor,
-                            batch.acks.iter(),
-                            &Report::new(RelayProcessorError::OutputBufferCount {
-                                buffers: output_buffers.len(),
-                                routes: output_routes.routes.len(),
-                            }),
-                        );
-                        return;
-                    }
-                    let mut batch = batch;
-                    let row_count = batch.batch.batch().num_rows();
-                    let mut row_ordering = Vec::with_capacity(row_count);
-                    let mut held_rows = Vec::with_capacity(row_count);
-                    let mut failed = Vec::new();
-                    for row in 0..row_count {
-                        let key = match row_key(
-                            &key_result.batch,
-                            program.key_column_offset,
-                            program.key_count,
-                            row,
-                        ) {
-                            RowKey::Parts(parts) => parts,
-                            RowKey::Failed(side_error) => {
-                                failed.push(FailedKeyRow {
-                                    row,
-                                    error: program.part_errors.raise(side_error, execution_now),
-                                });
-                                continue;
-                            }
                         };
-                        let sequence = *arrival_sequence;
-                        *arrival_sequence = arrival_sequence
-                            .checked_add(1)
-                            .assured("a reorderer cannot admit 2^64 rows in one branch");
-                        row_ordering.push(ReordererRowOrder {
-                            key,
-                            arrival_sequence: sequence,
-                        });
-                        held_rows.push(row);
-                    }
-                    if !failed.is_empty() {
-                        let refused = refuse_failed_keys(
-                            branch,
-                            KeyFailureContext {
-                                node_kind: self.kind,
-                                processor: &self.processor,
-                                projection: KeyProjectionKind::Reorderer,
-                                materialized_state: &materialized_values,
-                                execution_now,
+                        let lookup_columns = HashMap::default();
+                        let vm_batch = match project_vm_input_batch(
+                            &program.program.input_schema,
+                            &VmInputProjectionSources {
+                                carrier: &batch.batch,
+                                namespace_batches: &[],
+                                strict_namespaces: &[],
+                                keys: &batch.keys,
+                                side_inputs: &materialized_values,
+                                ingest_metadata: None,
+                                lookup_columns: &lookup_columns,
+                                uninitialized: None,
                             },
-                            &mut batch,
-                            failed,
-                        )
-                        .await;
-                        if !refused || held_rows.is_empty() {
-                            return;
-                        }
-                        // The rows the reorderer holds are the batch without the refused ones, in
-                        // the order of their keys above.
-                        batch = match batch.take(&held_rows) {
-                            Ok(held) => held,
-                            Err(failure) => {
-                                branch.runtime.handle_internal_processor_error_for_acks(
-                                    &branch.domain,
-                                    self.kind,
-                                    &self.processor,
-                                    failure.preserved.iter(),
-                                    &failure.error.change_context(RelayProcessorError::HeldBatch),
-                                );
-                                return;
-                            }
-                        };
-                    }
-                    batch.claim_once(&crate::runtime_schema::HeldArrowPool::of(
-                        branch.runtime.executor(),
-                    ));
-                    let held = super::state_memory::line(branch.runtime.executor());
-                    let row_ordering = Arc::new(ReordererOrdering::new(row_ordering, Some(&held)));
-                    let domain_clock = branch.domain_clock.clone();
-                    let flush_snapshot = match domain_clock.snapshot() {
-                        Ok(snapshot) => snapshot,
-                        Err(error) => {
-                            branch.runtime.handle_internal_processor_error_for_acks(
-                                &branch.domain,
-                                self.kind,
-                                &self.processor,
-                                batch.acks.iter(),
-                                &error.change_context(RouteOutputError::BufferClock),
-                            );
-                            return;
-                        }
-                    };
-                    let route_batches = batch.into_attached_fanout(output_routes.routes.len());
-                    let mut due_outputs = Vec::new();
-                    for (output_index, route_batch) in route_batches.into_iter().enumerate() {
-                        let output_buffer = &mut output_buffers[output_index];
-                        output_buffer.push(route_batch, Arc::clone(&row_ordering), execution_now);
-                        let output = &mut output_routes.routes[output_index];
-                        match output.schedule_input_flush(
-                            &domain_clock,
-                            &flush_snapshot,
-                            output_buffer.estimated_bytes(),
+                            None,
                         ) {
-                            Ok(Some(true)) => due_outputs.push(output_index),
-                            Ok(Some(false)) => {}
-                            Ok(None) => {
-                                branch.runtime.handle_internal_processor_error_for_acks(
-                                    &branch.domain,
-                                    self.kind,
-                                    &self.processor,
-                                    output_buffer.acks(),
-                                    &Report::new(RouteOutputError::MissingFlushPolicy {
-                                        relay: output.relay.clone(),
-                                    }),
-                                );
-                                output_buffer.clear();
-                            }
+                            Ok(batch) => batch,
                             Err(error) => {
                                 branch.runtime.handle_internal_processor_error_for_acks(
                                     &branch.domain,
                                     self.kind,
                                     &self.processor,
-                                    output_buffer.acks(),
-                                    &error.change_context(RouteOutputError::StartFlushDeadline {
-                                        relay: output.relay.clone(),
+                                    batch.acks.iter(),
+                                    &error.change_context(RelayProcessorError::KeyInput {
+                                        projection: KeyProjectionKind::Reorderer,
                                     }),
                                 );
-                                output_buffer.clear();
-                                output.clear_flush_timer();
+                                return;
+                            }
+                        };
+                        let key_result = self
+                            .remote_ack_timing
+                            .keep_alive_while_pending(
+                                &batch,
+                                self.remote_ack_timing.keep_alive_while_pending(
+                                    output_buffers.as_slice(),
+                                    execute_program_with_selection_in_context(
+                                        &branch.executor,
+                                        &program.program,
+                                        &vm_batch,
+                                        &VmExecutionContext {
+                                            now: execution_now,
+                                            injector: None,
+                                        },
+                                    ),
+                                ),
+                            )
+                            .await;
+                        let key_result = match key_result {
+                            Ok(result) => result,
+                            Err(error) => {
+                                branch.runtime.handle_internal_processor_error_for_acks(
+                                    &branch.domain,
+                                    self.kind,
+                                    &self.processor,
+                                    batch.acks.iter(),
+                                    &error.change_context(RelayProcessorError::EvaluateKey {
+                                        projection: KeyProjectionKind::Reorderer,
+                                    }),
+                                );
+                                return;
+                            }
+                        };
+                        if output_buffers.len() != output_routes.routes.len() {
+                            branch.runtime.handle_internal_processor_error_for_acks(
+                                &branch.domain,
+                                self.kind,
+                                &self.processor,
+                                batch.acks.iter(),
+                                &Report::new(RelayProcessorError::OutputBufferCount {
+                                    buffers: output_buffers.len(),
+                                    routes: output_routes.routes.len(),
+                                }),
+                            );
+                            return;
+                        }
+                        let mut batch = batch;
+                        let row_count = batch.batch.batch().num_rows();
+                        let mut row_ordering = Vec::with_capacity(row_count);
+                        let mut held_rows = Vec::with_capacity(row_count);
+                        let mut failed = Vec::new();
+                        for row in 0..row_count {
+                            let key = match row_key(
+                                &key_result.batch,
+                                program.key_column_offset,
+                                program.key_count,
+                                row,
+                            ) {
+                                RowKey::Parts(parts) => parts,
+                                RowKey::Failed(side_error) => {
+                                    failed.push(FailedKeyRow {
+                                        row,
+                                        error: program.part_errors.raise(side_error, execution_now),
+                                    });
+                                    continue;
+                                }
+                            };
+                            let sequence = *arrival_sequence;
+                            *arrival_sequence = arrival_sequence
+                                .checked_add(1)
+                                .assured("a reorderer cannot admit 2^64 rows in one branch");
+                            row_ordering.push(ReordererRowOrder {
+                                key,
+                                arrival_sequence: sequence,
+                            });
+                            held_rows.push(row);
+                        }
+                        if !failed.is_empty() {
+                            let refused = refuse_failed_keys(
+                                branch,
+                                KeyFailureContext {
+                                    node_kind: self.kind,
+                                    processor: &self.processor,
+                                    projection: KeyProjectionKind::Reorderer,
+                                    materialized_state: &materialized_values,
+                                    execution_now,
+                                },
+                                &mut batch,
+                                failed,
+                            )
+                            .await;
+                            if !refused || held_rows.is_empty() {
+                                return;
+                            }
+                            // The rows the reorderer holds are the batch without the refused ones,
+                            // in the order of their keys above.
+                            batch = match batch.take(&held_rows) {
+                                Ok(held) => held,
+                                Err(failure) => {
+                                    branch.runtime.handle_internal_processor_error_for_acks(
+                                        &branch.domain,
+                                        self.kind,
+                                        &self.processor,
+                                        failure.preserved.iter(),
+                                        &failure
+                                            .error
+                                            .change_context(RelayProcessorError::HeldBatch),
+                                    );
+                                    return;
+                                }
+                            };
+                        }
+                        batch.claim_once(&crate::runtime_schema::HeldArrowPool::of(
+                            &branch.executor,
+                        ));
+                        let held = super::state_memory::line(&branch.executor);
+                        let row_ordering =
+                            Arc::new(ReordererOrdering::new(row_ordering, Some(&held)));
+                        let domain_clock = branch.domain_clock.clone();
+                        let flush_snapshot = match domain_clock.snapshot() {
+                            Ok(snapshot) => snapshot,
+                            Err(error) => {
+                                branch.runtime.handle_internal_processor_error_for_acks(
+                                    &branch.domain,
+                                    self.kind,
+                                    &self.processor,
+                                    batch.acks.iter(),
+                                    &error.change_context(RouteOutputError::BufferClock),
+                                );
+                                return;
+                            }
+                        };
+                        let route_batches = batch.into_attached_fanout(output_routes.routes.len());
+                        let mut due_outputs = Vec::new();
+                        for (output_index, route_batch) in route_batches.into_iter().enumerate() {
+                            let output_buffer = &mut output_buffers[output_index];
+                            output_buffer.push(
+                                route_batch,
+                                Arc::clone(&row_ordering),
+                                execution_now,
+                            );
+                            let output = &mut output_routes.routes[output_index];
+                            match output.schedule_input_flush(
+                                &domain_clock,
+                                &flush_snapshot,
+                                output_buffer.estimated_bytes(),
+                            ) {
+                                Ok(Some(true)) => due_outputs.push(output_index),
+                                Ok(Some(false)) => {}
+                                Ok(None) => {
+                                    branch.runtime.handle_internal_processor_error_for_acks(
+                                        &branch.domain,
+                                        self.kind,
+                                        &self.processor,
+                                        output_buffer.acks(),
+                                        &Report::new(RouteOutputError::MissingFlushPolicy {
+                                            relay: output.relay.clone(),
+                                        }),
+                                    );
+                                    output_buffer.clear();
+                                }
+                                Err(error) => {
+                                    branch.runtime.handle_internal_processor_error_for_acks(
+                                        &branch.domain,
+                                        self.kind,
+                                        &self.processor,
+                                        output_buffer.acks(),
+                                        &error.change_context(
+                                            RouteOutputError::StartFlushDeadline {
+                                                relay: output.relay.clone(),
+                                            },
+                                        ),
+                                    );
+                                    output_buffer.clear();
+                                    output.clear_flush_timer();
+                                }
                             }
                         }
+                        for output_index in due_outputs {
+                            flush_branch_reorderer_output(
+                                ReordererFlushContext {
+                                    branch,
+                                    node_kind: self.kind,
+                                    processor: &self.processor,
+                                    output_routes,
+                                    materialized_state: &self.materialized_state,
+                                    execution_now,
+                                },
+                                &mut output_buffers[output_index],
+                                output_index,
+                            )
+                            .await;
+                        }
                     }
-                    for output_index in due_outputs {
-                        flush_branch_reorderer_output(
-                            ReordererFlushContext {
-                                branch,
-                                node_kind: self.kind,
-                                processor: &self.processor,
-                                output_routes,
-                                materialized_state: &self.materialized_state,
-                                execution_now,
-                            },
-                            &mut output_buffers[output_index],
-                            output_index,
-                        )
-                        .await;
-                    }
+                    .await
                 }
                 RelayProcessorOperationNode::Correlator {
                     output_routes,
@@ -1358,140 +1385,104 @@ impl RelayProcessorNode {
                     compiled_output_programs,
                     state,
                 } => {
-                    let side = if left_relays.contains(incoming_relay) {
-                        CorrelatorSide::Left
-                    } else if right_relays.contains(incoming_relay) {
-                        CorrelatorSide::Right
-                    } else {
-                        branch.runtime.handle_internal_processor_error_for_acks(
-                            &branch.domain,
-                            self.kind,
-                            &self.processor,
-                            batch.acks.iter(),
-                            &Report::new(CorrelatorError::UnexpectedRelay {
-                                relay: incoming_relay.clone(),
-                            }),
-                        );
-                        return;
-                    };
-                    let Some(where_program) = compiled_where_program.as_ref() else {
-                        branch.runtime.handle_internal_processor_error_for_acks(
-                            &branch.domain,
-                            self.kind,
-                            &self.processor,
-                            batch.acks.iter(),
-                            &Report::new(CorrelatorError::MissingMatchProgram),
-                        );
-                        return;
-                    };
-                    let messages = match batch.clone().try_into_messages() {
-                        Ok(messages) => messages,
-                        Err(error_and_batch) => {
-                            let failure = *error_and_batch;
-                            let batch = failure.preserved;
+                    async {
+                        let side = if left_relays.contains(incoming_relay) {
+                            CorrelatorSide::Left
+                        } else if right_relays.contains(incoming_relay) {
+                            CorrelatorSide::Right
+                        } else {
                             branch.runtime.handle_internal_processor_error_for_acks(
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
                                 batch.acks.iter(),
-                                &failure
-                                    .error
-                                    .change_context(RelayProcessorError::DecodeInput),
+                                &Report::new(CorrelatorError::UnexpectedRelay {
+                                    relay: incoming_relay.clone(),
+                                }),
                             );
                             return;
-                        }
-                    };
+                        };
+                        let Some(where_program) = compiled_where_program.as_ref() else {
+                            branch.runtime.handle_internal_processor_error_for_acks(
+                                &branch.domain,
+                                self.kind,
+                                &self.processor,
+                                batch.acks.iter(),
+                                &Report::new(CorrelatorError::MissingMatchProgram),
+                            );
+                            return;
+                        };
+                        let messages = match batch.clone().try_into_messages() {
+                            Ok(messages) => messages,
+                            Err(error_and_batch) => {
+                                let failure = *error_and_batch;
+                                let batch = failure.preserved;
+                                branch.runtime.handle_internal_processor_error_for_acks(
+                                    &branch.domain,
+                                    self.kind,
+                                    &self.processor,
+                                    batch.acks.iter(),
+                                    &failure
+                                        .error
+                                        .change_context(RelayProcessorError::DecodeInput),
+                                );
+                                return;
+                            }
+                        };
 
-                    let mut correlations =
-                        Vec::<(CorrelatorPendingMessage, CorrelatorPendingMessage)>::new();
-                    let materialized_state = state.side_inputs(materialized_values);
-                    for message in messages {
-                        nervix_primitives::task::consume_budget().await;
-                        let incoming = CorrelatorPendingMessage::arriving(
-                            execution_now,
-                            message,
-                            materialized_state.clone(),
-                        );
-                        match self
-                            .remote_ack_timing
-                            .keep_alive_while_pending(
-                                &batch,
-                                self.remote_ack_timing.keep_alive_while_pending(
-                                    correlations.as_slice(),
-                                    correlate_incoming_message(
-                                        ProgramRun {
-                                            executor: branch.runtime.executor(),
-                                            now: execution_now,
-                                            ack_timing: &self.remote_ack_timing,
-                                        },
-                                        where_program,
-                                        side,
-                                        *match_policy,
-                                        state,
-                                        incoming,
+                        let mut correlations =
+                            Vec::<(CorrelatorPendingMessage, CorrelatorPendingMessage)>::new();
+                        let materialized_state = state.side_inputs(materialized_values);
+                        for message in messages {
+                            nervix_primitives::task::consume_budget().await;
+                            let incoming = CorrelatorPendingMessage::arriving(
+                                execution_now,
+                                message,
+                                materialized_state.clone(),
+                            );
+                            match self
+                                .remote_ack_timing
+                                .keep_alive_while_pending(
+                                    &batch,
+                                    self.remote_ack_timing.keep_alive_while_pending(
+                                        correlations.as_slice(),
+                                        correlate_incoming_message(
+                                            ProgramRun {
+                                                executor: &branch.executor,
+                                                now: execution_now,
+                                                ack_timing: &self.remote_ack_timing,
+                                            },
+                                            where_program,
+                                            side,
+                                            *match_policy,
+                                            state,
+                                            incoming,
+                                        ),
                                     ),
-                                ),
-                            )
-                            .await
-                        {
-                            Ok(Some(pair)) => correlations.push(pair),
-                            Ok(None) => {}
-                            Err(failure) => {
-                                failure
-                                    .report(CorrelatorComparisonContext {
-                                        branch: &*branch,
-                                        node_kind: self.kind,
-                                        processor: &self.processor,
-                                        execution_now,
-                                    })
-                                    .await;
+                                )
+                                .await
+                            {
+                                Ok(Some(pair)) => correlations.push(pair),
+                                Ok(None) => {}
+                                Err(failure) => {
+                                    failure
+                                        .report(CorrelatorComparisonContext {
+                                            branch: &*branch,
+                                            node_kind: self.kind,
+                                            processor: &self.processor,
+                                            execution_now,
+                                        })
+                                        .await;
+                                }
                             }
                         }
-                    }
-                    if correlations.is_empty() {
-                        return;
-                    }
+                        if correlations.is_empty() {
+                            return;
+                        }
 
-                    if output_routes.routes.is_empty()
-                        || compiled_output_programs.len() != output_routes.routes.len()
-                    {
-                        branch.runtime.handle_internal_processor_error_for_acks(
-                            &branch.domain,
-                            self.kind,
-                            &self.processor,
-                            correlations.iter().flat_map(|(left, right)| {
-                                [&left.message.acks, &right.message.acks]
-                            }),
-                            &Report::new(CorrelatorError::OutputProgramCount {
-                                programs: compiled_output_programs.len(),
-                                routes: output_routes.routes.len(),
-                            }),
-                        );
-                        return;
-                    }
-                    let output_count = output_routes.routes.len();
-                    let Some(output_programs) = compiled_output_programs
-                        .iter()
-                        .map(|program| program.as_deref())
-                        .collect::<Option<Vec<_>>>()
-                    else {
-                        branch.runtime.handle_internal_processor_error_for_acks(
-                            &branch.domain,
-                            self.kind,
-                            &self.processor,
-                            correlations.iter().flat_map(|(left, right)| {
-                                [&left.message.acks, &right.message.acks]
-                            }),
-                            &Report::new(CorrelatorError::OutputProgramUnavailable),
-                        );
-                        return;
-                    };
-                    let matched = match CorrelatorMatchedBatch::from_correlations(
-                        &correlations,
-                        &output_programs,
-                    ) {
-                        Ok(matched) => matched,
-                        Err(error) => {
+                        if output_routes.routes.is_empty()
+                            || compiled_output_programs.len() != output_routes.routes.len()
+                        {
                             branch.runtime.handle_internal_processor_error_for_acks(
                                 &branch.domain,
                                 self.kind,
@@ -1499,99 +1490,140 @@ impl RelayProcessorNode {
                                 correlations.iter().flat_map(|(left, right)| {
                                     [&left.message.acks, &right.message.acks]
                                 }),
-                                &error.change_context(CorrelatorError::MatchedBatch),
+                                &Report::new(CorrelatorError::OutputProgramCount {
+                                    programs: compiled_output_programs.len(),
+                                    routes: output_routes.routes.len(),
+                                }),
                             );
                             return;
                         }
-                    };
-                    // A pair's acknowledgement is the two records' own shares, which its routes
-                    // resolve: nothing else holds them once the pair is made.
-                    let mut pair_acks = correlations
-                        .into_iter()
-                        .map(|(left, right)| {
-                            AckSet::merged([left.message.acks, right.message.acks])
-                        })
-                        .collect::<Vec<_>>();
-                    for (output_index, output_program) in output_programs.into_iter().enumerate() {
-                        nervix_primitives::task::consume_budget().await;
-                        let route_acks = if output_index + 1 == output_count {
-                            std::mem::take(&mut pair_acks)
-                        } else {
-                            pair_acks.iter().map(AckSet::attached).collect()
+                        let output_count = output_routes.routes.len();
+                        let Some(output_programs) = compiled_output_programs
+                            .iter()
+                            .map(|program| program.as_deref())
+                            .collect::<Option<Vec<_>>>()
+                        else {
+                            branch.runtime.handle_internal_processor_error_for_acks(
+                                &branch.domain,
+                                self.kind,
+                                &self.processor,
+                                correlations.iter().flat_map(|(left, right)| {
+                                    [&left.message.acks, &right.message.acks]
+                                }),
+                                &Report::new(CorrelatorError::OutputProgramUnavailable),
+                            );
+                            return;
                         };
-                        let outcomes = match self
-                            .remote_ack_timing
-                            .keep_alive_while_pending(
-                                &*state,
-                                evaluate_correlator_output_batch(
-                                    ProgramRun {
-                                        executor: branch.runtime.executor(),
-                                        now: execution_now,
-                                        ack_timing: &self.remote_ack_timing,
-                                    },
-                                    &self.processor,
-                                    output_program,
-                                    &matched,
-                                    route_acks,
-                                ),
-                            )
-                            .await
-                        {
-                            Ok(outcomes) => outcomes,
-                            Err(failure) => {
+                        let matched = match CorrelatorMatchedBatch::from_correlations(
+                            &correlations,
+                            &output_programs,
+                        ) {
+                            Ok(matched) => matched,
+                            Err(error) => {
                                 branch.runtime.handle_internal_processor_error_for_acks(
                                     &branch.domain,
                                     self.kind,
                                     &self.processor,
-                                    failure.acks.iter(),
-                                    &failure.error,
+                                    correlations.iter().flat_map(|(left, right)| {
+                                        [&left.message.acks, &right.message.acks]
+                                    }),
+                                    &error.change_context(CorrelatorError::MatchedBatch),
                                 );
-                                continue;
+                                return;
                             }
                         };
-                        let mut messages = Vec::new();
-                        for outcome in outcomes {
+                        // A pair's acknowledgement is the two records' own shares, which its routes
+                        // resolve: nothing else holds them once the pair is made.
+                        let mut pair_acks = correlations
+                            .into_iter()
+                            .map(|(left, right)| {
+                                AckSet::merged([left.message.acks, right.message.acks])
+                            })
+                            .collect::<Vec<_>>();
+                        for (output_index, output_program) in
+                            output_programs.into_iter().enumerate()
+                        {
                             nervix_primitives::task::consume_budget().await;
-                            match outcome {
-                                Ok(Some(message)) => messages.push(message),
-                                Ok(None) => {}
-                                Err(error) => {
-                                    branch
-                                        .runtime
-                                        .handle_structured_message_error(MessageErrorHandling {
-                                            routing: branch.routing_snapshot.as_deref(),
-                                            domain: &branch.domain,
-                                            node_kind: self.kind,
-                                            node: &self.processor,
-                                            arms: Some(ErrorArmsSite::Route(output_index)),
-                                            message: error.message,
-                                            error: error.error,
-                                            partial_output: error.partial_output,
-                                            materialized_state: error.materialized_state,
-                                            ingest_metadata: None,
-                                            execution_now,
-                                        })
-                                        .await;
+                            let route_acks = if output_index + 1 == output_count {
+                                std::mem::take(&mut pair_acks)
+                            } else {
+                                pair_acks.iter().map(AckSet::attached).collect()
+                            };
+                            let outcomes = match self
+                                .remote_ack_timing
+                                .keep_alive_while_pending(
+                                    &*state,
+                                    evaluate_correlator_output_batch(
+                                        ProgramRun {
+                                            executor: &branch.executor,
+                                            now: execution_now,
+                                            ack_timing: &self.remote_ack_timing,
+                                        },
+                                        &self.processor,
+                                        output_program,
+                                        &matched,
+                                        route_acks,
+                                    ),
+                                )
+                                .await
+                            {
+                                Ok(outcomes) => outcomes,
+                                Err(failure) => {
+                                    branch.runtime.handle_internal_processor_error_for_acks(
+                                        &branch.domain,
+                                        self.kind,
+                                        &self.processor,
+                                        failure.acks.iter(),
+                                        &failure.error,
+                                    );
+                                    continue;
+                                }
+                            };
+                            let mut messages = Vec::new();
+                            for outcome in outcomes {
+                                nervix_primitives::task::consume_budget().await;
+                                match outcome {
+                                    Ok(Some(message)) => messages.push(message),
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        branch
+                                            .runtime
+                                            .handle_structured_message_error(MessageErrorHandling {
+                                                routing: branch.routing_snapshot.as_deref(),
+                                                domain: &branch.domain,
+                                                node_kind: self.kind,
+                                                node: &self.processor,
+                                                arms: Some(ErrorArmsSite::Route(output_index)),
+                                                message: error.message,
+                                                error: error.error,
+                                                partial_output: error.partial_output,
+                                                materialized_state: error.materialized_state,
+                                                ingest_metadata: None,
+                                                execution_now,
+                                            })
+                                            .await;
+                                    }
                                 }
                             }
+                            self.remote_ack_timing
+                                .keep_alive_while_pending(
+                                    &*state,
+                                    enqueue_correlator_output(
+                                        CorrelatorOutputContext {
+                                            branch,
+                                            node_kind: self.kind,
+                                            processor: &self.processor,
+                                            output_routes,
+                                        },
+                                        output_index,
+                                        messages,
+                                        execution_now,
+                                    ),
+                                )
+                                .await;
                         }
-                        self.remote_ack_timing
-                            .keep_alive_while_pending(
-                                &*state,
-                                enqueue_correlator_output(
-                                    CorrelatorOutputContext {
-                                        branch,
-                                        node_kind: self.kind,
-                                        processor: &self.processor,
-                                        output_routes,
-                                    },
-                                    output_index,
-                                    messages,
-                                    execution_now,
-                                ),
-                            )
-                            .await;
                     }
+                    .await
                 }
                 RelayProcessorOperationNode::Junction { output_routes } => {
                     flush_branch_junction(

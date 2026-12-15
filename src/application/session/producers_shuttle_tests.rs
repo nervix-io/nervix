@@ -1,13 +1,13 @@
-//! Interleavings of a producer's credit waiting for intake memory against its producer's release
+//! Interleavings of a producer's credit waiting for room in Data against its producer's release
 //! and its pump's stop.
 //!
 //! Layer: test harness.
 //! - **Owns.** The invariant that a credit waiting for room hands its pump at most one outcome, the
-//!   memory it holds being exactly the credit's bytes, and that the intake pool gets every byte
+//!   memory it holds being exactly the credit's bytes, and that the node's total gets every byte
 //!   back exactly once, whichever of room freeing, the producer's release and the pump's stop
 //!   comes first.
 //! - **Depends on.** The production credit ledger, its release guard and its reservation task,
-//!   the executor's intake pool and the selected channels.
+//!   the executor's Data admission and the selected channels.
 //! - **Must not know.** The session's frames, the pump's replies or the endpoint behind them.
 
 use std::num::{NonZeroU32, NonZeroU64};
@@ -29,9 +29,9 @@ fn grant() -> ClientProducerGrant {
     }
 }
 
-/// What a check starts from: an intake pool another holder fills, so the credit has to wait for
-/// room, a producer whose window counted the credit, and the credit's reservation task, which
-/// waits until room frees or the producer is released.
+/// What a check starts from: Data that another holder fills, so the credit, new work from a source,
+/// has to wait for room, a producer whose window counted the credit, and the credit's reservation
+/// task, which waits until room frees or the producer is released.
 struct WaitingCredit {
     executor: Executor,
     filling: Reservation,
@@ -42,11 +42,11 @@ struct WaitingCredit {
 
 async fn waiting_credit() -> WaitingCredit {
     let executor = Executor::default();
-    let capacity = executor.memory(MemoryClass::Intake).capacity_bytes;
+    let data = executor.data_limits().data.as_u64();
     let filling = executor
-        .reserve(MemoryClass::Intake, capacity)
+        .reserve(DataKind::Source, data)
         .await
-        .assured("an idle intake pool holds its whole capacity at once");
+        .assured("an idle node's total grants a source all of Data at once");
     let credit = Arc::new(ProducerCredit::new(grant()));
     assert!(credit.take(CREDIT_BYTES), "one credit fits an empty window");
     let (commands, pump) = mpsc::unbounded_channel();
@@ -74,7 +74,7 @@ async fn waiting_credit() -> WaitingCredit {
 
 /// A credit waiting for room while its producer is released hands its pump exactly one outcome:
 /// held, with exactly the credit's bytes, when room freed first, or not held, holding nothing. The
-/// pool gets every byte back once the pump drops what it received.
+/// node's total gets every byte back once the pump drops what it received.
 #[test]
 fn shuttle_a_credit_waiting_for_room_racing_its_producers_release_hands_its_pump_one_outcome() {
     check_random_and_pct(|| {
@@ -112,9 +112,9 @@ fn shuttle_a_credit_waiting_for_room_racing_its_producers_release_hands_its_pump
                 "a credit's reservation hands its pump one outcome"
             );
             assert_eq!(
-                executor.memory(MemoryClass::Intake).reserved_bytes,
+                executor.data_memory().total_bytes,
                 0,
-                "the intake pool gets every byte back"
+                "the node's total gets every byte back"
             );
         });
     });
@@ -146,9 +146,9 @@ fn shuttle_a_credit_whose_pump_stops_returns_its_memory_whichever_comes_first() 
             freeing.await.assured("the filling holder completes");
             stopping.await.assured("the pump stops");
             assert_eq!(
-                executor.memory(MemoryClass::Intake).reserved_bytes,
+                executor.data_memory().total_bytes,
                 0,
-                "the intake pool gets every byte back"
+                "the node's total gets every byte back"
             );
         });
     });

@@ -25,7 +25,7 @@ use arrow_data::{
 use arrow_schema::{DataType, FieldRef};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass};
+use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, DataKind, Executor};
 use nervix_primitives::{sync::StdArc, task::consume_budget};
 
 use super::{RetainedWindowRows, WindowArrival, retained_runs};
@@ -108,8 +108,8 @@ impl CollectionContainer {
 }
 
 impl CollectedSequence {
-    /// Capture cooperatively, then gather behind the data-path semaphore under a relay-memory
-    /// charge.
+    /// Capture cooperatively, then gather behind the data-path semaphore under a charge in
+    /// the node's total.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the retained run supplies synchronous iteration over \
@@ -162,7 +162,7 @@ impl CollectedSequence {
         // Reserve the complete operation together: queued gathers never hold a partial grant
         // while waiting for the rest of their own working set.
         let charge = executor
-            .reserve(MemoryClass::Relay, working)
+            .reserve(DataKind::Completion, working)
             .await
             .change_context(WindowProcessorError::CollectionAdmission)?;
         let mut selected = Self {

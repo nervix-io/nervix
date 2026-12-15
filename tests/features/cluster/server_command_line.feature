@@ -364,7 +364,7 @@ Feature: Server command-line values
     Examples:
       | option                         | value | refusal                          |
       | --execution-thread-stack-bytes | 0B    | must be positive and addressable |
-      | --execution-relay-memory-bytes | 0B    | execution-relay-memory-bytes     |
+      | --execution-data-memory-bytes  | 0B    | execution-data-memory-bytes      |
 
   Scenario: A native node refuses an unaddressable connector permit count before startup
     When a nervix-server process is started with command-line option "--execution-connector-blocking-permits" set to "18446744073709551615"

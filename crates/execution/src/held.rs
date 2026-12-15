@@ -7,7 +7,11 @@
 //! a batch adds its bytes only to its line. So a line shows what holders of its kind hold now, a
 //! batch that two kinds hold counts in both lines, and the lines need not add up to the total.
 //!
-//! Every figure is a standalone counter: nothing reads one to decide anything, so no ordering
+//! The total is also what the node's limit on its graphs' memory, Data, limits: a reservation of
+//! work in motion takes its bytes in the total through the executor's admission
+//! ([`crate::DataKind`]), and bytes a holder or a claim adds join the total without asking, and
+//! hold back the requests that may not take it past Data. A fall of the total serves what waits for
+//! room. The lines are standalone counters: nothing reads one to decide anything, so no ordering
 //! between them is claimed and a reader sees each as it stood at some moment of its read. Every
 //! byte a guard adds it takes back when it is dropped, so no exit path leaves a count behind.
 
@@ -18,10 +22,13 @@ use nervix_primitives::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+use crate::{DataLimits, data::NodeTotal};
+
 #[derive(Debug)]
 struct HeldCounts {
-    /// Every byte the node's graphs hold, each buffer that batches share counted once.
-    total: AtomicU64,
+    /// Every byte the node's graphs hold, each buffer that batches share counted once, and the
+    /// limit on it.
+    total: NodeTotal,
     /// What holders of each kind hold now, by [`HeldMemoryHolder::index`].
     lines: [AtomicU64; HeldMemoryHolder::ALL.len()],
 }
@@ -32,7 +39,7 @@ impl HeldCounts {
     }
 }
 
-/// Move `counter` from `from` bytes to `to`.
+/// Move a line's `counter` from `from` bytes to `to`.
 ///
 /// The counter is the sum of what live guards hold, each of which added what it takes back, so a
 /// decrease never passes zero. Bytes a node holds in memory never reach `u64::MAX`.
@@ -63,14 +70,34 @@ impl Default for HeldMemory {
 }
 
 impl HeldMemory {
-    /// A total and lines that hold nothing.
+    /// A total and lines that hold nothing, with no limit on the total: a held memory to count what
+    /// holders hold, apart from any node's executor.
     pub fn new() -> Self {
+        Self::with_total(NodeTotal::unlimited())
+    }
+
+    /// A node's total and lines, holding nothing yet, with `limits` on the total.
+    pub(crate) fn limited(limits: DataLimits) -> Self {
+        Self::with_total(NodeTotal::limited(limits))
+    }
+
+    fn with_total(total: NodeTotal) -> Self {
         Self {
             counts: Arc::new(HeldCounts {
-                total: AtomicU64::new(0),
+                total,
                 lines: HeldMemoryHolder::ALL.map(|_| AtomicU64::new(0)),
             }),
         }
+    }
+
+    /// The node's total and the admission that limits it.
+    pub(crate) fn total(&self) -> &NodeTotal {
+        &self.counts.total
+    }
+
+    /// Whether `self` and `other` count in one total.
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.counts, &other.counts)
     }
 
     /// The handle a holder of `holder`'s kind reports through.
@@ -84,7 +111,7 @@ impl HeldMemory {
     /// Count `bytes` of a shared buffer in the total alone, until the claim is dropped. Arrow's
     /// memory accounting keeps one claim per buffer, however many batches and holders share it.
     pub fn claim(&self, bytes: u64) -> HeldClaim {
-        shift(&self.counts.total, 0, bytes);
+        self.counts.total.shift(0, bytes);
         HeldClaim {
             counts: Arc::clone(&self.counts),
             bytes,
@@ -94,7 +121,7 @@ impl HeldMemory {
     /// The total and every line as they stand now.
     pub fn report(&self) -> HeldMemoryReport {
         HeldMemoryReport {
-            total_bytes: self.counts.total.load(Ordering::Relaxed),
+            total_bytes: self.counts.total.bytes(),
             lines: HeldMemoryHolder::ALL
                 .into_iter()
                 .map(|holder| HeldMemoryLine {
@@ -164,7 +191,7 @@ impl HeldBytes {
         let counts = &self.line.counts;
         shift(counts.line(self.line.holder), self.bytes, bytes);
         if self.in_total {
-            shift(&counts.total, self.bytes, bytes);
+            counts.total.shift(self.bytes, bytes);
         }
         self.bytes = bytes;
     }
@@ -234,7 +261,7 @@ impl HeldClaim {
 
     /// Count `bytes` from now on, as a buffer that grew or shrank in place counts.
     pub fn resize(&mut self, bytes: u64) {
-        shift(&self.counts.total, self.bytes, bytes);
+        self.counts.total.shift(self.bytes, bytes);
         self.bytes = bytes;
     }
 }

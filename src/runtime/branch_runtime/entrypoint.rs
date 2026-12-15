@@ -70,7 +70,7 @@ impl IngestorRouteTask {
         input: EntrypointInput,
     ) -> Vec<RelayRecordBatch> {
         let branches = match prepare_parametrized_entrypoint_input(
-            self.runtime_handle.executor(),
+            &self.executor,
             &self.remote_ack_timing,
             input,
             self.template.ack_boundary,
@@ -707,8 +707,10 @@ impl IngestorRouteRuntime {
             runtime_handle.unit_quiesce_counters(&domain, template.branch.owner.clone()),
         );
         let force_flush = runtime_handle.force_flush_participant(&domain, quiesce.counters());
+        let executor = runtime_handle.unit_executor(&quiesce.counters());
         let task = nervix_primitives::task::spawn(
             IngestorRouteTask {
+                executor,
                 remote_ack_timing: runtime_handle.remote_ack_timing().clone(),
                 held: super::held_batches::HeldBatchLine::of(
                     runtime_handle.executor(),

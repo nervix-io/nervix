@@ -672,19 +672,24 @@ Feature: Resource-backed lookups
       DROP HASH MAP zip_codes_by_zip;
       """
     Then every node eventually reports held memory "state" between 0 and 0 bytes
-    And every node eventually reports held memory "total" between 0 and 0 bytes
+    And every node eventually holds nothing in its total but the relay channel watermarks it retains
     And node "node-1" eventually describes every node holding "state" between 0 and 0 bytes
-    And node "node-1" eventually shows every node holding "total" between 0 and 0 bytes
+    And node "node-1" eventually shows every node holding nothing in its total but the relay channel watermarks it retains
 
     Examples:
       | cluster_size |
       | 1            |
       | 3            |
 
-  Scenario Outline: A lookup line its memory class could never hold is refused at once, naming the line
-    Given node-1 starts with execution-relay-memory-bytes = 1MiB
-    And node-2 starts with execution-relay-memory-bytes = 1MiB
-    And node-3 starts with execution-relay-memory-bytes = 1MiB
+  Scenario Outline: A lookup line Data could never hold is refused at once, naming the line
+    # Data holds two relay operations and two HTTP bodies with their read scratch, so a 1 MiB Data
+    # takes small ones.
+    Given every node starts with execution-data-memory-bytes = 1MiB
+    And every node starts with execution-relay-encoded-bytes = 128KiB
+    And every node starts with execution-relay-decoded-bytes = 128KiB
+    And every node starts with execution-relay-scratch-bytes = 64KiB
+    And every node starts with endpoint-http-max-request-body-bytes = 64KiB
+    And every node starts with public-listener-http1-buffer-bytes = 8KiB
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has resource directory "zip_codes_dir" with file "zip_codes.jsonl" holding these lines, "@PAD@" written as 2048 KiB of padding
       """
@@ -706,7 +711,7 @@ Feature: Resource-backed lookups
         FROM WIRE SCHEMA zip_code_entry_wire
         TO SCHEMA zip_code_entry;
       """
-    When these Plexus commands fail with "failed to load lookup 'zip_codes_by_zip': lookup 'zip_codes_by_zip' line 2 is larger than its memory class can ever hold: an operation of"
+    When these Plexus commands fail with "failed to load lookup 'zip_codes_by_zip': lookup 'zip_codes_by_zip' line 2 is larger than Data can ever hold: an operation of"
       """
       CREATE HASH MAP zip_codes_by_zip
         KEY zip

@@ -43,7 +43,7 @@ impl TransportState {
         )?;
         let reading = read_body_to_decode(
             &self.executor,
-            peer.class.memory_class(),
+            peer.class.charge(),
             declared,
             request.into_body(),
         );
@@ -97,7 +97,7 @@ impl TransportState {
             drop(payload_reservation);
             let encoding = wire::encode_answer(
                 &self.executor,
-                peer.class.memory_class(),
+                peer.class.charge(),
                 peer.class.control_body_limit(&self.executor),
                 ControlEnvelope::Response(response),
                 exchange_reset(&mut respond),

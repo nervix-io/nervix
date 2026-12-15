@@ -171,9 +171,6 @@ macro_rules! setting_name {
     (replication_poll) => {
         "runtime-replication-poll"
     };
-    (relay_memory_recheck) => {
-        "runtime-relay-memory-recheck"
-    };
     (checkpoint_announcement_retry) => {
         "runtime-checkpoint-announcement-retry"
     };
@@ -235,8 +232,6 @@ runtime_capabilities! {
     branch_expiration_scan: RuntimeBranchExpirationScan(Duration) = Duration::from_secs(30) => duration,
     /// Cadence of state replication polls.
     replication_poll: RuntimeReplicationPoll(Duration) = Duration::from_secs(1) => duration,
-    /// Delay before a held relay delivery checks for room again.
-    relay_memory_recheck: RuntimeRelayMemoryRecheck(Duration) = Duration::from_millis(10) => duration,
     /// Delay before a checkpoint owner repeats an offer to lagging replicas.
     checkpoint_announcement_retry: RuntimeCheckpointAnnouncementRetry(Duration) = Duration::from_millis(100) => duration,
     /// Delay before a WASM checkpoint or reset checks its replica assignment again.
@@ -311,13 +306,6 @@ mod tests {
     fn runtime_cadences_refuse_zero_and_out_of_range_durations() {
         for value in [Duration::ZERO, Duration::from_secs(u64::from(u32::MAX) + 1)] {
             for (overrides, name) in [
-                (
-                    DataPlaneSettingOverrides {
-                        relay_memory_recheck: Some(value),
-                        ..Default::default()
-                    },
-                    RuntimeRelayMemoryRecheck::NAME,
-                ),
                 (
                     DataPlaneSettingOverrides {
                         checkpoint_announcement_retry: Some(value),

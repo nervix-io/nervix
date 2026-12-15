@@ -1224,6 +1224,13 @@ pub(crate) fn uniform_capabilities() -> NodeCapabilities {
             password: std::num::NonZeroU64::MIN,
             control: std::num::NonZeroU64::MIN,
         },
+        data_memory: nervix_models::DataMemoryCapabilities {
+            data: std::num::NonZeroU64::MIN,
+            completion_extra: std::num::NonZeroU64::MIN,
+            transfer_extra: std::num::NonZeroU64::MIN,
+            emitting_extra: std::num::NonZeroU64::MIN,
+            quiesce_extra: std::num::NonZeroU64::MIN,
+        },
         cpu_count: Some(std::num::NonZeroU64::MIN),
         memory_bytes: Some(std::num::NonZeroU64::MIN),
         database_volume_bytes: 1 << 40,

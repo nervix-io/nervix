@@ -38,8 +38,10 @@ use flatbuffers::{Allocator, FlatBufferBuilder};
 use guest_proposals::{GUEST_WASM_FEATURES, RELAXED_SIMD_DETERMINISTIC};
 pub use guest_proposals::{RefusedWasmProposal, RefusedWasmProposals};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
-use nervix_models::{ParseAsType, Timestamp, WasmProcessorLimits};
+use nervix_execution::{
+    Cancellation, CpuForm, CpuSemaphore, Executor, HeldBytes, MemoryClass, Reservation,
+};
+use nervix_models::{HeldMemoryHolder, ParseAsType, Timestamp, WasmProcessorLimits};
 #[cfg(test)]
 use nervix_primitives::sync::Arc;
 #[cfg(test)]
@@ -615,6 +617,17 @@ const _: () = assert!(GUEST_MEMORIES == 1);
 const _: () = assert!(GUEST_TABLES == 1);
 
 impl GuestResourceLimiter {
+    /// Counts `bytes` of a copy the host makes of a guest buffer in the node's total, under
+    /// `holder`, until the returned bytes drop. A copy is work the guest has already done: it
+    /// cannot wait for room without holding the guest's call, so it counts against Data at once,
+    /// which holds back new work from sources while it lives, and is never refused.
+    fn hold_copy(&self, holder: HeldMemoryHolder, bytes: usize) -> HeldBytes {
+        self.executor
+            .held_memory()
+            .line(holder)
+            .hold(u64::try_from(bytes).assured("a guest buffer's length fits u64"))
+    }
+
     fn new(limits: WasmProcessorLimits, executor: &Executor) -> Self {
         Self {
             max_memory_bytes: limits.max_memory_bytes.get().arch_into(),
@@ -1544,6 +1557,20 @@ pub struct WasmAckSidecar {
     pub message_errors: Vec<WasmMessageErrorSet>,
 }
 
+/// A copy the host made of a guest buffer, counted in the node's total for as long as its bytes
+/// live: shared through [`Bytes`], it is counted until the last slice of it, such as an emitted
+/// envelope's generated Arrow batch, is dropped.
+struct HeldGuestCopy {
+    bytes: Vec<u8>,
+    _held: HeldBytes,
+}
+
+impl AsRef<[u8]> for HeldGuestCopy {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WasmEnvelope {
     Input {
@@ -1766,7 +1793,7 @@ impl WasmEnvelope {
     }
 
     pub fn decode(bytes: &[u8]) -> StackResult<Self, protocol::ProtocolError> {
-        Self::decode_owned(bytes.to_vec())
+        Self::decode_owned(Bytes::copy_from_slice(bytes))
     }
 
     pub fn decode_borrowed(
@@ -1775,8 +1802,7 @@ impl WasmEnvelope {
         protocol::EnvelopeRef::decode(bytes)
     }
 
-    fn decode_owned(bytes: Vec<u8>) -> StackResult<Self, protocol::ProtocolError> {
-        let bytes = Bytes::from(bytes);
+    fn decode_owned(bytes: Bytes) -> StackResult<Self, protocol::ProtocolError> {
         let envelope = protocol::EnvelopeRef::decode(&bytes)?;
         match envelope {
             protocol::EnvelopeRef::Input(input) => Ok(Self::Input {
@@ -2574,7 +2600,10 @@ impl BranchWasmGuest {
                         code: size,
                     }));
                 }
-                self.read_guest_buffer(size).await
+                let saved = self
+                    .read_guest_buffer(size, HeldMemoryHolder::State)
+                    .await?;
+                Ok(saved.to_vec())
             })
             .await;
         snapshot.map_err(|cause| WasmGuestError::failed(WasmGuestOperation::StateSnapshot, cause))
@@ -2699,7 +2728,9 @@ impl BranchWasmGuest {
                         sections: Vec::new(),
                     });
                 }
-                let message = self.read_guest_buffer(size).await?;
+                let message = self
+                    .read_guest_buffer(size, HeldMemoryHolder::State)
+                    .await?;
                 let decoded = protocol::StateDescription::decode(&message)
                     .change_context(WasmGuestCallError::InvalidStateDescription)?;
                 Ok(WasmStateDescription::from_protocol(decoded))
@@ -2775,6 +2806,13 @@ impl BranchWasmGuest {
             })?;
         let ptr = usize::try_from(ptr)
             .map_err(|_| Report::new(WasmGuestCallError::InvalidOffset(ptr)))?;
+        // Counted while the host reads and checks it. Once it is the failure's reason, the report
+        // carries it, within the guest buffer limit.
+        let _held = self
+            .store
+            .data()
+            .resource_limiter
+            .hold_copy(HeldMemoryHolder::State, size);
         let mut bytes = vec![0; size];
         self.memory
             .read(&mut self.store, ptr, &mut bytes)
@@ -2866,6 +2904,12 @@ impl BranchWasmGuest {
                 Ok((ptr, size))
             }
             GuestBufferBuild::Spill { buffer, start } => {
+                // The spill is a second copy of the message until it is written into the guest.
+                let _held = self
+                    .store
+                    .data()
+                    .resource_limiter
+                    .hold_copy(HeldMemoryHolder::Buffers, buffer.len());
                 let bytes = &buffer[start..];
                 if bytes.len() > self.max_guest_buffer_bytes {
                     return Err(Report::new(WasmGuestCallError::GuestBufferTooLarge {
@@ -2941,7 +2985,13 @@ impl BranchWasmGuest {
         Ok((ptr, size))
     }
 
-    async fn read_guest_buffer(&mut self, size: i32) -> StackResult<Vec<u8>, WasmGuestCallError> {
+    /// Reads the guest's buffer of `size` bytes into a copy the node's total counts, under
+    /// `holder`, for as long as the copy lives.
+    async fn read_guest_buffer(
+        &mut self,
+        size: i32,
+        holder: HeldMemoryHolder,
+    ) -> StackResult<Bytes, WasmGuestCallError> {
         let size = usize::try_from(size)
             .map_err(|_| Report::new(WasmGuestCallError::InvalidSize(size)))?;
         if size > self.max_guest_buffer_bytes {
@@ -2957,11 +3007,15 @@ impl BranchWasmGuest {
             .map_err(|source| WasmGuestCallError::call(self.limits, "nervix_buffer_ptr", source))?;
         let ptr = usize::try_from(ptr)
             .map_err(|_| Report::new(WasmGuestCallError::InvalidOffset(ptr)))?;
+        let held = self.store.data().resource_limiter.hold_copy(holder, size);
         let mut out = vec![0; size];
         self.memory
             .read(&mut self.store, ptr, &mut out)
             .map_err(|source| Report::new(WasmGuestCallError::MemoryRead(source)))?;
-        Ok(out)
+        Ok(Bytes::from_owner(HeldGuestCopy {
+            bytes: out,
+            _held: held,
+        }))
     }
 
     async fn read_pending_emit(&mut self) -> StackResult<Vec<WasmEnvelope>, WasmGuestCallError> {
@@ -2987,7 +3041,10 @@ impl BranchWasmGuest {
                     code: size,
                 }));
             }
-            let emitted = self.read_guest_buffer(size).await?;
+            // An emitted envelope becomes the batches of the processor's routes.
+            let emitted = self
+                .read_guest_buffer(size, HeldMemoryHolder::Buffers)
+                .await?;
             let batch = WasmEnvelope::decode_owned(emitted)
                 .change_context(WasmGuestCallError::InvalidEmission)?;
             if let Some(sender) = self.store.data().emitted_batch_sender.as_ref() {
@@ -3681,7 +3738,7 @@ mod tests {
         let WasmEnvelope::Output {
             generated_arrow_ipc_batch,
             ..
-        } = WasmEnvelope::decode_owned(encoded).expect("owned output must decode")
+        } = WasmEnvelope::decode_owned(Bytes::from(encoded)).expect("owned output must decode")
         else {
             panic!("expected owned output envelope");
         };
@@ -5801,6 +5858,67 @@ mod tests {
         assert_eq!(fresh_due.len(), 1);
         assert_eq!(fresh_due[0].requested_at, fresh_context.now());
         assert!(right.timeout_requests().is_empty());
+    }
+
+    /// A copy the host reads out of a guest counts in the node's total for as long as any of its
+    /// bytes live: an emitted envelope's generated batch is a slice of the copy, so the copy stays
+    /// counted, under buffers, until that slice drops, and nothing of it is left once it does.
+    #[nervix_primitives::test]
+    async fn an_emitted_envelope_counts_in_the_total_until_its_last_slice_drops() {
+        let executor = Executor::default();
+        let compiled = runtime()
+            .compile_processor(&executor, TEST_WASM)
+            .await
+            .expect("module must compile");
+        let mut branch = compiled
+            .instantiate_branch(&executor, limits(), init(), test_execution_context(), None)
+            .await
+            .expect("branch must instantiate");
+        // The echo guest emits the bytes it was given, so an output envelope comes back as one.
+        let sent = WasmEnvelope::output(vec![7; 512], Vec::new());
+        let copy_bytes = u64::try_from(sent.encode().expect("envelope must encode").len())
+            .expect("an envelope's length fits u64");
+        let total_before = executor.data_memory().total_bytes;
+
+        let mut emitted = branch
+            .process_envelope(&sent, test_execution_context())
+            .await
+            .expect("the guest must process the envelope");
+
+        assert_eq!(emitted, vec![sent]);
+        assert_eq!(held_buffers(&executor), copy_bytes);
+        assert_eq!(
+            executor.data_memory().total_bytes,
+            total_before
+                .checked_add(copy_bytes)
+                .expect("a test envelope fits the total")
+        );
+        let Some(WasmEnvelope::Output {
+            generated_arrow_ipc_batch,
+            ..
+        }) = emitted.pop()
+        else {
+            panic!("the guest must emit the output envelope it was given");
+        };
+        assert!(emitted.is_empty());
+        assert_eq!(
+            held_buffers(&executor),
+            copy_bytes,
+            "the generated batch keeps the whole copy counted"
+        );
+
+        drop(generated_arrow_ipc_batch);
+        assert_eq!(held_buffers(&executor), 0);
+        assert_eq!(executor.data_memory().total_bytes, total_before);
+    }
+
+    /// What `executor`'s held memory counts under buffers now.
+    fn held_buffers(executor: &Executor) -> u64 {
+        executor
+            .held_memory()
+            .report()
+            .bytes_of(HeldMemoryHolder::Buffers)
+            .expect("the report has a line for every holder")
     }
 
     #[nervix_primitives::test]

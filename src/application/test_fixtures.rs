@@ -932,6 +932,13 @@ pub(in crate::application) async fn build_test_service_inner(
                         password: std::num::NonZeroU64::MIN,
                         control: std::num::NonZeroU64::MIN,
                     },
+                    data_memory: nervix_models::DataMemoryCapabilities {
+                        data: std::num::NonZeroU64::MIN,
+                        completion_extra: std::num::NonZeroU64::MIN,
+                        transfer_extra: std::num::NonZeroU64::MIN,
+                        emitting_extra: std::num::NonZeroU64::MIN,
+                        quiesce_extra: std::num::NonZeroU64::MIN,
+                    },
                     listeners: crate::application::listener_settings::ListenerSettings::default()
                         .bounds(),
                     cpu_count: Some(std::num::NonZeroU64::MIN),

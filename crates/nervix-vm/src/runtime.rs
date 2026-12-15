@@ -59,7 +59,7 @@ use chrono::DateTime;
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
-use nervix_execution::{Cancellation, CpuSemaphore, ExecutionError, Executor, MemoryClass};
+use nervix_execution::{Cancellation, CpuSemaphore, DataKind, ExecutionError, Executor};
 use nervix_models::Timestamp;
 use nervix_primitives::sync::StdArc;
 use nervix_recovery::Reported as _;
@@ -832,7 +832,7 @@ pub async fn execute_predicate_in_context(
 /// program that calls operator-supplied code, which the node cannot bound, runs behind the node's
 /// data-path semaphore whatever the batch size, so code that never returns holds only its own
 /// permit and never an async worker. Any other large batch runs behind the data-path semaphore too.
-/// Either way it runs through `executor` under a relay charge of the bytes the batch's columns
+/// Either way it runs through `executor` under a completion charge of the bytes the batch's columns
 /// hold, which is the usual order of what the program builds from them. The charge never exceeds
 /// what one relay batch may decode into, so a program over any batch the node accepted can be
 /// admitted, and a batch Arrow cannot measure is charged that bound. An admitted execution checks
@@ -862,7 +862,7 @@ async fn execute_program_for_work(
         Some(bytes) => bytes.min(decoded_limit),
         None => decoded_limit,
     };
-    let reservation = match executor.reserve(MemoryClass::Relay, charge).await {
+    let reservation = match executor.reserve(DataKind::Completion, charge).await {
         Ok(reservation) => reservation,
         Err(error) => return Err(error.change_context(RuntimeError::ExecutionNotAdmitted)),
     };

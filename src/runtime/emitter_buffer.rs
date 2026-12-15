@@ -1379,7 +1379,7 @@ impl EmitterBatchBuffer {
             buffered_messages,
             observations: Some(context.interactions.work()),
             held: super::held_batches::HeldBatchLine::of(
-                context.runtime.executor(),
+                &context.executor,
                 nervix_models::HeldMemoryHolder::Emitters,
             ),
         }

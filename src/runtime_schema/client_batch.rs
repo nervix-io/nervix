@@ -3,7 +3,8 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** A submitted stream's exact schema, its row and byte limits, the defect each refusal
-//!   names, and decoding its one record batch off the async workers under the relay budget.
+//!   names, and decoding its one record batch off the async workers, reserved in Data as a source's
+//!   new work.
 //! - **Depends on.** The executor that admits and charges the work, the IPC stream scan that checks
 //!   the stream before any column is allocated and opens Arrow's reader over it, and the
 //!   vocabulary's batch defects.
@@ -32,7 +33,7 @@ use arrow_schema::{DataType as ArrowDataType, Schema as ArrowSchema};
 use bytes::Bytes;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_execution::{CpuForm, CpuSemaphore, ExecutionError, Executor, MemoryClass};
+use nervix_execution::{CpuForm, CpuSemaphore, DataKind, ExecutionError, Executor};
 use nervix_models::ClientBatchDefect;
 use nervix_primitives::sync::StdArc;
 use thiserror::Error;
@@ -257,9 +258,11 @@ impl CompiledSchema {
     /// batch of this schema within `limits`; anything else is refused with the defect it has,
     /// checked before the columns it describes are allocated wherever the framing allows.
     ///
-    /// The decode runs behind the data-path semaphore under a relay charge. A full relay class
-    /// holds the batch back until it has room: the producer's link takes nothing further meanwhile,
-    /// which is the backpressure its client sees.
+    /// The decode runs behind the data-path semaphore under a reservation of accepted work: the
+    /// producer's credit already holds the batch's bytes in Data as new work from a source, so the
+    /// decode never waits behind sources while the credit holds that room. A node whose Data and
+    /// Completion Extra are full holds the batch back until room frees: the producer's link takes
+    /// nothing further meanwhile, which is the backpressure its client sees.
     pub async fn decode_client_batch(
         &self,
         executor: &Executor,
@@ -281,7 +284,7 @@ impl CompiledSchema {
             .assured("a batch within its producer's byte grant is far below half of u64::MAX")
             .min(decoded_limit);
         let reservation = executor
-            .reserve(MemoryClass::Relay, charge)
+            .reserve(DataKind::Completion, charge)
             .await
             .change_context(ClientBatchError::Busy)?;
         let expected = StdArc::clone(&self.arrow_schema);

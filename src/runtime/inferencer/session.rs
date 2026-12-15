@@ -35,7 +35,7 @@ use ahash::{HashMap, HashMapExt};
 use arrow_array::RecordBatch;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass};
+use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, DataKind, Executor, MemoryClass};
 use nervix_models::{
     InferencerExecutionMode, InferencerTensorDeclaration, InferencerTensorMapping,
     InferencerWorkingMemory,
@@ -554,7 +554,7 @@ impl InferenceSession {
         limit: u64,
     ) -> error_stack::Result<ChunkOutcome, InferencerError> {
         let charge = executor
-            .reserve(MemoryClass::Relay, chunk.charge.max(1))
+            .reserve(DataKind::Completion, chunk.charge.max(1))
             .await
             .change_context(InferencerError::RunExecution)?;
         let bound = self

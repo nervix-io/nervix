@@ -22,9 +22,9 @@
 //! A credit request holds one of the window's batches and its bytes from the moment the receive
 //! loop takes it until the pump returns them: when its credit is not granted, or when the batch
 //! that used it has its reply. The credit's memory is reserved by a task of its own, in this node's
-//! intake pool and, for a producer forwarded to another node, in that node's pool too, taking the
-//! two in the order of the nodes' names so that producers forwarded both ways between two nodes
-//! never wait for each other's memory. The pump grants the credit once the memory is held, and the
+//! total as new work from a source and, for a producer forwarded to another node, in that node's
+//! total too, taking the two in the order of the nodes' names so that producers forwarded both ways
+//! between two nodes never wait for each other's memory. The pump grants the credit once the memory is held, and the
 //! batch that uses it keeps that memory until its reply is queued. A batch without granted credit,
 //! or larger than its credit, and a credit request beyond the window are refused, and the producer
 //! is closed and ended as a protocol violation; the batches it already submitted still receive
@@ -49,7 +49,7 @@ use nervix_client_wire::{
     ProducerEnded, ProducerId, ProducerOpened, ProgressInterval, ReplyBody, RequestId,
     SubmissionOutcome, SubmitBatchRequest,
 };
-use nervix_execution::{Executor, MemoryClass, Reservation};
+use nervix_execution::{DataKind, Executor, Reservation};
 use nervix_models::{
     ClientOutcomeUncertainty, ClientProducerEndReason, ClientProducerGrant, ClientProducerRefusal,
     ClientSubmissionOutcome, ClientSubmissionRefusal, ClusterNodeName, DomainStatus, IngestorInput,
@@ -297,8 +297,8 @@ impl ReservingCredit {
     }
 }
 
-/// Holds one credit's memory on every node its batch will reach: this node's intake pool, and for
-/// a forwarded producer the owning node's too. The two nodes' shares are taken in the order of
+/// Holds one credit's memory on every node its batch will reach: this node's total, and for a
+/// forwarded producer the owning node's too. The two nodes' shares are taken in the order of
 /// their names, so that producers forwarded both ways between two nodes never each hold one node's
 /// memory while waiting for the other's. `None` when a share could not be held.
 async fn hold_credit(
@@ -309,26 +309,27 @@ async fn hold_credit(
     bytes: NonZeroU64,
 ) -> Option<Reservation> {
     let shares = match route {
-        CreditRoute::Local => return reserve_intake(executor, bytes).await,
+        CreditRoute::Local => return reserve_share(executor, bytes).await,
         CreditRoute::Forwarded(shares) => shares,
     };
     if local_node < shares.owner() {
-        let charge = reserve_intake(executor, bytes).await?;
+        let charge = reserve_share(executor, bytes).await?;
         match shares.hold(credit, bytes).await {
             OwnerShare::Held => Some(charge),
             OwnerShare::NotHeld => None,
         }
     } else {
         match shares.hold(credit, bytes).await {
-            OwnerShare::Held => reserve_intake(executor, bytes).await,
+            OwnerShare::Held => reserve_share(executor, bytes).await,
             OwnerShare::NotHeld => None,
         }
     }
 }
 
-/// This node's share of a credit, waiting for room in the intake pool while holding nothing.
-async fn reserve_intake(executor: &Executor, bytes: NonZeroU64) -> Option<Reservation> {
-    match executor.reserve(MemoryClass::Intake, bytes.get()).await {
+/// This node's share of a credit, waiting for room in Data, as new work from a source, while
+/// holding nothing.
+async fn reserve_share(executor: &Executor, bytes: NonZeroU64) -> Option<Reservation> {
+    match executor.reserve(DataKind::Source, bytes.get()).await {
         Ok(charge) => Some(charge),
         Err(error) => {
             debug!(
@@ -728,17 +729,18 @@ impl SessionProducers {
         };
         let max_batch_bytes = shared.limits().max_submitted_batch_bytes();
         let max_batch_bytes: u64 = max_batch_bytes.arch_into();
-        // One credit carries one batch, and a credit larger than this node's whole intake pool
-        // could never be held.
-        let intake = service
+        // One credit carries one batch, and a credit larger than Data, all that new work from a
+        // source may take, could never be held.
+        let data = service
             .inner
             .runtime
             .executor()
-            .memory(MemoryClass::Intake)
-            .capacity_bytes;
-        let max_batch_bytes = NonZeroU64::new(max_batch_bytes.min(intake)).assured(
-            "a frame limit leaves room for a batch beside the submission envelope, and the intake \
-             pool is never empty",
+            .data_limits()
+            .ceiling(DataKind::Source)
+            .assured("a source may take Data alone, which is a byte count");
+        let max_batch_bytes = NonZeroU64::new(max_batch_bytes.min(data)).assured(
+            "a frame limit leaves room for a batch beside the submission envelope, and Data is \
+             never empty",
         );
         let request = ProducerOpen {
             user,

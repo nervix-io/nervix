@@ -185,12 +185,12 @@ runner's step and wall bounds. Its production owner uses the boundary's watch an
 primitives; the permission adds no product thread or executor bypass.
 
 The executor admits decoded materialized snapshots into `state_read` and optional retained
-generator source views into `state_read_cache`. Each pool derives its capacity from the relay
-budget and counts independently in the startup total. A snapshot reserves its complete retained
+generator source views into `state_read_cache`. Each pool derives its capacity from the node's
+memory. A snapshot reserves its complete retained
 charge in the cache before returning its active-read charges. When that immediate reservation
 finds no room, the generator keeps only the current uncached read and its `state_read` admission
-through evaluation and dispatch. Neither active nor retained source views occupy the relay
-capacity that their evaluation, IPC encoding and remote acknowledgement storage need to finish.
+through evaluation and dispatch. Neither active nor retained source views occupy the room in Data
+that their evaluation, IPC encoding and remote acknowledgement storage need to finish.
 Retention adds no wait, worker pool or execution-mode backend.
 
 A live WASM guest's linear memory and table are charged to `state_read` too, for as long as the
@@ -541,6 +541,73 @@ a file whose owners block in different ways, such as the CLI's, has a permission
 
 The boundary check rejects either item in a file no permission lists it for, and a listed item its
 file no longer names.
+
+## Data Admission
+
+Work in motion does not reserve in a memory class. It reserves in the node's total of the memory its
+graphs hold (`HeldMemory`), by its kind (`DataKind`), and Data is the limit on that total
+([Execution Capabilities](node-settings.md#execution-capabilities) sizes it). There are no pools:
+one total, and extras that let some kinds of request go past Data.
+
+| Kind | What it reserves for | How far it may take the total | When it is served |
+| --- | --- | --- | --- |
+| Source | What a source brings in: the decoding of an ingestor's read, an endpoint's request input, a client producer's credit, a generator's output, a lookup's file | Data | Last |
+| Arriving | A batch arriving from another node: a receiver's relay grant and the read of its grant request | Data | After accepted work |
+| Completion | Finishing work the node accepted: programs, models, guests, windows, ingest groups, the decoding of a received body, of an endpoint request's body and of a client producer's batch | Data and the Data Completion Extra | First |
+| Transfer | Transfers between nodes on either node: encoding a batch to send, the interconnect's relay frames, acknowledgement watches and record storage, a cancellation's fence | Data and the Transfer Extra | First |
+| Emitting | Sends to external systems: an emitter's encoding | Data and the Emitting Extra | First |
+| Quiesce | Work a quiesce does itself | Data and the Quiesce Extra | First |
+
+A request names its size and is granted whole, or waits holding nothing; a request larger than
+everything its kind may use is refused at once (`AdmissionError::ExceedsBudget`). Freed memory goes
+to accepted work first, then to arriving batches, then to sources, and each kind's requests are
+served in the order they asked. A request of one accepted kind whose extra has no room does not hold
+back another accepted kind, and while any accepted work waits, nothing without an extra is served.
+`try_reserve` and `Reservation::try_grow_to` never overtake a waiting request.
+
+Input is admitted once, as new work from a source, at the point where it waits holding nothing:
+before an endpoint reads a request's body, before a client producer's credit is granted, and, for
+an ingestor, when it decodes what it read, which holds the ingestor back from reading more. Work
+that then follows on input whose room is already held, the decoding of a request's body or of a
+credited batch, is accepted work, so it never waits behind sources while that room is held.
+
+A reservation keeps how many of its bytes its extra let it take past Data, and gives exactly those
+back to that extra when it ends or narrows. Whenever memory frees and the extras' use adds up to more
+than the total holds above Data, the use leaks back into Data, the extra taken first first, and a
+reservation whose bytes already leaked gives them back from that leak. Bytes that join the total
+without a reservation, such as a batch kept after the step that made it, count against Data and
+against no extra: they hold back sources and arriving batches and leave every extra's room to the
+work that drains them.
+
+While a quiesce holds a unit, the unit's accepted work may go on into the Quiesce Extra once its own
+extra is full, so a pause completes on a node whose Data is stalled. Every unit's quiesce counters
+carry a quiesce scope (`QuiesceScope`), engaged by an entity gate operation for its domain from its
+engagement until its hold ends, by a domain's stop drain until its teardown ends, by a node's local
+drain, and by each force flush a unit owes. A processor branch, an ingestor route, an emitter, a
+reingestor and a generator run their work through `Executor::within_quiesce_scope` with their unit's
+scope, and so do their deliveries to another node: a producer's delivery to its relay's owner
+encodes its body and stores its records through the producing unit's executor, and a relay owner's
+delivery to the relay's consumers on other nodes through the relay unit's. An engagement serves
+the waiting requests it lets through. An executor binds only a scope of its own node, so the scope
+of an owner built without an executor lets nothing through.
+
+A copy the WASM host makes of a guest buffer counts in the total. The input it hands the guest is a
+Completion reservation, taken before the guest call and given back when the call returns. What the
+host reads out of a guest after the call, an emitted envelope, a saved state, a state description
+or an error reason, and the spill of a message larger than the guest's buffer count as held memory
+without waiting, for as long as the copy lives: the guest has already produced them, so a wait
+there would hold its call.
+
+A request that fits within Data while nothing waits takes its bytes with one compare-and-swap on the
+total. Everything else goes through one owner that keeps the extras' use and the waiting requests
+under a lock, and a release takes that lock only while something waits or to give back room it took
+past Data. A waiting request counts itself and then reads the total by read-modify-write before it
+checks for room the last time, and a release takes its bytes off the total by read-modify-write and
+then reads the count, so either the release serves the request or the request sees the release; an
+engagement reads the count by read-modify-write after it marks its scope. The Loom models
+`execution.data.release-meets-waiter` and `execution.data.engagement-meets-waiter` hold those two
+claims, and the Shuttle checks of `data::shuttle_checks` explore a release, a hold's end and an
+engagement racing a waiting request, and a withdrawal racing its grant.
 
 ## Executor Memory Admission
 

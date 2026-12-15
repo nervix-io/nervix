@@ -241,7 +241,10 @@ fn shuttle_a_partition_handoff_fences_its_delivery_and_materialized_reads_while_
                             first,
                             &before,
                             &ConfiguredFaultInjection::default(),
-                            &owner_stop,
+                            &OwnerHandOn {
+                                stop: owner_stop.clone(),
+                                executor: nervix_execution::Executor::default(),
+                            },
                         )
                         .await
                 });
@@ -288,7 +291,10 @@ fn shuttle_a_partition_handoff_fences_its_delivery_and_materialized_reads_while_
                         second,
                         &after,
                         &ConfiguredFaultInjection::default(),
-                        &watch::channel(false).1,
+                        &OwnerHandOn {
+                            stop: watch::channel(false).1,
+                            executor: nervix_execution::Executor::default(),
+                        },
                     )
                     .await
                     .assured("the sibling is never fenced by the moving partition");
@@ -415,7 +421,10 @@ fn shuttle_emitter_instances_receive_only_their_partitions_while_a_sibling_moves
                                 unit,
                                 &batch,
                                 &ConfiguredFaultInjection::default(),
-                                &owner_stop,
+                                &OwnerHandOn {
+                                    stop: owner_stop.clone(),
+                                    executor: nervix_execution::Executor::default(),
+                                },
                             )
                             .await;
                         results.push((unit, result.is_ok()));
@@ -546,7 +555,10 @@ fn shuttle_owner_fanout_waits_for_an_attached_consumer_move_and_is_acknowledged(
                             Unit::SINGLE,
                             &batch,
                             &ConfiguredFaultInjection::default(),
-                            &owner_stop,
+                            &OwnerHandOn {
+                                stop: owner_stop.clone(),
+                                executor: nervix_execution::Executor::default(),
+                            },
                         )
                         .await
                 });
@@ -606,7 +618,10 @@ fn shuttle_owner_fanout_waits_for_an_attached_consumer_move_and_is_acknowledged(
                         Unit::SINGLE,
                         &retry,
                         &ConfiguredFaultInjection::default(),
-                        &watch::channel(false).1,
+                        &OwnerHandOn {
+                            stop: watch::channel(false).1,
+                            executor: nervix_execution::Executor::default(),
+                        },
                     )
                     .await
                     .assured("a released gate admits a retry to its live sibling");
@@ -836,7 +851,10 @@ fn shuttle_a_batch_held_through_a_failed_swap_reaches_the_restored_consumer_once
                                     unit,
                                     &batch,
                                     &ConfiguredFaultInjection::default(),
-                                    &owner_stop,
+                                    &OwnerHandOn {
+                                        stop: owner_stop.clone(),
+                                        executor: nervix_execution::Executor::default(),
+                                    },
                                 )
                                 .await
                         });
@@ -951,7 +969,10 @@ fn shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_the_owner_buff
                                 Unit::SINGLE,
                                 &batch,
                                 &ConfiguredFaultInjection::default(),
-                                &owner_stop,
+                                &OwnerHandOn {
+                                    stop: owner_stop.clone(),
+                                    executor: nervix_execution::Executor::default(),
+                                },
                             )
                             .await
                             .assured("the relay keeps its one attached consumer");

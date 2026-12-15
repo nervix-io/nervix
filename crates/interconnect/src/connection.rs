@@ -40,7 +40,9 @@ use http::{Method, Request, StatusCode, Version};
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_dns::{LookupShare, OperationBudget};
-use nervix_execution::{BudgetedBuffer, ChargedBytes, Executor, MemoryClass, Reservation};
+use nervix_execution::{
+    BudgetedBuffer, ChargedBytes, DataKind, Executor, MemoryClass, Reservation,
+};
 use nervix_models::{
     ClusterNodeName, CoordinationIdentity, NodeEndpoint, RemoteAckOutcome, RemoteAckRegistration,
 };
@@ -130,6 +132,13 @@ use relay_owner::{
     PeerRuns, RelayControl, RelayGrantPosition, RelayOwnersPublication, RelayPeerOwner,
 };
 pub(crate) use relay_watermarks::RelayChannelWatermarks;
+
+/// What the node's total holds for each relay channel watermark it retains: the watermarks
+/// `nervix_interconnect_relay_channel_watermarks` counts stay in the total until their retention
+/// passes or their peer ends.
+pub fn relay_channel_watermark_bytes() -> u64 {
+    RelayChannelWatermarks::watermark_charge()
+}
 pub use stream::IncomingByteStream;
 pub(crate) use stream::OutboundByteStreamRequest;
 use stream_slots::{StreamSlotQuotas, configure_client_builder, configure_server_builder};
@@ -723,9 +732,9 @@ struct RelayAdmissionProtocol {
     phase: RelayBodyPhase,
     rejection: Option<RelayAdmissionRejection>,
     capacity: Option<RelayAdmissionCapacity>,
-    /// The relay memory charge of the channel watermark this attempt's outcome records, reserved
-    /// with its grant. Recording the outcome hands it to the channel's watermarks, and ending the
-    /// attempt any other way returns it.
+    /// The charge in the node's total of the channel watermark this attempt's outcome records,
+    /// reserved with its grant. Recording the outcome hands it to the channel's watermarks, and
+    /// ending the attempt any other way returns it.
     note: Option<Reservation>,
     last_progress: Instant,
 }
@@ -1855,7 +1864,7 @@ impl TransportState {
             };
             let body = wire::encode_rkyv(
                 &self.executor,
-                MemoryClass::Management,
+                MemoryClass::Management.into(),
                 self.executor.limits().management_event_bytes.as_u64(),
                 hello,
             )
@@ -2147,7 +2156,7 @@ impl TransportState {
                     // encoding back.
                     let bytes = wire::encode_rkyv(
                         &self.executor,
-                        class.memory_class(),
+                        class.charge(),
                         class.control_body_limit(&self.executor),
                         ack,
                     )
@@ -2175,7 +2184,7 @@ impl TransportState {
                     }
                     let bytes = wire::encode_rkyv(
                         &self.executor,
-                        class.memory_class(),
+                        class.charge(),
                         class.control_body_limit(&self.executor),
                         control,
                     )
@@ -2405,7 +2414,7 @@ impl TransportState {
             )?;
             let hello = read_body_to_decode(
                 &self.executor,
-                MemoryClass::Management,
+                MemoryClass::Management.into(),
                 declared,
                 request.into_body(),
             )
@@ -2443,7 +2452,7 @@ impl TransportState {
             // the wait: at its setup deadline it closes the connection, which ends this binding.
             let accepted = wire::encode_answer(
                 &self.executor,
-                MemoryClass::Management,
+                MemoryClass::Management.into(),
                 self.executor.limits().management_event_bytes.as_u64(),
                 accepted,
                 exchange_reset(&mut respond),
@@ -2665,7 +2674,7 @@ impl TransportState {
             // holds it back rather than losing that outcome, until the peer gives up on it.
             let reading = read_body_to_decode(
                 &self.executor,
-                MemoryClass::Management,
+                MemoryClass::Management.into(),
                 declared,
                 request.into_body(),
             );

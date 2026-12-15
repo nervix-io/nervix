@@ -217,6 +217,7 @@ impl Runtime {
                 domains: DashMap::default(),
                 domain_status_changed,
                 local_intake: watch::channel(LocalIntake::Open).0,
+                local_drain_quiesce: nervix_primitives::sync::blocking::OnceLock::new(),
                 node_save: watch::channel(NodeSave::Serving).0,
                 in_flight_by_domain: DashMap::default(),
                 in_flight_by_ingestor: DashMap::default(),
@@ -246,9 +247,7 @@ impl Runtime {
                 resource_store: ArcSwapOption::empty(),
                 remote_dispatcher: ArcSwapOption::empty(),
                 remote_dispatch: Arc::new(RemoteDispatchRegistry::new(
-                    executor.clone(),
                     settings.data_plane.delivery_capacity().arch_into(),
-                    settings.data_plane.relay_memory_recheck,
                 )),
                 stop_step: watch::channel(RuntimeStopStep::NotStopping).0,
                 remote_ack_watcher_shutdown: CancellationToken::new(),

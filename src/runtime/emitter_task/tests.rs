@@ -62,6 +62,7 @@ fn batch_context<'a>(
         error_routing: &context.routing,
         metrics_dirty: &context.metrics_dirty,
         runtime: &context.runtime,
+        executor: &context.executor,
         routing,
         domain_clock: &context.clock,
         domain: &context.domain,

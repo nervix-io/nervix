@@ -770,9 +770,9 @@ The primary payload limits are:
 | Management event | 68 KiB | fixed: the largest gossip exchange, a 65,510-byte Chitchat message with its typed request fields and envelope, with room to spare; every member must bring the same bound to join |
 | Command | 1 MiB | fixed |
 | Replication batch | 2 MiB | fixed |
-| Encoded relay batch | 32 MiB | `--execution-relay-encoded-bytes`, one sixth of the relay pool at most 32 MiB; a receiver announces `--interconnect-relay-batch-bytes`, which defaults to it |
-| Decoded relay batch | 32 MiB | `--execution-relay-decoded-bytes`, one sixth of the relay pool at most 32 MiB; a receiver announces `--interconnect-relay-decoded-bytes`, which defaults to it |
-| Relay decode scratch space | 16 MiB | `--execution-relay-scratch-bytes`, one twelfth of the relay pool at most 16 MiB |
+| Encoded relay batch | 32 MiB | `--execution-relay-encoded-bytes`, 1/96 of the node's memory at most 32 MiB; a receiver announces `--interconnect-relay-batch-bytes`, which defaults to it |
+| Decoded relay batch | 32 MiB | `--execution-relay-decoded-bytes`, 1/96 of the node's memory at most 32 MiB; a receiver announces `--interconnect-relay-decoded-bytes`, which defaults to it |
+| Relay decode scratch space | 16 MiB | `--execution-relay-scratch-bytes`, 1/192 of the node's memory at most 16 MiB |
 | Bulk transfer chunk | 64 KiB | `--execution-bulk-chunk-bytes`, one 512th of the bulk pool at most 64 KiB; a receiver announces `--interconnect-bulk-chunk-bytes`, which defaults to it |
 | Snapshot section | 8 MiB | fixed |
 
@@ -928,7 +928,7 @@ reader takes to Bulk. A stream waiting for a window therefore never holds the ro
 next chunk needs, and an open stream needs nothing more from the window class to finish. A full
 window class delays new bulk streams and never stalls one already running. Sixteen default windows
 fit, as many as the resource and snapshot transfers a node admits outbound at once. The
-relay budget holds two worst-case operations, each consisting of a 32 MiB encoded body, a 32 MiB
+Data holds two worst-case operations, each consisting of a 32 MiB encoded body, a 32 MiB
 decoded batch, and 16 MiB of decode scratch space. The commands and replication budget holds the
 four decoded replication batches a follower keeps resident beside one batch being encoded, so a
 follower whose receive window is full can still produce the answer that releases it. Startup
@@ -1013,20 +1013,21 @@ The reasons, protocol by protocol:
   the reason its connection did not bind.
 - **Relay admission status and cancellation.** The status is the receiver's verdict on the attempt,
   and a cancellation it answers is already applied. A cancellation that must fence a position waits
-  for its watermark's charge while the query holds nothing of the relay class, since the fence is
+  for its watermark's charge, as transfer work, while the query holds nothing of the node's total,
+  since the fence is
   what makes the cancellation hold. A terminal status whose answer never left stays answerable, so the query the sender
   repeats finds the same status.
-- **Relay grant.** A grant the receiver has no relay memory for waits for that memory. Its request is
+- **Relay grant.** A grant the receiver has no room in Data for waits for that room. Its request is
   read and decoded under one charge, and once it is known the whole charge of the operation it
   grants, the batch's body, its decoded columns, decode scratch, the metadata the grant keeps and
-  the watermark the delivery's outcome records, is waited for while the grant holds nothing of the
-  class. The sender declares how long the
+  the watermark the delivery's outcome records, is waited for, as an arriving batch, while the grant
+  holds nothing of the node's total. The sender declares how long the
   receiver may hold the grant (`x-nervix-grant-wait-nanos`): half the delivery's dispatch timeout,
   the same half it waits between asks, and at most half of what its exchange has left. A grant
   still without room, or without a data-path permit to decode it, when that wait ends is answered with the
   capacity refusal `RelayGrantRefusal::Memory`, which the delivery is held back on and asks again
   with, so the exchange never outlasts the stall bound its sender gives it. An operation larger
-  than the whole relay budget, or a budget closed because the node stops, is refused with it too. A grant the receiver issued already holds its relay memory, so losing
+  than Data, or a total closed because the node stops, is refused with it too. A grant the receiver issued already holds its room in Data, so losing
   its answer would leave the grant held until the sender reconciles the indeterminate attempt.
 - **Ack resolution.** An ack carries the outcome of a delivery its sender already resolved, which
   nothing presents again.
@@ -1392,9 +1393,9 @@ that the delivery was unused. These cursors, attempts and acknowledgement prefix
 
 A delivery proceeds as follows:
 
-1. A delivery that carries record acknowledgements first stores them on the sender, charged to its
-   relay memory. It does so inside the delivery's channel and before the Arrow body is encoded, and
-   waits for room while the sender's relay budget has none, as
+1. A delivery that carries record acknowledgements first stores them on the sender, reserved in its
+   total as transfer work. It does so inside the delivery's channel and before the Arrow body is
+   encoded, and waits for room while the sender's total has none, as
    [Held Deliveries](#held-deliveries) describes.
 2. The sender leases a relay-body stream before requesting receiver capacity. This prevents a
    saturated body pool from holding a remote reservation that it cannot use.
@@ -1437,7 +1438,7 @@ A delivery proceeds as follows:
    and takes the channel's next position all the same, as
    [Ordering, Retry, And Reconciliation](#ordering-retry-and-reconciliation) describes. A batch that
    carries record acknowledgements is admitted only once the receiver has charged its
-   acknowledgement watches; while the relay budget has no room for them, the receiver holds the
+   acknowledgement watches; while its total has no room for them, the receiver holds the
    batch back unadmitted, as
    [Bounded Correlation And Peer Owners](#bounded-correlation-and-peer-owners) describes.
 9. If the send includes record acknowledgements, later acknowledgement events report downstream
@@ -1612,7 +1613,7 @@ acknowledgement sweep scans the same claimed positions and no others: a share wh
 races a sweep is seen by that sweep or by the first one after its registration, and a node that has
 forwarded nothing sweeps nothing.
 
-Record storage and receiver ACK watches are charged to the relay memory budget. One task per
+Record storage and receiver ACK watches are reserved in the node's total as transfer work. One task per
 admitted batch multiplexes its row watches, with a fixed charge of 1 KiB per row plus 4 KiB for the
 task; a wide frame therefore does not allocate one task per acknowledgement. Pending rows report
 progress every 100 milliseconds. The same committed interval keeps local emitter and
@@ -1626,7 +1627,7 @@ acknowledgements to that next delivery. Completion of the last record returns th
 and its charge.
 
 The receiver charges a batch's watches before it decodes the batch and before runtime admission.
-While the relay budget has no room for them, typically because the watches of earlier batches are
+While the total has no room for them, typically because the watches of earlier batches are
 still reporting their rows, the receiver holds the batch back instead of refusing it. The batch
 stays unadmitted, so the transport keeps reporting it alive and its sender keeps waiting, within the
 five-minute total admission bound; the sender's channel carries nothing else meanwhile, which
@@ -1660,11 +1661,11 @@ With incoming queue capacity `Q`, each peer holds at most `Q` grants, attempts, 
 admission records, and at most `2Q` outbound attempts and admission correlations. These bound the
 work in flight. The channel watermarks that keep a channel's position and last outcome after its
 work resolved are part of what that channel's deliveries need, so no count bounds them and nothing
-forgets one to make room. Each is charged to the receiver's relay memory class for as long as it is
+forgets one to make room. Each is reserved in the receiver's total for as long as it is
 retained: about 180 bytes for its entries in the peer's channel table and expiry order, plus the
 text of a rejection reason it keeps. The grant of a delivery takes that charge as part of the one
-charge it waits for while it holds nothing of the class, so a relay memory class without room holds
-the grant back, as [Traffic And Resource Isolation](#traffic-and-resource-isolation) describes. A
+charge it waits for while it holds nothing of the node's total, so a Data without room holds the
+grant back, as [Traffic And Resource Isolation](#traffic-and-resource-isolation) describes. A
 grant still without room when the wait its sender declared ends is answered with a capacity
 refusal, and the sender holds the delivery back and asks again, as
 [Held Deliveries](#held-deliveries) describes. The outcome the delivery records takes that charge
@@ -1674,7 +1675,7 @@ waits for room for as long as its sender keeps the query open, and only a closed
 unrecorded, answered `Unknown`, so its sender asks again. A rejection reason's text is the one
 charge that does not wait: when the class has no room for it, the watermark keeps the rejection
 without it: the outcome is what reconciling the channel needs, and its reason only explains it.
-[Capacity Planning](./capacity-planning.md) describes sizing the relay memory class for the channels
+[Capacity Planning](./capacity-planning.md) describes sizing Data for the channels
 a graph keeps between two nodes.
 
 A watermark is forgotten only once its retention has passed since it was last recorded or consulted,
@@ -1695,8 +1696,8 @@ the same way only when its delivery captured no longer a budget: such a delivery
 margin of its own budget, before the forgotten channel's retention passed, and its sender handles
 the refusal as any retired delivery and reopens the channel under a fresh incarnation. One whose
 delivery captured a longer budget, as a delivery that started before an `ALTER CLUSTER SET` lowered
-it did, can still be held back by backpressure and is admitted. Each floor is charged to the relay
-memory class, 32 bytes, and stays only while no floor of a longer retention lies at or above it,
+it did, can still be held back by backpressure and is admitted. Each floor is reserved in the
+node's total, 32 bytes, and stays only while no floor of a longer retention lies at or above it,
 so an owner keeps one floor in steady operation and one more for each budget whose channels it
 forgot below a newer channel of a shorter one. The floors and every retained watermark end with the
 peer's bound process epoch.
@@ -1761,8 +1762,8 @@ and ACK operations use retained owners rather than a node-wide shared-map guard.
 
 ### Held Deliveries
 
-A delivery is held back rather than failed while relay memory on either end has no room for it at
-the moment, because that lack of room ends as the node's other relay work resolves.
+A delivery is held back rather than failed while the total on either end has no room for it at the
+moment, because that lack of room ends as the node's other work resolves.
 
 A receive-bound refusal creates no receiver attempt. The sender can slice the body again at the
 same unused channel position. If one row cannot fit, the current delivery's unadmitted suffix
@@ -1770,16 +1771,16 @@ fails; an admitted prefix retains its acknowledgement owners. A later fitting de
 the unused position. Producer submissions are not route-buffer boundaries: rows from separate
 submissions can be collected into the same branch delivery under `FLUSH EACH`.
 
-A receiver refuses a grant for capacity when its relay budget cannot reserve the body, the largest
+A receiver refuses a grant for capacity when Data cannot reserve the body, the largest
 decoded batch and decode scratch, when its application queue has no item left, when the capacity it
 keeps for terminal admission outcomes is taken, or when the delivery's channel still has an
 unadmitted batch. A node whose application no longer takes what its transport receives, as a
 stopping node's does not once its relay intake ended, refuses every new grant the same way: it could
 only take the body and refuse it. Its peers hold their batches back meanwhile, and the run that
 replaces the stopping one takes them when the node returns before membership removes it. The grant
-request is itself charged to the relay budget while the receiver reads and decodes it, and it takes
-only room the budget has free: a request the budget has no room left to read or decode is drained
-unkept and refused for memory like any other, so a full budget is answered at once instead of
+request is itself reserved in Data, as an arriving batch, while the receiver reads and decodes it,
+and it takes only room Data has free: a request Data has no room left to read or decode is drained
+unkept and refused for memory like any other, so a full Data is answered at once instead of
 holding the request, and its admission stream, until room returns. Every other refusal is permanent
 for the grant that asked: its sender epoch, body length or admission registration is wrong, its
 content conflicts with what its delivery identity was first granted with, its channel was never
@@ -1810,9 +1811,10 @@ before it announces it, and the owner marks the announcements it saw before it r
 no withdrawal is missed; the production-owner Shuttle check
 `shuttle_a_withdrawal_racing_a_relay_owners_wait_is_never_missed` races a withdrawal with that wait.
 
-Storing a delivery's record acknowledgements waits for room in the sender's own relay budget the
-way a receiver's watch charge does: it reads the budget every 10 milliseconds, registers for no
-release notification, and never queues in the budget. It waits inside the delivery's channel, so
+Storing a delivery's record acknowledgements waits for room in the sender's own total the way a
+receiver's watch charge does: it waits in line as transfer work, holding nothing, and takes its
+charge once the total has room for it, from Data or the Transfer Extra. It waits inside the
+delivery's channel, so
 the deliveries of one channel keep their order, and before the body is encoded, so a delivery
 waiting for record storage holds no encoded body. Ending the delivery's channel, by evicting its
 branch or retiring its route, ends the wait without storing anything and hands the shares it was
@@ -1820,8 +1822,8 @@ given back to the delivery, which resolves them negatively. While a route change
 retires the route of a live branch whose producer still runs, the delivery instead releases those
 shares and its rows go on to the unit's owner on the new route with their acknowledgements
 undecided, as [Cancellation And Branch Changes](#cancellation-and-branch-changes) describes. Only a
-charge larger than the whole budget, or one still without room when the delivery's bound passes, is
-refused, as `CorrelationMemory` with the budget's typed `AdmissionError` beneath it.
+charge larger than transfer work may ever hold, or one still without room when the delivery's bound
+passes, is refused, as `CorrelationMemory` with the typed `AdmissionError` beneath it.
 
 One five-minute bound, the committed `REMOTE_RELAY_TOTAL_TIMEOUT`, covers the whole delivery:
 storing its records, holding its grant, and waiting for its admission. It is the operator's ceiling
@@ -1832,12 +1834,12 @@ describes what a held delivery means for the ingestor that produced it.
 
 A receiver keeps a granted delivery's reservation until the runtime has taken the batch in, and a
 relay owner's runtime takes a batch in only once its buffer has room. Two relay owners that fan out
-to each other's consumers could therefore pin each other's relay memory: each owner's buffer waits
-on a fan-out delivery the other node holds back, while the deliveries filling the other node's
-relay memory wait on that node's own full buffer. A received batch therefore returns the decode
+to each other's consumers could therefore pin each other's Data: each owner's buffer waits on a
+fan-out delivery the other node holds back, while the deliveries filling the other node's Data wait
+on that node's own full buffer. A received batch therefore returns the decode
 room of its grant as soon as it is decoded, keeping only its body and its decoded columns charged.
 Such a cycle then needs the decoded data of the deliveries waiting on full buffers, together with
-the encoded bodies of held senders, to fill the relay budgets of both nodes. The five-minute
+the encoded bodies of held senders, to fill Data on both nodes. The five-minute
 admission bound ends it, failing the held deliveries.
 
 A batch routed to another node's consumers counts as held relay work there before the receiver
@@ -1936,13 +1938,12 @@ channel for a key. A sibling producer can finish a delivery in flight and keep s
 that channel. The producer-side channel is retired when its last producer ends. Channels used by
 the relay itself follow the relay owner's branch lifetime, which also covers work the owner has
 already admitted. When a retired channel's key appears again, it opens a fresh incarnation at
-sequence zero. An ended channel's watermark stays on its receiver, charged to its relay memory, for
+sequence zero. An ended channel's watermark stays on its receiver, reserved in its total, for
 the retention that [Ordering, Retry, And Reconciliation](#ordering-retry-and-reconciliation)
 describes. A burst of returning branches costs no channel its position: a thousand branches that
 expire after a pause and then return open a thousand new channels, and their grants each reserve a
-watermark's charge. While the relay memory class has no room for them, their senders hold the
-deliveries back until the watermarks of the channels that ended expire or other relay work returns
-room.
+watermark's charge. While Data has no room for them, their senders hold the deliveries back until
+the watermarks of the channels that ended expire or other work returns room.
 
 A committed forced ownership change also retires changing relay routes' preceding channel
 generation before the local graph installer waits for dispatch quiescence. The sender interrupts
@@ -2845,8 +2846,8 @@ not come from submitted Arrow fields or the link's peer name.
 
 Frames of one producer keep their order in both directions, so its open precedes its batches and
 its outcomes, admission changes, and end follow the answer to its open. A batch travels at most once
-over the link, and the frames are validated and charged to the relay memory class like every other
-relay-pool operation.
+over the link, and the frames are validated and reserved in the node's total as transfer work like
+every other relay-pool operation.
 
 Every frame stays within what both nodes carry. The serving node encodes it within its own relay
 encoded limit (`--execution-relay-encoded-bytes`), and the owning node accepts it within its
@@ -2879,7 +2880,7 @@ Two registered properties hold the link's frames to the stream's codec.
 every answer of the owning node, and requires each to reach the other end with every field it was
 sent with. `client-producer-link-frames-malformed` damages those encodings, reads a frame as
 another direction's type and reads arbitrary bytes, and requires the codec's typed decode failure
-or a frame the codec keeps whole. Neither leaves relay memory charged.
+or a frame the codec keeps whole. Neither leaves anything reserved in the node's total.
 
 The owning node queues a forwarded batch like any other, but admits it only once the serving node
 has cleared it. When the batch's turn in the ingestor's window comes, the owning node takes a slot
@@ -2951,10 +2952,11 @@ stalled streams fill at the default stream and connection windows, holding up ev
 that connection.
 
 The owner sends each attempt's identity, fresh ACK reference, source relay, opaque branch
-fingerprint, member count, execution snapshot and total byte count before its Arrow IPC bytes, which
-it splits into ordered chunks charged by the relay pool. Every chunk frame stays within what both
-nodes carry, as a producer link's frames do. A chunk is at most 1 MiB, never more than the serving
-node announced, and never more than the owner's own relay encoded limit carries beside a
+fingerprint, member count, execution snapshot and total byte count before its Arrow IPC bytes,
+which it splits into ordered chunks that the relay pool carries as transfer work in each node's
+total. Every chunk frame stays within what
+both nodes carry, as a producer link's frames do. A chunk is at most 1 MiB, never more than the
+serving node announced, and never more than the owner's own relay encoded limit carries beside a
 `DeliveryChunk` frame's envelope, which the frame's archived layout fixes. The serving node
 announces 1 MiB, or less when its committed relay batch bound carries less beside that envelope.
 Both bounds carry at least one byte beside that envelope, since a node whose bounds cannot refuses

@@ -126,7 +126,7 @@ pub(super) enum RemoteDispatchError {
     CorrelationCapacity { capacity: usize },
     #[error("remote correlation identity space is exhausted")]
     CorrelationIdentityExhausted,
-    #[error("remote acknowledgement owner could not reserve relay memory")]
+    #[error("remote acknowledgement owner could not reserve memory in the node's total")]
     CorrelationMemory,
     #[error("relay branch delivery {sequence} to node '{target}' was evicted before admission")]
     BranchEvicted {
@@ -255,7 +255,7 @@ enum RemoteAckWatchAdmission {
     /// No row asks this node to report its acknowledgement, or this node has not joined a cluster
     /// to report one to.
     Unwatched,
-    /// The relay budget took the watches' charge, and `dispatcher` reports their outcomes.
+    /// The node's total took the watches' charge, and `dispatcher` reports their outcomes.
     Charged {
         dispatcher: StdArc<RemoteDispatcher>,
         charge: RemoteAckWatchCharge,
@@ -513,7 +513,9 @@ impl RemoteDispatcher {
         receiver: &ClusterNodeName,
         acks: AckSet,
     ) -> error_stack::Result<RemoteAckRegistration, RemoteDispatchError> {
-        let id = self.registry.register_ack(receiver.clone(), acks)?;
+        let id = self
+            .registry
+            .register_ack_on(&self.executor, receiver.clone(), acks)?;
         Ok(self.registration(id))
     }
 
@@ -526,10 +528,12 @@ impl RemoteDispatcher {
     }
 
     /// Stores the records of `acks` to be resolved by `receiver`, the node the returned
-    /// registrations are sent to, holding the delivery back while this node's relay budget has no
-    /// room for them, until `deadline` or until `cancelled` resolves.
+    /// registrations are sent to, reserved through `executor`, the sending unit's, as transfer work.
+    /// The delivery waits in line while this node's total has no room for them, until `deadline` or
+    /// until `cancelled` resolves.
     pub(super) async fn store_pending_acks(
         &self,
+        executor: &Executor,
         receiver: &ClusterNodeName,
         acks: Vec<AckSet>,
         deadline: Instant,
@@ -538,14 +542,21 @@ impl RemoteDispatcher {
     ) -> error_stack::Result<RemoteAckStorage, RemoteDispatchError> {
         if acks.iter().any(|acks| !acks.is_empty()) {
             self.fault_injection
-                .fill_relay_memory_before_record_storage_if_armed(
+                .fill_transfer_room_before_record_storage_if_armed(
                     self.local_node_id(),
                     &self.executor,
                 );
         }
         let storage = self
             .registry
-            .store_acks(receiver.clone(), acks, deadline, timing, cancelled)
+            .store_acks(
+                executor,
+                receiver.clone(),
+                acks,
+                deadline,
+                timing,
+                cancelled,
+            )
             .await?;
         let (ids, timing) = match storage {
             RecordStorage::Stored {
@@ -1204,7 +1215,7 @@ impl RemoteDispatcher {
                     admission: None,
                 },
                 &batch.batch,
-                RelayDeliveryChannel::new(&outbound_slot, None),
+                RelayDeliveryChannel::new(&outbound_slot, None, self.executor()),
                 deadline,
                 None,
             );
@@ -1510,7 +1521,7 @@ impl Runtime {
     ) {
         self.inner
             .fault_injection
-            .register_relay_memory_owner(interconnect.node_id(), &self.inner.executor);
+            .register_room_fill_executor(interconnect.node_id(), &self.inner.executor);
         // The transport is how this node learns that a receiver left or its run ended, which
         // gives up the acknowledgements that receiver admitted.
         let membership = interconnect.clone();
@@ -1732,7 +1743,7 @@ impl Runtime {
     /// The grant the body arrived under charged room to decode it. Once it is decoded, the body's
     /// charge keeps the body and the decoded columns, which the runtime holds until it has taken
     /// the batch in, and returns the decode room they did not need, so a delivery waiting for its
-    /// relay's buffer holds no more relay memory than its data.
+    /// relay's buffer holds no more memory in the node's total than its data.
     async fn decode_remote_rows(
         &self,
         schema: &CompiledSchema,
@@ -1985,6 +1996,7 @@ impl Runtime {
                     &remote.relay,
                     &services,
                     &batch,
+                    self.executor(),
                 ),
             )
             .await
@@ -2149,8 +2161,8 @@ impl Runtime {
         }
     }
 
-    /// Charge the relay budget for the acknowledgement watches of `watches` delivered rows,
-    /// holding the delivery back while the budget has no room for them.
+    /// Reserve in the node's total, as transfer work, the acknowledgement watches of `watches`
+    /// delivered rows, holding the delivery back while the total has no room for them.
     ///
     /// The delivery is not admitted while it is held, so its sender keeps waiting for the
     /// admission and the transport keeps reporting the delivery alive to it. The hold ends when
@@ -2169,18 +2181,12 @@ impl Runtime {
         };
         self.inner
             .fault_injection
-            .fill_relay_memory_before_acknowledgement_watches_if_armed(
+            .fill_transfer_room_before_acknowledgement_watches_if_armed(
                 dispatcher.local_node_id(),
                 &dispatcher.executor,
             );
-        match RemoteAckWatchCharge::hold(
-            &dispatcher.executor,
-            watches,
-            cancelled,
-            total_timeout,
-            self.inner.remote_dispatch.relay_memory_recheck(),
-        )
-        .await?
+        match RemoteAckWatchCharge::hold(&dispatcher.executor, watches, cancelled, total_timeout)
+            .await?
         {
             RemoteAckWatchHold::Charged(charge) => {
                 Ok(RemoteAckWatchAdmission::Charged { dispatcher, charge })

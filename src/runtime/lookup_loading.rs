@@ -4,7 +4,7 @@
 //! - **Owns.** Reading a lookup's resource file through its codec: value by value through the
 //!   shared payload decoding for a codec that reads payloads in pieces, and line by line, one
 //!   payload per line, for every other codec, a line longer than the read buffer counted in the
-//!   relay memory class while it is held; the lookup's record batch and key index; and naming where
+//!   node's total while it is held; the lookup's record batch and key index; and naming where
 //!   in the file each entry came from.
 //! - **Depends on.** The resource store's content paths, the shared payload decoding, the compiled
 //!   codec, the bounded executor and the byte-class kernels.
@@ -32,7 +32,7 @@ use std::{
 
 use bytes::Bytes;
 use error_stack::ResultExt as _;
-use nervix_execution::{AdmissionError, Executor, MemoryClass, Reservation};
+use nervix_execution::{AdmissionError, DataKind, Executor, Reservation};
 use nervix_jaq::JaqStreamingFormat;
 use nervix_simd_kernels::ByteClass;
 use tokio::{
@@ -106,9 +106,9 @@ pub(in crate::runtime) enum LookupRuntimeError {
     /// A line of a file read line by line is not UTF-8. The validation failure beneath names where.
     #[error("lookup '{lookup}' line {line} is not UTF-8 text")]
     LineNotText { lookup: LookupName, line: usize },
-    /// A line needs more memory than its whole memory class holds, which no wait could grant. The
-    /// admission refusal beneath names the class and both sizes.
-    #[error("lookup '{lookup}' line {line} is larger than its memory class can ever hold")]
+    /// A line needs more memory than the whole of Data, which no wait could grant. The admission
+    /// refusal beneath names Data and both sizes.
+    #[error("lookup '{lookup}' line {line} is larger than Data can ever hold")]
     LineExceedsMemory { lookup: LookupName, line: usize },
     #[error("failed to decode lookup '{lookup}' {place}")]
     Decode {
@@ -430,13 +430,13 @@ fn without_carriage_return(line: &[u8]) -> &[u8] {
     }
 }
 
-/// A line longer than the read buffer, read whole and counted in the relay class.
+/// A line longer than the read buffer, read whole and counted in the node's total.
 struct LongLine {
     /// The line, without its line end.
     bytes: Vec<u8>,
     /// The file's bytes the line takes, its line end included.
     consumed: u64,
-    /// The relay class's charge for the line's bytes.
+    /// The charge in the node's total for the line's bytes.
     charge: Reservation,
 }
 
@@ -708,9 +708,9 @@ impl LookupFileReading<'_> {
     }
 
     /// Reads line `number`, which starts `start` bytes into the file and is longer than the read
-    /// buffer, counting it in the relay class as it grows. A growth the class has no room for now
+    /// buffer, counting it in the node's total as it grows. A growth Data has no room for now
     /// gives the line and its charge back, waits for room for what the line has reached, and reads
-    /// it again; only a line larger than the whole class is refused.
+    /// it again; only a line larger than all of Data is refused.
     async fn read_long_line(&self, start: u64, number: usize) -> LookupRuntimeResult<LongLine> {
         match self.read_long_line_counted(start).await {
             Ok(long) => Ok(long),
@@ -737,7 +737,7 @@ impl LookupFileReading<'_> {
         'admission: loop {
             let mut charge = self
                 .executor
-                .reserve(MemoryClass::Relay, needed)
+                .reserve(DataKind::Source, needed)
                 .await
                 .map_err(LongLineFailure::Admission)?
                 .held_as(&held);

@@ -12088,6 +12088,36 @@ fn given_node_starts_with_setting(
     }
 }
 
+/// Has the platform of `node_id` report no memory from its next start, as a platform that exposes
+/// neither a control-group limit nor its physical memory does.
+#[given(expr = "node {string} reports no memory")]
+fn given_node_reports_no_memory(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    match world.cluster.as_mut() {
+        Some(cluster) => cluster.report_no_memory(&node_id),
+        None => {
+            world
+                .cluster_config
+                .nodes_reporting_no_memory
+                .insert(node_id);
+        }
+    }
+}
+
+/// Names one setting every node the scenario starts begins with, as the step for one node names it;
+/// a setting named for one node applies over it.
+#[given(regex = r"^every node starts with (\S+) = (\S+)$")]
+fn given_every_node_starts_with_setting(world: &mut ScenarioWorld, name: String, value: String) {
+    assert!(
+        world.cluster.is_none(),
+        "a scenario names every node's settings before it starts the cluster"
+    );
+    world
+        .cluster_config
+        .every_node_setting_overrides
+        .push(SettingOverride { name, value });
+}
+
 /// Gives every node `timeout` for its moves. The cluster's domain drain timeout and entity gate
 /// deadline, which may not exceed a node's shutdown timeout, are seeded no longer than it, through
 /// the same first-bootstrap path.
@@ -18739,27 +18769,28 @@ async fn then_remote_acknowledgement_send_failed(
     });
 }
 
-/// Arms a node to take all of its free relay memory just before it charges the acknowledgement
-/// watches of the next delivery another node sends it, so that delivery finds the relay budget
-/// full exactly when it needs room for its watches.
+/// Arms a node to take all of the room its relay work may use, Data and the Transfer Extra that
+/// transfer work goes on into once Data is full, just before it charges the acknowledgement watches
+/// of the next delivery another node sends it, so that delivery finds no room exactly when it needs
+/// room for its watches.
 #[when(
-    expr = "node {string} fills its relay memory before it charges its next acknowledgement \
-            watches"
+    expr = "node {string} fills the room for its transfers before it charges its next \
+            acknowledgement watches"
 )]
-async fn when_node_fills_relay_memory_before_acknowledgement_watches(
+async fn when_node_fills_transfer_room_before_acknowledgement_watches(
     world: &mut ScenarioWorld,
     node_id: String,
 ) {
     let node_id = expand_placeholders(world, &node_id);
     world
         .fault_injection
-        .fill_relay_memory_before_next_acknowledgement_watches_on(
+        .fill_transfer_room_before_next_acknowledgement_watches_on(
             crate::common::cluster::node_name(&node_id),
         );
 }
 
-#[then(expr = "within {string} node {string} has filled its relay memory")]
-async fn then_node_has_filled_relay_memory(
+#[then(expr = "within {string} node {string} has filled the room for its transfers")]
+async fn then_node_has_filled_transfer_room(
     world: &mut ScenarioWorld,
     duration: String,
     node_id: String,
@@ -18770,66 +18801,76 @@ async fn then_node_has_filled_relay_memory(
         + parse_duration_text(&duration).expect("step duration must be a valid duration");
     loop {
         nervix_primitives::task::consume_budget().await;
-        if world.fault_injection.relay_memory_fill_holds_on(&node) {
+        if world.fault_injection.room_fill_holds_on(&node) {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "node '{node_id}' did not fill its relay memory within {duration}"
+            "node '{node_id}' did not fill the room for its transfers within {duration}"
         );
         nervix_primitives::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
-#[when(expr = "node {string} releases its filled relay memory")]
-async fn when_node_releases_filled_relay_memory(world: &mut ScenarioWorld, node_id: String) {
+#[when(expr = "node {string} releases the room it filled")]
+async fn when_node_releases_filled_room(world: &mut ScenarioWorld, node_id: String) {
     let node_id = expand_placeholders(world, &node_id);
     world
         .fault_injection
-        .release_relay_memory_fill_on(&crate::common::cluster::node_name(&node_id));
+        .release_room_fill_on(&crate::common::cluster::node_name(&node_id));
 }
 
-/// Takes all of a node's free relay memory now, except the little the node needs to read and
-/// answer the relay grant requests it receives, so every grant another node asks it for finds no
-/// room for its delivery.
-#[when(expr = "node {string} fills its relay memory, leaving room for no relay grant")]
-async fn when_node_fills_relay_memory_leaving_room_for_no_grant(
+/// Takes all of a node's free room in Data now, except the little the node needs to read and answer
+/// the relay grant requests it receives, so every grant another node asks it for, which reserves
+/// within Data, finds no room for its delivery.
+#[when(expr = "node {string} fills its Data, leaving room for no relay grant")]
+async fn when_node_fills_data_leaving_room_for_no_grant(
     world: &mut ScenarioWorld,
     node_id: String,
 ) {
     let node_id = expand_placeholders(world, &node_id);
     world
         .fault_injection
-        .fill_relay_memory_leaving_room_for_no_grant_on(&crate::common::cluster::node_name(
-            &node_id,
-        ));
+        .fill_data_leaving_room_for_no_grant_on(&crate::common::cluster::node_name(&node_id));
 }
 
-/// Arms a node to take all of its free relay memory just before it stores the acknowledgement
-/// records of the next delivery it sends another node, so that delivery finds its own relay
-/// budget full exactly when it needs room for them.
+/// Takes all of a node's free room in Data now and holds it: every source and every batch arriving
+/// from another node then waits for room, while work the node has accepted goes on within its
+/// extras.
+#[when(expr = "node {string} fills its Data")]
+async fn when_node_fills_its_data(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .fill_data_on(&crate::common::cluster::node_name(&node_id));
+}
+
+/// Arms a node to take all of the room its relay work may use, Data and the Transfer Extra, just
+/// before it stores the acknowledgement records of the next delivery it sends another node, so that
+/// delivery finds no room on its own node exactly when it needs room for them.
 #[when(
-    expr = "node {string} fills its relay memory before it stores the records of its next delivery"
+    expr = "node {string} fills the room for its transfers before it stores the records of its \
+            next delivery"
 )]
-async fn when_node_fills_relay_memory_before_record_storage(
+async fn when_node_fills_transfer_room_before_record_storage(
     world: &mut ScenarioWorld,
     node_id: String,
 ) {
     let node_id = expand_placeholders(world, &node_id);
     world
         .fault_injection
-        .fill_relay_memory_before_next_record_storage_on(crate::common::cluster::node_name(
+        .fill_transfer_room_before_next_record_storage_on(crate::common::cluster::node_name(
             &node_id,
         ));
 }
 
-/// Keeps the relay memory a node's fill took for `duration` longer and then returns it.
+/// Keeps the room a node's fill took for `duration` longer and then returns it.
 ///
 /// The duration is the length of the shortage the scenario imposes, not a wait for anything to
 /// happen: a shortage that outlasts the sender's five-second dispatch bound is what tells a
 /// delivery held back apart from one its sender gave up on.
-#[when(expr = "node {string} keeps its relay memory filled for {string} before releasing it")]
-async fn when_node_keeps_relay_memory_filled_before_releasing(
+#[when(expr = "node {string} keeps the room it filled for {string} before releasing it")]
+async fn when_node_keeps_room_filled_before_releasing(
     world: &mut ScenarioWorld,
     node_id: String,
     duration: String,
@@ -18838,11 +18879,11 @@ async fn when_node_keeps_relay_memory_filled_before_releasing(
     let node = crate::common::cluster::node_name(&node_id);
     let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
     assert!(
-        world.fault_injection.relay_memory_fill_holds_on(&node),
-        "node '{node_id}' holds no filled relay memory to keep"
+        world.fault_injection.room_fill_holds_on(&node),
+        "node '{node_id}' holds no room it filled to keep"
     );
     nervix_primitives::time::sleep(duration).await;
-    world.fault_injection.release_relay_memory_fill_on(&node);
+    world.fault_injection.release_room_fill_on(&node);
 }
 
 #[given(expr = "relay owner fan-out for domain {string} is paused before dispatch")]
@@ -20061,6 +20102,37 @@ async fn when_emitter_leaves_fault_mode(world: &mut ScenarioWorld, emitter: Stri
         world.background_plexus_unblocked_at = Some(Instant::now());
     }
     world.cluster().clear_emitter_fault_on_all_nodes(&emitter);
+}
+
+/// Holds an emitter once, just before it reserves room for its next encoding behind the data
+/// path, so the scenario can change its node's memory while that batch is the next work there.
+#[given(expr = "emitter {string} pauses before its next encoding")]
+async fn given_emitter_pauses_before_its_next_encoding(world: &mut ScenarioWorld, emitter: String) {
+    let emitter = expand_placeholders(world, &emitter);
+    world.fault_injection.pause_emitter_encoding(&emitter);
+}
+
+#[then(expr = "emitter {string} reaches its encoding pause")]
+async fn then_emitter_reaches_its_encoding_pause(world: &mut ScenarioWorld, emitter: String) {
+    let emitter = expand_placeholders(world, &emitter);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world
+            .fault_injection
+            .wait_for_emitter_encoding_pause(&emitter),
+    )
+    .await
+    .unwrap_or_else(|error| {
+        panic!("emitter '{emitter}' did not reach its encoding pause: {error}")
+    });
+}
+
+#[when(expr = "emitter {string} leaves its encoding pause")]
+async fn when_emitter_leaves_its_encoding_pause(world: &mut ScenarioWorld, emitter: String) {
+    let emitter = expand_placeholders(world, &emitter);
+    world
+        .fault_injection
+        .release_emitter_encoding_pause(&emitter);
 }
 
 #[when(expr = "emitter client for emitter {string} enters unavailable fault mode")]

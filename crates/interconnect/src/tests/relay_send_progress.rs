@@ -32,8 +32,8 @@ fn progress_payload(sender: &ClusterNodeName, sequence: u64) -> RelayPayload {
         unit: nervix_models::Unit::SINGLE,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![7; 8])
-            .expect("an eight-byte body fits the relay budget"),
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![7; 8])
+            .expect("an eight-byte body fits the node's total"),
         metadata: Vec::new(),
         acks: Vec::new(),
         admission: Some(registration(sequence, sender)),

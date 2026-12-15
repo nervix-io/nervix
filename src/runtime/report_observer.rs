@@ -82,7 +82,7 @@ impl ReportLogObserver {
 
 mod tests {
     use meticulous::ResultExt as _;
-    use nervix_execution::{CpuSemaphore, Executor, MemoryClass};
+    use nervix_execution::{CpuSemaphore, DataKind, Executor};
 
     use super::ReportLogObserver;
 
@@ -96,7 +96,7 @@ mod tests {
         let mut logs = ReportLogObserver::new();
         let executor = Executor::default();
         let charge = executor
-            .try_reserve(MemoryClass::Relay, 1)
+            .try_reserve(DataKind::Completion, 1)
             .assured("a fresh executor admits a one-byte charge");
         // A blocking thread behind the data-path semaphore, which observes nothing, reaches the
         // callsite first, while this observer is the only dispatcher that wants it.

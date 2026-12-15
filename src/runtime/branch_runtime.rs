@@ -111,6 +111,9 @@ pub(super) enum BranchEntrypointError {
 pub(super) struct BranchRuntime {
     pub(super) key: Option<BranchKey>,
     pub(super) runtime: Runtime,
+    /// The executor the branch's work runs through: the node's, within its unit's quiesce scope,
+    /// so the work a quiesce of the unit waits for may go on into the Quiesce Extra.
+    pub(super) executor: Executor,
     pub(super) domain: DomainName,
     pub(super) routing: Option<DomainRoutingCache>,
     pub(super) routing_snapshot: Option<StdArc<DomainRoutingSnapshot>>,
@@ -261,6 +264,9 @@ pub(super) struct PendingIngestorRouteBatch {
 
 pub(super) struct IngestorRouteTask {
     pub(super) runtime_handle: Runtime,
+    /// The executor the route's work runs through: the node's, within the ingestor unit's quiesce
+    /// scope, so the work a quiesce of the unit waits for may go on into the Quiesce Extra.
+    pub(super) executor: Executor,
     pub(super) domain: DomainName,
     pub(super) ingestor: IngestorName,
     pub(super) template: IngestorRouteTemplate,

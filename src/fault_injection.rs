@@ -104,9 +104,9 @@ mod payload_decoding_hold;
 mod processor_branch_restore;
 mod processor_flush;
 mod processor_forward;
-mod relay_memory;
 mod relay_partition_fanout;
 mod relay_slicing;
+mod room_fill;
 pub use relay_slicing::RelayCapabilityRefusal;
 mod relocation_commit;
 mod request_progress;
@@ -174,7 +174,6 @@ pub use ownership_handoff_release::OwnershipHandoffReleaseEvent;
 use pause::TestPause;
 use payload_decoding_hold::PayloadDecodingHold;
 use processor_forward::{ProcessorForwardFaultKey, ProcessorForwardFaultState};
-use relay_memory::RelayMemoryFill;
 use relocation_commit::RelocationCommitRefusal;
 use resource_publication::ResourcePublicationRefusal;
 use resource_upload_reply::ResourceUploadReplyLoss;
@@ -183,6 +182,7 @@ use restarted_voter::{RelayedVoterGossip, RestartedVoterJudgement};
 use restore_publication::RestorePublicationFailure;
 pub use restore_staging::RestoreStagingKind;
 use restore_staging::{RestoreStagingFailure, RestoreStagingTarget};
+use room_fill::RoomFill;
 use runtime_installation::RuntimeInstallationRefusals;
 use session_backpressure::ArmedSessionBackpressure;
 pub use standalone_transaction::StandaloneTransactionBoundary;
@@ -265,6 +265,9 @@ struct FaultInjectionState {
     /// One bounded command-reply script per scenario domain, absent from ordinary builds.
     command_reply_scripts: DashMap<DomainName, CommandReplyScript, RandomState>,
     emitter_faults: DashMap<String, EmitterFaultMode, RandomState>,
+    /// An emitter waits once, just before it reserves room for its next encoding behind the data
+    /// path, so a test can change its node's memory while that batch is the next work there.
+    emitter_encoding_pauses: DashMap<String, Arc<TestPause>, RandomState>,
     processor_forward_faults:
         DashMap<ProcessorForwardFaultKey, ProcessorForwardFaultState, RandomState>,
     fake_emitter_topics: DashMap<EmitterName, nervix_connector_fake::ProvisionedTopic, RandomState>,
@@ -453,12 +456,12 @@ struct FaultInjectionState {
     /// The next health round each node holds before it begins, until a scenario releases it.
     /// Runtime and harness waiters clone a hold so it remains alive after its map guard drops.
     health_round_holds: DashMap<ClusterNodeName, Arc<TestPause>, RandomState>,
-    /// Nodes whose relay memory a scenario fills, at once or just before their relay work reaches
+    /// Nodes whose room in the total a scenario fills, at once or just before their relay work reaches
     /// an armed point, and the memory each fill holds.
-    relay_memory_fills: DashMap<ClusterNodeName, RelayMemoryFill, RandomState>,
+    room_fills: DashMap<ClusterNodeName, RoomFill, RandomState>,
     /// The execution budgets each node's relay work charges, registered as the node joins its
-    /// cluster so a scenario can fill its relay memory at once.
-    relay_memory_owners: DashMap<ClusterNodeName, Executor, RandomState>,
+    /// cluster so a scenario can fill its room at once.
+    room_fill_executors: DashMap<ClusterNodeName, Executor, RandomState>,
     /// The owner pauses one buffered batch before it acquires a dispatch permit and loads routes.
     owner_relay_fanout_pauses: DashMap<String, Arc<TestPause>, RandomState>,
     /// The owner of one partition of one relay pauses its first buffered batch the same way, while
@@ -678,6 +681,7 @@ impl Default for FaultInjection {
                 orphaned_domain_pauses: orphaned_domain_pause::OrphanedDomainPauses::default(),
                 command_reply_scripts: DashMap::default(),
                 emitter_faults: DashMap::default(),
+                emitter_encoding_pauses: DashMap::default(),
                 processor_forward_faults: DashMap::default(),
                 fake_emitter_topics: DashMap::default(),
                 observed_emitter_opens: DashMap::default(),
@@ -752,8 +756,8 @@ impl Default for FaultInjection {
                 published_live_targets,
                 withheld_gossip_peers: DashMap::default(),
                 health_round_holds: DashMap::default(),
-                relay_memory_fills: DashMap::default(),
-                relay_memory_owners: DashMap::default(),
+                room_fills: DashMap::default(),
+                room_fill_executors: DashMap::default(),
                 owner_relay_fanout_pauses: DashMap::default(),
                 owner_relay_partition_fanout_pauses: DashMap::default(),
                 owner_relay_fanout_delays: DashMap::default(),

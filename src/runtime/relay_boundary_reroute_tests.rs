@@ -76,6 +76,7 @@ fn relay_producer(
         relay: named("orders"),
         services: services.clone(),
         delivery_lifetime: lifetime.clone(),
+        executor: runtime.executor().clone(),
     })
 }
 
@@ -196,7 +197,13 @@ async fn a_batch_forwarded_to_a_departed_owner_follows_the_route_that_replaces_i
         let services = services.clone();
         async move {
             runtime
-                .ingest_stream_boundary_message(&domain, &relay, &services, &batch)
+                .ingest_stream_boundary_message(
+                    &domain,
+                    &relay,
+                    &services,
+                    &batch,
+                    runtime.executor(),
+                )
                 .await
         }
     });
@@ -329,7 +336,13 @@ fn spawn_forward(
     let services = services.clone();
     nervix_primitives::task::spawn(async move {
         runtime
-            .ingest_stream_boundary_message(&domain("default"), &named("orders"), &services, &batch)
+            .ingest_stream_boundary_message(
+                &domain("default"),
+                &named("orders"),
+                &services,
+                &batch,
+                runtime.executor(),
+            )
             .await
     })
 }
@@ -612,7 +625,13 @@ async fn a_batch_held_before_its_grant_follows_the_route_that_replaces_its_depar
         let domain = domain.clone();
         async move {
             runtime
-                .ingest_stream_boundary_message(&domain, &relay, &services, &batch)
+                .ingest_stream_boundary_message(
+                    &domain,
+                    &relay,
+                    &services,
+                    &batch,
+                    runtime.executor(),
+                )
                 .await
         }
     });
@@ -659,24 +678,27 @@ async fn a_batch_waiting_to_store_its_records_follows_the_route_that_replaces_it
     runtime
         .inner
         .fault_injection
-        .fill_relay_memory_before_next_record_storage_on(local.clone());
+        .fill_transfer_room_before_next_record_storage_on(local.clone());
     let (batch, acks, completion) = acknowledged_batch();
     let forward = nervix_primitives::task::spawn({
         let runtime = runtime.clone();
         let services = services.clone();
         async move {
             runtime
-                .ingest_stream_boundary_message(&domain, &relay, &services, &batch)
+                .ingest_stream_boundary_message(
+                    &domain,
+                    &relay,
+                    &services,
+                    &batch,
+                    runtime.executor(),
+                )
                 .await
         }
     });
     // The delivery now holds its dispatch permits and waits for room to store its records.
     sleep(Duration::from_millis(100)).await;
     assert!(
-        runtime
-            .inner
-            .fault_injection
-            .relay_memory_fill_holds_on(&local),
+        runtime.inner.fault_injection.room_fill_holds_on(&local),
         "the delivery reached the storage of its records"
     );
     assert!(
@@ -691,10 +713,7 @@ async fn a_batch_waiting_to_store_its_records_follows_the_route_that_replaces_it
              permits at once",
         )
         .await;
-    runtime
-        .inner
-        .fault_injection
-        .release_relay_memory_fill_on(&local);
+    runtime.inner.fault_injection.release_room_fill_on(&local);
     let mut new_owner = installation.complete(&runtime, &services);
 
     timeout(Duration::from_secs(5), forward)

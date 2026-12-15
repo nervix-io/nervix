@@ -111,7 +111,7 @@ pub enum RuntimeError {
     /// of a revision; the nodes keep applying the newest committed state on their own.
     #[error("the caller's deadline ended the runtime application while it waited for {wait}")]
     ApplicationDeadline { wait: ApplicationWait },
-    /// The relay budget refused the acknowledgement watches of a batch another node delivered: they
+    /// The node's total refused the acknowledgement watches of a batch another node delivered: they
     /// exceed the whole budget, or it had no room for them within the sender's admission bound. The
     /// execution admission refusal is beneath.
     #[error("could not own remote acknowledgements in domain '{domain}'")]

@@ -6439,8 +6439,8 @@ impl ClientIngestorSeries {
         );
         self.outstanding_bytes
             .set(i64::try_from(gauges.outstanding_bytes).assured(
-                "outstanding bytes are held in memory, charged to the intake pool through their \
-                 batches' credit, so they fit in i64",
+                "outstanding bytes are held in memory, reserved in Data through their batches' \
+                 credit, so they fit in i64",
             ));
         self.admitted_batches
             .set(i64::try_from(gauges.admitted_batches).assured(

@@ -805,13 +805,13 @@ value, plus the output's position when an output is at fault. It never quotes pa
 mismatched field is described by its JSON kind and a program evaluation error omits the evaluator's
 message, which is logged at `trace` level instead.
 
-Decoding charges the node's relay memory for what it holds: the part of the payload it is reading,
-the value it parsed and every message it produced. It takes that memory before it holds it, and when
+Decoding reserves in Data, as a source's new work, what it holds: the part of the payload it is
+reading, the value it parsed and every message it produced. It takes that memory before it holds it, and when
 there is no room it waits, holding nothing, so its ingestor stops reading meanwhile; a full node
 never refuses a payload for its size. Only a value that, with the part of the payload it was read
-from and the messages it unfolds into, needs more than the whole relay class is refused, as a decode
-rejection that names the class, after the messages of the values before it. A payload larger than
-the class is read in parts, and a `YAML`, `TOML`, `XML` or `PROTOBUF` payload whose decoding needs
+from and the messages it unfolds into, needs more than the whole of Data is refused, as a decode
+rejection that names Data, after the messages of the values before it. A payload larger than Data
+is read in parts, and a `YAML`, `TOML`, `XML` or `PROTOBUF` payload whose decoding needs
 more than the whole class is refused at its first value. A hash map reads its resource file the
 same way: value by value through a `JAQ JSON` or `JAQ CBOR` codec, and one payload per line through
 every other codec ([Lookups](lookups.md)).

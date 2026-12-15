@@ -21,10 +21,8 @@
 )]
 
 use error_stack::ResultExt as _;
-#[cfg(test)]
-use nervix_execution::MemoryClass;
 use nervix_execution::Reservation;
-use nervix_models::{RemoteAckTiming, RuntimeRelayMemoryRecheck, Setting};
+use nervix_models::RemoteAckTiming;
 use nervix_primitives::{
     collections::{ConcurrentQueue, PopError, PushError},
     sync::{
@@ -35,8 +33,8 @@ use nervix_primitives::{
 };
 
 use super::{
-    relay_memory_hold::{RelayMemoryHold, RelayMemoryHolding},
     remote_dispatch::{RelayAdmissionUpdate, RemoteDispatchError},
+    transfer_hold::{TransferHold, TransferHolding},
     *,
 };
 
@@ -74,8 +72,10 @@ pub(super) struct RemoteDispatchRegistry {
     next_delivery: AtomicUsize,
     next_admission: AtomicUsize,
     delivery_capacity: usize,
+    /// What the tests' direct registrations charge their records to. A delivery charges its records
+    /// to the executor of the unit that sends it.
+    #[cfg(test)]
     executor: Executor,
-    relay_memory_recheck: Setting<RuntimeRelayMemoryRecheck>,
     timing: SharedRemoteAckTiming,
     changed: Notify,
     sweep_epoch: Instant,
@@ -455,15 +455,7 @@ impl RemoteDispatchRegistry {
         &self.timing
     }
 
-    pub(super) fn relay_memory_recheck(&self) -> Setting<RuntimeRelayMemoryRecheck> {
-        self.relay_memory_recheck
-    }
-
-    pub(super) fn new(
-        executor: Executor,
-        capacity: usize,
-        relay_memory_recheck: Setting<RuntimeRelayMemoryRecheck>,
-    ) -> Self {
+    pub(super) fn new(capacity: usize) -> Self {
         assert!(
             capacity > 0,
             "a correlation owner has at least one routing position"
@@ -492,18 +484,14 @@ impl RemoteDispatchRegistry {
             sweep_epoch: Instant::now(),
             next_sweep: Mutex::new(None),
             stopped: CancellationToken::new(),
-            executor,
-            relay_memory_recheck,
+            #[cfg(test)]
+            executor: Executor::default(),
         }
     }
 
     #[cfg(test)]
     pub(super) fn with_capacity(capacity: usize) -> Self {
-        Self::new(
-            Executor::default(),
-            capacity,
-            nervix_models::DataPlaneSettings::default().relay_memory_recheck,
-        )
+        Self::new(capacity)
     }
 
     /// The token the runtime cancels when it shuts this registry down.
@@ -604,6 +592,23 @@ impl RemoteDispatchRegistry {
         self.register_ack_with_clock(receiver, acks, Instant::now)
     }
 
+    /// Registers `acks` to be resolved by `receiver`, charging its record to `executor`.
+    #[cfg(test)]
+    pub(super) fn register_ack_on(
+        &self,
+        executor: &Executor,
+        receiver: ClusterNodeName,
+        acks: AckSet,
+    ) -> error_stack::Result<u64, RemoteDispatchError> {
+        let registrations =
+            self.register_acks_charged_to(executor, receiver, vec![acks], Instant::now)?;
+        Ok(registrations
+            .into_iter()
+            .next()
+            .flatten()
+            .verified("a non-empty ACK set registers exactly one acknowledgement"))
+    }
+
     #[cfg(test)]
     pub(super) fn register_ack_with_clock(
         &self,
@@ -619,8 +624,8 @@ impl RemoteDispatchRegistry {
             .assured("the fixture registers a nonempty record acknowledgement"))
     }
 
-    /// The relay memory the records of `acks` take while they wait for `receiver`, or `None` when
-    /// no row carries an acknowledgement to store.
+    /// The memory the records of `acks` take while they wait for `receiver`, or `None` when no row
+    /// carries an acknowledgement to store.
     fn record_storage_bytes(
         receiver: &ClusterNodeName,
         acks: &[AckSet],
@@ -647,15 +652,16 @@ impl RemoteDispatchRegistry {
         ))
     }
 
-    /// Stores the records of `acks`, to be resolved by `receiver`, holding the delivery back while
-    /// the relay budget has no room for them.
+    /// Stores the records of `acks`, to be resolved by `receiver`, reserved through `executor` as
+    /// transfer work, holding the delivery back while the node's total has no room for them.
     ///
-    /// The wait reads the budget rather than queueing in it, as a receiver's watch charge does, and
-    /// ends without storing anything as soon as `cancelled` resolves, handing `acks` back. Records
-    /// larger than the whole budget, or still without room at `deadline`, are refused with the
-    /// budget's refusal beneath `CorrelationMemory`.
+    /// The wait queues in the total holding nothing, as a receiver's watch charge does, and ends
+    /// without storing anything as soon as `cancelled` resolves, handing `acks` back. Records larger
+    /// than transfer work may ever hold, or still without room at `deadline`, are refused with the
+    /// admission refusal beneath `CorrelationMemory`.
     pub(super) async fn store_acks(
         &self,
+        executor: &Executor,
         receiver: ClusterNodeName,
         acks: Vec<AckSet>,
         deadline: Instant,
@@ -668,11 +674,11 @@ impl RemoteDispatchRegistry {
                 timing,
             });
         };
-        let holding = RelayMemoryHold::new(bytes, deadline)
-            .charge(&self.executor, self.relay_memory_recheck, cancelled)
+        let holding = TransferHold::new(bytes, deadline)
+            .charge(executor, cancelled)
             .await
             .change_context(RemoteDispatchError::CorrelationMemory)?;
-        let RelayMemoryHolding::Charged(memory) = holding else {
+        let TransferHolding::Charged(memory) = holding else {
             return Ok(RecordStorage::Cancelled { acks });
         };
         let registrations =
@@ -683,7 +689,8 @@ impl RemoteDispatchRegistry {
         })
     }
 
-    /// Stores the records of `acks` at once, or refuses them when the relay budget has no room.
+    /// Stores the records of `acks` at once, or refuses them when the node's total has no room for
+    /// them as transfer work.
     #[cfg(all(test, not(any(feature = "loom", feature = "shuttle"))))]
     pub(super) fn register_acks(
         &self,
@@ -700,12 +707,22 @@ impl RemoteDispatchRegistry {
         acks: Vec<AckSet>,
         now: impl FnOnce() -> Instant,
     ) -> error_stack::Result<Vec<Option<u64>>, RemoteDispatchError> {
+        self.register_acks_charged_to(&self.executor, receiver, acks, now)
+    }
+
+    #[cfg(test)]
+    fn register_acks_charged_to(
+        &self,
+        executor: &Executor,
+        receiver: ClusterNodeName,
+        acks: Vec<AckSet>,
+        now: impl FnOnce() -> Instant,
+    ) -> error_stack::Result<Vec<Option<u64>>, RemoteDispatchError> {
         let Some(bytes) = Self::record_storage_bytes(&receiver, &acks)? else {
             return Ok(vec![None; acks.len()]);
         };
-        let memory = self
-            .executor
-            .try_reserve(MemoryClass::Relay, bytes)
+        let memory = executor
+            .try_reserve(nervix_execution::DataKind::Transfer, bytes)
             .change_context(RemoteDispatchError::CorrelationMemory)?;
         self.register_charged_acks(receiver, acks, memory, self.timing(), now)
     }
