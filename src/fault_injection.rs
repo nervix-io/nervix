@@ -458,13 +458,10 @@ struct FaultInjectionState {
     relay_memory_owners: DashMap<ClusterNodeName, Executor, RandomState>,
     /// The owner pauses one buffered batch before it acquires a dispatch permit and loads routes.
     owner_relay_fanout_pauses: DashMap<String, Arc<TestPause>, RandomState>,
-    /// The owner of one partition of one relay pauses its first buffered batch the same way, while
-    /// the owners of the relay's other partitions fan out as usual.
-    owner_relay_partition_fanout_pauses: DashMap<
-        relay_partition_fanout::OwnerRelayPartitionFanoutPauseKey,
-        Arc<TestPause>,
-        RandomState,
-    >,
+    /// The owner of one unit of one relay pauses its first buffered batch the same way, while the
+    /// owners of the relay's other units fan out as usual.
+    owner_relay_unit_fanout_pauses:
+        DashMap<relay_partition_fanout::OwnerRelayUnitFanoutPauseKey, Arc<TestPause>, RandomState>,
     /// The owner waits this long before it fans out each buffered batch of a domain's relays, so
     /// the rows its sources admitted reach their consumers slowly, as on a loaded node.
     owner_relay_fanout_delays: DashMap<String, Duration, RandomState>,
@@ -752,7 +749,7 @@ impl Default for FaultInjection {
                 relay_memory_fills: DashMap::default(),
                 relay_memory_owners: DashMap::default(),
                 owner_relay_fanout_pauses: DashMap::default(),
-                owner_relay_partition_fanout_pauses: DashMap::default(),
+                owner_relay_unit_fanout_pauses: DashMap::default(),
                 owner_relay_fanout_delays: DashMap::default(),
                 ownership_handoff_checkpoint_read_delays: DashMap::default(),
                 stop_delays: DashMap::default(),

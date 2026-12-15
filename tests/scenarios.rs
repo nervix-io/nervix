@@ -18101,6 +18101,60 @@ async fn given_owner_relay_fanout_pause(world: &mut ScenarioWorld, domain: Strin
     world.fault_injection.pause_owner_relay_fanout(domain);
 }
 
+/// Holds the first batch the owner of a relay with a single unit takes after this step, before its
+/// fan-out, while the domain's other relays keep fanning out.
+#[given(
+    expr = "relay owner fan-out of relay {string} in domain {string} is paused before dispatch"
+)]
+async fn given_relay_unit_owner_fanout_pause(
+    world: &mut ScenarioWorld,
+    relay: String,
+    domain: String,
+) {
+    let relay = expand_placeholders(world, &relay);
+    let domain = expand_placeholders(world, &domain);
+    world.fault_injection.pause_owner_relay_unit_fanout(
+        &domain,
+        &relay,
+        nervix_models::Unit::SINGLE,
+    );
+}
+
+#[then(expr = "the relay owner fan-out pause of relay {string} in domain {string} is reached")]
+async fn then_relay_unit_owner_fanout_pause_is_reached(
+    world: &mut ScenarioWorld,
+    relay: String,
+    domain: String,
+) {
+    let relay = expand_placeholders(world, &relay);
+    let domain = expand_placeholders(world, &domain);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(30),
+        world
+            .fault_injection
+            .wait_for_owner_relay_unit_fanout_pause(&domain, &relay, nervix_models::Unit::SINGLE),
+    )
+    .await
+    .unwrap_or_else(|error| {
+        panic!("the fan-out pause of relay '{relay}' in domain '{domain}' was not reached: {error}")
+    });
+}
+
+#[when(expr = "the relay owner fan-out pause of relay {string} in domain {string} is released")]
+async fn when_relay_unit_owner_fanout_pause_is_released(
+    world: &mut ScenarioWorld,
+    relay: String,
+    domain: String,
+) {
+    let relay = expand_placeholders(world, &relay);
+    let domain = expand_placeholders(world, &domain);
+    world.fault_injection.release_owner_relay_unit_fanout_pause(
+        &domain,
+        &relay,
+        nervix_models::Unit::SINGLE,
+    );
+}
+
 #[given(expr = "relay owner fan-out for domain {string} waits {string} before each batch")]
 async fn given_owner_relay_fanout_waits_before_each_batch(
     world: &mut ScenarioWorld,
@@ -18476,6 +18530,42 @@ async fn then_ownership_handoff_commit_pause_is_reached(world: &mut ScenarioWorl
              {ENTITY_GATE_PAUSE_TIMEOUT:?}; the command is still running"
         );
     }
+}
+
+/// The handoff must not reach its commit pause, which it reaches only after it captured the units it
+/// moves, while work the scenario holds is still on its way to one of them. The command keeps
+/// running all the while.
+#[then(
+    expr = "the ownership handoff commit pause for domain {string} is not reached within {string}"
+)]
+async fn then_ownership_handoff_commit_pause_is_not_reached(
+    world: &mut ScenarioWorld,
+    domain: String,
+    within: String,
+) {
+    let domain = nervix_models::DomainName::try_from(expand_placeholders(world, &domain).as_str())
+        .assured("the scenario domain is valid");
+    let within = parse_duration_text(&within).assured("the scenario duration is valid");
+    let reached = nervix_primitives::time::timeout(
+        within,
+        world
+            .fault_injection
+            .wait_for_ownership_handoff_commit_pause(&domain),
+    )
+    .await;
+    assert!(
+        reached.is_err(),
+        "the ownership handoff of domain '{domain}' reached its commit pause, so it captured the \
+         units it moves, while the scenario still held work on its way to one of them"
+    );
+    let background = world
+        .background_plexus
+        .as_ref()
+        .expect("the handoff runs under a background command");
+    assert!(
+        !background.is_finished(),
+        "the background command of domain '{domain}' finished while its handoff had to wait"
+    );
 }
 
 #[when(expr = "the ownership handoff commit pause for domain {string} is released")]

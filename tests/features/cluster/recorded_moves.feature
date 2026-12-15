@@ -660,3 +660,134 @@ Feature: Recorded moves of runtime units
       key={"tenant":"acme"} | "first_id":"txn-1" | "last_id":"txn-3" | "collected":[10,30]
       key={"tenant":"beta"} | "first_id":"txn-1" | "last_id":"txn-3" | "collected":[100,300]
       """
+
+  # The deduplicator and the window move together, so the relay between them stays open while the
+  # move drains them. A batch the deduplicator handed on before the move began still waits on that
+  # relay when the move reads its drain: the move copies no state until the window took that batch
+  # in, so the window on its new node continues from it and no pair repeats or shifts.
+  @ownership-state-handoff
+  Scenario: A move copies the units it moves only once a batch on its way between them has arrived
+    Given runtime replication is configured with replica count 0 and snapshot interval "10m"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    Then node "node-1" eventually observes a stable leader
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      CORDON NODE node-2;
+      CORDON NODE node-3;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA transaction ( tenant STRING, transaction_id STRING, amount I64 );
+      CREATE SCHEMA transaction_pair ( tenant STRING, first_id STRING, last_id STRING, collected VEC<I64> );
+      CREATE WIRE JSON SCHEMA transaction_wire MODE STRICT (
+        tenant string,
+        transaction_id string,
+        amount integer
+      );
+      CREATE WIRE JSON CODEC transaction_codec
+        FROM WIRE SCHEMA transaction_wire
+        TO SCHEMA transaction;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY pairs SCHEMA transaction_pair PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge moves-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/moves';
+      CREATE HTTP ENDPOINT INGESTOR ingestor_txns
+        FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR dedup_txns FROM inbound
+        DEDUPLICATE ON input.transaction_id MAX TIME 10m
+        PARAMETRIZED BY by_tenant
+        TO deduped INHERIT ALL FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR pair_txns FROM deduped
+        WIDTH 2 MESSAGES STEP 2 MESSAGES PARAMETRIZED BY by_tenant
+        TO pairs
+          SET tenant = FIRST(input.tenant),
+              first_id = FIRST(input.transaction_id),
+              last_id = LAST(input.transaction_id),
+              collected = COLLECT_VEC(input.amount);
+      START;
+      """
+    And these Plexus commands are executed through the client on node "node-1"
+      """
+      UNCORDON NODE node-2;
+      UNCORDON NODE node-3;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION pairs_seen TO pairs;
+      """
+    Then node "node-1" eventually accepts http traffic for host "moves-{{test_id}}.example.com" path "/moves"
+      """
+      {"tenant":"acme","transaction_id":"txn-warmup","amount":1}
+      """
+    When http payload is posted to node "node-1" with host "moves-{{test_id}}.example.com" path "/moves"
+      """
+      {"tenant":"acme","transaction_id":"txn-warmup-2","amount":2}
+      """
+    Then within "20s" the relay subscription receives payloads containing all fragments
+      """
+      key={"tenant":"acme"} | "first_id":"txn-warmup" | "last_id":"txn-warmup-2"
+      """
+    When http payload is posted to node "node-1" with host "moves-{{test_id}}.example.com" path "/moves"
+      """
+      {"tenant":"acme","transaction_id":"txn-1","amount":10}
+      """
+    And http payload is posted to node "node-1" with host "moves-{{test_id}}.example.com" path "/moves"
+      """
+      {"tenant":"beta","transaction_id":"txn-1","amount":100}
+      """
+    # The deduplicator hands the next transaction on, and the relay between the two units holds it
+    # before the window takes it in.
+    Given relay owner fan-out of relay "deduped" in domain "{{domain}}" is paused before dispatch
+    When http payload is posted to node "node-1" with host "moves-{{test_id}}.example.com" path "/moves"
+      """
+      {"tenant":"beta","transaction_id":"txn-2","amount":200}
+      """
+    Then the relay owner fan-out pause of relay "deduped" in domain "{{domain}}" is reached
+    Given ownership handoff for domain "{{domain}}" pauses before its schedule commit
+    When these Plexus commands begin executing in the background
+      """
+      RELOCATE DEDUPLICATOR dedup_txns, WINDOW PROCESSOR pair_txns ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    Then within "10s" node "node-1" eventually reports scheduled "window_processor" "pair_txns" moving in phase "preparing"
+    And the ownership handoff commit pause for domain "{{domain}}" is not reached within "3s"
+    When the relay owner fan-out pause of relay "deduped" in domain "{{domain}}" is released
+    Then the ownership handoff commit pause for domain "{{domain}}" is reached
+    When the ownership handoff commit pause for domain "{{domain}}" is released
+    Then the background Plexus execution succeeds
+    And the last command output contains
+      """
+      relocated 2 of 2 execution unit(s) onto node 'node-2'
+      """
+    And within "30s" node "node-1" eventually reports scheduled "deduplicator" "dedup_txns" with "owner=node-2"
+    And within "30s" node "node-1" eventually reports scheduled "window_processor" "pair_txns" with "owner=node-2"
+    And within "30s" node "node-1" eventually reports scheduled "window_processor" "pair_txns" with no recorded move
+    When http payload is posted to node "node-1" with host "moves-{{test_id}}.example.com" path "/moves"
+      """
+      {"tenant":"acme","transaction_id":"txn-2","amount":20}
+      """
+    And http payload is posted to node "node-1" with host "moves-{{test_id}}.example.com" path "/moves"
+      """
+      {"tenant":"beta","transaction_id":"txn-3","amount":300}
+      """
+    And http payload is posted to node "node-1" with host "moves-{{test_id}}.example.com" path "/moves"
+      """
+      {"tenant":"beta","transaction_id":"txn-4","amount":400}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "first_id":"txn-1" | "last_id":"txn-2" | "collected":[100,200]
+      key={"tenant":"acme"} | "first_id":"txn-1" | "last_id":"txn-2" | "collected":[10,20]
+      key={"tenant":"beta"} | "first_id":"txn-3" | "last_id":"txn-4" | "collected":[300,400]
+      """

@@ -302,7 +302,7 @@ impl ConfiguredFaultInjection {
     pub(in crate::runtime) async fn pause_owner_relay_fanout_if_armed(&self, _domain: &DomainName) {
     }
 
-    pub(in crate::runtime) async fn pause_owner_relay_partition_fanout_if_armed(
+    pub(in crate::runtime) async fn pause_owner_relay_unit_fanout_if_armed(
         &self,
         _domain: &DomainName,
         _relay: &RelayName,

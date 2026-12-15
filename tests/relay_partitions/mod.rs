@@ -527,9 +527,11 @@ async fn relay_partition_owner_fanout_is_paused(
 ) {
     let relay = expand_placeholders(world, &relay);
     let domain = expand_placeholders(world, &domain);
-    world
-        .fault_injection
-        .pause_owner_relay_partition_fanout(&domain, &relay, partition);
+    world.fault_injection.pause_owner_relay_unit_fanout(
+        &domain,
+        &relay,
+        nervix_models::Unit::partition(partition),
+    );
 }
 
 #[then(
@@ -548,7 +550,11 @@ async fn then_relay_partition_owner_fanout_pause_is_reached(
         Duration::from_secs(30),
         world
             .fault_injection
-            .wait_for_owner_relay_partition_fanout_pause(&domain, &relay, partition),
+            .wait_for_owner_relay_unit_fanout_pause(
+                &domain,
+                &relay,
+                nervix_models::Unit::partition(partition),
+            ),
     )
     .await
     .unwrap_or_else(|error| {
@@ -571,7 +577,9 @@ async fn when_relay_partition_owner_fanout_pause_is_released(
 ) {
     let relay = expand_placeholders(world, &relay);
     let domain = expand_placeholders(world, &domain);
-    world
-        .fault_injection
-        .release_owner_relay_partition_fanout_pause(&domain, &relay, partition);
+    world.fault_injection.release_owner_relay_unit_fanout_pause(
+        &domain,
+        &relay,
+        nervix_models::Unit::partition(partition),
+    );
 }

@@ -2174,7 +2174,7 @@ impl RelayBoundaryServices {
             .pause_owner_relay_fanout_if_armed(domain)
             .await;
         fault_injection
-            .pause_owner_relay_partition_fanout_if_armed(domain, relay, unit)
+            .pause_owner_relay_unit_fanout_if_armed(domain, relay, unit)
             .await;
         let _permits = match self.acquire_owner_hand_on(unit, owner_stop).await {
             Ok(permits) => permits,

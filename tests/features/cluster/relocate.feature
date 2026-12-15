@@ -1642,6 +1642,116 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
     Then the relay subscription does not receive a payload within "5s"
 
+  # A junction that stays sits between the units a relocation moves: it reads the relay the moved
+  # ingestor writes and writes the relay a moved junction reads. The relocation holds that relay
+  # only once the moved units upstream of it drained, so a record still on its way through the
+  # junction that stays reaches the moved junction, the ingestor commits its offset, and the
+  # relocation completes rather than waiting for a record its own hold stops.
+  @ownership-state-handoff
+  Scenario: A relocation holds a relay a staying unit writes only once the moved units upstream of it drained
+    Given Kafka is running
+    And the production sticky scheduler is configured
+    And entity gate deadline is configured as "20s"
+    And a 3 node nervix cluster is started
+    And Kafka topic "waves_in_{{test_id}}" exists with 1 partitions
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    Then node "node-1" eventually observes a stable leader
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      CORDON NODE node-2;
+      CORDON NODE node-3;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA wave_event ( event_id STRING, sequence I64 );
+      CREATE WIRE JSON SCHEMA wave_wire MODE STRICT ( event_id string, sequence integer );
+      CREATE WIRE JSON CODEC wave_codec FROM WIRE SCHEMA wave_wire TO SCHEMA wave_event;
+      CREATE RELAY fed SCHEMA wave_event UNPARAMETRIZED;
+      CREATE RELAY copied SCHEMA wave_event UNPARAMETRIZED;
+      CREATE RELAY passed SCHEMA wave_event UNPARAMETRIZED;
+      CREATE RELAY delivered SCHEMA wave_event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT waves_kafka CONFIG {
+        'bootstrap.servers' = '{{kafka_addr}}'
+      };
+      CREATE KAFKA TOPIC INGESTOR waves_source
+        FROM waves_kafka TOPIC 'waves_in_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'waves_group_{{test_id}}' START AT EARLIEST
+          MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+          ON QUIESCE SUSPEND DECODE USING wave_codec
+        TO fed INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE JUNCTION copy FROM fed UNPARAMETRIZED TO copied INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION stay FROM fed UNPARAMETRIZED TO passed INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION deliver FROM passed UNPARAMETRIZED TO delivered INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And these Plexus commands are executed through the client on node "node-1"
+      """
+      UNCORDON NODE node-2;
+      UNCORDON NODE node-3;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION delivered_seen TO delivered;
+      """
+    When Kafka message is published to topic "waves_in_{{test_id}}"
+      """
+      {"event_id":"before","sequence":1}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "event_id":"before"
+      """
+    And within "30s" Kafka consumer group "waves_group_{{test_id}}" next offset for topic "waves_in_{{test_id}}" partition 0 is "at least 1"
+    # The next record waits on the relay the moved ingestor writes while the relocation engages.
+    Given relay owner fan-out of relay "fed" in domain "{{domain}}" is paused before dispatch
+    When Kafka message is published to topic "waves_in_{{test_id}}"
+      """
+      {"event_id":"in_flight","sequence":2}
+      """
+    Then the relay owner fan-out pause of relay "fed" in domain "{{domain}}" is reached
+    Given the entity gate for domain "{{domain}}" pauses after engagement
+    When these Plexus commands begin executing in the background
+      """
+      RELOCATE INGESTOR waves_source, JUNCTION copy, JUNCTION deliver ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    Then the entity gate pause for domain "{{domain}}" is reached
+    When the relay owner fan-out pause of relay "fed" in domain "{{domain}}" is released
+    And the entity gate pause for domain "{{domain}}" is released
+    Then the background Plexus execution succeeds
+    And the last command output contains
+      """
+      onto node 'node-2'
+      """
+    And within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "event_id":"in_flight"
+      """
+    And within "30s" Kafka consumer group "waves_group_{{test_id}}" next offset for topic "waves_in_{{test_id}}" partition 0 is "at least 2"
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last command output contains
+      """
+      - domain={{domain}} kind=junction name=deliver owner=node-2
+      """
+    And the last command output contains
+      """
+      - domain={{domain}} kind=junction name=stay owner=node-1
+      """
+    When Kafka message is published to topic "waves_in_{{test_id}}"
+      """
+      {"event_id":"after","sequence":3}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "event_id":"after"
+      """
+    And within "30s" Kafka consumer group "waves_group_{{test_id}}" next offset for topic "waves_in_{{test_id}}" partition 0 is "at least 3"
+
   Scenario: A corridor selection moves every covered runtime node in one relocation
     Given the production sticky scheduler is configured
     And a 3 node nervix cluster is started
