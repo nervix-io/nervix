@@ -817,7 +817,7 @@ mod tests {
                     0,
                     Vec::new(),
                     None,
-                    RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+                    RelayPartitioning::Whole,
                     nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
                 )),
             },
@@ -831,7 +831,7 @@ mod tests {
                 &task.route.error_relay,
                 Unit::SINGLE,
                 task.target.services.clone(),
-                RelayRetention::default(),
+                None,
             )
             .expect("a whole relay schedules its single unit");
         (task, owner_task)
@@ -1095,7 +1095,7 @@ mod tests {
                 0,
                 Vec::new(),
                 None,
-                RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+                RelayPartitioning::Whole,
                 nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
             )),
         };
@@ -1105,7 +1105,7 @@ mod tests {
                 &route.error_relay,
                 Unit::SINGLE,
                 target.services.clone(),
-                RelayRetention::default(),
+                None,
             )
             .expect("a whole relay schedules its single unit");
         let plan = test_plan(
@@ -1166,7 +1166,7 @@ mod tests {
                 0,
                 Vec::new(),
                 None,
-                RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+                RelayPartitioning::Whole,
                 nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
             )),
         };
@@ -1176,7 +1176,7 @@ mod tests {
                 &route.error_relay,
                 Unit::SINGLE,
                 target.services.clone(),
-                RelayRetention::default(),
+                None,
             )
             .expect("a whole relay schedules its single unit");
         let previous = test_plan(
@@ -1322,7 +1322,7 @@ mod tests {
                 0,
                 Vec::new(),
                 None,
-                RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+                RelayPartitioning::Whole,
                 nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
             )),
         };
@@ -1333,7 +1333,7 @@ mod tests {
                 &route.error_relay,
                 Unit::SINGLE,
                 target.services.clone(),
-                RelayRetention::default(),
+                None,
             )
             .expect("a whole relay schedules its single unit");
         let plan = test_plan(

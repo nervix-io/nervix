@@ -14,7 +14,7 @@ use jni::{
     objects::{JObject, JValue},
     sys::{jint, jlong},
 };
-use nervix_client_core::{SubscriptionEvent, SubscriptionHandle};
+use nervix_client_core::{RestorationWait, SubscriptionEvent, SubscriptionHandle};
 use nervix_client_host as host;
 use nervix_primitives::sync::Arc;
 
@@ -39,16 +39,24 @@ pub(crate) fn restoration<'local>(
     env: &mut Env<'local>,
     cause: host::RestorationCause,
     message: &str,
-    retry_after: std::time::Duration,
+    wait: RestorationWait,
 ) -> Result<JObject<'local>, Error> {
     let message = env.new_string(message)?;
+    let retry_after = match host::declared_retry(wait) {
+        Ok(after) => Some(host::nanos(after)),
+        Err(_) => None,
+    };
+    let retry_after = crate::inspection::optional_unsigned(env, retry_after)?;
     Ok(env.new_object(
         jni_str!("io/nervix/client/Nervix$RestorationFailure"),
-        jni_sig!("(ILjava/lang/String;J)V"),
+        jni_sig!("(ILjava/lang/String;ILjava/lang/Long;)V"),
         &[
             JValue::Int(marshal::restoration_cause(cause)),
             JValue::Object(message.as_ref()),
-            JValue::Long(host::nanos(retry_after).cast_signed()),
+            JValue::Int(marshal::restoration_wait(host::RestorationWaitKind::from(
+                wait,
+            ))),
+            JValue::Object(&retry_after),
         ],
     )?)
 }
@@ -114,7 +122,7 @@ fn event_restoration<'local>(
             env,
             event.restoration_cause()?,
             &failure.message,
-            failure.retry_after,
+            failure.wait,
         ),
         _ => Ok(JObject::null()),
     }

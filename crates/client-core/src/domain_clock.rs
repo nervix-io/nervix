@@ -41,6 +41,8 @@ use nervix_primitives::sync::{Arc, blocking::Mutex, watch};
 use nervix_recovery::Discarded as _;
 use thiserror::Error;
 
+use crate::restoration::RestorationWait;
+
 /// What a caller reads about the domain clocks the client follows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DomainClockEvent {
@@ -114,8 +116,8 @@ impl fmt::Display for DomainClockRestorationCause {
 }
 
 /// An attempt to attach an interrupted clock again that the current session refused for now. The
-/// client tries again after `retry_after` for as long as it follows the clock and the session stays
-/// open.
+/// client tries again once what `wait` names happens, for as long as it follows the clock and the
+/// session stays open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DomainClockRestorationFailure {
     pub domain: DomainName,
@@ -123,8 +125,9 @@ pub struct DomainClockRestorationFailure {
     pub cause: DomainClockRestorationCause,
     /// The server's message, or how the attempt failed in the client.
     pub message: String,
-    /// How long the client waits before its next attempt.
-    pub retry_after: Duration,
+    /// What the client waits for before its next attempt. A clock's attach is never announced, so
+    /// it is never [`RestorationWait::Announcement`].
+    pub wait: RestorationWait,
 }
 
 /// Why an attached clock cannot answer a question about logical time.
@@ -537,6 +540,16 @@ impl DomainClockAttachments {
         self.inner.state.lock().awaits_restoration()
     }
 
+    /// Whether the clock of `domain` still waits to be attached again: the client follows it, and
+    /// no attach restored it.
+    pub(crate) fn awaits_attach(&self, domain: &DomainName) -> bool {
+        let state = self.inner.state.lock();
+        match state.followed.get(domain) {
+            Some(followed) => followed.interrupted,
+            None => false,
+        }
+    }
+
     /// Decides whether a restoration sends the attach of the clock of `domain` within `scope`.
     ///
     /// The decision and the attempt it returns are taken together, so a detach of the clock either
@@ -716,14 +729,14 @@ impl DomainClockAttachments {
     }
 
     /// Reports that an attempt to attach the clock of `domain` again failed, which the client
-    /// repeats after `retry_after`. `false` once the clock no longer waits to be attached again:
-    /// the client stopped following it, or another attach restored it.
+    /// repeats once what `wait` names happens. `false` once the clock no longer waits to be attached
+    /// again: the client stopped following it, or another attach restored it.
     pub(crate) fn restoration_failed(
         &self,
         domain: &DomainName,
         cause: DomainClockRestorationCause,
         message: String,
-        retry_after: Duration,
+        wait: RestorationWait,
     ) -> bool {
         let mut state = self.inner.state.lock();
         let awaiting = match state.followed.get(domain) {
@@ -737,7 +750,7 @@ impl DomainClockAttachments {
             domain: domain.clone(),
             cause,
             message,
-            retry_after,
+            wait,
         });
         drop(state);
         self.inner.changed.send_replace(());
@@ -1386,7 +1399,7 @@ mod tests {
                 &domain("sim"),
                 DomainClockRestorationCause::InTransaction,
                 "held".to_string(),
-                Duration::ZERO
+                RestorationWait::TransactionEnd
             ),
             "an attachment its exchange still holds needs no restoration"
         );
@@ -1394,26 +1407,26 @@ mod tests {
             &domain("unknown"),
             DomainClockRestorationCause::InTransaction,
             "not followed".to_string(),
-            Duration::ZERO
+            RestorationWait::TransactionEnd
         ));
         clocks.exchange_ended(&first);
-        let failure = |message: &str, seconds: u64| DomainClockRestorationFailure {
+        let failure = |message: &str| DomainClockRestorationFailure {
             domain: domain("sim"),
             cause: DomainClockRestorationCause::InTransaction,
             message: message.to_string(),
-            retry_after: Duration::from_secs(seconds),
+            wait: RestorationWait::TransactionEnd,
         };
         assert!(clocks.restoration_failed(
             &domain("sim"),
             DomainClockRestorationCause::InTransaction,
             "refused".to_string(),
-            Duration::from_secs(1)
+            RestorationWait::TransactionEnd
         ));
         assert!(clocks.restoration_failed(
             &domain("sim"),
             DomainClockRestorationCause::InTransaction,
             "refused again".to_string(),
-            Duration::from_secs(2)
+            RestorationWait::TransactionEnd
         ));
         let second = Arc::new(());
         clocks.apply_attach(&attach_reply("sim", paced(2, 1.0)), &second);
@@ -1422,7 +1435,7 @@ mod tests {
                 &domain("sim"),
                 DomainClockRestorationCause::InTransaction,
                 "late".to_string(),
-                Duration::ZERO
+                RestorationWait::TransactionEnd
             ),
             "a restored attachment reports no later failure"
         );
@@ -1436,13 +1449,13 @@ mod tests {
                 DomainClockEvent::Interrupted(DomainClockInterruption {
                     domain: domain("sim")
                 }),
-                DomainClockEvent::RestorationFailed(failure("refused again", 2)),
+                DomainClockEvent::RestorationFailed(failure("refused again")),
                 DomainClockEvent::Observed(observed("sim", paced(2, 1.0))),
             ],
             "the newest failure replaces an unread one and precedes the restored clock"
         );
         assert_eq!(
-            DomainClockEvent::RestorationFailed(failure("refused", 1)).domain(),
+            DomainClockEvent::RestorationFailed(failure("refused")).domain(),
             &domain("sim")
         );
 
@@ -1451,7 +1464,7 @@ mod tests {
             &domain("sim"),
             DomainClockRestorationCause::InTransaction,
             "refused".to_string(),
-            Duration::from_secs(1)
+            RestorationWait::TransactionEnd
         ));
         let third = Arc::new(());
         clocks.exchange_ended(&third);

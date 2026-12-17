@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 import fcntl
 import io
@@ -27,14 +27,23 @@ REPOSITORY = Path(__file__).resolve().parents[2]
 # These tests decide for fixture steps with made-up readings. A record their caller keeps, such as
 # the one a CI job publishes while validation runs these tests, must not receive those decisions.
 CALLER_ENVIRONMENT = patch.dict(os.environ)
+# Nor may the memory shares the caller's other runs hold decide for them. Every run of a user on the
+# host holds its steps' shares in one directory under the temporary directory
+# (sizing.shares_directory), so in this process and in every process the tests start, the temporary
+# directory is the module's own: the only shares there are those a test holds itself.
+OWN_TEMPORARY_DIRECTORY = ExitStack()
 
 
 def setUpModule() -> None:
     CALLER_ENVIRONMENT.start()
     os.environ.pop(sizing.RECORD_ENV, None)
+    own = OWN_TEMPORARY_DIRECTORY.enter_context(tempfile.TemporaryDirectory(prefix="build-parallelism-tests-"))
+    os.environ["TMPDIR"] = own
+    OWN_TEMPORARY_DIRECTORY.enter_context(patch.object(tempfile, "tempdir", own))
 
 
 def tearDownModule() -> None:
+    OWN_TEMPORARY_DIRECTORY.close()
     CALLER_ENVIRONMENT.stop()
 
 
@@ -838,6 +847,8 @@ class ProcessTests(unittest.TestCase):
                     self.assertIn("--memory-per-cpu", result.stderr)
 
     def test_waiting_step_reads_again_before_starting_and_a_failed_launch_releases_its_lease(self) -> None:
+        # No memory share is held where these steps look (setUpModule): only the readings and the
+        # run's own steps decide, so the second step waits exactly once.
         idle = sizing.Readings(4, 4, None, True, 4, 8 * 1024**3, 0)
         output = io.StringIO()
         with redirect_stderr(output), \

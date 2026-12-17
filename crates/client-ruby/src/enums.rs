@@ -150,6 +150,13 @@ InTransaction = 1 as "IN_TRANSACTION",
         Failed = 7 as "FAILED",
 } }
 
+host_enum! { RestorationWait from RestorationWaitKind {
+    Announcement = 1 as "ANNOUNCEMENT",
+    TransactionEnd = 2 as "TRANSACTION_END",
+    RequestAnswered = 3 as "REQUEST_ANSWERED",
+    Retry = 4 as "RETRY",
+} }
+
 host_enum! { CellState from CellState {
 Value = 1 as "VALUE",
         Null = 2 as "NULL",
@@ -322,7 +329,7 @@ pub(crate) fn register(module: RModule) -> Result<(), Error> {
     UploadFailure::register(module)?;
     EventKind::register(module)?;
     EndReason::register(module)?;
-    RestorationCause::register(module)?;
+    register_restoration(module)?;
     CellState::register(module)?;
     FieldType::register(module)?;
     Part::register(module)?;
@@ -352,6 +359,13 @@ fn register_clocks(module: RModule) -> Result<(), Error> {
     ClockEventKind::register(module)?;
     ClockState::register(module)?;
     ClockEndReason::register(module)?;
+    Ok(())
+}
+
+/// The values a restoration failure reports: what failed and what the next attempt waits for.
+fn register_restoration(module: RModule) -> Result<(), Error> {
+    RestorationCause::register(module)?;
+    RestorationWait::register(module)?;
     Ok(())
 }
 

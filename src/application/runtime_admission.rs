@@ -24,7 +24,7 @@ use nervix_consensus::{ConsensusRuntimeState, Observer, RuntimeAdmissionReadErro
 use nervix_interconnect::Transport;
 use nervix_models::{ClusterNodeName, DomainName};
 use nervix_primitives::sync::{
-    CancellationToken, Mutex, OwnedMutexGuard, StdArc, blocking::OnceLock,
+    CancellationToken, Mutex, OwnedMutexGuard, StdArc, blocking::OnceLock, watch,
 };
 use tracing::{info, warn};
 
@@ -49,6 +49,9 @@ pub(in crate::application) struct RuntimeAdmission {
     retry_interval: Duration,
     identity: nervix_models::ClusterNodeIdentity,
     committed_log_index: OnceLock<u64>,
+    /// Turns `true` once, after `committed_log_index` is set, so a waiter that subscribed before
+    /// it read [`Self::is_admitted`] learns of the admission.
+    admitted: watch::Sender<bool>,
     attempt: Mutex<()>,
     /// The turn of every local installation and activation. A section keeps it in the task it runs
     /// in until it ends, so the turn is shared with that task through Tokio's owned guard, which
@@ -72,6 +75,7 @@ impl RuntimeAdmission {
             retry_interval,
             identity,
             committed_log_index: OnceLock::new(),
+            admitted: watch::channel(false).0,
             attempt: Mutex::new(()),
             installation: StdArc::new(Mutex::new(())),
             finished: OnceLock::new(),
@@ -88,6 +92,12 @@ impl RuntimeAdmission {
     /// may still describe the state from before a committed START.
     pub(in crate::application) fn is_admitted(&self) -> bool {
         self.committed_log_index.get().is_some()
+    }
+
+    /// Subscribes to this node's admission. Subscribe before reading [`Self::is_admitted`], so an
+    /// admission between the read and the wait wakes it.
+    pub(in crate::application) fn subscribe_admitted(&self) -> watch::Receiver<bool> {
+        self.admitted.subscribe()
     }
 
     pub(in crate::application) async fn apply_planned_cluster_state(
@@ -242,6 +252,7 @@ impl RuntimeAdmission {
                     self.committed_log_index.set(committed_log_index).assured(
                         "the serialized admission attempt rechecked the unset proof after locking",
                     );
+                    self.admitted.send_replace(true);
                     info!(
                         committed_log_index,
                         "runtime execution admitted after linearizable consensus catch-up"

@@ -281,7 +281,10 @@ A run needs a Linux Docker host with the following.
 
 - **Run tools.** Bash; Docker Engine with the Compose plugin; OpenSSL; a `timeout` that takes
   `--foreground` and `--kill-after`; `awk`, `sed`, `grep`, `sort`, `wc` and `date`. A run refuses
-  to start without them, as a setup error.
+  to start without them, as a setup error. The runner's shared wait, `wait_for`, ends a run the same
+  way when its condition calls any other program the host does not have, and names the program.
+  Without that, the wait would time out and the run would report a product that never did what the
+  condition looks for.
 - **jq 1.8 or later.** The verifiers use jq 1.8's grammar, which jq 1.7 refuses to compile.
 - **Prepared metric parser for `--connector-metrics`.** `just prepare-chaos-metrics` installs the
   hash-pinned official Prometheus Python client into `target/chaos-metrics` before execution.
@@ -382,8 +385,8 @@ inspection where a verdict depends on them:
 
 | Setting | Default deployment | Changed for |
 | --- | --- | --- |
-| Raft heartbeat, and the election window derived from it | 250 ms, so 1.5 to 3 seconds | 1.5 seconds, so 9 to 18 seconds, for `pause-resume`, `--fault owner-pause` and `--fault voter-pause`; 1 second for the one refused process of `prerequisite-refusal` |
-| Node unavailability timeout | 10 seconds | 15 seconds for the same pause deployments |
+| Raft heartbeat, and the election window derived from it | 250 ms, so 1.5 to 3 seconds | 1.5 seconds, so 9 to 18 seconds, for `pause-resume`, `--fault owner-pause` and other `--fault voter-pause` deployments outside `domain-time`; 1 second for the one refused process of `prerequisite-refusal` |
+| Node unavailability timeout | 10 seconds | 15 seconds for `pause-resume`, `--fault owner-pause` and `--fault voter-pause` |
 | Raft snapshot entry threshold, covered log entries retained | 10,000; 1,000 | 64; 16 for `stale-follower` |
 | State snapshot interval, replica count | 30 seconds; 0 | 1 second, and on three nodes one replica, for `stateful` and `lifetimes`; one replica for `restore-fault` and `restore-volume` |
 | Command retry validity | 15 minutes | 3 minutes for `restore-fault --fault reclamation-owner-crash` |
@@ -487,6 +490,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-lifetimes-verifiers` | The option rules of `lifetimes`, and its [verdicts](#lifetimes) against synthetic ledgers: records enriched with their branch's profile, with an ignored lower or equal timestamp's version, or before a replacement applied; a lost parked record; repeats with and without a fault, before and past the milestone; generated rows of a state never held or going back; malformed and lost windows; a rotation that evicted nothing; an expiring branch that never expired or kept its first profile; a lost late record; and buffered records that were not held or waited for their flush interval |
 | `just test-chaos-endpoint-verifiers` | The option rules of `endpoints`, and its [route and WebSocket verdicts](#endpoints) against synthetic ledgers: accepted records that reach both domains, or a withdrawn domain's route; a lost, repeated, altered or unsent record; a record never accepted or abandoned; a client that stopped early; a bound route that answered 404; a retained connection that was refused with 1013, closed otherwise or not probed; a delivered probe; and a lost, repeated or altered frame |
 | `just test-chaos-correctness-harness` | The [correctness harness](#correctness-reproductions) against stand-ins and synthetic evidence: the rules of `--expect-failure`; a burst's record and accepted ledger, including a producer that delivered part of it; negative-outcome counters that stayed, rose through ended waits, failed trees or unsent records, went back, are missing, or cannot be read; message-error counters that rose, went back or cannot be read, and only of the named node; the strict verdict on an exact delivery, on replay duplicates, a lost, changed or unexpected record, rising counters, an error event inside the window, an expected error event counted apart from them, a quiet window an observer did not follow throughout, and sources that share an event ID; its expected failures reported once and never delivered, delivered, reported short or over, beside another error event or a lost record, not accepted, or without their counters; and every outcome of an expected failure |
+| `just test-chaos-acknowledgements` | What [acknowledgements](#acknowledgements) observes, with only the required run tools on the `PATH`: the refused oversized row in node 1's log, and not a log without it, one Docker could not read, or a refusal of another relay's row or for another node; both rows at the junction; the oversized source's replay; the healthy source's acknowledgement; and the output row. Also a wait that needs a program the host does not have, which ends as a setup error naming it, and one whose container lacks a program, which times out |
 | `just test-chaos-key-failures` | The option rules of [key-failures](#key-failures), its fixture generator, and its strict verdict with expected failures on the fixed deduplicator and on one that gives every failing record the same empty key |
 | `just test-chaos-graceful-stop` | The option rules of [graceful-stop](#graceful-stop), its fixture generator, and the verdict of its `STOP` answer on a plain answer, one saying nothing was cut, a silent cut, a reported cut, an enforced stop and a refused one |
 | `just test-chaos-correlator-comparison` | The option rules of [correlator-comparison](#correlator-comparison), its fixture generator and the split of its orders between their two sources, the [expected pairs](#expected-pairs) of its sides, earliest first among twin orders, the strict verdict of pairs with the correlator's reports as expected error events, and its verdict over the reported comparison failures: every failure reported once, none, more than failed, and evidence that cannot be judged |
@@ -991,7 +995,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `graceful-stop` | 3 | A domain `STOP` while records rest in every buffer and a slow destination holds a publish on the wire, then a `START` | 1 s, and two [burst loads](#burst-loads) of an acknowledged and an unacknowledged source | 1,000, 1,800 s |
 | `mixed-instability` | 3 | A seeded or explicit plan of the families above, alone and combined | 1 s | Twice the planned timeline plus 15 minutes of records, at most 20,000; the duration plus the larger of the duration and 20 minutes, at most 6 hours |
 | `alteration-handover` | 1 or 3 | None; an alteration replaces a deduplicator holding 6,000 branches while a burst is in motion, after `DOMAIN_DRAIN_TIMEOUT` is lowered to 1.5 s | 1 s, and two burst loads per source | 1,000, 1,800 s |
-| `acknowledgements` | 3 | Separate Kafka sources feed a small row and an oversized row into one junction collector; node 2 refuses the oversized route's relay grant after the junction has handed the small row to its relay | 1 s, plus two scenario records | 24 baseline records, 900 s |
+| `acknowledgements` | 3 | Separate Kafka sources feed a small row and an oversized row into one junction collector; node 1 refuses the oversized row, which exceeds the receive bound node 2 announced, after the junction has handed the small row to its relay | 1 s, plus two scenario records | 24 baseline records, 900 s |
 | `key-failures` | 3 | None; a deduplicator whose key cannot be computed for every third record of the source without acknowledgements | 1 s, and one burst load per source | 1,000, 1,800 s |
 | `correlator-comparison` | 1 or 3 | None; a correlator holds 60 orders while 72 payments arrive, 12 of which cannot be compared with any order | 1 s, and one burst load per source | 1,000, 1,800 s |
 | `window-terminal` | 3 | `RELOCATE`, `DRAIN NODE`, a graceful restart and a quiesced backup and restore of an attached window, and results that fail downstream | 1 s, and five burst loads per source | 180, 1,800 s |
@@ -1811,8 +1815,14 @@ The run proceeds in order:
    Its readiness and the schedule its own status reports are recorded. The survivors must keep
    delivering throughout the window.
 6. Healing must restore default rules and an open matrix. Within 90 seconds, the former owner must
-   then log runtime admission, no earlier than the start of the heal and after logging that it
-   waited for linearizable consensus catch-up.
+   then log runtime admission, no earlier than the start of the heal. It must also have waited for
+   linearizable consensus catch-up before that admission. The samples of step 5 show the wait when
+   they pass, and the node's warning `runtime execution is waiting for linearizable consensus
+   catch-up` shows it when it precedes the admission. The node logs that warning only when an
+   admission read fails ([Recovered Ownership Is
+   Fenced](./shutdown.md#recovered-ownership-is-fenced)). A read that stays
+   pending until the link returns fails nothing, so a former owner that already knew its leader
+   can wait the whole isolation without one. `admission.json` names the evidence it used.
 7. Within 150 seconds, every node must agree on a caught-up leader with every peer connected, and
    the former owner must report the changed owners through `DESCRIBE` and its own schedule. The
    consumer group must run only on the scheduled ingestor owner, output must advance, and a canary
@@ -2677,11 +2687,9 @@ paths, each with its own attached Kafka emitter and output topic:
   four branches keep evicting. A second attached reingestor crosses from that relay to
   `chaos_life_rotation_delivery` under the existing sixteen-instance parametrizer before the
   external emitter. The exact delivery oracle thus tests the rotating relay while the emitter
-  retains pending publication under its own stable branch lifetime. Directly sharing the two-instance
-  branch with the emitter would also exercise intentional emitter-buffer retirement: its NoACK
-  can replay an ingestor's other successful paths before any injected fault. Dedicated emitter
-  lifecycle scenarios cover that discard contract; this fixture retains its strict pre-fault
-  exact-count, window, field and eviction assertions, its 500ms traffic cadence and its deadlines.
+  delivers what it received, since an emitter is not a part of any branch and no branch's removal
+  discards its rows. This fixture retains its strict pre-fault exact-count, window, field and
+  eviction assertions, its 500ms traffic cadence and its deadlines.
 
 Four pipelines have their own ingestors, which the run produces to directly:
 
@@ -2824,10 +2832,13 @@ order:
 - `cluster-restart` kills every node and starts each from its own volume
 - `none` observes the healthy domain
 
-Before each round, one acknowledged `RELOCATE` moves the paced graph onto another node, or onto the
-voter itself for a graceful stop, and the cluster must be settled and connected. While a fault holds
-away from the graph, its windows must keep closing. After each round, the cluster must settle, every
-observer must tick again, and windows must close again.
+Before a crash, pause or partition, the controller drains the target voter, moving the branch
+ownership held by its parametrizer along with any other scheduled work. It uncordons the voter
+before the fault and uses `RELOCATE` to put the paced graph's readers, relays, window and writer on
+another node. A graceful stop starts with those components on the voter itself. The cluster must
+be settled and connected before the fault. While a fault holds away from the graph, its windows
+must keep closing. After each round, the cluster must settle, every observer must tick again, and
+windows must close again.
 
 **The clock verdict.** `verify-clock-evidence.sh` judges what the observers recorded, with these
 requirements:
@@ -3307,19 +3318,25 @@ Two acknowledged Kafka sources send one small healthy row and one oversized row 
 topics. Kafka settles each source's read batch independently. Both rows reach the same junction
 within its collection window. The junction sends the small row to the healthy relay and attempts
 the oversized row's route.
-The oversized relay runs on node 2 with a receive bound smaller than that row, so the grant is
-refused. The small row must reach the Kafka output once while the oversized source retries its
-row. The sources' acknowledgement timeout exceeds the junction's collection window, so a healthy
-row cannot replay merely because it is still waiting in the collector. The scenario confirms the
-refusal, the oversized source's replay and the healthy source's acknowledgement before judging the
-output. This exercises the independent external outcomes; a remote grant refusal does not by
-itself prove that the junction's failed-forward path ran in the same dispatch. Its verdict names
+The oversized relay runs on node 2 with a receive bound smaller than that row. The junction runs on
+node 1, which knows the bound node 2 announced, so node 1 refuses the row before it asks for a
+grant. The small row must reach the Kafka output once while the oversized source retries its row.
+The sources' acknowledgement timeout exceeds the junction's collection window, so a healthy row
+cannot replay merely because it is still waiting in the collector.
+
+The scenario confirms the refusal, the oversized source's replay and the healthy source's
+acknowledgement before judging the output. It reads the refusal from node 1's log.
+`nervix_interconnect_relay_grant_refusals_total` counts only the grants a receiver refuses, so it
+stays zero here and says nothing about this refusal. The scenario exercises the independent external
+outcomes; the refusal does not by itself prove that the junction's failed-forward path ran in the
+same dispatch. Its verdict names
 `oversized-grant-not-refused`, `source-replay-not-observed`, `healthy-source-unacknowledged` and
 `healthy-row-wrong-count`; the last symptom includes a missing row, a duplicate row or a row with
 the wrong identity. The exact
 rows and observations are in `acknowledgements/`, with the verdict copied to
 `results/acknowledgements-progress.json` and `results/symptoms.json`.
-The soak suite includes this scenario as its `acknowledgements` entry.
+The soak suite includes this scenario as its `acknowledgements` entry. `just
+test-chaos-acknowledgements` runs the scenario's observations without Docker.
 
 ### Key Failures
 
@@ -4271,9 +4288,9 @@ The `plan` job reads the shards and their budgets from `just chaos suite shards`
 image to its digest, so every shard runs the same immutable image. A manual run must name a digest.
 
 Each shard then runs on its own GitHub-hosted `ubuntu-24.04` Docker worker, with the 4 CPUs and 16
-GB the suite was qualified on. For a time the shards ran on Boat's workers instead, where a
-container's run, inspection or stop took 8 to 29 seconds against the 30-second bound of a fault
-operation: in Docker Build run 40987706437 three of fourteen soak shards failed their network
+GB the suite was qualified on. With a prior runner placement, a container's run, inspection or stop
+took 8 to 29 seconds against the 30-second bound of a fault operation: in Docker Build run
+40987706437 three of fourteen soak shards failed their network
 qualification, two at the 600-second cap of the controls and one whose control outlived its own
 120-second bound while cleaning up. The job works in this order:
 

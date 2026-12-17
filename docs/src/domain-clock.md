@@ -268,6 +268,11 @@ becomes available again. Metadata is bounded by current members and live joiners
 incarnation per node name; a replacement incarnation must attach for itself. Removing a domain or
 changing its authority fence ends every attachment for the preceding fence.
 
+The transport can temporarily take a receiver out of its live membership while its clock
+attachment still exists. If a send ends for that reason, the producer waits for the receiver to
+return and sends its newest pending tick as soon as it can reach that process. It keeps the same
+process fence. Replacing the attachment or shutting down cancels the wait.
+
 Each attachment or progress attempt has a two-second physical deadline. Failure waits on a
 200-millisecond physical backoff; attachment retries its current request and delivery retries the
 newest report. Replacement and terminal shutdown cancel the corresponding in-flight request and

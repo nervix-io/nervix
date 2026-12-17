@@ -900,6 +900,10 @@ impl SessionServiceImpl {
             }
             PersistentCommandRequestBody::Statement {
                 source: _,
+                statement: Statement::RotateContinuationSecret(_),
+            } => CommandExecutionEffect::RotateContinuationSecret { rotated: None },
+            PersistentCommandRequestBody::Statement {
+                source: _,
                 statement: Statement::StartDomain(start),
             } => {
                 request.domain.as_ref().ok_or_else(|| {
@@ -1256,6 +1260,9 @@ impl SessionServiceImpl {
                 identity,
                 member_at_admission,
             } => Box::pin(self.drop_admitted_node(identity, member_at_admission)).await,
+            CommandExecutionEffect::RotateContinuationSecret { rotated } => {
+                Box::pin(self.rotate_continuation_secret(&execution.reference, rotated)).await
+            }
             CommandExecutionEffect::Restore(restore) => {
                 Box::pin(self.execute_restore(execution, *restore)).await
             }

@@ -37,7 +37,7 @@ use nervix_models::{
 
 use self::link::{ClientProducerLinkItem, ForwardedProducer, ProducerLinks};
 pub(in crate::application) use self::link::{OwnerShare, OwnerShares};
-use super::client_link_bounds::ClientLinkBounds;
+use super::{client_endpoint_availability::LinkSince, client_link_bounds::ClientLinkBounds};
 use crate::runtime::{
     ClientProducerEvents, ClientProducerHandle, ClientProducerOpenRequest, ClientProducerRetention,
     ClientSubmissionId, OpenedClientProducer, Runtime,
@@ -85,6 +85,18 @@ pub(in crate::application) enum ProducerRoute {
     Local(ClientProducerHandle),
     /// Over the link to the node that executes the ingestor.
     Forwarded(ForwardedProducer),
+}
+
+/// Why a producer was not attached to the client ingestor of the node that executes it.
+pub(in crate::application) enum ProducerOpenFailure {
+    /// The node that executes the ingestor refused it; this node's own runtime when it is that
+    /// node.
+    Refused(ClientProducerRefusal),
+    /// The link to the node that executes the ingestor ended before that node answered.
+    LinkEnded(LinkSince),
+    /// The node that executes the ingestor did not answer within the open's deadline, over a link
+    /// that did not end.
+    Unanswered,
 }
 
 /// A route that took no batch: the link to the node that executes the ingestor already ended, so
@@ -193,7 +205,7 @@ impl ClientProducerRouter {
         &self,
         owner: &ClusterNodeName,
         open: ProducerOpen,
-    ) -> Result<OpenedRoute, ClientProducerRefusal> {
+    ) -> Result<OpenedRoute, ProducerOpenFailure> {
         if *owner != self.local_node {
             return self.links.open(owner, open).await;
         }
@@ -218,7 +230,11 @@ impl ClientProducerRouter {
             description,
             handle,
             events,
-        } = self.runtime.open_client_producer(request).await?;
+        } = self
+            .runtime
+            .open_client_producer(request)
+            .await
+            .map_err(ProducerOpenFailure::Refused)?;
         Ok(OpenedRoute {
             description,
             route: ProducerRoute::Local(handle),

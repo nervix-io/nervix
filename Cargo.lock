@@ -4475,7 +4475,7 @@ checksum = "17e2ac29387b1aa07a1e448f7bb4f35b500787971e965b02842b900afa5c8f6f"
 [[package]]
 name = "h2"
 version = "0.4.21"
-source = "git+https://github.com/nervix-io/h2.git?rev=1799e262b00fdaa5c74ba1a5e49d3812f5c70f5e#1799e262b00fdaa5c74ba1a5e49d3812f5c70f5e"
+source = "git+https://github.com/nervix-io/h2.git?rev=36781ab409b9e7f097b24db8d468c1111a78dcea#36781ab409b9e7f097b24db8d468c1111a78dcea"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -6865,10 +6865,6 @@ name = "nervix-branches"
 version = "0.1.0-dev"
 dependencies = [
  "ahash",
- "alloc_count",
- "bolero",
- "criterion 0.5.1",
- "imbl",
  "indexmap 2.14.2",
  "meticulous",
  "nervix-models",
@@ -15612,7 +15608,7 @@ dependencies = [
 [[package]]
 name = "zeromq"
 version = "0.4.1"
-source = "git+https://github.com/nervix-io/zmq.rs.git?rev=775ff3209f45e885a4fac8b814caa0172fd63f3a#775ff3209f45e885a4fac8b814caa0172fd63f3a"
+source = "git+https://github.com/nervix-io/zmq.rs.git?rev=311e6119b0d277d40960673044c3ea257bbc8871#311e6119b0d277d40960673044c3ea257bbc8871"
 dependencies = [
  "async-trait",
  "asynchronous-codec",

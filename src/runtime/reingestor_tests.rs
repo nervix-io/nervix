@@ -51,17 +51,11 @@ async fn reingestor_parametrized_entrypoint_splits_precomputed_keys_with_arrow_f
         0,
         Vec::new(),
         None,
-        RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+        RelayPartitioning::Whole,
         nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ));
     let owner_task = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &root_relay,
-            Unit::SINGLE,
-            services.clone(),
-            RelayRetention::default(),
-        )
+        .spawn_relay_owner_task(&domain, &root_relay, Unit::SINGLE, services.clone(), None)
         .expect("a whole relay schedules its single unit");
     let schema = test_schema(&[("tenant", ParseAsType::String), ("value", ParseAsType::U32)]);
     let template = BranchTemplate {
@@ -401,17 +395,11 @@ async fn reingestor_parametrized_entrypoint_reuses_existing_branches() {
         0,
         Vec::new(),
         None,
-        RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+        RelayPartitioning::Whole,
         nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ));
     let owner_task = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &root_relay,
-            Unit::SINGLE,
-            services.clone(),
-            RelayRetention::default(),
-        )
+        .spawn_relay_owner_task(&domain, &root_relay, Unit::SINGLE, services.clone(), None)
         .expect("a whole relay schedules its single unit");
     let schema = test_schema(&[("tenant", ParseAsType::String), ("value", ParseAsType::U32)]);
     let template = BranchTemplate {
@@ -542,13 +530,7 @@ async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
     let relay = named("tenant_orders");
     let output_services = test_relay_boundary_services();
     let owner_task = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &relay,
-            Unit::SINGLE,
-            output_services.clone(),
-            RelayRetention::default(),
-        )
+        .spawn_relay_owner_task(&domain, &relay, Unit::SINGLE, output_services.clone(), None)
         .expect("a whole relay schedules its single unit");
     let mut output_subscription = output_services.subscription_receiver();
     let schema = test_schema(&[

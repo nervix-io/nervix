@@ -17,8 +17,9 @@
 //!   It also registers causal reply/pause ordering checks for command recovery probes and
 //!   the in-process status reader's committed-uniform readiness cases, and the client suite's
 //!   declared action/confirmation exchange.
-//!   It also registers focused feature-file, directory and glob selection regressions, and the run
-//!   slots each scenario suite takes from the CPUs the sizing owner grants it.
+//!   It also registers focused feature-file, directory and glob selection regressions, those of
+//!   the step a running scenario publishes, and the run slots each scenario suite takes from the
+//!   CPUs the sizing owner grants it.
 //! - **Depends on.** The node-liveness, node-startup, node-stop, phase-deadline, status-request,
 //!   port-pool, node-bound address, process-cluster convergence, cluster-teardown, scenario-phase,
 //!   suite-watchdog, Redis-client, HTTP-receiver, Iceberg-catalog-gate, SQS-answer-script, backup phase, snapshot receive memory, gRPC-receiver,
@@ -182,6 +183,10 @@ mod scenario_schedule;
 mod scenario_shard;
 #[path = "common/scenario_shard_tests.rs"]
 mod scenario_shard_tests;
+#[path = "common/scenario_steps.rs"]
+mod scenario_steps;
+#[path = "common/scenario_steps_tests.rs"]
+mod scenario_steps_tests;
 #[path = "common/scenario_weight_tests.rs"]
 mod scenario_weight_tests;
 #[path = "common/server_executable.rs"]
@@ -5446,7 +5451,7 @@ mod tests {
     /// so the regressions that drive it run one at a time. Two of them running together would see
     /// each other's scenarios and stop each other's nodes. It is an async mutex because a
     /// regression holds it across the budget it waits out.
-    static WATCHDOG_REGRESSIONS: LazyLock<nervix_primitives::sync::Mutex<()>> =
+    pub(crate) static WATCHDOG_REGRESSIONS: LazyLock<nervix_primitives::sync::Mutex<()>> =
         LazyLock::new(|| nervix_primitives::sync::Mutex::new(()));
 
     /// A suite budget short enough that a regression reaches its expiry at once. Every regression

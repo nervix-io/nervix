@@ -941,10 +941,12 @@ export CHAOS_TRAFFIC_DIR="${artifact_dir}/traffic"
 export CHAOS_SCRIPT_DIR="${script_dir}"
 export CHAOS_NODE_COUNT="${node_count}"
 if [[ "${scenario}" == pause-resume || "${fault}" == *-pause ]]; then
-    # Election timeouts are six to twelve heartbeats, so this heartbeat gives 9s to 18s: a short
-    # pause stays far below the shortest of them, and a long one fails over within its wait.
-    export CHAOS_RAFT_HEARTBEAT_INTERVAL=1500ms
     export CHAOS_NODE_UNAVAILABILITY_TIMEOUT=15s
+    if [[ "${scenario}" != domain-time ]]; then
+        # Election timeouts are six to twelve heartbeats. This leaves room for short pauses
+        # without an election. Domain-time uses the same election timing for every voter fault.
+        export CHAOS_RAFT_HEARTBEAT_INTERVAL=1500ms
+    fi
 fi
 # The continuous load produces one fixture record per interval.
 case "${scenario}" in
@@ -1348,6 +1350,17 @@ kcat() {
     compose run --rm --no-deps -T kcat "$@"
 }
 
+# Bash calls this when a command names no program on the PATH. A condition can turn that failure into
+# any status, and a container that lacks a program also answers 127, so the name left here is what
+# tells wait_for that this host could not evaluate its condition.
+command_not_found_handle() {
+    printf '%s: line %s: %s: command not found\n' "${BASH_SOURCE[1]}" "${BASH_LINENO[0]}" "$1" >&2
+    printf '%s\n' "$1" >"${artifact_dir}/diagnostics/missing-program.txt"
+    return 127
+}
+
+# Polls a condition until it holds. A condition that needs a program this host does not have never
+# holds, whatever the product did, so it ends the run as a setup error.
 wait_for() {
     local description="$1"
     local seconds="$2"
@@ -1357,6 +1370,9 @@ wait_for() {
         if "$@"; then
             printf 'ready: %s\n' "${description}"
             return 0
+        fi
+        if [[ -s "${artifact_dir}/diagnostics/missing-program.txt" ]]; then
+            setup_error "waiting for ${description} needs a program this host does not have: $(<"${artifact_dir}/diagnostics/missing-program.txt")"
         fi
         sleep 1
     done

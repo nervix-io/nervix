@@ -449,7 +449,9 @@ fn failed_restorations_follow_the_gap_and_keep_only_the_newest_unread_one() {
         &first_retry,
         SubscriptionRestorationCause::Unavailable,
         "relay 'events' is starting".to_string(),
-        Duration::from_secs(1)
+        RestorationWait::Retry {
+            after: std::time::Duration::from_secs(1),
+        }
     ));
     let second_retry = desired
         .retry(&name("watch"), &second_generation)
@@ -459,7 +461,9 @@ fn failed_restorations_follow_the_gap_and_keep_only_the_newest_unread_one() {
             &first_retry,
             SubscriptionRestorationCause::Unavailable,
             "stale".to_string(),
-            Duration::from_secs(1)
+            RestorationWait::Retry {
+                after: std::time::Duration::from_secs(1),
+            }
         ),
         "an attempt that was retried reports nothing more"
     );
@@ -468,7 +472,9 @@ fn failed_restorations_follow_the_gap_and_keep_only_the_newest_unread_one() {
         &second_retry,
         SubscriptionRestorationCause::InTransaction,
         "the session holds a transaction".to_string(),
-        Duration::from_secs(2)
+        RestorationWait::Retry {
+            after: std::time::Duration::from_secs(2),
+        }
     ));
 
     assert_eq!(next_reported(&desired), Some(interrupted("watch", 1)));
@@ -479,7 +485,9 @@ fn failed_restorations_follow_the_gap_and_keep_only_the_newest_unread_one() {
                 subscription: handle("watch", 1),
                 cause: SubscriptionRestorationCause::InTransaction,
                 message: "the session holds a transaction".to_string(),
-                retry_after: Duration::from_secs(2),
+                wait: RestorationWait::Retry {
+                    after: std::time::Duration::from_secs(2),
+                },
             }
         ))
     );
@@ -491,7 +499,9 @@ fn failed_restorations_follow_the_gap_and_keep_only_the_newest_unread_one() {
             &second_retry,
             SubscriptionRestorationCause::Unavailable,
             "too late".to_string(),
-            Duration::from_secs(4)
+            RestorationWait::Retry {
+                after: std::time::Duration::from_secs(4),
+            }
         ),
         "a restoration whose exchange ended reports nothing more"
     );

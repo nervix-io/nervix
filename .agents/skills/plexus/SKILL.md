@@ -234,7 +234,10 @@ For materialized relay inspection, read [Relay → Inspect Materialized State](.
 for selector, LIMIT/AFTER and FORMAT clause order, typed rows, sensitivity and stale continuations.
 Use `DESCRIBE RELAY <relay>` for per-unit branch, row and byte counts.
 Before explaining a refusal, a count or a continuation of any `SHOW ... STATE` read, read
-[State Inspection](../../../docs/src/state-inspection.md) for how the read is answered.
+[State Inspection](../../../docs/src/state-inspection.md) for how the read is answered. A
+continuation is sealed: pass it back verbatim, never decode or build one, and expect
+`stale_continuation` after `ROTATE CONTINUATION SECRET;`, which [State Inspection →
+Continuations](../../../docs/src/state-inspection.md#continuations) describes.
 For the rows a reorderer holds or a correlator's pending records, read
 [Processors → Inspect Held Rows](../../../docs/src/processors.md#inspect-held-rows) and
 [Inspect Pending Records](../../../docs/src/processors.md#inspect-pending-records); they take the
@@ -692,8 +695,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     which also receives a failed ingestor `PARAMETRIZED BY ... SET`, and expressions that can fail
     stay out of deduplication keys, reorderer `BY`, `CORRELATE WHERE`, inferencer `INPUTS`, and a
     reingestor's `PARAMETRIZED BY ... SET`, which have no error route;
-  - `IN` sets hold non-null constants of the operand's exact type, and string positions count from
-    1 while `nth`, `slice`, and JSON path indexes count from 0;
+  - equality and membership return required `BOOL`. Two `NULL` values compare equal, a simple
+    `CASE` can match `WHEN NULL`, and `IN` sets can contain `NULL` alongside constants of the
+    operand's exact type. See [Comparison And Equality](../../../docs/src/filter-map-functions.md#comparison-and-equality);
+  - string positions count from 1 while `nth`, `slice`, and JSON path indexes count from 0;
   - write the full target list type in `AS` or `TRY_CAST` and check its nesting depth against the
     operand. Use [Lists](../../../docs/src/filter-map-functions.md#lists) for accepted conversions
     and failure handling;
@@ -827,8 +832,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   same payload schema. Unlike ordinary processors, those inputs may use differently named
   branches. Keep collection separate per source relay and branch, and remember that one
   node-wide materialized dependency or message-error relay must be exact-branch compatible with
-  every source. Check [emitter retention](../../../docs/src/emitters.md#branch-semantics) when
-  combining inputs, long flush intervals or required materialized-state waits.
+  every source. An emitter is not a part of any branch: a branch's removal, by TTL or by the limit,
+  never discards rows it holds, so a long flush interval costs latency, not rows. Check
+  [branch semantics](../../../docs/src/emitters.md#branch-semantics) when combining inputs, long
+  flush intervals or required materialized-state waits.
 - Give every emitter an explicit transport-supported `MODE` as the final emitter subclause before
   `ENCODE USING`. Include every required variable: all modes declare `RETRY POLICY BACKOFF <d> MAX
   <d>`; asynchronous confirming modes also declare `ACK SEQUENTIAL` or `ACK PARALLEL MAX <n>` and

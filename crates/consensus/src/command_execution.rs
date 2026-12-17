@@ -16,6 +16,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
+    num::NonZeroU64,
     time::Duration,
 };
 
@@ -332,6 +333,12 @@ pub enum CommandExecutionEffect {
     DropNode {
         identity: ClusterNodeIdentity,
         member_at_admission: bool,
+    },
+    /// A `ROTATE CONTINUATION SECRET`. The consensus write that replaces the secret records the
+    /// generation it installed in `rotated`, so an execution resumed after a leader change only
+    /// waits for every live node to apply that generation and never rotates again.
+    RotateContinuationSecret {
+        rotated: Option<NonZeroU64>,
     },
     /// A restore, with the steps it has applied so far.
     Restore(Box<RestoreExecution>),
@@ -654,6 +661,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::ReleaseLicense { .. }
                 | CommandExecutionEffect::ActivateLicense { .. }
                 | CommandExecutionEffect::DropNode { .. }
+                | CommandExecutionEffect::RotateContinuationSecret { .. }
                 | CommandExecutionEffect::Restore(_),
             )
             | None => None,
@@ -678,7 +686,8 @@ impl CommandExecution {
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
                 | CommandExecutionEffect::ReleaseLicense { .. }
                 | CommandExecutionEffect::ActivateLicense { .. }
-                | CommandExecutionEffect::DropNode { .. },
+                | CommandExecutionEffect::DropNode { .. }
+                | CommandExecutionEffect::RotateContinuationSecret { .. },
             )
             | None => None,
         }
@@ -716,6 +725,15 @@ impl CommandExecution {
         outcome.as_ref()
     }
 
+    /// The continuation secret generation the `ROTATE CONTINUATION SECRET` this execution applies
+    /// installed, once the rotation committed.
+    pub fn continuation_secret_rotation(&self) -> Option<NonZeroU64> {
+        let CommandExecutionEffect::RotateContinuationSecret { rotated } = self.effect()? else {
+            return None;
+        };
+        *rotated
+    }
+
     /// The revision at which the `START` this execution applies started its domain, once the
     /// start committed.
     pub fn domain_start_revision(&self) -> Option<u64> {
@@ -735,6 +753,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::ReleaseLicense { .. }
                 | CommandExecutionEffect::ActivateLicense { .. }
                 | CommandExecutionEffect::DropNode { .. }
+                | CommandExecutionEffect::RotateContinuationSecret { .. }
                 | CommandExecutionEffect::Restore(_),
             )
             | None => None,
@@ -773,6 +792,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::ReleaseLicense { .. }
                 | CommandExecutionEffect::ActivateLicense { .. }
                 | CommandExecutionEffect::DropNode { .. }
+                | CommandExecutionEffect::RotateContinuationSecret { .. }
                 | CommandExecutionEffect::Restore(_) => None,
             },
             CommandExecutionState::Finished { request, .. } => match &request.evidence {
@@ -801,6 +821,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::ResolveOperation { .. }
                 | CommandExecutionEffect::StartDomain { .. }
                 | CommandExecutionEffect::DropNode { .. }
+                | CommandExecutionEffect::RotateContinuationSecret { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
                 | CommandExecutionEffect::ReleaseLicense { .. }
                 | CommandExecutionEffect::ActivateLicense { .. }
@@ -905,6 +926,7 @@ impl CommandExecution {
             | CommandExecutionEffect::ResolveOperation { .. }
             | CommandExecutionEffect::StartDomain { .. }
             | CommandExecutionEffect::DropNode { .. }
+            | CommandExecutionEffect::RotateContinuationSecret { .. }
             | CommandExecutionEffect::RotateLicenseClusterKey { .. }
             | CommandExecutionEffect::ReleaseLicense { .. }
             | CommandExecutionEffect::ActivateLicense { .. }

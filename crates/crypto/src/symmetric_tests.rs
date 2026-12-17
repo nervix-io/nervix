@@ -12,7 +12,7 @@
 use meticulous::{OptionExt as _, ResultExt as _};
 
 use crate::{
-    aead::{AeadError, Key, MAX_INVOCATIONS, Nonce, Sealer},
+    aead::{AeadError, Key, MAX_INVOCATIONS, Nonce, RandomNonceSealer, Sealer},
     kdf,
     key_wrap::{KeyWrapError, WrappedKey, WrappingKey},
     mac::LookupKey,
@@ -162,6 +162,61 @@ fn gcm_refuses_a_value_shorter_than_its_tag() {
         result.map_err(|report| *report.current_context()),
         Err(AeadError::SealedValueTooShort { length: 15 })
     );
+}
+
+#[test]
+fn gcm_with_module_nonces_opens_under_the_nonce_it_returns() {
+    // Every published vector opens under the key a random-nonce sealer seals with, so its values
+    // are the same AES-256-GCM the vectors pin; the nonce is the module's, not the caller's.
+    let secret = secret32(GCM_KEY);
+    let mut sealer = RandomNonceSealer::new(&secret);
+    let key = Key::new(&secret);
+    let plaintext = hex(GCM_PLAINTEXT);
+    let mut first = plaintext.clone();
+    let first_nonce = sealer
+        .seal_in_place_append_tag(b"aad", &mut first)
+        .assured("a vector plaintext is far below the limit");
+    let mut second = plaintext.clone();
+    let second_nonce = sealer
+        .seal_in_place_append_tag(b"aad", &mut second)
+        .assured("a vector plaintext is far below the limit");
+    assert_ne!(
+        first_nonce, second_nonce,
+        "the module draws a fresh nonce for each invocation"
+    );
+    assert_ne!(first, second, "two invocations never seal the same bytes");
+    assert_eq!(sealer.invocations(), 2);
+    for (nonce, mut sealed) in [(first_nonce, first), (second_nonce, second)] {
+        let opened = key
+            .open_in_place(nonce, b"aad", &mut sealed)
+            .assured("a sealed value opens under its key and returned nonce");
+        assert_eq!(opened, plaintext.as_slice());
+    }
+}
+
+#[test]
+fn gcm_with_module_nonces_refuses_the_invocation_after_its_limit() {
+    let secret = secret32(GCM_KEY);
+    let mut sealer = RandomNonceSealer::at_invocation(&secret, MAX_INVOCATIONS - 1);
+    let mut last = b"last".to_vec();
+    let nonce = sealer
+        .seal_in_place_append_tag(b"aad", &mut last)
+        .assured("the final permitted invocation seals");
+    let opened = Key::new(&secret)
+        .open_in_place(nonce, b"aad", &mut last)
+        .assured("the final permitted invocation opens");
+    assert_eq!(opened, b"last");
+    let mut refused = b"refused".to_vec();
+    let result = sealer.seal_in_place_append_tag(b"aad", &mut refused);
+    assert_eq!(
+        result.map_err(|report| *report.current_context()),
+        Err(AeadError::InvocationLimitReached)
+    );
+    assert_eq!(
+        refused, b"refused",
+        "a refused invocation leaves its plaintext untouched"
+    );
+    assert_eq!(sealer.invocations(), MAX_INVOCATIONS);
 }
 
 #[test]
@@ -327,6 +382,46 @@ fn bolero_gcm_opens_exactly_what_it_sealed_under_distinct_nonces() {
                         .key()
                         .open_in_place(nonce_again, &other_data, &mut original)
                         .is_err(),
+                    "different associated data is refused"
+                );
+            }
+        });
+}
+
+#[test]
+fn bolero_gcm_with_module_nonces_opens_exactly_what_it_sealed() {
+    bolero::check!()
+        .with_type::<SealCase>()
+        .with_iterations(128)
+        .with_max_len(4096)
+        .for_each(|case| {
+            let secret = SecretBytes::copy_from(&case.key);
+            let mut sealer = RandomNonceSealer::new(&secret);
+            let key = Key::new(&secret);
+            for (sealed_before, plaintext) in (0_u64..).zip(&case.plaintexts) {
+                assert_eq!(sealer.invocations(), sealed_before);
+                let mut buffer = plaintext.clone();
+                let nonce = sealer
+                    .seal_in_place_append_tag(&case.associated_data, &mut buffer)
+                    .assured("bounded generated plaintexts are far below the limit");
+                let mut altered = buffer.clone();
+                let mut other_data = buffer.clone();
+                let opened = key
+                    .open_in_place(nonce, &case.associated_data, &mut buffer)
+                    .assured("a value opens under its key and the nonce the module returned");
+                assert_eq!(opened, plaintext.as_slice());
+
+                let bit = usize::from(case.flip) % (altered.len() * 8);
+                altered[bit / 8] ^= 1 << (bit % 8);
+                assert!(
+                    key.open_in_place(nonce, &case.associated_data, &mut altered)
+                        .is_err(),
+                    "flipping any sealed bit is refused"
+                );
+                let mut longer = case.associated_data.clone();
+                longer.push(0);
+                assert!(
+                    key.open_in_place(nonce, &longer, &mut other_data).is_err(),
                     "different associated data is refused"
                 );
             }

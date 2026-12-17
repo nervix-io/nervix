@@ -51,9 +51,7 @@ use fjall::Database;
 use futures_util::{future::BoxFuture, stream::FuturesUnordered};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::{ApproxInto as _, CheckedApproxInto as _};
-use nervix_branches::{
-    BranchPresence, BranchRegistry, BranchSnapshotEntry, GetOrCreateBranch, OwnedBranches,
-};
+use nervix_branches::{BranchRegistry, BranchSnapshotEntry, GetOrCreateBranch};
 use nervix_checkpoint_replication::{Announcer, AnnouncerStep, CheckpointReplication};
 use nervix_dns::DnsResolver;
 use nervix_execution::{ChargedBytes, Executor};
@@ -170,15 +168,14 @@ use crate::{
     registry::{
         BranchAckBoundary, ClientIngestorPlan, ClientIngestorStartPlan, DomainActivationPlan,
         DynamicExecutionUpdate, EndpointIntakeStartPlan, EndpointRequestPlan, EntitySwapExecution,
-        EntrypointPlans, ErrorArmActionSpec, ErrorArmSpec, ErrorArmsSite, ErrorArmsSpec,
-        ErrorArmsSpecs, ExecutionDelta, ExecutionNode, ExecutionRevision, ExecutionUnit,
-        GeneratorExecutionPlan, GeneratorRoutePlan, HttpEndpointIngestorStartPlan,
-        HttpIngestorStartPlan, HttpRequestIngestorStartPlan, IngestorConnectorPlan,
-        IngestorInputPlan, IngestorSpec, IngestorStartPlan, KafkaIngestorStartPlan,
-        KafkaOffsetPlan, KafkaTopicIngestorStartPlan, LookupResourcePlan, LoweredConstruction,
-        MessageErrorCompileSchemas, MessageErrorRouteKey, MessageErrorRouteSpec,
-        MqttIngestorStartPlan, MqttTopicIngestorStartPlan, NatsIngestorStartPlan,
-        NatsStreamIngestorStartPlan, NatsSubjectIngestorStartPlan, ParametrizedNodeSpecs,
+        ErrorArmActionSpec, ErrorArmSpec, ErrorArmsSite, ErrorArmsSpec, ErrorArmsSpecs,
+        ExecutionDelta, ExecutionNode, ExecutionRevision, ExecutionUnit, GeneratorExecutionPlan,
+        GeneratorRoutePlan, HttpEndpointIngestorStartPlan, HttpIngestorStartPlan,
+        HttpRequestIngestorStartPlan, IngestorConnectorPlan, IngestorInputPlan, IngestorSpec,
+        IngestorStartPlan, KafkaIngestorStartPlan, KafkaOffsetPlan, KafkaTopicIngestorStartPlan,
+        LookupResourcePlan, LoweredConstruction, MessageErrorCompileSchemas, MessageErrorRouteKey,
+        MessageErrorRouteSpec, MqttIngestorStartPlan, MqttTopicIngestorStartPlan,
+        NatsIngestorStartPlan, NatsStreamIngestorStartPlan, NatsSubjectIngestorStartPlan,
         ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
         ParametrizedProcessorOutputSpec, ParametrizedProcessorOutputsSpec,
         ParametrizedProcessorSpec, PlannedClusterRevision, PlannedCodec, PlannedCodecWireFormat,
@@ -271,7 +268,7 @@ mod held_rows_journal;
 mod inferencer;
 mod inferencer_admission;
 pub use inferencer::OnnxRuntimeTelemetry;
-pub(crate) use inferencer::{OnnxRuntimeProbeError, onnx_runtime_library_path, probe_onnx_runtime};
+pub(crate) use inferencer::{onnx_runtime_library_path, probe_onnx_runtime};
 mod inferencer_archive;
 #[cfg(any(test, feature = "benchmarks"))]
 #[doc(hidden)]
@@ -474,7 +471,7 @@ pub(crate) use deduplicator_archive::{
     restored_keyspace_bytes,
 };
 use domain_clock::{
-    DomainCadenceOccurrence, DomainCadenceStart, DomainClockAccessResult, LogicalDeadline,
+    DomainCadenceOccurrence, DomainCadenceStart, LogicalDeadline,
     checked_add_duration_to_timestamp, wait_for_branch_deadline,
 };
 #[cfg(test)]
@@ -486,8 +483,6 @@ use domain_execution::{
     DomainExecution, DomainRoutingError, DomainRoutingSnapshot, MessageErrorCounters,
     ObservedDomainTick, RelayUnitRef, RuntimeDomainState,
 };
-#[cfg(test)]
-use domain_rebuild::branch_relays_from_plans;
 use emitter_buffer::{
     DeliveredAcknowledgements, EmitterBatchBuffer, EmitterBufferedMessages, EmitterHeldMessages,
     EmitterPublication, EmitterPublishBatch, ErrorRouteInputs, PublishReport, RouteSourceRows,
@@ -683,13 +678,11 @@ use reingestor::{
     PlannedReingestorInput, ReingestorInputConsumer, ReingestorRuntimes, ReingestorTask,
 };
 use relay_batch::build_stream_record_batch_preserving_acks;
-#[cfg(any(test, feature = "benchmarks"))]
-use relay_boundary::RelayRetention;
 use relay_boundary::{
     BranchRelayDispatchGateLease, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild, OwnerDelivery,
     RelayBoundaryBuilder, RelayBoundaryFanout, RelayBoundaryFanoutMap, RelayBoundaryServices,
-    RelayBranchPresence, RelayBranchPresences, RelayOutboundSlot, RelayOwnerRoutes, RelayOwnerTask,
-    RelayRuntimeFanIn, RemoteRuntimeConsumer, addressable_count,
+    RelayOutboundSlot, RelayOwnerRoutes, RelayOwnerTask, RelayRuntimeFanIn, RemoteRuntimeConsumer,
+    addressable_count,
 };
 pub(in crate::runtime) use relay_channel::{
     OwnedRelayDispatchPermit, RelayDispatchGate, RelayDispatchGateHold, RelayDispatchGateLease,

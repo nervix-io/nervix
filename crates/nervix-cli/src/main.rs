@@ -1707,8 +1707,8 @@ fn format_subscription_event(event: &SubscriptionEvent) -> Vec<String> {
         )],
         SubscriptionEvent::RestorationFailed(failure) => vec![format!(
             "[events] subscription [{subscription}] notice: opening the subscription again failed \
-             because {}: {}; the next attempt follows in {:?}",
-            failure.cause, failure.message, failure.retry_after
+             because {}: {}; the next attempt follows {}",
+            failure.cause, failure.message, failure.wait
         )],
         SubscriptionEvent::ConsumerOverflow(_) => vec![format!(
             "[events] subscription [{subscription}] notice: the client event buffer filled; \
@@ -1745,8 +1745,8 @@ fn format_domain_clock_event(event: &DomainClockEvent) -> String {
         ),
         DomainClockEvent::RestorationFailed(failure) => format!(
             "[events] domain clock [{}] notice: attaching the clock again failed because {}: {}; \
-             the next attempt follows in {:?}",
-            failure.domain, failure.cause, failure.message, failure.retry_after
+             the next attempt follows {}",
+            failure.domain, failure.cause, failure.message, failure.wait
         ),
     }
 }
@@ -2827,7 +2827,9 @@ mod tests {
                 subscription: live_subscription(),
                 cause: nervix_client_core::SubscriptionRestorationCause::Unavailable,
                 message: "the serving node is catching up with committed domain state".to_string(),
-                retry_after: std::time::Duration::from_secs(2),
+                wait: nervix_client_core::RestorationWait::Retry {
+                    after: std::time::Duration::from_secs(2),
+                },
             },
         );
         assert_eq!(
@@ -2929,14 +2931,14 @@ mod tests {
                 domain: domain.clone(),
                 cause: nervix_client_core::DomainClockRestorationCause::InTransaction,
                 message: "client-local statements cannot be queued in a transaction".to_string(),
-                retry_after: std::time::Duration::from_secs(4),
+                wait: nervix_client_core::RestorationWait::TransactionEnd,
             },
         );
         assert_eq!(
             format_domain_clock_event(&refused),
             "[events] domain clock [sim] notice: attaching the clock again failed because the \
              session holds a transaction: client-local statements cannot be queued in a \
-             transaction; the next attempt follows in 4s"
+             transaction; the next attempt follows once the session's transaction ends"
         );
         let interrupted =
             DomainClockEvent::Interrupted(nervix_client_core::DomainClockInterruption { domain });

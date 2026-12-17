@@ -26,6 +26,7 @@ use nervix_consensus::{
 };
 use nervix_interconnect::{
     DomainClockAttachReceipt, DomainClockAttachRequest, DomainClockProgressRequest, RetryEnd,
+    Transport,
 };
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeName, DomainClockAdvancement, DomainClockAuthority,
@@ -136,7 +137,15 @@ impl DomainClockProgressDelivery {
         let peer_process_epoch = target.peer_process_epoch;
         let lifetime = target.lifetime.clone();
         let handle = nervix_primitives::task::spawn(async move {
-            Self::run(service, target, receiver, task_token).await;
+            Self::run(
+                &service.inner.interconnect,
+                #[cfg(feature = "testing")]
+                service.inner.runtime.fault_injection(),
+                target,
+                receiver,
+                task_token,
+            )
+            .await;
         });
         Self {
             latest,
@@ -165,27 +174,31 @@ impl DomainClockProgressDelivery {
     }
 
     async fn run(
-        service: SessionServiceImpl,
+        interconnect: &Transport,
+        #[cfg(feature = "testing")] fault_injection: &crate::ConfiguredFaultInjection,
         target: DomainClockAttachmentTarget,
         mut latest: watch::Receiver<Option<DomainClockProgressRequest>>,
         shutdown: CancellationToken,
     ) {
-        let interconnect = &service.inner.interconnect;
         let receiver = target.identity.node_id();
         let run = target.peer_process_epoch;
         // One subscription to the receiver's link serves every delivery of this target.
         let mut link = interconnect.link(receiver);
+        let mut retry_pending = false;
         loop {
             nervix_primitives::task::consume_budget().await;
-            let changed = nervix_primitives::select! {
-                biased;
-                _ = shutdown.cancelled() => return,
-                _ = target.lifetime.cancelled() => return,
-                changed = latest.changed() => changed,
-            };
-            if changed.is_err() {
-                return;
+            if !retry_pending {
+                let changed = nervix_primitives::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return,
+                    _ = target.lifetime.cancelled() => return,
+                    changed = latest.changed() => changed,
+                };
+                if changed.is_err() {
+                    return;
+                }
             }
+            retry_pending = false;
             let domain_id = match latest.borrow().as_ref() {
                 Some(request) => request.domain_id.clone(),
                 None => continue,
@@ -198,7 +211,7 @@ impl DomainClockProgressDelivery {
                 .until_answered_on(&mut link, || {
                     let request = latest.borrow_and_update().clone();
                     #[cfg(feature = "testing")]
-                    if let Some(broken) = service.inner.runtime.fault_injection().take_link_break(
+                    if let Some(broken) = fault_injection.take_link_break(
                         receiver,
                         crate::fault_injection::LinkBreakRequest::DomainClockProgress,
                     ) {
@@ -229,6 +242,18 @@ impl DomainClockProgressDelivery {
                 continue;
             };
             match RetryEnd::of(&error) {
+                Some(RetryEnd::MemberLeft) => {
+                    // The transport can withdraw a receiver while this attachment still owns its
+                    // delivery. Wait for transport membership and then resend the newest tick
+                    // under the same process fence, even if the clock has not published again.
+                    nervix_primitives::select! {
+                        biased;
+                        _ = shutdown.cancelled() => return,
+                        _ = target.lifetime.cancelled() => return,
+                        () = interconnect.target_returned(receiver) => {}
+                    }
+                    retry_pending = true;
+                }
                 Some(
                     RetryEnd::Unavoidable | RetryEnd::DeadlinePassed | RetryEnd::CallerStopped,
                 )
@@ -241,7 +266,7 @@ impl DomainClockProgressDelivery {
                          when it is published"
                     );
                 }
-                Some(RetryEnd::MemberLeft | RetryEnd::RunEnded | RetryEnd::TransportStopped) => {
+                Some(RetryEnd::RunEnded | RetryEnd::TransportStopped) => {
                     debug!(
                         domain = domain_id.as_str(),
                         node = %target.identity,
@@ -1215,6 +1240,106 @@ impl SessionServiceImpl {
 mod tests {
     use super::*;
     use crate::runtime::{Runtime, RuntimeEvent, report_observer::ReportLogObserver};
+
+    #[nervix_primitives::test]
+    async fn progress_resumes_when_the_same_clock_receiver_returns_to_membership() {
+        use nervix_models::{ClusterNodeIncarnation, DomainClockAuthorityRevision};
+
+        use crate::application::test_fixtures::{TestCertificateAuthority, test_teardown_ceiling};
+
+        let ca = TestCertificateAuthority::generate();
+        let authority = ClusterNodeName::parse("authority").assured("the test node name is valid");
+        let receiver = ClusterNodeName::parse("receiver").assured("the test node name is valid");
+        let sender = ca.interconnect("clock", &authority).await;
+        let peer = ca.interconnect("clock", &receiver).await;
+        let (observed, mut ticks) = watch::channel(0);
+        peer.register_handler::<DomainClockProgressRequest, _, _>(move |_, request| {
+            let observed = observed.clone();
+            async move {
+                observed.send_replace(request.progress.tick.tick_id);
+            }
+        })
+        .assured("the test receiver registers its clock progress handler once");
+        sender.register_outbound_target(receiver.clone(), peer.local_addr().into());
+
+        let authority_identity =
+            ClusterNodeIdentity::new(authority.clone(), ClusterNodeIncarnation::new(1));
+        let domain_id = DomainName::parse("clock").assured("the test domain name is valid");
+        let period = DomainClockPeriod::try_from(Duration::from_secs(1))
+            .assured("one second is a valid clock period");
+        let progress = |tick_id| DomainClockProgressRequest {
+            domain_id: domain_id.clone(),
+            progress: DomainClockProgress {
+                generation: 1,
+                authority_revision: DomainClockAuthorityRevision::INITIAL,
+                authority: authority_identity.clone(),
+                tick: DomainTick {
+                    tick_id,
+                    logical_timestamp: Timestamp::from_unix_nanos(0),
+                    wall_clock: Timestamp::from_unix_nanos(0),
+                    period,
+                },
+            },
+        };
+        let test_bound = Duration::from_secs(30);
+        nervix_primitives::time::timeout(test_bound, sender.request(&receiver, progress(1)))
+            .await
+            .assured("the clock can reach the receiver within the test bound")
+            .assured("the receiver accepted the first tick");
+        assert_eq!(*ticks.borrow_and_update(), 1);
+        let run = sender
+            .peer_run(&receiver)
+            .assured("the first tick authenticated the receiver");
+
+        sender.replace_live_nodes(&BTreeSet::from([authority.clone()]));
+        let (latest, pending) = watch::channel(None);
+        latest.send_replace(Some(progress(2)));
+        latest.send_replace(Some(progress(3)));
+        let shutdown = CancellationToken::new();
+        #[cfg(feature = "testing")]
+        let fault_injection = crate::ConfiguredFaultInjection::default();
+        let delivery = DomainClockProgressDelivery::run(
+            &sender,
+            #[cfg(feature = "testing")]
+            &fault_injection,
+            DomainClockAttachmentTarget {
+                identity: ClusterNodeIdentity::new(
+                    receiver.clone(),
+                    ClusterNodeIncarnation::new(1),
+                ),
+                revision: 1,
+                peer_process_epoch: run,
+                lifetime: CancellationToken::new(),
+            },
+            pending,
+            shutdown.clone(),
+        );
+        tokio::pin!(delivery);
+        assert!(
+            futures_util::poll!(delivery.as_mut()).is_pending(),
+            "the attachment must survive the transport marking its receiver unavailable"
+        );
+
+        sender.replace_live_nodes(&BTreeSet::from([authority, receiver.clone()]));
+        sender.register_outbound_target(receiver, peer.local_addr().into());
+        let tick = nervix_primitives::time::timeout(test_bound, async {
+            nervix_primitives::select! {
+                () = &mut delivery => panic!("the clock delivery ended before the receiver got a tick"),
+                changed = ticks.changed() => {
+                    changed.assured("the test receiver retains its tick sender");
+                    *ticks.borrow_and_update()
+                }
+            }
+        })
+        .await
+        .assured("the same receiver gets the latest tick after rejoining");
+        assert_eq!(tick, 3);
+
+        shutdown.cancel();
+        delivery.await;
+        sender.shutdown(test_teardown_ceiling()).await;
+        peer.shutdown(test_teardown_ceiling()).await;
+    }
 
     #[nervix_primitives::test]
     async fn runtime_report_chain_clock_events_and_logs() {
