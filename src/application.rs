@@ -1725,6 +1725,7 @@ impl Application {
             NodeLossJudge {
                 proposer: consensus.proposer(),
                 cluster: cluster.clone(),
+                metrics: runtime.metrics(),
                 shutdown: shutdown.clone(),
             }
             .spawn(),

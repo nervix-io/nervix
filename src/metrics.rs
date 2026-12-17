@@ -70,6 +70,7 @@ mod connector;
 mod control_plane;
 mod interconnection;
 mod maintenance;
+mod node_loss;
 mod restore_staging;
 mod session;
 mod storage_keys;
@@ -85,6 +86,8 @@ pub use interconnection::NodeObservations;
 use interconnection::{InterconnectionCollector, InterconnectionCollectorHandle};
 pub(crate) use maintenance::MaintenanceLoop;
 use maintenance::MaintenanceMetrics;
+use node_loss::NodeLossMetrics;
+pub(crate) use node_loss::{NodeLossProposalOutcome, NodeLossRuling};
 use restore_staging::RestoreStagingMetrics;
 pub(crate) use restore_staging::RestoreStagingObservation;
 pub(crate) use session::ClientTrafficMetrics;
@@ -1916,6 +1919,7 @@ struct PrometheusMetrics {
     command_execution: CommandExecutionMetrics,
     restore_staging: RestoreStagingMetrics,
     maintenance: MaintenanceMetrics,
+    node_loss: NodeLossMetrics,
     client_traffic: ClientTrafficMetrics,
     /// Registered empty and filled in once the node's transport, executor and consensus observer
     /// exist. See [`RuntimeMetrics::install_node_observations`].
@@ -2737,12 +2741,14 @@ impl PrometheusMetrics {
         let command_execution = CommandExecutionMetrics::register(&registry);
         let restore_staging = RestoreStagingMetrics::register(&registry);
         let maintenance = MaintenanceMetrics::register(&registry);
+        let node_loss = NodeLossMetrics::register(&registry);
         let client_traffic = ClientTrafficMetrics::register(&registry);
         Self {
             registry,
             command_execution,
             restore_staging,
             maintenance,
+            node_loss,
             client_traffic,
             interconnection,
             messages_total,
@@ -4833,6 +4839,16 @@ impl RuntimeMetrics {
     /// One pass of a control-plane maintenance loop.
     pub(crate) fn record_maintenance_pass(&self, maintenance: MaintenanceLoop) {
         self.series.prometheus.maintenance.record_pass(maintenance);
+    }
+
+    /// One change to the recorded node loss verdicts that this node's loss judge proposed, and
+    /// how consensus answered it.
+    pub(crate) fn record_node_loss_proposal(
+        &self,
+        ruling: NodeLossRuling,
+        outcome: NodeLossProposalOutcome,
+    ) {
+        self.series.prometheus.node_loss.record(ruling, outcome);
     }
 
     /// Bytes restore staging maintenance reclaimed outside a whole sweep.
