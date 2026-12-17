@@ -92,8 +92,8 @@ did not run.
 
 ### The Registered Families
 
-The four families of [EPIC: Kani proofs for critical Nervix
-code](https://app.clickup.com/t/86bd9bc1c) are the reference cases:
+The registered families cover the decisions listed below.
+[EPIC: Kani proofs for critical Nervix code](https://app.clickup.com/t/86bd9bc1c)
 
 | Family | Package | Proofs | Domain | Owner |
 | --- | --- | --- | --- | --- |
@@ -101,6 +101,7 @@ code](https://app.clickup.com/t/86bd9bc1c) are the reference cases:
 | Bounded writes | `nervix-bounded-write` | `bounded-write-accept`, `bounded-write-refuse`, `bounded-write-outcome`, `bounded-write-sticky-example` | Bounded sequences: up to three writes of zero to four arbitrary bytes under limits of one to twelve bytes, with every encoder result | [Value Models](./wire-schema-binding.md#value-models) |
 | Replica checkpoint progress | `nervix-checkpoint-replication` | `replica-progress-report`, `replica-progress-holding`, `replica-progress-awaiting` | Bounded sequences of up to four reports over three replica identities, every membership, full-width `u64` revisions | [Checkpoint replication](./data-plane-concurrency.md#checkpoint-replication) |
 | Whole-unit durations | `nervix-duration-interchange` | `duration-write-` and `duration-read-` for `nanoseconds`, `microseconds`, `milliseconds` and `seconds` | Full width: every `i64` nanosecond count written under every rounding rule, every `i128` whole count read | [Encoding Rules](./wire-schema-binding.md#encoding-rules) |
+| Parametrizer branch shares | `nervix-models` | `branch-shares-limit`, `branch-shares-partition`, `branch-shares-unit`, `branch-shares-groups` | Full width: every positive `u64` total, positive `u16` count for direct and inherited layouts, and `u32` partition index | [The Branch Maximum](./relay.md#the-branch-maximum) |
 
 Each family's decision meets all four criteria. The relay decides whether a batch fits, and a
 one-byte error keeps a batch waiting when it fits or admits one that does not. Its packed budget
@@ -110,7 +111,17 @@ to split an oversized result must tell a full buffer from a bad encoding. The pr
 decides which replicas hold a checkpoint, and a stale report counted as current misstates what
 recovery can rely on. The duration conversion decides which whole number a duration becomes, and a
 tie rounded the wrong way or a count past the range changes a value without the rule the codec
-wrote.
+wrote. The branch share rule decides how many live branches each partition may hold. Its proofs
+check the remainder boundary, the shares of scheduled units, and the groups shown by
+`DESCRIBE PARAMETRIZER`. The groups cover all partitions in order and add up to the effective
+maximum, including one branch per partition when the resolved count exceeds the declared total.
+The limit proof checks the declared inputs and the effective limit, and checks native division at
+the single-partition boundary and at the largest total and count. The partition and group proofs
+check the production operations for every quotient and remainder that native unsigned division
+can supply. The unit proof checks which partition's share the production code requests and returns.
+The group proof checks the weighted sum by counting its terms. With quotient `q`, remainder
+`r` and `P` partitions, the groups must contribute `P` shares of `q` plus exactly `r` extra
+branches. When `q` is zero, all `P` partitions contribute an extra branch instead.
 
 ### Where Another Method Owns The Claim
 
@@ -236,8 +247,8 @@ unsatisfiable, unreachable or undetermined witness fails it.
 Witnesses name the cases a reviewer would look for first: both extremes of each input, an exact
 fit and the first byte past it, a limit lowered below the bytes already held, both half ties of a
 rounding rule, the first count past each end of a range, an empty membership and an outsider, a
-duplicate and an older report, the last generation of a slot. The registered proofs declare 120
-witnesses between them.
+duplicate and an older report, the last generation of a slot, and both sides of the branch share
+remainder boundary.
 
 ### Solver Budgets
 
@@ -265,6 +276,7 @@ ClickUp task. The mutation is never committed. The families were qualified this 
 | Bounded writes | The refusal latch removed | A one-byte write accepted after a refused two-byte write under a three-byte limit |
 | Replica progress | `>=` changed to `==` when a report is recorded | A stale report overwriting a newer one, failing the changed-flag assertion |
 | Whole-unit durations | The halfway comparison weakened | -1,500,000,000 nanoseconds written as -1 second instead of -2 |
+| Parametrizer branch shares | The remainder boundary made inclusive, then the minimum share removed in a separate run | An extra share and an overflow at the boundary, and a partition with no share after removing the minimum |
 
 The runner itself is qualified the same way: an impossible witness, a harness missing from the
 inventory and an unwinding bound too small for the registered depth each fail the run. The proofs

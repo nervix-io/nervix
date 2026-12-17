@@ -223,11 +223,12 @@ archive; see [Restore Streams](#restore-streams).
 - **T-6.** A client MUST NOT resend a frame that ended its call with `OUT_OF_RANGE` or `INTERNAL`,
   because the server found the frame oversized or malformed.
 - **T-7.** A WebSocket client MUST expect its session to end with a `SessionEnding` whose reason is
-  a `LeaderRedirect` when it opens on a node that does not lead, and when its node observes that
-  another node leads. It then reconnects to the named leader's `web_console_uri` with the path
-  `/console/ws`, or backs off and retries when the redirect names no endpoint. While its node knows
-  no leader, during an election, the session stays open, and a request that needs the leader is
-  answered with a `LeaderRedirect`.
+  a `LeaderRedirect` when its node observes that another node leads, at once when it opens on such a
+  node. It then reconnects to the named leader's `web_console_uri` with the path `/console/ws`. While
+  its node knows no leader, or no console endpoint of the leader, the session stays open, also when it
+  opened then: `LeadershipObserved` tells the client so, and a request that needs the leader is
+  answered with a `LeaderRedirect` that names no console. The client then waits for the observation
+  that its node leads, or for the redirect.
 - **T-8.** A client MUST bound every application wait with a deadline of its own. The node's
   [listener bounds](node-settings.md#listener-bounds), HTTP/2 keepalive and idle expiry detect
   transport liveness; they do not establish an application request deadline. A close caused by
@@ -1377,7 +1378,7 @@ beside the probes and the representation properties.
 | F-3, F-4, F-7, F-8, D-6, E-3 (console) | `an_unreadable_reply_preserves_the_whole_command_and_issue_order`, `an_unreadable_split_reply_preserves_the_whole_command_and_issue_order`, `an_unreadable_joined_reply_keeps_its_command`, `an_unreadable_visual_create_keeps_waiting_for_its_own_outcome` and `an_unreadable_split_visual_create_keeps_waiting_for_its_own_outcome` in `nervix-web-console`; `An unreadable REPL reply interrupts the session and recovers its command once` and `An unreadable visual Create reply interrupts the session and recovers its command once` in `unreadable_replies.feature`, each for decoder refusal and split-transfer failure on one and three nodes |
 | T-1 to T-6 | `Authentication, framing and protocol failures end a native session with their status` and `The console WebSocket closes a connection that sends something other than a session frame` in `session_protocol.feature`; `Repeated refused credentials are paced for <username> on <cluster_size> nodes` in `client_traffic.feature`; `non_frame_messages_end_the_connection_with_a_close_code` |
 | T-3a | Every scenario of `backup_restore.feature` in the web console suite; `a_console_download_answers_its_request_and_closes_normally`, `a_console_restore_is_answered_once_its_declared_bytes_arrived`, `a_console_restore_whose_client_leaves_early_is_not_answered`, `a_second_request_on_a_console_download_breaks_the_call`, `a_console_download_stops_at_its_client_close_while_frames_remain`, and the shutdown cases in `nervix-server`; `each_console_websocket_refuses_the_frames_of_another_call` in `nervix-client-wire` |
-| T-7 | `Web console opened on a follower connects to the leader` and `Web console reconnects after leader switchover` in `connection_status.feature` |
+| T-7 | `Web console opened on a follower connects to the leader`, `Web console reconnects after leader switchover` and `Web console reports an unknown leader once and keeps its session while it waits` in `connection_status.feature`; `The console continues at the leader a redirect names without pausing` and `A command, an upload and a restore left without a leader continue at the next one` in `event_driven_waits.feature` |
 | T-9 | `Graceful shutdown cancels an accepted resource upload <progress>` in `shutdown_deadline.feature`; `a_call_its_stopping_node_ended_is_sent_again_under_its_identity` in `nervix-client-core` |
 | C-1 to C-7 | `request_identities_start_at_one_and_are_never_reused`, `response_reordering_cannot_take_another_requests_waiter`, `a_reply_no_request_waits_for_is_dropped`, `saturated_event_consumer_cannot_block_a_command_reply`, and `replies_reach_their_requests_in_whatever_order_they_arrive` in `nervix-client-core`; `untracked_domain_push_cannot_discard_a_pending_websocket_request`, `every_control_waits_for_a_place_in_the_session_request_window`, `superseding_a_lookup_does_not_release_its_server_request_place`, `a_waiting_transaction_attach_precedes_held_commands_and_releases_them`, and `ordered_requests_beyond_the_in_flight_limit_wait_in_order_for_earlier_replies` in the console; `Web console refuses a command past its outstanding requests and recovers once they complete` and `Web console completes its latest input after a full command request window drains` in `plexus_repl.feature` |
 | C-8 | `A malformed request is refused with a typed rejection and the session keeps serving` in `session_protocol.feature`; `a_rejected_request_surfaces_as_a_typed_error` |

@@ -941,10 +941,12 @@ export CHAOS_TRAFFIC_DIR="${artifact_dir}/traffic"
 export CHAOS_SCRIPT_DIR="${script_dir}"
 export CHAOS_NODE_COUNT="${node_count}"
 if [[ "${scenario}" == pause-resume || "${fault}" == *-pause ]]; then
-    # Election timeouts are six to twelve heartbeats, so this heartbeat gives 9s to 18s: a short
-    # pause stays far below the shortest of them, and a long one fails over within its wait.
-    export CHAOS_RAFT_HEARTBEAT_INTERVAL=1500ms
     export CHAOS_NODE_UNAVAILABILITY_TIMEOUT=15s
+    if [[ "${scenario}" != domain-time ]]; then
+        # Election timeouts are six to twelve heartbeats. This leaves room for short pauses
+        # without an election. Domain-time uses the same election timing for every voter fault.
+        export CHAOS_RAFT_HEARTBEAT_INTERVAL=1500ms
+    fi
 fi
 # The continuous load produces one fixture record per interval.
 case "${scenario}" in
