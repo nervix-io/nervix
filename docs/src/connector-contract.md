@@ -1312,7 +1312,10 @@ the listener's ingestor read nor makes the host reconnect. A listening ZeroMQ cl
 ZeroMQ driver fork, counts a connection from its accept until it closes and closes one beyond the
 ceiling at once, so a PULL socket holds at most `max_connections` messages of `max_message_size`
 bytes and a PUSH socket at most `max_connections` handshakes, and after each handshake one PING
-command of at most 32 bytes while it skips the peer's heartbeats. UDP admission separately drops and counts
+command of at most 32 bytes while it skips the peer's heartbeats. A place is held only while its
+peer's handshake is on time: a listening ZeroMQ client also requires `handshake_timeout_ms`, and
+its socket closes a peer that has not completed its ZMTP handshake by then, which frees the place
+a silent program would otherwise keep. UDP admission separately drops and counts
 a datagram above `max_message_size`, after receiving it into a fixed 65,535-byte scratch buffer. The
 shared stream intake queue holds at most the node's `syslog-intake-queue-capacity` frames and
 applies backpressure.
@@ -1356,7 +1359,8 @@ operation deadline or `GIVE UP AFTER`. The deadline keys mean the same thing for
 | Key | What it bounds |
 | --- | --- |
 | `timeout_ms` | The whole of one request or operation: name resolution, connection setup, TLS and the answer. |
-| `connect_timeout_ms` | Establishing a connection: name resolution, the address attempts, TLS and the protocol's own handshake. |
+| `connect_timeout_ms` | Establishing a connection the connector opens itself: name resolution, the address attempts, TLS and the protocol's own handshake. |
+| `handshake_timeout_ms` | Everything between a listener accepting a connection and that connection being ready: TLS and the protocol's own opening handshake. Expiry closes that connection, and the listener goes on serving its other peers. |
 | `idle_timeout_ms` | Silence while waiting for peer activity on an established connection, including its liveness probe; expiry closes the connection. Each entity declares its activity and whether cancellation or handoff backpressure retains the activity deadline. |
 | `pool_acquire_timeout_ms` | Opening or testing a connection after a borrower receives a place in the pool, including name resolution, TLS and authentication. The accepted operation has its own deadline. |
 
@@ -1365,8 +1369,13 @@ A read that waits for whatever the peer sends next is bounded by the protocol's 
 number of milliseconds no longer than about 292 years, the vocabulary's `ClientDeadline` rule, and
 the connector contract's `ConfiguredDeadline` reads each key once, so no connector parses its own. A
 connector that dials for itself and reads `connect_timeout_ms` allows 30 seconds where the client
-leaves the key out, and so does a listener that bounds the TLS handshake of a connection it accepted
-by that key. A connection that runs out of its deadline is reported naming the key and its bound.
+leaves the key out. The keys split by direction: a connection the connector opens is bounded by
+`connect_timeout_ms`, and one a listener accepted by `handshake_timeout_ms`, which a listening
+ZeroMQ client requires with no default. The Syslog listener is the one exception: it still bounds
+the TLS handshake of a connection it accepted by `connect_timeout_ms`, 30 seconds where its client
+leaves the key out, until [its follow-up](https://app.clickup.com/t/1k5v1m77bp3) moves it to
+`handshake_timeout_ms`. A connection that runs out of its deadline is reported naming the key and
+its bound.
 
 A connector that dials for itself spends one `OperationBudget` from `nervix-dns` on an operation. The
 caller declares how much of it the name lookup may take: whatever is left for an operation that is

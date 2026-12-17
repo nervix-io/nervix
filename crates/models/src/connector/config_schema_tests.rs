@@ -349,9 +349,11 @@ fn a_declared_boolean_is_checked_without_exposing_its_value() {
             max_message_size.clone(),
             entry("bind", value),
         ];
-        // A listening client states how many connections its sockets hold.
+        // A listening client states how many connections its sockets hold, and how long each of
+        // its peers has for its handshake.
         if value.eq_ignore_ascii_case("true") {
             config.push(entry("max_connections", "16"));
+            config.push(entry("handshake_timeout_ms", "5000"));
         }
         schema
             .validate(&config)
