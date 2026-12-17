@@ -376,6 +376,7 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
     }
 }
 
+mod lifecycle_offers;
 mod node_runtime;
 pub(super) use node_runtime::run_processor_node_runtime;
 
@@ -988,7 +989,8 @@ impl FirstBatch {
         // A replica installs a branch's checkpoint only once it knows the branch, and a WASM
         // branch acknowledges nothing before its replicas hold its checkpoint. Offering the new
         // branch to them now, rather than on the next lifecycle snapshot, keeps the branch's first
-        // checkpoint from waiting on that snapshot.
+        // checkpoint from waiting on that snapshot. The unit's loop offers the new branches of every
+        // other processor whose branches publish state, at most once every publication interval.
         if template.owner.node.kind == ModelKind::WasmProcessor
             && let Err(error) =
                 publish_branch_lru_snapshot(runtime_handle, domain, template, instances)

@@ -404,6 +404,7 @@ checks = [
   "runtime::remote_dispatch::shuttle_tests::shuttle_a_sweep_waits_for_no_position_a_side_has_not_claimed",
   "runtime::remote_dispatch::shuttle_tests::shuttle_a_terminal_outcome_racing_the_final_sweep_resolves_the_share_once",
   "runtime::shared_clients::tests::shuttle_a_pool_release_racing_a_new_writer_keeps_one_live_slot",
+  "runtime::state_replication::branch_offers::shuttle_tests::shuttle_an_assignment_racing_the_wait_for_a_first_replica_is_never_missed",
   "runtime::state_replication::checkpoint_announcement::shuttle_tests::shuttle_a_replica_ready_again_is_offered_the_newest_revision",
   "runtime::state_replication::checkpoint_announcement::shuttle_tests::shuttle_a_retired_replication_ends_its_announcer",
   "runtime::state_replication::checkpoint_announcement::shuttle_tests::shuttle_an_announcement_racing_the_replica_wait_is_never_missed",

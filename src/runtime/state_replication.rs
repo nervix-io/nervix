@@ -93,6 +93,7 @@ mod ingestor_unit_layout;
 mod preparation;
 mod published_branch_state;
 
+pub(in crate::runtime) use branch_offers::LifecycleAudience;
 pub(in crate::runtime) use checkpoint_announcement::CheckpointAnnouncementTasks;
 pub(in crate::runtime) use checkpoint_listing::OwnerCheckpointListing;
 use handoff::OwnershipHandoffTransitionRef;

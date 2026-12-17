@@ -24,6 +24,8 @@ where
 {
     entries: IndexMap<K, BranchEntry<V>, ahash::RandomState>,
     version: u64,
+    /// How many branch lifetimes entered this registry, whether they left it since or not.
+    appearances: u64,
 }
 
 struct BranchEntry<V> {
@@ -53,6 +55,7 @@ where
         Self {
             entries: IndexMap::default(),
             version: 0,
+            appearances: 0,
         }
     }
 
@@ -80,6 +83,14 @@ where
 
     pub fn version(&self) -> u64 {
         self.version
+    }
+
+    /// How many branch lifetimes have entered this registry since it was created: a key it did not
+    /// hold, or a key it held under another incarnation. Activity, a replaced state and a branch
+    /// that leaves change the version or nothing, never this count, so a caller that kept an
+    /// earlier count knows whether a branch appeared since.
+    pub fn appearances(&self) -> u64 {
+        self.appearances
     }
 
     pub fn next_incarnation(&self) -> u64 {
@@ -167,7 +178,7 @@ where
         state: V,
     ) -> Arc<V> {
         let state = Arc::new(state);
-        self.entries.insert(
+        let replaced = self.entries.insert(
             key,
             BranchEntry {
                 last_ingestion,
@@ -175,6 +186,13 @@ where
                 state: state.clone(),
             },
         );
+        let resumes = match replaced {
+            Some(replaced) => replaced.incarnation == incarnation,
+            None => false,
+        };
+        if !resumes {
+            self.count_appearance();
+        }
         state
     }
 
@@ -242,6 +260,7 @@ where
                 state: state.clone(),
             },
         );
+        self.count_appearance();
         self.bump_version();
         Ok(GetOrCreateBranch {
             state,
@@ -451,6 +470,13 @@ where
     fn bump_version(&mut self) {
         self.version = self.next_version();
     }
+
+    fn count_appearance(&mut self) {
+        self.appearances = self
+            .appearances
+            .checked_add(1)
+            .assured("a registry cannot begin 2^64 branch lifetimes");
+    }
 }
 
 impl<K, V> Default for BranchRegistry<K, V>
@@ -508,6 +534,30 @@ mod tests {
         registry.insert_external_changed(2, timestamp(2, 0), 3, ());
         assert_eq!(registry.version(), 9);
         assert_eq!(registry.snapshot_entries().len(), 2);
+    }
+
+    #[test]
+    fn only_a_lifetime_that_enters_the_registry_counts_as_an_appearance() {
+        let mut registry = BranchRegistry::new();
+        assert_eq!(registry.appearances(), 0);
+        registry.insert_changed(1, timestamp(1, 0), "one");
+        registry.insert_external_changed(2, timestamp(1, 0), 9, "two");
+        registry.insert_restored(3, timestamp(1, 0), 4, "three");
+        registry.get_or_create_with(4, timestamp(1, 0), |_| "four");
+        assert_eq!(registry.appearances(), 4);
+
+        // Activity, a replaced state, a key put back under its lifetime and a removal begin none.
+        registry.touch(&1, timestamp(2, 0));
+        registry.get_or_create_with(4, timestamp(2, 0), |_| "unused");
+        registry.replace_state(&2, "two again");
+        registry.insert_restored(3, timestamp(2, 0), 4, "three again");
+        registry.remove(&1);
+        assert_eq!(registry.appearances(), 4);
+
+        // A removed key that returns, and a held key under another incarnation, are new lifetimes.
+        registry.insert_changed(1, timestamp(3, 0), "one returned");
+        registry.insert_external_changed(2, timestamp(3, 0), 21, "two reborn");
+        assert_eq!(registry.appearances(), 6);
     }
 
     #[test]
