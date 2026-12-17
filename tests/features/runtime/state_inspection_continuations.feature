@@ -213,7 +213,7 @@ Feature: Sealed state inspection continuations
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( tenant STRING, seq I64 );
-      CREATE RELAY events SCHEMA event WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       """
     Then every node eventually applies the same continuation secret under generation 1
     When these Plexus commands are executed on the leader node
