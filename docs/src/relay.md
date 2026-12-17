@@ -124,6 +124,9 @@ remainder of `n / P`, so the shares add up to exactly `n`:
 | `PARTITIONS 2 MAX BRANCHES 100` | 50, 50 | 100 |
 | `PARTITIONS 4 MAX BRANCHES 10` | 3, 3, 2, 2 | 10 |
 
+The share calculation and the groups reported by `DESCRIBE PARAMETRIZER` are checked across the
+full range of supported totals and partition counts. [Kani Proofs](./kani-proofs.md#the-registered-families)
+
 A full partition evicts its own least recently used branch, and nothing evicts a branch of another
 partition to make room. The scheduled parametrizer partition owner applies its share and publishes
 the removal. The ingestor or reingestor entry point, processors, generators, relay owners and

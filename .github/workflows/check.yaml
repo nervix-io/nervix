@@ -3093,6 +3093,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # The model package's unit tests build the WASM protocol's FlatBuffers bindings.
+      - name: Setup flatc
+        uses: Nugine/setup-flatc@v1
+        with:
+          version: "25.12.19"
+
       # The pinned verifier's driver and wrapper integration, the compiler that builds the proofs,
       # the backend that solves them and the target name the cache with the runner's platform, so
       # no other verifier shares it.
