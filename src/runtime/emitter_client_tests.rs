@@ -79,7 +79,7 @@ async fn an_unsettled_delivery_counts_once_in_the_emitters_line_until_its_applic
                     batch_index: 0,
                     row_index: 0,
                 }],
-                occurred_at: Timestamp::now(),
+                occurred_at: Timestamp::from_unix_nanos(1),
                 content: ClientPayload {
                     payload: ClientEmitterPayload {
                         identity: uuid_v7(),
@@ -87,7 +87,7 @@ async fn an_unsettled_delivery_counts_once_in_the_emitters_line_until_its_applic
                         branch: None,
                         body,
                         members: 1,
-                        execution_now: Timestamp::now(),
+                        execution_now: Timestamp::from_unix_nanos(1),
                     },
                 },
             },
