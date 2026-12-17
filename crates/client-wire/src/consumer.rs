@@ -29,6 +29,7 @@ use crate::{
     codec::{Decoder, EncodedUnion, Encoder, WireDecodeError, WireEncodeError, wire_enum},
     common::RequestId,
     frame::{ServerFrame, VerifiedFrame},
+    refused_open::RefusalRecovery,
     row::{decode_field, encode_field},
     wire,
 };
@@ -345,7 +346,12 @@ pub struct EmitterOpened {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenEmitterDisposition {
     Opened(Box<EmitterOpened>),
-    Refused(EmitterOpenRefusal),
+    /// Nothing was attached.
+    Refused {
+        refusal: EmitterOpenRefusal,
+        /// What the client waits for before it opens the consumer again.
+        recovery: RefusalRecovery,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,12 +370,13 @@ impl OpenEmitterOutcome {
                 wire::OpenEmitterDisposition::EmitterOpened,
                 opened.encode(encoder)?,
             ),
-            OpenEmitterDisposition::Refused(refusal) => EncodedUnion::new(
+            OpenEmitterDisposition::Refused { refusal, recovery } => EncodedUnion::new(
                 wire::OpenEmitterDisposition::EmitterRefused,
                 wire::EmitterRefused::create(
                     encoder.fbb(),
                     &wire::EmitterRefusedArgs {
                         refusal: Some((*refusal).into()),
+                        recovery: Some((*recovery).into()),
                     },
                 ),
             ),
@@ -396,9 +403,12 @@ impl OpenEmitterOutcome {
         let disposition = if let Some(opened) = outcome.disposition_as_emitter_opened() {
             OpenEmitterDisposition::Opened(Box::new(EmitterOpened::decode(decoder, opened)?))
         } else if let Some(refused) = outcome.disposition_as_emitter_refused() {
-            OpenEmitterDisposition::Refused(
-                decoder.required_enumeration("EmitterRefused.refusal", refused.refusal())?,
-            )
+            OpenEmitterDisposition::Refused {
+                refusal: decoder
+                    .required_enumeration("EmitterRefused.refusal", refused.refusal())?,
+                recovery: decoder
+                    .required_enumeration("EmitterRefused.recovery", refused.recovery())?,
+            }
         } else {
             return Err(decoder.unknown_union(
                 "OpenEmitterOutcome.disposition",

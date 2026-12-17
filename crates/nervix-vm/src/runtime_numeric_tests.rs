@@ -502,6 +502,11 @@ impl Operation {
 
     /// The scalar model: the outcome of this operation for one row's operands.
     fn expected<W: Width>(self, left: Option<W::Native>, right: Option<W::Native>) -> Outcome {
+        match self {
+            Self::Eq => return Outcome::Value(LaneValue::Boolean(left == right)),
+            Self::NotEq => return Outcome::Value(LaneValue::Boolean(left != right)),
+            _ => {}
+        }
         let Some(left) = left else {
             return Outcome::Null;
         };
@@ -517,8 +522,9 @@ impl Operation {
             Self::Neg => W::negation(left),
             Self::Abs => W::absolute_value(left),
             Self::Ceil | Self::Floor | Self::Round => W::rounding(self, left),
-            Self::Eq => Outcome::Value(LaneValue::Boolean(left == right)),
-            Self::NotEq => Outcome::Value(LaneValue::Boolean(left != right)),
+            Self::Eq | Self::NotEq => {
+                unreachable!("equality returned before unwrapping the operands")
+            }
             Self::Lt => Outcome::Value(LaneValue::Boolean(left < right)),
             Self::LtEq => Outcome::Value(LaneValue::Boolean(left <= right)),
             Self::Gt => Outcome::Value(LaneValue::Boolean(left > right)),

@@ -43,8 +43,6 @@ pub struct OperationalArgs {
     pub control_plane_entity_gate_release_retry_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = EntityGateEngagementRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_ENTITY_GATE_ENGAGEMENT_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.entity_gate_engagement_retry_interval()).to_string(), EntityGateEngagementRetryInterval::DERIVATION))]
     pub control_plane_entity_gate_engagement_retry_interval: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, long = TransactionApplicationRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_TRANSACTION_APPLICATION_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.transaction_application_retry_interval()).to_string(), TransactionApplicationRetryInterval::DERIVATION))]
-    pub control_plane_transaction_application_retry_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = DomainClockProgressRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_DOMAIN_CLOCK_PROGRESS_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.domain_clock_progress_retry_interval()).to_string(), DomainClockProgressRetryInterval::DERIVATION))]
     pub control_plane_domain_clock_progress_retry_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = RestoreAdmissionWait::NAME, env = "NERVIX_CONTROL_PLANE_RESTORE_ADMISSION_WAIT", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.restore_admission_wait()).to_string(), RestoreAdmissionWait::DERIVATION))]
@@ -157,9 +155,6 @@ impl OperationalArgs {
                 entity_gate_engagement_retry_interval: self
                     .control_plane_entity_gate_engagement_retry_interval
                     .map(|value| value.0),
-                transaction_application_retry_interval: self
-                    .control_plane_transaction_application_retry_interval
-                    .map(|value| value.0),
                 domain_clock_progress_retry_interval: self
                     .control_plane_domain_clock_progress_retry_interval
                     .map(|value| value.0),
@@ -254,11 +249,6 @@ impl OperationalArgs {
                 settings
                     .control_plane
                     .entity_gate_engagement_retry_interval(),
-            )),
-            control_plane_transaction_application_retry_interval: Some(HumanDuration(
-                settings
-                    .control_plane
-                    .transaction_application_retry_interval(),
             )),
             control_plane_domain_clock_progress_retry_interval: Some(HumanDuration(
                 settings
@@ -369,10 +359,6 @@ impl OperationalArgs {
         command_line.optional(
             EntityGateEngagementRetryInterval::NAME,
             self.control_plane_entity_gate_engagement_retry_interval,
-        );
-        command_line.optional(
-            TransactionApplicationRetryInterval::NAME,
-            self.control_plane_transaction_application_retry_interval,
         );
         command_line.optional(
             DomainClockProgressRetryInterval::NAME,

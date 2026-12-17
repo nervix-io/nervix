@@ -2618,6 +2618,9 @@ impl SessionServiceImpl {
             Statement::RotateLicenseClusterKey(_) => command_error(
                 "ROTATE LICENSE CLUSTER KEY requires durable command admission".to_owned(),
             ),
+            Statement::RotateContinuationSecret(_) => command_error(
+                "ROTATE CONTINUATION SECRET requires durable command admission".to_owned(),
+            ),
             Statement::AlterCluster(_) => {
                 command_error("ALTER CLUSTER SET requires durable command admission".to_string())
             }

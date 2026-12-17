@@ -965,6 +965,16 @@ schedule and runs none of the recovered branches. A later planned handoff onto i
 checkpoint it stored for that unit with the ones the handoff carries, so it never resumes from the
 tensors it held before.
 
+A forced recovery of a deduplicator or window processor likewise stages, for every branch of the
+lifecycle it recovers, the newest checkpoint that survives on the destination or on another node the
+unit is assigned to, so a promoted replica continues each branch from at least the copy it last
+received. An unparametrized processor offers its lifecycle to its replicas as soon as its one branch
+appears, so a promoted replica continues its work from the copy it holds even when the owner is lost
+before its first lifecycle snapshot: an unparametrized deduplicator keeps dropping the repeats of
+what its copy recorded. When no surviving node holds the lifecycle, every branch starts empty, and
+`SHOW CLUSTER STATUS` reports `state_recovery=reset` with `branch_lifecycle:missing_checkpoint` and
+`deduplicator:expired_branch_metadata` or `window_processor:expired_branch_metadata`.
+
 ## Topology Cases
 
 | Case | Behavior |
@@ -1480,7 +1490,10 @@ from the end of its run. The exception is a preflight that refuses the node beca
 detection did not finish. A probe that never answered may hold the dynamic loader's lock, which this
 bound's watchdog, the native runtime's stop and the exit handlers can all wait for, so the process
 writes the refusal straight to standard error and exits with `1` at once, starting no watchdog and
-logging nothing. Standard error that has stopped draining holds that exit up.
+logging nothing. No thread starts on the way to that refusal either: the preflight hands every probe
+to its thread before any probe begins, as [Detected
+properties](./node-settings.md#detected-properties) describes. Standard error that has stopped
+draining holds that exit up.
 
 ## What Survives
 

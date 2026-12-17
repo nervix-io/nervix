@@ -44,9 +44,12 @@ public final class ClockTests {
                 assertNotNull(failure);
                 assertEquals(Nervix.RestorationCause.IN_TRANSACTION, failure.cause());
                 assertFalse(failure.message().isEmpty());
-                assertTrue(failure.waitNanos() > 0);
+                // A transaction's refusal waits for the transaction to end, which no timer measures.
+                assertEquals(Nervix.RestorationWait.TRANSACTION_END, failure.restorationWait());
+                assertNull(failure.retryAfterNanos());
             }
-            // The library keeps the attachment desired and retries the refused attempt.
+            // The library keeps the attachment desired and attaches it again once the session holds
+            // no transaction, which this session never opened.
             boolean restored = false;
             while (!restored) try (var event = following.nextClockEvent(cancel)) {
                 assertEquals(cluster.domain, event.domain());
@@ -57,6 +60,7 @@ public final class ClockTests {
                 } else {
                     assertEquals(Nervix.ClockEventKind.RESTORATION_FAILED, event.kind());
                     assertEquals(Nervix.RestorationCause.IN_TRANSACTION, event.restorationFailure().cause());
+                    assertEquals(Nervix.RestorationWait.TRANSACTION_END, event.restorationFailure().restorationWait());
                 }
             }
             // ANCHOR_END: clock_restoration_failed

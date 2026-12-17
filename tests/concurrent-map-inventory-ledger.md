@@ -162,14 +162,15 @@ Dispositions:
 - **retain: lifecycle registry**, **retain: observer**, **retain: single owner** — no recurring
   path reaches it, or only its one owner does.
 
-## Relay branch presence
+## Relay branch parts
 
-The relay owner task holds its branches and a persistent set of their keys. It publishes
-complete membership when a branch appears, is evicted or expires, or the owner starts or stops.
-An established branch's batch takes no lock and publishes nothing. The presence handle lives in
-the relay's boundary services and state placement. Observer reads load the immutable publication.
-See [Relay branch presence](../docs/src/data-plane-concurrency.md#relay-branch-presence).
-[Typed Ratchet 01](https://app.clickup.com/t/86bc9eqfu) retains the source audit and validation record.
+The relay owner task keeps the part of each branch it delivers and follows its unit's parametrizer
+partition; it publishes no membership of its own. Presence is the partition's branch table: the
+one view each node keeps of it is the only branch-keyed collection observers read, and they load
+its immutable publication. An established branch's batch takes no lock and reads no table. See
+[Relay branch parts](../docs/src/data-plane-concurrency.md#relay-branch-parts).
+[Typed Ratchet 01](https://app.clickup.com/t/86bc9eqfu) retains the source audit and validation
+record of the membership publication that Branch Ownership 03 removed.
 
 ## Checkpoint replication
 
@@ -230,7 +231,6 @@ the task in its next round. See
 | --- | --- | --- |
 | `ReplicatedMaterializedRelayState::entries` (immutable publication) | retained row views for reads and captures; membership changes at branch installation, deletion or snapshot installation | completed: Typed Ratchet 04 |
 | `RuntimeInner::replicated_materialized_stream_states` | cold installation, public observation and active-domain lifecycle backup capture (running or paused); stopped backups select immutable checkpoint readers; dependency readers and generators retain the per-relay publication | retain: lifecycle registry |
-| `RuntimeInner::relay_branch_presences` | domain construction retains presence in relay services; materialized reads load those services | retain: lifecycle registry |
 | `RuntimeInner::state_identities` | cold assignment registration, observation and a read per retained checkpoint at backup capture; materialized placement reads use the shared immutable assignment publication | retain: lifecycle registry |
 | `RuntimeInner::relay_state_epochs` | domain routing retains the epoch once; branches load their routing epoch directly | retain: lifecycle registry |
 | each `RelayPeerProtocol` inbound collections | grant, body, cancel, progress and terminal transitions under the retained authenticated peer owner | completed: Typed Ratchet 05 |
@@ -260,7 +260,6 @@ the task in its next round. See
 
 | Map | Readers and writers | Frequency | Handle, owner and generation | Guard and bound | Disposition |
 | --- | --- | --- | --- | --- | --- |
-| `RelayBoundaryServices::branch_presence` (not a map: the owner task's published `BranchPresence`) | the relay owner publishes on branch creation, eviction, expiry, claim and release; `DESCRIBE`, materialized visibility and the console branch list load it | lifecycle (publication); observer (loads) | owner task, fenced by owner lifetime | lock-free load; one publication per changed owner step | retain: bounded protocol (owner-published membership) |
 | `RuntimeInner::relay_boundary_fanouts` | inserted at domain build; read by capacity changes, gates, generators, drain polls | lifecycle, observer | services keep the fanout; never removed | values cloned out | retain: lifecycle registry |
 | `RemoteDispatchRegistry::slots` record owners | registration, admission, ordered parked progress, Alive, terminal resolution, sweep and shutdown | per delivery or ACK; sweep once a second | one charged delivery owns its rows; full registrar identity and exact slot generation | 8,192 delivery positions; row memory charged to Relay; 300 s before admission, 15 silent sweeps after admission; ACK outcomes after the short guard | retain: bounded delivery protocol, Typed Ratchet 05 |
 | `RemoteDispatchRegistry::slots` admission owners | registration, replaceable progress, one terminal reply, waiter withdrawal and shutdown | per remote frame or ACK | one admission position and exact generation; full registrar identity | separate 8,192 positions; one watch value; 5 s inactivity and 300 s total; closed waiters reclaimed by progress or sweep | retain: bounded admission protocol, Typed Ratchet 05 |
@@ -271,7 +270,6 @@ the task in its next round. See
 | --- | --- | --- | --- | --- | --- |
 | `ReplicatedMaterializedRelayState::entries` (immutable persistent index) | lifecycle publishes branch row slots; readers and captures load them | membership changes only | one exclusive originator task; assignment fence, branch generation and installed revision | established replacements mutate task-local selection and publish one Arrow view; capture holds the assignment barrier while sharing views; backup admits at most 8 MiB of generation metadata before capture | completed publication: Typed Ratchet 04 |
 | `RuntimeInner::replicated_materialized_stream_states` | installation, cold recovery, public observation and active-domain lifecycle backup capture (running or paused); stopped backups select immutable checkpoint readers | lifecycle, observer | writers, snapshots and relay routing retain installed state; assignment identity fences replacement | cloned out only at cold boundaries | retain: lifecycle registry |
-| `RuntimeInner::relay_branch_presences` | get-or-insert at domain build under the schedule lock | lifecycle | retained relay services share the presence across rebuilds | no dependency or generator shard lookup | retain: lifecycle registry |
 | `RuntimeInner::restored_materialized_stream_states` | lookup before native preparation, of a unit this node places only; insert of the unpublished state built after the bounded asynchronous open of a pinned checkpoint reader; take at build; replaced by a snapshot moved to the unit; withdrawn with the unit's, relay's or domain's installed state and after durable restore publication | lifecycle | schedule application and generation replacement | short; no await under a guard | retain: lifecycle registry |
 | `RuntimeInner::relay_state_epochs` | created during domain routing installation; bumped at schedule application | lifecycle | routing retains the shared epoch; each branch caches the observed number | no branch dispatch registry access | retain: lifecycle registry |
 | `RuntimeInner::state_identities` | schedule installation publishes one assignment slot per unit; state construction binds it; observation and backup read identity, including stopped materialized checkpoints | lifecycle, observer | each node and unit slot publishes identity, primary, executors and replicas; frames, catch-up and materialized placement use immutable routing | no recurring registry guard; removing one unit retires its exact slot | retain: lifecycle registry |
@@ -351,7 +349,7 @@ work retains its existing acknowledgement ownership and registry bounds.
 | `RelayPeerProtocol::watermarks` | terminal retirement, grant/status/cancel consultation and a sweep at a tenth of the shortest retention | per remote frame or ACK; steady poll | retained peer owner; channel sequence and typed terminal outcome | every watermark and retired-channel floor charged to relay memory, a full class holding the next new delivery back; each kept for twice the longest total relay timeout its deliveries captured; never forgotten early to make room | retain: bounded peer protocol, Typed Ratchet 05 |
 | `RelayPeerProtocol::outbound_attempts`, `outbound_admissions` | send, status/cancel reconciliation, exact terminal reply, refusal cleanup and peer ending | per remote frame or ACK | retained peer owner; receiver epoch and full registrar identity | at most 2Q of each; idle retention 10 min; exact correlation retires once | retain: bounded peer protocol, Typed Ratchet 05 |
 | `RequestState::handlers` (`ArcSwap` of an immutable map) | copy-on-write registration; one load per request | per remote frame, lock-free | fixed at startup | none | retain: bounded protocol (copy-on-write table) |
-| `MemberLinks::members` (one `watch` publication of each member's link) | a waiter subscribes once when it starts to follow a member: `Transport::link`, each `PeerRetry::until_answered`, and one subscription for a clock-progress delivery's whole attachment; connection registration and unregistration, slot retirement and target installation, restoration and withdrawal publish the member's link again; target replacement and departed-connection retirement prune it | lifecycle; no request, frame or ACK path reads it, and a waiter waits on its own receiver | the waiter retains its `watch::Receiver`; an entry lives while its member has a target or a receiver | one entry per member with a target or a waiter; a publication reads the member's slots under the entry's shard guard and never awaits, and wakes waiters only when the link changed | retain: lifecycle publication |
+| `MemberLinks::members` (one `watch` publication of each member's link) | a waiter subscribes once when it starts to follow a member: `Transport::link`, each `PeerRetry::until_answered`, each `PeerRetry::until_delivered` once a send of its envelope has failed, and one subscription for a clock-progress delivery's whole attachment; connection registration and unregistration, slot retirement and target installation, restoration and withdrawal publish the member's link again; target replacement and departed-connection retirement prune it | lifecycle; no request, frame or ACK send reads it, a record acknowledgement, report or outcome envelope subscribes only after its send failed on the way, and a waiter waits on its own receiver | the waiter retains its `watch::Receiver`; an entry lives while its member has a target or a receiver | one entry per member with a target or a waiter; a publication reads the member's slots under the entry's shard guard and never awaits, and wakes waiters only when the link changed | retain: lifecycle publication |
 
 A consensus data-stream start with an unconfirmed preceding log identity adds one management
 prefix request before replication admission. That setup request reads the immutable target and

@@ -399,9 +399,12 @@ sent alone: not in a batch with other statements and not while a transaction is 
 
 A restore retains the target cluster's permanent identity and signing key. The source `cluster_uid`
 in the manifest is display metadata: text inspection prints `cluster uid`, and JSON inspection
-prints `cluster_uid`. Archives carry no cluster private key, identity record or licensing state.
-Restoring into a fresh cluster is a clone with that cluster's own UUID and key. Recovering a
-licensed installation requires an administrative transfer to the rebuilt cluster.
+prints `cluster_uid`. Archives carry no cluster private key, identity record, licensing state or
+continuation secret, so a restored cluster seals [state inspection
+continuations](state-inspection.md#sealing) with its own secret and a continuation issued by the
+source cluster never opens on it. Restoring into a fresh cluster is a clone with that cluster's own
+UUID and key. Recovering a licensed installation requires an administrative transfer to the rebuilt
+cluster.
 
 - **Users.** Each archived user, with its exact labels and complete credential. `ON EXISTING USER SKIP`
   keeps both on the destination. `ON EXISTING USER REPLACE` imports both from the archive.
@@ -435,10 +438,11 @@ partitions its current ingestor assignment contains and clamped to their live lo
 watermarks. Materialized state binds to the exact restored schema fingerprint and archived start
 generation before a branch or generator starts. Its rows, typed keys, watermarks, revision and
 branch generation are preserved. A new assignment establishes its own ownership fence.
-Materialized row watermarks are preserved event times, including explicit `TIMESTAMP AT` values,
-but branch activity is not archived with those rows: a resumed or restarted relay starts its
-restored branches' retention at its activation-time domain-clock snapshot, so a preserved past or
-future event timestamp cannot expire a restored branch early or extend its idle lifetime.
+Materialized row watermarks are preserved event times, including explicit `TIMESTAMP AT` values.
+They do not decide how long a row lives: a row lives exactly as long as the parametrizer partition
+holds its branch, and the partition restores each branch's incarnation and last activity from its
+own archived registry. A preserved past or future event timestamp therefore cannot expire a
+restored branch early or extend its idle lifetime.
 
 A deduplicator branch restores every archived key under the restored schema fingerprint, with the
 time the key was first seen in the source cluster. Each key is normalized as the restored
@@ -811,8 +815,9 @@ describes the dialog itself.
   that is another node. It hands the archive to the browser as a download only once its size and BLAKE3
   digest match the backup's summary, under the last component of the file the statement names.
   A download that fails in transport starts again from the first byte after a pause of the node's
-  `--web-console-restoration-backoff`, one second by default, for as long as the archive is
-  retained: until the instant the backup's summary names. A download the server refuses ends with
+  `--web-console-restoration-backoff`, one second by default, or as soon as the console's session
+  names a leader, for as long as the archive is retained: until the instant the backup's summary
+  names. A download the server refuses ends with
   its reason, and the backup itself completed.
 - **A reload resumes a backup.** The browser tab records the backup's execution reference, query
   text, and domain until its archive is downloaded. A reloaded page sends the backup again under
@@ -830,8 +835,9 @@ describes the dialog itself.
   archive. A redirect streams it again to the leader, and a lost connection or an unknown outcome
   streams it again from its first byte, until the reference's retry validity ends: the committed
   `COMMAND_RETRY_VALIDITY`, 15 minutes by default, after the console issued the reference. After
-  that the console reports the outcome as unknown and names the reference. The node's
-  [web console pacing](node-settings.md#web-console-pacing) sets the pause between attempts and
+  that the console reports the outcome as unknown and names the reference. An attempt answered
+  without a leader is repeated as soon as the console's session names one. The node's
+  [web console pacing](node-settings.md#web-console-pacing) sets the pause after any other attempt and
   how long each frame and reply may take. An attempt that sent the whole archive without
   learning the outcome, or an answer that the outcome is not known yet, may have had the restore
   admitted. The console then also reports the outcome as unknown under the reference, never as

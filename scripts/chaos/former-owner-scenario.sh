@@ -388,7 +388,7 @@ run_former_owner_restart() {
         >"${case_dir}/node-since-restart.log" 2>&1
     trim_file "${case_dir}/node-since-restart.log" 2097152
     "${script_dir}/verify-recovery-evidence.sh" admission --log "${case_dir}/node-since-restart.log" \
-        --pre-admission "${case_dir}/pre-admission.json" --not-before-ns "${heal_started_ns}" \
+        --not-before-ns "${heal_started_ns}" --pre-admission "${case_dir}/pre-admission.json" \
         --output "${case_dir}/admission.json" \
         || recovery_finding "${case_dir}" "${owner_host} did not prove runtime admission after its isolation healed"
     mkdir -p "${case_dir}/recovered"

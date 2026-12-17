@@ -32,6 +32,27 @@ Feature: Receiver-opened domain clock delivery
       | 3            | node-3 | 1h     | 1     |
 
   @domain_clock_delivery_attachment
+  Scenario: The same clock session receives fresh ticks when its node returns to membership
+    Given the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the active domain is "authority_domain"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE PACED DOMAIN {{domain}} WITH PERIOD 100ms SKEW 10ms;
+      START AT '2000-01-01T00:00:00Z' TIME RATE 1.0;
+      """
+    And a clock session is opened on node "node-3"
+    When the clock session attaches to the clock of domain "{{domain}}"
+    Then within "10s" the clock session receives 2 increasing ticks for generation 1 with period "100ms" and time rate "1"
+    When application health probes from node "node-2" to node "node-3" fail
+    And gossip exchanges involving node "node-3" are blocked with a "30s" send delay
+    Then within "60s" node "node-2" omits node "node-3" from its live interconnect targets
+    When gossip exchanges involving node "node-3" are restored
+    And application health probes from node "node-2" to node "node-3" are restored
+    Then node "node-2" eventually reports interconnect to "node-3" as "connected"
+    And within "10s" the clock session receives a fresh tick for generation 1
+
+  @domain_clock_delivery_attachment
   Scenario: A receiver attaches to a reassigned authority while its graph preparation is held
     Given the production sticky scheduler is configured
     And a 3 node nervix cluster is started

@@ -1,8 +1,8 @@
 //! Network-free validation of a ZeroMQ client's socket configuration.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Endpoint, Boolean, connection-limit and message-size refusals with their complete
-//!   typed causes.
+//! - **Owns.** Endpoint, Boolean, connection-limit, handshake-deadline and message-size refusals
+//!   with their complete typed causes.
 //! - **Depends on.** The connector contract, configuration entries and the ZeroMQ driver.
 //! - **Must not know.** Models, transaction admission, resource resolution or graph execution.
 
@@ -25,8 +25,8 @@ use crate::{
 };
 
 /// Check the endpoint with the same parser a socket uses, and whether the socket listens, its
-/// connection limit and the message size with the same readers its sockets take them from,
-/// without opening or resolving anything.
+/// connection limit, its peers' handshake deadline and the message size with the same readers its
+/// sockets take them from, without opening or resolving anything.
 pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
@@ -75,11 +75,16 @@ mod tests {
                 key: "bind".to_string(),
                 value: bind.to_string(),
             });
-            // A listening client states how many connections its socket holds.
+            // A listening client states how many connections its socket holds, and how long
+            // each of its peers has for its handshake.
             if bind.eq_ignore_ascii_case("true") {
                 config.push(ClientConfigEntry {
                     key: "max_connections".to_string(),
                     value: "16".to_string(),
+                });
+                config.push(ClientConfigEntry {
+                    key: "handshake_timeout_ms".to_string(),
+                    value: "5000".to_string(),
                 });
             }
         }
@@ -169,6 +174,40 @@ mod tests {
             assert_eq!(
                 refusal.downcast_ref::<crate::ZeroMqAttachmentError>(),
                 Some(&cause)
+            );
+        }
+    }
+
+    #[test]
+    fn a_handshake_deadline_a_listening_socket_cannot_take_is_refused_with_its_cause() {
+        let mut missing = entries("tcp://127.0.0.1:5555", Some("true"));
+        missing.retain(|entry| entry.key != "handshake_timeout_ms");
+        let mut zero = entries("tcp://127.0.0.1:5555", Some("true"));
+        for entry in &mut zero {
+            if entry.key == "handshake_timeout_ms" {
+                entry.value = "0".to_string();
+            }
+        }
+        for (config, cause) in [
+            (
+                missing,
+                crate::ZeroMqAttachmentError::MissingHandshakeTimeout,
+            ),
+            (zero, crate::ZeroMqAttachmentError::HandshakeTimeout),
+        ] {
+            let refusal = validate_client_configuration(&config)
+                .expect_err("a listening socket needs a handshake deadline for its peers");
+            assert!(matches!(
+                refusal.current_context(),
+                OfflineClientConfigError::InvalidKey { key } if key == "handshake_timeout_ms"
+            ));
+            assert_eq!(
+                refusal.downcast_ref::<crate::ZeroMqAttachmentError>(),
+                Some(&cause)
+            );
+            assert_eq!(
+                refusal.to_string(),
+                "invalid client config key 'handshake_timeout_ms'"
             );
         }
     }

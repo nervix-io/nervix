@@ -9,6 +9,8 @@ source "${script_dir}/recovery-scenario.sh"
 acknowledgements_domain=chaos_acknowledgements
 acknowledgements_dir="${artifact_dir}/acknowledgements"
 
+# Node 1 sends to the oversized relay and knows the receive bound node 2 announced, so it refuses the
+# row before it asks for a grant: its log names the refusal, and no grant refusal is counted.
 acknowledgements_refusal_observed() {
     local node_id
     node_id="$(owned_service_container nervix-1)" || return 1

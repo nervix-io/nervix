@@ -204,6 +204,7 @@ use crate::common::{
         ScenarioWeight, prioritize_features,
     },
     scenario_shard::{ScenarioShard, ScenarioShardArgs},
+    scenario_steps::StepPublisher,
     server_process::{
         HeldResourceUpload, HeldUploadProgress, ServerProcess, ServerProcessHttpLoad,
         ServerProcessLaunch, ServerProcessOption, describe_exit,
@@ -328,6 +329,7 @@ mod waiting_operations;
 mod wasm_state_inspection;
 mod web_console_command_retry;
 mod web_console_connections;
+mod web_console_event_waits;
 mod web_console_request_window;
 mod web_console_restore_faults;
 mod web_console_unreadable;
@@ -747,6 +749,9 @@ struct ScenarioWorld {
     scripted_zeromq_listener: Option<zeromq_peers::ScriptedZeroMqListener>,
     /// ZeroMQ PUSH peers connected to the ingest endpoint, in the order they connected.
     zeromq_pushers: Vec<zeromq::PushSocket>,
+    /// Raw connections to a node's listening ZeroMQ endpoint that never send their greeting, in
+    /// the order they connected.
+    silent_zeromq_peers: Vec<zeromq_peers::SilentZeroMqPeer>,
     /// A ZeroMQ PULL peer holding a connection to the listening emission endpoint.
     zeromq_emission_puller: Option<zeromq_peers::ZeroMqEmissionPuller>,
     /// A scripted ZeroMQ PULL peer that sends heartbeats, connected to the emission endpoint or
@@ -7740,6 +7745,7 @@ impl IngestorLogicTransportFixture {
         CONFIG {
           'addr' = '{{zeromq_ingest_addr}}',
           'bind' = 'true',
+          'handshake_timeout_ms' = '30000',
           'max_connections' = '16',
           'max_message_size' = '16777216'
         };
@@ -15716,6 +15722,46 @@ async fn when_runtime_installation_is_paused_on_every_node(world: &mut ScenarioW
     }
 }
 
+/// Holds the next wait for a committed change on a node between two of its rounds: after a round
+/// whose barriers waited out their whole budget with a live node still short of the change, before
+/// the next round begins. A scenario changes what the next round finds while the node sits there.
+#[given(expr = "the next wait for a committed change on node {string} pauses between two rounds")]
+fn given_completion_round_pauses(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .pause_next_completion_round_on(crate::common::cluster::node_name(&node_id));
+}
+
+#[then(expr = "within {string} node {string} reaches the pause between two rounds")]
+async fn then_completion_round_pause_is_reached(
+    world: &mut ScenarioWorld,
+    within: String,
+    node_id: String,
+) {
+    let bound = parse_duration_text(&within).expect("the step's bound is a valid duration");
+    let node_id = expand_placeholders(world, &node_id);
+    nervix_primitives::time::timeout(
+        bound,
+        world
+            .fault_injection
+            .wait_for_completion_round_pause(&crate::common::cluster::node_name(&node_id)),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("node '{node_id}' did not reach the pause between two rounds within {within}")
+    });
+}
+
+#[when(expr = "the pause between two rounds on node {string} is released")]
+fn when_completion_round_pause_is_released(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world.background_plexus_unblocked_at = Some(Instant::now());
+    world
+        .fault_injection
+        .release_completion_round_pause(&crate::common::cluster::node_name(&node_id));
+}
+
 #[when("runtime installation on every node is released")]
 async fn when_runtime_installation_is_released_on_every_node(world: &mut ScenarioWorld) {
     for node_id in world.cluster().node_ids() {
@@ -15896,6 +15942,7 @@ fn link_break_request(request: &str) -> LinkBreakRequest {
             LinkBreakRequest::SubscriptionInterestVisibility
         }
         "domain clock progress" => LinkBreakRequest::DomainClockProgress,
+        "record acknowledgement" => LinkBreakRequest::RecordAcknowledgement,
         "application progress report" => LinkBreakRequest::ApplicationProgressReport,
         other => panic!("no scenario breaks a link under a request named '{other}'"),
     }
@@ -16023,6 +16070,31 @@ async fn then_consensus_connectivity_restored_once_node_led(
                  {error}"
             )
         });
+}
+
+#[when(expr = "another task holds the gossip state of node {string} for {string} at a time")]
+async fn when_gossip_state_is_held_in_turns(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    hold: String,
+) {
+    let hold = parse_duration_text(&hold).expect("step duration must be a valid duration");
+    let node_id = crate::common::cluster::node_name(&expand_placeholders(world, &node_id));
+    world
+        .fault_injection
+        .hold_gossip_state_in_turns(node_id.clone(), hold);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(30),
+        world.fault_injection.wait_for_gossip_state_turn(&node_id),
+    )
+    .await
+    .expect("no task took the gossip state of the node");
+}
+
+#[when(expr = "the gossip state of node {string} is left free")]
+async fn when_gossip_state_is_left_free(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = crate::common::cluster::node_name(&expand_placeholders(world, &node_id));
+    world.fault_injection.leave_gossip_state_free(&node_id);
 }
 
 #[when(expr = "gossip exchanges involving node {string} are restored")]
@@ -23047,6 +23119,139 @@ async fn given_named_client_is_connected_to_node_with_timeouts(
     );
 }
 
+/// Connects a named client, without seeds, whose `restoration-backoff` and
+/// `restoration-max-backoff` are the step's, so a scenario can tell a restoration the server
+/// announces from one the client sends again only after its own wait.
+#[given(
+    expr = "client {string} is connected to node {string} with a restoration backoff of {string} \
+            up to {string}"
+)]
+async fn given_named_client_is_connected_to_node_with_restoration_backoff(
+    world: &mut ScenarioWorld,
+    name: String,
+    node_id: String,
+    backoff: String,
+    max_backoff: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let grpc_uri = world
+        .cluster()
+        .grpc_uri(&node_id)
+        .expect("failed to resolve client node gRPC URI");
+    let backoff = RestorationBackoffOptions::parse(&backoff, &max_backoff);
+    connect_named_client_with_restoration_backoff(world, name, grpc_uri, false, backoff).await;
+}
+
+/// As `client {string} is connected to node {string} with a restoration backoff of {string} up to
+/// {string}`, through `grpc_uri` and with every cluster node as a seed, so the session can move
+/// to another node while its restorations keep the step's backoff.
+#[given(
+    expr = "client {string} is connected to {string} with cluster seeds and a restoration backoff \
+            of {string} up to {string}"
+)]
+async fn given_named_client_is_connected_with_seeds_and_restoration_backoff(
+    world: &mut ScenarioWorld,
+    name: String,
+    grpc_uri: String,
+    backoff: String,
+    max_backoff: String,
+) {
+    let grpc_uri = expand_placeholders(world, &grpc_uri);
+    let backoff = RestorationBackoffOptions::parse(&backoff, &max_backoff);
+    connect_named_client_with_restoration_backoff(world, name, grpc_uri, true, backoff).await;
+}
+
+/// The client restoration backoff a scenario step configures.
+#[derive(Clone, Copy)]
+struct RestorationBackoffOptions {
+    first: Duration,
+    ceiling: Duration,
+}
+
+impl RestorationBackoffOptions {
+    fn parse(first: &str, ceiling: &str) -> Self {
+        Self {
+            first: parse_duration_text(first)
+                .expect("the step's restoration backoff is a valid duration"),
+            ceiling: parse_duration_text(ceiling)
+                .expect("the step's restoration backoff ceiling is a valid duration"),
+        }
+    }
+}
+
+async fn connect_named_client_with_restoration_backoff(
+    world: &mut ScenarioWorld,
+    name: String,
+    grpc_uri: String,
+    cluster_seeds: bool,
+    backoff: RestorationBackoffOptions,
+) {
+    let name = expand_placeholders(world, &name);
+    let mut options =
+        client_connect_options(&grpc_uri).expect("failed to build client tls options");
+    options.restoration_backoff = backoff.first;
+    options.restoration_max_backoff = backoff.ceiling;
+    if cluster_seeds {
+        for seed_node in world.cluster().node_ids() {
+            let seed_uri = world
+                .cluster()
+                .grpc_uri(&seed_node)
+                .expect("failed to resolve seed node gRPC URI");
+            options
+                .seed_servers
+                .push(url::Url::parse(&seed_uri).expect("cluster gRPC seed URIs are valid URLs"));
+        }
+    }
+    let client = Client::connect_with_options(&grpc_uri, client_domain(&world.domain), options)
+        .await
+        .unwrap_or_else(|error| {
+            panic!("failed to connect client '{name}' to '{grpc_uri}': {error}")
+        });
+    assert!(
+        world
+            .transaction_clients
+            .insert(name.clone(), client)
+            .is_none(),
+        "client '{name}' is already connected"
+    );
+}
+
+/// How long a step waits for a restored consumer, producer or subscription before it gives up
+/// measuring: past the longest restoration backoff a scenario configures, so a restoration that
+/// waits out that backoff still yields a measured delay rather than an expired wait.
+const RESTORATION_MEASUREMENT_WAIT: Duration = Duration::from_secs(180);
+
+/// Waits until `restored` reports the restoration of `what` complete and returns how long after
+/// timestamp placeholder `anchor` it was first seen complete. `describe` renders the state the
+/// failure message shows when the restoration does not complete within
+/// [`RESTORATION_MEASUREMENT_WAIT`].
+pub(crate) async fn measured_restoration_delay(
+    world: &ScenarioWorld,
+    anchor: &str,
+    what: &str,
+    mut restored: impl FnMut() -> bool,
+    describe: impl Fn() -> String,
+) -> Duration {
+    let deadline = Instant::now() + RESTORATION_MEASUREMENT_WAIT;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        if restored() {
+            let delay = backup::branch_state::elapsed_since_saved_instant(world, anchor);
+            append_cucumber_log_line(&format!(
+                "restoration measured: {what} restored {delay:?} after timestamp placeholder \
+                 '{anchor}'"
+            ));
+            return delay;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what} was not restored within {RESTORATION_MEASUREMENT_WAIT:?}; it is {}",
+            describe()
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[given(expr = "client {string} is connected to node {string} with cluster seeds")]
 async fn given_named_client_is_connected_with_cluster_seeds(
     world: &mut ScenarioWorld,
@@ -26408,6 +26613,7 @@ impl UnacknowledgedSourceFixture {
       CREATE ZEROMQ CLIENT unacknowledged_client CONFIG {
         'addr' = '{{zeromq_ingest_addr}}',
         'bind' = 'true',
+        'handshake_timeout_ms' = '30000',
         'max_connections' = '16',
         'max_message_size' = '16777216'
       };"#
@@ -44415,7 +44621,9 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 }
             })
         })
-        .with_writer(writer)
+        // The writer holds a scenario's events back until the scenario ends, so the step a
+        // scenario never returns from is published on its way in.
+        .with_writer(StepPublisher::new(writer))
         // Must wrap the configured writer, not precede it: `with_writer` replaces the writer it is
         // given, so calling this first silently discards the guard and lets an unmatched step skip
         // its scenario while the suite still reports green.

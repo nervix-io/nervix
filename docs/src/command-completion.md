@@ -292,6 +292,19 @@ models, schedules, clocks, resource bindings, and stopped or running lifecycle s
 listeners start. Each node then reports `ready`, and success waits for the readiness barrier. This
 prevents an ingestor from publishing into a peer that still has the preceding graph.
 
+A command whose committed change waits for every live node waits in rounds: `START`, the applying
+step of a committed transaction and the visibility of the transaction's finished outcome. Each
+round's barriers wait until their deadline, the node-unavailability timeout followed by the
+cluster's readiness propagation bound. A round whose barrier reached its deadline with a required
+incarnation still short of the revision is followed at once by the next one. `START` and a model
+step apply the committed state again first, and the next round's barriers wait again, woken by what
+they wait for. No pause runs between two rounds, so a node that catches up while the leader is
+between two rounds is seen by the next one. The leader reads its leadership before each round; once
+it no longer leads, `START` answers with a redirect and a commit with `LeadershipLost`, and the
+leader that resumes the change waits for it. An election does not cut a round short: its barrier
+follows the new leader's view until it completes or reaches its deadline. A barrier whose deadline
+cannot be represented as an instant fails the command instead of beginning another round.
+
 These barriers belong to commands. The ownership move a stopping node asks for during graceful
 shutdown is not a command, and the stopping node's shutdown timeout bounds it. Each unit it moves
 activates once the live participants of the unit's hold have prepared the revision, and the other

@@ -11,7 +11,7 @@ use nervix_client_wire::{
     CloseIngestorOutcome, EmitterCloseDisposition, EmitterOpenRefusal, EmitterSettlement,
     OpenEmitterDisposition, OpenEmitterOutcome, OpenIngestorDisposition, OpenIngestorOutcome,
     ProducerCreditDisposition, ProducerCreditOutcome, ReadEmitterBatchOutcome,
-    ReadEmitterDisposition, ReplyBodyKind, RequestRejected, RequestRejection,
+    ReadEmitterDisposition, RefusalRecovery, ReplyBodyKind, RequestRejected, RequestRejection,
     SettleEmitterBatchOutcome, SubmissionOutcome, SuggestOutcome, WasmStateBinding,
 };
 use nervix_models::{
@@ -264,7 +264,10 @@ fn reply_of(kind: ReplyBodyKind, answering: &ClientRequest) -> ReplyBody {
             })
         }
         ReplyBodyKind::OpenIngestor => ReplyBody::OpenIngestor(OpenIngestorOutcome {
-            disposition: OpenIngestorDisposition::Refused(ClientProducerRefusal::IngestorNotFound),
+            disposition: OpenIngestorDisposition::Refused {
+                refusal: ClientProducerRefusal::IngestorNotFound,
+                recovery: RefusalRecovery::Retry,
+            },
             message: "ingestor not found".to_string(),
         }),
         ReplyBodyKind::ProducerCredit => ReplyBody::ProducerCredit(ProducerCreditOutcome {
@@ -280,7 +283,10 @@ fn reply_of(kind: ReplyBodyKind, answering: &ClientRequest) -> ReplyBody {
             message: String::new(),
         }),
         ReplyBodyKind::OpenEmitter => ReplyBody::OpenEmitter(OpenEmitterOutcome {
-            disposition: OpenEmitterDisposition::Refused(EmitterOpenRefusal::EmitterNotFound),
+            disposition: OpenEmitterDisposition::Refused {
+                refusal: EmitterOpenRefusal::EmitterNotFound,
+                recovery: RefusalRecovery::Retry,
+            },
             message: "emitter not found".to_string(),
         }),
         ReplyBodyKind::ReadEmitterBatch => ReplyBody::ReadEmitterBatch(ReadEmitterBatchOutcome {

@@ -594,6 +594,29 @@ struct Endpoint {
 }
 
 impl Runtime {
+    /// Subscribes to this node's client endpoints starting to execute. Subscribe before reading
+    /// [`Self::executes_client_ingestor`] or [`Self::executes_client_emitter`], so a start between
+    /// the read and the wait wakes it.
+    pub(crate) fn subscribe_client_endpoint_starts(&self) -> watch::Receiver<()> {
+        self.inner.client_endpoint_starts.subscribe()
+    }
+
+    /// Whether this node executes `ingestor` of `domain` as a client ingestor now, so that a
+    /// producer opened on it from now on finds its execution installed.
+    pub(crate) fn executes_client_ingestor(
+        &self,
+        domain: &DomainName,
+        ingestor: &IngestorName,
+    ) -> bool {
+        let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, ingestor.clone());
+        if !self.inner.client_ingestors.contains_key(&key) {
+            return false;
+        }
+        self.inner
+            .ingestors
+            .contains_key(&DomainNodeUnitRef::single(key))
+    }
+
     /// Attaches one producer to a client ingestor this node executes. Attaching reserves no memory:
     /// each batch is charged under the credit granted for it before its client may send it.
     ///
@@ -788,6 +811,8 @@ impl Runtime {
                 domain_offsets: None,
             },
         );
+        // A producer opened from now on reaches the endpoint after the installation above.
+        self.inner.client_endpoint_starts.send_replace(());
     }
 
     /// The commands of the endpoint task of a client ingestor, starting the task if this node has
