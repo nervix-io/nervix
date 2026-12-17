@@ -1623,27 +1623,6 @@ impl Runtime {
                 .replicated_branch_aggregated_states
                 .remove(&placement);
         }
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let stale_presences = self
-            .inner
-            .relay_branch_presences
-            .iter()
-            .filter_map(|entry| {
-                let placement = entry.key();
-                (&placement.domain == domain && !self.runtime_state_placement_is_current(placement))
-                    .then(|| placement.clone())
-            })
-            .collect::<Vec<_>>();
-        for placement in stale_presences {
-            self.inner.relay_branch_presences.remove(&placement);
-        }
-
         if let Some(store) = self.inner.state_store.as_ref() {
             let current = self
                 .inner

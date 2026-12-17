@@ -1490,7 +1490,10 @@ from the end of its run. The exception is a preflight that refuses the node beca
 detection did not finish. A probe that never answered may hold the dynamic loader's lock, which this
 bound's watchdog, the native runtime's stop and the exit handlers can all wait for, so the process
 writes the refusal straight to standard error and exits with `1` at once, starting no watchdog and
-logging nothing. Standard error that has stopped draining holds that exit up.
+logging nothing. No thread starts on the way to that refusal either: the preflight hands every probe
+to its thread before any probe begins, as [Detected
+properties](./node-settings.md#detected-properties) describes. Standard error that has stopped
+draining holds that exit up.
 
 ## What Survives
 

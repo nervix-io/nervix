@@ -3,12 +3,12 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** The state task's lifetime and stop, applying the unit's batches to its replicated
-//!   materialized state as the latest record by timestamp, expiring and evicting the unit's
-//!   branches by the relay's TTL and `MAX BRANCHES`, and, while the relay's parametrizer changes
-//!   its partition count, the order in which the unit's claims, parked batches and holder steps
-//!   apply.
+//!   materialized state as the latest record by timestamp, deleting the row of a branch the
+//!   parametrizer partition removes, and, while the relay's parametrizer changes its partition
+//!   count, the order in which the unit's claims, parked batches and holder steps apply.
 //! - **Depends on.** The relay's fan-in, its replicated materialized state, the relay interaction,
-//!   the domain clock, the unit's ownership freeze and its partition moves.
+//!   the parametrizer partition's published table, the unit's ownership freeze and its partition
+//!   moves.
 //! - **Must not know.** Plexus text, transaction planning, consensus, or how a materialized read
 //!   reaches the rows.
 
@@ -30,19 +30,20 @@ use std::ops::ControlFlow;
 use nervix_interconnect::{RemoteOperationFailure, RemoteOperationSubject};
 
 use super::{
-    domain_clock::{DomainClockAccessError, DomainClockAccessResult},
     materialized_partition_moves::{
-        MaterializedBranches, MaterializedPartitionMoves, MovingRelayUnit, ParkedRowBatch,
-        RelayStateCommand, RowAdmission, SettledRows,
+        MaterializedPartitionMoves, MovingRelayUnit, ParkedRowBatch, RelayStateCommand,
+        RowAdmission, SettledRows,
     },
+    parametrizer_partition::FollowedBranch,
     partition_claims::UnitPartitionTransition,
-    relay_boundary::{RelayRetention, RelayTaskKind, RelayTaskStopError},
+    relay_boundary::{RelayTaskKind, RelayTaskStopError, until_branch_partition_change},
     relay_interaction::RELAY_INTERACTION_COMMAND_CAPACITY,
     *,
 };
 
 /// One materialized relay unit's runtime task: the relay and unit it serves, the replicated state
-/// it maintains, the branch retention limits it enforces, and the fan-in it consumes.
+/// it maintains, the parametrizer whose partition decides its branches, and the fan-in it
+/// consumes.
 pub(super) struct RelayStateTaskSpec {
     pub(super) relay: RelayName,
     /// The unit whose keys this task materializes. Its fan-in registers with this partition's
@@ -50,7 +51,9 @@ pub(super) struct RelayStateTaskSpec {
     pub(super) unit: Unit,
     pub(super) partitioning: RelayPartitioning,
     pub(super) state: MaterializedRelayStateOriginator,
-    pub(super) retention: RelayRetention,
+    /// The parametrizer whose partition decides which of the unit's branches exist; `None` for an
+    /// unparametrized relay, whose one row lives as long as the relay.
+    pub(super) parametrizer: Option<ParametrizerName>,
     pub(super) receiver: RelayRuntimeFanIn,
     /// The partition transition the unit executes in, while its parametrizer is in one.
     pub(super) transition: Option<UnitPartitionTransition>,
@@ -118,67 +121,75 @@ struct RelayStateRun {
     unit: Unit,
     partitioning: RelayPartitioning,
     state: MaterializedRelayStateOriginator,
-    #[cfg_attr(
-        nervix_lint,
-        expect(
-            nervix::branch_inversion,
-            reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
-        )
-    )]
-    branches: MaterializedBranches,
-    branch_capacity: Option<NonZeroUsize>,
-    clock: DomainClock,
+    parametrizer: Option<ParametrizerName>,
     moves: Option<MaterializedPartitionMoves>,
 }
 
 impl RelayStateRun {
-    /// The domain time now, as the unit's domain clock tells it.
-    fn now(&self) -> DomainClockAccessResult<Timestamp> {
-        let snapshot = self.clock.snapshot()?;
-        Ok(snapshot.now())
-    }
-
-    /// What the unit reports, and refuses the batch it holds with, once it lost its clock.
-    fn lost_clock(&self, error: &Report<DomainClockAccessError>) -> String {
-        format!(
-            "materialized relay '{}' in domain '{}' lost its clock: {error:#}",
-            self.relay.as_str(),
-            self.domain.as_str(),
-        )
-    }
-
-    /// Deletes the rows of every branch idle for longer than `branch_ttl`.
-    async fn expire(&mut self, branch_ttl: Duration) -> ControlFlow<()> {
-        let now = match self.now() {
-            Ok(now) => now,
-            Err(error) => {
-                // A stopped domain's clock ends the unit with its stop; any other loss of the
-                // clock is a failure.
-                if !error.current_context().is_stopped() {
-                    self.runtime.events().report_error(self.lost_clock(&error));
-                }
-                return ControlFlow::Break(());
+    /// Deletes the row of every key whose branch the parametrizer partition no longer holds: the
+    /// partition alone decides which branches exist, and a removed branch's value goes with it.
+    /// Outside a partition transition the unit's own table on this node decides. While the
+    /// partition count changes, a row may lie outside its key's partition, so a row is deleted only
+    /// once no published view of the current or the previous count holds its branch. A table this
+    /// node cannot read authorizes no deletion.
+    fn follow_partition(&mut self) -> ControlFlow<()> {
+        let Some(parametrizer) = self.parametrizer.clone() else {
+            return ControlFlow::Continue(());
+        };
+        let transition = self.moves.as_ref().map(|moves| moves.transition().clone());
+        let own_view = match transition {
+            Some(_) => None,
+            None => {
+                let Ok(view) = self.runtime.branch_partition_view_for_unit(
+                    &self.domain,
+                    &parametrizer,
+                    self.unit,
+                ) else {
+                    return ControlFlow::Continue(());
+                };
+                Some(view)
             }
         };
-        for (key, _) in self.branches.expire(now, branch_ttl) {
-            nervix_primitives::task::consume_budget().await;
-            if let Err(error) = self
-                .runtime
-                .delete_materialized_stream_key(&mut self.state, &key)
-            {
-                warn!(
-                    domain = self.domain.as_str(),
-                    relay = self.relay.as_str(),
-                    error = %format_args!("{error:#}"),
-                    "materialized relay assignment changed during branch expiration"
-                );
-                return ControlFlow::Break(());
+        let read = self.state.read().clone();
+        let flow = read.with_held_keys(|held| {
+            for key in held {
+                let Some(concrete) = key.as_ref() else {
+                    continue;
+                };
+                let removed = match (&own_view, &transition) {
+                    (Some(view), _) => view.entry(concrete).is_none(),
+                    (None, Some(transition)) => {
+                        self.runtime.branch_partition_views_hold_key(
+                            &self.domain,
+                            &parametrizer,
+                            transition,
+                            concrete,
+                        ) == Some(false)
+                    }
+                    (None, None) => false,
+                };
+                if !removed {
+                    continue;
+                }
+                if let Err(error) = self
+                    .runtime
+                    .delete_materialized_stream_key(&mut self.state, key)
+                {
+                    warn!(
+                        domain = self.domain.as_str(),
+                        relay = self.relay.as_str(),
+                        error = %format_args!("{error:#}"),
+                        "materialized relay assignment changed while deleting a removed branch's row"
+                    );
+                    return ControlFlow::Break(());
+                }
             }
-        }
+            ControlFlow::Continue(())
+        });
         if let Some(moves) = self.moves.as_mut() {
-            moves.retain_held(&self.branches);
+            moves.retain_held(self.state.read());
         }
-        ControlFlow::Continue(())
+        flow
     }
 
     /// Takes one batch of the relay: applies it, unless its key's row may lie in another unit and
@@ -197,7 +208,7 @@ impl RelayStateRun {
         let parked = ParkedRowBatch { batch, work };
         let admitted = match self.moves.as_mut() {
             Some(moves) => {
-                let held = self.branches.contains_key(&parked.batch.key);
+                let held = self.state.read().holds_row(&parked.batch.key);
                 moves.admit(&self.runtime, held, parked)
             }
             None => RowAdmission::Apply(parked),
@@ -208,68 +219,54 @@ impl RelayStateRun {
         }
     }
 
-    /// Records the activity of `key` at `now`, evicting the least recently active branches past the
-    /// relay's `MAX BRANCHES`.
-    async fn track(&mut self, key: &Option<BranchKey>, now: Timestamp) -> ControlFlow<()> {
-        if (key
-            .as_ref()
-            .is_some_and(|key| key.external_partition().is_some())
-            || self.moves.is_some())
-            && self
-                .branches
-                .stored_key(key)
-                .is_some_and(|stored| !BranchKey::same_origin(stored, key))
-        {
-            if let Err(error) = self.state.rebind_key(key) {
+    /// Prepares `key`'s row for a batch, and answers whether the batch writes it. An established
+    /// row takes the origin the batch's key carries anew. For a key whose row this unit does not
+    /// hold yet, the parametrizer partition decides: a batch of a branch the partition has removed
+    /// writes no row, since its value went with the branch. A table nobody could read keeps the
+    /// batch, so an unreachable owner never loses a value.
+    async fn admit_key(&mut self, key: &Option<BranchKey>) -> ControlFlow<(), bool> {
+        let stored = self
+            .state
+            .read()
+            .published_record(key)
+            .map(|published| published.branch().clone());
+        if let Some(stored) = stored {
+            if (key
+                .as_ref()
+                .is_some_and(|key| key.external_partition().is_some())
+                || self.moves.is_some())
+                && !BranchKey::same_origin(&stored, key)
+                && let Err(error) = self.state.rebind_key(key)
+            {
                 self.runtime.events().report_error(format!("{error:#}"));
                 return ControlFlow::Break(());
             }
-            self.branches.replace_key(key.clone());
+            return ControlFlow::Continue(true);
         }
-        self.branches
-            .get_or_try_create_with(key.clone(), now, |_, _| {
-                Ok::<(), std::convert::Infallible>(())
-            })
-            .assured("the tracking closure's error type is Infallible");
-        let Some(branch_capacity) = self.branch_capacity else {
-            return ControlFlow::Continue(());
+        let (Some(parametrizer), Some(concrete)) = (self.parametrizer.as_ref(), key.as_ref())
+        else {
+            return ControlFlow::Continue(true);
         };
-        for (evicted_key, _) in self.branches.evict_lru_to_capacity(branch_capacity) {
-            nervix_primitives::task::consume_budget().await;
-            if let Err(error) = self
-                .runtime
-                .delete_materialized_stream_key(&mut self.state, &evicted_key)
-            {
-                warn!(
-                    domain = self.domain.as_str(),
-                    relay = self.relay.as_str(),
-                    error = %format_args!("{error:#}"),
-                    "materialized relay assignment changed during branch eviction"
-                );
-                return ControlFlow::Break(());
-            }
+        if self
+            .runtime
+            .branch_partition_view_for_unit(&self.domain, parametrizer, self.unit)
+            .is_ok_and(|view| view.entry(concrete).is_some())
+        {
+            return ControlFlow::Continue(true);
         }
-        if let Some(moves) = self.moves.as_mut() {
-            moves.retain_held(&self.branches);
-        }
-        ControlFlow::Continue(())
+        let followed = self
+            .runtime
+            .follow_branch(&self.domain, parametrizer, concrete)
+            .await;
+        ControlFlow::Continue(followed != FollowedBranch::Removed)
     }
 
     /// Applies one batch to the unit's rows, keeping each branch's latest record by timestamp.
     async fn apply(&mut self, batch: RelayRecordBatch) -> ControlFlow<()> {
         let branch_key = batch.key.clone();
-        let now = match self.now() {
-            Ok(now) => now,
-            Err(error) => {
-                let reason = self.lost_clock(&error);
-                self.runtime.events().report_error(reason.clone());
-                for ack in batch.acks.iter() {
-                    ack.no_ack(reason.clone());
-                }
-                return ControlFlow::Break(());
-            }
-        };
-        self.track(&branch_key, now).await?;
+        if !self.admit_key(&branch_key).await? {
+            return ControlFlow::Continue(());
+        }
         let messages = match batch.try_into_messages() {
             Ok(messages) => messages,
             Err(error_and_batch) => {
@@ -305,22 +302,9 @@ impl RelayStateRun {
     async fn command(&mut self, command: RelayStateCommand) -> ControlFlow<()> {
         match command {
             RelayStateCommand::PartitionKey(request) => {
-                let now = match self.now() {
-                    Ok(now) => now,
-                    Err(error) => {
-                        self.runtime.events().report_error(self.lost_clock(&error));
-                        return ControlFlow::Break(());
-                    }
-                };
                 match self.moves.as_mut() {
                     Some(moves) => {
-                        moves.answer_holder(
-                            &self.runtime,
-                            &mut self.state,
-                            &mut self.branches,
-                            request,
-                            now,
-                        );
+                        moves.answer_holder(&self.runtime, &mut self.state, request);
                     }
                     None => {
                         let subject = RemoteOperationSubject::entity(
@@ -368,14 +352,6 @@ impl RelayStateRun {
         let SettledRows { claimed, batches } = settled;
         if let Some(claimed) = claimed {
             let branch = Some(claimed.key.clone());
-            let now = match self.now() {
-                Ok(now) => now,
-                Err(error) => {
-                    self.runtime.events().report_error(self.lost_clock(&error));
-                    return ControlFlow::Break(());
-                }
-            };
-            self.track(&branch, now).await?;
             if let Err(error) = self
                 .runtime
                 .apply_materialized_stream_records(&mut self.state, &branch, [claimed.row.clone()])
@@ -426,6 +402,18 @@ impl Drop for RelayStateRun {
     }
 }
 
+/// What woke a materialized relay unit's state task.
+enum StateTaskWake<T> {
+    /// The unit's ownership freeze ended.
+    Unfrozen,
+    /// The unit's persisted revision rose while a claimed row's holder waited for it.
+    Persisted,
+    /// The parametrizer partition published a removal or a drain, or replaced its table here.
+    PartitionChanged,
+    /// The unit's relay interaction delivered its next event.
+    Interaction(T),
+}
+
 impl Runtime {
     pub(in crate::runtime) fn spawn_relay_state_task(
         &self,
@@ -437,22 +425,23 @@ impl Runtime {
             unit,
             partitioning,
             state,
-            retention,
+            parametrizer,
             receiver,
             transition,
             parked_capacity,
         } = spec;
-        let branch_ttl = retention.map(|policy| policy.ttl);
-        // The unit keeps the share of the count that schedules it, current or, while keys move,
-        // previous.
-        let previous = transition.as_ref().map(|transition| transition.previous);
-        let branch_capacity = match retention {
-            None => None,
-            Some(policy) => partitioning.unit_branch_share(previous, policy.max_branches, unit),
-        };
         let runtime = self.clone();
         let domain = domain.clone();
-        let expiration_scan_interval = self.inner.branch_expiration_scan_interval;
+        // The task subscribes before it reads the table for any batch, so no removal published
+        // after that read goes unseen.
+        let mut partition_changes = parametrizer
+            .as_ref()
+            .and_then(|parametrizer| self.branch_partition_changes(&domain, parametrizer, unit));
+        let followed_parametrizer = parametrizer.clone();
+        // While its parametrizer's keys move between units, another unit's partition removes the
+        // branch of a row this unit holds for it without waking this unit, so the unit looks again
+        // on the branch expiry scan's cadence.
+        let holdings_recheck_interval = self.inner.branch_expiration_scan_interval;
         let (shutdown, shutdown_rx) = watch::channel(false);
         let (commands, command_rx) = mpsc::channel(RELAY_INTERACTION_COMMAND_CAPACITY);
         // While its parametrizer's keys move between units, the unit's claim tasks report through
@@ -485,46 +474,23 @@ impl Runtime {
                 &runtime,
                 DomainNodeUnitRef::new(ownership_entity, unit),
             );
-            let clock = match runtime.bind_domain_clock(&domain) {
-                Ok(clock) => clock,
-                Err(error) => {
-                    runtime.events().report_error(format!(
-                        "materialized relay '{}' in domain '{}' could not bind its clock: \
-                         {error:#}",
-                        relay.as_str(),
-                        domain.as_str()
-                    ));
-                    return;
-                }
-            };
-            let activated_at = match clock.snapshot() {
-                Ok(snapshot) => snapshot.now(),
-                Err(error) => {
-                    runtime.events().report_error(format!(
-                        "materialized relay '{}' in domain '{}' could not read its activation \
-                         time: {error:#}",
-                        relay.as_str(),
-                        domain.as_str(),
-                    ));
-                    return;
-                }
-            };
-            let branches = state.read().restored_branches(activated_at);
             let moves = match (transition, claim_reports) {
                 (Some(transition), Some(reports)) => {
-                    let held = branches.snapshot_entries();
-                    Some(MaterializedPartitionMoves::begin(
-                        &runtime,
-                        MovingRelayUnit {
-                            domain: domain.clone(),
-                            entity: NodeRef::new(ModelKind::Relay, relay_model_name),
-                            schema: state.read().schema().clone(),
-                            transition,
-                        },
-                        held.iter().map(|entry| &entry.key),
-                        reports,
-                        parked_capacity,
-                    ))
+                    let moving = MovingRelayUnit {
+                        domain: domain.clone(),
+                        entity: NodeRef::new(ModelKind::Relay, relay_model_name),
+                        schema: state.read().schema().clone(),
+                        transition,
+                    };
+                    Some(state.read().with_held_keys(|held| {
+                        MaterializedPartitionMoves::begin(
+                            &runtime,
+                            moving,
+                            held,
+                            reports,
+                            parked_capacity,
+                        )
+                    }))
                 }
                 _ => None,
             };
@@ -535,12 +501,10 @@ impl Runtime {
                 unit,
                 partitioning,
                 state,
-                branches,
-                branch_capacity,
-                clock,
+                parametrizer,
                 moves,
             };
-            let mut next_expiration_scan = Instant::now() + expiration_scan_interval;
+            let mut next_holdings_recheck = Instant::now() + holdings_recheck_interval;
             // A claimed row's holder forgets it once its revision is persisted here, which this
             // announcement of each raise of the persisted revision wakes the task for.
             let mut persisted = run.state.read().persisted_revisions();
@@ -549,14 +513,12 @@ impl Runtime {
                 persisted.borrow_and_update();
                 let freeze = freeze_watch.observe();
                 let frozen = freeze.is_frozen();
-                if !frozen
-                    && let Some(branch_ttl) = branch_ttl
-                    && Instant::now() >= next_expiration_scan
-                {
-                    if run.expire(branch_ttl).await.is_break() {
+                let rechecks_holdings = run.moves.is_some() && followed_parametrizer.is_some();
+                if !frozen && rechecks_holdings && Instant::now() >= next_holdings_recheck {
+                    if run.follow_partition().is_break() {
                         break 'state_task;
                     }
-                    next_expiration_scan = Instant::now() + expiration_scan_interval;
+                    next_holdings_recheck = Instant::now() + holdings_recheck_interval;
                     continue;
                 }
                 if let Some(moves) = run.moves.as_mut()
@@ -567,26 +529,20 @@ impl Runtime {
                     moves.wake(&run.runtime);
                     continue;
                 }
-                // A frozen unit scans for nothing to expire. Its freeze's change wakes it to look
-                // again.
-                let mut sleep = if frozen {
-                    None
-                } else {
-                    branch_ttl.map(|_| {
-                        next_expiration_scan
+                // A frozen unit rechecks nothing. Its freeze's change wakes it to look again.
+                let recheck = (!frozen && rechecks_holdings).then_some(next_holdings_recheck);
+                let sleep = run
+                    .moves
+                    .as_ref()
+                    .and_then(|moves| moves.next_wake())
+                    .into_iter()
+                    .chain(recheck)
+                    .min()
+                    .map(|wake_at| {
+                        wake_at
                             .checked_duration_since(Instant::now())
                             .unwrap_or(Duration::ZERO)
-                    })
-                };
-                if let Some(wake_at) = run.moves.as_ref().and_then(|moves| moves.next_wake()) {
-                    let until = wake_at
-                        .checked_duration_since(Instant::now())
-                        .unwrap_or(Duration::ZERO);
-                    sleep = Some(match sleep {
-                        Some(sleep) => sleep.min(until),
-                        None => until,
                     });
-                }
                 let mut wake = RuntimeWake::never();
                 if let Some(sleep) = sleep {
                     match nervix_primitives::expect_lint!(
@@ -616,19 +572,38 @@ impl Runtime {
                     Some(moves) => moves.awaits_persistence(),
                     None => false,
                 };
+                // A frozen unit deletes nothing while its ownership hands off: a removal the partition
+                // publishes meanwhile stays unseen until the freeze ends, and is followed then.
                 let next = nervix_primitives::select! {
                     biased;
-                    () = freeze.changed(), if frozen => None,
-                    _ = persisted.changed(), if awaits_persistence => {
+                    () = freeze.changed(), if frozen => StateTaskWake::Unfrozen,
+                    _ = persisted.changed(), if awaits_persistence => StateTaskWake::Persisted,
+                    () = until_branch_partition_change(
+                        &runtime,
+                        &domain,
+                        followed_parametrizer.as_ref(),
+                        unit,
+                        &mut partition_changes,
+                    ), if !frozen => StateTaskWake::PartitionChanged,
+                    next = interaction.next_with_input(wake, !parked_full) => {
+                        StateTaskWake::Interaction(next)
+                    }
+                };
+                let next = match next {
+                    StateTaskWake::Unfrozen => continue 'state_task,
+                    StateTaskWake::Persisted => {
                         if let Some(moves) = run.moves.as_mut() {
                             moves.persisted(&run.runtime, run.state.read());
                         }
-                        None
+                        continue 'state_task;
                     }
-                    next = interaction.next_with_input(wake, !parked_full) => Some(next),
-                };
-                let Some(next) = next else {
-                    continue 'state_task;
+                    StateTaskWake::PartitionChanged => {
+                        if run.follow_partition().is_break() {
+                            break 'state_task;
+                        }
+                        continue 'state_task;
+                    }
+                    StateTaskWake::Interaction(next) => next,
                 };
                 let work = match next {
                     Ok(work) => work,

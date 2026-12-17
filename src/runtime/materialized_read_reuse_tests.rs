@@ -453,7 +453,7 @@ async fn a_partition_handoff_hides_only_its_materialized_dependency_until_the_fe
         0,
         Vec::new(),
         None,
-        RelayBranchPresences::fresh(partitioning),
+        partitioning,
         Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ));
     let mut consumers = Vec::new();

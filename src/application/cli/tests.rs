@@ -750,7 +750,10 @@ fn shared_listener_help_identifies_the_services_each_setting_reaches() {
         ),
         (
             "listener-accept-retry-delay",
-            &["public and interconnect listeners"],
+            &[
+                "public and interconnect listeners",
+                "ZeroMQ listening sockets",
+            ],
         ),
     ] {
         let argument = command

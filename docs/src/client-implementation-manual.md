@@ -82,6 +82,7 @@ Unsolicited `ServerMessage` bodies carry no request identity:
 | `SubscriptionRows`, `SubscriptionDeliveryLost`, `SubscriptionRowsSkipped`, `SubscriptionEnded` | Frames of one subscription generation |
 | `DomainClockObserved`, `DomainClockTicked`, `DomainClockAttachmentEnded` | State, accepted tick progress, and end frames of one domain clock attachment |
 | `ProducerAdmissionChanged`, `ProducerEnded` | The admission state and the end of one producer |
+| `RefusedOpenAvailable` | A producer, consumer or subscription open the session refused with an announced recovery can be sent again |
 | `SessionEnding` | The last frame of a session the server ends |
 
 A client that presents notices MUST route each by its `kind`, as [What A Session Is
@@ -570,10 +571,9 @@ reset. A genuine reset failure arrives as `RequestFailed` and follows the failur
   refuses the reopening as `RelayNotFound` or `DomainNotFound`, the client MUST end the subscription
   as `SubscriptionEnded` with `RelayRemoved` would, and when it refuses it as `RelayChanged`, as
   `RelayChanged` would; S-4 then holds for it. When the session refuses the reopening for any other
-  reason, the client MUST report the refusal with its typed cause and SHOULD send it again on that
-  session after a wait that grows with each refusal, rather than at a fixed rate; the native
-  client's wait starts at its `restoration-backoff` and doubles up to its
-  `restoration-max-backoff`. A reopening left
+  reason, the client MUST report the refusal with its typed cause and what it waits for, and SHOULD
+  send it again on that session once that wait ends ([Refused Opens](#refused-opens)). A
+  reopening left
   unanswered past the request timeout ends that session. Its reader MUST be woken even when the
   transport remains connected, and MUST open the next session to restore the desired subscription;
   the unanswered request is not a server refusal to retry on the ended session. A client MUST
@@ -695,8 +695,9 @@ lists, a NaN with a payload, infinity, and nullable and sensitive branch key fie
   exists, and the client MUST end the attachment as `DomainClockAttachmentEnded` would. When the
   session refuses the attach for any other reason, as `DomainClockAttachRefused` or by rejecting the
   request, the client MUST keep the attachment interrupted rather than drop the domain, MUST report
-  the refusal with its typed cause, and SHOULD send the attach again on that session after a growing
-  wait. An attach the session leaves unanswered past the client's request timeout ends that session,
+  the refusal with its typed cause and what it waits for, and SHOULD send the attach again on that
+  session once that wait ends ([Refused Opens](#refused-opens)); no clock attach is announced. An
+  attach the session leaves unanswered past the client's request timeout ends that session,
   as any request that outlives the timeout does, and the client attaches the clock again on its next
   session; a client waiting for clock events MUST then open that session rather than wait for the
   ended session's transport to fail. A client MUST report a clock's interruption to the reader
@@ -781,11 +782,11 @@ remain the schema the ingestor declares; a payload field cannot replace the auth
   producer MAY open a new attachment on a new exchange only after its `START` generation, endpoint
   contract, fields, policy and grant match the original description. The new open uses a fresh
   request identity. A changed contract or generation, a removed or stopped endpoint, or a schema
-  mismatch requires an explicit new producer. A temporary capacity or owner refusal MAY be retried
-  with bounded physical backoff. `EndpointUnavailable` while the serving node establishes its
-  process-start catch-up proof, or while the node executing the ingestor has not installed it again
-  after a restart, is such a temporary refusal. Close and drop MUST win over an in-flight
-  restoration.
+  mismatch requires an explicit new producer. A temporary capacity or owner refusal MAY be sent
+  again on the same session once its wait ends ([Refused Opens](#refused-opens)).
+  `EndpointUnavailable` while the serving node establishes its process-start catch-up proof, or
+  while the node executing the ingestor has not installed it again after a restart, is such a
+  temporary refusal. Close and drop MUST win over an in-flight restoration and end its wait.
 
 ## Emitter Consumers
 
@@ -830,8 +831,9 @@ remain the schema the ingestor declares; a payload field cannot replace the auth
   exchange only after the `START` generation, endpoint contract, fields, window, timeouts, grant
   and batch limits
   match its original open. It MUST surface the interruption before delivering a batch from the new
-  attachment. It MAY retry `EndpointUnavailable` while the serving node catches up, with bounded
-  physical backoff. Removed or changed endpoints require a new consumer open by the application.
+  attachment. It MAY send `EndpointUnavailable` and the other temporary refusals again on the same
+  session once their wait ends ([Refused Opens](#refused-opens)). Removed or changed endpoints
+  require a new consumer open by the application.
 - **E-6.** `CloseEmitterRequest` releases the attachment. Closing, losing the session, or losing
   the forwarding stream revokes its unresolved references. A delivery reference MUST be settled
   only through the exchange and consumer identity that delivered it; a lost settlement answer MUST
@@ -839,6 +841,48 @@ remain the schema the ingestor declares; a payload field cannot replace the auth
   Closing or dropping a desired consumer MUST fence a late restoration. Producers and consumers
   may share one session; an application may read and ACK output while a submitted producer batch
   waits for its graph outcome.
+
+## Refused Opens
+
+A producer open, a consumer open and a subscribe that the session refuses for now say what can clear
+the refusal. A restoration waits for that and nothing else, so it is sent again as soon as it can
+succeed and never on a guess.
+
+- **RO-1.** Every `ProducerRefused`, `EmitterRefused` and `SubscriptionRefused` carries its
+  `recovery`. `Announced` means the session registered the refused open and sends
+  `RefusedOpenAvailable`, naming the open's kind and the `request_id` of the refused request, once
+  the cause has passed. `Retry` means nothing announces it. A refusal that opening again cannot cure
+  carries `Retry`, and the client treats it as its refusal says: it never retries a terminal one.
+- **RO-2.** A client MUST route `RefusedOpenAvailable` by its `kind` to the open of that kind that
+  `request_id` names, and MUST ignore one that names no open waiting for it, because that open's
+  restoration ended or was sent again under another identity. The announcement travels on the
+  session's ordered control lane after the refusal it names, and means ask again, nothing more: the
+  open sent again may be refused again, which registers again.
+- **RO-3.** A client that waits for an announcement MUST register the waiter for the open's request
+  identity before it sends the open, as C-2 registers a reply's waiter, so an announcement that
+  arrives between the refusal and the wait still ends the wait. It MUST withdraw the waiter when the
+  open is answered, when what it restores is released, and when the session ends.
+- **RO-4.** A client MUST wait for the event that can clear the refusal, decided from the typed
+  refusal, and SHOULD report it with the refusal as a typed wait:
+  - `Announcement` for a refusal whose recovery is `Announced`.
+  - `TransactionEnd` for `InTransaction`, which only the client's own command ends: the wait ends
+    when the transaction the client learned its session holds is no longer active, and is over at
+    once when it holds none. Replies arrive in order, so the client's status is current when the
+    refusal arrives.
+  - `RequestAnswered` for `RequestRejected` with `TooManyRequestsInFlight`: the wait ends when
+    another of the client's requests on the session has its terminal reply (C-6).
+  - `Retry` for a refusal whose recovery is `Retry` and is not one of the above, `ServerBusy` and
+    the other rejections a client sends again, and a failure of the attempt in the client. This is
+    the only wait that uses a timer, and only it carries a length: the native client's starts at
+    its `restoration-backoff` and doubles with each declared retry up to its
+    `restoration-max-backoff`.
+
+  Each event a wait can end at counts from the moment the open was sent, so no wait misses one; a
+  burst of them costs at most one more attempt, which the session may refuse again. A producer or
+  consumer refused `InTransaction` requires a new open (P-1, E-1) and does not wait.
+- **RO-5.** A wait MUST end at once when the caller deletes the subscription, detaches the clock or
+  closes the producer or consumer, and when the session ends; the next session restores what is
+  still desired (D-5).
 
 ## Resource Uploads
 
@@ -1023,8 +1067,10 @@ examples, including explicit C cleanup and C++ custom-deleter ownership:
   or bytes column it first passes a null data buffer to learn the size it needs.
 - **B-7.** A host MUST treat `NX_EVENT_INTERRUPTED` as a gap in every subscription it names,
   `NX_EVENT_RESTORATION_FAILED` as a refused attempt to open that subscription again, which the
-  session repeats after the wait read with `nx_event_restoration_retry_after`; it reads the cause
-  with `nx_event_restoration_cause` and the failure message with `nx_event_restoration_message`.
+  session repeats once what `nx_event_restoration_wait` reads has happened; it reads the cause
+  with `nx_event_restoration_cause` and the failure message with `nx_event_restoration_message`,
+  and only for `NX_RESTORATION_WAIT_RETRY` the declared retry's length with
+  `nx_event_restoration_retry_after`, which fails with `NX_ERROR_TYPE` for a wait for an event.
   It MUST treat `NX_EVENT_CONSUMER_OVERFLOW` as the end of that subscription's delivery on this
   session, and `NX_EVENT_ENDED` as the last event of that subscription's generation, which the
   session never opens again. `nx_event_end_reason` reads why it ended: `NX_END_RELAY_REMOVED` when
@@ -1043,10 +1089,12 @@ examples, including explicit C cleanup and C++ custom-deleter ownership:
   not reported, and the clock the restored attachment found arrives as the next state event, or,
   when the new session already held the attachment, with that session's later events. It MUST treat
   `NX_CLOCK_EVENT_RESTORATION_FAILED` as a refused attempt to attach that domain's clock again,
-  which the session repeats after `nx_clock_event_restoration_retry_after`; that event carries its
-  kind, its domain, the cause `nx_clock_event_restoration_cause` reads and the message
-  `nx_clock_event_restoration_message` reads. The restoration accessors return `NX_ERROR_TYPE` for
-  any other event kind and `NX_ERROR_INVALID_ARGUMENT` for a missing output.
+  which the session repeats once what `nx_clock_event_restoration_wait` reads has happened; that
+  event carries its kind, its domain, the cause `nx_clock_event_restoration_cause` reads, the
+  message `nx_clock_event_restoration_message` reads and, only for `NX_RESTORATION_WAIT_RETRY`, the
+  declared retry's length `nx_clock_event_restoration_retry_after` reads. The restoration accessors
+  return `NX_ERROR_TYPE` for any other event kind, and the retry accessor for any other wait, and
+  `NX_ERROR_INVALID_ARGUMENT` for a missing output.
   [C and C++ Client
   Library](./client-library-c.md#follow-a-domain-clock) lists the accessors of each event kind.
 - **B-10.** A host that runs `RESTORE` through `nx_session_execute` streams the archive the
@@ -1127,7 +1175,8 @@ B-16 apply through its classes and enum constants. Ruby owns object lifetimes:
   durable command with the same `Execution`; inspect `execution_reference` after an uncertain,
   cancelled or expired call and `open_refusal` after an endpoint refusal. A command disposition
   remains an `Outcome`. Completion spans count UTF-8 bytes. Read event and clock attributes only
-  for the variant that carries them, including restoration cause, message and retry wait.
+  for the variant that carries them, including restoration cause, message and typed wait, whose
+  retry length only a declared retry has.
 - **R-5.** `Producer#close` and `Consumer#close` wait for the server-side close under their token
   and deadline. The gem MUST NOT implement another retry, routing or acknowledgement policy,
   and library workers MUST NOT call Ruby.
@@ -1282,6 +1331,10 @@ stateDiagram-v2
     Restoring --> Open: generation and contract match
     Restoring --> Interrupted: exchange lost again
     Restoring --> ReopenRequired: generation or contract changed
+    Restoring --> Waiting: temporary refusal
+    Waiting --> Restoring: its wait ended, fresh open
+    Waiting --> Interrupted: exchange lost again
+    Waiting --> Closed: handle closed
     Refused --> [*]
     Closed --> [*]
     Ended --> [*]
@@ -1346,6 +1399,7 @@ beside the probes and the representation properties.
 | K-1 to K-5 | `A domain clock attachment reply precedes its frames, a detach reply follows them, and a transaction refuses both` in `session_protocol.feature`; the state, tick, and client pacing outlines in `domain_clock_attachment.feature`; the owner-loss case in `domain_clock_contract.feature`; `The CLI follows a domain clock across a cluster restart` in `cli_session.feature`; `A <runtime> client reads the running domain clock it attached to before its ticks and keeps its generations apart` in `client_conformance.feature` for every binding host; `an_attach_answers_once_its_node_has_installed_the_committed_domains`, `an_ended_exchange_interrupts_its_attachments_until_a_new_exchange_attaches_them`, `an_attached_clock_is_attached_again_on_a_new_session_and_reports_its_clock`, `a_refused_clock_restoration_is_repeated_on_the_same_session`, `a_clock_restoration_answered_already_attached_follows_the_new_session`, `a_clock_restoration_that_reaches_no_server_is_tried_again_by_the_next_read`, `an_attachment_moved_before_its_old_session_ends_keeps_the_tick_it_reported`, `a_detach_sent_while_a_refused_restoration_waits_releases_the_clock_for_good`, `a_detach_the_old_session_answers_during_a_reconnect_stays_released_on_the_new_session`, `a_restoration_left_unanswered_past_the_request_timeout_wakes_the_waiting_reader`, `a_detach_refused_during_a_reconnect_leaves_the_clock_restored_on_the_new_session`, `a_clock_attached_while_a_reconnect_opens_its_exchange_is_attached_again_on_it`, `an_attachment_moved_while_its_exchange_holds_it_keeps_the_tick_of_an_unchanged_clock`, `a_detach_waits_for_the_attaches_decided_before_it_and_holds_off_later_ones`, `ticks_coalesce_per_domain_and_follow_their_generations_state`, `a_read_returns_an_unread_interruption_before_it_restores`, the Shuttle checks `shuttle_a_detach_racing_a_restoration_leaves_no_attachment_of_its_clock` and `shuttle_a_reader_racing_the_end_of_its_session_reads_the_interruption_before_restoring`, and the `server_domain_clock_ticked.nxsm` and `server_domain_clock_attach_refused.nxsm` conformance frames |
 | P-1 to P-8 | Every scenario of `client_ingestors.feature` and of `client_ingestor_process_faults.feature`, including the socket loss, full restart, relocation, and forwarding node death cases retaining one producer; `a_lost_exchange_leaves_sent_batches_unknown_and_restores_the_producer`, `a_batch_waiting_for_admission_when_the_session_ends_is_definitely_unsent`, `a_new_domain_generation_requires_a_new_producer_open`, and `closing_a_producer_during_restoration_releases_its_late_open` in `nervix-client-core`; `every_open_refusal_round_trips`, `every_submission_outcome_round_trips`, `producer_events_round_trip_and_name_no_request`, and `the_largest_submitted_batch_fits_a_frame_and_one_byte_more_does_not` in `nervix-client-wire`; the `client_open_ingestor.nxcm`, `client_submit_batch.nxcm`, `server_ingestor_opened.nxsm`, `server_submission_*.nxsm`, and `server_producer_*.nxsm` conformance frames |
 | E-1 to E-6 (emitter consumers) | The saturated producer and concurrent consumer and clock restart, generation change, and emitter relocation cases in `client_emitters.feature`; `a_consumer_reports_a_gap_then_reads_through_a_fresh_attachment`, `an_ended_consumer_attachment_reopens_when_its_contract_is_unchanged`, `a_changed_consumer_contract_or_generation_requires_a_new_open`, `temporary_consumer_capacity_refusal_retries_the_same_desired_contract`, `a_delivery_from_a_lost_exchange_cannot_ack_a_replacement`, `a_settlement_sent_before_the_session_lost_its_answer_is_unknown`, `a_read_whose_caller_stopped_waiting_is_taken_over_by_the_next_read`, `a_close_whose_caller_stopped_waiting_still_releases_the_attachment`, and `closing_during_restoration_releases_the_late_attachment` in `nervix-client-core`; `consumer_replies_round_trip_with_retained_arrow_body` and the `server_emitter_opened.nxsm` conformance frame in `nervix-client-wire` |
+| RO-1 to RO-5 | In `client_restoration_announcements.feature`: `A consumer refused while its emitter is installed again reads again soon after the emitter runs on <cluster_size> nodes`, `A producer refused while its ingestor is installed again sends again soon after the ingestor runs on <cluster_size> nodes`, `A subscription whose serving node stops is active again on another node soon after` and `A subscription refused while its client's transaction is open is active again soon after the transaction ends on <cluster_size> nodes`; the client core's `an_announced_refusal_is_sent_again_only_when_the_server_announces_it`, `announcements_between_the_refusal_and_the_wait_cost_one_more_attempt`, `a_restoration_refused_in_a_transaction_is_sent_again_when_the_transaction_ends`, `a_restoration_rejected_for_too_many_requests_is_sent_again_once_one_is_answered`, `deleting_a_subscription_whose_restoration_waits_for_an_announcement_leaves_no_waiter`, `a_declared_retry_ends_at_once_when_the_subscription_is_deleted`, `a_restoration_waiting_for_an_announcement_stops_when_its_exchange_ends`, `a_clock_restoration_refused_in_a_transaction_attaches_again_when_it_ends`, the announced, early-announcement, closed-handle and too-many-requests producer and consumer cases, and the mapping tests of `restoration.rs`; the Shuttle checks `shuttle_an_announcement_racing_the_refusal_ends_the_restorations_wait`, `shuttle_a_burst_of_announcements_costs_one_more_attempt` and `shuttle_deleting_a_subscription_whose_restoration_waits_leaves_no_waiter`; the `server_refused_open_available.nxsm`, `server_emitter_refused.nxsm`, `server_ingestor_refused.nxsm` and `server_subscription_refused.nxsm` conformance frames; every host suite's restoration cases, which read the typed wait |
 | U-1 to U-6 | `An upload stream the protocol does not allow is refused with a typed failure and admits nothing` in `session_protocol.feature`; in `resource_describe.feature`, `An incomplete upload does not admit content or consume its identity`, `Upload retry reports one assigned version`, `An upload whose installing call loses its reply reports its one assigned version`, `Upload retry after leader change reports the assigned version`, `A leader resumes an upload whose publication it refused from its own installed copy`, and `An uncertain upload completes once across installation and leader change`; `A <runtime> client distinguishes an upload identity conflict from its completed retry` in `client_conformance.feature` and the `upload_*.nxum` and `upload_*.nxur` corpus frames; the host suites' cluster-tier upload tests, Python's `test_an_upload_completes_again_under_its_identity_and_refuses_another_archive`, the JVM suite's `anUploadCompletesAgainUnderItsIdentityAndRefusesAnotherArchive`, Ruby's `test_upload_identity_conflicts_are_typed_outcome_fields` and the C11 and C++17 suites' `test_b1_an_upload_completes_again_under_its_identity_and_refuses_another_archive`, each on one and three nodes; in `cli_session.feature`, `An uncertain CLI upload is recovered by repeating it under its upload identity` and `The CLI REPL refuses an upload inside a transaction and recovers an uncertain upload by running it again`; `a_lost_upload_reply_retries_with_the_same_identity_and_archive`, `an_upload_redirect_keeps_its_identity_and_archive`, `malformed_upload_replies_are_rejected_by_their_correlations`, `a_handle_sends_the_identities_an_earlier_run_reported`, `a_cancelled_upload_the_server_received_is_uncertain_under_its_identity` and `an_upload_is_refused_while_the_session_holds_a_transaction` |
 | A-1 to A-6 | Every scenario of `backup.feature`, including `A client that loses its download fetches the archive again until a download collects it`, `An archive is refused once its execution reference's retry validity ends`, and `Downloads of another user's backup, or under a reference without an archive, are refused`; the console's `A console backup downloads a verified archive whose manifest lists the backed-up domains`, `A console backup download interrupted by a page reload resumes after the reload`, `A console backup download interrupted by a page reload resumes after leadership moved under the backup`, `The REPL's backup keeps one console session and its leader redirect when the session's connection is lost`, `The REPL and the backup controls keep one console session when leadership moves after the redirect` and `The REPL's backup keeps one console session when leadership moved after the redirect and the session's connection is lost` in `backup_restore.feature`; `every_download_frame_round_trips` and `a_download_request_with_an_invalid_reference_is_refused` in `nervix-client-wire`; the `backup_download_*` conformance frames |
 | A-7, A-8 | Every scenario of `backup_wait.feature`, including `A bounded native wait recovers the original multi-domain backup`, `A bounded CLI wait recovers the same multi-domain backup to another file`, `A backup execution can be recovered to another local destination`, `An expired reference refuses CLI recovery without starting another backup`, and `A leader change between domain cuts preserves multi-domain backup recovery`; `A native backup waits through an outage longer than its retry budget` in `client_wire_failures.feature`; `backup_waits_beyond_ordinary_request_and_retry_deadlines`, `backup_reconnects_with_the_same_reference_within_its_wait_budget`, `backup_redirected_to_an_unreachable_leader_recovers_within_its_wait_budget`, and `backup_wait_expiry_preserves_the_reference_for_explicit_recovery` in `nervix-client-core` |
@@ -1384,7 +1438,7 @@ Python's `test_a_refused_subscription_restoration_reports_its_cause_and_recovers
 `aRefusedSubscriptionRestorationReportsItsCauseAndRecovers`, Ruby's
 `test_refused_restoration_is_observable_and_the_subscription_recovers` and the C and C++ suites'
 `test_b7_refused_subscription_restoration_reports_its_cause_and_recovers` observe the
-interruption, unavailable restoration with its message and retry wait, and later row delivery
+interruption, unavailable restoration with its message and declared retry wait, and later row delivery
 through the live cluster. The Python package's suite is `tests/client_conformance/python/suite`,
 with the [Python Client Library](client-library-python.md) guide; the JVM suite is
 `tests/client_conformance/java/suite`, with the [JVM Client Library](client-library-jvm.md) guide;

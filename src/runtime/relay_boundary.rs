@@ -93,74 +93,6 @@ pub(super) fn addressable_count(configured: NonZeroU64) -> NonZeroUsize {
         .assured("a non-zero configured count is still non-zero at this target's pointer width")
 }
 
-/// The branches this node's owner of one unit of a relay holds, as `DESCRIBE`,
-/// materialized reads and the console's graph observe them. The unit's owner task alone changes it,
-/// and only when a branch appears, is evicted or expires, or the owner starts or stops.
-pub(super) type RelayBranchPresence = Arc<BranchPresence<BranchKey>>;
-
-/// The branch presence of every unit of one relay, and how the relay divides its keys among those
-/// units, fixed when the relay's services are built. A key's branch is present only in the
-/// presence of the unit that owns it.
-#[derive(Debug, Clone)]
-pub(super) struct RelayBranchPresences {
-    partitioning: RelayPartitioning,
-    #[cfg_attr(
-        nervix_lint,
-        expect(
-            nervix::branch_inversion,
-            reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
-        )
-    )]
-    by_unit: BTreeMap<Unit, RelayBranchPresence>,
-}
-
-impl RelayBranchPresences {
-    pub(super) fn new(
-        partitioning: RelayPartitioning,
-        by_unit: BTreeMap<Unit, RelayBranchPresence>,
-    ) -> Self {
-        Self {
-            partitioning,
-            by_unit,
-        }
-    }
-
-    /// The presence of a relay that is not divided into partitions: its one `Single` unit's.
-    #[cfg(any(test, feature = "benchmarks"))]
-    pub(super) fn single(presence: RelayBranchPresence) -> Self {
-        Self {
-            partitioning: RelayPartitioning::Whole,
-            by_unit: BTreeMap::from([(Unit::SINGLE, presence)]),
-        }
-    }
-
-    /// One fresh presence for each unit of a relay divided as `partitioning`, for a relay this
-    /// node does not own.
-    pub(super) fn fresh(partitioning: RelayPartitioning) -> Self {
-        Self {
-            partitioning,
-            by_unit: partitioning
-                .units()
-                .into_iter()
-                .map(|unit| (unit, Arc::new(BranchPresence::new())))
-                .collect(),
-        }
-    }
-
-    /// How the relay divides its keys among the units these presences belong to.
-    pub(super) fn partitioning(&self) -> RelayPartitioning {
-        self.partitioning
-    }
-
-    pub(super) fn of(&self, unit: Unit) -> Option<&RelayBranchPresence> {
-        self.by_unit.get(&unit)
-    }
-
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&Unit, &RelayBranchPresence)> {
-        self.by_unit.iter()
-    }
-}
-
 /// Where the owner of each unit of one relay runs, as the committed schedule places it. A unit the
 /// table does not name is owned wherever the relay runs, as on a graph no schedule has placed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -256,9 +188,6 @@ pub(super) struct RelayBoundaryServices {
     pub(super) partitioning: RelayPartitioning,
     /// Where each unit's owner runs, published whole whenever the committed schedule moves one.
     pub(super) owners: ArcSwap<RelayOwnerRoutes>,
-    /// The branches this node's owner of each unit holds, shared with the unit's state
-    /// placement so materialized reads observe the same membership across execution rebuilds.
-    pub(super) branch_presences: RelayBranchPresences,
     /// Record ACK roots retain this domain drain tracker after the relay service's borrow ends.
     pub(super) domain_ack_tracker: Arc<AckRootTracker>,
     channels: RelayChannels,
@@ -460,7 +389,7 @@ pub(super) struct RelayBoundaryBuilder {
     pub(super) attached_runtime_consumer_count: usize,
     pub(super) detached_runtime_consumer_count: usize,
     pub(super) unit_runtime_consumer_counts: BTreeMap<Unit, (usize, usize)>,
-    pub(super) branch_presences: RelayBranchPresences,
+    pub(super) partitioning: RelayPartitioning,
     pub(super) remote_runtime_consumers: Vec<RemoteRuntimeConsumer>,
 }
 
@@ -636,9 +565,19 @@ pub(super) struct RelayOwnerTask {
     pub(super) task: JoinHandle<()>,
 }
 
+/// One branch's part in a relay owner: the metric series its batches record into, and the
+/// incarnation of the branch the parametrizer partition's table held when the part was created, or
+/// `None` when this node could not read that table then.
+pub(super) struct RelayOwnerBranch {
+    incarnation: Option<u64>,
+    recorders: Arc<RelayMetricRecorders>,
+}
+
 pub(super) struct RelayOwnerBranchState {
-    /// The branches this owner holds, each with its metric series, and the presence it
-    /// publishes for them. Dropping it releases the presence.
+    /// The parts of the branches this owner delivers, each with its metric series. The
+    /// parametrizer partition alone decides which branches exist: the owner creates a part on a
+    /// branch's first batch, and removes it, retiring the branch's channels on this node, once the
+    /// partition's table no longer holds the incarnation the part follows.
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -646,36 +585,68 @@ pub(super) struct RelayOwnerBranchState {
             reason = "relay membership or channel routing keeps its own branch collection; use the branch's relay channel in https://app.clickup.com/t/86bd1z226"
         )
     )]
-    pub(super) instances: OwnedBranches<BranchKey, RelayMetricRecorders>,
+    pub(super) instances: HashMap<BranchKey, RelayOwnerBranch>,
     pub(super) global_metrics: RelayMetricsHandle,
     pub(super) physical_node_id: Option<ClusterNodeName>,
-    pub(super) capacity: Option<NonZeroUsize>,
-    /// The clock this owner reads its expiration time from, bound on first use and then held.
-    ///
-    /// Binding resolves the domain's execution through a map every other task family reads once,
-    /// and the handle stays valid for as long as the owner runs: rebuilding a domain execution
-    /// stops its relay owners and spawns new ones.
-    domain_clock: Option<DomainClock>,
+    /// The parametrizer whose partitions decide the relay's branches; `None` for an
+    /// unparametrized relay, whose one instance lives as long as the relay.
+    pub(super) parametrizer: Option<ParametrizerName>,
     /// Turns true when this owner is told to stop; a fan-out a swap holds back stops waiting then.
     pub(super) owner_stop: watch::Receiver<bool>,
 }
 
 impl RelayOwnerBranchState {
-    /// The domain time this owner admits branches at and expires them by.
-    fn expiration_time(
+    /// Removes every part whose branch the parametrizer partition's table on this node no longer
+    /// holds in the incarnation the part follows, and retires that branch's channels here. A
+    /// part created while the table could not be read follows the incarnation the table holds
+    /// now. A table this node cannot read authorizes no removal.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a published removal of the partition ends the relay parts it names"
+        )
+    )]
+    fn follow_partition(
         &mut self,
         runtime: &Runtime,
         domain: &DomainName,
-    ) -> DomainClockAccessResult<Timestamp> {
-        if self.domain_clock.is_none() {
-            self.domain_clock = Some(runtime.bind_domain_clock(domain)?);
-        }
-        let clock = self
-            .domain_clock
-            .as_ref()
-            .verified("the binding above installed this owner's domain clock");
-        Ok(clock.snapshot()?.now())
+        unit: Unit,
+        services: &RelayBoundaryServices,
+    ) {
+        let Some(parametrizer) = self.parametrizer.as_ref() else {
+            return;
+        };
+        let Ok(view) = runtime.branch_partition_view_for_unit(domain, parametrizer, unit) else {
+            return;
+        };
+        self.instances.retain(|key, part| {
+            let held = view.entry(key).map(|entry| entry.incarnation);
+            let keep = match (part.incarnation, held) {
+                (_, None) => false,
+                (Some(followed), Some(held)) => followed == held,
+                (None, Some(held)) => {
+                    part.incarnation = Some(held);
+                    true
+                }
+            };
+            if !keep {
+                services.remove_branch_slots(&Some(key.clone()));
+            }
+            keep
+        });
     }
+}
+
+/// The branch one batch reaching a relay owner belongs to.
+pub(super) enum RelayOwnerBatchBranch {
+    /// A branch whose part the owner holds, with the metric series of that part.
+    Held(Arc<RelayMetricRecorders>),
+    /// A branch the parametrizer partition's table on this node no longer holds. Its batch is
+    /// still delivered, as a removed branch's buffered batches always are.
+    Removed,
+    /// Unparametrized work, which belongs to no branch.
+    Unparametrized,
 }
 
 #[derive(Debug, Clone, Copy, strum::Display)]
@@ -1440,9 +1411,6 @@ impl RelayRuntimeFanIn {
     }
 }
 
-/// A relay owner consumes the retention decision made with the rest of its domain plan.
-pub(super) type RelayRetention = Option<crate::registry::PlannedRelayRetention>;
-
 impl RelayBoundaryServices {
     fn transit_for_unit(&self, unit: Unit) -> &Arc<RelayTransit> {
         match self.unit_runtime_consumers.get(&unit) {
@@ -1468,10 +1436,9 @@ impl RelayBoundaryServices {
         detached_runtime_consumer_count: usize,
         remote_runtime_consumers: Vec<RemoteRuntimeConsumer>,
         remote_dispatcher: Option<StdArc<RemoteDispatcher>>,
-        branch_presences: RelayBranchPresences,
+        partitioning: RelayPartitioning,
         domain_ack_tracker: Arc<AckRootTracker>,
     ) -> Self {
-        let partitioning = branch_presences.partitioning();
         let unit_runtime_consumers = partitioning
             .units()
             .into_iter()
@@ -1504,7 +1471,6 @@ impl RelayBoundaryServices {
             remote_ack_timing,
             partitioning,
             owners: ArcSwap::from_pointee(RelayOwnerRoutes::default()),
-            branch_presences,
             domain_ack_tracker,
             channels: RelayChannels::for_units(&partitioning.units()),
             attached_consumers_dropped: AtomicBool::new(false),
@@ -1542,7 +1508,7 @@ impl RelayBoundaryServices {
 
     /// Whether the partition count these services place keys by schedules `unit`.
     pub(super) fn declares_unit(&self, unit: Unit) -> bool {
-        self.branch_presences.of(unit).is_some()
+        self.partitioning.units().contains(&unit)
     }
 
     /// The input of a consumer unit that holds only keys the parametrizer's previous partition
@@ -1564,8 +1530,8 @@ impl RelayBoundaryServices {
         RelayRuntimeFanIn::new(audience.new_receiver())
     }
 
-    /// Services of the same relay on the same fan-out, for the partition count `presences` place
-    /// keys by. The fan-out keeps its subscribers, common consumers and the audiences of the units
+    /// Services of the same relay on the same fan-out, for the partition count `partitioning`
+    /// places keys by. The fan-out keeps its subscribers, common consumers and the audiences of the units
     /// both counts share; every runtime consumer registers with the new services afresh.
     #[cfg_attr(
         nervix_lint,
@@ -1574,61 +1540,18 @@ impl RelayBoundaryServices {
             reason = "a partition count change replaces the relay's services once per activation"
         )
     )]
-    pub(super) fn repartitioned(&self, presences: RelayBranchPresences) -> Self {
+    pub(super) fn repartitioned(&self, partitioning: RelayPartitioning) -> Self {
         let services = Self::new(
             self.fanout.clone(),
             0,
             0,
             self.remote_runtime_consumers.load().as_ref().clone(),
             self.remote_dispatcher.clone(),
-            presences,
+            partitioning,
             self.domain_ack_tracker.clone(),
         );
         services.replace_owner_routes(self.owners.load().as_ref().clone());
         services
-    }
-
-    /// Whether this node's owner of the unit that owns `key` holds `key`'s branch. A key that names
-    /// no unit of the relay is held by none.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            observer,
-            reason = "DESCRIBE and materialized reads observe one key's published branch presence"
-        )
-    )]
-    pub(super) fn holds_branch(&self, key: &Option<BranchKey>) -> bool {
-        let Ok(unit) = self.partitioning.unit_of(key) else {
-            return false;
-        };
-        match self.branch_presences.of(unit) {
-            Some(presence) => presence.contains(key.as_ref()),
-            None => false,
-        }
-    }
-
-    /// The fingerprint of every branch this node's owners of the relay's units hold.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            observer,
-            reason = "the console's graph enumerates the published presence of each unit"
-        )
-    )]
-    pub(super) fn held_branch_fingerprints(&self) -> BTreeSet<BranchKeyFingerprint> {
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
-            )
-        )]
-        let mut fingerprints = BTreeSet::new();
-        for (_, presence) in self.branch_presences.iter() {
-            let membership = presence.load();
-            fingerprints.extend(membership.branches().map(BranchKey::fingerprint));
-        }
-        fingerprints
     }
 
     #[cfg(test)]
@@ -2495,50 +2418,18 @@ impl Runtime {
             batch.ack_success();
             return Ok(());
         }
-        let now = match branches.expiration_time(self, domain) {
-            Ok(now) => now,
-            Err(error) => {
-                let reason = format!(
-                    "relay '{}' in domain '{}' could not read domain time: {error:#}",
-                    relay.as_str(),
-                    domain.as_str(),
-                );
-                self.events().report_error(reason.clone());
-                for ack in batch.acks.iter() {
-                    ack.no_ack(reason.clone());
-                }
-                let cause = error.change_context(RelayRefusal::DomainTime);
-                return Err(RelayRejection::new(batch.clone(), cause));
+        let branch = match batch.key.as_ref() {
+            Some(key) => self.follow_relay_owner_branch(domain, relay, unit, branches, key),
+            None => RelayOwnerBatchBranch::Unparametrized,
+        };
+        let metrics = match &branch {
+            RelayOwnerBatchBranch::Held(recorders) => {
+                RelayMetricsHandle::from_recorders(recorders.clone())
+            }
+            RelayOwnerBatchBranch::Removed | RelayOwnerBatchBranch::Unparametrized => {
+                branches.global_metrics.clone()
             }
         };
-        let physical_node_id = branches.physical_node_id.as_ref();
-        let admission = branches
-            .instances
-            .admit(
-                batch.key.as_ref(),
-                now,
-                branches.capacity,
-                |branch_key, _| {
-                    Ok::<RelayMetricRecorders, std::convert::Infallible>(
-                        self.inner.metrics.resolve_relay_metric_recorders(
-                            domain,
-                            relay,
-                            unit,
-                            physical_node_id,
-                            RELAY_BUFFER_DIRECTION_CONCRETE,
-                            Some(branch_key.fingerprint()),
-                        ),
-                    )
-                },
-            )
-            .assured("the metrics resolver's error type is Infallible");
-        let metrics = match admission.branch {
-            Some(recorders) => RelayMetricsHandle::from_recorders(recorders),
-            None => branches.global_metrics.clone(),
-        };
-        for (evicted_key, _) in admission.evicted {
-            services.remove_branch_slots(&Some(evicted_key));
-        }
         metrics.observe_batch(
             batch.message_count(),
             batch.estimated_bytes(),
@@ -2558,88 +2449,86 @@ impl Runtime {
         self.inner
             .fault_injection
             .mark_owner_relay_fanout_complete(domain);
+        // The channels this delivery bound here belong to a branch the partition has removed, so
+        // they end with the delivery rather than wait for a removal this owner has already seen.
+        if matches!(branch, RelayOwnerBatchBranch::Removed) {
+            services.remove_branch_slots(&batch.key);
+        }
         result
     }
 
-    /// The branch presence of every unit of `relay`: the one kept with the unit's state placement
-    /// for each unit `shared` selects, and a fresh one for every other unit.
-    pub(in crate::runtime) fn relay_branch_presences(
-        &self,
-        domain: &DomainName,
-        relay: &RelayName,
-        partitioning: RelayPartitioning,
-        shared: impl Fn(Unit) -> bool,
-    ) -> error_stack::Result<RelayBranchPresences, StateIdentityError> {
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
-            )
-        )]
-        let mut by_unit = BTreeMap::new();
-        for unit in partitioning.units() {
-            let presence = if shared(unit) {
-                self.relay_branch_presence(domain, relay, unit)?
-            } else {
-                Arc::new(BranchPresence::new())
-            };
-            by_unit.insert(unit, presence);
-        }
-        Ok(RelayBranchPresences::new(partitioning, by_unit))
-    }
-
-    /// The branch presence of `unit` of `relay`, kept with the unit's materialized state in the
-    /// lifetime the committed schedule publishes for it, so materialized reads observe the
-    /// membership of whichever owner the unit has on this node.
-    pub(in crate::runtime) fn relay_branch_presence(
+    /// The part of `key`'s branch in this relay owner: the part it holds, or, on the branch's
+    /// first batch, a new part for the incarnation the table of the unit's parametrizer partition
+    /// on this node holds. Reading that table never waits for the network: a table that does not
+    /// hold the key makes the batch one of a removed branch, and a table this node cannot read
+    /// leaves the new part to learn its incarnation at the partition's next change.
+    pub(super) fn follow_relay_owner_branch(
         &self,
         domain: &DomainName,
         relay: &RelayName,
         unit: Unit,
-    ) -> error_stack::Result<RelayBranchPresence, StateIdentityError> {
-        let placement = self.state_placement_for_unit(
+        branches: &mut RelayOwnerBranchState,
+        key: &BranchKey,
+    ) -> RelayOwnerBatchBranch {
+        if let Some(part) = branches.instances.get(key) {
+            return RelayOwnerBatchBranch::Held(part.recorders.clone());
+        }
+        let incarnation = match branches.parametrizer.as_ref() {
+            Some(parametrizer) => {
+                match self.branch_partition_view_for_unit(domain, parametrizer, unit) {
+                    Ok(view) => match view.entry(key) {
+                        Some(entry) => Some(entry.incarnation),
+                        None => return RelayOwnerBatchBranch::Removed,
+                    },
+                    Err(_) => None,
+                }
+            }
+            None => None,
+        };
+        let recorders = Arc::new(self.inner.metrics.resolve_relay_metric_recorders(
             domain,
-            RuntimeStateKind::MaterializedRelay,
-            ModelKind::Relay,
             relay,
             unit,
-            None,
-        )?;
-        if let Some(existing) = self.inner.relay_branch_presences.get(&placement) {
-            return Ok(existing.clone());
-        }
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
-            )
-        )]
-        let presence = Arc::new(BranchPresence::new());
-        self.inner
-            .relay_branch_presences
-            .insert(placement, presence.clone());
-        Ok(presence)
+            branches.physical_node_id.as_ref(),
+            RELAY_BUFFER_DIRECTION_CONCRETE,
+            Some(key.fingerprint()),
+        ));
+        branches.instances.insert(
+            key.clone(),
+            RelayOwnerBranch {
+                incarnation,
+                recorders: recorders.clone(),
+            },
+        );
+        RelayOwnerBatchBranch::Held(recorders)
     }
 
-    pub(in crate::runtime) fn clear_relay_branch_presences_for_domain(&self, domain: &DomainName) {
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
-            )
-        )]
-        let relays = self
-            .inner
-            .relay_branch_presences
-            .iter()
-            .map(|entry| entry.key().clone())
-            .filter(|placement| &placement.domain == domain)
-            .collect::<Vec<_>>();
-        for placement in relays {
-            self.inner.relay_branch_presences.remove(&placement);
+    /// Whether `key`'s branch of a relay parametrized by `parametrizer` exists, as the
+    /// parametrizer partition's table on this node holds it, draining or not. The partition alone
+    /// decides which branches exist, so a relay's branch is present exactly while that table holds
+    /// it, and a table this node cannot read holds none. An unparametrized relay's one instance
+    /// exists for as long as the relay does.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            observer,
+            reason = "DESCRIBE and materialized reads observe one key in the published branch \
+                      table"
+        )
+    )]
+    pub(super) fn relay_holds_branch(
+        &self,
+        domain: &DomainName,
+        parametrizer: Option<&ParametrizerName>,
+        key: &Option<BranchKey>,
+    ) -> bool {
+        match (parametrizer, key) {
+            (Some(parametrizer), Some(key)) => matches!(
+                self.followed_branch_incarnation(domain, parametrizer, key),
+                Ok(Some(_))
+            ),
+            (None, None) => true,
+            _ => false,
         }
     }
 
@@ -2677,24 +2566,26 @@ impl Runtime {
         }
     }
 
-    /// Starts the owner task of `unit` of `relay` on this node: its buffer, its branch presence and
-    /// retention, its metric series and its fan-out. A partitioned relay has one such task for each
-    /// partition this node owns, and each enforces `CAPACITY`, TTL and `MAX BRANCHES` on the keys
-    /// of its own partition only.
+    /// Starts the owner task of `unit` of `relay` on this node: its buffer, its metric series, its
+    /// fan-out and the parts of the branches it delivers. A partitioned relay has one such task for
+    /// each partition this node owns, and each enforces `CAPACITY` on the batches of its own
+    /// partition only. Which branches exist is the parametrizer partition's decision alone: the
+    /// task follows the partition `parametrizer` names for `unit`, and decides no branch's
+    /// lifetime itself.
     pub(in crate::runtime) fn spawn_relay_owner_task(
         &self,
         domain: &DomainName,
         relay: &RelayName,
         unit: Unit,
         services: Arc<RelayBoundaryServices>,
-        retention: RelayRetention,
+        parametrizer: Option<ParametrizerName>,
     ) -> error_stack::Result<RelayOwnerTask, ExecutionBuildError> {
-        let Some(presence) = services.branch_presences.of(unit).cloned() else {
+        if !services.declares_unit(unit) {
             return Err(Report::new(ExecutionBuildError::RelayUnitNotScheduled {
                 relay: relay.clone(),
                 unit,
             }));
-        };
+        }
         let (shutdown, mut shutdown_rx) = watch::channel(false);
         let dispatcher = self.inner.remote_dispatcher.load();
         let physical_node_id = dispatcher
@@ -2714,31 +2605,12 @@ impl Runtime {
         let runtime = self.clone();
         let domain = domain.clone();
         let relay = relay.clone();
-        let branch_ttl = retention.map(|policy| policy.ttl);
-        // The owner of one partition keeps its partition's share of the parametrizer's total.
-        let branch_capacity = match retention {
-            None => None,
-            Some(policy) => {
-                let total = policy.max_branches;
-                let Some(share) = services.partitioning.branch_share(total, unit) else {
-                    let relay = relay.clone();
-                    let refusal = ExecutionBuildError::RelayUnitNotScheduled { relay, unit };
-                    return Err(Report::new(refusal));
-                };
-                Some(share)
-            }
-        };
-        let expiration_scan_interval = self.inner.branch_expiration_scan_interval;
-        // Claiming before the task starts makes this owner the presence's only publisher from here
-        // on: a predecessor that is still ending can no longer change what observers read.
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "relay membership or channel routing keeps its own branch collection; use the branch's relay channel in https://app.clickup.com/t/86bd1z226"
-            )
-        )]
-        let instances = OwnedBranches::claim(presence);
+        // The owner subscribes before it reads the table on any batch, so no removal published
+        // after that read goes unseen.
+        let mut partition_changes = parametrizer
+            .as_ref()
+            .and_then(|parametrizer| self.branch_partition_changes(&domain, parametrizer, unit));
+        let followed_parametrizer = parametrizer.clone();
         let release = RelayOwnerRelease {
             runtime: runtime.clone(),
             domain: domain.clone(),
@@ -2751,14 +2623,12 @@ impl Runtime {
         let task = nervix_primitives::task::spawn(async move {
             let mut release = release;
             let mut branches = RelayOwnerBranchState {
-                instances,
+                instances: HashMap::default(),
                 global_metrics,
                 physical_node_id,
-                capacity: branch_capacity,
-                domain_clock: None,
+                parametrizer,
                 owner_stop: shutdown_rx.clone(),
             };
-            let mut next_expiration_scan = Instant::now() + expiration_scan_interval;
             loop {
                 nervix_primitives::task::consume_budget().await;
                 nervix_primitives::select! {
@@ -2767,6 +2637,15 @@ impl Runtime {
                         if changed.is_err() || *shutdown_rx.borrow() {
                             break;
                         }
+                    }
+                    () = until_branch_partition_change(
+                        &runtime,
+                        &domain,
+                        followed_parametrizer.as_ref(),
+                        unit,
+                        &mut partition_changes,
+                    ) => {
+                        branches.follow_partition(&runtime, &domain, unit, &services);
                     }
                     batch = receiver.recv_held() => {
                         let Some(batch) = batch else {
@@ -2788,39 +2667,15 @@ impl Runtime {
                                  has no second consumer for a rejected copy",
                             );
                     }
-                    _ = async {
-                        if branch_ttl.is_some() {
-                            nervix_primitives::declare_timer!(deadline, "The relay owner checks the branches whose time to live can now have expired", sleep_until(next_expiration_scan)).await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    } => {
-                        let now = match branches.expiration_time(&runtime, &domain) {
-                            Ok(now) => now,
-                            Err(error) => {
-                                // A stopped domain's clock ends the owner with its stop; any
-                                // other loss of the clock is a failure.
-                                if !error.current_context().is_stopped() {
-                                    runtime.events().report_error(format!(
-                                        "relay '{}' in domain '{}' lost its clock: {error:#}",
-                                        relay.as_str(),
-                                        domain.as_str(),
-                                    ));
-                                }
-                                break;
-                            }
-                        };
-                        for (expired_key, _) in branches.instances.expire(
-                            now,
-                            branch_ttl.verified("this select branch only arms while a branch TTL is configured"),
-                        ) {
-                            services.remove_branch_slots(&Some(expired_key));
-                        }
-                        next_expiration_scan = Instant::now() + expiration_scan_interval;
-                    }
                 }
             }
 
+            #[cfg(feature = "testing")]
+            runtime
+                .inner
+                .fault_injection
+                .delay_relay_owner_end_if_armed(&domain, &relay)
+                .await;
             #[cfg(feature = "testing")]
             runtime
                 .inner
@@ -2853,8 +2708,7 @@ impl Runtime {
             }
             services.observe_owner_buffer_length(unit, &branches.global_metrics);
             services.deactivate_owner_buffer(unit, &owner_buffer);
-            // Releasing the owner's branches publishes an empty presence before the unit's metrics
-            // are removed, unless a successor already claimed the presence.
+            // The parts' metric series end before the unit's metrics are removed.
             drop(branches);
             runtime
                 .inner
@@ -2863,6 +2717,31 @@ impl Runtime {
             release.armed = false;
         });
         Ok(RelayOwnerTask { shutdown, task })
+    }
+}
+
+/// Waits for the parametrizer partition of `unit` to publish a removal or a drain, or to replace
+/// this node's view of its table. A schedule change can replace the partition's service while the
+/// relay unit's task keeps running; the task then follows the service that replaced it, and acts
+/// on the replacement as on a change. An unparametrized relay follows nothing.
+pub(super) async fn until_branch_partition_change(
+    runtime: &Runtime,
+    domain: &DomainName,
+    parametrizer: Option<&ParametrizerName>,
+    unit: Unit,
+    changes: &mut Option<watch::Receiver<u64>>,
+) {
+    let Some(receiver) = changes.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    if receiver.changed().await.is_ok() {
+        return;
+    }
+    *changes = parametrizer
+        .and_then(|parametrizer| runtime.branch_partition_changes(domain, parametrizer, unit));
+    if changes.is_none() {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -2982,5 +2861,5 @@ mod task_stop_tests;
 mod reroute_tests;
 
 #[cfg(all(test, feature = "shuttle"))]
-#[path = "relay_branch_presence_shuttle_tests.rs"]
-mod branch_presence_shuttle_tests;
+#[path = "relay_branch_following_shuttle_tests.rs"]
+mod branch_following_shuttle_tests;

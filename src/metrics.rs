@@ -1866,7 +1866,7 @@ struct MetricSeries {
         nervix_lint,
         expect(
             nervix::branch_inversion,
-            reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
+            reason = "the node's metric store keeps series per branch; move each branch's series into its parts in https://app.clickup.com/t/1k5v1m77bnr"
         )
     )]
     branch_counters: DashMap<BranchMetricKey, Arc<CounterSeries>>,
@@ -1874,7 +1874,7 @@ struct MetricSeries {
         nervix_lint,
         expect(
             nervix::branch_inversion,
-            reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
+            reason = "the node's metric store keeps series per branch; move each branch's series into its parts in https://app.clickup.com/t/1k5v1m77bnr"
         )
     )]
     branch_histograms: DashMap<BranchMetricKey, Arc<HistogramSeries>>,
@@ -1882,7 +1882,7 @@ struct MetricSeries {
         nervix_lint,
         expect(
             nervix::branch_inversion,
-            reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
+            reason = "the node's metric store keeps series per branch; move each branch's series into its parts in https://app.clickup.com/t/1k5v1m77bnr"
         )
     )]
     branch_references: DashMap<LiveBranchMetricKey, BranchReferences>,
@@ -5443,7 +5443,7 @@ impl RuntimeMetrics {
             nervix_lint,
             expect(
                 nervix::branch_inversion,
-                reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
+                reason = "the node's metric store keeps series per branch; move each branch's series into its parts in https://app.clickup.com/t/1k5v1m77bnr"
             )
         )]
         let mut branches = BTreeMap::<BranchKeyFingerprint, DataflowStatistics>::new();

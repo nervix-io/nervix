@@ -400,6 +400,12 @@ fn test_session_service(
         nervix_models::ClientLinkCapabilities::default(),
         client_links,
     );
+    let client_endpoint_availability =
+        super::client_endpoint_availability::ClientEndpointAvailability::new(
+            runtime.clone(),
+            interconnect.clone(),
+            consensus.proposer().local_node_id().clone(),
+        );
     let traffic = super::client_traffic::ClientTraffic::new(runtime.metrics().client_traffic());
     let licensing = crate::licensing::PolicyHandle::new(&consensus.observer());
     SessionServiceImpl {
@@ -442,6 +448,7 @@ fn test_session_service(
             subscription_sampler: SubscriptionSampler::default(),
             client_producers,
             client_consumers,
+            client_endpoint_availability,
             interconnect,
             drain_peers: Default::default(),
             completion_exchanges: super::completion::CompletionExchanges::new(),

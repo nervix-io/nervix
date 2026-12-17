@@ -9,27 +9,28 @@ use std::{io, ptr, slice, time::Duration};
 use nervix_client_ffi::{
     Cancel, CellState, ClockEvent, ClockEventKind, ClockState, ConnectionOptions, DomainClock,
     EndReason, EntityLabelsInspection, Event, EventKind, Execution, FailureKind, FieldType,
-    Outcome, Part, RestorationCause, Schema, Session, nx_cancel_free, nx_cancel_new,
-    nx_cancel_trigger, nx_cancel_with_deadline, nx_clock_event_domain, nx_clock_event_generation,
-    nx_clock_event_kind_of, nx_clock_event_paced, nx_clock_event_release, nx_clock_event_retain,
-    nx_clock_event_state, nx_clock_event_tick, nx_connect_options_add_seed,
-    nx_connect_options_basic_auth, nx_connect_options_ca_certificate, nx_connect_options_free,
-    nx_connect_options_new, nx_connect_options_timeout, nx_connect_options_tls_requirement,
-    nx_domain_clock_admission_window, nx_domain_clock_admits, nx_domain_clock_generation,
-    nx_domain_clock_logical_time_at, nx_domain_clock_paced, nx_domain_clock_release,
-    nx_domain_clock_retain, nx_domain_clock_state, nx_domain_clock_tick,
+    Outcome, Part, RestorationCause, RestorationWaitKind, Schema, Session, nx_cancel_free,
+    nx_cancel_new, nx_cancel_trigger, nx_cancel_with_deadline, nx_clock_event_domain,
+    nx_clock_event_generation, nx_clock_event_kind_of, nx_clock_event_paced,
+    nx_clock_event_release, nx_clock_event_retain, nx_clock_event_state, nx_clock_event_tick,
+    nx_connect_options_add_seed, nx_connect_options_basic_auth, nx_connect_options_ca_certificate,
+    nx_connect_options_free, nx_connect_options_new, nx_connect_options_timeout,
+    nx_connect_options_tls_requirement, nx_domain_clock_admission_window, nx_domain_clock_admits,
+    nx_domain_clock_generation, nx_domain_clock_logical_time_at, nx_domain_clock_paced,
+    nx_domain_clock_release, nx_domain_clock_retain, nx_domain_clock_state, nx_domain_clock_tick,
     nx_domain_clock_wall_duration_until, nx_entity_labels_count, nx_entity_labels_entry,
     nx_entity_labels_free, nx_entity_labels_revision, nx_error_execution_reference, nx_error_free,
     nx_error_kind_of, nx_error_message, nx_event_cell_varlen, nx_event_column_fixed,
     nx_event_column_states, nx_event_column_varlen, nx_event_end_reason, nx_event_frame,
     nx_event_kind_of, nx_event_release, nx_event_restoration_cause, nx_event_restoration_message,
-    nx_event_restoration_retry_after, nx_event_retain, nx_event_row_count, nx_event_schema,
-    nx_event_subscription, nx_execution_free, nx_execution_reference, nx_outcome_diagnostic,
-    nx_outcome_diagnostic_count, nx_outcome_disposition, nx_outcome_entity_labels,
-    nx_outcome_execution_reference, nx_outcome_free, nx_outcome_message, nx_outcome_schema,
-    nx_outcome_subscription, nx_schema_field, nx_schema_field_count, nx_schema_free,
-    nx_schema_parametrizer, nx_session_connect, nx_session_domain_clock, nx_session_execute,
-    nx_session_free, nx_session_next_clock_event, nx_session_next_event, nx_session_prepare,
+    nx_event_restoration_retry_after, nx_event_restoration_wait, nx_event_retain,
+    nx_event_row_count, nx_event_schema, nx_event_subscription, nx_execution_free,
+    nx_execution_reference, nx_outcome_diagnostic, nx_outcome_diagnostic_count,
+    nx_outcome_disposition, nx_outcome_entity_labels, nx_outcome_execution_reference,
+    nx_outcome_free, nx_outcome_message, nx_outcome_schema, nx_outcome_subscription,
+    nx_schema_field, nx_schema_field_count, nx_schema_free, nx_schema_parametrizer,
+    nx_session_connect, nx_session_domain_clock, nx_session_execute, nx_session_free,
+    nx_session_next_clock_event, nx_session_next_event, nx_session_prepare,
 };
 use nervix_primitives::thread;
 
@@ -1236,6 +1237,16 @@ fn restoration_cause_name(cause: RestorationCause) -> &'static str {
     }
 }
 
+/// The name a probe report gives `wait`.
+fn restoration_wait_name(wait: RestorationWaitKind) -> &'static str {
+    match wait {
+        RestorationWaitKind::Announcement => "announcement",
+        RestorationWaitKind::TransactionEnd => "transaction_end",
+        RestorationWaitKind::RequestAnswered => "request_answered",
+        RestorationWaitKind::Retry => "retry",
+    }
+}
+
 /// The name a probe report gives `reason`.
 fn end_reason_name(reason: EndReason) -> &'static str {
     match reason {
@@ -1276,9 +1287,9 @@ fn run_restoration(
         }
         EventKind::RestorationFailed => {
             let mut cause = RestorationCause::Failed;
+            let mut wait = RestorationWaitKind::Announcement;
             let mut message = ptr::null();
             let mut len = 0;
-            let mut nanos = 0;
             // SAFETY: the event is live and the outputs are writable; the returned text is copied
             // before this reference is released.
             let text = unsafe {
@@ -1288,15 +1299,27 @@ fn run_restoration(
                     &mut message,
                     &mut len,
                 ))?;
-                check(nx_event_restoration_retry_after(answer.0, &mut nanos))?;
+                check(nx_event_restoration_wait(answer.0, &mut wait))?;
                 String::from_utf8(copied(message, len)).map_err(io::Error::other)?
             };
-            if nanos == 0 {
-                return Err(io::Error::other("the restoration retry wait was zero"));
-            }
+            let after = match wait {
+                RestorationWaitKind::Retry => {
+                    let mut nanos = 0;
+                    // SAFETY: the event is live and the output is writable.
+                    unsafe { check(nx_event_restoration_retry_after(answer.0, &mut nanos)) }?;
+                    if nanos == 0 {
+                        return Err(io::Error::other("the restoration retry wait was zero"));
+                    }
+                    " after=positive"
+                }
+                RestorationWaitKind::Announcement
+                | RestorationWaitKind::TransactionEnd
+                | RestorationWaitKind::RequestAnswered => "",
+            };
             emit(&format!(
-                "RESTORATION cause={} message={text} wait=positive",
-                restoration_cause_name(cause)
+                "RESTORATION cause={} message={text} wait={}{after}",
+                restoration_cause_name(cause),
+                restoration_wait_name(wait)
             ))?;
         }
         EventKind::Rows

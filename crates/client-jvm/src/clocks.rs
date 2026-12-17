@@ -130,7 +130,7 @@ fn clock_event_restoration<'local>(
             env,
             event.restoration_cause()?,
             &failure.message,
-            failure.retry_after,
+            failure.wait,
         ),
         _ => Ok(JObject::null()),
     }

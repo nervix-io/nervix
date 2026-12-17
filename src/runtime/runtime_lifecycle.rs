@@ -130,6 +130,7 @@ impl Runtime {
             restore_staging_max_bytes,
             fault_injection,
             temp_dir,
+            listener_accept_retry_delay,
         } = environment;
         let state_snapshot_interval = settings.state_snapshot_interval();
         let restore_staging_max_bytes = restore_staging_max_bytes.as_u64();
@@ -184,6 +185,7 @@ impl Runtime {
             inner: Arc::new(RuntimeInner {
                 data_plane: settings.data_plane,
                 connector_host: settings.connector_host,
+                listener_accept_retry_delay,
                 vm_settings: settings.vm,
                 udf_settings: settings.udf,
                 inspection_instances: AtomicU64::new(0),
@@ -239,6 +241,7 @@ impl Runtime {
                 state_replication_routing: Default::default(),
                 client_ingestors: DashMap::default(),
                 client_emitters: DashMap::default(),
+                client_endpoint_starts: watch::channel(()).0,
                 endpoint_intake_routes: EndpointIntakeRoutes::default(),
                 relay_boundary_fanouts: DashMap::default(),
                 events,
@@ -264,7 +267,6 @@ impl Runtime {
                 rejected_forced_recovery_round: watch::channel((0, 0)).0,
                 prepared_runtime_state_snapshots: DashMap::default(),
                 projected_ingestor_unit_copies: DashMap::default(),
-                relay_branch_presences: DashMap::default(),
                 partition_holdings: Default::default(),
                 replicated_deduplicator_states: DashMap::default(),
                 replicated_kafka_offset_states: DashMap::default(),
@@ -1327,7 +1329,6 @@ impl Runtime {
         self.publish_stop_step(RuntimeStopStep::CheckpointAnnouncements);
         self.inner.state_replication_tasks.close();
         self.inner.state_replication_tasks.wait().await;
-        self.inner.relay_branch_presences.clear();
         self.inner.state_replication_routing.clear();
         self.inner.replicated_deduplicator_states.clear();
         self.inner.replicated_kafka_offset_states.clear();

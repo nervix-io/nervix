@@ -120,6 +120,12 @@ impl ClientConsumerConnector {
         if let Some(previous) = replaced {
             previous.replace();
         }
+        // A consumer opened from now on reaches the endpoint inserted above.
+        context
+            .runtime
+            .inner
+            .client_endpoint_starts
+            .send_replace(());
         Self {
             endpoint,
             runtime: context.runtime.clone(),

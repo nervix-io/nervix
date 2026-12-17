@@ -297,9 +297,12 @@ fn notice_frame(
 
 #[test]
 fn malformed_events_are_refused() {
+    let undeclared_body = wire::ServerBody::ENUM_MAX
+        .checked_add(1)
+        .assured("the current server bodies leave an undeclared byte");
     for discriminant in [
         wire::ServerBody::NONE,
-        wire::ServerBody(18),
+        wire::ServerBody(undeclared_body),
         wire::ServerBody(255),
     ] {
         let frame = raw_server(notice_frame(
@@ -409,4 +412,54 @@ fn a_domain_entity_must_be_declared() {
             field: "ResourceEntity.latest_version",
         }
     );
+}
+
+/// An announcement that a refused open is available again names a declared kind and a non-zero
+/// request, or it is refused with the field it breaks.
+#[test]
+fn a_malformed_refused_open_announcement_is_refused() {
+    let undeclared = wire::RefusedOpenKind::ENUM_MAX
+        .checked_add(1)
+        .assured("the current refused open kinds leave an undeclared byte");
+    let cases = [
+        (
+            None,
+            1,
+            WireDecodeError::MissingField {
+                field: "RefusedOpenAvailable.kind",
+            },
+        ),
+        (
+            Some(wire::RefusedOpenKind(undeclared)),
+            1,
+            WireDecodeError::UnknownEnumValue {
+                field: "RefusedOpenAvailable.kind",
+                value: undeclared,
+            },
+        ),
+        (
+            Some(wire::RefusedOpenKind::Subscription),
+            0,
+            WireDecodeError::ZeroValue {
+                field: "RefusedOpenAvailable.request_id",
+            },
+        ),
+    ];
+    for (kind, request_id, expected) in cases {
+        let mut builder = FlatBufferBuilder::new();
+        builder.force_defaults(true);
+        let available = wire::RefusedOpenAvailable::create(
+            &mut builder,
+            &wire::RefusedOpenAvailableArgs { kind, request_id },
+        );
+        let root = wire::ServerMessage::create(
+            &mut builder,
+            &wire::ServerMessageArgs {
+                body_type: wire::ServerBody::RefusedOpenAvailable,
+                body: Some(available.as_union_value()),
+            },
+        );
+        let frame = raw_server(finish_raw(builder, root, "NXEL"));
+        assert_eq!(decode_error(ServerMessage::decode(&frame)), expected);
+    }
 }

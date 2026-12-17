@@ -101,6 +101,34 @@ fn directories_and_globs_select_only_the_named_feature_subtree() {
 }
 
 #[test]
+fn one_input_names_several_files_and_a_second_input_is_refused() {
+    let root = fixture();
+    std::fs::write(
+        root.path().join("tests/features/runtime/third.feature"),
+        "Feature: third\n  Scenario: selected\n    Given a feature-selection fixture\n",
+    )
+    .expect("the third feature fixture is writable");
+    // The Deloxide lane names the feature files of one run, all in one directory, this way.
+    let alternation = root
+        .path()
+        .join("tests/features/runtime/{first.feature,second.feature}")
+        .display()
+        .to_string();
+    assert_eq!(names(root.path(), Some(alternation)), ["first", "second"]);
+    let refusal = InputCli::try_parse_from([
+        "scenarios",
+        "--input",
+        "tests/features/runtime/first.feature",
+        "--input",
+        "tests/features/runtime/second.feature",
+    ])
+    .err()
+    .expect("a second input is refused");
+    assert_eq!(refusal.kind(), clap::error::ErrorKind::ArgumentConflict);
+    assert_eq!(refusal.exit_code(), 2);
+}
+
+#[test]
 fn missing_literal_inputs_are_errors_and_unmatched_globs_select_nothing() {
     let root = fixture();
     let features = parse_features(
