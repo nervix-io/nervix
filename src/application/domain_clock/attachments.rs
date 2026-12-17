@@ -2,7 +2,8 @@
 //!
 //! Layer: control plane.
 //! - **Owns.** Per-domain attachment lifetimes, revision fences, the requests kept until this
-//!   authority installs the revision they name, and producer notifications.
+//!   authority installs the revision they name or runs the clock they address, and producer
+//!   notifications.
 //! - **Depends on.** Typed clock requests, committed authority specifications, membership and the
 //!   receiver runs the interconnect's connections bound.
 //! - **Must not know.** Gossip keys, graph preparation, sockets or record processing.
@@ -79,10 +80,7 @@ impl AttachedClock {
     ) -> Option<(DomainClockAttachReceipt, bool)> {
         use DomainClockAttachReceipt as Receipt;
 
-        if self.spec.generation != request.generation
-            || self.spec.authority_revision != request.authority_revision
-            || self.spec.authority != request.authority
-        {
+        if !self.spec.addresses(request) {
             return None;
         }
         let previous = self.targets.get(request.target.node_id());
@@ -160,18 +158,31 @@ impl DomainClockAttachmentSlot {
     }
 }
 
-/// A request kept until this authority installs the revision it names, with the receiver run
-/// that sent it.
+impl DomainClockTaskSpec {
+    /// Whether `request` addresses this clock: its generation, authority revision and authority.
+    fn addresses(&self, request: &DomainClockAttachRequest) -> bool {
+        self.generation == request.generation
+            && self.authority_revision == request.authority_revision
+            && self.authority == request.authority
+    }
+}
+
+/// A request kept until this authority installs the revision it names, or the clock it addresses,
+/// with the receiver run that sent it.
 struct Registration {
     request: DomainClockAttachRequest,
     peer_process_epoch: u64,
 }
 
-/// What this authority last installed its clocks for, and the requests that name a later revision.
+/// What this authority last installed its clocks for, and the requests that name a later revision
+/// or a clock it does not run yet.
 #[derive(Default)]
 struct Registrations {
     /// The committed runtime revision this authority last installed its clocks for, once it did.
     installed: Option<u64>,
+    /// The clocks committed to this authority at that revision that it does not run yet, by
+    /// domain: its runtime has not installed their assignment, or a retiring producer still runs.
+    waiting: BTreeMap<DomainName, DomainClockTaskSpec>,
     /// At most one request per domain and receiver node: a newer request of the node replaces it.
     kept: BTreeMap<DomainName, BTreeMap<ClusterNodeName, Registration>>,
 }
@@ -179,7 +190,7 @@ struct Registrations {
 impl Registrations {
     /// Answers `request` from the receiver run with process epoch `peer_process_epoch`: accepts
     /// it into the installed clock it addresses, refuses it for good, or keeps it when it names a
-    /// revision this authority has not installed yet.
+    /// revision this authority has not installed yet or a clock it does not run yet.
     fn decide(
         &mut self,
         domains: &BTreeMap<DomainName, DomainClockAttachmentSlot>,
@@ -211,12 +222,17 @@ impl Registrations {
         {
             return receipt;
         }
-        if self
-            .installed
-            .is_some_and(|installed| installed >= request.installed_revision)
+        let waits_for_its_clock = self
+            .waiting
+            .get(&request.domain_id)
+            .is_some_and(|spec| spec.addresses(request));
+        if !waits_for_its_clock
+            && self
+                .installed
+                .is_some_and(|installed| installed >= request.installed_revision)
         {
-            // This authority installed the revision the request names and holds no clock at its
-            // fence: the fence has moved on.
+            // This authority installed the revision the request names and neither holds nor
+            // waits to run a clock at its fence: the fence has moved on.
             return Receipt::SupersededAuthority;
         }
         self.kept
@@ -243,19 +259,25 @@ impl Registrations {
 
     /// Records that this authority installed its clocks for `revision`, accepts every kept
     /// request that revision reaches into the clock it addresses, as if the request arrived now,
-    /// and drops the other requests it reaches. Their receivers send their next request when they
-    /// install a later revision.
+    /// keeps those that address a clock it waits to run, and drops the others it reaches. Their
+    /// receivers send their next request when they install a later revision.
     fn settle(&mut self, domains: &BTreeMap<DomainName, DomainClockAttachmentSlot>, revision: u64) {
         self.installed = Some(revision);
+        let waiting = &self.waiting;
         self.kept.retain(|domain, kept| {
+            let waiting = waiting.get(domain);
             kept.retain(|_, registration| {
                 if registration.request.installed_revision > revision {
                     return true;
                 }
-                if let Some(slot) = domains.get(domain) {
-                    slot.admit(&registration.request, registration.peer_process_epoch);
+                if let Some(slot) = domains.get(domain)
+                    && slot
+                        .admit(&registration.request, registration.peer_process_epoch)
+                        .is_some()
+                {
+                    return false;
                 }
-                false
+                waiting.is_some_and(|spec| spec.addresses(&registration.request))
             });
             !kept.is_empty()
         });
@@ -353,11 +375,13 @@ impl DomainClockAttachments {
 }
 
 impl DomainClockAttachmentInstaller {
-    /// Installs the clocks this authority holds at the committed runtime `revision`, and settles
-    /// the requests kept until that revision.
+    /// Installs the clocks this authority runs at the committed runtime `revision`, records those
+    /// committed to it there that it does not run yet, `waiting`, and settles the requests kept
+    /// until that revision or until one of those clocks runs.
     pub(super) fn install(
         &mut self,
         desired: &HashMap<DomainName, DomainClockTaskSpec>,
+        waiting: &HashMap<DomainName, DomainClockTaskSpec>,
         revision: u64,
     ) {
         let index = self.attachments.index.clone();
@@ -391,6 +415,10 @@ impl DomainClockAttachmentInstaller {
                 // StdArc is confined to the publication API, which requires the standard type.
                 index.domains.store(StdArc::new(self.domains.clone()));
             }
+            registrations.waiting = waiting
+                .iter()
+                .map(|(domain, spec)| (domain.clone(), spec.clone()))
+                .collect();
             registrations.settle(&self.domains, revision);
             false
         });

@@ -3079,9 +3079,10 @@ request's own connection proves the receiver's run: the authority keeps that con
 epoch with the attachment and reads no gossip or availability view. The typed receipt distinguishes
 acceptance, registration, a foreign target, a superseded target, a superseded authority and a stale
 revision. Registration answers a request that names a revision newer than the one the authority last
-installed its clocks for, while the authority holds no clock at the addressed fence: the authority
-keeps it, at most one per receiver node and domain, and accepts it itself once it installs that
-revision with a matching clock, or drops it once its installation shows it cannot. Every other
+installed its clocks for, or addresses a clock committed to the authority that it does not run yet,
+while the authority holds no clock at the addressed fence: the authority keeps it, at most one per
+receiver node and domain, and accepts it itself once it runs a matching clock, or drops it once its
+installation shows it cannot. Every other
 answer is final, so the receiver never asks again while its request stands. Equal repeated requests
 are idempotent; a newer attachment cancels the preceding delivery lifetime, and an older request
 from the same receiver incarnation cannot replace it. A replacement incarnation inherits no

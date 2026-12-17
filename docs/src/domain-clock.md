@@ -256,17 +256,20 @@ Replacing an attachment cancels its preceding delivery lifetime before publishin
 Duplicate requests for the same attachment are idempotent.
 
 A receiver can install a committed revision before its authority does: both apply the same log,
-each at its own pace. When a request names a revision newer than the one the authority last
-installed its clocks for, and the authority holds no clock at the addressed fence, the authority
-answers `Registered` at once and keeps the request, at most one per receiver node and domain, a
-newer request of the node replacing it. When the authority installs that revision or a later one,
-it accepts each kept request its installed clock matches, as it would have accepted the request
-then, and drops the rest; the receiver's first tick is its confirmation. A dropped request needs no
-answer, because the receiver's request changes with every revision it installs and goes again. A
-kept request holds no exchange and no progress slot. A request the authority can never accept is
-answered at once: a foreign target, an authority or fence the authority has moved past, a newer run
-of the receiver already attached or kept, or an installed revision older than the authority
-requires.
+each at its own pace. An authority can also install a revision before it runs a clock that
+revision commits to it, while its runtime has not installed the domain's assignment yet or a
+retiring producer of the domain still runs. When a request names a revision newer than the one the
+authority last installed its clocks for, or addresses a clock committed to the authority that it
+does not run yet, and the authority holds no clock at the addressed fence, the authority answers
+`Registered` at once and keeps the request, at most one per receiver node and domain, a newer
+request of the node replacing it. When the authority installs that revision or a later one, it
+accepts each kept request its installed clock matches, as it would have accepted the request then,
+keeps those that address a clock it still waits to run, and drops the rest; the receiver's first
+tick is its confirmation. A dropped request needs no answer, because the receiver's request changes
+with every revision it installs and goes again. A kept request holds no exchange and no progress
+slot. A request the authority can never accept is answered at once: a foreign target, an authority
+or fence the authority has moved past, a newer run of the receiver already attached or kept, or an
+installed revision older than the authority requires.
 
 The producer registers the attachment version before reading membership and the interconnect's
 runs. If a handler accepts an attachment during those reads, the producer leaves the targets

@@ -69,7 +69,11 @@ impl Fixture {
             authority,
         };
         let (attachments, mut installation) = DomainClockAttachments::new(spec.authority.clone());
-        installation.install(&Self::desired([(domain.clone(), spec.clone())]), 7);
+        installation.install(
+            &Self::desired([(domain.clone(), spec.clone())]),
+            &HashMap::new(),
+            7,
+        );
         Self {
             attachments,
             installation,
@@ -340,6 +344,7 @@ mod ordinary {
                 (fixture.domain.clone(), fixture.spec.clone()),
                 (other.clone(), fixture.spec.clone()),
             ]),
+            &HashMap::new(),
             7,
         );
         let first = fixture.observer();
@@ -510,6 +515,7 @@ mod ordinary {
             .assured("the fixture starts at revision zero");
         fixture.installation.install(
             &Fixture::desired([(fixture.domain.clone(), spec.clone())]),
+            &HashMap::new(),
             8,
         );
         assert!(lifetime.is_cancelled());
@@ -585,7 +591,7 @@ mod ordinary {
             (fixture.domain.clone(), fixture.spec.clone()),
             (later.clone(), fixture.spec.clone()),
         ]);
-        fixture.installation.install(&desired, 8);
+        fixture.installation.install(&desired, &HashMap::new(), 8);
         let mut observer = fixture
             .attachments
             .observer(&later, &fixture.spec)
@@ -597,7 +603,7 @@ mod ordinary {
                 .is_empty(),
             "a request names a revision the installation has not reached"
         );
-        fixture.installation.install(&desired, 9);
+        fixture.installation.install(&desired, &HashMap::new(), 9);
         let targets = observer
             .observe_current(&fixture.members, &fixture.runs)
             .assured("the later clock is installed");
@@ -628,6 +634,7 @@ mod ordinary {
         spec.generation = 3;
         fixture.installation.install(
             &Fixture::desired([(fixture.domain.clone(), spec.clone())]),
+            &HashMap::new(),
             10,
         );
         let mut observer = fixture
@@ -689,7 +696,7 @@ mod ordinary {
             (fixture.domain.clone(), fixture.spec.clone()),
             (later.clone(), fixture.spec.clone()),
         ]);
-        fixture.installation.install(&desired, 9);
+        fixture.installation.install(&desired, &HashMap::new(), 9);
         let runs = BTreeMap::from([(newer.target.node_id().clone(), LATER_RUN)]);
         let targets = fixture
             .attachments
@@ -718,6 +725,7 @@ mod ordinary {
         fixture.installation.clear();
         fixture.installation.install(
             &Fixture::desired([(later.clone(), fixture.spec.clone())]),
+            &HashMap::new(),
             9,
         );
         assert!(
@@ -754,6 +762,7 @@ mod ordinary {
         );
         fixture.installation.install(
             &Fixture::desired([(later.clone(), fixture.spec.clone())]),
+            &HashMap::new(),
             9,
         );
         let runs = BTreeMap::from([
@@ -786,6 +795,7 @@ mod ordinary {
         );
         fixture.installation.install(
             &Fixture::desired([(fixture.domain.clone(), fixture.spec.clone())]),
+            &HashMap::new(),
             9,
         );
         assert!(
@@ -803,6 +813,71 @@ mod ordinary {
     }
 
     #[test]
+    fn a_request_for_a_clock_its_authority_waits_to_run_is_kept_until_the_clock_runs() {
+        let mut fixture = Fixture::new();
+        let later = DomainName::parse("later_clock").assured("the fixture name is valid");
+        let waiting = Fixture::desired([(later.clone(), fixture.spec.clone())]);
+        fixture.installation.install(&HashMap::new(), &waiting, 9);
+        let mut request = fixture.request.clone();
+        request.domain_id = later.clone();
+        request.installed_revision = 9;
+        let mut other_generation = request.clone();
+        other_generation.generation = 2;
+        assert_eq!(
+            fixture.attach(&other_generation),
+            DomainClockAttachReceipt::SupersededAuthority,
+            "a clock the authority waits to run keeps only the requests that address it"
+        );
+        assert_eq!(
+            fixture.attach(&request),
+            DomainClockAttachReceipt::Registered,
+            "the authority installed the named revision but does not run the addressed clock yet"
+        );
+        fixture.installation.install(&HashMap::new(), &waiting, 9);
+        fixture.installation.install(&waiting, &HashMap::new(), 9);
+        let targets = fixture
+            .attachments
+            .observer(&later, &fixture.spec)
+            .assured("the authority runs the later clock")
+            .observe_current(&fixture.members, &fixture.runs)
+            .assured("the later clock is installed");
+        assert_eq!(
+            targets.keys().cloned().collect::<Vec<_>>(),
+            vec![request.target.clone()],
+            "the kept request is accepted once its clock runs"
+        );
+    }
+
+    #[test]
+    fn a_request_kept_for_a_clock_its_authority_stops_waiting_for_is_dropped() {
+        let mut fixture = Fixture::new();
+        let later = DomainName::parse("later_clock").assured("the fixture name is valid");
+        let clocks = Fixture::desired([(later.clone(), fixture.spec.clone())]);
+        fixture.installation.install(&HashMap::new(), &clocks, 9);
+        let mut request = fixture.request.clone();
+        request.domain_id = later.clone();
+        request.installed_revision = 9;
+        assert_eq!(
+            fixture.attach(&request),
+            DomainClockAttachReceipt::Registered
+        );
+        fixture
+            .installation
+            .install(&HashMap::new(), &HashMap::new(), 9);
+        fixture.installation.install(&clocks, &HashMap::new(), 9);
+        assert!(
+            fixture
+                .attachments
+                .observer(&later, &fixture.spec)
+                .assured("the authority runs the later clock")
+                .observe_current(&fixture.members, &fixture.runs)
+                .assured("the later clock is installed")
+                .is_empty(),
+            "a request kept for a clock the authority stopped waiting for is dropped"
+        );
+    }
+
+    #[test]
     fn an_authority_that_installed_nothing_registers_its_requests() {
         let fixture = Fixture::new();
         let (attachments, mut installation) =
@@ -813,6 +888,7 @@ mod ordinary {
         );
         installation.install(
             &Fixture::desired([(fixture.domain.clone(), fixture.spec.clone())]),
+            &HashMap::new(),
             7,
         );
         let targets = attachments
@@ -1002,6 +1078,7 @@ mod modeled {
         }
         installation.install(
             &Fixture::desired([(fixture.domain.clone(), fixture.spec.clone())]),
+            &HashMap::new(),
             fixture.request.installed_revision,
         );
         for handler in handlers {
@@ -1054,6 +1131,7 @@ mod modeled {
         };
         installation.install(
             &Fixture::desired([(fixture.domain.clone(), fixture.spec.clone())]),
+            &HashMap::new(),
             fixture.request.installed_revision,
         );
         replaced

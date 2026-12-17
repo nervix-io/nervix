@@ -574,6 +574,10 @@ pub(in crate::application) async fn reconcile_domain_clock_tasks(
     let local_identity = service.inner.cluster.local_node_identity().await;
 
     let mut desired = HashMap::<DomainName, DomainClockTaskSpec>::new();
+    // The clocks committed to this authority that it does not run yet: its runtime has not
+    // installed the domain's assignment, or a retiring producer of the domain still runs. The
+    // attachment owner keeps the requests that address them instead of refusing them.
+    let mut waiting = HashMap::<DomainName, DomainClockTaskSpec>::new();
     for (domain_id, domain) in &state.domains {
         nervix_primitives::task::consume_budget().await;
         if matches!(domain.status, DomainStatus::Stopped)
@@ -587,13 +591,6 @@ pub(in crate::application) async fn reconcile_domain_clock_tasks(
         let Some(authority) = state.domain_clock_authorities.get(domain_id) else {
             continue;
         };
-        if !service.inner.runtime.has_domain_clock_authority(
-            domain_id,
-            domain.start_version,
-            authority,
-        ) {
-            continue;
-        }
         let Some(owner) = authority.owner() else {
             continue;
         };
@@ -603,16 +600,22 @@ pub(in crate::application) async fn reconcile_domain_clock_tasks(
         let DomainPace::Paced { period, .. } = domain.config.pace else {
             continue;
         };
-        desired.insert(
-            domain_id.clone(),
-            DomainClockTaskSpec {
-                clock,
-                period,
-                generation: domain.start_version,
-                authority_revision: authority.revision(),
-                authority: owner.clone(),
-            },
-        );
+        let spec = DomainClockTaskSpec {
+            clock,
+            period,
+            generation: domain.start_version,
+            authority_revision: authority.revision(),
+            authority: owner.clone(),
+        };
+        if service.inner.runtime.has_domain_clock_authority(
+            domain_id,
+            domain.start_version,
+            authority,
+        ) {
+            desired.insert(domain_id.clone(), spec);
+        } else {
+            waiting.insert(domain_id.clone(), spec);
+        }
     }
 
     let existing = tasks.keys().cloned().collect::<Vec<_>>();
@@ -626,7 +629,8 @@ pub(in crate::application) async fn reconcile_domain_clock_tasks(
         }
     }
 
-    desired.retain(|domain, _| !retirements.contains(domain));
+    // A domain whose preceding producer still retires waits for it to finish.
+    waiting.extend(desired.extract_if(|domain, _| retirements.contains(domain)));
     #[cfg(feature = "testing")]
     service
         .inner
@@ -638,7 +642,7 @@ pub(in crate::application) async fn reconcile_domain_clock_tasks(
             shutdown,
         )
         .await;
-    installation.install(&desired, state.revision);
+    installation.install(&desired, &waiting, state.revision);
     for (domain_id, spec) in desired {
         nervix_primitives::task::consume_budget().await;
         if tasks.contains_key(&domain_id) || retirements.contains(&domain_id) {
