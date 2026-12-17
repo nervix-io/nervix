@@ -7,6 +7,12 @@
 # before the change retires. Besides the processor verdicts the run judges each branch's order
 # through a per-partition emitter, the forced recovery every unit the fault moved reports, and the
 # transition's retirement once the cluster is whole.
+#
+# A sequential growth grows an inherited parametrizer's two Kafka sources one after the other, as an
+# operator does. Growing the stateful source first opens a window in which the two disagree on their
+# partition count and every reader waits; the fault kills the holder, the claimant or the leader
+# inside that window and restarts it, and only once the cluster is whole does the run grow the
+# profile source, so the change begins after the fault with the cluster whole.
 
 # shellcheck source=stateful-scenario.sh
 source "${script_dir}/stateful-scenario.sh"
@@ -64,6 +70,58 @@ repartition_retire_bound=180
 
 repartition_fail() {
     recovery_fail "$@"
+}
+
+# The readers of the parametrizer's two co-producing Kafka sources and how many units each runs under
+# the previous count, as JSON: a domain offsets reader runs one instance with each Kafka partition,
+# and a consumer-group reader runs as one unit.
+repartition_readers_json() {
+    local units=1 entity
+    [[ "${repartition_partitioning}" != inherited ]] || units="${repartition_previous}"
+    for entity in "${stateful_ingestors[@]}"; do
+        jq -nc --arg name "${entity##* }" --argjson units "${units}" '{name: $name, units: $units}'
+    done | jq -sc .
+}
+
+# Reads DESCRIBE INGESTOR of every reader through HOST into OUTPUT.txt, one transcript after another.
+repartition_readers_read() {
+    local host="$1"
+    local output="$2"
+    local previous_host="${cli_host}"
+    local status=0 entity
+    : >"${output}.txt"
+    cli_host="${host}"
+    for entity in "${stateful_ingestors[@]}"; do
+        domain_cli_command "DESCRIBE INGESTOR ${entity##* };" "${output}.stderr" >>"${output}.txt" || status=$?
+        ((status == 0)) || break
+        printf '\n\n' >>"${output}.txt"
+    done
+    cli_host="${previous_host}"
+    ((status == 0))
+}
+
+# True when, read through HOST into OUTPUT.txt, every unit of every reader waits for its sources to
+# agree: it is not ready, its transient error says it waits for a coherent external partition
+# topology, and no instance runs on node AWAY, when one is named.
+repartition_readers_waiting() {
+    local host="$1"
+    local output="$2"
+    local away="${3:-}"
+    repartition_readers_read "${host}" "${output}" || return 1
+    jq -Rse -L "${script_dir}" --argjson readers "$(repartition_readers_json)" --arg away "${away}" '
+        include "ingestor-units";
+        readers_suspended($readers; [$away | select(length > 0)])' "${output}.txt" >/dev/null
+}
+
+# True while, read through the first node, the parametrizer keeps the previous epoch's layout, into
+# OUTPUT-describe, and every reader waits for its sources to agree, into OUTPUT-readers.
+repartition_window_open() {
+    local output="$1"
+    repartition_describe "${node_hosts[0]}" "${output}-describe" || return 1
+    jq -e --argjson previous "${repartition_previous}" --argjson epoch "$((repartition_epoch - 1))" \
+        '.partitions == $previous and .epoch == $epoch and .previous == null' "${output}-describe.json" >/dev/null \
+        || return 1
+    repartition_readers_waiting "${node_hosts[0]}" "${output}-readers"
 }
 
 # The kind SHOW CLUSTER STATUS and DESCRIBE PARAMETRIZER spell for an entity that RELOCATE names as
@@ -547,7 +605,8 @@ repartition_topic_offsets() {
 
 # Changes the partition count: a declared parametrizer through ALTER PARAMETRIZER, an inherited one
 # by growing both of its Kafka sources in one administration request, so the leader never observes
-# the two with different counts.
+# the two with different counts. A sequential growth grows only the stateful source here, which
+# opens the window in which the two disagree; repartition_close_window grows the other.
 repartition_change() {
     local case_dir="$1"
     local change_ms
@@ -556,6 +615,9 @@ repartition_change() {
         domain_cli_command "ALTER PARAMETRIZER chaos_state_branch SET PARTITIONS ${repartition_current};" \
             >"${case_dir}/change/alter.txt" 2>&1 \
             || repartition_fail product 'ALTER PARAMETRIZER did not change the partition count'
+    elif [[ "${repartition_growth}" == sequential ]]; then
+        repartition_window_opened_at="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+        repartition_grow_source chaos_state_input "${case_dir}/change/grow-state-topic.txt"
     else
         broker_admin /opt/kafka/bin/kafka-topics.sh --bootstrap-server broker:9092 --alter \
             --topic '^chaos_(state|profile)_input$' --partitions "${repartition_current}" \
@@ -563,6 +625,24 @@ repartition_change() {
             || repartition_fail setup 'the broker did not grow the stateful Kafka sources'
     fi
     repartition_change_ms="${change_ms}"
+}
+
+# Grows the Kafka topic TOPIC alone to the current count, writing the broker's answer to OUTPUT.
+repartition_grow_source() {
+    local topic="$1"
+    local output="$2"
+    broker_admin /opt/kafka/bin/kafka-topics.sh --bootstrap-server broker:9092 --alter \
+        --topic "^${topic}\$" --partitions "${repartition_current}" >"${output}" 2>&1 \
+        || repartition_fail setup "the broker did not grow ${topic} to ${repartition_current} partitions"
+}
+
+# Closes the window of a sequential growth: grows the profile source to the count the stateful source
+# already has, so the two agree again.
+repartition_close_window() {
+    local case_dir="$1"
+    repartition_window_closed_at="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+    repartition_window_closed_ms="$(epoch_ms)"
+    repartition_grow_source chaos_profile_input "${case_dir}/change/grow-profile-topic.txt"
 }
 
 # Records the end offsets of the stateful source and outputs and the committed source at the moment
@@ -641,9 +721,21 @@ repartition_before_fault() {
     repartition_record_fault_start "${case_dir}"
     repartition_partitioned_at_fault="$(repartition_topic_offsets chaos_partitioned_output)" \
         || repartition_fail setup 'the partitioned output offsets were unavailable before the fault'
+    # A sequential growth's fault lands while the sources disagree, which every reader shows.
+    if [[ "${repartition_growth}" == sequential ]]; then
+        repartition_readers_read "${node_hosts[0]}" "${case_dir}/fault/readers-at-fault" \
+            || repartition_fail injection 'DESCRIBE INGESTOR was unavailable immediately before the fault'
+    fi
     if [[ "${fault}" == none ]]; then
         repartition_release_load
     fi
+}
+
+# True when TARGET owned a stateful unit or reader immediately before the fault.
+repartition_target_owned() {
+    local target="$1"
+    jq -e --arg target "${target}" 'any(.[]; .owner == $target)' \
+        "${stateful_case_dir}/fault/status-before.json" >/dev/null
 }
 
 # True when, read through HOST, every stateful unit TARGET owned before the fault has another live
@@ -666,7 +758,10 @@ repartition_moved_off() {
 
 # Runs as the fault's DURING hook, once the kill is proven: releases the load, so the moving keys'
 # next records reach their claimants while the target is down; then the survivors settle, every unit
-# of the target fails over and reports it, and the stateful outputs advance on the survivors.
+# of the target fails over and reports it, and the stateful outputs advance on the survivors. Under
+# a sequential growth the sources still disagree, so the released records wait in their source and
+# every reader, on whichever live node now runs it, keeps waiting instead. A killed leader need not
+# have owned a stateful unit.
 repartition_failover() {
     local case_dir="${stateful_case_dir}"
     local target_node="${stateful_target_node}"
@@ -675,15 +770,82 @@ repartition_failover() {
     wait_for 'survivors agree on a caught-up leader' 90 \
         survivors_settled "nervix-${target_node##*-}" "${case_dir}" \
         || repartition_fail product "the survivors did not settle while ${target_node} was down"
-    wait_for "stateful units moved off ${target_node} with their recovery reported" "${stateful_failover_bound}" \
-        repartition_moved_off "${target_node}" "${survivor}" "${case_dir}/fault/status-during" \
-        || repartition_fail product "the stateful units did not fail over from ${target_node}"
+    if [[ "${fault}" != leader-crash ]] || repartition_target_owned "${target_node}"; then
+        wait_for "stateful units moved off ${target_node} with their recovery reported" "${stateful_failover_bound}" \
+            repartition_moved_off "${target_node}" "${survivor}" "${case_dir}/fault/status-during" \
+            || repartition_fail product "the stateful units did not fail over from ${target_node}"
+    fi
     stateful_failover_ms="$(( $(epoch_ms) - node_fault_started_ms ))"
+    if [[ "${repartition_growth}" == sequential ]]; then
+        wait_for "every reader waiting on a live node while ${target_node} is down" "${stateful_failover_bound}" \
+            repartition_readers_waiting "${survivor}" "${case_dir}/fault/readers-during" "${target_node}" \
+            || recovery_finding "${case_dir}" "a reader did not keep waiting for its sources to agree while ${target_node} was down"
+        return 0
+    fi
     local counted_before
     counted_before="$(topic_end_offset chaos_counted_output)"
     wait_for 'stateful outputs advanced on the survivors' "${stateful_delivery_bound}" \
         topic_progressed chaos_counted_output "${counted_before}" \
         || recovery_finding "${case_dir}" 'stateful outputs did not advance on the survivors during the fault'
+}
+
+# Waits, under a sequential growth, until the cluster is whole again while the sources still
+# disagree: every node settled and connected after a node fault, and every stateful unit and reader
+# owned by a live node, whose status the recovery verdict reads. The load must have offered records
+# since the fault began, and nothing may have reached the stateful outputs: every reader still waits.
+# The run then reads, immediately before the second source grows, the parametrizer and every reader
+# the transition verdict judges.
+repartition_window_whole() {
+    local case_dir="$1"
+    phase 'repartition: whole cluster while the sources disagree'
+    failure_category=product
+    mkdir -p "${case_dir}/recovered"
+    if [[ "${fault}" != none ]]; then
+        wait_for 'every node caught up, connected and executing' "${stateful_settle_bound}" \
+            cluster_settled_and_connected "${case_dir}/recovered" \
+            || repartition_fail product "the cluster did not settle within ${stateful_settle_bound}s after the fault"
+        stateful_settled_ms="$(( $(epoch_ms) - node_fault_started_ms ))"
+    fi
+    wait_for 'every stateful unit owned by a live node' 60 \
+        repartition_all_owned "${case_dir}/recovered/placement" \
+        || repartition_fail product 'stateful units were left without an owner after recovery'
+    cp "${case_dir}/recovered/placement.txt" "${case_dir}/recovered/cluster-status.txt"
+    wait_for 'records offered while the sources disagree' 60 \
+        repartition_source_reached "$((stateful_fault_source + 1))" \
+        || repartition_fail controller 'the load offered no record while the sources disagreed'
+    # The transition verdict judges the last read, so a reader that does not wait is not a second
+    # finding here.
+    wait_for 'every reader waiting for its sources to agree' "${stateful_settle_bound}" \
+        repartition_readers_waiting "${node_hosts[0]}" "${case_dir}/change/readers-before-close" || true
+    repartition_describe "${node_hosts[0]}" "${case_dir}/change/before-close" \
+        || repartition_fail product 'DESCRIBE PARAMETRIZER was unavailable before the second source grew'
+    local outputs
+    outputs="$(stateful_output_offsets)" \
+        || repartition_fail setup 'stateful output offsets were unavailable before the second source grew'
+    [[ "${outputs}" == "${stateful_pre_fault_outputs}" ]] \
+        || recovery_finding "${case_dir}" 'a stateful output advanced while the sources disagreed'
+    local window_end
+    window_end="$(repartition_source_end)"
+    [[ "${window_end}" =~ ^[0-9]+$ ]] \
+        || repartition_fail setup 'the stateful source offset was unavailable before the second source grew'
+    repartition_window_records=$((window_end - stateful_fault_source))
+}
+
+# Waits, once a sequential growth's sources agree, for the readers to resume: the stateful outputs
+# advance with the records the load offered while the sources disagreed. Records where the source
+# then stood.
+repartition_resumed() {
+    local case_dir="$1"
+    phase 'repartition: readers resumed'
+    local counted_at_fault
+    counted_at_fault="$(jq -r '.chaos_counted_output' <<<"${stateful_pre_fault_outputs}")"
+    wait_for 'stateful outputs advanced once the sources agreed' "${stateful_delivery_bound}" \
+        topic_progressed chaos_counted_output "${counted_at_fault}" \
+        || repartition_fail product 'stateful outputs did not advance once the sources agreed'
+    stateful_recovered_source="$(repartition_source_end)"
+    [[ "${stateful_recovered_source}" =~ ^[0-9]+$ ]] \
+        || repartition_fail setup 'the stateful source offset was unavailable once the sources agreed'
+    stateful_recovered_ms="$(( $(epoch_ms) - node_fault_started_ms ))"
 }
 
 # Reads every record of the partitioned output, with its partition and offset, once the output's
@@ -740,11 +902,18 @@ repartition_verify() {
     local case_dir="$1"
     local target="$2"
     phase 'repartition: verdicts'
-    local holdings
+    local holdings target_role
     holdings="$(repartition_holdings_json)"
-    jq -n --arg fault "${fault}" --arg target "${target}" --argjson replicas "${CHAOS_REPLICA_COUNT:-0}" \
+    case "${fault}" in
+        holder-crash) target_role=holder ;;
+        claimant-crash) target_role=claimant ;;
+        leader-crash) target_role=leader ;;
+        *) target_role=none ;;
+    esac
+    jq -n --arg fault "${fault}" --arg target "${target}" --arg target_role "${target_role}" \
+        --argjson replicas "${CHAOS_REPLICA_COUNT:-0}" \
         --argjson entities "$(repartition_entities_json)" --argjson holdings "${holdings}" \
-        '{fault: $fault, target: $target, replicas: $replicas, domain: "chaos_baseline",
+        '{fault: $fault, target: $target, target_role: $target_role, replicas: $replicas, domain: "chaos_baseline",
           entities: [$entities[] | select(.kind != "ingestor")], holdings: $holdings}' \
         >"${case_dir}/recovery-layout.json"
     local after="${case_dir}/recovered/cluster-status.txt"
@@ -795,18 +964,34 @@ repartition_verify() {
             repartition_fail controller "the ${mode} verifier could not judge its evidence; see repartition/verdict-${mode}.txt"
         fi
     done
+    # A sequential growth's fault lands before the change begins, so no key is held in a transition
+    # then; the window the fault landed in is judged instead.
+    local held='[]' window_arguments=()
+    if [[ "${repartition_growth}" == sequential ]]; then
+        window_arguments=(--readers-at-fault "${case_dir}/fault/readers-at-fault.txt"
+            --readers-before-close "${case_dir}/change/readers-before-close.txt"
+            --before-close "${case_dir}/change/before-close.txt")
+    else
+        held="$(repartition_held_keys)"
+    fi
     jq -n --arg fault "${fault}" --arg fault_started_at "${node_fault_since}" \
         --argjson previous "${repartition_previous}" --argjson current "${repartition_current}" \
-        --argjson epoch "${repartition_epoch}" --argjson held "$(repartition_held_keys)" \
-        --argjson profile_version "${repartition_profile_retired}" \
+        --argjson epoch "${repartition_epoch}" --argjson held "${held}" \
+        --argjson profile_version "${repartition_profile_retired}" --arg growth "${repartition_growth}" \
+        --arg window_opened_at "${repartition_window_opened_at}" \
+        --arg window_closed_at "${repartition_window_closed_at}" \
+        --argjson readers "$(repartition_readers_json)" \
         '{parametrizer: "chaos_state_branch", domain: "chaos_baseline", previous: $previous,
           current: $current, epoch: $epoch, fault: $fault, fault_started_at: $fault_started_at,
-          held: $held, branches: ["alpha", "beta"], profile_version: $profile_version}' \
+          held: $held, branches: ["alpha", "beta"], profile_version: $profile_version, growth: $growth}
+         + (if $growth == "sequential"
+            then {window_opened_at: $window_opened_at, window_closed_at: $window_closed_at, readers: $readers}
+            else {} end)' \
         >"${case_dir}/transition-layout.json"
     repartition_verdict transition "${case_dir}" --layout "${case_dir}/transition-layout.json" \
         --opened "${case_dir}/change/opened.txt" --at-fault "${case_dir}/fault/at-fault.txt" \
         --retired "${case_dir}/change/retired.txt" --profiles "${case_dir}/change/profiles-retired.json" \
-        --metrics "${case_dir}/retired" --logs "${case_dir}/logs"
+        --metrics "${case_dir}/retired" --logs "${case_dir}/logs" ${window_arguments[@]+"${window_arguments[@]}"}
 }
 
 # Runs one mode of verify-repartition-evidence.sh into CASE_DIR/verdict-MODE.json.
@@ -862,9 +1047,14 @@ run_repartition() {
     mkdir -p "${case_dir}/change" "${case_dir}/fault"
     recovery_traffic_startup "${case_dir}"
     stateful_failover_ms=null
+    stateful_settled_ms=0
     repartition_change_ms=null
     repartition_released_ms=null
     repartition_partitioned_at_fault='{}'
+    repartition_window_opened_at=""
+    repartition_window_closed_at=""
+    repartition_window_closed_ms=null
+    repartition_window_records=null
 
     failure_category=product
     phase 'repartition: placement'
@@ -960,6 +1150,103 @@ run_repartition() {
     wait_for 'stateful outputs stable' 60 stateful_outputs_stable "${case_dir}/change/outputs-before.json" \
         || repartition_fail product 'stateful outputs kept changing after the source drained'
 
+    if [[ "${repartition_growth}" == sequential ]]; then
+        # Only the stateful source grows: the sources disagree, the parametrizer keeps its previous
+        # layout and every reader waits until the run grows the other once the fault is over.
+        phase "repartition: chaos_state_input grows to ${repartition_current} partitions, chaos_profile_input keeps ${repartition_previous}"
+        repartition_change "${case_dir}"
+        wait_for 'every reader waiting while the sources disagree' "${repartition_change_bound}" \
+            repartition_window_open "${case_dir}/change/window-opened" \
+            || repartition_fail product 'the readers did not wait for their sources to agree once chaos_state_input grew'
+    else
+        repartition_open_transition "${case_dir}" "${holder_node}" "${claimant_node}" "${leader}"
+    fi
+    # A claimed row persists on its claimant before its holder forgets it, and the units of waiting
+    # readers keep what they had when their readers stopped; the replicas take it at the next
+    # snapshot publications.
+    local interval_ms hold_ms
+    interval_ms="$(stateful_snapshot_interval_ms)" \
+        || repartition_fail controller 'the configured snapshot interval could not be read'
+    hold_ms=$((interval_ms * stateful_milestone_publications))
+    sleep "$((hold_ms / 1000)).$(printf '%03d' $((hold_ms % 1000)))"
+
+    local fault_seconds target_node="" target_host=""
+    fault_seconds="$(stateful_fault_seconds)"
+    case "${fault}" in
+        holder-crash) target_node="${holder_node}" ;;
+        claimant-crash) target_node="${claimant_node}" ;;
+        leader-crash) target_node="${leader}" ;;
+    esac
+    stateful_case_dir="${case_dir}"
+    stateful_target_node="${target_node}"
+    # Every read while the target is down goes through a survivor: the leader, unless the leader is
+    # the target.
+    stateful_survivor="nervix-${leader##*-}"
+    if [[ "${fault}" == leader-crash ]]; then
+        stateful_survivor="nervix-${holder_node##*-}"
+    fi
+    case "${fault}" in
+        none)
+            phase 'repartition: no fault'
+            node_fault_begin repartition_before_fault
+            ;;
+        holder-crash | claimant-crash | leader-crash)
+            target_host="nervix-${target_node##*-}"
+            phase "repartition: SIGKILL of ${fault%-crash} node ${target_host}"
+            node_fault_kill "${case_dir}" "${target_host}" "${fault_seconds}" repartition_before_fault \
+                repartition_failover
+            ;;
+    esac
+    if [[ "${repartition_growth}" == sequential ]]; then
+        jq -e --argjson epoch "$((repartition_epoch - 1))" '.previous == null and .epoch == $epoch' \
+            "${case_dir}/fault/at-fault.json" >/dev/null \
+            || repartition_fail injection 'the sources agreed before the fault began'
+        repartition_window_whole "${case_dir}"
+        phase "repartition: chaos_profile_input grows to ${repartition_current} partitions"
+        repartition_close_window "${case_dir}"
+        wait_for "partition epoch ${repartition_epoch} with ${repartition_current} partitions begun" \
+            "${repartition_change_bound}" repartition_opened "${case_dir}/change/opened" \
+            || repartition_fail product "the parametrizer did not begin its epoch of ${repartition_current} partitions once its sources agreed"
+        repartition_resumed "${case_dir}"
+        [[ "${fault}" == none ]] || node_fault_check_events "${case_dir}"
+    else
+        jq -e '.previous != null' "${case_dir}/fault/at-fault.json" >/dev/null \
+            || repartition_fail injection 'the transition had retired before the fault began'
+        if [[ "${fault}" == none ]]; then
+            stateful_recovered_source="${stateful_fault_source}"
+            stateful_recovered_ms=0
+        else
+            repartition_recover "${case_dir}"
+            node_fault_check_events "${case_dir}"
+        fi
+    fi
+    check_support_containers
+
+    repartition_final_boundary "${case_dir}"
+    wait_for 'partitioned output stable and read' 90 repartition_partitioned_ledger "${case_dir}" \
+        || repartition_fail product 'the partitioned output ledger did not cover its final boundary'
+    # Every key's records have reached the partition the current count places it in. An inherited
+    # profile row moves there with this write.
+    repartition_publish_profiles "${repartition_profile_retired}" "${case_dir}/change/profiles-retired-write"
+    repartition_retirement "${case_dir}"
+    repartition_verify "${case_dir}" "${target_node:-none}"
+    capture_all_metrics "${case_dir}"
+    repartition_progress "${case_dir}" "${leader}" "${holder_node}" "${claimant_node}" "${target_node:-none}" \
+        "${fault_seconds}"
+    recovery_final_boundary
+}
+
+# Begins the change while the load holds and the cluster is whole, and waits until every key it moves
+# still lies in its previous partition: the epoch of the current count begins, a declared change's
+# new partitions claim the profile rows and its claimant partitions move onto CLAIMANT, the
+# claimant partitions settle there, and every lazily claimed entity still holds each moving key in
+# its previous unit.
+repartition_open_transition() {
+    local case_dir="$1"
+    local holder_node="$2"
+    local claimant_node="$3"
+    local leader="$4"
+    local claimant_units selection
     phase "repartition: ${repartition_previous} to ${repartition_current} partitions"
     repartition_change "${case_dir}"
     wait_for "partition epoch ${repartition_epoch} with ${repartition_current} partitions begun" \
@@ -993,59 +1280,6 @@ run_repartition() {
     wait_for 'moving keys held in their previous partitions' "${repartition_claim_bound}" \
         repartition_keys_in_place "${case_dir}/change/keys-in-place" \
         || repartition_fail product 'the moving keys did not stay in their previous partitions while the load held'
-    # A claimed row persists on its claimant before its holder forgets it; the replicas take it at
-    # the next snapshot publications.
-    local interval_ms hold_ms
-    interval_ms="$(stateful_snapshot_interval_ms)" \
-        || repartition_fail controller 'the configured snapshot interval could not be read'
-    hold_ms=$((interval_ms * stateful_milestone_publications))
-    sleep "$((hold_ms / 1000)).$(printf '%03d' $((hold_ms % 1000)))"
-
-    local fault_seconds target_node="" target_host=""
-    fault_seconds="$(stateful_fault_seconds)"
-    case "${fault}" in
-        holder-crash) target_node="${holder_node}" ;;
-        claimant-crash) target_node="${claimant_node}" ;;
-    esac
-    stateful_case_dir="${case_dir}"
-    stateful_target_node="${target_node}"
-    stateful_survivor="nervix-${leader##*-}"
-    case "${fault}" in
-        none)
-            phase 'repartition: no fault'
-            node_fault_begin repartition_before_fault
-            ;;
-        holder-crash | claimant-crash)
-            target_host="nervix-${target_node##*-}"
-            phase "repartition: SIGKILL of ${fault%-crash} node ${target_host}"
-            node_fault_kill "${case_dir}" "${target_host}" "${fault_seconds}" repartition_before_fault \
-                repartition_failover
-            ;;
-    esac
-    jq -e '.previous != null' "${case_dir}/fault/at-fault.json" >/dev/null \
-        || repartition_fail injection 'the transition had retired before the fault began'
-    if [[ "${fault}" == none ]]; then
-        stateful_recovered_source="${stateful_fault_source}"
-        stateful_recovered_ms=0
-        stateful_settled_ms=0
-    else
-        repartition_recover "${case_dir}"
-        node_fault_check_events "${case_dir}"
-    fi
-    check_support_containers
-
-    repartition_final_boundary "${case_dir}"
-    wait_for 'partitioned output stable and read' 90 repartition_partitioned_ledger "${case_dir}" \
-        || repartition_fail product 'the partitioned output ledger did not cover its final boundary'
-    # Every key's records have reached the partition the current count places it in. An inherited
-    # profile row moves there with this write.
-    repartition_publish_profiles "${repartition_profile_retired}" "${case_dir}/change/profiles-retired-write"
-    repartition_retirement "${case_dir}"
-    repartition_verify "${case_dir}" "${target_node:-none}"
-    capture_all_metrics "${case_dir}"
-    repartition_progress "${case_dir}" "${leader}" "${holder_node}" "${claimant_node}" "${target_node:-none}" \
-        "${fault_seconds}"
-    recovery_final_boundary
 }
 
 # Writes results/repartition-progress.json: the deployment, the roles, the boundaries, the timings
@@ -1065,6 +1299,7 @@ repartition_progress() {
     jq -n \
         --arg fault "${fault}" \
         --arg partitioning "${repartition_partitioning}" \
+        --arg growth "${repartition_growth}" \
         --argjson previous "${repartition_previous}" \
         --argjson current "${repartition_current}" \
         --argjson replicas "${CHAOS_REPLICA_COUNT:-0}" \
@@ -1084,10 +1319,12 @@ repartition_progress() {
         --argjson change_ms "${repartition_change_ms}" \
         --argjson released_ms "${repartition_released_ms}" \
         --argjson fault_ms "${node_fault_started_ms}" \
+        --argjson window_closed_ms "${repartition_window_closed_ms}" \
+        --argjson window_records "${repartition_window_records}" \
         --slurpfile milestone "${case_dir}/milestone.json" \
         --slurpfile boundaries "${case_dir}/boundaries.json" \
         "${verdict_files[@]}" \
-        '{fault: $fault, partitioning: $partitioning, topology_nodes: 3,
+        '{fault: $fault, partitioning: $partitioning, growth: $growth, topology_nodes: 3,
           fault_seconds: (if $fault == "none" then null else $fault_seconds end),
           partitions: {previous: $previous, current: $current},
           deployment: {replica_count: $replicas, state_snapshot_interval: $snapshot_interval,
@@ -1099,7 +1336,13 @@ repartition_progress() {
                        partitioned_output: $boundaries[0].partitioned_output,
                        resets: $boundaries[0].resets},
           timings_ms: {change_to_fault: ($fault_ms - $change_ms), load_released_after_fault: ($released_ms - $fault_ms),
-                       failover: $failover_ms, settled: $settled_ms, recovered: $recovered_ms},
+                       failover: $failover_ms, settled: $settled_ms, recovered: $recovered_ms,
+                       sources_disagreed: (if $window_closed_ms == null then null else $window_closed_ms - $change_ms end),
+                       fault_to_agreement: (if $window_closed_ms == null then null else $window_closed_ms - $fault_ms end)},
+          window: (if $growth == "sequential"
+                   then {records_offered_while_disagreeing: $window_records,
+                         transition: $transition[0].window}
+                   else null end),
           milestone: $milestone[0],
           verdicts: {deduplicator: ($dedup[0] | {verdict, checks, state_loss, reported_reset, failures}),
                      window: ($window[0] | {verdict, checks, state_loss, reported_reset, failures}),
@@ -1110,6 +1353,7 @@ repartition_progress() {
                      recovery_report: ($recovery[0] | {verdict, moved_units, outcomes, resets, failures}),
                      transition: ($transition[0] | {verdict, opened, at_fault, retired, held_at_fault, failures})},
           evidence_class: (if $fault == "none" then "healthy partition count change"
+                           elif $growth == "sequential" then "process faults on one host while co-partitioned sources disagree on their partition count; host power loss and storage corruption are not established"
                            else "process faults on one host inside a partition transition; host power loss and storage corruption are not established" end)}' \
         >"${artifact_dir}/results/repartition-progress.json"
 }
