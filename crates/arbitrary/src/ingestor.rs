@@ -178,6 +178,53 @@ impl Arbitrary<'_> {
         headers
     }
 
+    /// A complete list of `ON RESPONSE` arms: up to four arms of one to three patterns each,
+    /// statuses and hundreds at their edges included, with no pattern an earlier one names, and the
+    /// final `ANY` arm.
+    pub fn http_response_rules(&mut self) -> nervix_models::HttpResponseRules {
+        use nervix_models::{
+            HttpResponseArm, HttpResponseOutcome, HttpResponseStatuses, HttpStatusPattern,
+        };
+        let mut written: Vec<HttpStatusPattern> = Vec::new();
+        let mut arms = Vec::new();
+        for _ in 0..self.entropy().count(4) {
+            let mut patterns = Vec::new();
+            for _ in 0..self.entropy().between(1..=3) {
+                let pattern = if self.entropy().flag() {
+                    let status = self.entropy().boundary_biased(
+                        u64::from(nervix_models::HTTP_LOWEST_STATUS)
+                            ..=u64::from(nervix_models::HTTP_HIGHEST_STATUS),
+                    );
+                    HttpStatusPattern::Status(
+                        u16::try_from(status).verified("the range above ends at 599"),
+                    )
+                } else {
+                    let digit = self.entropy().between(1..=5);
+                    HttpStatusPattern::Hundred(
+                        u8::try_from(digit).verified("the range above ends at 5"),
+                    )
+                };
+                let reachable = !written.iter().any(|earlier| earlier.covers(pattern));
+                if reachable {
+                    written.push(pattern);
+                    patterns.push(pattern);
+                }
+            }
+            if patterns.is_empty() {
+                continue;
+            }
+            arms.push(HttpResponseArm {
+                statuses: HttpResponseStatuses::Listed(patterns),
+                outcome: self.entropy().pick(HttpResponseOutcome::ALL),
+            });
+        }
+        arms.push(HttpResponseArm {
+            statuses: HttpResponseStatuses::Any,
+            outcome: self.entropy().pick(HttpResponseOutcome::ALL),
+        });
+        nervix_models::HttpResponseRules { arms }
+    }
+
     /// An HTTP request polled on a cadence of domain time.
     pub fn http_request_source(&mut self) -> HttpRequestIngestor {
         let method =
@@ -193,6 +240,7 @@ impl Arbitrary<'_> {
             method,
             headers,
             max_body_size,
+            responses: self.http_response_rules(),
             every: self.clock_period(),
             mode: HttpRequestIngestMode::NoAck,
             quiesce: IngestQuiesceMode::Suspend,

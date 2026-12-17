@@ -162,6 +162,11 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation;
       CREATE HTTP REQUEST EMITTER http_stranded FROM events
         TO http_down METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE

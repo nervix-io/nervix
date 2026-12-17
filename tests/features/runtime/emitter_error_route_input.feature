@@ -87,6 +87,11 @@ Feature: An emitter's error route reads the source row its route built the recor
         TO api
           METHOD 'POST'
           PATH '/invoices'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms
           ENCODE USING invoice_codec
         SET reference = concat('inv-', input.order_id), cents = input.amount * 100

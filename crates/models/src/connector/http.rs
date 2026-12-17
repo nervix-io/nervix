@@ -31,6 +31,7 @@ use super::{
     },
     configured_client::configured_client,
     entity_union::{connector_emitters, connector_ingestors},
+    http_responses::{HTTP_RESPONSE_ARM_CLAUSE, HttpResponseRules},
 };
 use crate::{
     AcknowledgementConfirmation, BatchUnavailability, ByteSizeUnit, ClientName, ConnectorKind,
@@ -199,6 +200,8 @@ pub struct HttpRequestIngestor {
     pub method: String,
     pub headers: Vec<HttpRequestHeader>,
     pub max_body_size: Option<PayloadSizeLimit>,
+    /// What each answer means, the `ON RESPONSE` arms in written order.
+    pub responses: HttpResponseRules,
     pub every: DomainClockPeriod,
     pub mode: HttpRequestIngestMode,
     pub quiesce: IngestQuiesceMode,
@@ -625,10 +628,20 @@ impl IngestorDeclaration for HttpRequestIngestor {
                     example: "MAX BODY SIZE 1MiB",
                 },
             },
+            OptionDeclaration {
+                keywords: HTTP_RESPONSE_ARM_CLAUSE,
+                presence: OptionPresence::Required,
+                form: OptionForm::Value {
+                    value: OptionValue::ResponseArms,
+                    example: "ON RESPONSE 2xx OK ON RESPONSE ANY RETRY",
+                },
+            },
             OptionDeclaration::EVERY,
         ],
         bounds: HTTP_REQUEST_INGESTOR_BOUNDS,
     };
+
+    const EXTERNAL_ANSWERS: crate::ExternalAnswers = crate::ExternalAnswers::Statement;
 }
 
 impl IngestorEntityBody for HttpRequestIngestor {
@@ -757,6 +770,8 @@ pub enum HttpRequestIngestorChange {
     MaxBodySize(PayloadSizeLimit),
     /// `DROP MAX BODY SIZE`: the declared default bounds a response again.
     DropMaxBodySize,
+    /// `SET ON RESPONSE … ON RESPONSE ANY …`: the whole list of arms.
+    Responses(HttpResponseRules),
     /// `SET EVERY <duration>`.
     Every(DomainClockPeriod),
     /// `SET MODE <mode>`.
@@ -795,6 +810,7 @@ impl crate::IngestorEntityChange for HttpRequestIngestorChange {
                     return Err(Self::not_written(HTTP_MAX_BODY_SIZE_CLAUSE));
                 }
             }
+            Self::Responses(responses) => entity.responses = responses.clone(),
             Self::Every(every) => entity.every = *every,
             Self::Mode(mode) => entity.mode = mode.clone(),
         }
@@ -811,6 +827,7 @@ impl crate::IngestorEntityChange for HttpRequestIngestorChange {
             Self::DropHeaders => "DROP HEADERS".to_owned(),
             Self::MaxBodySize(limit) => format!("SET MAX BODY SIZE {limit}"),
             Self::DropMaxBodySize => "DROP MAX BODY SIZE".to_owned(),
+            Self::Responses(responses) => format!("SET {}", responses.to_canonical_plexus()),
             Self::Every(every) => format!(
                 "SET EVERY {}",
                 crate::canonical::duration_literal(every.as_nanos())
@@ -880,6 +897,8 @@ pub struct HttpRequestEmitter {
     pub method: String,
     pub path: String,
     pub headers: Vec<HttpRequestHeader>,
+    /// What each answer means, the `ON RESPONSE` arms in written order.
+    pub responses: HttpResponseRules,
 }
 
 impl HttpRequestEmitter {
@@ -933,6 +952,14 @@ impl EmitterDeclaration for HttpRequestEmitter {
                     example: "HEADERS { 'content-type' = 'application/json' }",
                 },
             },
+            OptionDeclaration {
+                keywords: HTTP_RESPONSE_ARM_CLAUSE,
+                presence: OptionPresence::Required,
+                form: OptionForm::Value {
+                    value: OptionValue::ResponseArms,
+                    example: "ON RESPONSE 2xx OK ON RESPONSE ANY RETRY",
+                },
+            },
         ],
         envelope: &[],
         properties: &[],
@@ -940,13 +967,13 @@ impl EmitterDeclaration for HttpRequestEmitter {
             space: "HTTP status code",
             form: "three decimal digits",
             example: "422",
-            outcomes: &[crate::ExternalOutcomeDeclaration {
-                answer: crate::ExternalResponseCode::Number(403),
-                outcome: crate::ConnectorOutcome::Misconfiguration,
-            }],
+            // The statement's `ON RESPONSE` arms name the outcome of every status.
+            outcomes: &[],
         }),
         bounds: HTTP_REQUEST_EMITTER_BOUNDS,
     };
+
+    const EXTERNAL_ANSWERS: crate::ExternalAnswers = crate::ExternalAnswers::Statement;
 }
 
 impl EmitterEntityBody for HttpRequestEmitter {
@@ -975,6 +1002,8 @@ pub enum HttpRequestEmitterChange {
     Headers(Vec<HttpRequestHeader>),
     /// `DROP HEADERS`: every request sends no header of the application's.
     DropHeaders,
+    /// `SET ON RESPONSE … ON RESPONSE ANY …`: the whole list of arms.
+    Responses(HttpResponseRules),
     /// `SET MODE <mode>`.
     Mode(HttpRequestPublishingMode),
 }
@@ -999,6 +1028,7 @@ impl crate::EmitterEntityChange for HttpRequestEmitterChange {
                 }
                 entity.headers.clear();
             }
+            Self::Responses(responses) => entity.responses = responses.clone(),
             Self::Mode(mode) => entity.mode = mode.clone(),
         }
         Ok(())
@@ -1013,6 +1043,7 @@ impl crate::EmitterEntityChange for HttpRequestEmitterChange {
                 crate::canonical::request_headers_to_plexus(headers)
             ),
             Self::DropHeaders => "DROP HEADERS".to_owned(),
+            Self::Responses(responses) => format!("SET {}", responses.to_canonical_plexus()),
             Self::Mode(mode) => format!("SET MODE {}", mode.publishing().to_canonical_plexus()),
         };
         Ok(text)
@@ -1041,7 +1072,7 @@ super::publishing::emitter_modes! {
 
 #[cfg(test)]
 mod tests {
-    use meticulous::ResultExt as _;
+    use meticulous::{OptionExt as _, ResultExt as _};
 
     use super::*;
     use crate::ClientConfigEntry;
@@ -1078,6 +1109,7 @@ mod tests {
             method: "GET".to_string(),
             headers,
             max_body_size: None,
+            responses: crate::HttpResponseRules::every_status(crate::HttpResponseOutcome::Retry),
             every: "1s".parse().assured("a valid period"),
             mode: HttpRequestIngestMode::NoAck,
             quiesce: IngestQuiesceMode::Suspend,
@@ -1128,6 +1160,7 @@ mod tests {
             method: "POST".to_string(),
             path: "/events".to_string(),
             headers,
+            responses: crate::HttpResponseRules::every_status(crate::HttpResponseOutcome::Retry),
         };
         let declared = client(&[("secret.api_token", "Bearer fixture-token")]);
         emitter(vec![
@@ -1256,8 +1289,10 @@ mod tests {
 
     #[test]
     fn polling_declares_its_request_fields_and_its_response_bound() {
-        let [method, headers, body_size, every] = HttpRequestIngestor::CAPABILITIES.options else {
-            panic!("HTTP polling declares four request options");
+        let [method, headers, body_size, responses, every] =
+            HttpRequestIngestor::CAPABILITIES.options
+        else {
+            panic!("HTTP polling declares five request options");
         };
         assert_eq!(method.keywords, "METHOD");
         assert_eq!(method.presence, OptionPresence::Required);
@@ -1290,7 +1325,41 @@ mod tests {
                 .assured("the declared default is a size literal"),
             HTTP_DEFAULT_MAX_BODY_SIZE
         );
+        assert_eq!(responses.keywords, HTTP_RESPONSE_ARM_CLAUSE);
+        assert_eq!(responses.presence, OptionPresence::Required);
+        assert!(matches!(
+            responses.form,
+            OptionForm::Value {
+                value: OptionValue::ResponseArms,
+                ..
+            }
+        ));
         assert_eq!(every.keywords, "EVERY");
+    }
+
+    /// Both HTTP requests leave every answer's meaning to their statement's arms, so neither
+    /// declares an outcome a reader could consult beside them.
+    #[test]
+    fn both_requests_leave_every_answers_outcome_to_the_statement() {
+        assert_eq!(
+            <HttpRequestIngestor as IngestorDeclaration>::EXTERNAL_ANSWERS,
+            crate::ExternalAnswers::Statement
+        );
+        assert!(<HttpRequestIngestor as IngestorDeclaration>::EXTERNAL_OUTCOMES.is_empty());
+        assert_eq!(
+            <HttpRequestEmitter as EmitterDeclaration>::EXTERNAL_ANSWERS,
+            crate::ExternalAnswers::Statement
+        );
+        let code = HttpRequestEmitter::CAPABILITIES
+            .external_code
+            .assured("an HTTP emitter's errors carry the status");
+        assert!(code.outcomes.is_empty());
+        let responses = HttpRequestEmitter::CAPABILITIES
+            .options
+            .last()
+            .assured("the emitter declares its request options");
+        assert_eq!(responses.keywords, HTTP_RESPONSE_ARM_CLAUSE);
+        assert_eq!(responses.presence, OptionPresence::Required);
     }
 
     #[test]

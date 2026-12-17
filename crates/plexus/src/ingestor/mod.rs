@@ -597,9 +597,10 @@ mod tests {
             "ZEROMQ PULL INGESTOR i FROM c MODE NO ACK ON QUIESCE SUSPEND",
             "ZEROMQ PULL INGESTOR i FROM c MODE NO ACK ON QUIESCE BUFFER MAX SIZE 64MiB ON \
              OVERFLOW DROP NEWEST",
-            "HTTP REQUEST INGESTOR i FROM c METHOD 'GET' EVERY 1s MODE NO ACK ON QUIESCE SUSPEND",
-            "HTTP REQUEST INGESTOR i FROM c METHOD 'GET' EVERY 1s MODE NO ACK ON QUIESCE BUFFER \
-             MAX SIZE 64MiB ON OVERFLOW DROP OLDEST",
+            "HTTP REQUEST INGESTOR i FROM c METHOD 'GET' ON RESPONSE ANY RETRY EVERY 1s MODE NO \
+             ACK ON QUIESCE SUSPEND",
+            "HTTP REQUEST INGESTOR i FROM c METHOD 'GET' ON RESPONSE ANY RETRY EVERY 1s MODE NO \
+             ACK ON QUIESCE BUFFER MAX SIZE 64MiB ON OVERFLOW DROP OLDEST",
             "PROMETHEUS QUERY INGESTOR i FROM c QUERY 'up' EVERY 1s MODE NO ACK ON QUIESCE SUSPEND",
             "HTTP ENDPOINT INGESTOR i FROM e MODE NO ACK ON QUIESCE REJECT RETRY AFTER 5s",
             "HTTP ENDPOINT INGESTOR i FROM e MODE NO ACK ON QUIESCE BUFFER MAX SIZE 64MiB RESPOND \
@@ -747,7 +748,8 @@ mod tests {
             "KAFKA TOPIC INGESTOR i FROM c TOPIC 't' OFFSET BY DOMAIN MODE NO ACK ON QUIESCE \
              BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST",
             "HTTP ENDPOINT INGESTOR i FROM e MODE NO ACK ON QUIESCE SUSPEND",
-            "HTTP REQUEST INGESTOR i FROM c METHOD 'GET' EVERY 1s MODE NO ACK ON QUIESCE DROP",
+            "HTTP REQUEST INGESTOR i FROM c METHOD 'GET' ON RESPONSE ANY RETRY EVERY 1s MODE NO \
+             ACK ON QUIESCE DROP",
             "NATS SUBJECT INGESTOR i FROM c SUBJECT 's' QUEUE GROUP 'g' INSTANCES 1 MODE NO ACK \
              ON QUIESCE REJECT RETRY AFTER 1s",
         ];
@@ -2086,7 +2088,7 @@ mod tests {
     fn parses_create_ingestor_http_poll() {
         let input = r#"
             CREATE HTTP REQUEST INGESTOR http_notifications
-              FROM http_main METHOD 'GET' EVERY 1s
+              FROM http_main METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
               MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
               FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -2103,6 +2105,20 @@ mod tests {
                 method: "GET".to_owned(),
                 headers: Vec::new(),
                 max_body_size: None,
+                responses: nervix_models::HttpResponseRules {
+                    arms: vec![
+                        nervix_models::HttpResponseArm {
+                            statuses: nervix_models::HttpResponseStatuses::Listed(vec![
+                                nervix_models::HttpStatusPattern::Hundred(2)
+                            ]),
+                            outcome: nervix_models::HttpResponseOutcome::Ok,
+                        },
+                        nervix_models::HttpResponseArm {
+                            statuses: nervix_models::HttpResponseStatuses::Any,
+                            outcome: nervix_models::HttpResponseOutcome::Retry,
+                        },
+                    ],
+                },
                 every: "1s"
                     .parse()
                     .assured("the fixture cadence is a positive duration"),
@@ -2116,7 +2132,7 @@ mod tests {
     fn parses_create_ingestor_with_timestamp_at_field() {
         let input = r#"
             CREATE HTTP REQUEST INGESTOR http_notifications
-              FROM http_main METHOD 'GET' EVERY 1s
+              FROM http_main METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
               MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_codec
               TIMESTAMP AT occurred_at
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
@@ -2135,9 +2151,9 @@ mod tests {
 
     fn timestamp_source_of(clause: &str) -> Option<IngestTimestampSource> {
         let input = format!(
-            "CREATE HTTP REQUEST INGESTOR polled FROM http_main METHOD 'GET' EVERY 1s MODE NO ACK \
-             ON QUIESCE SUSPEND DECODE USING event_codec {clause} TO events UNPARAMETRIZED FLUSH \
-             IMMEDIATE;"
+            "CREATE HTTP REQUEST INGESTOR polled FROM http_main METHOD 'GET' ON RESPONSE 2xx OK \
+             ON RESPONSE ANY RETRY EVERY 1s MODE NO ACK ON QUIESCE SUSPEND DECODE USING \
+             event_codec {clause} TO events UNPARAMETRIZED FLUSH IMMEDIATE;"
         );
         let tokens = to_tokens(&input);
         let parsed = parse_create_ingestor_tokens(&tokens).expect("parse should succeed");
@@ -2175,9 +2191,9 @@ mod tests {
             "TIMESTAMP AT metadata polled_at",
         ] {
             let input = format!(
-                "CREATE HTTP REQUEST INGESTOR polled FROM http_main METHOD 'GET' EVERY 1s MODE NO \
-                 ACK ON QUIESCE SUSPEND DECODE USING event_codec {clause} TO events \
-                 UNPARAMETRIZED FLUSH IMMEDIATE;"
+                "CREATE HTTP REQUEST INGESTOR polled FROM http_main METHOD 'GET' ON RESPONSE 2xx \
+                 OK ON RESPONSE ANY RETRY EVERY 1s MODE NO ACK ON QUIESCE SUSPEND DECODE USING \
+                 event_codec {clause} TO events UNPARAMETRIZED FLUSH IMMEDIATE;"
             );
             let tokens = to_tokens(&input);
             assert!(
@@ -2189,8 +2205,9 @@ mod tests {
 
     #[test]
     fn suggests_the_metadata_namespace_and_a_field_after_timestamp_at() {
-        let head = "CREATE HTTP REQUEST INGESTOR polled FROM http_main METHOD 'GET' EVERY 1s MODE \
-                    NO ACK ON QUIESCE SUSPEND DECODE USING event_codec TIMESTAMP AT ";
+        let head = "CREATE HTTP REQUEST INGESTOR polled FROM http_main METHOD 'GET' ON RESPONSE \
+                    2xx OK ON RESPONSE ANY RETRY EVERY 1s MODE NO ACK ON QUIESCE SUSPEND DECODE \
+                    USING event_codec TIMESTAMP AT ";
         let suggestions = suggest_create_ingestor(head, head.len());
         assert!(
             suggestions.contains(&"METADATA".to_string()),
@@ -2235,7 +2252,7 @@ mod tests {
     fn parses_create_ingestor_with_timestamp_now() {
         let input = r#"
             CREATE HTTP REQUEST INGESTOR http_notifications
-              FROM http_main METHOD 'GET' EVERY 1s
+              FROM http_main METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
               MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_codec
               TIMESTAMP NOW
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id

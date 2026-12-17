@@ -156,6 +156,11 @@ Feature: Plexus file formatting
         FROM outgoing
         ATTACHED
         TO api METHOD 'PATCH' PATH '/v1/events?notify=true' HEADERS { 'content-type' = 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' }
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           ENCODE USING event_body_codec
         INHERIT event_id, payload
@@ -164,6 +169,11 @@ Feature: Plexus file formatting
         FROM outgoing WHERE input.request_method = 'DELETE'
         DETACHED
         TO api METHOD 'DELETE' PATH '/v1/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           WITHOUT BODY
         FLUSH IMMEDIATE;

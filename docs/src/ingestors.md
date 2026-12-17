@@ -1474,7 +1474,7 @@ CREATE HTTP REQUEST INGESTOR <name>
   (METHOD 'GET')
   [HEADERS { 'accept' = 'application/json' }]
   [MAX BODY SIZE 1MiB]
-  (EVERY 1s)
+  (ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s)
   MODE <mode>
   ON QUIESCE <quiesce>
   DECODE USING <codec>
@@ -1542,6 +1542,8 @@ CREATE HTTP REQUEST INGESTOR order_status_poll
   METHOD 'GET'
   HEADERS { 'accept' = 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' }
   MAX BODY SIZE 1MiB
+  ON RESPONSE 2xx OK
+  ON RESPONSE ANY RETRY
   EVERY 30s
   MODE NO ACK
   ON QUIESCE SUSPEND
@@ -1598,7 +1600,7 @@ else. Complete serialization keeps the value, as it keeps every client secret, s
 holds it; see [Backup And Restore](backup-and-restore.md).
 
 `ALTER HTTP REQUEST INGESTOR` changes the client, method, headers, response bound or cadence
-alone with `SET CLIENT`, `SET METHOD`, `SET|DROP HEADERS`, `SET|DROP MAX BODY SIZE` or `SET EVERY`,
+alone with `SET CLIENT`, `SET METHOD`, `SET|DROP HEADERS`, `SET|DROP MAX BODY SIZE` or `SET ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY`,
 or all of them together with `SET FROM <complete body>`, and the next poll sends the new request.
 
 #### HTTP Poll Responses

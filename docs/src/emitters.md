@@ -639,6 +639,11 @@ CREATE HTTP REQUEST EMITTER <name>
   (METHOD 'POST')
   (PATH '/events')
   [HEADERS { 'content-type' = 'application/json' }]
+    ON RESPONSE 2xx OK
+    ON RESPONSE 403 MISCONFIGURED
+    ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+    ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+    ON RESPONSE ANY REFUSED
     MODE <mode>
     ENCODE USING <codec> | WITHOUT BODY
   <construction>
@@ -748,6 +753,11 @@ CREATE HTTP REQUEST EMITTER deliver_event
       'content-type' = 'application/json',
       'authorization' = CLIENT SECRET 'secret.api_token'
     }
+    ON RESPONSE 2xx OK
+    ON RESPONSE 403 MISCONFIGURED
+    ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+    ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+    ON RESPONSE ANY REFUSED
     MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING event_body_codec
   INHERIT event_id, payload
@@ -759,6 +769,11 @@ CREATE HTTP REQUEST EMITTER notify_north
     METHOD 'POST'
     PATH '/v1/tenants/north/notifications'
     HEADERS { 'authorization' = CLIENT SECRET 'secret.api_token' }
+    ON RESPONSE 2xx OK
+    ON RESPONSE 403 MISCONFIGURED
+    ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+    ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+    ON RESPONSE ANY REFUSED
     MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
     WITHOUT BODY
   FLUSH IMMEDIATE;
@@ -933,7 +948,7 @@ retries but not across an upstream redelivery.
 
 `ALTER HTTP REQUEST EMITTER ... SET TO` restates the complete method, path, headers, mode and body
 selection. `SET CLIENT` changes the referenced client, `SET METHOD`, `SET PATH`, `SET HEADERS` and
-`DROP HEADERS` change the head of every request, `SET MODE` changes the retry policy, and
+`DROP HEADERS` change the head of every request, `SET ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED MODE` changes the retry policy, and
 `SET ENCODE USING` selects a codec body. `ALTER` checks each change as `CREATE` checks the head.
 `DROP ENCODE` is invalid for HTTP; use a complete `SET TO <client> METHOD ... WITHOUT BODY`
 replacement. The retained construction and error scopes must be valid for the new selection.

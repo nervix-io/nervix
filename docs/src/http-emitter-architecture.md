@@ -47,6 +47,11 @@ CREATE HTTP REQUEST EMITTER <name>
     METHOD '<method>'
     PATH '<path>'
     [HEADERS { '<name>' = '<value>' | CLIENT SECRET '<key>', ... }]
+    ON RESPONSE 2xx OK
+    ON RESPONSE 403 MISCONFIGURED
+    ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+    ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+    ON RESPONSE ANY REFUSED
     MODE ACK RETRY POLICY BACKOFF <duration> MAX <duration>
     (ENCODE USING <codec> | WITHOUT BODY)
 ```
@@ -82,6 +87,11 @@ CREATE HTTP REQUEST EMITTER deliver_event
       'content-type' = 'application/json',
       'authorization' = CLIENT SECRET 'secret.api_token'
     }
+    ON RESPONSE 2xx OK
+    ON RESPONSE 403 MISCONFIGURED
+    ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+    ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+    ON RESPONSE ANY REFUSED
     MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING event_body_codec
   INHERIT event_id, payload
@@ -108,6 +118,11 @@ CREATE HTTP REQUEST EMITTER close_north_sessions
     METHOD 'DELETE'
     PATH '/v1/tenants/north/sessions'
     HEADERS { 'authorization' = CLIENT SECRET 'secret.api_token' }
+    ON RESPONSE 2xx OK
+    ON RESPONSE 403 MISCONFIGURED
+    ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+    ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+    ON RESPONSE ANY REFUSED
     MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
     WITHOUT BODY
   FLUSH IMMEDIATE;
@@ -382,7 +397,7 @@ takes an `ENTITY_PAUSE`; a `FLUSH`-only change is `DYNAMIC`. Changing source mem
 definition has its existing `DOMAIN_PAUSE` contract. `ALTER HTTP REQUEST EMITTER ... SET TO`
 restates the complete method, path, headers, mode, and body selection. `SET METHOD`, `SET PATH`,
 `SET HEADERS` and `DROP HEADERS` change one part of the head, checked as `CREATE` checks it, and
-`SET CLIENT`, `SET MODE`, and `SET ENCODE USING` retain their current meanings. `DROP ENCODE`
+`SET CLIENT`, `SET ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED MODE`, and `SET ENCODE USING` retain their current meanings. `DROP ENCODE`
 cannot select no body; use `SET TO ... WITHOUT BODY`. The whole retained construction and error
 scope must validate against that selection. For example, an emitter with `INHERIT` cannot switch
 to `WITHOUT BODY` while retaining that clause. The construction changes in place with

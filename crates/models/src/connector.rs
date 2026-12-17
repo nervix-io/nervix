@@ -40,6 +40,7 @@ mod header_pairs;
 mod host_policy;
 mod host_port;
 mod http;
+mod http_responses;
 mod iceberg;
 mod ingestor;
 mod ingestor_metadata;
@@ -71,10 +72,11 @@ use strum::{AsRefStr, Display, EnumIter, IntoStaticStr};
 pub use self::{
     bounds::*, clickhouse::*, client::*, config_schema::*, configured_client::*, deadline::*,
     declaration::*, emitter::*, external_name::ExternalNameError, header_model::*, header_pairs::*,
-    host_policy::*, host_port::*, http::*, iceberg::*, ingestor::*, ingestor_metadata::*,
-    ingestor_payload::*, kafka::*, lost_in_flight::*, mapped_values::*, mongodb::*, mqtt::*,
-    mysql::*, nats::*, otel::*, postgres::*, prometheus::*, pulsar::*, rabbitmq::*, rate_limit::*,
-    redis::*, sentry::*, sqs::*, store_encoding::*, syslog::*, websockets::*, zeromq::*,
+    host_policy::*, host_port::*, http::*, http_responses::*, iceberg::*, ingestor::*,
+    ingestor_metadata::*, ingestor_payload::*, kafka::*, lost_in_flight::*, mapped_values::*,
+    mongodb::*, mqtt::*, mysql::*, nats::*, otel::*, postgres::*, prometheus::*, pulsar::*,
+    rabbitmq::*, rate_limit::*, redis::*, sentry::*, sqs::*, store_encoding::*, syslog::*,
+    websockets::*, zeromq::*,
 };
 pub(crate) use self::{
     entity_union::ALTERED_PAIR_CHECKED, ingestor::AlteredIngestorEntity, rate_limit::NO_RATE_LIMITS,

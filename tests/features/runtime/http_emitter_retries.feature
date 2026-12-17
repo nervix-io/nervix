@@ -48,6 +48,11 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         TO api
           METHOD 'POST'
           PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 3s
           ENCODE USING event_body_codec
         INHERIT ALL
@@ -130,6 +135,11 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 30s ENCODE USING outbound_events_codec
         INHERIT ALL
         FLUSH IMMEDIATE;
@@ -197,6 +207,11 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING outbound_events_codec
         INHERIT ALL
         FLUSH IMMEDIATE;
@@ -265,6 +280,11 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 15s ENCODE USING outbound_events_codec
         INHERIT ALL
         FLUSH IMMEDIATE;
@@ -340,6 +360,11 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 300ms MAX 600ms ENCODE USING outbound_events_codec
         INHERIT ALL
         FLUSH IMMEDIATE;
@@ -408,6 +433,11 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         <attachment>
         TO api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 2s ENCODE USING outbound_events_codec
         INHERIT ALL
         FLUSH IMMEDIATE;
@@ -509,6 +539,11 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         TO api
           METHOD 'POST'
           PATH '/tenants/north/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms
           ENCODE USING event_body_codec
         INHERIT event_id
@@ -608,6 +643,11 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         TO api
           METHOD 'POST'
           PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms
           ENCODE USING outbound_events_codec
         INHERIT ALL
@@ -701,6 +741,11 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF <backoff> MAX <max> ENCODE USING stamped_codec
         INHERIT event_id
         SET domain_year = format_datetime('%Y', now())
@@ -768,6 +813,11 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         TO api
           METHOD 'PUT'
           PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms
           ENCODE USING event_body_codec
         INHERIT ALL
@@ -838,6 +888,11 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
         TO api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING outbound_event_codec
         INHERIT ALL
         FLUSH EACH 10s MAX BATCH SIZE 1MiB;

@@ -52,11 +52,13 @@ use crate::{
 };
 
 mod error_arms;
+mod http_responses;
 mod reference_role;
 
 pub(crate) use error_arms::{
     alter_error_arms, alter_error_arms_operations, error_arms, error_arms_alteration,
 };
+pub(crate) use http_responses::response_arms;
 pub(crate) use reference_role::{RelayRole, codec_direction, codec_for, relay_in_role};
 
 /// Whether source text fits the integer literal's declared range. The grammar supplies its

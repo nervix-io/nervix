@@ -41,6 +41,11 @@ Feature: HTTP REQUEST emitter response classification
         TO api
           METHOD 'POST'
           PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING outbound_events_codec
         INHERIT ALL
@@ -130,6 +135,11 @@ Feature: HTTP REQUEST emitter response classification
         TO api
           METHOD 'POST'
           PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING outbound_events_codec
         INHERIT ALL
@@ -238,6 +248,11 @@ Feature: HTTP REQUEST emitter response classification
         TO api
           METHOD 'POST'
           PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING outbound_events_codec
         INHERIT ALL
@@ -311,6 +326,11 @@ Feature: HTTP REQUEST emitter response classification
         TO api
           METHOD 'POST'
           PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING outbound_events_codec
         INHERIT ALL
@@ -381,6 +401,11 @@ Feature: HTTP REQUEST emitter response classification
         TO api
           METHOD 'POST'
           PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING outbound_events_codec
         INHERIT ALL
