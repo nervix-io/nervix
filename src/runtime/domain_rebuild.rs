@@ -38,26 +38,6 @@ pub(super) struct ActivatedDomainSurfaces {
     pub(super) endpoint_routes: HashMap<EndpointName, EndpointRoute>,
 }
 
-/// Every relay that keeps branches: each relay a planned ingestor or reingestor route
-/// writes into a branch, and every relay a parametrized processor reads or writes.
-pub(super) fn branch_relays_from_plans(
-    specs: &ParametrizedNodeSpecs,
-    entrypoints: &EntrypointPlans,
-) -> HashSet<RelayName> {
-    let mut relays = HashSet::default();
-    for route in entrypoints.routes() {
-        if route.parametrization.retention().is_some() {
-            relays.insert(route.relay.clone());
-        }
-    }
-    for node_spec in &specs.processors {
-        if node_spec.branch_policy.is_some() {
-            relays.extend(node_spec.spec.relay_ids());
-        }
-    }
-    relays
-}
-
 impl Runtime {
     #[cfg(test)]
     pub(in crate::runtime) async fn rebuild_domain_from_schedule(
@@ -337,7 +317,6 @@ impl Runtime {
             self.clear_domain_ingestor_quiescence(domain);
             self.inner.compiled_domain_udfs.remove(domain);
             self.clear_state_identities(domain);
-            self.clear_relay_branch_presences_for_domain(domain);
             return Ok(());
         };
         // A build attempt forgets the start failures its predecessor recorded before it can fail,
@@ -375,7 +354,6 @@ impl Runtime {
         }
         if stopped {
             self.clear_domain_ingestor_quiescence(domain);
-            self.clear_relay_branch_presences_for_domain(domain);
             let execution =
                 Box::pin(self.build_passive_execution_from_revision(domain, revision)).await?;
             self.install_domain_execution(domain, execution);
@@ -420,7 +398,6 @@ impl Runtime {
             .change_context(ExecutionBuildError::CompileUdfs)
             .change_context_lazy(build)?;
         let all_parametrized_specs = &revision.processors;
-        let branch_relays = branch_relays_from_plans(all_parametrized_specs, entrypoints);
 
         let ActivatedDomainSurfaces {
             codecs,
@@ -429,25 +406,7 @@ impl Runtime {
         } = Box::pin(self.activate_domain_surfaces(domain, activation_plan)).await?;
 
         for relay in activation_plan.relays.values() {
-            let node = revision
-                .nodes
-                .get(&NodeRef::new(
-                    ModelKind::Relay,
-                    ModelName::from(&relay.name),
-                ))
-                .assured("the domain plan contains exactly the scheduled relays");
-            // A unit this node owns shares its presence with the unit's state placement, which
-            // outlives this execution; every other unit starts from a presence of its own.
             let partitioning = RelayPartitioning::of(Some(&relay.parametrization));
-            let branch_relay = branch_relays.contains(&relay.name);
-            let branch_presences = self
-                .relay_branch_presences(domain, &relay.name, partitioning, |unit| {
-                    branch_relay && node.unit_executes_on(unit, local_node_id)
-                })
-                .change_context_lazy(|| ExecutionBuildError::RelayBranchPresence {
-                    relay: relay.name.clone(),
-                })
-                .change_context_lazy(build)?;
             let fanout = Box::pin(self.relay_boundary_fanout_with_capacity(
                 domain,
                 &relay.name,
@@ -465,7 +424,7 @@ impl Runtime {
                     attached_runtime_consumer_count: 0,
                     detached_runtime_consumer_count: 0,
                     unit_runtime_consumer_counts: BTreeMap::new(),
-                    branch_presences,
+                    partitioning,
                     remote_runtime_consumers: Vec::new(),
                 },
             );
@@ -549,9 +508,9 @@ impl Runtime {
                         relay_state_specs.push(RelayStateTaskSpec {
                             relay: relay_name.clone(),
                             unit,
-                            partitioning: relay.branch_presences.partitioning(),
+                            partitioning: relay.partitioning,
                             state,
-                            retention: planned.retention,
+                            parametrizer: planned.parametrization.parametrizer().cloned(),
                             receiver: if node.is_holding_unit(unit) {
                                 relay.dormant_unit_fan_in(AckMode::Detached, unit)
                             } else {
@@ -733,7 +692,7 @@ impl Runtime {
                             relay.detached_runtime_consumer_count,
                             relay.remote_runtime_consumers,
                             remote_dispatcher.clone(),
-                            relay.branch_presences,
+                            relay.partitioning,
                             self.domain_ack_root_tracker(domain),
                         )
                         .with_unit_runtime_consumer_counts(relay.unit_runtime_consumer_counts),
@@ -766,13 +725,15 @@ impl Runtime {
                 if !services.declares_unit(unit) {
                     continue;
                 }
-                let retention = activation_plan
+                let parametrizer = activation_plan
                     .relays
                     .get(&relay)
                     .verified("the domain plan covers every scheduled relay")
-                    .retention;
+                    .parametrization
+                    .parametrizer()
+                    .cloned();
                 let task = self
-                    .spawn_relay_owner_task(domain, &relay, unit, services, retention)
+                    .spawn_relay_owner_task(domain, &relay, unit, services, parametrizer)
                     .change_context_lazy(build)?;
                 relay_owner_tasks.insert(RelayUnitRef::new(relay.clone(), unit), task);
             }
@@ -1061,7 +1022,7 @@ impl Runtime {
                     attached_runtime_consumer_count: 0,
                     detached_runtime_consumer_count: 0,
                     unit_runtime_consumer_counts: BTreeMap::new(),
-                    branch_presences: RelayBranchPresences::fresh(partitioning),
+                    partitioning,
                     remote_runtime_consumers: Vec::new(),
                 },
             );
@@ -1120,7 +1081,7 @@ impl Runtime {
                         relay.detached_runtime_consumer_count,
                         relay.remote_runtime_consumers,
                         None,
-                        relay.branch_presences,
+                        relay.partitioning,
                         self.domain_ack_root_tracker(domain),
                     )),
                 )

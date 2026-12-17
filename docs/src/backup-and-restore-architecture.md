@@ -1076,8 +1076,9 @@ As the domain starts:
 - A materialized relay binds the rows restored under the exact schema fingerprint and archived start
   generation before a branch or generator starts, with their typed keys, watermarks, revision and
   branch generation; the restore sets the ownership fence to zero and the new assignment establishes
-  its own. A relay starts each restored branch's idle lifetime at its own activation, because branch
-  activity is not archived.
+  its own. A restored row lives exactly as long as the parametrizer partition holds its branch: the
+  partition restores each branch's incarnation and last activity from its own archived registry, and
+  the relay deletes the row when the partition removes the branch, never by a lifetime of its own.
 - A deduplicator branch holds every archived key, normalized as the restored `DEDUPLICATE ON`
   expressions key it, with the time it was first seen in the source cluster, so a key expires its
   `MAX TIME` after that first sighting.

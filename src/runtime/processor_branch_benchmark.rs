@@ -39,12 +39,11 @@ use nervix_primitives::sync::{
 use nervix_recovery::Discarded as _;
 
 use super::{
-    BranchPresence, DomainRoutingSnapshot, NodeQuiesceCounters, NodeQuiesceWorkGuard,
-    PreparedProcessorBranch, ProcessorBranchLifetime, ProcessorBranchTask, ProcessorRuntimeContext,
-    RelayBoundaryFanout, RelayBoundaryServices, RelayBranchPresences, RelayOwnerTask,
-    RelayRecordBatch, RelayRetention, RelayRuntimeFanIn, RetainedStateOpening, Runtime,
-    RuntimeEnvironment, RuntimeSettings, ScheduledStateAssignment, ScheduledStateIdentity,
-    TaskStopWait, planning,
+    DomainRoutingSnapshot, NodeQuiesceCounters, NodeQuiesceWorkGuard, PreparedProcessorBranch,
+    ProcessorBranchLifetime, ProcessorBranchTask, ProcessorRuntimeContext, RelayBoundaryFanout,
+    RelayBoundaryServices, RelayOwnerTask, RelayPartitioning, RelayRecordBatch, RelayRuntimeFanIn,
+    RetainedStateOpening, Runtime, RuntimeEnvironment, RuntimeSettings, ScheduledStateAssignment,
+    ScheduledStateIdentity, TaskStopWait, planning,
     processor_branch_task::{
         ProcessorBranchInput, ProcessorBranchStopMode, stop_processor_branch_task,
     },
@@ -296,17 +295,11 @@ impl ProcessorBranchFixture {
             0,
             Vec::new(),
             None,
-            RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+            RelayPartitioning::Whole,
             Arc::new(AckRootTracker::default()),
         ));
         let owner = runtime
-            .spawn_relay_owner_task(
-                &domain,
-                &output,
-                Unit::SINGLE,
-                services.clone(),
-                RelayRetention::default(),
-            )
+            .spawn_relay_owner_task(&domain, &output, Unit::SINGLE, services.clone(), None)
             .assured("a whole relay schedules its single unit");
         let mut relay_services = HashMap::default();
         relay_services.insert(output.clone(), services);

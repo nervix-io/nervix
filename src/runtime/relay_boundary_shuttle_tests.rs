@@ -139,7 +139,7 @@ fn shuttle_a_detached_consumer_joins_during_attached_backpressure() {
                             0,
                             Vec::new(),
                             None,
-                            RelayBranchPresences::fresh(partitioning),
+                            partitioning,
                             Arc::new(crate::runtime_ack::AckRootTracker::default()),
                         ));
                         let mut batch = quiesce_test_batch();
@@ -213,7 +213,7 @@ fn shuttle_a_partition_handoff_fences_its_delivery_and_materialized_reads_while_
                     0,
                     Vec::new(),
                     None,
-                    RelayBranchPresences::fresh(partitioning),
+                    partitioning,
                     Arc::new(crate::runtime_ack::AckRootTracker::default()),
                 ));
                 let first = Unit::partition(0);
@@ -372,7 +372,7 @@ fn shuttle_emitter_instances_receive_only_their_partitions_while_a_sibling_moves
                     0,
                     Vec::new(),
                     None,
-                    RelayBranchPresences::fresh(RelayPartitioning::of_partitions(partitions)),
+                    RelayPartitioning::of_partitions(partitions),
                     Arc::new(crate::runtime_ack::AckRootTracker::default()),
                 ));
                 let instances = nonzero!(2u64);
@@ -806,7 +806,7 @@ fn shuttle_a_batch_held_through_a_failed_swap_reaches_the_restored_consumer_once
                             0,
                             Vec::new(),
                             None,
-                            RelayBranchPresences::fresh(partitioning),
+                            partitioning,
                             Arc::new(crate::runtime_ack::AckRootTracker::default()),
                         ));
                         let mut batch = quiesce_test_batch();
@@ -903,7 +903,7 @@ fn shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_the_owner_buff
                     0,
                     Vec::new(),
                     None,
-                    RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+                    RelayPartitioning::Whole,
                     Arc::new(crate::runtime_ack::AckRootTracker::default()),
                 ));
                 let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);

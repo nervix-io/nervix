@@ -841,6 +841,17 @@ impl ParametrizerPartitionService {
     }
 }
 
+/// What a follower learns about one key's branch from the parametrizer partition's table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FollowedBranch {
+    /// The table holds the branch in this incarnation, draining or not.
+    Held(u64),
+    /// The current owner's complete table does not hold the branch.
+    Removed,
+    /// Neither this node's view nor the partition's owner could answer.
+    Unknown,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(super) enum BranchOwnershipError {
     #[error("the scheduled parametrizer partition is not available")]
@@ -973,13 +984,13 @@ impl Runtime {
             reason = "the committed partition count bounds one scan of immutable owner views"
         )
     )]
-    pub(super) fn branch_partition_views_hold_incarnation(
+    fn branch_partition_views_hold_where(
         &self,
         domain: &DomainName,
         parametrizer: &ParametrizerName,
         transition: &UnitPartitionTransition,
         key: &BranchKey,
-        incarnation: u64,
+        holds: impl Fn(BranchTableEntry) -> bool,
     ) -> Option<bool> {
         // A shrink keeps the previous count's extra units scheduled until their processor
         // state has moved. Their owner views still name live incarnations before a new
@@ -1014,14 +1025,39 @@ impl Runtime {
                 unknown = true;
                 continue;
             }
-            if view
-                .entry(key)
-                .is_some_and(|entry| entry.incarnation == incarnation)
-            {
+            if view.entry(key).is_some_and(&holds) {
                 return Some(true);
             }
         }
         (!unknown).then_some(false)
+    }
+
+    /// Whether a published view of `parametrizer` under `transition` holds `key`'s branch in
+    /// `incarnation`, read as [`Self::branch_partition_views_hold_where`] reads them.
+    pub(super) fn branch_partition_views_hold_incarnation(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+        incarnation: u64,
+    ) -> Option<bool> {
+        self.branch_partition_views_hold_where(domain, parametrizer, transition, key, |entry| {
+            entry.incarnation == incarnation
+        })
+    }
+
+    /// Whether a published view of `parametrizer` under `transition` holds `key`'s branch in any
+    /// incarnation, read as [`Self::branch_partition_views_hold_incarnation`] reads them. A
+    /// materialized relay unit that holds a moved key's row deletes it only once no view does.
+    pub(super) fn branch_partition_views_hold_key(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+    ) -> Option<bool> {
+        self.branch_partition_views_hold_where(domain, parametrizer, transition, key, |_| true)
     }
 
     /// Read the node's one table view at the entry point where a key was computed. A present
@@ -1043,6 +1079,52 @@ impl Runtime {
             Some(entry) if !entry.draining => Some(entry.incarnation),
             _ => None,
         })
+    }
+
+    /// The incarnation this node's one table view holds for `key`, draining or not: a follower
+    /// keeps a branch's part for as long as the branch exists, and a draining branch still does.
+    /// A view that is not the scheduled owner's is unknown, so it can never authorize a removal.
+    pub(super) fn followed_branch_incarnation(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
+    ) -> error_stack::Result<Option<u64>, BranchOwnershipError> {
+        let subject = self.branch_partition_subject(domain, parametrizer, key)?;
+        let service = self.branch_partition_service(&subject)?;
+        let owner = self.branch_partition_owner(&subject)?;
+        let view = service.view.load();
+        if view.owner.as_ref() != Some(&owner) {
+            return Err(Report::new(BranchOwnershipError::Unavailable));
+        }
+        Ok(view.entry(key).map(|entry| entry.incarnation))
+    }
+
+    /// What the partition's table says about `key`'s branch for a follower about to keep state
+    /// for it. A branch's first record can reach a follower before the owner's decision reaches
+    /// this node's view, so a view without the key is read again from the partition's owner before
+    /// the branch counts as removed.
+    pub(super) async fn follow_branch(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
+    ) -> FollowedBranch {
+        if let Ok(Some(incarnation)) = self.followed_branch_incarnation(domain, parametrizer, key) {
+            return FollowedBranch::Held(incarnation);
+        }
+        if self
+            .refresh_branch_partition_view(domain, parametrizer, key)
+            .await
+            .is_err()
+        {
+            return FollowedBranch::Unknown;
+        }
+        match self.followed_branch_incarnation(domain, parametrizer, key) {
+            Ok(Some(incarnation)) => FollowedBranch::Held(incarnation),
+            Ok(None) => FollowedBranch::Removed,
+            Err(_) => FollowedBranch::Unknown,
+        }
     }
 
     /// Read the installed unit's one immutable branch view when a follower has only its unit and
@@ -1968,6 +2050,124 @@ impl Runtime {
     }
 }
 
+/// A partition table a follower test controls: the service this node keeps for one partition,
+/// with the scheduled owner's complete table already in its view.
+#[cfg(test)]
+pub(super) struct TestBranchPartition {
+    pub(super) service: Arc<ParametrizerPartitionService>,
+}
+
+#[cfg(test)]
+impl TestBranchPartition {
+    /// Applies the owner's next decisions about `changes`, as one publication of version
+    /// `version`, the way a publication from the owner reaches this node.
+    pub(super) fn publish(
+        &self,
+        version: u64,
+        changes: impl IntoIterator<Item = (BranchKey, u64, BranchDecisionKind)>,
+    ) {
+        let publication = BranchTablePublication {
+            subject: self.service.subject.clone(),
+            version,
+            changes: changes
+                .into_iter()
+                .map(|(key, incarnation, kind)| BranchDecisionChange {
+                    key: BranchKey::to_remote_key(&Some(key)),
+                    incarnation,
+                    kind,
+                })
+                .collect(),
+        };
+        assert!(
+            self.service.publish(&publication),
+            "the test publication applies to the table it follows"
+        );
+    }
+
+    /// Replaces this node's view with the owner's complete table holding `branches` at
+    /// `version`, the way a follower installs the owner's table after it joins.
+    pub(super) fn replace(
+        &self,
+        version: u64,
+        branches: impl IntoIterator<Item = (BranchKey, u64)>,
+    ) {
+        self.service.replace_view(test_table_view(
+            self.service.scheduled_owner.clone(),
+            version,
+            branches,
+        ));
+    }
+}
+
+#[cfg(test)]
+fn test_table_view(
+    owner: ClusterNodeName,
+    version: u64,
+    branches: impl IntoIterator<Item = (BranchKey, u64)>,
+) -> BranchTableView {
+    BranchTableView::replace_from_wire(
+        owner,
+        version,
+        branches
+            .into_iter()
+            .map(|(key, incarnation)| BranchTableEntryWire {
+                key: BranchKey::to_remote_key(&Some(key)),
+                incarnation,
+                draining: false,
+            })
+            .collect(),
+    )
+    .expect("the test table holds valid keys")
+}
+
+#[cfg(test)]
+impl Runtime {
+    /// Installs the service of `parametrizer`'s partition `unit` in `domain` on this node, with
+    /// the complete table of `owner` holding `branches` at version 1, for a follower test.
+    pub(super) fn install_test_branch_partition(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+        owner: ClusterNodeName,
+        branches: impl IntoIterator<Item = (BranchKey, u64)>,
+    ) -> TestBranchPartition {
+        let partition =
+            self.install_test_branch_partition_without_table(domain, parametrizer, unit, owner);
+        partition.replace(1, branches);
+        partition
+    }
+
+    /// Installs the service of `parametrizer`'s partition `unit` in `domain` on this node before
+    /// any table of `owner` has reached it, as a follower node holds it until the owner's first
+    /// complete publication arrives.
+    pub(super) fn install_test_branch_partition_without_table(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+        owner: ClusterNodeName,
+    ) -> TestBranchPartition {
+        let subject = BranchPartitionSubject {
+            domain: domain.clone(),
+            parametrizer: parametrizer.clone(),
+            unit,
+            epoch: PartitionEpochNumber::FIRST,
+        };
+        let service = ParametrizerPartitionService::new(
+            subject.clone(),
+            None,
+            owner,
+            RelayPartitioning::Whole,
+            1,
+        );
+        self.inner
+            .parametrizer_partitions
+            .insert(partition_key(&subject), service.clone());
+        TestBranchPartition { service }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use meticulous::ResultExt as _;
@@ -2337,6 +2537,82 @@ mod tests {
                 .get(&c)
                 .and_then(|entry| entry.pending_forget),
             Some(Unit::SINGLE)
+        );
+    }
+
+    /// While the partition count changes, a key's branch counts as held while any published view
+    /// of the current or the previous count holds it, as removed once every such view is known and
+    /// none does, and as unknown while one of those views is missing.
+    #[test]
+    fn a_moving_key_is_held_while_any_view_of_either_partition_count_holds_it() {
+        let runtime = Runtime::default();
+        let subject = subject();
+        let owner = ClusterNodeName::parse("node-1").expect("valid owner");
+        let partitioning = |count| {
+            RelayPartitioning::of_partitions(nervix_models::ResolvedParametrizerPartitions::Direct(
+                std::num::NonZeroU16::new(count).expect("a positive partition count"),
+            ))
+        };
+        // Growing from two partitions to three: the views of units 0, 1 and 2 decide.
+        let transition = UnitPartitionTransition {
+            parametrizer: subject.parametrizer.clone(),
+            epoch: subject.epoch,
+            current: partitioning(3),
+            previous: partitioning(2),
+            unit: Unit::partition(2),
+        };
+        let holds = |key: &BranchKey| {
+            runtime.branch_partition_views_hold_key(
+                &subject.domain,
+                &subject.parametrizer,
+                &transition,
+                key,
+            )
+        };
+        let holds_incarnation = |key: &BranchKey, incarnation| {
+            runtime.branch_partition_views_hold_incarnation(
+                &subject.domain,
+                &subject.parametrizer,
+                &transition,
+                key,
+                incarnation,
+            )
+        };
+        let install = |unit, branches: Vec<(BranchKey, u64)>| {
+            runtime.install_test_branch_partition(
+                &subject.domain,
+                &subject.parametrizer,
+                unit,
+                owner.clone(),
+                branches,
+            )
+        };
+        let first = install(Unit::partition(0), vec![(tenant("acme"), 1)]);
+        let _second = install(Unit::partition(1), vec![(tenant("beta"), 2)]);
+        assert_eq!(
+            holds(&tenant("acme")),
+            Some(true),
+            "one view holding the key is enough"
+        );
+        assert_eq!(
+            holds(&tenant("gamma")),
+            None,
+            "while a view is missing, a key no known view holds may still be held"
+        );
+
+        let _third = install(Unit::partition(2), Vec::new());
+        assert_eq!(holds(&tenant("gamma")), Some(false));
+        first.publish(2, [(tenant("acme"), 1, BranchDecisionKind::Remove)]);
+        assert_eq!(
+            holds(&tenant("acme")),
+            Some(false),
+            "a removed key is held by no view of either count"
+        );
+        assert_eq!(holds_incarnation(&tenant("beta"), 2), Some(true));
+        assert_eq!(
+            holds_incarnation(&tenant("beta"), 1),
+            Some(false),
+            "a view holding another incarnation does not hold this one"
         );
     }
 }
