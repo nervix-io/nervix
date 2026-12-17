@@ -602,7 +602,8 @@ impl Fixture {
             | Check::Placement
             | Check::OneWayLoss
             | Check::Barrier(_)
-            | Check::BranchFollowing => run.simulate_with_control(setup, move |simulation| {
+            | Check::BranchFollowing
+            | Check::ClockAttachment(_) => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                     fault.apply(simulation, &controls);
                     applied
