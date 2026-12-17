@@ -1555,6 +1555,8 @@ pub async fn start_cluster(settings: ClusterSettings) -> io::Result<ClusterHandl
             Err(error) => return Err(io::Error::other(error.into_error())),
         }
     }
+    #[cfg(feature = "testing")]
+    let fault_injection = settings.fault_injection.clone();
     let transport = InterconnectGossipTransport::build(
         settings.interconnect.clone(),
         gossip_advertise_addr,
@@ -1626,6 +1628,19 @@ pub async fn start_cluster(settings: ClusterSettings) -> io::Result<ClusterHandl
 
     let events = ClusterEvents::for_session_notices(settings.session_notice_capacity);
     let chitchat_state = chitchat.chitchat();
+    #[cfg(feature = "testing")]
+    {
+        let node_id = node_id.clone();
+        let state = chitchat_state.clone();
+        let closed = transport.inner.closed.clone();
+        nervix_primitives::task::spawn(async move {
+            closed
+                .run_until_cancelled(
+                    fault_injection.take_gossip_state_turns(&node_id, || state.lock()),
+                )
+                .await;
+        });
+    }
     let mut live_nodes = chitchat_state.lock().await.live_nodes_watch_stream();
     let subscription_interest = StdArc::new(SubscriptionInterestPublication::new());
     let subscription_interest_publisher = subscription_interest.clone();
