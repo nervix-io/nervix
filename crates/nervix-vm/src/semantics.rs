@@ -729,6 +729,32 @@ pub const fn unary_op_semantics(op: UnaryOp) -> OperationSemantics {
     unary_descriptor(op).semantics
 }
 
+/// The two answers built from scalar equality, including equality of two nulls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Equality {
+    Equal,
+    Unequal,
+}
+
+impl Equality {
+    pub(crate) const fn answer(self, equal: bool) -> bool {
+        match self {
+            Self::Equal => equal,
+            Self::Unequal => !equal,
+        }
+    }
+}
+
+impl BinaryOp {
+    pub(crate) const fn equality(self) -> Option<Equality> {
+        match self {
+            Self::Eq | Self::IsNotDistinctFrom => Some(Equality::Equal),
+            Self::NotEq | Self::IsDistinctFrom => Some(Equality::Unequal),
+            _ => None,
+        }
+    }
+}
+
 pub const fn binary_descriptor(op: BinaryOp) -> BinaryDescriptor {
     match op {
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
@@ -742,12 +768,7 @@ pub const fn binary_descriptor(op: BinaryOp) -> BinaryDescriptor {
                 },
             }
         }
-        BinaryOp::Eq
-        | BinaryOp::NotEq
-        | BinaryOp::Gt
-        | BinaryOp::Lt
-        | BinaryOp::GtEq
-        | BinaryOp::LtEq => BinaryDescriptor {
+        BinaryOp::Gt | BinaryOp::Lt | BinaryOp::GtEq | BinaryOp::LtEq => BinaryDescriptor {
             semantics: OperationSemantics {
                 volatility: Volatility::Immutable,
                 dependency_scope: DependencyScope::Constant,
@@ -765,15 +786,17 @@ pub const fn binary_descriptor(op: BinaryOp) -> BinaryDescriptor {
                 null_propagation: NullPropagation::Custom,
             },
         },
-        BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => BinaryDescriptor {
-            semantics: OperationSemantics {
-                volatility: Volatility::Immutable,
-                dependency_scope: DependencyScope::Constant,
-                has_side_effects: false,
-                can_error: false,
-                null_propagation: NullPropagation::NeverNull,
-            },
-        },
+        BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => {
+            BinaryDescriptor {
+                semantics: OperationSemantics {
+                    volatility: Volatility::Immutable,
+                    dependency_scope: DependencyScope::Constant,
+                    has_side_effects: false,
+                    can_error: false,
+                    null_propagation: NullPropagation::NeverNull,
+                },
+            }
+        }
     }
 }
 
@@ -781,15 +804,14 @@ pub const fn binary_op_semantics(op: BinaryOp) -> OperationSemantics {
     binary_descriptor(op).semantics
 }
 
-/// `IN`: an equality test against constants, which is null only for a null operand of a set with
-/// elements, since no value is an element of an empty set.
+/// `IN`: an equality test against constants, including a null member when one is written.
 pub const fn membership_semantics() -> OperationSemantics {
     OperationSemantics {
         volatility: Volatility::Immutable,
         dependency_scope: DependencyScope::Constant,
         has_side_effects: false,
         can_error: false,
-        null_propagation: NullPropagation::Custom,
+        null_propagation: NullPropagation::NeverNull,
     }
 }
 
@@ -1424,16 +1446,13 @@ fn builtin_output_type(
         }
         BuiltinLowering::NullIf => {
             require_builtin_arity_exact(function, arg_types, 2, span.clone())?;
-            require_supported_register_type(function, &arg_types[0], span.clone())?;
-            require_supported_register_type(function, &arg_types[1], span.clone())?;
-            if arg_types[0] != arg_types[1] {
+            let operand = require_matching_operand_types(function, arg_types, span.clone())?;
+            if !operand.is_scalar() {
                 return Err(Report::new(CompileError {
-                    code: CompileErrorCode::TypeMismatch,
+                    code: CompileErrorCode::UnsupportedFunction,
                     message: format!(
-                        "function '{}' requires matching operand types, found {:?} and {:?}",
+                        "function '{}' requires scalar operands, found {operand}",
                         function.as_str(),
-                        arg_types[0],
-                        arg_types[1]
                     ),
                     span: span.into(),
                 }));
@@ -2015,7 +2034,7 @@ pub fn binary_output_type(
     {
         return None;
     }
-    if let BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom = op {
+    if op.equality().is_some() {
         let operand = RegisterType::from_data_type(left_type)?;
         if !operand.is_scalar() {
             return None;
@@ -2681,7 +2700,12 @@ mod tests {
             let semantics = binary_op_semantics(op);
             assert_eq!(semantics.volatility, Volatility::Immutable);
         }
-        for op in [BinaryOp::IsDistinctFrom, BinaryOp::IsNotDistinctFrom] {
+        for op in [
+            BinaryOp::Eq,
+            BinaryOp::NotEq,
+            BinaryOp::IsDistinctFrom,
+            BinaryOp::IsNotDistinctFrom,
+        ] {
             let semantics = binary_op_semantics(op);
             assert_eq!(semantics.null_propagation, NullPropagation::NeverNull);
             assert!(!semantics.can_error);

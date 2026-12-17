@@ -745,8 +745,9 @@ runs these steps:
 5. **Readiness.** It waits until every live node runs the domain at that revision. A failure to
    reconcile the runtime right after the commit is reported to the attached sessions as a
    control-plane notice. A node that is not ready by the readiness deadline keeps it waiting: the
-   revision is applied again and the wait goes on. Nothing undoes the commit; any other activation
-   failure answers failed with the domain running.
+   revision is applied again and the next round of the wait begins at once, with no pause between
+   two rounds ([All-live-node barriers](command-completion.md#all-live-node-barriers)). Nothing
+   undoes the commit; any other activation failure answers failed with the domain running.
 
 The answer is `starting domain '<domain>'`. A leader that takes over an applying `START` resumes it
 from its execution record: with a recorded start revision it only waits for readiness, so the
