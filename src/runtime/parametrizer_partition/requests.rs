@@ -374,11 +374,7 @@ impl Runtime {
         // The view also holds removed branches whose parts are still stopping on this node. A
         // page lists only the owner's decisions, which a version fixes; those entries can leave
         // without a new version, so they are skipped rather than counted.
-        let decided = view
-            .branches
-            .values()
-            .filter(|entry| entry.decision().is_some())
-            .count();
+        let decided = view.decided().count();
         if start > decided {
             return Err(RemoteOperationFailure::rejected(subject_failure(subject)));
         }
@@ -393,13 +389,11 @@ impl Runtime {
         let mut count = (decided - start).min(max_entries.max(1));
         loop {
             let entries = view
-                .branches
-                .iter()
-                .filter_map(|(key, entry)| Some((key, entry.decision()?)))
+                .decided()
                 .skip(start)
                 .take(count)
                 .map(|(key, entry)| BranchTableEntryWire {
-                    key: BranchKey::to_remote_key(&Some(key.key().clone())),
+                    key: BranchKey::to_remote_key(&Some(key.clone())),
                     incarnation: entry.incarnation,
                     draining: entry.draining,
                 })

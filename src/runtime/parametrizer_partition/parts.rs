@@ -18,6 +18,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use meticulous::OptionExt as _;
 use nervix_models::NodeRef;
 use nervix_primitives::sync::{Arc, blocking};
 
@@ -50,6 +51,17 @@ struct HeldParts {
 pub(in crate::runtime) enum NodePart {
     Processor(ProcessorBranchPart),
     Generator(GeneratorBranchTaskState),
+}
+
+impl NodePart {
+    /// The generator state of a part held under a generator's graph node.
+    pub(in crate::runtime) fn generator(&mut self) -> &mut GeneratorBranchTaskState {
+        let state = match self {
+            Self::Generator(state) => Some(state),
+            Self::Processor(_) => None,
+        };
+        state.assured("only a generator unit installs a part under a generator's graph node")
+    }
 }
 
 impl BranchParts {
@@ -92,6 +104,21 @@ impl BranchParts {
         visit(held.by_node.get_mut(node))
     }
 
+    /// Run `visit` with the part `node` holds in this incarnation, installing the one `create`
+    /// makes when it holds none. The container's lock is held meanwhile, so neither may wait.
+    pub(in crate::runtime) fn with_part_or_install<T>(
+        &self,
+        node: &NodeRef,
+        create: impl FnOnce() -> NodePart,
+        visit: impl FnOnce(&mut NodePart) -> T,
+    ) -> T {
+        let mut held = self.0.held.lock();
+        if let Some(part) = held.by_node.get_mut(node) {
+            return visit(part);
+        }
+        visit(held.by_node.entry(node.clone()).or_insert_with(create))
+    }
+
     /// Install `node`'s part in this incarnation, returning the part it replaces.
     pub(in crate::runtime) fn install(&self, node: &NodeRef, part: NodePart) -> Option<NodePart> {
         self.0.held.lock().by_node.insert(node.clone(), part)
@@ -117,6 +144,12 @@ impl BranchParts {
             };
             current = earlier?;
         }
+    }
+
+    /// The newest incarnation before this one in which `node` holds a part.
+    pub(in crate::runtime) fn earlier_holding(&self, node: &NodeRef) -> Option<BranchParts> {
+        let earlier = self.0.held.lock().earlier.clone()?;
+        earlier.holding(node)
     }
 
     /// Drop the links to earlier incarnations that hold nothing any more, so their containers

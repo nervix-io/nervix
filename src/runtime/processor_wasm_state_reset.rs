@@ -84,13 +84,9 @@ pub(super) fn processor_reset_target_keys(
         }
         (Some(_), WasmStateResetScope::Branch(selected), None) => Ok(match published_view {
             Some(view) => view
-                .branches
-                .iter()
-                .filter(|(key, entry)| {
-                    key.key().fingerprint() == selected
-                        && entry.decision().is_some_and(|decision| !decision.draining)
-                })
-                .map(|(key, _)| Some(key.key().clone()))
+                .decided()
+                .filter(|(key, entry)| key.fingerprint() == selected && !entry.draining)
+                .map(|(key, _)| Some(key.clone()))
                 .collect(),
             None => instances
                 .snapshot_entries()
@@ -104,10 +100,9 @@ pub(super) fn processor_reset_target_keys(
         }),
         (Some(_), WasmStateResetScope::AllBranches, None) => Ok(match published_view {
             Some(view) => view
-                .branches
-                .iter()
-                .filter(|(_, entry)| entry.decision().is_some_and(|decision| !decision.draining))
-                .map(|(key, _)| Some(key.key().clone()))
+                .decided()
+                .filter(|(_, entry)| !entry.draining)
+                .map(|(key, _)| Some(key.clone()))
                 .collect(),
             None => instances
                 .snapshot_entries()

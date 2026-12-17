@@ -15,14 +15,14 @@
 
 use std::{collections::BTreeSet, num::NonZeroUsize};
 
+mod follow;
 mod install;
 mod maintenance;
 mod parts;
 mod requests;
 
-pub(super) use parts::{BranchParts, NodePart};
-
 use error_stack::{Report, ResultExt as _};
+pub(super) use follow::FollowedPartition;
 use imbl::{GenericHashMap, GenericOrdMap, shared_ptr::DefaultSharedPtr};
 use meticulous::OptionExt as _;
 use nervix_interconnect::{
@@ -46,6 +46,7 @@ use nervix_primitives::{
     task::AbortOnDropHandle,
     time::Instant,
 };
+pub(super) use parts::{BranchParts, NodePart};
 
 use super::{
     BranchKey, BranchRegistry, BranchSnapshotEntry, NodeSave, PersistedRuntimeStateEntry,
@@ -91,10 +92,7 @@ impl ViewKey {
 
 impl Ord for ViewKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0
-            .fingerprint()
-            .cmp(&other.0.fingerprint())
-            .then_with(|| self.0.as_str().cmp(other.0.as_str()))
+        self.0.identity_order(&other.0)
     }
 }
 
@@ -143,6 +141,14 @@ pub(super) struct BranchTableView {
 impl BranchTableView {
     pub(super) fn entry(&self, key: &BranchKey) -> Option<BranchTableEntry> {
         self.branches.get(&ViewKey(key.clone()))?.decision
+    }
+
+    /// Every branch the owner holds, draining or not, with its decision. A removed branch whose
+    /// parts are still stopping on this node no longer exists, so it is not among them.
+    pub(super) fn decided(&self) -> impl Iterator<Item = (&BranchKey, BranchTableEntry)> {
+        self.branches
+            .iter()
+            .filter_map(|(key, entry)| Some((key.key(), entry.decision?)))
     }
 
     /// The branch's parts on this node, also while a removed branch's parts are still stopping.
@@ -201,12 +207,7 @@ impl BranchTableView {
             match change.kind {
                 BranchDecisionKind::Create | BranchDecisionKind::Keep => {
                     if change.kind == BranchDecisionKind::Keep
-                        && next
-                            .branches
-                            .get(&view_key)?
-                            .decision?
-                            .incarnation
-                            != change.incarnation
+                        && next.branches.get(&view_key)?.decision?.incarnation != change.incarnation
                     {
                         return None;
                     }
@@ -1036,16 +1037,17 @@ impl ParametrizerPartitionService {
     /// stopped or been claimed.
     pub(super) fn release_removed(&self, key: &BranchKey) {
         let released = std::cell::Cell::new(false);
-        self.view.rcu(|current| match current.without_released(key) {
-            Some(next) => {
-                released.set(true);
-                StdArc::new(next)
-            }
-            None => {
-                released.set(false);
-                current.clone()
-            }
-        });
+        self.view
+            .rcu(|current| match current.without_released(key) {
+                Some(next) => {
+                    released.set(true);
+                    StdArc::new(next)
+                }
+                None => {
+                    released.set(false);
+                    current.clone()
+                }
+            });
         if released.get() {
             self.changed.send_replace(self.view.load().version);
         }
@@ -1160,12 +1162,13 @@ impl Runtime {
         })
     }
 
-    pub(super) fn branch_partition_changes(
+    /// The service of one partition unit installed on this node.
+    fn installed_branch_partition(
         &self,
         domain: &DomainName,
         parametrizer: &ParametrizerName,
         unit: Unit,
-    ) -> Option<watch::Receiver<u64>> {
+    ) -> Option<Arc<ParametrizerPartitionService>> {
         let key = DomainNodeUnitRef::new(
             DomainNodeRef::node_in(
                 domain.clone(),
@@ -1176,11 +1179,21 @@ impl Runtime {
         );
         nervix_primitives::expect_lint!(
             nervix::sync_acquisition,
-            "a follower subscribes to one installed partition's revision before waiting; the map \
-             guard is released immediately",
+            "one short lookup finds one installed partition's service and releases the map guard \
+             before the service is read or waited on",
             self.inner.parametrizer_partitions.get(&key),
         )
-        .map(|service| service.changes())
+        .map(|service| service.value().clone())
+    }
+
+    pub(super) fn branch_partition_changes(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+    ) -> Option<watch::Receiver<u64>> {
+        self.installed_branch_partition(domain, parametrizer, unit)
+            .map(|service| service.changes())
     }
 
     /// While a key moves to another partition, its former unit retains the old table entry until
@@ -1347,24 +1360,9 @@ impl Runtime {
         parametrizer: &ParametrizerName,
         unit: Unit,
     ) -> error_stack::Result<StdArc<BranchTableView>, BranchOwnershipError> {
-        let key = DomainNodeUnitRef::new(
-            DomainNodeRef::node_in(
-                domain.clone(),
-                ModelKind::Parametrizer,
-                ModelName::from(parametrizer),
-            ),
-            unit,
-        );
-        let service = {
-            let Some(service) = nervix_primitives::expect_lint!(
-                nervix::sync_acquisition,
-                "one short lookup finds the partition's published view and releases the map guard",
-                self.inner.parametrizer_partitions.get(&key),
-            ) else {
-                return Err(Report::new(BranchOwnershipError::Unavailable));
-            };
-            service.value().clone()
-        };
+        let service = self
+            .installed_branch_partition(domain, parametrizer, unit)
+            .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
         let view = service.view.load_full();
         if view.owner.as_ref() != Some(&service.scheduled_owner) {
             return Err(Report::new(BranchOwnershipError::Unavailable));
@@ -2371,6 +2369,7 @@ impl Runtime {
             owner,
             RelayPartitioning::Whole,
             1,
+            None,
         );
         self.inner
             .parametrizer_partitions
@@ -2654,8 +2653,7 @@ mod tests {
         assert_eq!(follower.branches.len(), 1);
         assert_eq!(
             follower
-                .branches
-                .iter()
+                .decided()
                 .next()
                 .and_then(|(key, _)| key.inherited_origin()),
             new.inherited_origin(),
