@@ -90,20 +90,6 @@ domain_time_place() {
         || domain_time_fail product "the paced graph did not move onto ${node}"
 }
 
-# The parametrizer's ownership unit is internal. Draining the voter moves any scheduled work
-# left after RELOCATE, including that unit. Clearing the cordon restores placement eligibility.
-domain_time_drain_voter() {
-    local target="$1"
-    local round_dir="$2"
-    local cli_host="${node_hosts[0]}"
-    if ! cli_command "DRAIN NODE ${target};" "${round_dir}/drain.stderr" >"${round_dir}/drain.txt"; then
-        domain_time_fail product "${target} could not drain before the clock fault"
-        return 1
-    fi
-    cli_command "UNCORDON NODE ${target};" "${round_dir}/uncordon.stderr" >"${round_dir}/uncordon.txt" \
-        || domain_time_fail product "${target} could not be uncordoned after the drain"
-}
-
 domain_time_observer_name() {
     printf '%s-clock-%s\n' "${project_name}" "$1"
 }
@@ -265,8 +251,8 @@ domain_time_recover() {
     node_fault_stop_ms=""
 }
 
-# Faults one voter: the paced graph first moves onto another node, or onto the voter itself for a
-# graceful stop, whose shutdown must then never emit a partial window.
+# Faults one voter. For an abrupt fault, a drain also moves the parametrizer's branch ownership,
+# which RELOCATE cannot select. A graceful stop starts with the paced graph on the voter itself.
 domain_time_voter_round() {
     local ordinal="$1"
     local target_host="$2"
@@ -276,9 +262,15 @@ domain_time_voter_round() {
     mkdir -p "${round_dir}/before"
     phase "domain time ${ordinal}/${node_count}: ${kind} of ${target_host}"
     failure_category=product
-    local target_node="node-${target_host##*-}"
-    local graph_node="${target_node}"
+    local fault_node="node-${target_host##*-}"
+    local graph_node="${fault_node}"
+    domain_time_relocation_started_ns="$(date +%s%N)"
     if [[ "${kind}" != stop ]]; then
+        local cli_host="${node_hosts[0]}"
+        cli_command "DRAIN NODE ${fault_node};" >"${round_dir}/drain.txt" 2>&1 \
+            || domain_time_fail product "the paced graph's branch ownership could not be drained from ${fault_node}"
+        cli_command "UNCORDON NODE ${fault_node};" >"${round_dir}/uncordon.txt" 2>&1 \
+            || domain_time_fail product "the drained voter ${fault_node} could not be uncordoned before the fault"
         local host
         for host in "${node_hosts[@]}"; do
             if [[ "${host}" != "${target_host}" ]]; then
@@ -287,11 +279,7 @@ domain_time_voter_round() {
             fi
         done
     fi
-    domain_time_relocation_started_ns="$(date +%s%N)"
     domain_time_place "${graph_node}" "${round_dir}"
-    if [[ "${kind}" != stop ]]; then
-        domain_time_drain_voter "${target_node}" "${round_dir}" || return 1
-    fi
     domain_time_relocation_completed_ns="$(date +%s%N)"
     wait_for 'settled, connected cluster before the fault' "${domain_time_settle_bound}" \
         cluster_settled_and_connected "${round_dir}/before"
