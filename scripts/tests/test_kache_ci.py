@@ -65,16 +65,8 @@ BUILD_PHASE_JOBS = {
 }
 BUILD_PUBLISH_COMMAND = 'python3 scripts/kache_remote.py publish --job-status "${JOB_STATUS}" "${RUNNER_TEMP}/kache-build-report"'
 BUILD_REPORT_COMMAND = 'python3 scripts/publish_kache_report.py --phase build "${RUNNER_TEMP}/kache-build-report"'
-# A kache-backed job reads the bucket in its runner's region: Boat's machines run in Europe, and
-# GitHub's hosted runners and Blacksmith's runners in the US.
-EU_REMOTE = {
-    "KACHE_S3_BUCKET": "${{ secrets.KACHE_EU_BUCKET }}",
-    "KACHE_S3_REGION": "${{ vars.KACHE_BUCKET_REGION }}",
-    "KACHE_S3_ENDPOINT": "${{ secrets.KACHE_EU_BUCKET_ENDPOINT }}",
-    "KACHE_S3_ACCESS_KEY": "${{ secrets.KACHE_EU_BUCKET_ACCESS_KEY_ID }}",
-    "KACHE_S3_SECRET_KEY": "${{ secrets.KACHE_EU_BUCKET_SECRET_ACCESS_KEY }}",
-}
-US_REMOTE = {
+# GitHub-hosted and Blacksmith runners use the same cache bucket.
+CI_REMOTE = {
     "KACHE_S3_BUCKET": "${{ vars.KACHE_BUCKET }}",
     "KACHE_S3_REGION": "${{ vars.KACHE_BUCKET_REGION }}",
     "KACHE_S3_ENDPOINT": "${{ vars.KACHE_BUCKET_ENDPOINT }}",
@@ -151,17 +143,15 @@ def workflow_env(workflow: str) -> str:
     return workflow.split("\njobs:\n", maxsplit=1)[0]
 
 
-def regional_remote(job: str) -> dict[str, str]:
-    """The settings of the cache bucket in the region of the job's runner."""
+def runner_remote(job: str) -> dict[str, str]:
+    """The cache settings for a supported CI runner."""
     runner = re.search(r"^    runs-on: (\S+)$", job, re.MULTILINE)
     if runner is None:
         raise AssertionError("a kache-backed job names its runner")
     label = runner.group(1)
-    if label.startswith("boat-"):
-        return EU_REMOTE
     if label.startswith(("ubuntu-", "blacksmith-")):
-        return US_REMOTE
-    raise AssertionError(f"no cache bucket serves the region of runner {label}")
+        return CI_REMOTE
+    raise AssertionError(f"no cache bucket serves runner {label}")
 
 
 class KacheWorkflowTests(unittest.TestCase):
@@ -205,7 +195,7 @@ class KacheWorkflowTests(unittest.TestCase):
                     manifest_key = environment.pop("KACHE_MANIFEST_KEY")
                     self.assertTrue(manifest_key.endswith("-${{ runner.os }}-${{ runner.arch }}"), manifest_key)
                     manifest_keys.append(manifest_key.replace("${{ github.job }}", name))
-                    self.assertEqual(environment, regional_remote(jobs[name]))
+                    self.assertEqual(environment, runner_remote(jobs[name]))
                     for earlier in steps[:setup]:
                         self.assertNotIn("KACHE_", earlier.text, earlier.name)
 
@@ -248,14 +238,14 @@ class KacheWorkflowTests(unittest.TestCase):
                     self.assertIn("            ${{ runner.temp }}/kache-build-report\n", steps[publish_index + 2].text)
         self.assertEqual(len(manifest_keys), len(set(manifest_keys)), manifest_keys)
 
-    def test_a_job_takes_the_bucket_of_its_runners_region(self) -> None:
-        self.assertEqual(regional_remote("  tests:\n    runs-on: boat-xlarge\n"), EU_REMOTE)
-        self.assertEqual(regional_remote("  book:\n    runs-on: ubuntu-24.04\n"), US_REMOTE)
-        self.assertEqual(regional_remote("  tests:\n    runs-on: blacksmith-16vcpu-ubuntu-2404\n"), US_REMOTE)
-        with self.assertRaisesRegex(AssertionError, "no cache bucket serves the region of runner self-hosted"):
-            regional_remote("  tests:\n    runs-on: self-hosted\n")
+    def test_supported_runners_use_the_ci_bucket(self) -> None:
+        self.assertEqual(runner_remote("  book:\n    runs-on: ubuntu-24.04\n"), CI_REMOTE)
+        self.assertEqual(runner_remote("  tests:\n    runs-on: blacksmith-8vcpu-ubuntu-2404\n"), CI_REMOTE)
+        self.assertEqual(runner_remote("  tests:\n    runs-on: blacksmith-16vcpu-ubuntu-2404\n"), CI_REMOTE)
+        with self.assertRaisesRegex(AssertionError, "no cache bucket serves runner self-hosted"):
+            runner_remote("  tests:\n    runs-on: self-hosted\n")
         with self.assertRaisesRegex(AssertionError, "names its runner"):
-            regional_remote("  tests:\n    runs-on: ${{ matrix.runner }}\n")
+            runner_remote("  tests:\n    runs-on: ${{ matrix.runner }}\n")
 
     def test_the_publication_step_records_a_failed_job_and_tolerates_a_missing_checkout(self) -> None:
         scenarios = job_steps(workflow_jobs(Path(".github/workflows/check.yaml").read_text())["scenarios-build"])
@@ -434,10 +424,10 @@ class KacheWorkflowTests(unittest.TestCase):
         self.assertIn("uses: docker/setup-buildx-action@v3", workflow)
         jobs = workflow_jobs(workflow)
         for build in ("build-arch", "build-diagnostic"):
-            for name, value in regional_remote(jobs[build]).items():
+            for name, value in runner_remote(jobs[build]).items():
                 with self.subTest(job=build, setting=name):
                     self.assertIn(f"{name}: {value}", jobs[build])
-        for name in EU_REMOTE:
+        for name in CI_REMOTE:
             # A local image build may give no remote: the settings pass through empty.
             self.assertIn(f'--build-arg "{name}=${{{name}:-}}"', justfile)
             self.assertNotIn(f"{name} is required", justfile)
