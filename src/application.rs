@@ -158,6 +158,7 @@ mod command_execution;
 mod command_result;
 mod completion;
 mod configured_choices;
+mod continuation_secret;
 mod describe_output;
 mod domain_clock;
 mod domain_lifecycle;
@@ -1119,6 +1120,9 @@ impl Application {
                 backup_stage_additions: watch::channel(0).0,
                 restored_state_uploads: DashMap::with_hasher(RandomState::new()),
                 restore_archives: Default::default(),
+                continuations: crate::state_inspection_cursor::ContinuationSeal::new(
+                    consensus.proposer().local_node_id().clone(),
+                ),
             }),
         };
         service

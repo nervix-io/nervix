@@ -1492,6 +1492,22 @@ fn command_execution_records(arbitrary: &mut Arbitrary<'_>) -> CommandExecutionR
 
 /// A complete current state-machine revision. Every family holds up to three records, each keyed
 /// by the identity its value carries, so the revision is one a cluster could have applied.
+/// Secret bytes of every value, so a stored or logged secret round trips whatever it holds.
+fn continuation_secret_bytes(arbitrary: &mut Arbitrary<'_>) -> crate::ContinuationSecretBytes {
+    crate::ContinuationSecretBytes::from_bytes(std::array::from_fn(|_| arbitrary.entropy().byte()))
+}
+
+/// A continuation secret under any generation, its first included.
+fn continuation_secret_record(
+    arbitrary: &mut Arbitrary<'_>,
+) -> crate::continuation_secret::ContinuationSecretRecord {
+    let generation = arbitrary.positive_u64();
+    crate::continuation_secret::ContinuationSecretRecord::new(
+        generation,
+        continuation_secret_bytes(arbitrary),
+    )
+}
+
 pub(super) fn state_machine(arbitrary: &mut Arbitrary<'_>) -> StateMachineData {
     let last_applied_log_id = if arbitrary.entropy().flag() {
         Some(log_id(arbitrary))
@@ -1504,6 +1520,7 @@ pub(super) fn state_machine(arbitrary: &mut Arbitrary<'_>) -> StateMachineData {
     let mut state = StateMachineData {
         cluster_identity: optional(arbitrary, crate::cluster_identity::tests::identity)
             .map(Arc::new),
+        continuation_secret: optional(arbitrary, continuation_secret_record).map(Arc::new),
         parameters: Some(arbitrary.cluster_parameter_record()),
         last_applied_log_id,
         last_membership,
@@ -1943,6 +1960,8 @@ fn complete_application_command(arbitrary: &mut Arbitrary<'_>) -> ConsensusComma
 enum CommandVariant {
     AnnounceNodeRecord,
     InstallClusterIdentity,
+    InstallContinuationSecret,
+    RotateContinuationSecret,
     BeginClusterKeyRotation,
     PrepareClusterKeyRotationRequest,
     CompleteClusterKeyRotation,
@@ -2013,6 +2032,8 @@ impl CommandVariant {
         match command {
             ConsensusCommand::AnnounceNodeRecord { .. } => Self::AnnounceNodeRecord,
             ConsensusCommand::InstallClusterIdentity { .. } => Self::InstallClusterIdentity,
+            ConsensusCommand::InstallContinuationSecret { .. } => Self::InstallContinuationSecret,
+            ConsensusCommand::RotateContinuationSecret { .. } => Self::RotateContinuationSecret,
             ConsensusCommand::BeginClusterKeyRotation { .. } => Self::BeginClusterKeyRotation,
             ConsensusCommand::PrepareClusterKeyRotationRequest { .. } => {
                 Self::PrepareClusterKeyRotationRequest
@@ -2119,6 +2140,12 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
         },
         CommandVariant::InstallClusterIdentity => ConsensusCommand::InstallClusterIdentity {
             identity: Box::new(crate::cluster_identity::tests::identity(arbitrary)),
+        },
+        CommandVariant::InstallContinuationSecret => ConsensusCommand::InstallContinuationSecret {
+            secret: continuation_secret_bytes(arbitrary),
+        },
+        CommandVariant::RotateContinuationSecret => ConsensusCommand::RotateContinuationSecret {
+            secret: continuation_secret_bytes(arbitrary),
         },
         CommandVariant::BeginClusterKeyRotation => ConsensusCommand::BeginClusterKeyRotation {
             identity: Box::new(crate::cluster_identity::tests::identity(arbitrary).public()),

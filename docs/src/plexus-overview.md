@@ -1096,6 +1096,7 @@ SHOW CLUSTER STATUS;
 SHOW NODES [WHERE <expression>] [FORMAT TEXT | JSON];
 DESCRIBE CLUSTER;
 DESCRIBE LICENSE;
+ROTATE CONTINUATION SECRET;
 DROP NODE <node_id>;
 CORDON NODE <node_id>;
 UNCORDON NODE <node_id>;
@@ -1109,7 +1110,12 @@ RELOCATE <selection> ONTO NODE <node_id>
 `FOR BRANCH KEY { <field> = <literal>, ... }`, an optional `LIMIT <n> [AFTER '<continuation>']` and
 an optional `FORMAT TEXT | JSON`. Every state read returns one typed envelope; see
 [Inspect Materialized State](relay.md#inspect-materialized-state) for the clauses and
-[State Inspection](state-inspection.md) for how a read is answered.
+[State Inspection](state-inspection.md) for how a read is answered. The continuation a read returns
+is sealed with a secret only the cluster keeps, so a client passes it back without reading or
+changing it. `ROTATE CONTINUATION SECRET;` replaces that secret on every node without a selected
+domain, outside domain transactions; continuations issued before it are refused as
+`stale_continuation`, and new reads page normally (see
+[Continuations](state-inspection.md#continuations)).
 
 A relocation `<selection>` is a kind-qualified list, `<kind> <name>[, ...]`, or a directed corridor,
 `FROM <kind> <name>[, ...] TO <kind> <name>[, ...]`.

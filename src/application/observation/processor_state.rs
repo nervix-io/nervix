@@ -58,7 +58,7 @@ use crate::{
             stream_processor_page,
         },
     },
-    state_inspection_cursor::StateInspectionCursor,
+    state_inspection_cursor::{ContinuationScope, InspectedState, StateInspectionCursor},
 };
 
 mod inferencer;
@@ -419,6 +419,11 @@ struct ProcessorInspectionPlan {
     rows: usize,
     sections: usize,
     cursor: Option<StateInspectionCursor>,
+    /// The continuation secret this node applied when the read was planned, which seals the
+    /// continuation the read issues.
+    secret: Option<nervix_consensus::ContinuationSecret>,
+    /// The read a continuation of this plan belongs to.
+    continuation_scope: ContinuationScope,
     limits: SessionLimits,
     /// The read's deadline: when it began plus the serving node's `state-inspection-read-timeout`. Each
     /// page's exchange and the owner's page end at it, never at a limit of their own.
@@ -557,23 +562,18 @@ fn digest_unit_identity(
     fingerprint.update(&identity);
 }
 
-/// Whether a continuation was issued for this exact read: the same domain, processor, schema,
-/// control revision and selector, at a unit the processor still has.
+/// Whether a continuation that opened for this read was issued under the state it reads now: the
+/// same schema and control revision, at a unit the processor still has. The seal already bound it
+/// to the domain, the processor and the selector.
 fn cursor_reads_this_state(
     cursor: &StateInspectionCursor,
-    domain: &DomainName,
-    processor: &NodeRef,
     scheduled: &NodeSchedule,
     revision: u64,
-    selection: StateInspectionBranchSelection,
 ) -> bool {
     let (StateInspectionPosition::AfterUnit(unit) | StateInspectionPosition::Rows { unit, .. }) =
         &cursor.position;
-    cursor.domain == *domain
-        && cursor.entity == *processor
-        && cursor.schema == scheduled.node.schema_fingerprint
+    cursor.schema == scheduled.node.schema_fingerprint
         && cursor.control_revision == revision
-        && cursor.selection == selection
         && scheduled.placement.unit(*unit).is_some()
 }
 
@@ -766,23 +766,24 @@ impl SessionServiceImpl {
             Some(page) => page.after.as_deref(),
             None => None,
         };
+        let secret = self.inner.consensus.continuation_secret();
+        let scope = ContinuationScope::new(
+            InspectedState::Processor,
+            domain.clone(),
+            processor.clone(),
+            selection,
+        );
         let cursor = match token {
-            Some(token) => Some(
-                StateInspectionCursor::decode(token, limits.string_bytes()).map_err(|error| {
-                    inspection_refusal(error, StateInspectionRejection::StaleContinuation)
-                })?,
-            ),
+            Some(token) => Some(self.open_continuation::<StateInspectionCursor>(
+                secret.as_ref(),
+                &scope,
+                token,
+                limits.string_bytes(),
+            )?),
             None => None,
         };
         if let Some(cursor) = &cursor
-            && !cursor_reads_this_state(
-                cursor,
-                domain,
-                &processor,
-                &layout.scheduled,
-                state.revision,
-                selection,
-            )
+            && !cursor_reads_this_state(cursor, &layout.scheduled, state.revision)
         {
             return Err(StateInspectionRejection::StaleContinuation);
         }
@@ -801,6 +802,8 @@ impl SessionServiceImpl {
             rows,
             sections,
             cursor,
+            secret,
+            continuation_scope: scope,
             limits,
             deadline,
         })
@@ -968,20 +971,20 @@ impl SessionServiceImpl {
             return Err(StateInspectionRejection::StaleContinuation);
         }
         let continuation = if more {
+            let cursor = StateInspectionCursor {
+                schema: plan.layout.scheduled.node.schema_fingerprint,
+                control_revision: plan.control_revision,
+                generations,
+                position: position.ok_or(StateInspectionRejection::ReplyTooLarge)?,
+            };
             Some(
-                StateInspectionCursor {
-                    domain: plan.domain,
-                    entity: plan.processor,
-                    schema: plan.layout.scheduled.node.schema_fingerprint,
-                    control_revision: plan.control_revision,
-                    generations,
-                    selection: plan.selection,
-                    position: position.ok_or(StateInspectionRejection::ReplyTooLarge)?,
-                }
-                .encode(plan.limits.string_bytes())
-                .map_err(|error| {
-                    inspection_refusal(error, StateInspectionRejection::ReplyTooLarge)
-                })?,
+                self.seal_continuation(
+                    plan.secret.as_ref(),
+                    &plan.continuation_scope,
+                    &cursor,
+                    plan.limits.string_bytes(),
+                )
+                .await?,
             )
         } else {
             None

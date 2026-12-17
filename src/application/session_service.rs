@@ -290,6 +290,8 @@ pub(in crate::application) struct SessionServiceInner {
     /// The verified archives this node's restores read, until each restore finishes or its retry
     /// validity ends.
     pub(in crate::application) restore_archives: ServerRestoreArchives,
+    /// Seals the state inspection continuations this node issues.
+    pub(in crate::application) continuations: crate::state_inspection_cursor::ContinuationSeal,
 }
 
 pub(in crate::application) fn error_response(

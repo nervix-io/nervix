@@ -117,7 +117,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "62d3e9979e15aefd", "_", $role)
+        concat!("raft_", "f3e85c78c1888300", "_", $role)
     };
 }
 
@@ -127,6 +127,7 @@ const KEYSPACE_STATE_MACHINE: &str = consensus_keyspace_name!("state");
 const KEYSPACE_SNAPSHOT: &str = consensus_keyspace_name!("snapshots");
 const KEY_CLUSTER_IDENTITY: &[u8] = b"K";
 const KEY_LICENSING: &[u8] = b"L";
+const KEY_CONTINUATION_SECRET: &[u8] = b"S";
 
 /// The budget one storage operation is charged against. Storage writes votes and metadata as
 /// management work, log entries and normalized state as commands, and snapshot sections as bulk
@@ -293,7 +294,7 @@ fn keyspace_options() -> KeyspaceCreateOptions {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[repr(u8)]
 enum StateEncoding {
-    ClusterState = 92,
+    ClusterState = 93,
 }
 
 #[derive(Debug)]
@@ -445,8 +446,11 @@ impl StateMachineData {
             }
             _ => None,
         };
+        let continuation_secret: Option<crate::continuation_secret::ContinuationSecretRecord> =
+            read_key(sm, KEY_CONTINUATION_SECRET)?;
         let state = Self {
             cluster_identity: identity.map(Arc::new),
+            continuation_secret: continuation_secret.map(Arc::new),
             licensing: licensing.map(Arc::new),
             licensing_environment,
             licensing_verification,
@@ -560,6 +564,7 @@ impl StateMachineData {
     fn stored_records(&self) -> Option<usize> {
         let families = [
             usize::from(self.cluster_identity.is_some()),
+            usize::from(self.continuation_secret.is_some()),
             usize::from(self.licensing.is_some()),
             self.schedule.stored_records()?,
             self.domains.len(),
@@ -651,6 +656,12 @@ impl StateMachineData {
             (Some(current), Some(previous)) if Arc::ptr_eq(current, previous) => {}
             (Some(current), _) => batch.insert(sm, KEY_LICENSING, current.as_ref())?,
             (None, Some(_)) => batch.remove(sm, KEY_LICENSING)?,
+            (None, None) => {}
+        }
+        match (&self.continuation_secret, &preceding.continuation_secret) {
+            (Some(current), Some(previous)) if Arc::ptr_eq(current, previous) => {}
+            (Some(current), _) => batch.insert(sm, KEY_CONTINUATION_SECRET, current.as_ref())?,
+            (None, Some(_)) => batch.remove(sm, KEY_CONTINUATION_SECRET)?,
             (None, None) => {}
         }
         self.schedule
@@ -976,6 +987,13 @@ impl GenerationSeal {
 impl StoreInner {
     pub(super) fn state(&self) -> StateMachineData {
         self.state_machine.read().clone()
+    }
+
+    /// The continuation secret the published state holds.
+    pub(super) fn continuation_secret(
+        &self,
+    ) -> Option<Arc<crate::continuation_secret::ContinuationSecretRecord>> {
+        self.state_machine.read().continuation_secret.clone()
     }
 
     /// The newest entry the published state was applied through.

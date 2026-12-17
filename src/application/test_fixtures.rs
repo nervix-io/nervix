@@ -469,6 +469,9 @@ fn test_session_service(
             backup_stage_additions: nervix_primitives::sync::watch::channel(0).0,
             restored_state_uploads: Default::default(),
             restore_archives: Default::default(),
+            continuations: crate::state_inspection_cursor::ContinuationSeal::new(
+                consensus.proposer().local_node_id().clone(),
+            ),
         }),
     }
 }

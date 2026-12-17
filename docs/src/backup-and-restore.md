@@ -399,9 +399,12 @@ sent alone: not in a batch with other statements and not while a transaction is 
 
 A restore retains the target cluster's permanent identity and signing key. The source `cluster_uid`
 in the manifest is display metadata: text inspection prints `cluster uid`, and JSON inspection
-prints `cluster_uid`. Archives carry no cluster private key, identity record or licensing state.
-Restoring into a fresh cluster is a clone with that cluster's own UUID and key. Recovering a
-licensed installation requires an administrative transfer to the rebuilt cluster.
+prints `cluster_uid`. Archives carry no cluster private key, identity record, licensing state or
+continuation secret, so a restored cluster seals [state inspection
+continuations](state-inspection.md#sealing) with its own secret and a continuation issued by the
+source cluster never opens on it. Restoring into a fresh cluster is a clone with that cluster's own
+UUID and key. Recovering a licensed installation requires an administrative transfer to the rebuilt
+cluster.
 
 - **Users.** Each archived user, with its exact labels and complete credential. `ON EXISTING USER SKIP`
   keeps both on the destination. `ON EXISTING USER REPLACE` imports both from the archive.

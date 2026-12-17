@@ -692,8 +692,8 @@ waiter one extra read. Callers subscribe before reading, and a burst coalesces i
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_62d3e9979e15aefd_logs`, `raft_62d3e9979e15aefd_meta`, `raft_62d3e9979e15aefd_state` and
-`raft_62d3e9979e15aefd_snapshots`, named by the stored-shape marker `62d3e9979e15aefd` ([Keyspace
+`raft_f3e85c78c1888300_logs`, `raft_f3e85c78c1888300_meta`, `raft_f3e85c78c1888300_state` and
+`raft_f3e85c78c1888300_snapshots`, named by the stored-shape marker `f3e85c78c1888300` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -1102,6 +1102,27 @@ Backup archives carry the source UUID as display metadata. They carry no private
 state, and restore retains the target cluster's identity. Rebuilding from an archive is a clone;
 recovering a licensed installation requires an administrative transfer to the rebuilt cluster.
 [Backup And Restore](backup-and-restore.md#what-a-restore-recreates) owns that archive contract.
+
+## The Continuation Secret
+
+The applied state owns at most one continuation secret: 256 random bits under a nonzero generation,
+from which every node derives the keys that seal its [state inspection
+continuations](state-inspection.md#sealing). The secret lives at state key `S`, only in the
+consensus store, its snapshots and memory. Its bytes clear when the record is dropped, and its
+diagnostics show the generation only. No `DESCRIBE`, log line, metric, settings report or backup
+archive carries it, so a restored cluster keeps sealing with its own.
+
+`InstallContinuationSecret` installs the first secret, under generation 1. The leader's maintenance
+proposes it whenever the committed state holds none, as a newly formed cluster's does, and the first
+committed secret wins: a later proposal changes nothing and its unused bytes are dropped.
+`RotateContinuationSecret` replaces the secret under the next generation, which `ROTATE
+CONTINUATION SECRET` proposes. Both commands draw their bytes from the cryptography boundary before
+proposing, so applying them reads no randomness and every node applies the same secret. Their log
+entries and the applied record carry the bytes; their labels and the record's diagnostics never do.
+
+Recovery reads the singleton with the rest of the applied state, and snapshot installation carries
+it like every other keyed record, so a restart, a leader transfer or a joining node keeps the secret
+its cluster committed.
 
 ## Licensing Record
 

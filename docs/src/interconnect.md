@@ -679,8 +679,10 @@ exchange's questions with their progress and answers, among them the drop report
 and its answers with the kinds of discarded work, the recorded
 runtime publication of each transaction drop step, and the drop report and the stop report a
 command's replicated result carries, the stop report with one count of an entity for each kind a
-node's teardown cut, and the replicated command that calls off or forces through a waiting
-operation with the outcome its own record keeps.
+node's teardown cut, the replicated command that calls off or forces through a waiting
+operation with the outcome its own record keeps, and the replicated commands that install and
+rotate the cluster's continuation secret, together with the `ROTATE CONTINUATION SECRET` statement
+the replicated command records keep.
 
 Emitter statements exchanged through the control plane use explicit `KEY` expressions and
 `PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. The current
