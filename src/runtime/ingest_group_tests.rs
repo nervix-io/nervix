@@ -1598,7 +1598,7 @@ async fn parametrized_root_without_children_acks_success() {
             &root_relay,
             Unit::SINGLE,
             root_services.clone(),
-            RelayRetention::default(),
+            None,
         )
         .expect("a whole relay schedules its single unit");
     let root_key = branch_key([(named("tenant"), RuntimeValue::String("acme".to_string()))]);
@@ -1700,17 +1700,11 @@ async fn branch_entrypoint_dispatches_an_ingestor_prepared_batch_immediately() {
         0,
         Vec::new(),
         None,
-        RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+        RelayPartitioning::Whole,
         nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ));
     let owner_task = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &root_relay,
-            Unit::SINGLE,
-            services.clone(),
-            RelayRetention::default(),
-        )
+        .spawn_relay_owner_task(&domain, &root_relay, Unit::SINGLE, services.clone(), None)
         .expect("a whole relay schedules its single unit");
     let schema = test_schema(&[("user_id", ParseAsType::U32)]);
     let parametrized_runtime = BranchExecutionRuntime::new(
@@ -1802,17 +1796,11 @@ impl UnreadRelay {
             0,
             Vec::new(),
             None,
-            RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+            RelayPartitioning::Whole,
             nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
         ));
         let owner_task = runtime
-            .spawn_relay_owner_task(
-                &domain,
-                &root_relay,
-                Unit::SINGLE,
-                services.clone(),
-                RelayRetention::default(),
-            )
+            .spawn_relay_owner_task(&domain, &root_relay, Unit::SINGLE, services.clone(), None)
             .expect("a whole relay schedules its single unit");
         let template = BranchTemplate {
             revision: ProcessorPlanRevision::new(),
@@ -2178,17 +2166,11 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
             0,
             Vec::new(),
             None,
-            RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+            RelayPartitioning::Whole,
             nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
         ));
         let owner_task = runtime
-            .spawn_relay_owner_task(
-                &domain,
-                &root_relay,
-                Unit::SINGLE,
-                services.clone(),
-                RelayRetention::default(),
-            )
+            .spawn_relay_owner_task(&domain, &root_relay, Unit::SINGLE, services.clone(), None)
             .expect("a whole relay schedules its single unit");
         let schema = test_schema(&[
             ("tenant", ParseAsType::String),

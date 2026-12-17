@@ -44,6 +44,7 @@ pub use branch_ownership::{
 };
 pub mod backup;
 mod capability_publication;
+mod client_endpoints;
 pub mod domain_stop;
 pub mod entity_drop;
 mod relay_message_span;
@@ -80,6 +81,10 @@ mod wasm_state;
 mod wire;
 
 pub use authentication::TransportClock;
+pub use client_endpoints::{
+    ClientEndpoint, ClientEndpointEntity, ClientEndpointsAwaitedRequest,
+    ClientEndpointsAwaitedResponse,
+};
 pub use connection::{
     ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
     DuplexSender, EncodedMessage, IncomingByteStream, MemberLink, RelayAdmission,

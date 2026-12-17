@@ -155,6 +155,7 @@ pub enum Identifier {
     Refresh,
     Release,
     Rotate,
+    Continuation,
     Ephemeral,
     License,
     Status,

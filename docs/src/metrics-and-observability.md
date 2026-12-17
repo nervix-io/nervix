@@ -564,6 +564,14 @@ Control-plane configuration:
   (leadership, registry synchronization, resumption, recovery and expiry), `archive_retention` and
   `restore_staging`. A loop runs a pass only when an event changed what it would do or something it
   keeps became due, so on an idle node none of the three counts rises.
+- `nervix_control_plane_node_loss_proposals_total{ruling="...",outcome="..."}` counts the changes
+  to the recorded node loss verdicts that the scraped node's loss judge proposed while it led, since
+  it started. `ruling` is `record` (a member's recorded run is lost) or `withdraw` (that verdict),
+  and `outcome` is `applied`, or `refused` when consensus took nothing of the proposal. After a
+  refusal for a lease the leader could not confirm or a full retained log, the judge proposes
+  nothing more until that clears or leadership or membership changes, so a leader cut off from the
+  majority counts one `refused` proposal however long the cut lasts.
+  [Judging A Run Lost](./interconnect.md#judging-a-run-lost) describes the judge.
 
 Consensus retention:
 
@@ -1158,8 +1166,9 @@ snapshotted and replicated without retaining the observations themselves.
 
 Nervix maintains internal metric state for `DESCRIBE`, edge statistics, and runtime recovery.
 Stateful processor summaries may use their node-owned snapshot path. Relay metrics are different:
-the relay owner is their sole authority, and buffer, traffic, concrete-presence, and branch-local
-relay summaries are neither persisted nor replicated.
+the relay owner is their sole authority, and buffer, traffic and branch-local relay summaries are
+neither persisted nor replicated. Whether a branch exists is the parametrizer partition's table,
+which the partition persists and replicates itself.
 
 `DESCRIBE RELAY` and `DESCRIBE RELAY ... WHERE (...)` are routed to that authority. A planned move
 fences the moved subgraph, drains admitted work, and activates the committed revision before the

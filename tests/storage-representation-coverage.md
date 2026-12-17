@@ -72,7 +72,7 @@ bounded depth. The Model/archive, registry and consensus properties preserve tho
 values, including inferencer state bindings and their initial expressions, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action.
-The `NERVIX PUSH CCFG` registry signature and `raft_e98c2185b14ed022_`
+The `NERVIX PUSH CCFG` registry signature and `raft_8eb860757e037d03_`
 consensus namespace identify the current Model layout before decoding. The Model and canonical
 Plexus properties preserve `MAX REQUESTS` on HTTP and ClickHouse clients, and the statement
 properties preserve `ALTER CLIENT … SET MAX REQUESTS`. The archive also keeps the `parametrizer` kind text of the
@@ -105,7 +105,7 @@ clauses and properties. `ALTER WINDOW PROCESSOR`, `ALTER CORRELATOR`, `ALTER INF
 `ALTER WASM PROCESSOR` generators draw the changes of the node's own error arms and of a route's.
 The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_e98c2185b14ed022_` consensus namespace identifies the
+and the `raft_8eb860757e037d03_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -113,7 +113,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_e98c2185b14ed022_` namespace and `ClusterState` encoding 93
+`raft_8eb860757e037d03_` namespace and `ClusterState` encoding 95
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of
@@ -178,7 +178,7 @@ contain synthetic data and describe the current shapes.
 | A domain's Models and the record of each of its units in control-plane storage | `scheduled-units` | The complete Models, and each unit's complete record, including its generation, unit kind, full-width ordinal, primary, assigned nodes and ownership state, survive archive encoding unchanged |
 | What one change writes of a domain's schedule | `domain-writes` | The writes between two states turn the first into exactly the second, name no unit both place alike, survive archive encoding unchanged, and hold a whole state when they create it |
 | Execution revision built from a scheduled domain | `execution-revision-units` | Every declared partition retains its placement, and the handoff fingerprint of a unit changes with that unit alone; moving one unit names that exact unit in the reassignment and preserves every sibling |
-| Consensus state records: each domain's Models and the record of each of its units, domains with their clock mappings and authorities, users, resource versions, node statuses, node records and uploads, cordons, admission fences, verdicts that a recorded run is lost, mutation leases, restore installations, transactions, commit plans, impact reports, command executions and the metadata with its retry fence and required cluster parameters | `consensus-state-records` | The recovered `StateMachineData` equals the stored one, records, derived indexes and metadata alike, for a revision written into an empty keyspace and for a second revision written as the changes from it, with records replaced and removed |
+| Consensus state records: each domain's Models and the record of each of its units, the continuation secret, domains with their clock mappings and authorities, users, resource versions, node statuses, node records and uploads, cordons, admission fences, verdicts that a recorded run is lost, mutation leases, restore installations, transactions, commit plans, impact reports, command executions and the metadata with its retry fence and required cluster parameters | `consensus-state-records` | The recovered `StateMachineData` equals the stored one, records, derived indexes and metadata alike, for a revision written into an empty keyspace and for a second revision written as the changes from it, with records replaced and removed |
 | Damaged consensus state | `consensus-state-corruption` | Recovery fails with `StorageFailure::InvalidState`, or recovers a state in which every record that names its key is stored under it, every verdict names the run its node's record names, each resource version has at most one upload, and every transaction counts its pending and completed operations and numbers a failing one within those it accepted, and which stores and recovers again unchanged |
 | Raft votes, log positions, log entries of every command, conditional orphaned-pause recovery replies and typed refusal causes, current state metadata, snapshot manifests, log keys, section keys and sections | `consensus-raft-records` | Complete equality through the storage codec and its conversions; a log key names its entry's index and a section key its section |
 | Malformed Raft records | `consensus-raft-records-malformed` | Arbitrary bytes fail with the typed storage failure, or decode to a value that stores back to the same record |

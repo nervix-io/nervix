@@ -100,6 +100,7 @@ tests = [
   "transport::node_loss::a_new_leader_withdraws_a_verdict_its_probes_refute_and_keeps_one_they_bear_out",
   "transport::node_loss::a_restarted_cluster_loses_only_a_node_that_stays_silent_for_the_interval",
   "transport::entity_drop::a_held_drop_report_question_is_answered_over_the_repaired_link_once_its_node_applied_the_drop",
+  "transport::client_endpoints::an_awaited_client_endpoint_is_answered_once_it_executes_across_a_broken_link",
   "transport::link_state::a_flapping_peer_is_dialled_no_sooner_than_the_least_spacing",
   "transport::link_state::a_member_leaving_ends_a_request_waiting_for_its_link",
   "transport::link_state::a_member_leaving_ends_an_acknowledgement_waiting_for_its_link",
@@ -125,6 +126,7 @@ tests = [
 [[invocation]]
 name = "whole-nodes"
 tests = [
+  "whole_nodes_commit_statements_while_the_leader_cannot_reach_a_relay_owner",
   "whole_nodes_complete_waiting_barriers_through_held_progress_exchanges",
   "whole_nodes_end_a_pending_backup_section_when_its_owner_leaves",
   "whole_nodes_end_drain_questions_through_membership_leadership_or_the_ceiling",
@@ -132,6 +134,7 @@ tests = [
   "whole_nodes_hold_domain_drain_questions_across_partitions_restarts_and_departures",
   "whole_nodes_hold_stop_questions_across_partitions_restarts_and_leader_changes",
   "whole_nodes_join_after_resource_upload_fetches_the_committed_version",
+  "whole_nodes_keep_a_branch_on_another_node_until_its_delayed_removal_arrives",
   "whole_nodes_reassign_a_clock_when_a_lease_recovers_or_a_new_leader_wins",
   "whole_nodes_replay_partition_restart_and_leader_loss_during_relocation",
   "whole_nodes_replicate_a_resource_after_source_loss_leader_change_and_rejoin",

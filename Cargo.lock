@@ -6865,10 +6865,6 @@ name = "nervix-branches"
 version = "0.1.0-dev"
 dependencies = [
  "ahash",
- "alloc_count",
- "bolero",
- "criterion 0.5.1",
- "imbl",
  "indexmap 2.14.2",
  "meticulous",
  "nervix-models",
@@ -15613,7 +15609,7 @@ dependencies = [
 [[package]]
 name = "zeromq"
 version = "0.4.1"
-source = "git+https://github.com/nervix-io/zmq.rs.git?rev=775ff3209f45e885a4fac8b814caa0172fd63f3a#775ff3209f45e885a4fac8b814caa0172fd63f3a"
+source = "git+https://github.com/nervix-io/zmq.rs.git?rev=311e6119b0d277d40960673044c3ea257bbc8871#311e6119b0d277d40960673044c3ea257bbc8871"
 dependencies = [
  "async-trait",
  "asynchronous-codec",

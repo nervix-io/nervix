@@ -650,7 +650,9 @@ The subscription-interest visibility request includes the advertisement version,
 wire fingerprint fences that request shape during connection setup. The fingerprint also covers
 the opening of a client consumer stream with the largest delivery chunk its serving node announces.
 It also covers the held memory observation: the `describe_held_memory` request and the report
-that answers it, a node's total and its line for each kind of holder.
+that answers it, a node's total and its line for each kind of holder, and the
+`client_endpoints_awaited` request with the client endpoints it names and the answer that names
+those executing ([Awaited Client Endpoints](#awaited-client-endpoints)).
 
 The fingerprint also fences typed PBKDF2-HMAC-SHA-512 credentials in consensus commands and the persisted uniform verification-work count in snapshot metadata. Cost validation occurs during decoding before any authentication work is admitted.
 
@@ -676,8 +678,10 @@ exchange's questions with their progress and answers, among them the drop report
 and its answers with the kinds of discarded work, the recorded
 runtime publication of each transaction drop step, and the drop report and the stop report a
 command's replicated result carries, the stop report with one count of an entity for each kind a
-node's teardown cut, and the replicated command that calls off or forces through a waiting
-operation with the outcome its own record keeps.
+node's teardown cut, the replicated command that calls off or forces through a waiting
+operation with the outcome its own record keeps, and the replicated commands that install and
+rotate the cluster's continuation secret, together with the `ROTATE CONTINUATION SECRET` statement
+the replicated command records keep.
 
 Emitter statements exchanged through the control plane use explicit `KEY` expressions and
 `PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. The current
@@ -1212,7 +1216,9 @@ the same committed policy, as [Application Health And
 Availability](#application-health-and-availability) describes. A connection that closes fails every
 stream it carried. Membership decides that a peer left: a typed request that requires a live target
 ends as `TargetLeft` when its target leaves the published live set, and a departed or replaced owner
-is replaced by failover, whose route change ends the deliveries and streams that named it. A
+is replaced by failover, whose route change ends the deliveries and streams that named it, including
+a delivery still asking that owner what became of its batch once this node's own probes cannot reach
+the owner ([Cancellation And Branch Changes](#cancellation-and-branch-changes)). A
 stopping node goes on judging its peers until its runtime has stopped, so whatever its runtime's
 stop still waits for ends as it would while the node serves
 ([Terminal Teardown](./shutdown.md#terminal-teardown)).
@@ -1969,9 +1975,17 @@ node's intake closes, a delivery that finds its owner gone, or already waits bec
 its rows at once, as work that reaches a peer after that peer saved is negatively acknowledged; see
 [Saving What The Node Holds](shutdown.md#saving-what-the-node-holds). A delivery that
 may have reached the former owner uses the same cancellation operation, asked again until the
-former owner answers, membership removes it, or the delivery's admission bound passes. The forced
-change follows membership's verdict on that owner, so the delivery need not wait for the fenced
-former owner to resume. An admitted result keeps the receiver's record-ACK
+former owner answers or membership removes it. Its admission bound does not end the asking, because
+whether a live receiver admitted the rows decides whether anything is lost. The forced change
+follows the cluster's loss verdict on that owner, which membership need not share: while the packets
+this node sends the former owner are lost and every other link works, gossip still lists the owner
+live, and no answer comes. The installer therefore withdraws the route of each unit whose owner it
+moves before it retires that route, and a delivery whose route was withdrawn also ends, as
+indeterminate, once this node's own health probes of the former owner's run fail, the evidence
+placement acts on for a run recorded lost. It gives its channel position and dispatch permits back,
+so the installer never waits for an owner the cluster replaced and this node cannot reach, and its
+cancellation guard goes on cancelling it on the former owner in the background. A former owner this
+node still reaches answers as before. An admitted result keeps the receiver's record-ACK
 obligation; an unconfirmed or cancelled delivery fails its held record ACKs for ingestor retry, with
 possible replay duplicates. No transport message or automatic replay contract changes. The installer
 publishes successor routes only after completing the local swap, so another dispatch cannot open a
@@ -2993,6 +3007,44 @@ reading, stops reading or the stream ends first, and to withdrawing what waits f
 the stream ends. `client-emitter-deliveries` holds the Arrow IPC
 stream those chunks carry, from the emitter that writes it to the client library that decodes it.
 
+## Awaited Client Endpoints
+
+A session refuses a producer or consumer open as `EndpointUnavailable` when the node the committed
+schedule places the client ingestor or client emitter on does not execute it yet, or when the link
+to that node ended before it answered, and announces the refused open once that node does
+([Refused Opens And Their
+Announcements](./client-session-protocol.md#refused-opens-and-their-announcements)). The serving node
+learns it from that node with one typed `client_endpoints_awaited` request in the management class
+and its shared subquota. The request names every client endpoint, a domain and its client ingestor
+or client emitter, that the serving node's refused opens wait for on that node, each once. The
+executing node answers as soon as it executes one of them, at once when it already does, naming
+exactly the named endpoints it executes: a client ingestor whose execution it installed, or a client
+emitter whose endpoint takes consumers. It reads its own registries after it subscribes to its
+announcement that a client endpoint started, so an endpoint that starts while it reads still answers
+the request.
+
+The request has no deadline of its own. It is held on its peer's live connection for as long as no
+named endpoint executes, and ends, as every typed request does, with its answer, with the requester
+that withdraws it, or when liveness or membership end the peer ([Liveness And
+Deadlines](#liveness-and-deadlines)). The serving node sends it with `Transport::retry`, so a link
+that breaks under it sends it again once a connection returns ([Sending A Request
+Again](#sending-a-request-again)). Each refused open that waits on it also waits for the next
+committed schedule change and for the node leaving the membership, whichever comes first; an open
+refused because its link ended also waits for a connection to that node established after the open
+was sent.
+
+A serving node keeps at most one such request outstanding to each executing node, whatever the
+number of its sessions and their refused opens: it occupies at most one shared management slot per
+pair of nodes, and names at most the client endpoints the schedule places on the executing node.
+It sends the request again when an endpoint joins or leaves the set it waits for. An endpoint the
+answer names leaves the set at once and ends the waits of the opens that awaited it; the request
+goes again for the endpoints that remain. A request whose retries end unanswered, because no later
+send can carry it, ends every wait it served, so each refused open is announced and opened again
+rather than waiting for nothing, and the request is not sent again until the set changes. The
+Turmoil scenario `transport::client_endpoints::an_awaited_client_endpoint_is_answered_once_it_executes_across_a_broken_link`
+holds the request across a partition that liveness closes the connection under, sends it again once
+the link returns, and requires the answer to name exactly the awaited endpoint that started.
+
 ## Domain Clock Progress
 
 A paced domain's mapping, generation, and authority fence are committed control-plane state. The
@@ -3201,7 +3253,18 @@ The leader judges when a probe result or a committed placement input changes, at
 transition, and when Raft reports new leadership or membership. It proposes each change under
 the tenure that judged it. A new leader judges after it has [caught
 up](./consensus-storage-and-replication.md#a-leaders-catch-up) with what its predecessors committed,
-so the recorded runs and the verdicts it judges by are the cluster's. The verdict records the run,
+so the recorded runs and the verdicts it judges by are the cluster's.
+
+Consensus can refuse a proposal for a cause that refuses every proposal alike: the leader could not
+confirm its lease, or its retained log has no room. The leader then proposes nothing more until
+consensus reports the progress that can clear that cause, a majority acknowledging it again or a
+purge that makes room, or until leadership or membership changes. A probe result, a placement input
+or a silence transition that arrives meanwhile changes only what it would propose, so it wakes
+nothing, and the next judgement reads the probes and the committed state as they stand by then. A
+leader cut off from the majority therefore proposes a verdict once and logs its refusal once,
+however many rounds its probes run, and records the verdict as soon as a majority confirms its lease
+again. Any other refusal clears with what the leader already waits on: a new term or membership, or
+another run's committed record. The verdict records the run,
 the leader's clock when it recorded it and the leader's term. It is refused once another leader
 leads, when the node is no member, or when its committed record names another run. The first verdict
 about a run stands until it ends: the leader withdraws it when the run answers again, and a newer run

@@ -307,6 +307,8 @@ nervix-arbitrary = { workspace = true }
 nervix-client-core = { workspace = true, features = ["arrow"] }
 nervix-connector-fake = { workspace = true }
 nervix-consensus = { workspace = true, features = ["testing"] }
+# The continuation seal's tests start a key at its invocation limit.
+nervix-crypto = { workspace = true, features = ["testing"] }
 nervix-licensing-protocol = { workspace = true, features = ["testing"] }
 nervix-model-harness = { workspace = true }
 # The runtime's timer tests advance a paused clock.
@@ -1035,9 +1037,13 @@ chitchat = { git = "https://github.com/nervix-io/chitchat.git", rev = "668d8becb
 # whose PULL socket drops a peer that sends a command after its handshake, whose
 # SocketOptions::max_connections closes a connection beyond the limit at once, whose sockets close
 # the connection of a peer that went away, whose PUSH socket skips the PING commands of a peer's
-# ZMTP 3.1 heartbeats rather than drop that peer, and whose writer sends a message from its own
-# bytes under SocketOptions::send_high_water_mark, until a release does the same.
-zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "775ff3209f45e885a4fac8b814caa0172fd63f3a" }
+# ZMTP 3.1 heartbeats rather than drop that peer, whose writer sends a message from its own bytes
+# under SocketOptions::send_high_water_mark, whose SocketOptions::handshake_timeout closes an
+# accepted peer that has not completed its handshake in time (upstream #313), and whose
+# SocketOptions::accept_retry_delay sets the pause after an accept fails for a reason of the
+# listener's own while a failure of the arriving connection is retried at once, until a release
+# does the same.
+zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "311e6119b0d277d40960673044c3ea257bbc8871" }
 # lapin 4.13.0 queues every delivery a consumer receives without a bound, and a consumer with
 # automatic acknowledgements has no prefetch window to bound it, so a RabbitMQ ingestor in MODE NO
 # ACK held whatever its broker sent. RabbitMQ lets no client pause a channel. lapin also assembles

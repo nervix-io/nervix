@@ -142,6 +142,62 @@ fn bolero_relay_sequences_preserve_exact_lifetimes_and_order() {
         });
 }
 
+/// Whether `slot` has learned that failover replaced the owner it delivers to.
+fn route_withdrawn(slot: &RelayOutboundSlot) -> bool {
+    use futures_util::FutureExt as _;
+    slot.route_withdrawn().now_or_never().is_some()
+}
+
+/// Only a forced swap that moves a unit's owner withdraws the unit's route, and only the ingress,
+/// which delivers to that owner, learns it. A route a successor replaces, one a forced swap retires
+/// because only consumers moved, and one a retiring relay ends are not withdrawn.
+#[nervix_primitives::test]
+async fn only_a_forced_swap_that_moves_the_owner_withdraws_its_route() {
+    let channels = RelayChannels::default();
+    let branch = channels.bind_relay(&None, Unit::SINGLE);
+
+    let replaced = branch.ingress();
+    channels.replace_owner_of(&[Unit::SINGLE]);
+    assert!(replaced.cancellation().is_cancelled());
+    assert!(
+        !route_withdrawn(&replaced),
+        "a successor replaced the route"
+    );
+
+    let consumers_moved = branch.ingress();
+    channels.fence_routing_of(&[Unit::SINGLE], &[]);
+    assert!(consumers_moved.cancellation().is_cancelled());
+    assert!(
+        !route_withdrawn(&consumers_moved),
+        "the forced swap moved only the unit's consumers"
+    );
+
+    channels.replace_owner_of(&[Unit::SINGLE]);
+    let owner_moved = branch.ingress();
+    let outbound = branch.outbound(channel());
+    assert!(!route_withdrawn(&owner_moved));
+    channels.fence_routing_of(&[Unit::SINGLE], &[Unit::SINGLE]);
+    assert!(owner_moved.cancellation().is_cancelled());
+    assert!(
+        route_withdrawn(&owner_moved),
+        "the forced swap moved the owner"
+    );
+    assert!(outbound.cancellation().is_cancelled());
+    assert!(
+        !route_withdrawn(&outbound),
+        "only the ingress delivers to the owner"
+    );
+
+    channels.replace_owner_of(&[Unit::SINGLE]);
+    let retiring = branch.ingress();
+    channels.retire_all();
+    assert!(retiring.cancellation().is_cancelled());
+    assert!(
+        !route_withdrawn(&retiring),
+        "a retiring relay withdraws nothing"
+    );
+}
+
 #[test]
 fn withdrawal_releases_the_branch_after_its_last_producer_ends() {
     let channels = RelayChannels::default();

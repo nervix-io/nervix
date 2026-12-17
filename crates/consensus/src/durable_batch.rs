@@ -23,6 +23,7 @@ use error_stack::{Report, ResultExt as _};
 use fjall::{Database, Keyspace, PersistMode};
 use nervix_execution::Reservation;
 use nervix_models::RaftLogDurability;
+use nervix_primitives::sync::Arc;
 use rkyv::{
     Archive, Deserialize, Serialize,
     api::{access_with_context, deserialize_using, high::HighSerializer},
@@ -240,6 +241,24 @@ impl<'a> DurableBatch<'a> {
     ) -> io::Result<()> {
         self.insert_measured(keyspace, key, value)?;
         Ok(())
+    }
+
+    /// Writes how the singleton record at `key` changed from `preceding` to `current`: the record
+    /// when it was added or replaced, its removal when it was dropped, and nothing when the state
+    /// still holds the same shared record.
+    pub(crate) fn write_singleton<T: StorageEncode>(
+        &mut self,
+        keyspace: &Keyspace,
+        key: &[u8],
+        current: Option<&Arc<T>>,
+        preceding: Option<&Arc<T>>,
+    ) -> io::Result<()> {
+        match (current, preceding) {
+            (Some(current), Some(preceding)) if Arc::ptr_eq(current, preceding) => Ok(()),
+            (Some(current), _) => self.insert(keyspace, key, current.as_ref()),
+            (None, Some(_)) => self.remove(keyspace, key),
+            (None, None) => Ok(()),
+        }
     }
 
     /// Insert one record and report how many bytes it encoded to.

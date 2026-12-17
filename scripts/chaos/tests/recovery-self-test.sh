@@ -353,6 +353,31 @@ jq -e '.failures == ["admitted_after_boundary"]' "${tmp_dir}/admission-early.jso
 grep -v 'waiting for linearizable' "${tmp_dir}/node.log" >"${tmp_dir}/node-no-wait.log"
 expect_rejected 'admission without waiting for catch-up' "${verify}" admission \
     --log "${tmp_dir}/node-no-wait.log" --not-before-ns "${healed_ns}" --output "${tmp_dir}/admission-no-wait.json"
+jq -e '.failures == ["waited_for_catch_up"] and .waiting_evidence == null' \
+    "${tmp_dir}/admission-no-wait.json" >/dev/null \
+    || fail 'admission without any evidence of waiting was not reported'
+# A first admission read that stays pending until the link returns fails no attempt, so the node
+# logs no warning; the samples that saw it inert for the whole isolation are the evidence instead.
+"${verify}" admission --log "${tmp_dir}/node-no-wait.log" --not-before-ns "${healed_ns}" \
+    --pre-admission "${tmp_dir}/pre-admission-verdict.json" --output "${tmp_dir}/admission-observed.json"
+jq -e '.verdict == "pass" and .waiting_logged_ns == null
+       and .waiting_evidence == "inert through the isolation"' \
+    "${tmp_dir}/admission-observed.json" >/dev/null \
+    || fail 'admission after an observed inert isolation did not pass without a waiting warning'
+jq -e '.waiting_evidence == "warning"' "${tmp_dir}/admission.json" >/dev/null \
+    || fail 'a logged waiting warning was not named as the evidence'
+jq -e '.verdict == "fail"' "${tmp_dir}/pre-admission-gap-verdict.json" >/dev/null \
+    || fail 'the gap fixture no longer fails its pre-admission verdict'
+expect_rejected 'admission after an isolation the samples did not show inert' "${verify}" admission \
+    --log "${tmp_dir}/node-no-wait.log" --not-before-ns "${healed_ns}" \
+    --pre-admission "${tmp_dir}/pre-admission-gap-verdict.json" --output "${tmp_dir}/admission-unobserved.json"
+jq -e '.failures == ["waited_for_catch_up"]' "${tmp_dir}/admission-unobserved.json" >/dev/null \
+    || fail 'admission after a failed pre-admission observation was not reported'
+expect_rejected 'admission before the isolation healed despite inert samples' "${verify}" admission \
+    --log "${tmp_dir}/node-no-wait.log" --not-before-ns "$(date -d 2026-10-05T16:06:30Z +%s%N)" \
+    --pre-admission "${tmp_dir}/pre-admission-verdict.json" --output "${tmp_dir}/admission-observed-early.json"
+jq -e '.failures == ["admitted_after_boundary"]' "${tmp_dir}/admission-observed-early.json" >/dev/null \
+    || fail 'early admission after inert samples was not reported'
 grep -v 'execution admitted' "${tmp_dir}/node.log" >"${tmp_dir}/node-unadmitted.log"
 expect_rejected 'no admission after healing' "${verify}" admission \
     --log "${tmp_dir}/node-unadmitted.log" --not-before-ns "${healed_ns}" --output "${tmp_dir}/admission-none.json"

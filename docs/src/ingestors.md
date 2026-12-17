@@ -3459,10 +3459,10 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | none |
 | Acknowledgement confirmation | none |
 | External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
-| Buffers | connections a listening socket holds from the peers that connect to it, each counted from its accept, handshake included, until it closes; one beyond the ceiling is accepted and closed at once: set by max_connections; when full, immediately refuses the request for its sender to retry<br>the message a peer is sending, every frame of it with the driver's handle for each frame, per connection, across at most max_connections connections of a listening socket or the one connection of a connecting socket: set by max_message_size; when exceeded, closes only that peer's session |
-| Network waits | connecting, retried without limit: unbounded<br>the ZMTP handshake: unbounded<br>receiving the next message: unbounded |
+| Buffers | connections a listening socket holds from the peers that connect to it, each counted from its accept, handshake included, until it closes; one beyond the ceiling is accepted and closed at once, and one that has not completed its handshake within handshake_timeout_ms is closed then: set by max_connections; when full, immediately refuses the request for its sender to retry<br>the message a peer is sending, every frame of it with the driver's handle for each frame, per connection, across at most max_connections connections of a listening socket or the one connection of a connecting socket: set by max_message_size; when exceeded, closes only that peer's session |
+| Network waits | connecting, retried without limit: unbounded<br>the ZMTP handshake of a connecting socket: unbounded<br>the ZMTP handshake of a peer a listening socket accepted: `handshake_timeout_ms`; required<br>accepting again after an accept failed for a reason of the listening socket's own, such as running out of file descriptors: node setting `--listener-accept-retry-delay`; at the bound, accepts again<br>receiving the next message: unbounded |
 | Driver limits | The driver has no heartbeat.<br>The driver retries a refused connection by itself, without limit and with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt.<br>A listening socket notices that a peer closed its connection while the ingestor reads, and only then frees the connection's place. |
-| Stalled-peer checks | None: no client deadline key bounds a wait. |
+| Stalled-peer checks | `STALLED PEER handshake_timeout_ms` |
 
 See the [ZEROMQ PULL capability and mirror reference](connector-capabilities.md#zeromq-pull-ingest).
 <!-- connector-matrix:ingest-zeromq-pull:end -->
@@ -3514,12 +3514,27 @@ closes its connection gives its place back as soon as the socket notices, which 
 ingestor reads. The socket therefore holds at most `max_connections` messages of
 `max_message_size` bytes, as the **Buffers** row above declares.
 
-The ingestor reads no deadline key: a `ZEROMQ` client's `timeout_ms` and `connect_timeout_ms` bound
-only an emitter's waits. A connecting socket connects when the ingestor starts. The driver retries a
-refused connection on its own, without limit, about 1.4 s after the first refusal and then at most
-about 5.4 s apart, as its driver limits declare, and waits for the peer's ZMTP handshake without a
-deadline. Until a peer accepts, `DESCRIBE INGESTOR` shows the ingestor not ready, and the refused
-attempts are not reported as a transient error. Any other failure to bind or connect, such as
+A listening client also sets `handshake_timeout_ms`, the time each peer has, from the moment the
+socket accepts its connection, to complete its ZMTP handshake: its greeting and its `READY`
+command. The key has no default: `CREATE CLIENT` refuses a listening client without it or with a
+value that is not a positive whole number of milliseconds, and refuses the key on a connecting
+client, which accepts no peer. A peer that has not completed its handshake by then, such as a port
+scanner, a health check that only opens the port or a hung process, has its connection closed,
+which gives its place back, and the driver logs the peer's address and the timeout at debug level.
+The ingestor keeps reading its other peers meanwhile. Without the bound, a few programs that
+connect and say nothing would hold every place, and every real peer would be closed at once.
+
+When an accept fails for a reason of the listening socket's own, such as the process running out of
+file descriptors, the socket waits the node's `--listener-accept-retry-delay`, the pause every
+listener of the node takes, before it accepts again. An accept that failed because of the arriving
+connection alone, a peer that reset its connection before the socket took it, is retried at once.
+
+The ingestor reads no other deadline key: a `ZEROMQ` client's `timeout_ms` and `connect_timeout_ms`
+bound only an emitter's waits. A connecting socket connects when the ingestor starts. The driver
+retries a refused connection on its own, without limit, about 1.4 s after the first refusal and
+then at most about 5.4 s apart, as its driver limits declare, and waits for the peer's ZMTP
+handshake without a deadline. Until a peer accepts, `DESCRIBE INGESTOR` shows the ingestor not
+ready, and the refused attempts are not reported as a transient error. Any other failure to bind or connect, such as
 another socket holding the address or a host name that does not resolve, is the ingestor's
 transient error. The ingestor then opens a new socket on its [retry cadence](#retry-cadence), the
 node's reconnect policy. A stop or a quiesce change ends a connection attempt that is still waiting.

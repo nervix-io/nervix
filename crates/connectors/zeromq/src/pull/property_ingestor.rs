@@ -46,24 +46,33 @@ impl PropertyIngestor {
                 .local_addr()
                 .assured("a bound listener has an address");
             drop(holder);
-            let plan = ZeroMqPullIngestorPlan::new(vec![
-                ClientConfigEntry {
-                    key: "addr".to_string(),
-                    value: format!("tcp://{at}"),
-                },
-                ClientConfigEntry {
-                    key: "bind".to_string(),
-                    value: "true".to_string(),
-                },
-                ClientConfigEntry {
-                    key: "max_connections".to_string(),
-                    value: "64".to_string(),
-                },
-                ClientConfigEntry {
-                    key: "max_message_size".to_string(),
-                    value: max_message_size.to_string(),
-                },
-            ]);
+            let plan = ZeroMqPullIngestorPlan::new(
+                vec![
+                    ClientConfigEntry {
+                        key: "addr".to_string(),
+                        value: format!("tcp://{at}"),
+                    },
+                    ClientConfigEntry {
+                        key: "bind".to_string(),
+                        value: "true".to_string(),
+                    },
+                    // Longer than any case takes: no peer of a property waits to greet.
+                    ClientConfigEntry {
+                        key: "handshake_timeout_ms".to_string(),
+                        value: "60000".to_string(),
+                    },
+                    ClientConfigEntry {
+                        key: "max_connections".to_string(),
+                        value: "64".to_string(),
+                    },
+                    ClientConfigEntry {
+                        key: "max_message_size".to_string(),
+                        value: max_message_size.to_string(),
+                    },
+                ],
+                // The node's default; no accept of a property fails for the socket's own reason.
+                std::time::Duration::from_millis(100),
+            );
             let mut ingestor = ZeroMqPullIngestor::open(plan, &host, 0)
                 .await
                 .assured("the plan is valid");

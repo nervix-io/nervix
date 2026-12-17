@@ -64,11 +64,13 @@ fn an_opened_producer_round_trips_under_either_window() {
 #[test]
 fn every_open_refusal_round_trips() {
     for refusal in ClientProducerRefusal::iter() {
-        let original = reply(ReplyBody::OpenIngestor(OpenIngestorOutcome {
-            disposition: OpenIngestorDisposition::Refused(refusal),
-            message: refusal.as_ref().to_string(),
-        }));
-        assert_eq!(round_trip_reply(&original), original);
+        for &recovery in crate::refused_open::ALL_REFUSAL_RECOVERIES {
+            let original = reply(ReplyBody::OpenIngestor(OpenIngestorOutcome {
+                disposition: OpenIngestorDisposition::Refused { refusal, recovery },
+                message: refusal.as_ref().to_string(),
+            }));
+            assert_eq!(round_trip_reply(&original), original);
+        }
     }
 }
 
