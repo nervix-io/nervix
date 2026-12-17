@@ -237,7 +237,9 @@ For `ZEROMQ CLIENT`, use a `tcp://host:port` or `ipc://path` address. Set `'bind
 socket that listens for peers and `'bind' = 'false'` on a socket that connects; omission also
 selects connect. The Boolean accepts those two values ignoring letter case. A listening client must
 set `max_connections`, without a default: its socket holds at most that many peer connections and
-closes one more at once, before its handshake. A connecting client refuses the key. Every ZeroMQ
+closes one more at once, before its handshake. It must also set `handshake_timeout_ms`, without a
+default: a peer that has not completed its ZMTP handshake that long after it connected is closed,
+which frees its place. A connecting client refuses both keys. Every ZeroMQ
 client must set `max_message_size`, in bytes and without a default: a peer announcing a larger
 message, or a larger handshake frame, loses its connection before anything is reserved for it. So
 does a peer that sends a command after its handshake, such as a heartbeat or a second `READY`, or a

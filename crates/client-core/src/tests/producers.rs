@@ -177,7 +177,10 @@ async fn a_refused_open_leaves_nothing_attached() {
     });
     let request = loopback.next_request().await;
     let refused = OpenIngestorOutcome {
-        disposition: OpenIngestorDisposition::Refused(ClientProducerRefusal::SchemaMismatch),
+        disposition: OpenIngestorDisposition::Refused {
+            refusal: ClientProducerRefusal::SchemaMismatch,
+            recovery: nervix_client_wire::RefusalRecovery::Retry,
+        },
         message: "the expected fields differ".to_string(),
     };
     loopback
@@ -595,7 +598,10 @@ async fn a_removed_or_changed_ingestor_refuses_restoration_terminally() {
             .answer(
                 restore.request_id,
                 ReplyBody::OpenIngestor(OpenIngestorOutcome {
-                    disposition: OpenIngestorDisposition::Refused(refusal),
+                    disposition: OpenIngestorDisposition::Refused {
+                        refusal,
+                        recovery: nervix_client_wire::RefusalRecovery::Retry,
+                    },
                     message: "endpoint no longer matches".to_string(),
                 }),
             )
@@ -684,4 +690,150 @@ async fn closing_a_producer_during_restoration_releases_its_late_open() {
             }),
         )
         .await;
+}
+
+/// Answers a producer restoration with a refusal of `refusal` the server promises to announce.
+async fn refuse_announced(loopback: &Loopback, request: RequestId, refusal: ClientProducerRefusal) {
+    loopback
+        .answer(
+            request,
+            ReplyBody::OpenIngestor(OpenIngestorOutcome {
+                disposition: OpenIngestorDisposition::Refused {
+                    refusal,
+                    recovery: nervix_client_wire::RefusalRecovery::Announced,
+                },
+                message: "the ingestor is not executing yet".to_string(),
+            }),
+        )
+        .await;
+}
+
+/// Waits until no refused open of the loopback's exchange waits for an announcement.
+async fn no_waiter_left(loopback: &Loopback) {
+    loopback
+        .eventually(
+            "the restoration withdraws its waiter within the deadline",
+            |loopback| loopback.refused_opens_waiting() == 0,
+        )
+        .await;
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn an_announced_producer_refusal_is_opened_again_when_the_server_announces_it() {
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let producer = open(&mut loopback, 2).await;
+    loopback.replace_exchange().await;
+    let restore = loopback.next_request().await;
+    assert!(matches!(restore.request, ClientRequest::OpenIngestor(_)));
+    refuse_announced(
+        &loopback,
+        restore.request_id,
+        ClientProducerRefusal::EndpointUnavailable,
+    )
+    .await;
+    nervix_primitives::time::sleep(Duration::from_secs(3600)).await;
+    assert!(
+        loopback.requests.try_recv().is_err(),
+        "an announced refusal is not sent again before its announcement"
+    );
+    assert_eq!(producer.connection(), ProducerConnection::Restoring);
+
+    loopback.announce(
+        nervix_client_wire::RefusedOpenKind::Producer,
+        restore.request_id,
+    );
+    let again = loopback.next_request().await;
+    assert!(
+        matches!(again.request, ClientRequest::OpenIngestor(_)),
+        "the announcement sends the open again"
+    );
+    assert_ne!(again.request_id, restore.request_id);
+    assert_eq!(
+        loopback.refused_opens_waiting(),
+        1,
+        "the open sent again waits for an announcement of its own"
+    );
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn an_announcement_of_another_kind_leaves_a_refused_producer_waiting() {
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let _producer = open(&mut loopback, 2).await;
+    loopback.replace_exchange().await;
+    let restore = loopback.next_request().await;
+    refuse_announced(
+        &loopback,
+        restore.request_id,
+        ClientProducerRefusal::TooManyProducers,
+    )
+    .await;
+    loopback.announce(
+        nervix_client_wire::RefusedOpenKind::Consumer,
+        restore.request_id,
+    );
+    nervix_primitives::time::sleep(Duration::from_secs(3600)).await;
+    assert!(
+        loopback.requests.try_recv().is_err(),
+        "an announcement is routed by the kind of open it names"
+    );
+    assert_eq!(loopback.refused_opens_waiting(), 1);
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn closing_a_producer_whose_restoration_waits_for_an_announcement_leaves_no_waiter() {
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let producer = open(&mut loopback, 2).await;
+    loopback.replace_exchange().await;
+    let restore = loopback.next_request().await;
+    refuse_announced(
+        &loopback,
+        restore.request_id,
+        ClientProducerRefusal::EndpointUnavailable,
+    )
+    .await;
+    nervix_primitives::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(loopback.refused_opens_waiting(), 1);
+    producer
+        .close()
+        .await
+        .assured("closing a restoring producer succeeds");
+    no_waiter_left(&loopback).await;
+    loopback.announce(
+        nervix_client_wire::RefusedOpenKind::Producer,
+        restore.request_id,
+    );
+    nervix_primitives::time::sleep(Duration::from_secs(3600)).await;
+    assert!(
+        loopback.requests.try_recv().is_err(),
+        "a closed producer's late announcement sends nothing"
+    );
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_producer_restoration_rejected_for_too_many_requests_waits_for_an_answer() {
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let _producer = open(&mut loopback, 2).await;
+    loopback.replace_exchange().await;
+    let restore = loopback.next_request().await;
+    loopback
+        .answer(
+            restore.request_id,
+            ReplyBody::Rejected(nervix_client_wire::RequestRejected {
+                rejection: nervix_client_wire::RequestRejection::TooManyRequestsInFlight,
+                field: None,
+                message: "the session already has 64 requests in flight".to_string(),
+            }),
+        )
+        .await;
+    nervix_primitives::time::sleep(Duration::from_secs(3600)).await;
+    assert!(
+        loopback.requests.try_recv().is_err(),
+        "a full set of requests in flight is not retried on a timer"
+    );
+    loopback.answer_another_request();
+    let again = loopback.next_request().await;
+    assert!(
+        matches!(again.request, ClientRequest::OpenIngestor(_)),
+        "an answer to another request sends the open again"
+    );
 }

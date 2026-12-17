@@ -32,8 +32,8 @@ fn entries(values: &[(&str, &str)]) -> Vec<ClientConfigEntry> {
 
 /// Every client states the largest message its sockets admit, which has no default, and both
 /// sides read it: a PULL ingestor's peers send messages through the driver's decoder, and a PUSH
-/// emitter's peers send their handshake through it. A listening client also states how many
-/// connections its sockets hold.
+/// emitter's peers send their handshake through it. A listening client also states how long each
+/// peer has for its handshake and how many connections its sockets hold.
 #[test]
 fn every_client_states_the_largest_message_its_sockets_admit() {
     let keys: Vec<(
@@ -66,6 +66,12 @@ fn every_client_states_the_largest_message_its_sockets_admit() {
             (
                 "connect_timeout_ms",
                 ClientConfigPresence::Optional,
+                ClientConfigValue::Milliseconds,
+                ClientConfigReaders::All,
+            ),
+            (
+                "handshake_timeout_ms",
+                ClientConfigPresence::Required,
                 ClientConfigValue::Milliseconds,
                 ClientConfigReaders::All,
             ),
@@ -114,6 +120,7 @@ fn a_listening_client_states_how_many_connections_its_sockets_hold() {
             .validate(&entries(&[
                 ("addr", "tcp://127.0.0.1:5555"),
                 ("bind", bind),
+                ("handshake_timeout_ms", "5000"),
                 ("max_connections", "16"),
                 ("max_message_size", "1024"),
             ]))
@@ -122,6 +129,7 @@ fn a_listening_client_states_how_many_connections_its_sockets_hold() {
             .validate(&entries(&[
                 ("addr", "tcp://127.0.0.1:5555"),
                 ("bind", bind),
+                ("handshake_timeout_ms", "5000"),
                 ("max_message_size", "1024"),
             ]))
             .expect_err("a listening client states how many connections it holds");
@@ -155,6 +163,148 @@ fn a_listening_client_states_how_many_connections_its_sockets_hold() {
                 choices: &["true"],
             }
         );
+    }
+}
+
+/// `handshake_timeout_ms` is required exactly while the client listens: it bounds the handshake of
+/// each peer a listening socket accepts, and a connecting socket accepts none. It has no default,
+/// and it is a client deadline, so it takes a positive number of milliseconds.
+#[test]
+fn a_listening_client_states_how_long_its_peers_have_for_their_handshake() {
+    let schema = CreateClientZeroMq::<u64>::DECLARATION.config;
+    let handshake_timeout = schema
+        .keys()
+        .iter()
+        .find(|key| key.name == "handshake_timeout_ms")
+        .map(|key| (key.presence, key.value, key.choice));
+    assert_eq!(
+        handshake_timeout,
+        Some((
+            ClientConfigPresence::Required,
+            ClientConfigValue::Milliseconds,
+            Some(ClientConfigChoice {
+                selector: "bind",
+                choices: &["true"],
+            })
+        ))
+    );
+    for bind in ["true", "TRUE"] {
+        let missing = schema
+            .validate(&entries(&[
+                ("addr", "tcp://127.0.0.1:5555"),
+                ("bind", bind),
+                ("max_connections", "16"),
+                ("max_message_size", "1024"),
+            ]))
+            .expect_err("a listening client states how long its peers have for their handshake");
+        assert_eq!(
+            missing.current_context(),
+            &ClientConfigSchemaError::MissingRequired {
+                key: "handshake_timeout_ms"
+            }
+        );
+        for invalid in ["0", "-5", "soon", "1.5"] {
+            let refused = schema
+                .validate(&entries(&[
+                    ("addr", "tcp://127.0.0.1:5555"),
+                    ("bind", bind),
+                    ("handshake_timeout_ms", invalid),
+                    ("max_connections", "16"),
+                    ("max_message_size", "1024"),
+                ]))
+                .expect_err("the handshake deadline is a positive number of milliseconds");
+            assert!(
+                matches!(
+                    refused.current_context(),
+                    ClientConfigSchemaError::InvalidValue { key, .. } if key == "handshake_timeout_ms"
+                ),
+                "{invalid}: {refused:?}"
+            );
+        }
+    }
+    for bind in [Some("false"), None] {
+        let mut connecting = vec![
+            ("addr", "tcp://127.0.0.1:5555"),
+            ("max_message_size", "1024"),
+        ];
+        if let Some(bind) = bind {
+            connecting.push(("bind", bind));
+        }
+        connecting.push(("handshake_timeout_ms", "5000"));
+        let refused = schema
+            .validate(&entries(&connecting))
+            .expect_err("a connecting client accepts no peer whose handshake it could bound");
+        assert_eq!(
+            refused.current_context(),
+            &ClientConfigSchemaError::RequiresChoice {
+                key: "handshake_timeout_ms",
+                selector: "bind",
+                choices: &["true"],
+            }
+        );
+    }
+}
+
+/// The handshake of a peer a listening socket accepted ends at the client's required
+/// `handshake_timeout_ms` on both sides, and after an accept fails for a reason of its own a
+/// listening socket waits the node's accept retry delay. Only a connecting PULL socket's own
+/// connection and handshake still wait without a bound.
+#[test]
+fn a_listening_socket_bounds_each_accepted_peers_handshake() {
+    let accepted_handshake = |bounds: DeclaredBounds| {
+        bounds
+            .waits
+            .iter()
+            .find(|wait| wait.wait == "the ZMTP handshake of a peer a listening socket accepted")
+            .map(|wait| wait.bound)
+    };
+    let accept_retry = |bounds: DeclaredBounds| {
+        bounds
+            .waits
+            .iter()
+            .find(|wait| wait.wait == ACCEPTING_AGAIN)
+            .map(|wait| wait.bound)
+    };
+    for bounds in [
+        ZeroMqPullIngestor::CAPABILITIES.bounds,
+        ZeroMqPushEmitter::CAPABILITIES.bounds,
+    ] {
+        assert_eq!(
+            accepted_handshake(bounds),
+            Some(WaitBound::Key {
+                key: DeadlineKey::HandshakeTimeout,
+                omitted: OmittedDeadline::Required,
+            })
+        );
+        assert_eq!(
+            accept_retry(bounds),
+            Some(WaitBound::NodeSetting {
+                setting: "listener-accept-retry-delay",
+                expiry: "accepts again",
+            })
+        );
+        assert!(
+            bounds
+                .deadline_keys()
+                .contains(&DeadlineKey::HandshakeTimeout)
+        );
+    }
+    let mut unbounded = Vec::new();
+    for wait in ZeroMqPullIngestor::CAPABILITIES.bounds.waits {
+        if wait.bound == WaitBound::Unbounded {
+            unbounded.push(wait.wait);
+        }
+    }
+    assert_eq!(
+        unbounded,
+        vec![
+            "connecting, retried without limit",
+            "the ZMTP handshake of a connecting socket",
+            "receiving the next message",
+        ]
+    );
+    for wait in ZeroMqPushEmitter::CAPABILITIES.bounds.waits {
+        assert_ne!(wait.bound, WaitBound::Unbounded, "{}", wait.wait);
     }
 }
 

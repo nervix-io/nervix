@@ -134,6 +134,9 @@ codes!(end_reason(host::EndReason) {RelayRemoved=1,RelayChanged=2});
 codes!(restoration_cause(host::RestorationCause) {
     InTransaction=1,InvalidStatement=2,NameInUse=3,InvalidFilter=4,Unavailable=5,Rejected=6,Failed=7,
 });
+codes!(restoration_wait(host::RestorationWaitKind) {
+    Announcement=1,TransactionEnd=2,RequestAnswered=3,Retry=4,
+});
 codes!(endpoint_state(host::EndpointState) {Active=1,Interrupted=2,Restoring=3,ReopenRequired=4,Closed=5});
 codes!(admission(host::Admission) {Open=1,Suspended=2});
 codes!(window(host::WindowKind) {Sequential=1,Parallel=2});

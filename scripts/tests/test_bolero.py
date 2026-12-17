@@ -595,6 +595,7 @@ class InventoryTests(unittest.TestCase):
             "inferencer-describe-envelope",
             "dns-operation-budget",
             "held-memory-wire",
+            "client-endpoints-awaited-wire",
             "described-held-memory",
         })
         self.assertEqual({target.package for target in inventory.targets}, {
@@ -733,7 +734,7 @@ class InventoryTests(unittest.TestCase):
             "registry-stored-models": 79,
             "registry-stored-models-corruption": 79,
             "domain-writes": 6,
-            "client-config-schema": 34,
+            "client-config-schema": 35,
             "console-client-drafts": 34,
             "cluster-identity-record-rkyv": 6,
             "node-settings-command-line": 54,

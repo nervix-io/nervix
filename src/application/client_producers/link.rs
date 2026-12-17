@@ -70,10 +70,13 @@ use nervix_recovery::{Discarded as _, NoReceiver as _};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tracing::debug;
 
-use super::{OpenedRoute, ProducerOpen, ProducerRoute, RouteEnded};
-use crate::runtime::{
-    ClientProducerEvent, ClientProducerEvents, ClientProducerHandle, ClientProducerOpenRequest,
-    ClientProducerRetention, ClientSubmissionId, OpenedClientProducer, Runtime,
+use super::{OpenedRoute, ProducerOpen, ProducerOpenFailure, ProducerRoute, RouteEnded};
+use crate::{
+    application::client_endpoint_availability::LinkSince,
+    runtime::{
+        ClientProducerEvent, ClientProducerEvents, ClientProducerHandle, ClientProducerOpenRequest,
+        ClientProducerRetention, ClientSubmissionId, OpenedClientProducer, Runtime,
+    },
 };
 
 /// Opens the link a serving node keeps to one owning node.
@@ -415,16 +418,19 @@ impl ProducerLinks {
         &self,
         owner: &ClusterNodeName,
         mut open: ProducerOpen,
-    ) -> Result<OpenedRoute, ClientProducerRefusal> {
+    ) -> Result<OpenedRoute, ProducerOpenFailure> {
         open.max_batch_bytes = open.max_batch_bytes.min(self.inner.largest_batch);
         let key = self.inner.next_key.fetch_add(1, Ordering::Relaxed);
         let (reply, answer) = oneshot::channel();
+        // The link is read before the open is sent, so a connection established after a failure
+        // ends the wait of the refusal that failure causes.
+        let link = LinkSince::subscribe(&self.inner.interconnect, owner, PoolClass::Relay);
         let mut command = LinkCommand::Open { key, open, reply };
         // A link found closed has ended since it was looked up; the command comes back, and a new
         // link takes it.
         for _ in 0..2 {
-            let link = self.link_to(owner);
-            match link.commands.send(command) {
+            let handle = self.link_to(owner);
+            match handle.commands.send(command) {
                 Ok(()) => {
                     return match nervix_primitives::declare_timer!(
                         deadline,
@@ -436,22 +442,22 @@ impl ProducerLinks {
                     )
                     .await
                     {
-                        Ok(Ok(opened)) => opened,
+                        Ok(Ok(opened)) => opened.map_err(ProducerOpenFailure::Refused),
                         // The link ended before the owning node answered.
-                        Ok(Err(_)) => Err(ClientProducerRefusal::EndpointUnavailable),
+                        Ok(Err(_)) => Err(ProducerOpenFailure::LinkEnded(link)),
                         Err(_) => {
                             debug!(%owner, "a forwarded producer open outlived its deadline");
-                            Err(ClientProducerRefusal::EndpointUnavailable)
+                            Err(ProducerOpenFailure::Unanswered)
                         }
                     };
                 }
                 Err(returned) => {
-                    self.forget(owner, &link);
+                    self.forget(owner, &handle);
                     command = returned.0;
                 }
             }
         }
-        Err(ClientProducerRefusal::EndpointUnavailable)
+        Err(ProducerOpenFailure::LinkEnded(link))
     }
 
     /// The link to `owner`, opening one when there is none or the one there has ended. Two opens
@@ -734,11 +740,9 @@ impl ServingLink {
         // rest, and their batches never left this node, so they were never cleared.
         while let Ok(command) = commands.try_recv() {
             match command {
-                LinkCommand::Open { reply, .. } => {
-                    reply
-                        .send(Err(ClientProducerRefusal::EndpointUnavailable))
-                        .means_peer_left("forwarded producer open");
-                }
+                // Dropping the answer tells the opener the link ended before the owning node
+                // answered.
+                LinkCommand::Open { reply, .. } => drop(reply),
                 LinkCommand::Submit {
                     key, submission, ..
                 } => {
@@ -754,11 +758,9 @@ impl ServingLink {
                 LinkCommand::Close { .. } | LinkCommand::Detach { .. } => {}
             }
         }
-        for (_, reply) in self.pending.drain() {
-            reply
-                .send(Err(ClientProducerRefusal::EndpointUnavailable))
-                .means_peer_left("forwarded producer open");
-        }
+        // The opens the owning node did not answer learn that the link ended from their dropped
+        // answers.
+        drop(std::mem::take(&mut self.pending));
         for (_, route) in self.routes.drain() {
             route.end_with_lost_owner();
         }

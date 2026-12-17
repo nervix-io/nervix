@@ -630,8 +630,10 @@ its package's directory, so `main` moves to the workspace root first, and every 
 `--input` accepts a feature file, directory or quoted glob, either relative to the workspace root
 or absolute. A literal file is parsed directly; a directory discovers its feature files; a glob
 walks only below its literal directory prefix. Relative focused inputs therefore do not traverse
-generated build trees. Directory discovery keeps case-insensitive feature extensions, while
-explicit globs keep their case-sensitive matching.
+generated build trees. The option is given once: several files are one glob, such as
+`tests/features/runtime/{first.feature,second.feature}`, and a second `--input` is refused.
+Directory discovery keeps case-insensitive feature extensions, while explicit globs keep their
+case-sensitive matching.
 Matching, Gherkin parsing and outline expansion remain owned by globwalk,
 Gherkin and Cucumber, and discovery keeps deterministic path order before sharding and feature
 prioritization.
@@ -3972,14 +3974,15 @@ opening as unavailable, since a restored session can reach any seed.
 `refuse-next-clock-attachment` similarly refuses each node's next clock attachment with the typed
 `InTransaction` attach refusal. The client ordinarily defers restoration while it holds a
 transaction, so this testing-build fault makes the refusal observable on demand without changing
-that client policy. `clear-subscription-opening-refusals` and `clear-clock-attachment-refusals`
+that client policy; the refused attach waits for the session's transaction to end, and the session
+holds none, so the client attaches it again at once. `clear-subscription-opening-refusals` and `clear-clock-attachment-refusals`
 clear the respective unused refusals on every node. Each fault fixture requests its clearing
 action in teardown even when the test failed, so a refusal cannot reach a later test. The clock
 test reads the initial unpaced clock from the attach reply's cached snapshot, cuts its relay,
 arms the refusal before restoring the relay, and asserts `INTERRUPTED`, `RESTORATION_FAILED`
-with cause/message/positive wait, then the
-restored `STATE` of the same domain and generation. Extra refused attempts may precede that state
-when reconnection visits another armed node.
+with cause, message and its transaction-end wait, then the restored `STATE` of the same domain and
+generation. Extra refused attempts may precede that state when reconnection visits another armed
+node.
 An unknown action, malformed or repeated sequence, failed action or undelivered confirmation fails
 the scenario. The host
 adapter waits at most 120 seconds for its exact confirmation; the scenario's whole-run deadline
