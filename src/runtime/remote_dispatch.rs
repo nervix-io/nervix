@@ -22,7 +22,7 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_interconnect::{RelayGrantRefusal, RelaySendProgress, TransportError};
+use nervix_interconnect::{RelayGrantRefusal, RelaySendProgress, RetryEnd, TransportError};
 
 use super::{
     relay_boundary::{RelayDeliveryChannel, UnusedRelayPosition},
@@ -1379,105 +1379,65 @@ impl RemoteDispatcher {
         }
     }
 
+    /// Send `envelope` to `node_id` until it is delivered: an admission outcome, a record
+    /// acknowledgement or a report another node waits for.
+    ///
+    /// A send waits for its connection for as long as the connection lives. A send that fails in
+    /// transport is sent again as the interconnect's retry decides, while membership keeps the
+    /// node: once a connection to the node returns, and after the retry back-off while the
+    /// connection that carried the failure stays. The envelope ends unsent only once the node
+    /// leaves the cluster, this node's runtime stops, or no later send can succeed: this node's
+    /// transport shutting down or an envelope it cannot encode.
     pub(super) async fn dispatch(
         &self,
         node_id: &ClusterNodeName,
         envelope: Envelope,
     ) -> error_stack::Result<(), RemoteDispatchError> {
-        self.dispatch_with_timing(node_id, envelope, self.registry.timing())
+        self.dispatch_until_delivered(node_id, envelope, false)
             .await
     }
 
-    /// Send `envelope` to `node_id` until it is delivered: an admission outcome, a record
-    /// acknowledgement or a report another node waits for.
-    ///
-    /// A send waits for its connection for as long as the connection lives. A send that fails in
-    /// transport is sent again at the retry cadence of `timing` while membership keeps the node,
-    /// so the envelope ends unsent only once the node leaves the cluster, this node's runtime
-    /// stops, or no later send can succeed: this node's transport shutting down or an envelope it
-    /// cannot encode.
-    async fn dispatch_with_timing(
-        &self,
-        node_id: &ClusterNodeName,
-        envelope: Envelope,
-        timing: nervix_models::RemoteAckTiming,
-    ) -> error_stack::Result<(), RemoteDispatchError> {
-        self.dispatch_until_delivered(node_id, envelope, timing, false)
-            .await
-    }
-
-    /// [`Self::dispatch_with_timing`], whose first send fails in transport when `fail_first` is
-    /// set, as a scenario's fault injection makes a connection break under it.
+    /// [`Self::dispatch`], whose first send fails in transport when `fail_first` is set, as a
+    /// scenario's fault injection makes a connection break under it.
     async fn dispatch_until_delivered(
         &self,
         node_id: &ClusterNodeName,
         envelope: Envelope,
-        timing: nervix_models::RemoteAckTiming,
         fail_first: bool,
     ) -> error_stack::Result<(), RemoteDispatchError> {
         let mut injected_failure = fail_first;
-        let mut waits = RuntimeReconnectBackoff {
-            initial: timing.retry_interval(),
-            next: timing.retry_interval(),
-            max: timing.retry_ceiling(),
-            settings: nervix_connector::RetryBackoffSettings::default(),
+        let delivered = self
+            .interconnect
+            .retry_envelope(node_id, &envelope)
+            .ended_by(self.registry.stop_token())
+            .until_delivered(|| {
+                let injected = std::mem::take(&mut injected_failure);
+                let envelope = envelope.clone();
+                async move {
+                    if injected {
+                        return Err(Report::new(TransportError::Io(std::io::Error::from(
+                            std::io::ErrorKind::ConnectionReset,
+                        ))));
+                    }
+                    self.interconnect.send(node_id, envelope).await
+                }
+            })
+            .await;
+        let Err(undelivered) = delivered else {
+            return Ok(());
         };
-        let target_left = self.interconnect.target_left(node_id);
-        tokio::pin!(target_left);
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let sent = if injected_failure {
-                injected_failure = false;
-                Err(Report::new(TransportError::Io(std::io::Error::from(
-                    std::io::ErrorKind::ConnectionReset,
-                ))))
-            } else {
-                nervix_primitives::select! {
-                    biased;
-                    () = &mut target_left => {
-                        return Err(Report::new(RemoteDispatchError::TargetLeft {
-                            target: node_id.clone(),
-                        }));
-                    }
-                    () = self.registry.stopped() => {
-                        return Err(Report::new(RemoteDispatchError::RuntimeStopped {
-                            target: node_id.clone(),
-                        }));
-                    }
-                    sent = self.interconnect.send(node_id, envelope.clone()) => sent,
-                }
-            };
-            let error = match sent {
-                Ok(()) => return Ok(()),
-                Err(error) => error,
-            };
-            if !error.current_context().is_transient() {
-                return Err(error.change_context(RemoteDispatchError::Send {
-                    target: node_id.clone(),
-                }));
-            }
-            debug!(
-                target_node = %node_id,
-                error = %format_args!("{error:#}"),
-                "a remote envelope is sent again while its node stays live"
-            );
-            let send_again = Instant::now()
-                .checked_add(waits.take_next_delay())
-                .assured("a wait bounded by the retry ceiling fits the monotonic clock");
-            nervix_primitives::select! {
-                biased;
-                () = &mut target_left => {
-                    return Err(error.change_context(RemoteDispatchError::TargetLeft {
-                        target: node_id.clone(),
-                    }));
-                }
-                () = self.registry.stopped() => {
-                    return Err(error.change_context(RemoteDispatchError::RuntimeStopped {
-                        target: node_id.clone(),
-                    }));
-                }
-                () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resend an envelope after a transport failure. https://app.clickup.com/t/86bd7cnbk", sleep_until(send_again)) => {}
-            }
+        let target = node_id.clone();
+        let context = match undelivered.end {
+            RetryEnd::MemberLeft => RemoteDispatchError::TargetLeft { target },
+            RetryEnd::CallerStopped => RemoteDispatchError::RuntimeStopped { target },
+            RetryEnd::RunEnded
+            | RetryEnd::TransportStopped
+            | RetryEnd::DeadlinePassed
+            | RetryEnd::Unavoidable => RemoteDispatchError::Send { target },
+        };
+        match undelivered.failure {
+            Some(failure) => Err(failure.change_context(context)),
+            None => Err(Report::new(context)),
         }
     }
 }
@@ -2325,11 +2285,24 @@ impl Runtime {
                         dispatcher.local_node_id(),
                         ack.registrar.node_id(),
                     );
+                #[cfg(feature = "testing")]
+                if terminal
+                    && let Some(broken) = fault_injection.take_link_break(
+                        ack.registrar.node_id(),
+                        crate::fault_injection::LinkBreakRequest::RecordAcknowledgement,
+                    )
+                {
+                    dispatcher
+                        .interconnect
+                        .break_link_on_next_acknowledgement_for_test(
+                            ack.registrar.node_id().clone(),
+                            broken,
+                        );
+                }
                 if let Err(error) = dispatcher
                     .dispatch_until_delivered(
                         ack.registrar.node_id(),
                         Envelope::Ack(ack.resolution(outcome)),
-                        timing,
                         fail_first,
                     )
                     .await
