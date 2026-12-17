@@ -1,17 +1,19 @@
-//! A request that failed on the way, sent again when the link to its member returns, across real
-//! connection loss, a member leaving and a peer restarting, and the dials towards a peer that
-//! refuses them.
+//! A request or a record acknowledgement that failed on the way, sent again when the link to its
+//! member returns, across real connection loss, a member leaving and a peer restarting, and the
+//! dials towards a peer that refuses them.
 //!
 //! Layer: test harness.
-//! - **Owns.** The link-return resend, what ends it, and the spacing of a pool slot's dials.
+//! - **Owns.** The link-return resend of requests and envelopes, what ends it, and the spacing of
+//!   a pool slot's dials.
 //! - **Depends on.** The production transport, its link and retry, and the bounded simulation
 //!   fixture.
 //! - **Must not know.** Server clocks, graph installation or gossip.
 
 use std::collections::BTreeMap;
 
-use nervix_interconnect::RetryEnd;
-use nervix_primitives::time::Instant;
+use nervix_interconnect::{RetryEnd, Undelivered};
+use nervix_models::RemoteAckOutcome;
+use nervix_primitives::{task::JoinHandle, time::Instant};
 
 use super::*;
 
@@ -911,5 +913,464 @@ fn dials_towards_a_flapping_peer(run: ScenarioRun) -> Result<(), SimulationError
             .assured("the flapping scenario hosts finish within their simulated budget");
             Ok(())
         });
+    })
+}
+
+/// The record acknowledgement of `ack_id` that the client owes the run of the server that
+/// registered it.
+fn owed_acknowledgement(server: &ClusterNodeName, ack_id: u64) -> Envelope {
+    let registration = RemoteAckRegistration {
+        ack_id,
+        registrar: ClusterNodeIdentity::new(server.clone(), ClusterNodeIncarnation::new(1)),
+    };
+    Envelope::Ack(registration.resolution(RemoteAckOutcome::Ack))
+}
+
+/// What the client's sends of one envelope came to, and when.
+type Returned = (Result<(), Undelivered>, Instant);
+
+/// Returns `envelope` to `server` until it is delivered, as a node returns a record
+/// acknowledgement, and reports what the sends came to and when.
+fn return_until_delivered(
+    client: &Transport,
+    server: &ClusterNodeName,
+    envelope: Envelope,
+) -> JoinHandle<Returned> {
+    let client = client.clone();
+    let server = server.clone();
+    nervix_primitives::task::spawn(async move {
+        let delivered = client
+            .retry_envelope(&server, &envelope)
+            .until_delivered(|| client.send(&server, envelope.clone()))
+            .await;
+        (delivered, Instant::now())
+    })
+}
+
+/// One acknowledgement a run of the server took from its incoming queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Taken {
+    run: u64,
+    ack_id: u64,
+}
+
+/// Publishes every acknowledgement `incoming` hands the server's run `run`, until its transport
+/// closes the queue.
+async fn take_acknowledgements(
+    mut incoming: mpsc::Receiver<ReceivedEnvelope>,
+    run: u64,
+    taken: watch::Sender<Vec<Taken>>,
+) {
+    while let Some(received) = incoming.recv().await {
+        nervix_primitives::task::consume_budget().await;
+        if let Envelope::Ack(ack) = received.envelope {
+            taken.send_modify(|taken| {
+                taken.push(Taken {
+                    run,
+                    ack_id: ack.registration.ack_id,
+                });
+            });
+        }
+    }
+}
+
+/// The server host of the acknowledgement scenarios: one run that keeps the client live, takes
+/// every acknowledgement it receives, and stops once the client is done.
+fn serve_acknowledgements(
+    simulation: &mut turmoil::Sim<'_>,
+    seed: u64,
+    credentials: Credentials,
+    taken: watch::Sender<Vec<Taken>>,
+    ready: watch::Sender<bool>,
+    done: watch::Receiver<bool>,
+    finished: watch::Sender<usize>,
+) {
+    simulation.host("server", move || {
+        let credentials = credentials.clone();
+        let taken = taken.clone();
+        let ready = ready.clone();
+        let mut done = done.clone();
+        let finished = finished.clone();
+        async move {
+            let result = HostSupervisor::run(async move {
+                let (server, incoming) = bind_with_incoming("server", credentials, seed).await;
+                drop(nervix_primitives::task::spawn(take_acknowledgements(
+                    incoming, 0, taken,
+                )));
+                server.replace_live_nodes(&BTreeSet::from([
+                    server.node_id().clone(),
+                    ClusterNodeName::parse("client").assured("fixture names are valid"),
+                ]));
+                ready.send_replace(true);
+                wait_until_done(&mut done).await;
+                server.shutdown(teardown_ceiling()).await;
+                Ok::<(), io::Error>(())
+            })
+            .await;
+            finished.send_modify(|count| {
+                *count = count.checked_add(1).assured("the fixture has two hosts");
+            });
+            result
+        }
+    });
+}
+
+/// The observer that ends an acknowledgement scenario once both of its hosts finished.
+fn observe_both_hosts(simulation: &mut turmoil::Sim<'_>, mut finished: watch::Receiver<usize>) {
+    simulation.client("observer", async move {
+        nervix_primitives::time::timeout(Duration::from_secs(85), async {
+            while *finished.borrow() < 2 {
+                nervix_primitives::task::consume_budget().await;
+                finished
+                    .changed()
+                    .await
+                    .assured("the fixture hosts remain alive");
+            }
+        })
+        .await
+        .assured("the link scenario hosts finish within their simulated budget");
+        Ok(())
+    });
+}
+
+/// Binds the client host's transport once the server listens, keeps the server live, and waits
+/// until its link to the server can carry an acknowledgement.
+async fn connected_client(credentials: Credentials, seed: u64) -> (Transport, ClusterNodeName) {
+    let client = bind(
+        "client",
+        credentials,
+        seed.checked_add(1).assured("fixture seeds fit"),
+    )
+    .await;
+    let server = ClusterNodeName::parse("server").assured("fixture name is valid");
+    client.replace_live_nodes(&BTreeSet::from([client.node_id().clone(), server.clone()]));
+    register_peer(&client, "server").await;
+    wait_for_link(&client, &server, true).await;
+    (client, server)
+}
+
+/// Partitions the client from the server, so the acknowledgement the client returns next is lost
+/// on its way, and waits until liveness closes the connection that carried it.
+async fn lose_link_under_the_next_acknowledgement(
+    client: &Transport,
+    server: &ClusterNodeName,
+    envelope: Envelope,
+) -> JoinHandle<Returned> {
+    // The connection stays registered until liveness closes it, so the acknowledgement leases a
+    // stream on it and its send fails on the way.
+    turmoil::partition("client", "server");
+    let returned = return_until_delivered(client, server, envelope);
+    wait_for_link(client, server, false).await;
+    returned
+}
+
+#[test]
+fn an_acknowledgement_whose_link_breaks_is_sent_again_when_the_link_returns() {
+    Scenario {
+        name: "acknowledgement sent again when its link returns",
+        fault_plan: "partition client and server under a record acknowledgement the client \
+                     returns, until liveness closes the connection, repair, and deliver the \
+                     acknowledgement sent again over the new connection",
+        seeds: &[251, 252],
+    }
+    .check(link_config, acknowledgement_resent_on_link_return);
+}
+
+fn acknowledgement_resent_on_link_return(run: ScenarioRun) -> Result<(), SimulationError> {
+    let seed = run.seed();
+    let trace = run.trace();
+    let authority = Authority::new();
+    let server_credentials = authority.issue("server");
+    let client_credentials = authority.issue("client");
+    let (taken, taken_rx) = watch::channel(Vec::<Taken>::new());
+    let (ready, ready_rx) = watch::channel(false);
+    let (done, done_rx) = watch::channel(false);
+    let (finished, finished_rx) = watch::channel(0_usize);
+    run.simulate(move |simulation| {
+        serve_acknowledgements(
+            simulation,
+            seed,
+            server_credentials,
+            taken,
+            ready,
+            done_rx,
+            finished.clone(),
+        );
+        simulation.host("client", move || {
+            let credentials = client_credentials.clone();
+            let mut taken = taken_rx.clone();
+            let mut ready = ready_rx.clone();
+            let done = done.clone();
+            let finished = finished.clone();
+            let trace = trace.clone();
+            async move {
+                let result = HostSupervisor::run(async move {
+                    wait_for(&mut ready).await;
+                    let (client, server) = connected_client(credentials, seed).await;
+                    let returned = lose_link_under_the_next_acknowledgement(
+                        &client,
+                        &server,
+                        owed_acknowledgement(&server, 7),
+                    )
+                    .await;
+                    trace.record("client", "the link broke under the acknowledgement");
+                    nervix_primitives::time::sleep(Duration::from_secs(10)).await;
+                    assert!(
+                        !returned.is_finished(),
+                        "an acknowledgement whose link is down is not delivered"
+                    );
+                    assert!(
+                        taken.borrow().is_empty(),
+                        "the server took an acknowledgement its link never carried"
+                    );
+                    turmoil::repair("client", "server");
+                    wait_for_link(&client, &server, true).await;
+                    let link_returned = Instant::now();
+                    let (delivered, ended) =
+                        nervix_primitives::time::timeout(HOST_DEADLINE, returned)
+                            .await
+                            .assured("the acknowledgement sent again is delivered")
+                            .assured("the returning task does not panic");
+                    delivered.assured("the acknowledgement sent again is delivered");
+                    let resent_after = ended.saturating_duration_since(link_returned);
+                    assert!(
+                        resent_after < client.liveness().ping_interval(),
+                        "the acknowledgement went {resent_after:?} after its link returned"
+                    );
+                    nervix_primitives::time::timeout(
+                        HOST_DEADLINE,
+                        taken.wait_for(|taken| !taken.is_empty()),
+                    )
+                    .await
+                    .assured("the server takes the acknowledgement it answered")
+                    .assured("the server's acknowledgements stay published");
+                    assert_eq!(*taken.borrow(), vec![Taken { run: 0, ack_id: 7 }]);
+                    trace.record(
+                        "client",
+                        "the acknowledgement went again when its link returned",
+                    );
+                    done.send_replace(true);
+                    client.shutdown(teardown_ceiling()).await;
+                    Ok::<(), io::Error>(())
+                })
+                .await;
+                finished.send_modify(|count| {
+                    *count = count.checked_add(1).assured("the fixture has two hosts");
+                });
+                result
+            }
+        });
+        observe_both_hosts(simulation, finished_rx);
+    })
+}
+
+#[test]
+fn a_member_leaving_ends_an_acknowledgement_waiting_for_its_link() {
+    Scenario {
+        name: "member leaving ends an acknowledgement waiting for its link",
+        fault_plan: "partition client and server under a record acknowledgement the client \
+                     returns, until liveness closes the connection, then drop the server from the \
+                     client's membership",
+        seeds: &[261],
+    }
+    .check(link_config, member_leaves_while_an_acknowledgement_waits);
+}
+
+fn member_leaves_while_an_acknowledgement_waits(run: ScenarioRun) -> Result<(), SimulationError> {
+    let seed = run.seed();
+    let trace = run.trace();
+    let authority = Authority::new();
+    let server_credentials = authority.issue("server");
+    let client_credentials = authority.issue("client");
+    let (taken, taken_rx) = watch::channel(Vec::<Taken>::new());
+    let (ready, ready_rx) = watch::channel(false);
+    let (done, done_rx) = watch::channel(false);
+    let (finished, finished_rx) = watch::channel(0_usize);
+    run.simulate(move |simulation| {
+        serve_acknowledgements(
+            simulation,
+            seed,
+            server_credentials,
+            taken,
+            ready,
+            done_rx,
+            finished.clone(),
+        );
+        simulation.host("client", move || {
+            let credentials = client_credentials.clone();
+            let taken = taken_rx.clone();
+            let mut ready = ready_rx.clone();
+            let done = done.clone();
+            let finished = finished.clone();
+            let trace = trace.clone();
+            async move {
+                let result = HostSupervisor::run(async move {
+                    wait_for(&mut ready).await;
+                    let (client, server) = connected_client(credentials, seed).await;
+                    let returned = lose_link_under_the_next_acknowledgement(
+                        &client,
+                        &server,
+                        owed_acknowledgement(&server, 7),
+                    )
+                    .await;
+                    client.replace_live_nodes(&BTreeSet::from([client.node_id().clone()]));
+                    trace.record("client", "the server left the client's membership");
+                    let (delivered, _ended) =
+                        nervix_primitives::time::timeout(HOST_DEADLINE, returned)
+                            .await
+                            .assured("the member leaving ends the acknowledgement's sends")
+                            .assured("the returning task does not panic");
+                    let ended = delivered
+                        .err()
+                        .assured("an acknowledgement whose member left is not delivered");
+                    assert_eq!(ended.end, RetryEnd::MemberLeft, "{ended:?}");
+                    assert!(
+                        taken.borrow().is_empty(),
+                        "the acknowledgement was not sent again"
+                    );
+                    turmoil::repair("client", "server");
+                    done.send_replace(true);
+                    client.shutdown(teardown_ceiling()).await;
+                    Ok::<(), io::Error>(())
+                })
+                .await;
+                finished.send_modify(|count| {
+                    *count = count.checked_add(1).assured("the fixture has two hosts");
+                });
+                result
+            }
+        });
+        observe_both_hosts(simulation, finished_rx);
+    })
+}
+
+#[test]
+fn an_acknowledgement_owed_to_a_restarted_peer_reaches_its_new_run() {
+    Scenario {
+        name: "acknowledgement owed to a restarted peer reaches its new run",
+        fault_plan: "partition client and server under a record acknowledgement the client \
+                     returns, until liveness closes the connection, restart the server transport \
+                     at the same address as a new run, repair, and deliver the acknowledgement to \
+                     the new run",
+        seeds: &[271],
+    }
+    .check(link_config, acknowledgement_reaches_a_restarted_peer);
+}
+
+fn acknowledgement_reaches_a_restarted_peer(run: ScenarioRun) -> Result<(), SimulationError> {
+    let seed = run.seed();
+    let trace = run.trace();
+    let authority = Authority::new();
+    let server_credentials = authority.issue("server");
+    let client_credentials = authority.issue("client");
+    let (taken, taken_rx) = watch::channel(Vec::<Taken>::new());
+    let (runs, runs_rx) = watch::channel(0_u64);
+    let (restart, restart_rx) = watch::channel(false);
+    let (done, done_rx) = watch::channel(false);
+    let (finished, finished_rx) = watch::channel(0_usize);
+    run.simulate(move |simulation| {
+        let server_finished = finished.clone();
+        simulation.host("server", move || {
+            let credentials = server_credentials.clone();
+            let taken = taken.clone();
+            let runs = runs.clone();
+            let mut restart = restart_rx.clone();
+            let mut done = done_rx.clone();
+            let finished = server_finished.clone();
+            async move {
+                let result = HostSupervisor::run(async move {
+                    for run in 0..2_u64 {
+                        let (server, incoming) = bind_with_incoming(
+                            "server",
+                            credentials.clone(),
+                            seed.checked_add(run).assured("fixture seeds fit"),
+                        )
+                        .await;
+                        drop(nervix_primitives::task::spawn(take_acknowledgements(
+                            incoming,
+                            run,
+                            taken.clone(),
+                        )));
+                        server.replace_live_nodes(&BTreeSet::from([
+                            server.node_id().clone(),
+                            ClusterNodeName::parse("client").assured("fixture names are valid"),
+                        ]));
+                        runs.send_replace(run.checked_add(1).assured("the server runs twice"));
+                        if run == 0 {
+                            wait_until_done(&mut restart).await;
+                        } else {
+                            wait_until_done(&mut done).await;
+                        }
+                        server.shutdown(teardown_ceiling()).await;
+                    }
+                    Ok::<(), io::Error>(())
+                })
+                .await;
+                finished.send_modify(|count| {
+                    *count = count.checked_add(1).assured("the fixture has two hosts");
+                });
+                result
+            }
+        });
+        simulation.host("client", move || {
+            let credentials = client_credentials.clone();
+            let mut taken = taken_rx.clone();
+            let mut runs = runs_rx.clone();
+            let restart = restart.clone();
+            let done = done.clone();
+            let finished = finished.clone();
+            let trace = trace.clone();
+            async move {
+                let result = HostSupervisor::run(async move {
+                    nervix_primitives::time::timeout(
+                        HOST_DEADLINE,
+                        runs.wait_for(|runs| *runs == 1),
+                    )
+                    .await
+                    .assured("the first run listens within the fixture deadline")
+                    .assured("the server's runs stay published");
+                    let (client, server) = connected_client(credentials, seed).await;
+                    let returned = lose_link_under_the_next_acknowledgement(
+                        &client,
+                        &server,
+                        owed_acknowledgement(&server, 7),
+                    )
+                    .await;
+                    restart.send_replace(true);
+                    nervix_primitives::time::timeout(
+                        HOST_DEADLINE,
+                        runs.wait_for(|runs| *runs == 2),
+                    )
+                    .await
+                    .assured("the new run listens within the fixture deadline")
+                    .assured("the server's runs stay published");
+                    trace.record("client", "the server restarted as a new run");
+                    turmoil::repair("client", "server");
+                    let (delivered, _ended) =
+                        nervix_primitives::time::timeout(Duration::from_secs(60), returned)
+                            .await
+                            .assured("the acknowledgement reaches the new run")
+                            .assured("the returning task does not panic");
+                    delivered.assured("the new run takes the acknowledgement");
+                    nervix_primitives::time::timeout(
+                        HOST_DEADLINE,
+                        taken.wait_for(|taken| !taken.is_empty()),
+                    )
+                    .await
+                    .assured("the new run takes the acknowledgement it answered")
+                    .assured("the server's acknowledgements stay published");
+                    assert_eq!(*taken.borrow(), vec![Taken { run: 1, ack_id: 7 }]);
+                    done.send_replace(true);
+                    client.shutdown(teardown_ceiling()).await;
+                    Ok::<(), io::Error>(())
+                })
+                .await;
+                finished.send_modify(|count| {
+                    *count = count.checked_add(1).assured("the fixture has two hosts");
+                });
+                result
+            }
+        });
+        observe_both_hosts(simulation, finished_rx);
     })
 }

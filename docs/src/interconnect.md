@@ -1292,6 +1292,16 @@ the same way, as the [drain exchange](#drain-exchange) does. A stream opening ca
 failure, so a peer answers exactly the refusals a later send may avoid with 503 Service Unavailable,
 and its opener reads that status, never the refusal's text.
 
+An envelope another node needs and that has no answer, a record acknowledgement, a progress report,
+a relay admission outcome or a replica's acknowledgement of a checkpoint, is sent again the same way
+by `Transport::retry_envelope` until the member takes it. Such an envelope is sent for every
+acknowledgement and report, so it follows the member's link only once a send of it has failed, and
+a send that succeeds reads no link. The member leaving, the caller's stop and this node's transport
+stopping end a send under way as well as a wait between two sends, because a send waits for its
+connection for as long as that connection lives. An envelope its peer refuses with an HTTP status
+over a connection that stays goes again after the retry back-off, since nothing announces when the
+peer will take it.
+
 | Failure on the way | Sent again | What clears it |
 | --- | --- | --- |
 | The connection under the request failed, closed or was reset (`RequestError::Transport` over a transient transport error) | Yes | A connection to the member that can carry the request, which the link announces; while the connection that failed stays, the retry back-off |
@@ -1528,11 +1538,13 @@ reaches its next keepalive without a rebuild, as
 A receiver reports every record acknowledgement it holds to the node that registered it. While the
 downstream work the acknowledgement stands for continues, it sends a report 100 milliseconds after
 its previous one was delivered, and when the work completes it sends the terminal outcome. Each
-report and the outcome is sent until it is delivered: a send that fails in transport is sent again,
-25 milliseconds later and then twice as late each time up to 2.5 seconds, a quarter of the alive
-interval up to twenty-five of them, for as long as membership keeps the registering node. A send
-waits for its connection for as long as that connection lives, so a registering node that applies
-backpressure costs the report latency, never the outcome. A report ends unsent only when the
+report and the outcome is sent until it is delivered, as [Sending A Request
+Again](#sending-a-request-again) describes, for as long as membership keeps the registering node: a
+send whose connection broke goes again as soon as a connection to that node can carry it, and a send
+the node refused over a connection that stays goes again after the retry back-off. The alive
+interval paces neither. A send waits for its connection for as long as that connection lives, so a
+registering node that applies backpressure costs the report latency, never the outcome. A report
+ends unsent only when the
 registering node leaves the cluster, when this node's runtime stops, or when no later send could
 succeed. A stopping node no longer follows membership, so its runtime's stop ends every envelope
 it still sends again, a replica's acknowledgement of a checkpoint it installed or a relay admission
