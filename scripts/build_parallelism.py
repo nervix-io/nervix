@@ -74,6 +74,11 @@ LIBRARY_SHARE_BYTES = 7 * 1024**3
 
 # Two nominal /proc/stat ticks on Linux's common USER_HZ=100, plus scheduling margin.
 CPU_SAMPLE_SECONDS = 0.025
+# A running test runner's growth question reads the CPUs idle over a whole second. A 25 ms reading
+# kept finding an idle CPU beside validation's steps, which start and finish in bursts, while the
+# scenarios the runner had just added had not yet loaded the CPUs (Decision 9 of Build
+# Parallelism 05, 2026-12-17).
+GROWTH_SAMPLE_SECONDS = 1.0
 WAIT_SAMPLE_SECONDS = 0.25
 WAIT_REPORT_SECONDS = 10.0
 OUTPUT_POLL_SECONDS = 0.1
@@ -471,13 +476,14 @@ def quota_usage(quota: CpuQuota) -> int | None:
     return named_counter(text, "usage_usec") if text is not None else None
 
 
-def sample_idle(proc: Path, affinity: set[int], quotas: tuple[CpuQuota, ...]) -> float | None:
+def sample_idle(proc: Path, affinity: set[int], quotas: tuple[CpuQuota, ...],
+                seconds: float = CPU_SAMPLE_SECONDS) -> float | None:
     start = time.monotonic_ns()
     first = cpu_times(read_text(proc / "stat"), affinity)
     if first is None:
         return None
     usage = [quota_usage(quota) for quota in quotas]
-    time.sleep(CPU_SAMPLE_SECONDS)
+    time.sleep(seconds)
     last = cpu_times(read_text(proc / "stat"), affinity)
     idle = idle_cpu_count(first, last)
     if idle is None:
@@ -492,14 +498,15 @@ def sample_idle(proc: Path, affinity: set[int], quotas: tuple[CpuQuota, ...]) ->
     return idle
 
 
-def read_machine(proc: Path = Path("/proc"), hierarchy: Path = Path("/sys/fs/cgroup")) -> Readings:
+def read_machine(proc: Path = Path("/proc"), hierarchy: Path = Path("/sys/fs/cgroup"), *,
+                 sample_seconds: float = CPU_SAMPLE_SECONDS) -> Readings:
     try:
         affinity = os.sched_getaffinity(0)
     except (AttributeError, OSError):
         affinity = None
     levels = cgroup_levels(proc, hierarchy)
     quotas = cpu_quotas(levels)
-    idle = sample_idle(proc, affinity, quotas) if affinity and quotas is not None else None
+    idle = sample_idle(proc, affinity, quotas, sample_seconds) if affinity and quotas is not None else None
     return Readings(
         affinity_cpus=len(affinity) if affinity else None,
         detected_cpus=os.cpu_count() or 1,
@@ -949,7 +956,7 @@ def grow_runner(name: str, memory_per_cpu: int | None = None) -> int:
     with the property it declares beside itself, up to its own maximum.
     """
     mode = mode_from_environment()
-    readings = read_machine()
+    readings = read_machine(sample_seconds=GROWTH_SAMPLE_SECONDS)
     held = held_shares(shares_directory())
     grant = growth_grant(mode, readings, held, memory_per_cpu)
     directory = os.environ.get(RUN_ENV)

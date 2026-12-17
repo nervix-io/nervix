@@ -46,10 +46,13 @@ use nervix_test_environment::SizingError;
 use super::scenario_schedule::ScenarioRunSlots;
 
 /// How long a measured run's scenarios wait for a run slot before the run asks the sizing owner
-/// again whether the machine has room for more: the period the human directing [Build Parallelism
-/// 05](https://app.clickup.com/t/86bd9jm8v) chose with growth itself, in its Decision 5. Each
-/// question starts the owner in a new process, which samples the CPUs for 25 ms.
-pub(crate) const RUN_SLOT_GROWTH_PERIOD: Duration = Duration::from_secs(10);
+/// again whether the machine has room for more, so a run adds at most one CPU's scenarios a minute:
+/// the period the human directing [Build Parallelism 05](https://app.clickup.com/t/86bd9jm8v)
+/// chose in its Decision 9. Beside a running `just validate`, a period of 10 s added one CPU at
+/// almost every answer, taking a run from 12 to 33 slots in 92 s, before the scenarios those answers
+/// added had loaded the CPUs, and deadline failures followed. Each question starts the owner in a
+/// new process, which reads the CPUs idle over a second.
+pub(crate) const RUN_SLOT_GROWTH_PERIOD: Duration = Duration::from_secs(60);
 
 /// The most scenarios one run starts at once, whatever its CPUs: the runner thread polls every
 /// scenario's steps, so more CPUs do not raise what it drives. 48 slots, three per CPU of the

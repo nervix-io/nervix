@@ -285,6 +285,23 @@ class DecisionTests(unittest.TestCase):
                 grant = sizing.runner_grant(mode, self.readings(**changes), shares, per_cpu)
                 self.assertEqual(grant, sizing.CpuGrant(cpus, reason))
 
+    def test_a_growing_runner_reads_the_cpus_over_a_whole_second_and_a_starting_one_does_not(self) -> None:
+        # Decision 9 of Build Parallelism 05: a 25 ms reading kept finding an idle CPU while the
+        # scenarios the last answers added had not yet loaded the CPUs.
+        self.assertEqual(sizing.GROWTH_SAMPLE_SECONDS, 1.0)
+        with patch.object(sizing, "read_machine", return_value=self.readings()) as read, \
+                patch.object(sizing, "held_shares", return_value=()), \
+                patch.dict(os.environ, {sizing.MODE_ENV: "measured"}), \
+                redirect_stderr(io.StringIO()):
+            for name in (sizing.RUN_ENV, sizing.RECORD_ENV):
+                os.environ.pop(name, None)
+            sizing.grow_runner("scenarios", 3 * GIB)
+            grown = read.call_args
+            sizing.size_runner("scenarios", 3 * GIB)
+            started = read.call_args
+        self.assertEqual(grown.kwargs, {"sample_seconds": sizing.GROWTH_SAMPLE_SECONDS})
+        self.assertEqual(started.kwargs, {})
+
     def test_a_growing_runner_reports_each_answer_with_the_shares_held(self) -> None:
         held = (sizing.HeldShare("ordinary-server/nervix-server", sizing.LIBRARY_SHARE_BYTES, 7 * GIB),)
         for readings, cpus, line in (
@@ -647,6 +664,24 @@ class ReaderTests(unittest.TestCase):
         self.assertIsNone(sizing.cpu_times("cpu2 malformed", affinity))
         self.assertIsNone(sizing.idle_cpu_count(first, first))
         self.assertEqual(sizing.idle_cpu_count(first, {**last, 2: first[2]}), 0.5)
+
+    def test_a_cpu_sample_lasts_as_long_as_its_caller_asks(self) -> None:
+        counters = {cpu: sizing.CpuTime(0, 0, 0) for cpu in range(4)}
+        later = {cpu: sizing.CpuTime(0, 2, 2) for cpu in range(4)}
+        expected = sizing.idle_cpu_count(counters, later)
+        for asked, slept in ((None, sizing.CPU_SAMPLE_SECONDS),
+                             (sizing.GROWTH_SAMPLE_SECONDS, sizing.GROWTH_SAMPLE_SECONDS)):
+            with self.subTest(asked=asked), \
+                    patch.object(sizing, "cpu_times", side_effect=[counters, later]), \
+                    patch.object(sizing.time, "sleep") as sleep:
+                arguments = () if asked is None else (asked,)
+                self.assertEqual(sizing.sample_idle(self.proc, set(counters), (), *arguments), expected)
+            sleep.assert_called_once_with(slept)
+        with patch.object(sizing.os, "sched_getaffinity", return_value={0, 1}, create=True), \
+                patch.object(sizing, "cpu_quotas", return_value=()), \
+                patch.object(sizing, "sample_idle", return_value=1.0) as sample:
+            sizing.read_machine(self.proc, self.cgroups, sample_seconds=sizing.GROWTH_SAMPLE_SECONDS)
+        self.assertEqual(sample.call_args.args[-1], sizing.GROWTH_SAMPLE_SECONDS)
 
     def test_quota_activity_limits_idle_cpu_even_when_the_host_is_quiet(self) -> None:
         quota = sizing.CpuQuota(self.cgroups / "outer", 200000, 100000)

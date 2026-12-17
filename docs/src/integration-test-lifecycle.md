@@ -1123,22 +1123,26 @@ a 32-CPU development host, 11.33 idle CPUs and 16.3 GiB available, the owner gra
 whose memory fits, 15 scenarios, where the CPUs alone gave 33.
 
 A `measured` run that started beside other work grows its pool as the machine frees up. Once a
-scenario has waited ten seconds for a run slot (`RUN_SLOT_GROWTH_PERIOD`), rather than for its
-feature's limit, the run asks the owner `scripts/build_parallelism.py grow <suite>
---memory-per-cpu <bytes>` how many more CPUs it may add. The owner answers with at most one: a CPU
-idle beside the run, while the checks that admit another measured step pass (memory above its floor
-and no memory-pressure warning) and the memory that CPU's scenarios take fits. One CPU at a time
-lets the load the new scenarios bring show in the next reading; one answer that added nine CPUs at
-once overloaded a development host beside `just validate`. The run adds its suite's scenarios for
-that CPU, admits the queued scenarios the new slots cover, and asks again after another ten seconds
-of waiting; a slot that frees up within the ten seconds spares the question. A pool never shrinks, never grows past the slots its suite takes with every usable CPU,
+scenario has waited a minute for a run slot (`RUN_SLOT_GROWTH_PERIOD`), rather than for its
+feature's limit, the run asks the owner `scripts/build_parallelism.py grow <suite> --memory-per-cpu
+<bytes>` how many more CPUs it may add. The owner answers with at most one: a CPU idle beside the
+run, while the checks that admit another measured step pass (memory above its floor and no
+memory-pressure warning) and the memory that CPU's scenarios take fits. One CPU at a time lets the
+load the new scenarios bring show in the next reading; one answer that added nine CPUs at once
+overloaded a development host beside `just validate`. The run adds its suite's scenarios for that
+CPU, admits the queued scenarios the new slots cover, and asks again after another minute of
+waiting; a slot that frees up within the minute spares the question. A growth question reads the
+CPUs idle over a whole second, where a start reads 25 ms: beside `just validate`, questions every
+ten seconds on a 25 ms reading kept finding an idle CPU while the scenarios they had added were
+still starting their clusters, took a run from 12 to 33 slots in 92 s, and deadline failures
+followed. A pool never shrinks, never grows past the slots its suite takes with every usable CPU,
 and stops asking once it has them, so an idle CI runner, which starts with them, never grows. A
 `full` or `cautious` grant does not follow the load and an explicit `--concurrency` keeps its count,
 so neither grows. Growth runs on a runtime worker, not the runner thread, and ends with the run. An
 owner that fails while the run grows is logged and ends the growth; the run keeps the slots it
 holds. `tests/logs/cucumber.log` names each growth on a `scenario parallelism grew` line, and the
-suite summary names the slots a grown run started with and measures its utilization against the
-slot time the run actually had.
+suite summary names the slots a grown run started with and measures its utilization against the slot
+time the run actually had.
 
 The slots are the suite's capacity, and the measurement of 26 October 2026 set their number. Over
 the retained artifacts of 20 Check runs, an ordinary run of one inventory of about 3,620 attempts

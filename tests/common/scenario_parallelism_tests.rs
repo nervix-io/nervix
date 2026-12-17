@@ -200,6 +200,13 @@ async fn admit(pool: &ScenarioRunSlots, name: &str) -> ScenarioAdmission {
     .await
 }
 
+#[test]
+fn a_waiting_run_asks_for_another_cpu_at_most_once_a_minute() {
+    // Decision 9 of Build Parallelism 05: at 10 s a run grew from 12 to 33 slots in 92 s beside
+    // `just validate`, before the load of what it had added showed.
+    assert_eq!(RUN_SLOT_GROWTH_PERIOD, Duration::from_secs(60));
+}
+
 #[nervix_primitives::test(start_paused = true)]
 async fn a_run_asks_the_owner_only_after_its_scenarios_waited_a_whole_period_and_grows() {
     let pool = ScenarioRunSlots::new(3);
