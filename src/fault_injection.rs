@@ -57,6 +57,7 @@ mod cluster_identity;
 mod command_pause_point;
 mod command_reconciliation;
 mod command_reply;
+mod completion_round;
 mod consensus;
 mod domain_clock;
 mod domain_drain;
@@ -1532,22 +1533,6 @@ impl FaultInjection {
         self.release_command_pause(&CommandPausePoint::DurableAdmission(node_id.clone()));
     }
 
-    /// Holds the next wait for a committed change on `node_id` between two of its rounds: after a
-    /// round whose barriers waited out their whole budget with a live node still short of the
-    /// change, before the round that follows it begins.
-    pub fn pause_next_completion_round_on(&self, node_id: ClusterNodeName) {
-        self.arm_command_pause(CommandPausePoint::CompletionRound(node_id));
-    }
-
-    pub async fn wait_for_completion_round_pause(&self, node_id: &ClusterNodeName) {
-        self.wait_for_command_pause(&CommandPausePoint::CompletionRound(node_id.clone()))
-            .await;
-    }
-
-    pub fn release_completion_round_pause(&self, node_id: &ClusterNodeName) {
-        self.release_command_pause(&CommandPausePoint::CompletionRound(node_id.clone()));
-    }
-
     /// Holds the next persistent command whose effects returned a terminal result, before the
     /// node proposes that outcome for its execution reference.
     pub fn pause_command_finalization_on(&self, node_id: ClusterNodeName) {
@@ -2396,11 +2381,6 @@ impl FaultInjection {
         node_id: &ClusterNodeName,
     ) {
         self.pause_command_if_armed(CommandPausePoint::DurableAdmission(node_id.clone()))
-            .await;
-    }
-
-    pub(crate) async fn pause_completion_round_if_armed(&self, node_id: &ClusterNodeName) {
-        self.pause_command_if_armed(CommandPausePoint::CompletionRound(node_id.clone()))
             .await;
     }
 
