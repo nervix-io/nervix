@@ -4269,9 +4269,9 @@ The `plan` job reads the shards and their budgets from `just chaos suite shards`
 image to its digest, so every shard runs the same immutable image. A manual run must name a digest.
 
 Each shard then runs on its own GitHub-hosted `ubuntu-24.04` Docker worker, with the 4 CPUs and 16
-GB the suite was qualified on. For a time the shards ran on Boat's workers instead, where a
-container's run, inspection or stop took 8 to 29 seconds against the 30-second bound of a fault
-operation: in Docker Build run 40987706437 three of fourteen soak shards failed their network
+GB the suite was qualified on. With a prior runner placement, a container's run, inspection or stop
+took 8 to 29 seconds against the 30-second bound of a fault operation: in Docker Build run
+40987706437 three of fourteen soak shards failed their network
 qualification, two at the 600-second cap of the controls and one whose control outlived its own
 120-second bound while cleaning up. The job works in this order:
 
