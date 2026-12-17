@@ -505,9 +505,9 @@ pub use state_branch_selection::{
 };
 pub use state_inspection::{
     PartitionTransitionTotals, ProcessorStateSection, ResidentStateMemory,
-    StateInspectionBranchSelection, StateInspectionCounts, StateInspectionEntity,
-    StateInspectionOrigin, StateInspectionPosition, StateInspectionRejection, StateInspectionStage,
-    UnitPartitionCounts,
+    RotateContinuationSecret, StateInspectionBranchSelection, StateInspectionCounts,
+    StateInspectionEntity, StateInspectionOrigin, StateInspectionPosition,
+    StateInspectionRejection, StateInspectionStage, UnitPartitionCounts,
 };
 pub use state_inspection_catalog::{StateInspectionFingerprints, StateInspectionKeyCatalog};
 pub use state_inspection_settings::{

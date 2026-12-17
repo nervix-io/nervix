@@ -925,10 +925,11 @@ alteration, and removal (including corridor and domain-wide placement rules), `R
 `CREATE DOMAIN`, `CREATE USER`,
 `CREATE RESOURCE`, `START`, `STOP`, `DROP NODE`, `CORDON NODE`, `UNCORDON NODE`, `DRAIN NODE`,
 `RELOCATE`, `RESET WASM PROCESSOR ... STATE`, `ALTER CLUSTER SET`, `ACTIVATE LICENSE`,
-`RELEASE LICENSE`, `ROTATE LICENSE CLUSTER KEY`, and `BACKUP`. So is every transaction request: a
-request that begins, commits, or reverts a transaction, one sent while the session is bound to a
-transaction, and one that carries an expected transaction position. An ordinary request carries at
-most one persistent statement; several statements in one request always form a transaction request.
+`RELEASE LICENSE`, `ROTATE LICENSE CLUSTER KEY`, `ROTATE CONTINUATION SECRET`, and `BACKUP`. So is
+every transaction request: a request that begins, commits, or reverts a transaction, one sent while
+the session is bound to a transaction, and one that carries an expected transaction position. An
+ordinary request carries at most one persistent statement; several statements in one request always
+form a transaction request.
 
 Reads record nothing. `SHOW`, `DESCRIBE`, `LOOKUP`, `DESCRIBE TRANSACTION`, and `SHOW TRANSACTIONS`
 accept any well-formed reference, and repeating one reads again. Uploads have an identity of their
