@@ -21,20 +21,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use error_stack::Report;
-use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use nervix_consensus::{LeaderTenure, Observer};
 use nervix_interconnect::{
     ApplicationCompletionPeersRequest, ApplicationCompletionPeersResponse, ApplicationProgress,
     ApplicationProgressPhase, ApplicationRevisionRequest, HandlerRegistrationError,
-    HttpsListenerInstallation, HttpsListenerInstallationRequest, RuntimeApplicationFailure,
-    Transport,
+    HttpsListenerInstallation, RuntimeApplicationFailure, Transport,
 };
 use nervix_models::{ClusterNodeIdentity, ClusterNodeName};
 use nervix_primitives::sync::Arc;
-use nervix_recovery::Reported as _;
 use thiserror::Error;
 
-use super::{session_service::SessionServiceImpl, tls::HttpsListenerCertificates};
+use super::session_service::SessionServiceImpl;
 use crate::cluster::ClusterHandle;
 
 mod exchanges;
@@ -241,71 +238,6 @@ fn accepted_completion_participants(
     Some(CompletionParticipants { peers, progress })
 }
 
-/// All completion participants come from one leader health observation. A follower cannot retire
-/// a peer merely because its own interconnect is impaired, or keep waiting for a peer the leader
-/// has already removed from the active schedule. The local incarnation always participates. The
-/// leader also answers the progress it holds for the participants, so a follower's barrier sees
-/// the reports the other followers sent the leader.
-///
-/// This is one observation, answered as soon as the leader of the observed term observes its own
-/// tenure: the HTTPS listener installation wait reads it. A revision barrier follows the leader's
-/// view through its node's exchanges instead.
-async fn completion_view(
-    cluster: &ClusterHandle,
-    consensus: &Observer,
-    interconnect: &Transport,
-    progress: &ApplicationProgressState,
-    local_identity: &ClusterNodeIdentity,
-) -> Option<CompletionView> {
-    let tenure = consensus.current_leader_tenure()?;
-    if tenure.leader_id() == local_identity.node_id() {
-        let mut peers = cluster.availability_state().await.live_identities();
-        peers.insert(local_identity.clone());
-        if consensus.current_leader_tenure().as_ref() != Some(&tenure) {
-            return None;
-        }
-        let held = progress.progress_of(&peers);
-        return Some(CompletionView {
-            tenure,
-            participants: CompletionParticipants {
-                peers,
-                progress: held,
-            },
-        });
-    }
-
-    let response = match interconnect
-        .request(
-            tenure.leader_id(),
-            ApplicationCompletionPeersRequest {
-                term: tenure.term(),
-                held: None,
-            },
-        )
-        .await
-    {
-        Ok(Some(response)) => response,
-        Ok(None) => return None,
-        Err(error) => {
-            Err::<(), _>(error).reported("observe completion peers");
-            return None;
-        }
-    };
-    if consensus.current_leader_tenure().as_ref() != Some(&tenure) {
-        return None;
-    }
-    let participants = accepted_completion_participants(
-        response,
-        tenure.leader_id(),
-        tenure.term(),
-        local_identity,
-    )?;
-    Some(CompletionView {
-        tenure,
-        participants,
-    })
-}
-
 #[derive(Clone, Copy)]
 pub(in crate::application) enum ApplicationRevisionPhase {
     Authoritative,
@@ -322,6 +254,23 @@ impl ApplicationRevisionPhase {
             Self::RuntimeReady => ApplicationProgressPhase::RuntimeReady,
         }
     }
+}
+
+/// What a barrier reads in each participant's progress record: whether the record shows the
+/// barrier's revision done, and why a participant that has not done it cannot.
+trait RecordTarget: Copy {
+    /// Why a participant cannot do the barrier's revision.
+    type Failure: Clone;
+
+    /// Whether `progress` shows `revision`, or a later revision, done.
+    fn is_complete(self, progress: &ApplicationProgress, revision: u64) -> bool;
+
+    /// The failure that keeps `progress` from doing `revision`, absent while none does.
+    fn failure(self, progress: &ApplicationProgress, revision: u64) -> Option<Self::Failure>;
+}
+
+impl RecordTarget for ApplicationRevisionPhase {
+    type Failure = RuntimeApplicationFailure;
 
     /// Whether `progress` reached `revision`, or a later revision, in this phase. A phase the
     /// incarnation has not reached completes no revision.
@@ -339,7 +288,7 @@ impl ApplicationRevisionPhase {
         self,
         progress: &ApplicationProgress,
         revision: u64,
-    ) -> Option<&RuntimeApplicationFailure> {
+    ) -> Option<RuntimeApplicationFailure> {
         match self {
             Self::Authoritative => None,
             Self::RuntimePrepared | Self::RuntimeReady => {
@@ -347,9 +296,60 @@ impl ApplicationRevisionPhase {
                 if failure.revision < revision || self.is_complete(progress, revision) {
                     return None;
                 }
-                Some(failure)
+                Some(failure.clone())
             }
         }
+    }
+}
+
+/// A barrier that waits for every participant's HTTPS listener to install the TLS VHOSTs of its
+/// revision, or of a later one. The listener's latest installation, recorded with the revision its
+/// incarnation prepared or failed to prepare, answers: an installation of an earlier revision, or
+/// none, leaves the participant pending.
+#[derive(Clone, Copy)]
+struct HttpsListenerInstalled;
+
+/// A runtime revision, at or after the one a barrier waits for, that one incarnation's HTTPS
+/// listener could not install.
+#[derive(Clone)]
+struct HttpsListenerFailure {
+    revision: u64,
+    /// The failing incarnation's own description, because the installation ran inside it.
+    reason: String,
+}
+
+impl RecordTarget for HttpsListenerInstalled {
+    type Failure = HttpsListenerFailure;
+
+    fn is_complete(self, progress: &ApplicationProgress, revision: u64) -> bool {
+        let Some(HttpsListenerInstallation::Installed {
+            revision: installed,
+        }) = progress.https_listener()
+        else {
+            return false;
+        };
+        *installed >= revision
+    }
+
+    fn failure(
+        self,
+        progress: &ApplicationProgress,
+        revision: u64,
+    ) -> Option<HttpsListenerFailure> {
+        let Some(HttpsListenerInstallation::Failed {
+            revision: failed,
+            reason,
+        }) = progress.https_listener()
+        else {
+            return None;
+        };
+        if *failed < revision {
+            return None;
+        }
+        Some(HttpsListenerFailure {
+            revision: *failed,
+            reason: reason.clone(),
+        })
     }
 }
 
@@ -373,19 +373,18 @@ impl ApplicationRevisionParticipants<'_> {
     }
 }
 
-/// Why a revision barrier ended before every participant reached its revision.
-pub(in crate::application) enum ApplicationRevisionIncomplete {
-    /// The deadline passed while these nodes had not reached the revision.
+/// Why a revision barrier ended before every participant did its revision. A runtime barrier's
+/// failure is the runtime revision a participant failed to prepare, the default.
+pub(in crate::application) enum ApplicationRevisionIncomplete<F = RuntimeApplicationFailure> {
+    /// The deadline passed while these nodes had not done the revision.
     Timeout { pending_nodes: Vec<ClusterNodeName> },
-    /// A participant failed to prepare the revision, or a later one, and has not prepared it
-    /// since.
-    Failed {
-        node: ClusterNodeName,
-        failure: RuntimeApplicationFailure,
-    },
+    /// A participant cannot do the revision: it failed to prepare the revision, or a later one,
+    /// and has not prepared it since, or its HTTPS listener's latest installation, of the revision
+    /// or a later one, failed.
+    Failed { node: ClusterNodeName, failure: F },
 }
 
-impl ApplicationRevisionIncomplete {
+impl ApplicationRevisionIncomplete<RuntimeApplicationFailure> {
     /// The runtime error of a barrier for preparing runtime revision `revision`.
     pub(in crate::application) fn preparation_error(
         self,
@@ -436,65 +435,6 @@ impl ApplicationRevisionIncomplete {
     }
 }
 
-/// What one live process incarnation answered about its HTTPS listener.
-struct ProbedHttpsListener {
-    identity: ClusterNodeIdentity,
-    installation: HttpsListenerInstallation,
-}
-
-/// Asks every expected incarnation where its HTTPS listener stands against `revision`. The local
-/// incarnation answers in process; a remote incarnation that cannot be reached, or that answers
-/// under another identity, is still pending.
-async fn probe_https_listeners(
-    interconnect: &Transport,
-    certificates: &HttpsListenerCertificates,
-    expected_nodes: &BTreeSet<ClusterNodeIdentity>,
-    local_identity: &ClusterNodeIdentity,
-    revision: u64,
-) -> Vec<ProbedHttpsListener> {
-    let mut probes = FuturesUnordered::new();
-    for expected_identity in expected_nodes {
-        let expected_identity = expected_identity.clone();
-        let is_local = &expected_identity == local_identity;
-        let interconnect = interconnect.clone();
-        let certificates = certificates.clone();
-        probes.push(async move {
-            if is_local {
-                let installation = certificates.installation(revision).await;
-                return ProbedHttpsListener {
-                    identity: expected_identity,
-                    installation,
-                };
-            }
-            let response = interconnect
-                .request(
-                    expected_identity.node_id(),
-                    HttpsListenerInstallationRequest { revision },
-                )
-                .await;
-            let installation = match response {
-                Ok(response) if response.identity == expected_identity => response.installation,
-                Ok(_) => HttpsListenerInstallation::Pending,
-                Err(error) => {
-                    Err::<(), _>(error).reported("observe HTTPS listener installation");
-                    HttpsListenerInstallation::Pending
-                }
-            };
-            ProbedHttpsListener {
-                identity: expected_identity,
-                installation,
-            }
-        });
-    }
-
-    let mut probed = Vec::new();
-    while let Some(listener) = probes.next().await {
-        nervix_primitives::task::consume_budget().await;
-        probed.push(listener);
-    }
-    probed
-}
-
 /// What a revision barrier on one node reads: the leadership and availability view it observes,
 /// the exchanges its node keeps open with other nodes, and the application progress it records and
 /// holds.
@@ -513,35 +453,45 @@ impl<L, A> Clone for BarrierNode<'_, L, A> {
 
 impl<L, A> Copy for BarrierNode<'_, L, A> {}
 
-/// What a barrier waits for: `revision` in `phase`, on `participants`.
+/// What a barrier waits for: `revision` as `reads` judges each participant's record, on
+/// `participants`.
 #[derive(Clone, Copy)]
-struct RevisionTarget<'a> {
+struct RevisionTarget<'a, T> {
     revision: u64,
-    phase: ApplicationRevisionPhase,
+    reads: T,
     participants: ApplicationRevisionParticipants<'a>,
 }
 
-/// What the records a barrier followed answered about its revision: the incarnations that reached
-/// it, and those that failed to prepare it. A phase only advances, so an incarnation that reached
-/// the revision stays complete after the barrier stops following its record.
-#[derive(Default)]
-struct FollowedOutcomes {
+/// What the records a barrier followed answered about its revision: the incarnations that did it,
+/// and those that cannot. An incarnation that did the revision stays complete after the barrier
+/// stops following its record: a phase only advances, and an HTTPS listener that installed the
+/// revision presented its certificates.
+struct FollowedOutcomes<F> {
     completed: BTreeSet<ClusterNodeIdentity>,
-    failed: BTreeMap<ClusterNodeIdentity, RuntimeApplicationFailure>,
+    failed: BTreeMap<ClusterNodeIdentity, F>,
 }
 
-impl RevisionTarget<'_> {
+impl<F> Default for FollowedOutcomes<F> {
+    fn default() -> Self {
+        Self {
+            completed: BTreeSet::new(),
+            failed: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T: RecordTarget> RevisionTarget<'_, T> {
     /// Evaluates one pass over the participants a leader view named: the incarnations that have not
-    /// reached the revision, empty once every participant has, or the failure of one that failed
-    /// to prepare it. A participant completes through `local`, this node's own record, through the
-    /// progress the leader held for it, or through its `followed` record.
+    /// done the revision, empty once every participant has, or the failure of one that cannot. A
+    /// participant completes through `local`, this node's own record, through the progress the
+    /// leader held for it, or through its `followed` record.
     fn evaluate(
         &self,
         participants: CompletionParticipants,
         local: &ApplicationProgress,
         followed: &BTreeMap<ClusterNodeIdentity, ApplicationProgress>,
-        outcomes: &mut FollowedOutcomes,
-    ) -> Result<BTreeSet<ClusterNodeIdentity>, ApplicationRevisionIncomplete> {
+        outcomes: &mut FollowedOutcomes<T::Failure>,
+    ) -> Result<BTreeSet<ClusterNodeIdentity>, ApplicationRevisionIncomplete<T::Failure>> {
         let CompletionParticipants {
             peers: mut expected,
             progress: held,
@@ -557,17 +507,17 @@ impl RevisionTarget<'_> {
             if identity == &local.identity || !expected.contains(identity) {
                 continue;
             }
-            if self.phase.is_complete(record, self.revision) {
+            if self.reads.is_complete(record, self.revision) {
                 outcomes.completed.insert(identity.clone());
                 continue;
             }
-            if let Some(failure) = self.phase.failure(record, self.revision) {
-                outcomes.failed.insert(identity.clone(), failure.clone());
+            if let Some(failure) = self.reads.failure(record, self.revision) {
+                outcomes.failed.insert(identity.clone(), failure);
             }
         }
 
         let mut completed = BTreeSet::new();
-        if self.phase.is_complete(local, self.revision) {
+        if self.reads.is_complete(local, self.revision) {
             completed.insert(local.identity.clone());
         }
         let mut held_by_identity = BTreeMap::new();
@@ -575,7 +525,7 @@ impl RevisionTarget<'_> {
             if progress.identity == local.identity {
                 continue;
             }
-            if self.phase.is_complete(progress, self.revision) {
+            if self.reads.is_complete(progress, self.revision) {
                 completed.insert(progress.identity.clone());
             }
             held_by_identity.insert(progress.identity.clone(), progress);
@@ -588,14 +538,14 @@ impl RevisionTarget<'_> {
             }
         }
 
-        // A pending participant that failed to prepare the revision ends the wait with that
-        // failure: it retries on its own cadence, and the barrier answers why it is not done.
+        // A pending participant that cannot do the revision ends the wait with that failure: it
+        // retries on its own cadence, and the barrier answers why it is not done.
         for identity in &pending {
             let failure = if identity == &local.identity {
-                self.phase.failure(local, self.revision).cloned()
+                self.reads.failure(local, self.revision)
             } else {
                 match held_by_identity.get(identity) {
-                    Some(progress) => self.phase.failure(progress, self.revision).cloned(),
+                    Some(progress) => self.reads.failure(progress, self.revision),
                     None => None,
                 }
             };
@@ -618,10 +568,11 @@ impl RevisionTarget<'_> {
 ///
 /// A required incarnation completes through its own record on this node, through the progress the
 /// leader holds for it, or through its record, which this node's exchanges follow while the barrier
-/// waits for it, unless it is the leader's, which the leader's view carries. The barrier registers for every input before it reads any of them, and then waits
-/// for one of them to change or for its deadline, its only timer: an advance or a report on this
-/// node, an answer of its node's exchanges, a change of its availability view, or a change of its
-/// leadership, an election included.
+/// waits for it, unless it is the leader's, which the leader's view carries. The barrier registers
+/// for every input before it reads any of them, and then waits for one of them to change or for its
+/// deadline, its only timer: an advance or a report on this node, an answer of its node's
+/// exchanges, a change of its availability view, or a change of its leadership, an election
+/// included.
 pub(in crate::application) async fn wait_for_application_revision<L, A>(
     barrier_node: BarrierNode<'_, L, A>,
     revision: u64,
@@ -635,9 +586,24 @@ where
 {
     let target = RevisionTarget {
         revision,
-        phase,
+        reads: phase,
         participants,
     };
+    wait_for_revision_target(barrier_node, target, deadline).await
+}
+
+/// Waits until the record of every required live incarnation shows `target`'s revision done, or
+/// `deadline`, through the inputs [`wait_for_application_revision`] names.
+async fn wait_for_revision_target<L, A, T>(
+    barrier_node: BarrierNode<'_, L, A>,
+    target: RevisionTarget<'_, T>,
+    deadline: nervix_primitives::time::Instant,
+) -> Result<(), ApplicationRevisionIncomplete<T::Failure>>
+where
+    L: ObservedLeadership,
+    A: ObservedAvailability,
+    T: RecordTarget,
+{
     let mut pending_nodes = Vec::new();
     let waited = nervix_primitives::declare_timer!(
         deadline,
@@ -655,15 +621,15 @@ where
 }
 
 impl<L: ObservedLeadership, A: ObservedAvailability> BarrierNode<'_, L, A> {
-    /// The barrier's passes until every participant reached the target or one failed to. Each pass
-    /// writes the nodes it still waits for to `pending_nodes`, which the deadline reports: the
-    /// participants that have not reached it, or the leader, or this node while it knows none,
-    /// while no leader view names them.
-    async fn wait(
+    /// The barrier's passes until every participant did the target's revision or one cannot. Each
+    /// pass writes the nodes it still waits for to `pending_nodes`, which the deadline reports: the
+    /// participants that have not done it, or the leader, or this node while it knows none, while
+    /// no leader view names them.
+    async fn wait<T: RecordTarget>(
         self,
-        target: RevisionTarget<'_>,
+        target: RevisionTarget<'_, T>,
         pending_nodes: &mut Vec<ClusterNodeName>,
-    ) -> Result<(), ApplicationRevisionIncomplete> {
+    ) -> Result<(), ApplicationRevisionIncomplete<T::Failure>> {
         let local_identity = self.progress.identity();
         let mut observer = self.progress.observer();
         let mut leadership = self.leadership.watch();
@@ -888,93 +854,55 @@ impl SessionServiceImpl {
     }
 
     /// Waits until the HTTPS listener of every live process incarnation installed the TLS VHOSTs
-    /// of `revision` or of a later runtime revision. The first incarnation that reports a failed
-    /// installation ends the wait with that failure.
+    /// of `revision` or of a later runtime revision. The first incarnation whose latest
+    /// installation, of `revision` or a later revision, failed ends the wait with that failure.
+    ///
+    /// It is a revision barrier over the incarnations' progress records, which carry each
+    /// listener's latest installation with the revision its incarnation prepared or failed to
+    /// prepare, so it learns of an installation through the inputs of
+    /// [`wait_for_application_revision`] and asks no node again on a timer. Its deadline is its
+    /// only timer.
     pub(in crate::application) async fn wait_for_https_listener_installation(
         &self,
         revision: u64,
     ) -> Result<(), Report<CompletionError>> {
-        let deadline = self.completion_deadline()?;
-        let local_identity = self.inner.application_progress.identity();
-
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let Some(CompletionView {
-                tenure,
-                participants:
-                    CompletionParticipants {
-                        peers: expected_nodes,
-                        ..
-                    },
-            }) = completion_view(
-                &self.inner.cluster,
-                &self.inner.consensus,
-                &self.inner.interconnect,
-                &self.inner.application_progress,
-                &local_identity,
-            )
-            .await
-            else {
-                if nervix_primitives::time::Instant::now() >= deadline {
-                    let pending_node = match self.inner.consensus.current_leader_tenure() {
-                        Some(tenure) => tenure.leader_id().clone(),
-                        None => local_identity.node_id().clone(),
-                    };
-                    return Err(Report::new(CompletionError::HttpsListenerPending {
-                        revision,
-                        pending_nodes: vec![pending_node],
-                    }));
-                }
-                nervix_primitives::expect_lint!(nervix::undeclared_timer, "HTTPS installation wait has no leader view. plain sleep, no other wake. https://app.clickup.com/t/86bd9grhd", nervix_primitives::time::sleep(self.inner.raft_timings.heartbeat_interval())).await;
-                continue;
-            };
-            let probed = probe_https_listeners(
-                &self.inner.interconnect,
-                &self.inner.https_certificates,
-                &expected_nodes,
-                &local_identity,
-                revision,
-            )
+        #[cfg(feature = "testing")]
+        self.inner
+            .runtime
+            .fault_injection()
+            .pause_https_listener_confirmation_if_armed(self.inner.consensus.local_node_id())
             .await;
-
-            let mut pending_nodes = Vec::new();
-            for listener in probed {
-                match listener.installation {
-                    HttpsListenerInstallation::Installed { .. } => {}
-                    HttpsListenerInstallation::Failed {
-                        revision: failed_revision,
-                        reason,
-                    } => {
-                        return Err(Report::new(CompletionError::HttpsListenerInstallation {
-                            node: listener.identity.node_id().clone(),
-                            revision: failed_revision,
-                            reason,
-                        }));
-                    }
-                    HttpsListenerInstallation::Pending => {
-                        pending_nodes.push(listener.identity.node_id().clone());
-                    }
-                }
-            }
-            if pending_nodes.is_empty() {
-                if self.inner.consensus.current_leader_tenure().as_ref() == Some(&tenure) {
-                    return Ok(());
-                }
-                continue;
-            }
-            if nervix_primitives::time::Instant::now() >= deadline {
-                pending_nodes.sort();
-                return Err(Report::new(CompletionError::HttpsListenerPending {
+        let deadline = self.completion_deadline()?;
+        let target = RevisionTarget {
+            revision,
+            reads: HttpsListenerInstalled,
+            participants: ApplicationRevisionParticipants::EveryLiveNode,
+        };
+        let installed = wait_for_revision_target(self.barrier_node(), target, deadline).await;
+        let Err(incomplete) = installed else {
+            return Ok(());
+        };
+        let error = match incomplete {
+            ApplicationRevisionIncomplete::Timeout { pending_nodes } => {
+                CompletionError::HttpsListenerPending {
                     revision,
                     pending_nodes,
-                }));
+                }
             }
-            nervix_primitives::select! {
-                biased;
-                _ = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::sleep_until(deadline)) => {}
-                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Asks each live node again on every heartbeat for confirmation of the HTTPS installation. https://app.clickup.com/t/86bd9grhd", nervix_primitives::time::sleep(self.inner.raft_timings.heartbeat_interval())) => {}
-            }
-        }
+            ApplicationRevisionIncomplete::Failed {
+                node,
+                failure:
+                    HttpsListenerFailure {
+                        revision: failed_revision,
+                        reason,
+                    },
+            } => CompletionError::HttpsListenerInstallation {
+                node,
+                revision: failed_revision,
+                reason,
+            },
+        };
+        Err(Report::new(error))
     }
 
     pub(in crate::application) async fn wait_for_runtime_revision(
@@ -1097,16 +1025,15 @@ mod tests {
     use meticulous::ResultExt as _;
     use nervix_interconnect::{
         ApplicationCompletionPeersResponse, ApplicationProgress, ApplicationProgressPhase,
+        HttpsListenerInstallation,
     };
-    use nervix_models::{
-        ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, ClusterSchedule,
-    };
+    use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName};
 
     use super::{
         super::test_fixtures::{TestService, build_test_service},
         ApplicationRevisionIncomplete, ApplicationRevisionParticipants, ApplicationRevisionPhase,
-        CompletionError, CompletionParticipants, accepted_completion_participants,
-        wait_for_application_revision,
+        CompletionError, CompletionParticipants, HttpsListenerInstalled, RevisionTarget,
+        accepted_completion_participants, wait_for_application_revision, wait_for_revision_target,
     };
 
     /// Only an authoritative revision some live node had not applied by the barrier's deadline is
@@ -1283,30 +1210,93 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn the_https_listener_barrier_waits_until_the_listener_installs_the_revision() {
+    async fn the_https_listener_barrier_reads_each_listeners_latest_installation_in_its_record() {
         let bound = Duration::from_secs(30);
         let TestService { service, path, .. } =
             nervix_primitives::time::timeout(bound, build_test_service(false))
                 .await
                 .assured("the listener barrier fixture starts within its test deadline");
-        let certificates = service.inner.https_certificates.clone();
+        let progress = service.inner.application_progress.clone();
+        let local = progress.identity();
         let mut barrier = Box::pin(service.wait_for_https_listener_installation(4));
 
         assert!(
             futures_util::poll!(barrier.as_mut()).is_pending(),
             "no listener installed revision 4 yet"
         );
-        nervix_primitives::time::timeout(
-            bound,
-            certificates.install(4, &ClusterSchedule::default()),
-        )
-        .await
-        .assured("the listener installs within its test deadline")
-        .expect("a runtime state without TLS VHOSTs installs");
+        progress.record_runtime_prepared(
+            3,
+            Some(HttpsListenerInstallation::Installed { revision: 3 }),
+        );
+        assert!(
+            futures_util::poll!(barrier.as_mut()).is_pending(),
+            "an installation of an earlier revision leaves the listener pending"
+        );
+        progress.record_runtime_prepared(
+            4,
+            Some(HttpsListenerInstallation::Installed { revision: 4 }),
+        );
         nervix_primitives::time::timeout(bound, barrier)
             .await
             .assured("the listener barrier completes within its test deadline")
-            .expect("the barrier completes once the listener installed revision 4");
+            .expect("the barrier completes once the record holds the listener's revision 4");
+
+        let reason = "failed to load TLS resource 'tls_bundle@2' for VHOST 'edge'";
+        progress.fail_runtime(
+            5,
+            "the domain could not be rebuilt".to_owned(),
+            Some(HttpsListenerInstallation::Failed {
+                revision: 5,
+                reason: reason.to_owned(),
+            }),
+        );
+        for waited in [5, 4] {
+            let failed = nervix_primitives::time::timeout(
+                bound,
+                service.wait_for_https_listener_installation(waited),
+            )
+            .await
+            .assured("a failed installation ends the barrier within its test deadline");
+            let Err(error) = failed else {
+                panic!("a failed installation of revision 5 cannot confirm revision {waited}");
+            };
+            let CompletionError::HttpsListenerInstallation {
+                node,
+                revision,
+                reason: reported,
+            } = error.current_context()
+            else {
+                panic!(
+                    "the barrier for revision {waited} ends with the installation failure: \
+                     {error:?}"
+                );
+            };
+            assert_eq!(node, local.node_id());
+            assert_eq!(*revision, 5, "the failure names the revision that failed");
+            assert_eq!(
+                reported, reason,
+                "the failure keeps the node's own description"
+            );
+        }
+
+        let elapsed = nervix_primitives::time::Instant::now();
+        let Err(ApplicationRevisionIncomplete::Timeout { pending_nodes }) =
+            wait_for_revision_target(
+                service.barrier_node(),
+                RevisionTarget {
+                    revision: 6,
+                    reads: HttpsListenerInstalled,
+                    participants: ApplicationRevisionParticipants::EveryLiveNode,
+                },
+                elapsed,
+            )
+            .await
+        else {
+            panic!(
+                "a listener that has not attempted revision 6 holds the barrier to its deadline"
+            );
+        };
+        assert_eq!(pending_nodes, vec![local.node_id().clone()]);
 
         drop(service);
         std::fs::remove_dir_all(&path).expect("the test database directory is removed");

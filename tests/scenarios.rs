@@ -15656,6 +15656,7 @@ async fn then_runtime_installation_is_paused(world: &mut ScenarioWorld, node_id:
 #[when(expr = "runtime installation on node {string} is released")]
 async fn when_runtime_installation_is_released(world: &mut ScenarioWorld, node_id: String) {
     let node_id = expand_placeholders(world, &node_id);
+    world.background_plexus_unblocked_at = Some(Instant::now());
     world
         .fault_injection
         .release_runtime_installation_pause(&crate::common::cluster::node_name(&node_id));
@@ -17982,6 +17983,53 @@ async fn given_https_listener_installation_failure(world: &mut ScenarioWorld, no
     world
         .fault_injection
         .fail_next_https_listener_installation_on(crate::common::cluster::node_name(&node_id));
+}
+
+/// Holds the next command on `node_id` that confirms its HTTPS listeners just before it reads any
+/// listener's installation, so the scenario can change the cluster between the command's runtime
+/// readiness and its confirmation.
+#[given(expr = "the next HTTPS listener confirmation on node {string} pauses")]
+async fn given_https_listener_confirmation_pauses(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .pause_https_listener_confirmation_on(crate::common::cluster::node_name(&node_id));
+}
+
+#[then(expr = "within {string} the HTTPS listener confirmation pause on node {string} is reached")]
+async fn then_https_listener_confirmation_pause_is_reached(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let bound = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    nervix_primitives::time::timeout(
+        bound,
+        world
+            .fault_injection
+            .wait_for_https_listener_confirmation_pause(&crate::common::cluster::node_name(
+                &node_id,
+            )),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "no command on node '{node_id}' reached its HTTPS listener confirmation in {duration}"
+        )
+    });
+}
+
+#[when(expr = "the HTTPS listener confirmation pause on node {string} is released")]
+async fn when_https_listener_confirmation_pause_is_released(
+    world: &mut ScenarioWorld,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    world.background_plexus_unblocked_at = Some(Instant::now());
+    world
+        .fault_injection
+        .release_https_listener_confirmation_pause(&crate::common::cluster::node_name(&node_id));
 }
 
 #[then(expr = "the resource installation pause on node {string} is reached")]
