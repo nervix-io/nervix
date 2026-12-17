@@ -120,6 +120,8 @@ pub use duplex::{
     ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
     DuplexSender, EncodedMessage,
 };
+#[cfg(feature = "testing")]
+pub(crate) use links::ACKNOWLEDGEMENT_LINK_BREAK;
 pub use links::MemberLink;
 #[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
 pub(crate) use links::MemberLinks;
@@ -156,6 +158,14 @@ const CONTROL_PATH: &str = "/v1/control";
     )
 )]
 const STREAM_PATH: &str = "/v1/stream";
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "this path selects a bulk stream that waits for receiver admission"
+    )
+)]
+const WAITING_STREAM_PATH: &str = "/v1/stream/wait";
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
@@ -2115,6 +2125,9 @@ impl TransportState {
             let lease = self.lease(node_id, class, subquota, None).await?;
             match envelope {
                 Envelope::Ack(ack) => {
+                    #[cfg(feature = "testing")]
+                    self.break_armed_link_for_test(node_id, ACKNOWLEDGEMENT_LINK_BREAK, &lease)
+                        .await;
                     {
                         let owner = lease
                             .connection
@@ -2553,9 +2566,11 @@ impl TransportState {
                 break;
             };
             let (request, mut response) = accepted.map_err(TransportError::from)?;
+            let waits_for_stream_slot =
+                peer.class == PoolClass::Bulk && request.uri().path() == WAITING_STREAM_PATH;
             let admission = match StdArc::clone(&stream_slots).try_acquire_owned() {
                 Ok(stream_slot) => Ok(stream_slot),
-                Err(_) if control::wants_capacity_notice(&request) => {
+                Err(_) if waits_for_stream_slot || control::wants_capacity_notice(&request) => {
                     Err(StdArc::clone(&stream_slots))
                 }
                 Err(_) => {
@@ -2572,6 +2587,9 @@ impl TransportState {
                     match admission {
                         Ok(_stream_slot) => {
                             state.clone().handle_stream(peer.clone(), request, response).await
+                        }
+                        Err(slots) if waits_for_stream_slot => {
+                            state.clone().handle_waiting_byte_stream(peer.clone(), request, response, slots).await
                         }
                         Err(slots) => control::notify_capacity(&slots, request, response).await,
                     }
@@ -2606,7 +2624,7 @@ impl TransportState {
             return Ok(());
         }
         let path = request.uri().path().to_string();
-        if path == STREAM_PATH {
+        if path == STREAM_PATH || (path == WAITING_STREAM_PATH && peer.class == PoolClass::Bulk) {
             self.handle_stream_request(
                 peer.node_id,
                 peer.advertised_host,

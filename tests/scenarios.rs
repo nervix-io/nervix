@@ -104,7 +104,10 @@ use nervix_server::{
         TerminalTeardownStep, run_server_process,
     },
     memory_pressure::MemoryPressureConfig,
-    runtime::revision_index_inspection::{StoredRevisionIndex, read_stored_revision_index},
+    runtime::{
+        OnnxRuntimeTelemetry,
+        revision_index_inspection::{StoredRevisionIndex, read_stored_revision_index},
+    },
 };
 use nervix_test_environment::{
     ContainerMode, DependencyEnvironment, TestParallelism, TestParallelismArgs,
@@ -201,6 +204,7 @@ use crate::common::{
         ScenarioWeight, prioritize_features,
     },
     scenario_shard::{ScenarioShard, ScenarioShardArgs},
+    scenario_steps::StepPublisher,
     server_process::{
         HeldResourceUpload, HeldUploadProgress, ServerProcess, ServerProcessHttpLoad,
         ServerProcessLaunch, ServerProcessOption, describe_exit,
@@ -303,6 +307,7 @@ mod pulsar_subscription_types;
 mod pulsar_subscriptions;
 mod rabbitmq_access;
 mod rabbitmq_envelope;
+mod rabbitmq_message_size;
 mod rabbitmq_no_ack_window;
 mod rabbitmq_properties;
 mod redis_tls;
@@ -310,6 +315,7 @@ mod relay_partitions;
 mod restarted_voter;
 mod runtime_settings;
 mod schedule_records;
+mod session_leadership;
 mod session_protocol;
 mod session_settings;
 mod session_tls;
@@ -551,6 +557,8 @@ struct ScenarioWorld {
         Option<nervix_test_environment::restartable_rabbitmq::RestartableRabbitMq>,
     rabbitmq_publisher_connection: Option<String>,
     kafka_producers: kafka_producers::KafkaProducers,
+    /// The sessions the scenario watches leadership through.
+    session_leadership: session_leadership::LeadershipWatchers,
     pulsar_producers: pulsar_producers::PulsarProducers,
     mqtt_fixture_publication: Option<mqtt_fixtures::Publication>,
     postgres_fixture_locks: Option<postgres_fixtures::HeldLocks>,
@@ -740,8 +748,14 @@ struct ScenarioWorld {
     scripted_zeromq_listener: Option<zeromq_peers::ScriptedZeroMqListener>,
     /// ZeroMQ PUSH peers connected to the ingest endpoint, in the order they connected.
     zeromq_pushers: Vec<zeromq::PushSocket>,
+    /// Raw connections to a node's listening ZeroMQ endpoint that never send their greeting, in
+    /// the order they connected.
+    silent_zeromq_peers: Vec<zeromq_peers::SilentZeroMqPeer>,
     /// A ZeroMQ PULL peer holding a connection to the listening emission endpoint.
     zeromq_emission_puller: Option<zeromq_peers::ZeroMqEmissionPuller>,
+    /// A scripted ZeroMQ PULL peer that sends heartbeats, connected to the emission endpoint or
+    /// listening on it.
+    heartbeating_zeromq_puller: Option<zeromq_peers::HeartbeatingZeroMqPuller>,
     /// The address this scenario's nodes bind a syslog listener to.
     syslog_ingest: NodeBoundSlot,
     syslog_emit_addr: String,
@@ -5238,6 +5252,111 @@ fn then_command_reports_the_linked_module(world: &mut ScenarioWorld) {
     );
 }
 
+/// A server process whose startup probe of `library` opens a FIFO nothing writes to. Opening it waits
+/// for a writer that never comes, as opening a library on storage that stopped answering does. The
+/// node detection timeout is short, so the start is given up well inside the exit bound.
+#[when(
+    regex = r"^a nervix-server process is started whose (ONNX Runtime|GPU) library never opens$"
+)]
+async fn when_server_process_whose_probe_library_never_opens(
+    world: &mut ScenarioWorld,
+    library: String,
+) {
+    assert!(
+        world.temp_root.is_none(),
+        "the stuck library is the only scenario file of a server process"
+    );
+    let root = crate::common::runner_offload::off_the_runner(|| {
+        tempfile::Builder::new()
+            .prefix("nervix-stuck-library-")
+            .tempdir()
+            .expect("the scenario owns its library directory")
+    })
+    .await;
+    let (fifo, environment) = match library.as_str() {
+        "ONNX Runtime" => {
+            let fifo = root.path().join("libonnxruntime.so");
+            let environment = ServerProcessOption::Environment {
+                variable: "ORT_DYLIB_PATH".to_owned(),
+                value: fifo.display().to_string(),
+            };
+            (fifo, environment)
+        }
+        "GPU" => {
+            // NVML is opened by its soname through the loader's search path, which tries the
+            // directories of LD_LIBRARY_PATH first.
+            let fifo = root.path().join("libnvidia-ml.so.1");
+            let environment = ServerProcessOption::Environment {
+                variable: "LD_LIBRARY_PATH".to_owned(),
+                value: root.path().display().to_string(),
+            };
+            (fifo, environment)
+        }
+        other => unreachable!("the step's pattern admits no library {other}"),
+    };
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU)
+        .unwrap_or_else(|error| panic!("failed to create {}: {error}", fifo.display()));
+    world.temp_root = Some(root);
+    let options = [
+        environment,
+        ServerProcessOption::Written {
+            option: "--node-property-detection-timeout".to_owned(),
+            value: "1s".to_owned(),
+        },
+    ];
+    start_server_process_without_waiting(world, ServerProcessLaunch::Direct, &options).await;
+}
+
+/// The refusal a server process logs when node property detection did not finish within its
+/// timeout names, among the probes that had not answered, the `probe` the scenario made stick. A
+/// probe stuck in the dynamic loader also holds back the other probes' library loads, so the
+/// refusal may name them as well.
+#[then(
+    regex = r"^the server process refused its start within (\S+) because the (CPU model|GPU|ONNX Runtime) probe did not answer$"
+)]
+fn then_server_process_refused_its_start_because_a_probe_did_not_answer(
+    world: &mut ScenarioWorld,
+    timeout: String,
+    probe: String,
+) {
+    let process = world
+        .server_process
+        .as_ref()
+        .expect("a nervix-server process must be started first");
+    let log = process
+        .log()
+        .unwrap_or_else(|error| panic!("the server process log is unreadable: {error}"));
+    let prefix = format!(
+        "the startup preflight refused this node: node property detection did not finish within \
+         node-property-detection-timeout ({timeout}): the "
+    );
+    let Some(named) = log
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix.as_str()))
+    else {
+        panic!(
+            "nervix-server did not log a detection refusal starting {prefix:?}\n{}",
+            process.log_tail()
+        );
+    };
+    let named = match named.strip_suffix(" probes did not answer") {
+        Some(several) => several,
+        None => named
+            .strip_suffix(" probe did not answer")
+            .unwrap_or_else(|| {
+                panic!("the detection refusal ends without naming its probes: {named:?}")
+            }),
+    };
+    let probes: Vec<&str> = named
+        .split(", ")
+        .flat_map(|part| part.split(" and "))
+        .collect();
+    assert!(
+        probes.contains(&probe.as_str()),
+        "the detection refusal names {probes:?}, not the {probe} probe"
+    );
+}
+
 #[given("a nervix-server process enforces the FIPS model library policy with a replacement")]
 async fn given_server_enforces_the_fips_model_library_policy(world: &mut ScenarioWorld) {
     let replacement = std::env::var("ORT_DYLIB_PATH")
@@ -6328,6 +6447,28 @@ fn then_server_process_log_does_not_contain(world: &mut ScenarioWorld, fragment:
         !log.contains(&fragment),
         "nervix-server logged {fragment:?}\n{}",
         process.log_tail()
+    );
+}
+
+/// Nothing the process loaded wrote to the cache directory its environment named, as ONNX
+/// Runtime's telemetry writes its device identifier and its queue of unsent events there.
+/// Asserted once the process has exited, so nothing can still write there.
+#[then("the server process wrote nothing to its cache directory")]
+fn then_server_process_wrote_nothing_to_its_cache_directory(world: &mut ScenarioWorld) {
+    let process = world
+        .server_process
+        .as_ref()
+        .expect("a nervix-server process must be started first");
+    assert!(
+        process.has_exited(),
+        "a directory is only known to stay empty for a process that has exited"
+    );
+    let entries = process.cache_directory_entries().unwrap_or_else(|error| {
+        panic!("the server process cache directory is unreadable: {error}")
+    });
+    assert!(
+        entries.is_empty(),
+        "nervix-server wrote to its cache directory: {entries:?}"
     );
 }
 
@@ -7603,6 +7744,7 @@ impl IngestorLogicTransportFixture {
         CONFIG {
           'addr' = '{{zeromq_ingest_addr}}',
           'bind' = 'true',
+          'handshake_timeout_ms' = '30000',
           'max_connections' = '16',
           'max_message_size' = '16777216'
         };
@@ -12024,6 +12166,32 @@ async fn then_pending_entity_drain_is_observed(world: &mut ScenarioWorld, domain
     }
 }
 
+#[given(expr = "the next domain drain waiting for work in domain {string} is observed")]
+fn given_next_pending_domain_drain_is_observed(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    world
+        .fault_injection
+        .observe_next_pending_domain_drain(domain);
+}
+
+#[then(expr = "the domain drain waiting for work in domain {string} is observed")]
+async fn then_pending_domain_drain_is_observed(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    if nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world.fault_injection.wait_for_pending_domain_drain(&domain),
+    )
+    .await
+    .is_err()
+    {
+        panic!("no drain of {domain} found a node still holding work");
+    }
+}
+
 #[given(expr = "the next pending entity drain in domain {string} is forced to time out")]
 async fn given_next_pending_entity_drain_is_forced_to_time_out(
     world: &mut ScenarioWorld,
@@ -15002,6 +15170,82 @@ async fn when_application_progress_reports_are_released(
         .release_application_progress_reports_from(&node_id);
 }
 
+/// The progress requests `node` sent and got an answer or a failure for so far, those answered at
+/// once and those whose answer was held, the reports and exchanges of command completion among them.
+async fn completed_progress_requests(world: &ScenarioWorld, node_id: &str) -> f64 {
+    const FAMILIES: [&str; 2] = [
+        "nervix_interconnect_requests_total",
+        "nervix_interconnect_held_requests_total",
+    ];
+    let progress = [String::from("operation=\"progress\"")];
+    let mut completed = 0.0;
+    for family in FAMILIES {
+        completed += world
+            .cluster()
+            .sum_observability_metric(node_id, family, &progress)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("node '{node_id}' did not expose its {family}: {error}")
+            });
+    }
+    completed
+}
+
+/// Counts the progress requests `node` completes across `window`. A barrier that waits while
+/// nothing changes asks nothing again, so only a request a change causes counts.
+#[then(expr = "node {string} completes at most {int} progress requests in the next {string}")]
+async fn then_node_completes_at_most_progress_requests(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    at_most: u32,
+    window: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let window = parse_duration_text(&window).expect("step duration must be a valid duration");
+    let before = completed_progress_requests(world, &node_id).await;
+    nervix_primitives::time::sleep(window).await;
+    let after = completed_progress_requests(world, &node_id).await;
+    let completed = after - before;
+    append_cucumber_log_line(&format!(
+        "node {node_id} completed {completed} progress requests in {window:?}"
+    ));
+    assert!(
+        completed <= f64::from(at_most),
+        "node '{node_id}' completed {completed} progress requests in {window:?}, more than \
+         {at_most}: a barrier that waits while nothing changes asks no node again"
+    );
+}
+
+/// Checks that `node` completed at least `at_least` progress requests whose answer was held, the
+/// completion exchanges it kept open while a barrier waited.
+#[then(expr = "node {string} completed at least {int} held progress requests")]
+async fn then_node_completed_held_progress_requests(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    at_least: u32,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let progress = [String::from("operation=\"progress\"")];
+    let held = world
+        .cluster()
+        .sum_observability_metric(
+            &node_id,
+            "nervix_interconnect_held_requests_total",
+            &progress,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            panic!("node '{node_id}' did not expose its held progress requests: {error}")
+        });
+    append_cucumber_log_line(&format!(
+        "node {node_id} completed {held} held progress requests"
+    ));
+    assert!(
+        held >= f64::from(at_least),
+        "node '{node_id}' completed {held} held progress requests, fewer than {at_least}"
+    );
+}
+
 #[then(expr = "within {string} the background Plexus execution succeeds after the release")]
 async fn then_background_plexus_execution_succeeds_after_the_release(
     world: &mut ScenarioWorld,
@@ -15181,6 +15425,49 @@ async fn then_node_answers_the_revisions_another_node_made_ready(
             Instant::now() < deadline,
             "node '{target}' did not answer node '{querier}' the revisions node '{reference}' \
              made ready within {duration}; last observation: {observation}"
+        );
+        nervix_primitives::time::sleep(LEADER_POLL_INTERVAL).await;
+    }
+}
+
+/// Waits until `target`'s own record holds at least the authoritative revision `reference`'s own
+/// record holds, each read from its node, so no report of `target`'s is still owed a later
+/// authoritative revision.
+#[then(
+    expr = "within {string} node {string} applied the authoritative revision node {string} applied"
+)]
+async fn then_node_applied_the_authoritative_revision_another_applied(
+    world: &mut ScenarioWorld,
+    duration: String,
+    target: String,
+    reference: String,
+) {
+    let target = expand_placeholders(world, &target);
+    let reference = expand_placeholders(world, &reference);
+    let deadline = Instant::now()
+        + parse_duration_text(&duration).expect("step duration must be a valid duration");
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let reference_answer = query_application_progress(world, &reference, &reference).await;
+        let target_answer = query_application_progress(world, &target, &target).await;
+        if let (Ok(reference_answer), Ok(target_answer)) = (&reference_answer, &target_answer)
+            && let Some(revision) = reference_answer.authoritative
+            && target_answer
+                .authoritative
+                .is_some_and(|applied| applied >= revision)
+        {
+            append_cucumber_log_line(&format!(
+                "node '{target}' applied authoritative revision {:?}, at least the {revision} \
+                 node '{reference}' applied",
+                target_answer.authoritative
+            ));
+            return;
+        }
+        let observation = format!("reference {reference_answer:?}, target {target_answer:?}");
+        assert!(
+            Instant::now() < deadline,
+            "node '{target}' did not apply the authoritative revision node '{reference}' applied \
+             within {duration}; last observation: {observation}"
         );
         nervix_primitives::time::sleep(LEADER_POLL_INTERVAL).await;
     }
@@ -15434,6 +15721,46 @@ async fn when_runtime_installation_is_paused_on_every_node(world: &mut ScenarioW
     }
 }
 
+/// Holds the next wait for a committed change on a node between two of its rounds: after a round
+/// whose barriers waited out their whole budget with a live node still short of the change, before
+/// the next round begins. A scenario changes what the next round finds while the node sits there.
+#[given(expr = "the next wait for a committed change on node {string} pauses between two rounds")]
+fn given_completion_round_pauses(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .pause_next_completion_round_on(crate::common::cluster::node_name(&node_id));
+}
+
+#[then(expr = "within {string} node {string} reaches the pause between two rounds")]
+async fn then_completion_round_pause_is_reached(
+    world: &mut ScenarioWorld,
+    within: String,
+    node_id: String,
+) {
+    let bound = parse_duration_text(&within).expect("the step's bound is a valid duration");
+    let node_id = expand_placeholders(world, &node_id);
+    nervix_primitives::time::timeout(
+        bound,
+        world
+            .fault_injection
+            .wait_for_completion_round_pause(&crate::common::cluster::node_name(&node_id)),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("node '{node_id}' did not reach the pause between two rounds within {within}")
+    });
+}
+
+#[when(expr = "the pause between two rounds on node {string} is released")]
+fn when_completion_round_pause_is_released(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world.background_plexus_unblocked_at = Some(Instant::now());
+    world
+        .fault_injection
+        .release_completion_round_pause(&crate::common::cluster::node_name(&node_id));
+}
+
 #[when("runtime installation on every node is released")]
 async fn when_runtime_installation_is_released_on_every_node(world: &mut ScenarioWorld) {
     for node_id in world.cluster().node_ids() {
@@ -15614,6 +15941,8 @@ fn link_break_request(request: &str) -> LinkBreakRequest {
             LinkBreakRequest::SubscriptionInterestVisibility
         }
         "domain clock progress" => LinkBreakRequest::DomainClockProgress,
+        "record acknowledgement" => LinkBreakRequest::RecordAcknowledgement,
+        "application progress report" => LinkBreakRequest::ApplicationProgressReport,
         other => panic!("no scenario breaks a link under a request named '{other}'"),
     }
 }
@@ -15631,6 +15960,32 @@ fn when_link_breaks_under_next_request(
         crate::common::cluster::node_name(&node_id),
         link_break_request(&request),
     );
+}
+
+/// Waits for a sender to take the link break armed under `request` to `node_id`, and for its
+/// link to break, so a scenario that releases several senders knows which one took it.
+#[then(expr = "within {string} the link to node {string} broke under a {string}")]
+async fn then_link_eventually_broke_under_request(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+    request: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let bound = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let receiver = crate::common::cluster::node_name(&node_id);
+    let request_kind = link_break_request(&request);
+    let deadline = Instant::now() + bound;
+    while !world
+        .fault_injection
+        .link_broke_under(&receiver, request_kind)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "no node broke its link to node '{node_id}' under a {request} within {duration}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[then(expr = "the link to node {string} broke under a {string}")]
@@ -15714,6 +16069,31 @@ async fn then_consensus_connectivity_restored_once_node_led(
                  {error}"
             )
         });
+}
+
+#[when(expr = "another task holds the gossip state of node {string} for {string} at a time")]
+async fn when_gossip_state_is_held_in_turns(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    hold: String,
+) {
+    let hold = parse_duration_text(&hold).expect("step duration must be a valid duration");
+    let node_id = crate::common::cluster::node_name(&expand_placeholders(world, &node_id));
+    world
+        .fault_injection
+        .hold_gossip_state_in_turns(node_id.clone(), hold);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(30),
+        world.fault_injection.wait_for_gossip_state_turn(&node_id),
+    )
+    .await
+    .expect("no task took the gossip state of the node");
+}
+
+#[when(expr = "the gossip state of node {string} is left free")]
+async fn when_gossip_state_is_left_free(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = crate::common::cluster::node_name(&expand_placeholders(world, &node_id));
+    world.fault_injection.leave_gossip_state_free(&node_id);
 }
 
 #[when(expr = "gossip exchanges involving node {string} are restored")]
@@ -22738,6 +23118,139 @@ async fn given_named_client_is_connected_to_node_with_timeouts(
     );
 }
 
+/// Connects a named client, without seeds, whose `restoration-backoff` and
+/// `restoration-max-backoff` are the step's, so a scenario can tell a restoration the server
+/// announces from one the client sends again only after its own wait.
+#[given(
+    expr = "client {string} is connected to node {string} with a restoration backoff of {string} \
+            up to {string}"
+)]
+async fn given_named_client_is_connected_to_node_with_restoration_backoff(
+    world: &mut ScenarioWorld,
+    name: String,
+    node_id: String,
+    backoff: String,
+    max_backoff: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let grpc_uri = world
+        .cluster()
+        .grpc_uri(&node_id)
+        .expect("failed to resolve client node gRPC URI");
+    let backoff = RestorationBackoffOptions::parse(&backoff, &max_backoff);
+    connect_named_client_with_restoration_backoff(world, name, grpc_uri, false, backoff).await;
+}
+
+/// As `client {string} is connected to node {string} with a restoration backoff of {string} up to
+/// {string}`, through `grpc_uri` and with every cluster node as a seed, so the session can move
+/// to another node while its restorations keep the step's backoff.
+#[given(
+    expr = "client {string} is connected to {string} with cluster seeds and a restoration backoff \
+            of {string} up to {string}"
+)]
+async fn given_named_client_is_connected_with_seeds_and_restoration_backoff(
+    world: &mut ScenarioWorld,
+    name: String,
+    grpc_uri: String,
+    backoff: String,
+    max_backoff: String,
+) {
+    let grpc_uri = expand_placeholders(world, &grpc_uri);
+    let backoff = RestorationBackoffOptions::parse(&backoff, &max_backoff);
+    connect_named_client_with_restoration_backoff(world, name, grpc_uri, true, backoff).await;
+}
+
+/// The client restoration backoff a scenario step configures.
+#[derive(Clone, Copy)]
+struct RestorationBackoffOptions {
+    first: Duration,
+    ceiling: Duration,
+}
+
+impl RestorationBackoffOptions {
+    fn parse(first: &str, ceiling: &str) -> Self {
+        Self {
+            first: parse_duration_text(first)
+                .expect("the step's restoration backoff is a valid duration"),
+            ceiling: parse_duration_text(ceiling)
+                .expect("the step's restoration backoff ceiling is a valid duration"),
+        }
+    }
+}
+
+async fn connect_named_client_with_restoration_backoff(
+    world: &mut ScenarioWorld,
+    name: String,
+    grpc_uri: String,
+    cluster_seeds: bool,
+    backoff: RestorationBackoffOptions,
+) {
+    let name = expand_placeholders(world, &name);
+    let mut options =
+        client_connect_options(&grpc_uri).expect("failed to build client tls options");
+    options.restoration_backoff = backoff.first;
+    options.restoration_max_backoff = backoff.ceiling;
+    if cluster_seeds {
+        for seed_node in world.cluster().node_ids() {
+            let seed_uri = world
+                .cluster()
+                .grpc_uri(&seed_node)
+                .expect("failed to resolve seed node gRPC URI");
+            options
+                .seed_servers
+                .push(url::Url::parse(&seed_uri).expect("cluster gRPC seed URIs are valid URLs"));
+        }
+    }
+    let client = Client::connect_with_options(&grpc_uri, client_domain(&world.domain), options)
+        .await
+        .unwrap_or_else(|error| {
+            panic!("failed to connect client '{name}' to '{grpc_uri}': {error}")
+        });
+    assert!(
+        world
+            .transaction_clients
+            .insert(name.clone(), client)
+            .is_none(),
+        "client '{name}' is already connected"
+    );
+}
+
+/// How long a step waits for a restored consumer, producer or subscription before it gives up
+/// measuring: past the longest restoration backoff a scenario configures, so a restoration that
+/// waits out that backoff still yields a measured delay rather than an expired wait.
+const RESTORATION_MEASUREMENT_WAIT: Duration = Duration::from_secs(180);
+
+/// Waits until `restored` reports the restoration of `what` complete and returns how long after
+/// timestamp placeholder `anchor` it was first seen complete. `describe` renders the state the
+/// failure message shows when the restoration does not complete within
+/// [`RESTORATION_MEASUREMENT_WAIT`].
+pub(crate) async fn measured_restoration_delay(
+    world: &ScenarioWorld,
+    anchor: &str,
+    what: &str,
+    mut restored: impl FnMut() -> bool,
+    describe: impl Fn() -> String,
+) -> Duration {
+    let deadline = Instant::now() + RESTORATION_MEASUREMENT_WAIT;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        if restored() {
+            let delay = backup::branch_state::elapsed_since_saved_instant(world, anchor);
+            append_cucumber_log_line(&format!(
+                "restoration measured: {what} restored {delay:?} after timestamp placeholder \
+                 '{anchor}'"
+            ));
+            return delay;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what} was not restored within {RESTORATION_MEASUREMENT_WAIT:?}; it is {}",
+            describe()
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[given(expr = "client {string} is connected to node {string} with cluster seeds")]
 async fn given_named_client_is_connected_with_cluster_seeds(
     world: &mut ScenarioWorld,
@@ -24514,14 +25027,124 @@ async fn then_transaction_eventually_has_state(
     transaction_id: String,
     expected_state: String,
 ) {
+    // A state such as EXPIRED arrives only after a configured timer, and a loaded node reports it
+    // later still. The wait ends as soon as the state is listed, so its bound is generous.
+    wait_for_transaction_state(
+        world,
+        transaction_id,
+        expected_state,
+        Duration::from_secs(60),
+    )
+    .await;
+}
+
+/// The state arrives within `bound` of this step, so a transaction whose deadline passes during
+/// the scenario reaches it close to that instant rather than at some later look.
+#[then(expr = "transaction {string} reaches state {string} within {string}")]
+async fn then_transaction_reaches_state_within(
+    world: &mut ScenarioWorld,
+    transaction_id: String,
+    expected_state: String,
+    bound: String,
+) {
+    let bound = parse_duration_text(&bound).expect("the bound must be a duration");
+    wait_for_transaction_state(world, transaction_id, expected_state, bound).await;
+}
+
+/// Within `bound` of this step the node applies no command execution any more: a leader resumed
+/// what a previous leader left applying, measured from the moment it was elected.
+#[then(expr = "node {string} has no applying command execution within {string}")]
+async fn then_node_has_no_applying_command_execution_within(
+    world: &mut ScenarioWorld,
+    node: String,
+    bound: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let bound = parse_duration_text(&bound).expect("the bound must be a duration");
+    let started = Instant::now();
+    let deadline = started + bound;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let applying = world
+            .cluster()
+            .read_observability_metric(
+                &node,
+                "nervix_command_execution_records",
+                &["state=\"applying\"".to_string()],
+            )
+            .await
+            .assured("every node reports its command execution history");
+        if applying == 0.0 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node '{node}' still applies {applying} command executions {bound:?} after the step \
+             began"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The passes each control-plane maintenance loop of `node` has run, by loop.
+async fn maintenance_passes(world: &ScenarioWorld, node: &str) -> Vec<f64> {
+    let mut passes = Vec::new();
+    for maintenance in ["leader", "archive_retention", "restore_staging"] {
+        nervix_primitives::task::consume_budget().await;
+        let count = world
+            .cluster()
+            .read_observability_metric(
+                node,
+                "nervix_control_plane_maintenance_passes_total",
+                &[format!("loop=\"{maintenance}\"")],
+            )
+            .await
+            .assured("every node reports its maintenance passes");
+        passes.push(count);
+    }
+    passes
+}
+
+/// No maintenance loop of the node runs a pass for a whole `window` while nothing changes. A
+/// node that just finished other work may still run the passes that work owes, so the window is
+/// looked for within a generous bound rather than required to start now.
+#[then(expr = "node {string} runs no maintenance pass for {string}")]
+async fn then_node_runs_no_maintenance_pass(
+    world: &mut ScenarioWorld,
+    node: String,
+    window: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let window = parse_duration_text(&window).expect("the window must be a duration");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let before = maintenance_passes(world, &node).await;
+        nervix_primitives::time::sleep(window).await;
+        let after = maintenance_passes(world, &node).await;
+        if before == after {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node '{node}' kept running maintenance passes on an idle cluster: {before:?} became \
+             {after:?} within {window:?}"
+        );
+    }
+}
+
+async fn wait_for_transaction_state(
+    world: &mut ScenarioWorld,
+    transaction_id: String,
+    expected_state: String,
+    bound: Duration,
+) {
     let transaction_id = expand_placeholders(world, &transaction_id);
     let expected_state = expand_placeholders(world, &expected_state).to_ascii_uppercase();
+    let deadline = Instant::now() + bound;
     let leader = current_leader_node(world).await;
     let expected_id = format!("id={transaction_id}");
     let expected_state_fragment = format!("state={expected_state}");
-    // A state such as EXPIRED arrives only after a configured timer, and a loaded node reports it
-    // later still. The wait ends as soon as the state is listed, so its bound is generous.
-    let deadline = Instant::now() + Duration::from_secs(60);
     let mut last_output = String::new();
     loop {
         nervix_primitives::task::consume_budget().await;
@@ -25961,7 +26584,7 @@ impl UnacknowledgedSourceFixture {
                 r#"
       CREATE RABBITMQ CLIENT unacknowledged_client CONFIG {
         'addr' = '{{rabbitmq_addr}}'
-      };"#
+      } INGESTOR { 'max_message_size' = 1048576 };"#
             }
             Self::RedisPubSub => {
                 r#"
@@ -25989,6 +26612,7 @@ impl UnacknowledgedSourceFixture {
       CREATE ZEROMQ CLIENT unacknowledged_client CONFIG {
         'addr' = '{{zeromq_ingest_addr}}',
         'bind' = 'true',
+        'handshake_timeout_ms' = '30000',
         'max_connections' = '16',
         'max_message_size' = '16777216'
       };"#
@@ -43418,6 +44042,10 @@ fn main() -> ExitCode {
         ProcessProgram::DependencyLifecycleHelper { scope } => Some(scope),
         ProcessProgram::Suite => None,
     };
+    // In-process nodes load ONNX Runtime as a server does, so the suite keeps the library's
+    // telemetry off for itself, and for the server processes that inherit its environment.
+    // SAFETY: the suite has started no thread yet; the runner and every runtime start below.
+    unsafe { OnnxRuntimeTelemetry::disable_before_any_thread() };
     // Cargo runs a test in its package's directory, and every path a scenario names is relative to
     // the workspace, as the paths given to `--input` are.
     std::env::set_current_dir(workspace_root())
@@ -43926,6 +44554,7 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 world.scripted_zeromq_listener = None;
                 world.zeromq_pushers.clear();
                 world.zeromq_emission_puller = None;
+                world.heartbeating_zeromq_puller = None;
                 // The ZeroMQ and syslog ports the scenario drew for itself were bound by its nodes
                 // and its observers, and both are gone by now, so the holds on the addresses its
                 // nodes bound let go, and the ports go back to the pool the next scenario draws
@@ -43991,7 +44620,9 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 }
             })
         })
-        .with_writer(writer)
+        // The writer holds a scenario's events back until the scenario ends, so the step a
+        // scenario never returns from is published on its way in.
+        .with_writer(StepPublisher::new(writer))
         // Must wrap the configured writer, not precede it: `with_writer` replaces the writer it is
         // given, so calling this first silently discards the guard and lets an unmatched step skip
         // its scenario while the suite still reports green.

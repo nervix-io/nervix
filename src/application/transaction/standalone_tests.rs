@@ -432,6 +432,94 @@ async fn a_coordinator_recovers_the_command_another_coordinator_committed(
     std::fs::remove_dir_all(path).discarded("the throwaway test database may already be gone");
 }
 
+/// The coordinator of a command holds its transaction's executor from before the transaction is
+/// committing. The leader's recovery, which the committing transaction wakes at once, waits for
+/// that coordinator instead of running the commit in its place.
+#[cfg(feature = "testing")]
+#[nervix_primitives::test]
+async fn a_recovery_waits_for_the_coordinator_that_admitted_the_commit() {
+    let fault_injection = crate::FaultInjection::default();
+    let TestService {
+        service,
+        registry,
+        path,
+    } = crate::application::test_fixtures::build_test_service_with_fault_injection(
+        true,
+        fault_injection.clone(),
+    )
+    .await;
+    let node = service.inner.consensus.local_node_id().clone();
+    let domain =
+        DomainName::parse("default").assured("the fixture domain name is an accepted literal");
+    let boundary = crate::fault_injection::StandaloneTransactionBoundary::Admitted;
+    fault_injection.pause_standalone_transaction(node.clone(), domain.clone(), boundary);
+    let request = CommandRequest {
+        execution_reference: test_execution_reference(),
+        ..test_command_request("CREATE SCHEMA admitted ( key I64 );", "default")
+    };
+    let transaction_id = command_transaction_id(&request);
+    let coordinator = {
+        let service = service.clone();
+        nervix_primitives::task::spawn(async move {
+            let mut subscriptions = SessionSubscriptions::new();
+            let result = service.test_command(request, &mut subscriptions).await;
+            subscriptions.stop_all().await;
+            result
+        })
+    };
+    fault_injection
+        .wait_for_standalone_transaction_pause(&node, &domain, boundary)
+        .await;
+
+    let committing = service
+        .inner
+        .consensus
+        .current_transaction(&transaction_id)
+        .await
+        .verified("the coordinator admitted the command's transaction");
+    assert!(
+        matches!(committing.state, TransactionState::Committing(_)),
+        "the coordinator is held after its commit was admitted: {committing:?}"
+    );
+    let executor = service
+        .inner
+        .transaction_executions
+        .get(&transaction_id)
+        .map(|entry| entry.value().clone())
+        .verified("the coordinator took its transaction's executor before the commit");
+    assert!(
+        executor.try_lock().is_err(),
+        "the coordinator holds its transaction's executor while the transaction is committing"
+    );
+    let recovery = {
+        let service = service.clone();
+        let transaction_id = transaction_id.clone();
+        nervix_primitives::task::spawn(async move {
+            service.recover_committing_transaction(transaction_id).await
+        })
+    };
+
+    fault_injection.release_standalone_transaction_pause(&node, &domain, boundary);
+    let result = coordinator
+        .await
+        .assured("the coordinator's task ends with its command");
+    assert!(
+        result.succeeded(),
+        "the coordinator runs the commit it admitted: {result:?}"
+    );
+    let recovered = recovery
+        .await
+        .assured("the recovery's task ends once the coordinator released the executor");
+    assert_eq!(
+        recovered, None,
+        "the recovery finds the commit finished and runs nothing"
+    );
+
+    drop(service);
+    drop(registry);
+    std::fs::remove_dir_all(path).discarded("the throwaway test database may already be gone");
+}
+
 /// The leader refuses a standalone command's step publication as one whose retained log is
 /// saturated, after the command's transaction started committing. The command must stay applying
 /// and keep its domain mutation lease rather than record a terminal failure, so that repeating it

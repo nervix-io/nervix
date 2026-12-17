@@ -45,8 +45,10 @@ configured_client!(ZeroMq: unpooled, config CLIENT_CONFIG, CreateClientZeroMq =>
 /// it admits.
 ///
 /// `max_connections` is the most connections a listening client's socket holds from the peers
-/// that connect to it, one beyond them closed at once. A listening client requires it, with no
-/// default, and a connecting client, which opens its one connection itself, refuses it.
+/// that connect to it, one beyond them closed at once. `handshake_timeout_ms` is the time each of
+/// those peers has, from its accept, to complete its ZMTP handshake, after which its connection is
+/// closed and its place freed. A listening client requires both, with no default, and a connecting
+/// client, which opens its one connection itself and accepts none, refuses both.
 const CLIENT_CONFIG: crate::ClientConfigSchema = {
     use crate::{ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V};
     ClientConfigSchema::new(
@@ -54,6 +56,7 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
             K::required("addr", V::String),
             K::optional("bind", V::Boolean),
             K::CONNECT_TIMEOUT,
+            K::required("handshake_timeout_ms", V::Milliseconds).only_for_choice("bind", LISTENING),
             K::required("max_connections", V::PositiveInteger).only_for_choice("bind", LISTENING),
             K::required("max_message_size", V::PositiveInteger),
             K::TIMEOUT,
@@ -65,6 +68,15 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
 
 /// The `bind` value of a client whose sockets listen for their peers.
 const LISTENING: &[&str] = &["true"];
+
+/// What a listening socket waits for after an accept failed. A failure that concerns only the
+/// arriving connection is retried at once.
+const ACCEPTING_AGAIN: &str = "accepting again after an accept failed for a reason of the \
+                               listening socket's own, such as running out of file descriptors";
+
+/// The node setting that pauses a listener after an accept failed for a reason of its own, as its
+/// definition names it.
+const LISTENER_ACCEPT_RETRY_DELAY: &str = "listener-accept-retry-delay";
 
 /// The pull socket of a ZeroMQ client, which the client's configuration addresses.
 #[derive(
@@ -84,7 +96,8 @@ const ZEROMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         DeclaredBuffer {
             holds: "connections a listening socket holds from the peers that connect to it, each \
                     counted from its accept, handshake included, until it closes; one beyond the \
-                    ceiling is accepted and closed at once",
+                    ceiling is accepted and closed at once, and one that has not completed its \
+                    handshake within handshake_timeout_ms is closed then",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("max_connections"),
                 overflow: BufferOverflow::RefuseRequest,
@@ -106,8 +119,22 @@ const ZEROMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Unbounded,
         },
         DeclaredWait {
-            wait: "the ZMTP handshake",
+            wait: "the ZMTP handshake of a connecting socket",
             bound: WaitBound::Unbounded,
+        },
+        DeclaredWait {
+            wait: "the ZMTP handshake of a peer a listening socket accepted",
+            bound: WaitBound::Key {
+                key: DeadlineKey::HandshakeTimeout,
+                omitted: OmittedDeadline::Required,
+            },
+        },
+        DeclaredWait {
+            wait: ACCEPTING_AGAIN,
+            bound: WaitBound::NodeSetting {
+                setting: LISTENER_ACCEPT_RETRY_DELAY,
+                expiry: "accepts again",
+            },
         },
         DeclaredWait {
             wait: "receiving the next message",
@@ -123,6 +150,20 @@ const ZEROMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
          and only then frees the connection's place.",
     ],
 };
+
+/// The most bytes of a PING command the driver of a ZEROMQ PUSH holds per connection while it
+/// skips a peer's heartbeats: one frame header and one PING body, each the longest its protocol
+/// allows.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "ZMTP 3.0 (RFC 23) gives a frame header at most 9 bytes, and ZMTP 3.1 (RFC 37) \
+                  gives a PING command's body at most 23: the name's length, PING, a 2-byte TTL \
+                  and at most 16 bytes of context"
+    )
+)]
+const ZEROMQ_PING_FRAME_BYTES: u64 = 9 + 23;
 
 /// What the connector of a ZEROMQ PUSH holds and how long it waits.
 const ZEROMQ_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
@@ -142,7 +183,8 @@ const ZEROMQ_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
         DeclaredBuffer {
             holds: "connections a listening socket holds from the peers that connect to it, each \
                     counted from its accept, handshake included, until it closes; one beyond the \
-                    ceiling is accepted and closed at once",
+                    ceiling is accepted and closed at once, and one that has not completed its \
+                    handshake within handshake_timeout_ms is closed then",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("max_connections"),
                 overflow: BufferOverflow::RefuseRequest,
@@ -157,13 +199,36 @@ const ZEROMQ_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
                 overflow: BufferOverflow::CloseSession,
             },
         },
+        DeclaredBuffer {
+            holds: "a PING command a peer sends for its heartbeats once its handshake is done, \
+                    per connection, which the driver skips without answering; a frame that cannot \
+                    be a PING closes that peer's connection from its first bytes",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Bytes(ZEROMQ_PING_FRAME_BYTES),
+                overflow: BufferOverflow::CloseSession,
+            },
+        },
     ],
     waits: &[
         DeclaredWait {
-            wait: "connecting and the ZMTP handshake",
+            wait: "connecting and the ZMTP handshake of a connecting socket",
             bound: WaitBound::Key {
                 key: DeadlineKey::ConnectTimeout,
                 omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
+            },
+        },
+        DeclaredWait {
+            wait: "the ZMTP handshake of a peer a listening socket accepted",
+            bound: WaitBound::Key {
+                key: DeadlineKey::HandshakeTimeout,
+                omitted: OmittedDeadline::Required,
+            },
+        },
+        DeclaredWait {
+            wait: ACCEPTING_AGAIN,
+            bound: WaitBound::NodeSetting {
+                setting: LISTENER_ACCEPT_RETRY_DELAY,
+                expiry: "accepts again",
             },
         },
         DeclaredWait {
@@ -175,7 +240,9 @@ const ZEROMQ_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
     ],
     driver_limits: &[
-        "The driver has no heartbeat.",
+        "The driver sends no heartbeat and answers none: it skips the PING commands a peer sends, \
+         so a peer with heartbeats on closes its connection when no record reaches it within its \
+         heartbeat timeout after a PING.",
         "Within `connect_timeout_ms` the driver retries a refused connection by itself, with no \
          setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s \
          apart. Any other failure to connect ends the attempt.",

@@ -37,8 +37,8 @@ owns:
 - secure random values;
 - password derivation, PBKDF2-HMAC-SHA-512;
 - key derivation, NIST SP 800-108 counter mode with HMAC-SHA-256;
-- authenticated encryption, AES-256-GCM, with nonces that never repeat under one key and the
-  invocation and length limits of NIST SP 800-38D;
+- authenticated encryption, AES-256-GCM, with nonces that never repeat under one key or that the
+  module generates for each invocation, and the invocation and length limits of NIST SP 800-38D;
 - key wrapping, AES-256 KW of NIST SP 800-38F (RFC 3394), for 256-bit data keys;
 - keyed lookup tags, full-width HMAC-SHA-256;
 - fixed-width secrets, held in one heap cell, compared in constant time and cleared when dropped;
@@ -97,8 +97,8 @@ it runs in an image with no configuration.
 | Backend status | `nervix_crypto::provider` reports the linked AWS-LC module's runtime FIPS status as `ModuleMode` and its version string, independently of TLS algorithm selection, and in a FIPS build verifies its approved mode, integrity test, self-tests and version. |
 | Secure randomness | `nervix_crypto::random` obtains bytes and unsigned 64-bit values from AWS-LC's operating-system-seeded generator, for interconnect entropy, password salts and the cluster identity's UID. |
 | Password derivation | `nervix_crypto::password` uses AWS-LC PBKDF2-HMAC-SHA-512 and its constant-time verifier, only with the iteration count, salt and password lengths the FIPS module approves. |
-| Key derivation | `nervix_crypto::kdf` uses AWS-LC's SP 800-108 counter-mode KBKDF with HMAC-SHA-256; the [storage key provider](storage-keys.md#the-derivation-input) owns the fixed input it derives from. |
-| Authenticated encryption | `nervix_crypto::aead` uses AWS-LC's AES-256-GCM: a `Sealer` owns one key and numbers its 96-bit nonces deterministically, refusing a plaintext above the SP 800-38D length and the invocation after 2^32. |
+| Key derivation | `nervix_crypto::kdf` uses AWS-LC's SP 800-108 counter-mode KBKDF with HMAC-SHA-256; the [storage key provider](storage-keys.md#the-derivation-input) and the [state inspection continuation codec](state-inspection.md#sealing) own the fixed inputs they derive from. |
+| Authenticated encryption | `nervix_crypto::aead` uses AWS-LC's AES-256-GCM: a `Sealer` owns one key and numbers its 96-bit nonces deterministically, and a `RandomNonceSealer` owns one key and takes each 96-bit nonce from the module's internal generation; both refuse a plaintext above the SP 800-38D length and the invocation after 2^32. Sealed state inspection continuations use the `RandomNonceSealer`. |
 | Key wrapping | `nervix_crypto::key_wrap` uses AWS-LC's SP 800-38F AES-256 KW to wrap a 256-bit data key into 40 bytes and refuses a wrapped key that fails its integrity check. |
 | Keyed lookup tags | `nervix_crypto::mac` uses AWS-LC's HMAC-SHA-256 and returns the full 32-byte tag, verified in constant time. |
 | Secrets | `nervix_crypto::secret::SecretBytes` holds a fixed-width secret in one heap cell, compares it in constant time and clears it on drop; `Debug` names only its width. |
@@ -448,10 +448,12 @@ the identity; public backup archives carry only its source UUID as display metad
 
 ## Symmetric Encryption And Storage Keys
 
-The boundary's symmetric operations serve storage encryption, and the node's local key provider,
-`nervix-storage-keys`, is their first consumer. [Storage Keys](storage-keys.md) owns the operator's
-key document, the replacement rules, the derivation input and the metadata authority; this section
-owns how the boundary's operations behave.
+The boundary's symmetric operations serve storage encryption and the sealing of state inspection
+continuations. The node's local key provider, `nervix-storage-keys`, was their first consumer.
+[Storage Keys](storage-keys.md) owns the operator's key document, the replacement rules, the
+derivation input and the metadata authority, and [State Inspection](state-inspection.md#sealing)
+owns the continuation's fixed input, associated data and layout; this section owns how the
+boundary's operations behave.
 
 A `Sealer` is the one owner that seals under its key. Its nonce is a zero 32-bit field followed by
 a 64-bit big-endian invocation counter, the deterministic construction of SP 800-38D section
@@ -462,6 +464,14 @@ key derived for it alone, such as the metadata authority's per-object header key
 fresh 128-bit object identity, so no GCM nonce space is shared across nodes or restored clones.
 Opening checks the full 128-bit tag; a value shorter than its tag, or one whose key, nonce,
 associated data or bytes differ, is refused with a typed error and leaves no plaintext.
+
+A `RandomNonceSealer` owns one key too, but takes each 96-bit nonce from AWS-LC's internal IV
+generation, the construction the module's security policy approves for AES-GCM encryption outside
+TLS, and returns the nonce to store beside the sealed value. It counts its invocations and refuses
+the one after 2^32, the bound SP 800-38D section 8.3 places on random nonces, so a caller that seals
+more derives a key of its next generation. A `Key` opens what it sealed. The state inspection
+continuation codec is its consumer: each node derives its own key from the cluster's continuation
+secret, its name and a random identity of its start, so no key is shared across nodes or starts.
 
 Key wrapping takes 256-bit keys only, so the wrapped form is always 40 bytes; `aws-lc-rs` clears
 its copy of the key-encryption key when each operation drops it, while the expanded AES key
@@ -945,6 +955,12 @@ run must still identify the actual packaged bytes and the provider libraries fro
 identified by its digest. Mounted replacements for image files fall outside the reviewed
 deployment. See [Detected node properties](node-settings.md#detected-properties).
 
+The official engine also carries its own HTTPS client, a static libcurl with mbedTLS, for its
+telemetry uploader. Every server keeps that telemetry off before it starts any thread ([ONNX
+Runtime Telemetry](node-settings.md#onnx-runtime-telemetry)), so the uploader never starts and its
+cryptography stays unreachable. Retain that evidence from the exercised image: no connection to the
+engine's collector and none of the telemetry state the engine writes under the cache directory.
+
 For storage, follow the installed provider through key wrapping, authentication tags, key
 derivation and restart. Review any newly reachable seal or open path through node recovery,
 ciphertext backup and restore, and any external key service. Check IV generation and uniqueness
@@ -953,6 +969,12 @@ in the storage sealer differs from the approved non-TLS encryption path describe
 2.7 of the [AWS-LC 4 security policy](https://csrc.nist.gov/CSRC/media/projects/cryptographic-module-validation-program/documents/security-policies/140sp5596.pdf#page=20).
 When a production caller makes that operation reachable, the release review needs evidence of
 an approved service or an exercised refusal before it can take effect.
+
+For state inspection continuations, follow a paged `SHOW ... STATE` read through the continuation
+key's derivation and its sealing, an opening on another node, and `ROTATE CONTINUATION SECRET`. The
+module generates every nonce the continuation sealer uses, through the approved AES-GCM encryption
+with internal IV generation, and a node derives the next key before one key's invocations pass
+2^32. Retain the service indication for the derivation, the sealing and the opening.
 
 ### Customer connector uses
 
@@ -1050,9 +1072,11 @@ The preparation and the FIPS build guarantee:
   one its module does not approve.
 - The private-key owners Nervix holds clear their material when dropped and never print it, and a
   cluster signer signs without exporting its key.
-- A sealer never repeats a nonce under its key and refuses an invocation or plaintext beyond the
-  SP 800-38D limits; a key wrap, an AES-GCM opening and an HMAC verification refuse every altered
-  bit they cover.
+- A sealer never repeats a nonce under its key, a random-nonce sealer seals only with nonces the
+  module generates, and both refuse an invocation or plaintext beyond the SP 800-38D limits; a key
+  wrap, an AES-GCM opening and an HMAC verification refuse every altered bit they cover.
+- The continuation secret lives only in the consensus store and memory: no `DESCRIBE`, log line,
+  metric, settings report or archive carries it, and its record shows only its generation.
 - No storage key, derived key or metadata secret is persisted: each comes from the operator's key
   document whenever a node reads it ([Storage Keys](storage-keys.md#what-is-never-stored)).
 
@@ -1088,7 +1112,8 @@ Its evidence:
 | Claim | Evidence |
 | --- | --- |
 | The boundary's digests, randomness, providers, signing and module status | `just test-crypto`, including the interconnect provider's exact approved members and order; `just test-signature-vectors` with the NIST CAVP P-256 vectors and the cross-build vectors both builds verify, and `just test-signature-vectors fips` on the FIPS module; the registered `crypto-*` properties through `just test-crypto-properties` |
-| AES-256-GCM, key wrapping, HMAC-SHA-256 and SP 800-108 derivation | `just test-crypto symmetric`: GCM test cases 13 to 16 of McGrew and Viega, RFC 3394 section 4.6, RFC 4231 cases 1 and 2, and NIST ACVP KDF-1.0 counter-mode HMAC-SHA2-256 cases 1283 and 1291; the `crypto-aes256-gcm`, `crypto-aes256-key-wrap` and `crypto-kbkdf-hmac` properties |
+| AES-256-GCM, key wrapping, HMAC-SHA-256 and SP 800-108 derivation | `just test-crypto symmetric`: GCM test cases 13 to 16 of McGrew and Viega, RFC 3394 section 4.6, RFC 4231 cases 1 and 2, and NIST ACVP KDF-1.0 counter-mode HMAC-SHA2-256 cases 1283 and 1291, which a random-nonce sealer's opening also reads; the `crypto-aes256-gcm`, `crypto-aes256-gcm-random-nonce`, `crypto-aes256-key-wrap` and `crypto-kbkdf-hmac` properties |
+| Sealed state inspection continuations | The continuation codec's owner tests, the `state-inspection-sealed-continuation` and `state-inspection-sealed-continuation-malformed` properties, the Shuttle check of a rotation while tokens are sealed and opened, and `tests/features/runtime/state_inspection_continuations.feature` on one and three nodes, which also finds the secret in no command output, metric or backup archive |
 | The storage key provider | `just test-storage-keys`, the `storage-keys-*` properties, the Shuttle check `just test-shuttle-package nervix-storage-keys` runs, and `tests/features/cluster/storage_keys.feature` on one and three nodes |
 | The algorithm catalog, aliases and typed selections | `just test-crypto-policy` and the `tls-algorithm-selections` and `tls-algorithm-unknown-names` properties |
 | Outward policy publication and capture | `just test-tls-policy` and the production-owner Shuttle check `just test-outward-tls-publication` runs ([Data-Plane Concurrency](data-plane-concurrency.md#outward-tls-snapshot-capture)) |

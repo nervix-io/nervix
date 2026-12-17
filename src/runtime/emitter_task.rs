@@ -49,10 +49,6 @@ use super::{
 )]
 const EMITTER_COMMAND_CAPACITY: usize = 4;
 
-#[path = "emitter_branch_retention.rs"]
-pub(super) mod branch_retention;
-use branch_retention::EmitterBranchRetention;
-
 mod host_services;
 
 pub(in crate::runtime) struct EmitterTask;
@@ -71,7 +67,7 @@ pub(in crate::runtime) struct EmitterConnectorContext {
     /// Cold observers retain this exact task's readiness, separately from pending-work errors.
     pub(super) readiness: Arc<AtomicBool>,
     /// Drain observers retain the registered counter independently of this context.
-    pub(super) confirmation_waits: Arc<AtomicUsize>,
+    pub(super) confirmation_waits: Arc<crate::runtime_drain_count::DrainCount>,
     /// The process-local metric store independently retains these children for inspection.
     pub(super) interactions: EmitterInteractionMetrics,
     pub(super) runtime: Runtime,
@@ -1002,7 +998,6 @@ struct EmitterTaskLoop<'a> {
     context: &'a EmitterConnectorContext,
     batch_context: EmitterBatchContext<'a>,
     state: EmitterTaskState,
-    retention: EmitterBranchRetention,
     interaction: RelayInteraction<EmitterTaskCommand>,
     connector_label: String,
     plan: &'a EmitterStartPlan,
@@ -1163,10 +1158,6 @@ impl EmitterTask {
         let error_arms_read_rows = emitter.error_arms_read_rows;
         let without_body = emitter.without_body;
         let task_materialized_state = emitter.materialized_state.clone();
-        let retention = EmitterBranchRetention::new(
-            &emitter.inputs,
-            runtime.inner.branch_expiration_scan_interval,
-        );
         let fault_injection = runtime.inner.fault_injection.clone();
         let runtime = runtime.clone();
         let mut shutdown_rx = shutdown_tx.subscribe();
@@ -1379,7 +1370,6 @@ impl EmitterTask {
                 context: &context,
                 batch_context,
                 state,
-                retention,
                 interaction,
                 connector_label,
                 plan: &plan,
@@ -1459,6 +1449,42 @@ impl EmitterTaskLoop<'_> {
         self.state.connector.close_transport(self.context).await;
     }
 
+    /// Prepares one input batch for publication. An emitter is not a part of any branch: what it
+    /// receives has left its branch, so no branch decision retires the work it holds, and the
+    /// input is taken whatever the parametrizer partition later decides about its source branch.
+    /// While the batch waits, for example for materialized state, the keepalive beat keeps the
+    /// acknowledgements the emitter already holds alive.
+    async fn process_input(
+        &mut self,
+        source: &RelayName,
+        batch: RelayRecordBatch,
+        wait_for_required_state: bool,
+        work: Option<&mut NodeQuiesceWorkGuard>,
+    ) -> Option<EmitterPublishBatch> {
+        let processing = self.batch_context.process(
+            source,
+            batch,
+            &mut *self.work_cancel_rx,
+            wait_for_required_state,
+            work,
+        );
+        futures_util::pin_mut!(processing);
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let wake = self
+                .state
+                .keepalive
+                .wake(RuntimeWake::never(), self.state.retry.is_active());
+            nervix_primitives::select! {
+                result = &mut processing => break result,
+                result = wake.wait() => {
+                    result.assured("a physical-only keepalive wake has no logical clock failure");
+                    self.state.keep_buffered_work_alive();
+                }
+            }
+        }
+    }
+
     /// Releases as done everything the emitter holds, as the drop that destroys it does: the
     /// input its relays delivered that it has not buffered, the rows its buffer holds unresolved,
     /// a publish the drop cut off included, and the rows its connector staged for a commit.
@@ -1475,7 +1501,6 @@ impl EmitterTaskLoop<'_> {
             self.state.connector.release_staged_as_done(),
         );
         self.state.retry.clear();
-        self.retention.clear();
         released
     }
 
@@ -1517,18 +1542,15 @@ impl EmitterTaskLoop<'_> {
         loop {
             nervix_primitives::task::consume_budget().await;
             self.apply_pending_flush_policy(flush_policy_updates);
-            if self.state.buffer.is_empty() {
-                self.retention.clear();
-                if self.state.connector.staged_messages() == 0 {
-                    self.state.keepalive.clear();
-                }
+            if self.state.buffer.is_empty() && self.state.connector.staged_messages() == 0 {
+                self.state.keepalive.clear();
             }
-            // Retry replaces ordinary flush wakes. Maintenance joins that final wake so it
+            // Retry replaces ordinary flush wakes; the keepalive beat joins that final wake so it
             // still runs while a physical retry owns publication.
-            let wake = self.state.keepalive.wake(
-                self.retention.wake(self.state.wake(self.context)),
-                self.state.retry.is_active(),
-            );
+            let wake = self
+                .state
+                .keepalive
+                .wake(self.state.wake(self.context), self.state.retry.is_active());
             let receive_input = self.state.receives_input(self.held_messages.held());
             let work = nervix_primitives::select! {
                 biased;
@@ -1873,10 +1895,9 @@ impl EmitterTaskLoop<'_> {
                     break EmitterEnding::InteractionStopped;
                 }
                 RelayInteractionEvent::Wake => {
-                    self.maintain_branches().await;
                     self.state.keep_buffered_work_alive();
-                    // Maintenance and liveness alone are not publication attempts: they must
-                    // not reset retry backoff, clear status or advance a logical cadence.
+                    // Liveness alone is not a publication attempt: it must not reset retry
+                    // backoff, clear status or advance a logical cadence.
                     // An unreadable logical clock returns through the interaction's existing
                     // timing-error path on the next iteration, retaining all buffered work.
                     if !matches!(self.state.wake(self.context).is_reached(), Ok(true)) {

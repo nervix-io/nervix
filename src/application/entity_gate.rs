@@ -27,10 +27,9 @@ use nervix_consensus::LeaderTenure;
 #[cfg(test)]
 use nervix_interconnect::RemoteOperationSubject;
 use nervix_interconnect::{
-    DomainDrainStatusEnvelope, DomainDrainStatusRequest as RemoteDomainDrainStatusRequest,
-    EmitterPublishingDrainStateEnvelope, EmitterPublishingDrainStatusEnvelope, EntityDrainRequest,
-    EntityDrainStatusEnvelope, EntityGatePurpose,
-    EntityGateReleaseRequest as RemoteEntityGateReleaseRequest,
+    DomainDrainStatusEnvelope, EmitterPublishingDrainStateEnvelope,
+    EmitterPublishingDrainStatusEnvelope, EntityDrainRequest, EntityDrainStatusEnvelope,
+    EntityGatePurpose, EntityGateReleaseRequest as RemoteEntityGateReleaseRequest,
     EntityGateRequest as RemoteEntityGateRequest, ExchangeDeadline, RemoteOperationFailure,
     RequestError,
 };
@@ -49,14 +48,13 @@ use super::{
     session_service::SessionServiceImpl,
     transaction::{QuiescenceAttempt, TransactionStepImpactRecorder},
 };
-use crate::runtime::{EntityDrainStatus, EntityGateLease, HeldEntityDrain};
+use crate::runtime::{DomainDrainStatus, EntityDrainStatus, EntityGateLease, HeldEntityDrain};
 
 mod drain_exchange;
-pub(super) use drain_exchange::EntityDrainPeers;
+pub(super) use drain_exchange::{AskAgain, DrainAskError, DrainPeers, UnansweredDrain};
 
 #[derive(Debug, Clone, Copy, strum::Display)]
 pub(in crate::application) enum EntityGateControlOperation {
-    DomainDrainStatus,
     EntityDrainStatus,
     Release,
 }
@@ -82,27 +80,74 @@ pub(in crate::application) enum EntityGateControlError {
     ProposalBarrier,
 }
 
+/// What a paused domain's drain still waited for when its ceiling passed.
 #[derive(Debug, Clone)]
 pub(in crate::application) struct DrainOutstanding {
     pub(in crate::application) domain: DomainName,
-    pub(in crate::application) node: Option<ClusterNodeName>,
-    pub(in crate::application) active_ingestors: u64,
-    pub(in crate::application) active_generators: u64,
-    pub(in crate::application) outstanding_acks: u64,
-    pub(in crate::application) buffered_emitter_messages: u64,
-    pub(in crate::application) emitter_publishing: Vec<EmitterPublishingDrainStatusEnvelope>,
-    pub(in crate::application) status_error: Option<String>,
+    /// The first node, in name order, whose part had not drained, or nothing when a test forced
+    /// the drain to time out.
+    pub(in crate::application) pending: Option<PendingPart<DomainDrainStatusEnvelope>>,
 }
 
-impl DrainOutstanding {
-    fn write_emitter_publishing(
-        &self,
-        formatter: &mut std::fmt::Formatter<'_>,
-    ) -> std::fmt::Result {
-        if self.emitter_publishing.is_empty() {
-            return Ok(());
+/// One node's part of a drain that had not drained when the drain's ceiling passed.
+#[derive(Debug, Clone)]
+pub(in crate::application) struct PendingPart<Reading> {
+    pub(in crate::application) node: ClusterNodeName,
+    pub(in crate::application) reading: PendingReading<Reading>,
+}
+
+/// What a drain's coordinator knew about a node's part when the drain's ceiling passed.
+#[derive(Debug, Clone)]
+pub(in crate::application) enum PendingReading<Reading> {
+    /// What the node last announced holding.
+    Holds(Reading),
+    /// The node announced nothing since it was last asked.
+    Unannounced,
+    /// The node's question ended without an answer, and the node could not be asked again in time.
+    /// The question's report is beneath the timeout.
+    Unanswered,
+}
+
+impl std::fmt::Display for DrainOutstanding {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let domain = self.domain.as_str();
+        let Some(PendingPart { node, reading }) = &self.pending else {
+            return write!(formatter, "timed out draining domain '{domain}'");
+        };
+        match reading {
+            PendingReading::Holds(status) => {
+                let total = [
+                    status.active_ingestors,
+                    status.active_generators,
+                    status.outstanding_acks,
+                    status.buffered_emitter_messages,
+                ]
+                .into_iter()
+                .try_fold(0_u64, u64::checked_add)
+                .assured("every count totals work items this cluster already holds in memory");
+                write!(
+                    formatter,
+                    "timed out draining domain '{domain}' on node '{node}': {total} outstanding \
+                     work item(s) (ingestors={}, generators={}, acknowledgements={}, \
+                     emitter_buffers={}{})",
+                    status.active_ingestors,
+                    status.active_generators,
+                    status.outstanding_acks,
+                    status.buffered_emitter_messages,
+                    emitter_publishing_drain_summary(&status.emitter_publishing),
+                )
+            }
+            PendingReading::Unannounced => write!(
+                formatter,
+                "timed out draining domain '{domain}': node '{node}' announced nothing since it \
+                 was asked, as it does until it applies the pause"
+            ),
+            PendingReading::Unanswered => write!(
+                formatter,
+                "timed out draining domain '{domain}': the drain question to node '{node}' ended \
+                 without an answer"
+            ),
         }
-        formatter.write_str(&emitter_publishing_drain_summary(&self.emitter_publishing))
     }
 }
 
@@ -138,6 +183,24 @@ fn emitter_publishing_drain_summary(statuses: &[EmitterPublishingDrainStatusEnve
     format!(", publishing=[{statuses}]")
 }
 
+/// What a node announces about its part of a paused domain.
+pub(in crate::application) fn domain_drain_status_envelope(
+    status: DomainDrainStatus,
+) -> DomainDrainStatusEnvelope {
+    let emitter_publishing = status
+        .emitter_publishing
+        .into_iter()
+        .map(emitter_publishing_drain_status_envelope)
+        .collect();
+    DomainDrainStatusEnvelope {
+        active_ingestors: status.active_ingestors.arch_into(),
+        active_generators: status.active_generators.arch_into(),
+        outstanding_acks: status.outstanding_acks.arch_into(),
+        buffered_emitter_messages: status.buffered_emitter_messages.arch_into(),
+        emitter_publishing,
+    }
+}
+
 fn emitter_publishing_drain_status_envelope(
     status: crate::runtime::EmitterPublishingDrainStatus,
 ) -> EmitterPublishingDrainStatusEnvelope {
@@ -162,48 +225,6 @@ fn emitter_publishing_drain_status_envelope(
         retry_wait_millis: status
             .retry_wait
             .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
-    }
-}
-
-impl std::fmt::Display for DrainOutstanding {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let total = [
-            self.active_ingestors,
-            self.active_generators,
-            self.outstanding_acks,
-            self.buffered_emitter_messages,
-        ]
-        .into_iter()
-        .try_fold(0_u64, u64::checked_add)
-        .assured("every count totals work items this cluster already holds in memory");
-        if let Some(node) = &self.node {
-            write!(
-                formatter,
-                "timed out draining domain '{}' on node '{}': {} outstanding work item(s) \
-                 (ingestors={}, generators={}, acknowledgements={}, emitter_buffers={}",
-                self.domain.as_str(),
-                node,
-                total,
-                self.active_ingestors,
-                self.active_generators,
-                self.outstanding_acks,
-                self.buffered_emitter_messages,
-            )?;
-            self.write_emitter_publishing(formatter)?;
-            formatter.write_str(")")
-        } else if let Some(status_error) = &self.status_error {
-            write!(
-                formatter,
-                "timed out draining domain '{}': {status_error}",
-                self.domain.as_str()
-            )
-        } else {
-            write!(
-                formatter,
-                "timed out draining domain '{}' because no node reported drain status",
-                self.domain.as_str()
-            )
-        }
     }
 }
 
@@ -489,61 +510,6 @@ impl Drop for ClusterEntityGate {
 }
 
 impl SessionServiceImpl {
-    pub(in crate::application) fn local_domain_drain_status(
-        &self,
-        domain: &DomainName,
-    ) -> DomainDrainStatusEnvelope {
-        let status = self.inner.runtime.domain_drain_status(domain);
-        let emitter_publishing = status
-            .emitter_publishing
-            .into_iter()
-            .map(emitter_publishing_drain_status_envelope)
-            .collect();
-        DomainDrainStatusEnvelope {
-            active_ingestors: status.active_ingestors.arch_into(),
-            active_generators: status.active_generators.arch_into(),
-            outstanding_acks: status.outstanding_acks.arch_into(),
-            buffered_emitter_messages: status.buffered_emitter_messages.arch_into(),
-            emitter_publishing,
-        }
-    }
-
-    /// Ask `node_id` how far its part of `domain` drained. The answer waits for a live node until
-    /// `deadline`, the drain's own ceiling.
-    pub(in crate::application) async fn domain_drain_status_on_node(
-        &self,
-        node_id: &ClusterNodeName,
-        domain: &DomainName,
-        deadline: nervix_primitives::time::Instant,
-    ) -> error_stack::Result<DomainDrainStatusEnvelope, EntityGateControlError> {
-        if node_id == self.inner.consensus.local_node_id() {
-            self.inner.runtime.force_flush_domain_if_idle(domain);
-            return Ok(self.local_domain_drain_status(domain));
-        }
-        self.inner
-            .interconnect
-            .request_by(
-                node_id,
-                RemoteDomainDrainStatusRequest {
-                    domain: domain.clone(),
-                },
-                ExchangeDeadline::OperationCeiling(deadline),
-            )
-            .await
-            .change_context(EntityGateControlError::Request {
-                operation: EntityGateControlOperation::DomainDrainStatus,
-                domain: domain.clone(),
-                node: node_id.clone(),
-            })?
-            .result
-            .map_err(|failure| {
-                Report::new(EntityGateControlError::Remote {
-                    operation: EntityGateControlOperation::DomainDrainStatus,
-                    failure,
-                })
-            })
-    }
-
     #[cfg(test)]
     pub(in crate::application) fn local_entity_drain_status(
         &self,
@@ -779,7 +745,7 @@ impl SessionServiceImpl {
             }
         } else {
             self.inner
-                .entity_drain_peers
+                .drain_peers
                 .ask(self, node, request.clone(), observe)
                 .await
                 .change_context(EntityGateControlError::Request {
@@ -1283,81 +1249,90 @@ impl SessionServiceImpl {
             sleep_until(deadline)
         );
         tokio::pin!(ceiling);
-        let required_owner_lost =
-            self.wait_for_drain_participant_loss(domain, purpose, required_live_nodes);
-        tokio::pin!(required_owner_lost);
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            #[cfg(feature = "testing")]
-            let test_observation = {
-                let armed = self
-                    .inner
-                    .runtime
-                    .fault_injection()
-                    .entity_drain_timeout_armed()
-                    .notified();
-                let progress = observed.notified();
-                if !force_timeout {
-                    force_timeout = self
-                        .forced_entity_drain_timeout(domain, purpose, relays, targets)
-                        .await;
-                }
-                if force_timeout && pending.values().all(|status| status.borrow().is_some()) {
-                    return entity_drain_timeout(domain, purpose, gate.nodes.first(), &pending);
-                }
-                async move {
-                    nervix_primitives::select! {
-                        () = armed => {}
-                        () = progress => {}
+        // The watch of the required former owners reads membership through this node's gossip
+        // state, as the read after the last answer below does. A released gossip state goes to the
+        // first task waiting for it, so the watch lives in this block only: it is dropped before
+        // that read, together with any wait for the state it was in, and the state can never be
+        // granted to a wait that nothing polls any more, which would keep that read, and every
+        // other reader of this node's gossip, waiting for good.
+        {
+            let required_owner_lost =
+                self.wait_for_drain_participant_loss(domain, purpose, required_live_nodes);
+            tokio::pin!(required_owner_lost);
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                #[cfg(feature = "testing")]
+                let test_observation = {
+                    let armed = self
+                        .inner
+                        .runtime
+                        .fault_injection()
+                        .entity_drain_timeout_armed()
+                        .notified();
+                    let progress = observed.notified();
+                    if !force_timeout {
+                        force_timeout = self
+                            .forced_entity_drain_timeout(domain, purpose, relays, targets)
+                            .await;
                     }
-                }
-            };
-            #[cfg(not(feature = "testing"))]
-            let test_observation = std::future::pending::<()>();
-            if pending.is_empty() {
-                if let Some(node) = self
-                    .unavailable_drain_participant(required_live_nodes)
-                    .await
-                {
-                    return Err(former_owner_unavailable(domain, purpose, node, None));
-                }
-                return Ok(());
-            }
-            nervix_primitives::select! {
-                biased;
-                () = &mut ceiling => {
-                    return entity_drain_timeout(domain, purpose, None, &pending);
-                }
-                error = &mut required_owner_lost => {
-                    return Err(error);
-                }
-                () = test_observation => {}
-                Some((node, answer)) = questions.next(), if !questions.is_empty() => {
-                    match answer {
-                        Ok(_) => {
-                            pending.remove(node);
+                    if force_timeout && pending.values().all(|status| status.borrow().is_some()) {
+                        return entity_drain_timeout(domain, purpose, gate.nodes.first(), &pending);
+                    }
+                    async move {
+                        nervix_primitives::select! {
+                            () = armed => {}
+                            () = progress => {}
                         }
-                        Err(error) if required_live_nodes.contains(node) => {
-                            return Err(former_owner_unavailable(domain, purpose, node, Some(error)));
-                        }
-                        Err(error) if Self::drain_status_target_left(&error) => {
-                            pending.remove(node);
-                        }
-                        Err(error) => {
-                            warn!(
-                                domain = domain.as_str(),
-                                %node, error = %format_args!("{error:#}"),
-                                "the entity drain ended without an answer"
-                            );
-                            questions.push(Box::pin(async move {
-                                self.inner.interconnect.target_left(node).await;
-                                (node, Ok(()))
-                            }));
+                    }
+                };
+                #[cfg(not(feature = "testing"))]
+                let test_observation = std::future::pending::<()>();
+                if pending.is_empty() {
+                    break;
+                }
+                nervix_primitives::select! {
+                    biased;
+                    () = &mut ceiling => {
+                        return entity_drain_timeout(domain, purpose, None, &pending);
+                    }
+                    error = &mut required_owner_lost => {
+                        return Err(error);
+                    }
+                    () = test_observation => {}
+                    Some((node, answer)) = questions.next(), if !questions.is_empty() => {
+                        match answer {
+                            Ok(_) => {
+                                pending.remove(node);
+                            }
+                            Err(error) if required_live_nodes.contains(node) => {
+                                return Err(former_owner_unavailable(domain, purpose, node, Some(error)));
+                            }
+                            Err(error) if Self::drain_status_target_left(&error) => {
+                                pending.remove(node);
+                            }
+                            Err(error) => {
+                                warn!(
+                                    domain = domain.as_str(),
+                                    %node, error = %format_args!("{error:#}"),
+                                    "the entity drain ended without an answer"
+                                );
+                                questions.push(Box::pin(async move {
+                                    self.inner.interconnect.target_left(node).await;
+                                    (node, Ok(()))
+                                }));
+                            }
                         }
                     }
                 }
             }
         }
+        if let Some(node) = self
+            .unavailable_drain_participant(required_live_nodes)
+            .await
+        {
+            return Err(former_owner_unavailable(domain, purpose, node, None));
+        }
+        Ok(())
     }
 
     async fn unavailable_drain_participant<'a>(
@@ -1639,18 +1614,6 @@ mod tests {
             .interconnect
             .next_coordination_identity()
             .expect("the test transport has coordination capacity");
-        let error = service
-            .domain_drain_status_on_node(
-                &peer,
-                &domain,
-                nervix_primitives::time::Instant::now() + Duration::from_secs(2),
-            )
-            .await
-            .expect_err("a participant that left cannot answer domain drain status");
-        assert!(
-            matches!(error.current_context(), EntityGateControlError::Request { operation: EntityGateControlOperation::DomainDrainStatus, domain: actual_domain, node } if actual_domain == &domain && node == &peer)
-        );
-        assert!(error.contains::<nervix_interconnect::RequestError>());
         let error = service
             .ask_entity_drain(
                 &peer,
@@ -2002,6 +1965,87 @@ mod tests {
 
         // The departed peer's hold ended with it; the coordinator releases its own.
         gate.nodes.remove(&departed_peer);
+        service
+            .release_cluster_entity_gates_and_wait_recording(gate, None)
+            .await
+            .assured("the coordinator releases the gate it holds on itself");
+
+        drop(service);
+        drop(registry);
+        std::fs::remove_dir_all(path).assured("the test database is removed after the test");
+    }
+
+    /// The drain of a gate watches its required former owners through this node's gossip state,
+    /// and reads that state once more when the last participant has answered. Another task can
+    /// hold the state at that moment, as a gossip round or a status read briefly does, while the
+    /// watch already waits for it. The drain ends as soon as the state is free again, and it leaves
+    /// the state free: the state granted to the watch's wait, which the drain no longer polls, must
+    /// not stay taken and keep the drain's own read, and every other reader of this node's gossip,
+    /// waiting for good.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_drain_whose_last_answer_arrives_while_gossip_is_held_ends_once_it_is_free() {
+        use meticulous::ResultExt as _;
+
+        use super::super::test_fixtures::named;
+
+        let TestService {
+            service,
+            registry,
+            path,
+        } = build_test_service(false).await;
+        let domain: DomainName = named("default");
+        let coordinator = service.inner.consensus.local_node_id().clone();
+        let deadline = nervix_primitives::time::Instant::now() + Duration::from_secs(30);
+
+        let only_the_coordinator = BTreeSet::from([coordinator.clone()]);
+        let gate = service
+            .engage_cluster_entity_gates(
+                ClusterEntityGateScope {
+                    domain: &domain,
+                    relays: &[],
+                    targets: &EntityGateTargets::default(),
+                    purpose: EntityGatePurpose::OwnershipHandoff,
+                    participants: EntityGateParticipants::AvailableAmong(&only_the_coordinator),
+                },
+                deadline,
+                None,
+            )
+            .await
+            .assured("the coordinator engages the empty scope on itself");
+
+        // While another task holds the gossip state, the drain starts: its watch of the former
+        // owner waits for the state, the coordinator answers at once that its empty hold drained,
+        // and the drain's last read of membership waits for the state behind the watch.
+        let targets = EntityGateTargets::default();
+        let gossip = service.inner.cluster.hold_gossip_state().await;
+        {
+            let drain = service.wait_for_cluster_entity_drain(
+                &gate,
+                &[],
+                &targets,
+                EntityGatePurpose::OwnershipHandoff,
+                std::slice::from_ref(&coordinator),
+                deadline,
+            );
+            tokio::pin!(drain);
+            assert!(
+                futures_util::poll!(drain.as_mut()).is_pending(),
+                "the drain reads membership through the gossip state another task holds"
+            );
+            drop(gossip);
+
+            nervix_primitives::time::timeout(Duration::from_secs(60), drain)
+                .await
+                .assured("the drain ends once the gossip state is free")
+                .assured("the coordinator drained its empty hold and stays available");
+        }
+        nervix_primitives::time::timeout(
+            Duration::from_secs(60),
+            service.inner.cluster.status_lines(),
+        )
+        .await
+        .assured("the drain leaves this node's gossip state free for its other readers");
+
         service
             .release_cluster_entity_gates_and_wait_recording(gate, None)
             .await

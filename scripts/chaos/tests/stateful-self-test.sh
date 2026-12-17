@@ -61,12 +61,43 @@ expect_setup_rejection 'one node supports only restart faults' 'owner-crash requ
     "${chaos_dir}/run-baseline.sh" --scenario stateful --image fixture --nodes 1 --fault owner-crash
 expect_setup_rejection 'one node rejects voter rotations' 'voter-stop requires --nodes 3' \
     "${chaos_dir}/run-baseline.sh" --scenario domain-time --image fixture --nodes 1 --fault voter-stop
-expect_setup_rejection 'other scenarios reject --fault' '--fault applies only to stateful, endpoints, binding-endpoints, lifetimes, domain-time, backup-fault and restore-fault' \
+expect_setup_rejection 'other scenarios reject --fault' '--fault applies only to stateful, repartition, endpoints, binding-endpoints, lifetimes, domain-time, backup-fault and restore-fault' \
     "${chaos_dir}/run-baseline.sh" --scenario baseline --image fixture --fault none
 expect_setup_rejection 'other scenarios reject state partitions' '--state-partitions applies only to stateful' \
     "${chaos_dir}/run-baseline.sh" --scenario baseline --image fixture --state-partitions 4
 expect_setup_rejection 'the stateful fixture bounds its partition choices' '--state-partitions must be 1 or 4' \
     "${chaos_dir}/run-baseline.sh" --scenario stateful --image fixture --state-partitions 2
+
+(
+    script_dir="${chaos_dir}"
+    artifact_dir="${tmp_dir}/domain-round"
+    domain_time_case_dir="${artifact_dir}/domain-time"
+    scenario=domain-time
+    # shellcheck source=../domain-time-scenario.sh
+    source "${chaos_dir}/domain-time-scenario.sh"
+    node_hosts=(nervix-1 nervix-2 nervix-3)
+    node_count=3
+    phase() { :; }
+    wait_for() { shift 2; "$@"; }
+    cluster_settled_and_connected() { :; }
+    check_support_containers() { :; }
+    cli_command() { printf '%s\n' "$1" >>"${tmp_dir}/domain-preparation.txt"; }
+    domain_time_place() { printf 'place %s\n' "$1" >>"${tmp_dir}/domain-preparation.txt"; }
+    node_fault_pause() { printf 'pause %s\n' "$2" >>"${tmp_dir}/domain-preparation.txt"; }
+    node_fault_stop() { printf 'stop %s\n' "$2" >>"${tmp_dir}/domain-preparation.txt"; }
+    domain_time_recover() { :; }
+
+    fault=voter-pause
+    domain_time_voter_round 1 nervix-1 30
+    [[ "$(<"${tmp_dir}/domain-preparation.txt")" == $'DRAIN NODE node-1;\nUNCORDON NODE node-1;\nplace node-2\npause nervix-1' ]] \
+        || fail 'the clock test did not move all ownership off the voter before pausing it'
+
+    : >"${tmp_dir}/domain-preparation.txt"
+    fault=voter-stop
+    domain_time_voter_round 1 nervix-1 8
+    [[ "$(<"${tmp_dir}/domain-preparation.txt")" == $'place node-1\nstop nervix-1' ]] \
+        || fail 'the graceful stop did not start with the paced graph on the stopped voter'
+)
 
 # One hundred and twenty stateful records: sequences below 52 precede the milestone, 52 through 59
 # form the volatile interval and the rest were produced after recovery. Each branch then holds 26
@@ -543,6 +574,259 @@ jq -c -s '.[:60][]' "${tmp_dir}/inferred-restored.ndjson" >"${tmp_dir}/inferred-
 expect_failure 'inferencer run without a count after recovery' 'durability is unverified' \
     "${tmp_dir}/inferencer.json" inferencer_verdict "${tmp_dir}/inferred-short.ndjson" "${tmp_dir}/inferred-crash.json" \
     "${tmp_dir}/input-short.ndjson"
+
+# Reported resets. The fault begins at sequence 56, alpha's index 29 and beta's sequence 57. Alpha's
+# holder came back through forced recovery without a replica and reported its state reset, so alpha
+# starts again as a new branch from index 29; beta keeps its state.
+reset_boundaries() {
+    local source="$1"
+    local resets="$2"
+    local output="$3"
+    jq --argjson resets "${resets}" '. + {fault_records: 56, resets: $resets}' "${source}" >"${output}"
+}
+expect_reset_loss() {
+    local case_name="$1"
+    local component="$2"
+    local result="$3"
+    jq -e --arg component "${component}" \
+        '.state_loss == {reported: ["alpha"], silent: []} and .reported_reset.branches == ["alpha"]' \
+        "${result}" >/dev/null || fail "${case_name} did not report alpha's ${component} loss as reported: $(jq -c '.state_loss' "${result}")"
+}
+status=0
+reset_boundaries "${tmp_dir}/crash.json" '{"deduplicator":["alpha"]}' "${tmp_dir}/reset-unbounded.json"
+jq 'del(.fault_records)' "${tmp_dir}/reset-unbounded.json" >"${tmp_dir}/reset-without-fault.json"
+"${state}" dedup --input "${input}" --output "${tmp_dir}/unique.ndjson" \
+    --boundaries "${tmp_dir}/reset-without-fault.json" --result "${tmp_dir}/dedup.json" >/dev/null 2>&1 || status=$?
+[[ "${status}" -eq 2 ]] || fail "resets without the fault boundary returned ${status}, expected usage error 2"
+status=0
+reset_boundaries "${tmp_dir}/crash.json" '{"relay":["alpha"]}' "${tmp_dir}/reset-unknown.json"
+"${state}" dedup --input "${input}" --output "${tmp_dir}/unique.ndjson" \
+    --boundaries "${tmp_dir}/reset-unknown.json" --result "${tmp_dir}/dedup.json" >/dev/null 2>&1 || status=$?
+[[ "${status}" -eq 2 ]] || fail "a reset of an unknown component returned ${status}, expected usage error 2"
+
+# A deduplicator that forgot alpha's keys at the fault emits each key again on its first occurrence
+# after it. Alpha's index 40, sequence 78, repeats the key of index 17 from before the milestone.
+reset_dedup() {
+    jq -c -s '
+        def emitted($records):
+            reduce $records[] as $record ({seen: {}, out: []};
+                if .seen[$record.dedup_key] then . else .seen[$record.dedup_key] = true | .out += [$record] end)
+            | .out;
+        (emitted(map(select(.branch_name == "alpha" and .sequence < 56)))
+         + emitted(map(select(.branch_name == "alpha" and .sequence >= 56)))
+         + emitted(map(select(.branch_name == "beta"))))
+        | sort_by(.sequence)[]' "$1"
+}
+reset_dedup "${input}" >"${tmp_dir}/dedup-reset.ndjson"
+reset_boundaries "${tmp_dir}/crash.json" '{"deduplicator":["alpha"]}' "${tmp_dir}/reset-dedup.json"
+expect_pass 'deduplicator forgot the keys of a reported reset' "${state}" dedup --input "${input}" \
+    --output "${tmp_dir}/dedup-reset.ndjson" --boundaries "${tmp_dir}/reset-dedup.json" --result "${tmp_dir}/dedup.json"
+expect_reset_loss 'deduplicator reset' deduplicator "${tmp_dir}/dedup.json"
+expect_failure 'deduplicator forgot its keys without a reported reset' 'seen before the milestone passed' \
+    "${tmp_dir}/dedup.json" "${state}" dedup --input "${input}" --output "${tmp_dir}/dedup-reset.ndjson" \
+    --boundaries "${tmp_dir}/crash.json" --result "${tmp_dir}/dedup.json"
+jq -e '.state_loss == {reported: [], silent: ["alpha"]}' "${tmp_dir}/dedup.json" >/dev/null \
+    || fail 'the deduplicator verdict did not call an unreported loss silent'
+reset_boundaries "${tmp_dir}/crash.json" '{"deduplicator":["alpha","beta"]}' "${tmp_dir}/reset-dedup-both.json"
+expect_failure 'deduplicator remembered the keys of a reported reset' 'still remembered the keys' \
+    "${tmp_dir}/dedup.json" "${state}" dedup --input "${input}" --output "${tmp_dir}/dedup-reset.ndjson" \
+    --boundaries "${tmp_dir}/reset-dedup-both.json" --result "${tmp_dir}/dedup.json"
+# With 200 records alpha's index 96, sequence 190, repeats the key of index 17 once more. The new
+# state learned it again at index 40, so a second pass forgot it twice.
+input_long="${tmp_dir}/input-long.ndjson"
+jq -nc --arg run_id self --argjson count 200 -f "${chaos_dir}/fixtures/generate-stateful.jq" >"${input_long}"
+reset_dedup "${input_long}" >"${tmp_dir}/dedup-reset-long.ndjson"
+jq -c -s --slurpfile input "${input_long}" \
+    '(. + [$input[] | select(.sequence == 190)]) | unique_by(.event_id) | sort_by(.sequence)[]' \
+    "${tmp_dir}/dedup-reset-long.ndjson" >"${tmp_dir}/dedup-forgotten-twice.ndjson"
+jq -e -s 'any(.[]; .sequence == 190) and any(.[]; .sequence == 78)' "${tmp_dir}/dedup-forgotten-twice.ndjson" \
+    >/dev/null || fail 'the forgotten-twice fixture lost one of its two occurrences'
+jq -e -s 'any(.[]; .sequence == 190) | not' "${tmp_dir}/dedup-reset-long.ndjson" >/dev/null \
+    || fail 'the long reset fixture already passed sequence 190'
+jq --argjson pre "$(jq -s 'map(select(.sequence < 56)) | length' "${tmp_dir}/dedup-reset-long.ndjson")" \
+    '.pre_fault_outputs.chaos_unique_output = $pre' "${tmp_dir}/reset-dedup.json" >"${tmp_dir}/reset-dedup-long.json"
+expect_pass 'deduplicator learned a forgotten key again' "${state}" dedup --input "${input_long}" \
+    --output "${tmp_dir}/dedup-reset-long.ndjson" --boundaries "${tmp_dir}/reset-dedup-long.json" \
+    --result "${tmp_dir}/dedup.json"
+expect_failure 'deduplicator forgot a key of a reported reset twice' 'passed again after the deduplicator had seen it' \
+    "${tmp_dir}/dedup.json" "${state}" dedup --input "${input_long}" \
+    --output "${tmp_dir}/dedup-forgotten-twice.ndjson" --boundaries "${tmp_dir}/reset-dedup-long.json" \
+    --result "${tmp_dir}/dedup.json"
+# A deduplicator that suppressed a key's first occurrence after the fault still remembered it, so a
+# later pass of the key is no reset's: alpha's sequence 78 is held back and 190 passes instead.
+jq -c -s --slurpfile input "${input_long}" \
+    '([.[] | select(.sequence != 78)] + [$input[] | select(.sequence == 190)]) | unique_by(.event_id) | sort_by(.sequence)[]' \
+    "${tmp_dir}/dedup-reset-long.ndjson" >"${tmp_dir}/dedup-remembered-then-passed.ndjson"
+expect_failure 'deduplicator remembered a key of a reported reset and passed it later' \
+    'still remembered some of the keys' "${tmp_dir}/dedup.json" "${state}" dedup --input "${input_long}" \
+    --output "${tmp_dir}/dedup-remembered-then-passed.ndjson" --boundaries "${tmp_dir}/reset-dedup-long.json" \
+    --result "${tmp_dir}/dedup.json"
+jq -e '.checks.forgotten_twice_after_reset == 1' "${tmp_dir}/dedup.json" >/dev/null \
+    || fail 'the deduplicator verdict did not count the later pass of a remembered key'
+# Recovery may end after a key's first occurrence after the fault. The reset is judged by that
+# occurrence, not by the key's later ones after recovery, which the new state must suppress.
+jq '.recovered_records = 170' "${tmp_dir}/reset-dedup-long.json" >"${tmp_dir}/reset-dedup-late-recovery.json"
+expect_pass 'deduplicator reset judged by the first occurrences after the fault' "${state}" dedup \
+    --input "${input_long}" --output "${tmp_dir}/dedup-reset-long.ndjson" \
+    --boundaries "${tmp_dir}/reset-dedup-late-recovery.json" --result "${tmp_dir}/dedup.json"
+
+# A window that lost alpha's open rows 25 through 28 at the fault aggregates from index 29 on.
+jq -c -s '
+    def windows($rows):
+        [range(0; ($rows | length / 12 | floor)) as $window | $rows[($window * 12):($window * 12 + 12)]
+         | {branch_name: .[0].branch_name, records: length, first_index: .[0].branch_index,
+            last_index: .[-1].branch_index, membership: (map(pow(4; .branch_index % 24)) | add),
+            sequence_sum: (map(.sequence) | add), sequences: map(.sequence), sequence_vector: map(.sequence),
+            first_sequence: .[0].sequence, last_sequence: .[-1].sequence}];
+    (map(select(.branch_name == "alpha")) | sort_by(.branch_index)) as $alpha
+    | (windows($alpha | map(select(.sequence < 56))) + windows($alpha | map(select(.sequence >= 56)))
+       + windows(map(select(.branch_name == "beta")) | sort_by(.branch_index)))
+    | sort_by(.last_index, .branch_name)[]' "${input}" >"${tmp_dir}/window-reset.ndjson"
+reset_boundaries "${tmp_dir}/crash.json" '{"window_processor":["alpha"]}' "${tmp_dir}/reset-window.json"
+expect_pass 'window lost the open rows of a reported reset' "${state}" window --input "${input}" \
+    --output "${tmp_dir}/window-reset.ndjson" --boundaries "${tmp_dir}/reset-window.json" --result "${tmp_dir}/window.json"
+expect_reset_loss 'window reset' window_processor "${tmp_dir}/window.json"
+jq -e '.reported_reset.evidence == [{branch_name: "alpha", lost_at_reset: 4}]' "${tmp_dir}/window.json" >/dev/null \
+    || fail 'the window verdict did not count the four rows lost at the reset'
+expect_failure 'window lost its open rows without a reported reset' 'admitted before the milestone were lost' \
+    "${tmp_dir}/window.json" "${state}" window --input "${input}" --output "${tmp_dir}/window-reset.ndjson" \
+    --boundaries "${tmp_dir}/crash.json" --result "${tmp_dir}/window.json"
+reset_boundaries "${tmp_dir}/crash.json" '{"window_processor":["alpha","beta"]}' "${tmp_dir}/reset-window-both.json"
+expect_failure 'window kept the rows of a reported reset' 'window kept the rows it held' \
+    "${tmp_dir}/window.json" "${state}" window --input "${input}" --output "${tmp_dir}/window-reset.ndjson" \
+    --boundaries "${tmp_dir}/reset-window-both.json" --result "${tmp_dir}/window.json"
+# A window published before the fault was already emitted, so a reset cannot excuse its rows:
+# without alpha's first window, rows 1 to 12, the loss is silent.
+jq -c -s '.[] | select((.branch_name == "alpha" and .first_index == 1) | not)' \
+    "${tmp_dir}/window-reset.ndjson" >"${tmp_dir}/window-reset-lost-published.ndjson"
+jq --argjson pre "$(jq -s 'map(select(.last_sequence < 56)) | length' "${tmp_dir}/window-reset-lost-published.ndjson")" \
+    '.pre_fault_outputs.chaos_window_output = $pre' "${tmp_dir}/reset-window.json" \
+    >"${tmp_dir}/reset-window-lost-published.json"
+expect_failure 'window lost a window published before a reported reset' 'admitted before the milestone were lost' \
+    "${tmp_dir}/window.json" "${state}" window --input "${input}" \
+    --output "${tmp_dir}/window-reset-lost-published.ndjson" \
+    --boundaries "${tmp_dir}/reset-window-lost-published.json" --result "${tmp_dir}/window.json"
+
+# A materialized relay that lost alpha's row enriches alpha with the default after the fault.
+jq -c 'if .branch_name == "alpha" and .sequence >= 56 then .profile_branch = "none" | .profile_version = 0 else . end' \
+    "${tmp_dir}/enriched.ndjson" >"${tmp_dir}/enrich-reset.ndjson"
+reset_boundaries "${tmp_dir}/crash.json" '{"materialized_relay":["alpha"]}' "${tmp_dir}/reset-enrich.json"
+expect_pass 'enrichment with the default after a reported reset' "${state}" enrich --input "${input}" \
+    --output "${tmp_dir}/enrich-reset.ndjson" --boundaries "${tmp_dir}/reset-enrich.json" --result "${tmp_dir}/enrich.json"
+expect_reset_loss 'materialized relay reset' materialized_relay "${tmp_dir}/enrich.json"
+expect_failure 'enrichment with the default without a reported reset' 'default instead of materialized state' \
+    "${tmp_dir}/enrich.json" "${state}" enrich --input "${input}" --output "${tmp_dir}/enrich-reset.ndjson" \
+    --boundaries "${tmp_dir}/crash.json" --result "${tmp_dir}/enrich.json"
+reset_boundaries "${tmp_dir}/crash.json" '{"materialized_relay":["alpha","beta"]}' "${tmp_dir}/reset-enrich-both.json"
+expect_failure 'materialized relay kept the row of a reported reset' 'kept the row it held' \
+    "${tmp_dir}/enrich.json" "${state}" enrich --input "${input}" --output "${tmp_dir}/enrich-reset.ndjson" \
+    --boundaries "${tmp_dir}/reset-enrich-both.json" --result "${tmp_dir}/enrich.json"
+
+# A guest whose state was reset counts alpha from one again at index 29.
+jq -c 'if .branch_name == "alpha" and .sequence >= 56 then .branch_count = .branch_index - 28 else . end' \
+    "${tmp_dir}/counted.ndjson" >"${tmp_dir}/counter-reset.ndjson"
+reset_boundaries "${tmp_dir}/crash.json" '{"wasm_processor":["alpha"]}' "${tmp_dir}/reset-counter.json"
+expect_pass 'guest counted again from one after a reported reset' "${state}" counter --input "${input}" \
+    --output "${tmp_dir}/counter-reset.ndjson" --boundaries "${tmp_dir}/reset-counter.json" --result "${tmp_dir}/counter.json"
+expect_reset_loss 'guest reset' wasm_processor "${tmp_dir}/counter.json"
+expect_failure 'guest state reset without a reported reset' 'acknowledged input was lost from guest state' \
+    "${tmp_dir}/counter.json" "${state}" counter --input "${input}" --output "${tmp_dir}/counter-reset.ndjson" \
+    --boundaries "${tmp_dir}/crash.json" --result "${tmp_dir}/counter.json"
+reset_boundaries "${tmp_dir}/crash.json" '{"wasm_processor":["alpha","beta"]}' "${tmp_dir}/reset-counter-both.json"
+expect_failure 'guest kept the state of a reported reset' 'guest count kept the state' \
+    "${tmp_dir}/counter.json" "${state}" counter --input "${input}" --output "${tmp_dir}/counter-reset.ndjson" \
+    --boundaries "${tmp_dir}/reset-counter-both.json" --result "${tmp_dir}/counter.json"
+# Alpha's index 29 never reached the new guest state, so index 30 counts one instead of two.
+jq -c 'if .branch_name == "alpha" and .sequence >= 56
+       then .branch_count = ([.branch_index - 29, 1] | max) else . end' \
+    "${tmp_dir}/counted.ndjson" >"${tmp_dir}/counter-reset-lost.ndjson"
+expect_failure 'guest lost a record after a reported reset' 'fell below the records since the fault' \
+    "${tmp_dir}/counter.json" "${state}" counter --input "${input}" --output "${tmp_dir}/counter-reset-lost.ndjson" \
+    --boundaries "${tmp_dir}/reset-counter.json" --result "${tmp_dir}/counter.json"
+
+# An inferencer whose state was reset continues alpha from zero at index 29.
+jq -c '{branch_name, score: [(if .branch_name == "alpha" and .sequence >= 56 then .branch_index - 28
+                              else .branch_index end)]}' "${input}" >"${tmp_dir}/inferred-alpha-reset.ndjson"
+reset_boundaries "${tmp_dir}/inferred-crash.json" '{"inferencer":["alpha"]}' "${tmp_dir}/reset-inferencer.json"
+expect_pass 'inferencer continued from zero after a reported reset' \
+    inferencer_verdict "${tmp_dir}/inferred-alpha-reset.ndjson" "${tmp_dir}/reset-inferencer.json"
+expect_reset_loss 'inferencer reset' inferencer "${tmp_dir}/inferencer.json"
+expect_failure 'inferencer state reset without a reported reset' 'state durable at the milestone was lost' \
+    "${tmp_dir}/inferencer.json" inferencer_verdict "${tmp_dir}/inferred-alpha-reset.ndjson" "${tmp_dir}/inferred-crash.json"
+expect_failure 'inferencer reset of a branch whose reset was not reported' 'state durable at the milestone was lost' \
+    "${tmp_dir}/inferencer.json" inferencer_verdict "${tmp_dir}/inferred-reset.ndjson" "${tmp_dir}/reset-inferencer.json"
+reset_boundaries "${tmp_dir}/inferred-crash.json" '{"inferencer":["alpha","beta"]}' "${tmp_dir}/reset-inferencer-both.json"
+expect_failure 'inferencer kept the state of a reported reset' 'inferencer kept the state' \
+    "${tmp_dir}/inferencer.json" inferencer_verdict "${tmp_dir}/inferred-alpha-reset.ndjson" \
+    "${tmp_dir}/reset-inferencer-both.json"
+
+# Partitioned emitter verdicts. Growing four partitions to eight moves alpha from partition 2 to 6
+# and beta from 0 to 4; the fault at sequence 56 began after each branch published its first 28
+# records through its previous partition.
+partitioned_ledger() {
+    jq -c -s '
+        def place($record):
+            if $record.branch_name == "alpha" then (if $record.sequence < 56 then 2 else 6 end)
+            else (if $record.sequence < 56 then 0 else 4 end) end;
+        map({partition: place(.), record: .}) | group_by(.partition)
+        | map(to_entries | map(.value + {offset: .key})) | flatten | sort_by(.partition, .offset)[]' "$1"
+}
+partitioned_ledger "${tmp_dir}/counted.ndjson" >"${tmp_dir}/partitioned.ndjson"
+jq '. + {partitioned_output: {pre_fault_offsets: {"0": 28, "2": 28, "4": 0, "6": 0},
+                              destinations: {alpha: [2, 6], beta: [0, 4]}}}' \
+    "${tmp_dir}/crash.json" >"${tmp_dir}/partitioned-crash.json"
+partitioned_verdict() {
+    "${state}" partitioned --input "${input}" --output "$1" --boundaries "${2:-${tmp_dir}/partitioned-crash.json}" \
+        --result "${tmp_dir}/partitioned.json"
+}
+expect_pass 'partitioned output that moved each branch in order' partitioned_verdict "${tmp_dir}/partitioned.ndjson"
+jq -e '.branches == [{branch_name: "alpha", destinations: [2, 6],
+                      published: [{partition: 2, records: 28, first_sequence: 0, last_sequence: 54},
+                                  {partition: 6, records: 32, first_sequence: 56, last_sequence: 118}],
+                      out_of_order: []},
+                     {branch_name: "beta", destinations: [0, 4],
+                      published: [{partition: 0, records: 28, first_sequence: 1, last_sequence: 55},
+                                  {partition: 4, records: 32, first_sequence: 57, last_sequence: 119}],
+                      out_of_order: []}]' "${tmp_dir}/partitioned.json" >/dev/null \
+    || fail "the partitioned verdict did not describe each branch's partitions: $(jq -c '.branches' "${tmp_dir}/partitioned.json")"
+status=0
+"${state}" partitioned --input "${input}" --output "${tmp_dir}/partitioned.ndjson" --boundaries "${tmp_dir}/crash.json" \
+    --result "${tmp_dir}/partitioned.json" >/dev/null 2>&1 || status=$?
+[[ "${status}" -eq 2 ]] || fail "a partitioned verdict without a layout returned ${status}, expected usage error 2"
+status=0
+jq -c '{partition, record}' "${tmp_dir}/partitioned.ndjson" >"${tmp_dir}/partitioned-no-offsets.ndjson"
+"${state}" partitioned --input "${input}" --output "${tmp_dir}/partitioned-no-offsets.ndjson" \
+    --boundaries "${tmp_dir}/partitioned-crash.json" --result "${tmp_dir}/partitioned.json" >/dev/null 2>&1 || status=$?
+[[ "${status}" -eq 2 ]] || fail "a partitioned ledger without offsets returned ${status}, expected usage error 2"
+# Alpha's sequences 60 and 62 exchanged inside partition 6.
+jq -c 'if .record.sequence == 60 then .offset = 3 elif .record.sequence == 62 then .offset = 2 else . end' \
+    "${tmp_dir}/partitioned.ndjson" >"${tmp_dir}/partitioned-swapped.ndjson"
+expect_failure 'partitioned output reordered a branch inside its partition' 'out of source order' \
+    "${tmp_dir}/partitioned.json" partitioned_verdict "${tmp_dir}/partitioned-swapped.ndjson"
+# Alpha's sequence 58 published through partition 2 after the move had begun publishing 56 through 6.
+jq -c 'if .record.sequence == 58 then .partition = 2 | .offset = 28 else . end' \
+    "${tmp_dir}/partitioned.ndjson" >"${tmp_dir}/partitioned-late-holder.ndjson"
+expect_failure 'partitioned output published through the previous partition after the move' 'out of source order' \
+    "${tmp_dir}/partitioned.json" partitioned_verdict "${tmp_dir}/partitioned-late-holder.ndjson"
+jq -c 'if .record.sequence == 61 then .partition = 6 | .offset = 100 else . end' \
+    "${tmp_dir}/partitioned.ndjson" >"${tmp_dir}/partitioned-misplaced.ndjson"
+expect_failure 'partitioned output of a branch in another branch'"'"'s partition' 'neither partition count places' \
+    "${tmp_dir}/partitioned.json" partitioned_verdict "${tmp_dir}/partitioned-misplaced.ndjson"
+jq -c 'select(.record.sequence != 70)' "${tmp_dir}/partitioned.ndjson" >"${tmp_dir}/partitioned-missing.ndjson"
+expect_failure 'partitioned output lost a record' 'missing from the partitioned output' \
+    "${tmp_dir}/partitioned.json" partitioned_verdict "${tmp_dir}/partitioned-missing.ndjson"
+jq -c -s '. + [.[] | select(.record.sequence == 60) | .offset = 100] | .[]' "${tmp_dir}/partitioned.ndjson" \
+    >"${tmp_dir}/partitioned-replayed.ndjson"
+expect_pass 'partitioned output replayed a record after the fault' \
+    partitioned_verdict "${tmp_dir}/partitioned-replayed.ndjson"
+jq -c -s '. + [.[] | select(.record.sequence == 10) | .offset = 27.5] | .[]' "${tmp_dir}/partitioned.ndjson" \
+    >"${tmp_dir}/partitioned-replayed-early.ndjson"
+expect_failure 'partitioned output replayed a record before the fault' 'emitted twice while no fault' \
+    "${tmp_dir}/partitioned.json" partitioned_verdict "${tmp_dir}/partitioned-replayed-early.ndjson"
+jq -c 'if .record.branch_name == "alpha" then .partition = 2 | .offset = .record.branch_index - 1 else . end' \
+    "${tmp_dir}/partitioned.ndjson" >"${tmp_dir}/partitioned-unmoved.ndjson"
+expect_failure 'partitioned output never published a moving branch through its new partition' 'move is unverified' \
+    "${tmp_dir}/partitioned.json" partitioned_verdict "${tmp_dir}/partitioned-unmoved.ndjson"
 
 # Clock verdicts over three observers, one tick every 250 ms of physical time from a mapping at
 # rate 4 and period 1 s. Rounds fault nervix-1, nervix-2 and nervix-3 in turn; removing nervix-2

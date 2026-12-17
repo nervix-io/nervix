@@ -191,9 +191,15 @@ validate-workflows *workflows:
 test-operator-deployment:
     python3 -m unittest scripts.tests.test_operator_deployment
 
-# Deploy the shipped operator/chart against one immutable server image, then remove the test cluster.
-operator-deployment-check image revision architecture operator_source output:
-    python3 -m scripts.operator_deployment --image {{ quote(image) }} --revision {{ quote(revision) }} --architecture {{ quote(architecture) }} --operator-source {{ quote(operator_source) }} --output {{ quote(output) }}
+# Deploy one operator revision's image, chart and example against one immutable server image, then
+# remove the test cluster.
+operator-deployment-check image revision architecture operator_image operator_source output:
+    python3 -m scripts.operator_deployment check --image {{ quote(image) }} --revision {{ quote(revision) }} --architecture {{ quote(architecture) }} --operator-image {{ quote(operator_image) }} --operator-source {{ quote(operator_source) }} --output {{ quote(output) }}
+
+# Publish one run's server manifest and, for a run on operator main, move al2023-latest and the
+# operator's latest together to the pair both architectures' deployment checks verified.
+operator-pair-publish records build_id timestamp image operator_revision operator_task="" summary="":
+    python3 -m scripts.operator_deployment publish --records {{ quote(records) }} --build-id {{ quote(build_id) }} --timestamp {{ quote(timestamp) }} --image {{ quote(image) }} --operator-revision {{ quote(operator_revision) }} --operator-task {{ quote(operator_task) }} --summary {{ quote(summary) }}
 
 # Keep the deployment controller's ordinary Python counters beside the other tooling reports.
 coverage-operator-deployment:
@@ -948,6 +954,14 @@ test-inferencer-admission *args: build-deps build-plexus-format build-test-cli b
 # Run the inferencer owner tests: the session and its model runs, tensor columns, carried state and
 # its publication, and admission through one branch.
 test-inferencer-owners filter="runtime::inferencer" *args: build-deps
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-server --features testing --lib {{ quote(filter) }} -- {{ quote(args) }}
+
+# Run the command completion owner tests: the revision barrier, the held answers of a node's record
+# and of the leader's view, the exchanges a node keeps open for its barriers, and the reporter.
+test-completion-owners filter="application::completion" *args: build-deps
     #!/usr/bin/env bash
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
@@ -4299,7 +4313,6 @@ coverage-model-runner:
 bench *args: build-web-console
     cargo bench --package nervix-primitives --features native --bench ordinary_cost -- {{ args }}
     cargo bench --package nervix-server --bench relay_interaction --features benchmarks -- {{ args }}
-    cargo bench --package nervix-branches --bench owned_branches -- {{ args }}
     cargo bench --package nervix-server --bench subscription_row_encoding --features benchmarks -- {{ args }}
     cargo bench --package nervix-server --bench wasm_checkpoint --features benchmarks -- {{ args }}
     cargo bench --package nervix-server --bench state_replication --features benchmarks -- {{ args }}
@@ -4318,7 +4331,6 @@ bench-smoke-bodies:
     cargo bench --profile dev --package nervix-server --bench relay_interaction --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench admitted_work --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench emitter_flush --features benchmarks -- --rows 1 --iterations 1 --trials 1 --warmup 0
-    cargo bench --profile dev --package nervix-branches --bench owned_branches -- --test
     cargo bench --profile dev --package nervix-server --bench subscription_row_encoding --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench wasm_checkpoint --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench task_handles --features benchmarks -- target/task-handles-smoke.json
@@ -4419,11 +4431,6 @@ bench-relay-interaction *args: build-web-console
 # match its left ones, at 1, 16 and 256 rows. Extra arguments are forwarded to Criterion.
 bench-processor-branches *args: build-web-console
     cargo bench --package nervix-server --bench processor_branches --features benchmarks -- {{ args }}
-
-# Measure the branch owner a relay owner task holds: batches for established branches, which
-# publish nothing, and branch churn, which creates, evicts and publishes once per batch.
-bench-branches *args:
-    cargo bench --package nervix-branches --bench owned_branches -- {{ args }}
 
 # Build the SIMD kernel crate's optimized unit-test binary for the x86-64-v3 payload the Docker
 # image ships, in its own target directory, so the generated instructions of each dispatch level can
@@ -5937,6 +5944,11 @@ verify-chaos-clock *args:
 test-chaos-stateful-verifiers:
     exec bash scripts/chaos/tests/stateful-self-test.sh
 
+# Run the repartition scenario's option checks and its recovery and transition verifier controls
+# without the other external harness checks.
+test-chaos-repartition-verifiers:
+    exec bash scripts/chaos/tests/repartition-self-test.sh
+
 # Run the stateful scenario's state inspection option checks, observation reader and verifier
 # controls without the other external harness checks.
 test-chaos-inspection-verifiers:
@@ -6007,6 +6019,11 @@ test-chaos-correctness-harness:
 # alteration answer and the node logs without the other external harness checks.
 test-chaos-alteration-handover:
     exec bash scripts/chaos/tests/alteration-handover-self-test.sh
+
+# Run the acknowledgements observations with only the required run tools on the PATH, and the setup
+# error of a wait that needs any other program, without the other external harness checks.
+test-chaos-acknowledgements:
+    exec bash scripts/chaos/tests/acknowledgements-self-test.sh
 
 # Run the correlator-comparison option checks, its fixture generator, its expected pairs and its
 # verdict over the reported comparison failures without the other external harness checks.

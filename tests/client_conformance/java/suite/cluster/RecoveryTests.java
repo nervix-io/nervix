@@ -103,7 +103,11 @@ public final class RecoveryTests {
                 assertNotNull(failure);
                 assertEquals(Nervix.RestorationCause.UNAVAILABLE, failure.cause());
                 assertFalse(failure.message().isEmpty());
-                assertTrue(failure.waitNanos() > 0);
+                // Nothing announces the end of this refusal, so the session opens the subscription
+                // again after a declared retry; a wait for an event has no length.
+                assertEquals(Nervix.RestorationWait.RETRY, failure.restorationWait());
+                assertNotNull(failure.retryAfterNanos());
+                assertTrue(failure.retryAfterNanos() > 0);
             }
             // The subscription stays; once a later opening succeeds, it delivers new rows.
             long expires = System.nanoTime() + TimeUnit.SECONDS.toNanos(120);

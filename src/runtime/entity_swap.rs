@@ -374,11 +374,13 @@ impl Runtime {
                         .change_context(build()),
                 );
             }
-            let retention = activation_plan
+            let parametrizer = activation_plan
                 .relays
                 .get(&relay)
                 .verified("the domain plan covers every scheduled relay")
-                .retention;
+                .parametrization
+                .parametrizer()
+                .cloned();
             let mut state_tasks = Vec::with_capacity(states.len());
             for (unit, state) in states {
                 let (receiver, registered) = if desired_node.is_holding_unit(unit) {
@@ -396,7 +398,7 @@ impl Runtime {
                         unit,
                         partitioning: services.partitioning,
                         state,
-                        retention,
+                        parametrizer: parametrizer.clone(),
                         receiver,
                         transition: UnitPartitionTransition::of(desired_node, unit),
                         parked_capacity: services.owner_capacity(),

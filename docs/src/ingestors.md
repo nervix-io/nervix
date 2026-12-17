@@ -2461,9 +2461,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | written |
 | External outcomes | `403`: misconfigured<br>`404`: misconfigured |
-| Buffers | Lapin's receive and send buffers, each starting at 64 KiB and grown to hold one frame, up to the negotiated frame_max; frame_max is the smaller of the URI's frame_max query and the broker's (RabbitMQ's default is 131,072 bytes), and at most 16 MiB where the URI leaves it out: set by one frame_max each way, at least 64 KiB; when full, holds back what fills it<br>the body of one delivery Lapin assembles frame by frame; only the broker's maximum message size bounds it: unbounded<br>deliveries the broker sent that the host has not taken, in Lapin's consumer queue; broker prefetch bounds it in acknowledged modes, and under NO ACK Lapin stops reading the connection once the queue is full and reads again once half of it is taken: set by no_ack_buffer_messages under NO ACK, 8 by default; 1 under ACK SEQUENTIAL; ACK PARALLEL MAX otherwise; when full, holds back what fills it<br>deliveries gathered for one host read: set by 1 under NO ACK and ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 65,535; when full, holds back what fills it |
+| Buffers | Lapin's receive and send buffers, each starting at 64 KiB and grown to hold one frame, up to the negotiated frame_max; frame_max is the smaller of the URI's frame_max query and the broker's (RabbitMQ's default is 131,072 bytes), and at most 16 MiB where the URI leaves it out: set by one frame_max each way, at least 64 KiB; when full, holds back what fills it<br>the body of one delivery Lapin assembles frame by frame; a delivery whose content header announces a larger body is read past without being held, one frame at a time, then rejected without requeue in an acknowledged mode and reported as a LIMIT failure: set by max_message_size; when full, drops and counts what does not fit<br>deliveries the broker sent that the host has not taken, in Lapin's consumer queue; broker prefetch bounds it in acknowledged modes, and under NO ACK Lapin stops reading the connection once the queue is full and reads again once half of it is taken: set by no_ack_buffer_messages under NO ACK, 8 by default; 1 under ACK SEQUENTIAL; ACK PARALLEL MAX otherwise; when full, holds back what fills it<br>deliveries gathered for one host read: set by 1 under NO ACK and ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 65,535; when full, holds back what fills it |
 | Network waits | gathering further deliveries after the first under ACK PARALLEL; cancellation hands over every delivery already gathered: `BATCH TIMEOUT`<br>connection: name resolution, address attempts, TLS, the AMQP handshake, channel open and consume: `connect_timeout_ms`; 30s when omitted<br>a silent connection: driver default, twice the negotiated heartbeat |
-| Driver limits | Consumer prefetch is 1 under ACK SEQUENTIAL and ACK PARALLEL MAX under ACK PARALLEL, at most 65,535; the broker holds back deliveries beyond that window.<br>NO ACK has no prefetch window: while the deliveries Lapin holds wait for the host, Lapin reads nothing more from the connection, so TCP holds the broker back and what the broker has not sent stays in the queue. Heartbeats continue, and the unread connection does not count as a silent broker. What TCP and the broker's flow control hold in flight is lost with the connection, as every NO ACK delivery is.<br>A frame above the negotiated frame_max ends the connection. |
+| Driver limits | Consumer prefetch is 1 under ACK SEQUENTIAL and ACK PARALLEL MAX under ACK PARALLEL, at most 65,535; the broker holds back deliveries beyond that window.<br>NO ACK has no prefetch window: while the deliveries Lapin holds wait for the host, Lapin reads nothing more from the connection, so TCP holds the broker back and what the broker has not sent stays in the queue. Heartbeats continue, and the unread connection does not count as a silent broker. What TCP and the broker's flow control hold in flight is lost with the connection, as every NO ACK delivery is.<br>A frame above the negotiated frame_max ends the connection.<br>AMQP lets a client decline no message body, so the body of a delivery above max_message_size still crosses the network: Lapin reads it, one frame at a time, before the next delivery. The broker drops a rejected delivery, or routes it to the queue's dead-letter exchange where one is configured. |
 | Stalled-peer checks | `STALLED PEER connect_timeout_ms` |
 
 See the [RABBITMQ QUEUE capability and mirror reference](connector-capabilities.md#rabbitmq-queue-ingest).
@@ -2545,6 +2545,28 @@ A payload its codec refuses is consumed and acknowledged, and its decode rejecti
 ingestor's own error arms; see [When The Codec Refuses A
 Payload](#when-the-codec-refuses-a-payload).
 
+#### Messages larger than the client allows
+
+A `RABBITMQ QUEUE` ingestor never holds a message body larger than its client's
+`max_message_size`; see [RabbitMQ client](#rabbitmq-client). A delivery announces the size of its
+body before any of the body arrives. When it announces more than the limit, the client reads the
+body past one frame at a time and keeps none of it. AMQP gives a client no way to decline a body,
+so its bytes still cross the network, at no more than one frame in memory. The message never
+becomes a row, so no error arm sees it, and what happens to it depends on the mode:
+
+- In `ACK SEQUENTIAL` and `ACK PARALLEL`, the instance rejects the delivery without requeue. The
+  broker drops it, or routes it to the queue's dead-letter exchange where one is configured, and
+  never delivers it again. Give the queue a dead-letter exchange to keep such messages.
+- In `MODE NO ACK`, the broker removed the message when it sent it.
+
+Either way, Nervix counts the message in `nervix_ingestor_oversized_payloads_total`, which
+`DESCRIBE INGESTOR` shows, and always reports it as a `LIMIT` failure naming the queue, the body's
+size and the limit, for example `RABBITMQ delivery from queue 'orders' has a body of 307200 bytes,
+larger than the client's max_message_size of 65536 bytes`. The deliveries after it are read as
+usual; one read before it in the same `ACK PARALLEL` batch reaches the graph first. A message the
+broker itself refuses is larger than the broker's own `max_message_size`, which no client can
+raise.
+
 #### Queue verification and broker errors
 
 Nervix verifies the queue by starting a consumer on the configured name. The broker's answer to
@@ -2598,6 +2620,23 @@ client's `connect_timeout_ms`, 30 seconds when it is left out; the broker certif
 host `addr` names. A connection that fails or runs out of that deadline, including a name that does
 not resolve, cannot start a consumer or acknowledge any deliveries. For how Nervix reports and
 retries these failures, see [queue verification and broker errors](#queue-verification-and-broker-errors).
+
+Every `RABBITMQ QUEUE` ingestor reads `max_message_size` in the client's `INGESTOR` block: the
+largest message body, in bytes, the client assembles for an instance. It is a positive count with
+no default, and `CREATE RABBITMQ QUEUE INGESTOR` refuses a client that does not set it before commit,
+with `missing client config key 'max_message_size' in INGESTOR, required by RABBITMQ QUEUE
+ingestor`. A client used only by emitters needs none, and emitters do not read it. RabbitMQ never
+tells a client its own `max_message_size`, 16 MiB by default since RabbitMQ 4.0.1 and at most 512
+MiB, so choose the limit from the messages the queue carries and the memory the node can give
+them: every delivery an instance holds may be that large, up to `no_ack_buffer_messages` deliveries
+under `NO ACK`, one under `ACK SEQUENTIAL` and `MAX` under `ACK PARALLEL`. A larger message is
+handled as [Messages larger than the client allows](#messages-larger-than-the-client-allows)
+describes.
+
+```plexus
+CREATE RABBITMQ CLIENT orders_broker CONFIG { 'addr' = 'amqp://rabbitmq.example.net:5672' }
+  INGESTOR { 'max_message_size' = 1048576 };
+```
 
 A `RABBITMQ QUEUE` ingestor in `MODE NO ACK` reads `no_ack_buffer_messages` in the client's
 `INGESTOR` block: the most deliveries the client holds for an instance before it stops reading the
@@ -3420,10 +3459,10 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | none |
 | Acknowledgement confirmation | none |
 | External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
-| Buffers | connections a listening socket holds from the peers that connect to it, each counted from its accept, handshake included, until it closes; one beyond the ceiling is accepted and closed at once: set by max_connections; when full, immediately refuses the request for its sender to retry<br>the message a peer is sending, every frame of it with the driver's handle for each frame, per connection, across at most max_connections connections of a listening socket or the one connection of a connecting socket: set by max_message_size; when exceeded, closes only that peer's session |
-| Network waits | connecting, retried without limit: unbounded<br>the ZMTP handshake: unbounded<br>receiving the next message: unbounded |
+| Buffers | connections a listening socket holds from the peers that connect to it, each counted from its accept, handshake included, until it closes; one beyond the ceiling is accepted and closed at once, and one that has not completed its handshake within handshake_timeout_ms is closed then: set by max_connections; when full, immediately refuses the request for its sender to retry<br>the message a peer is sending, every frame of it with the driver's handle for each frame, per connection, across at most max_connections connections of a listening socket or the one connection of a connecting socket: set by max_message_size; when exceeded, closes only that peer's session |
+| Network waits | connecting, retried without limit: unbounded<br>the ZMTP handshake of a connecting socket: unbounded<br>the ZMTP handshake of a peer a listening socket accepted: `handshake_timeout_ms`; required<br>accepting again after an accept failed for a reason of the listening socket's own, such as running out of file descriptors: node setting `--listener-accept-retry-delay`; at the bound, accepts again<br>receiving the next message: unbounded |
 | Driver limits | The driver has no heartbeat.<br>The driver retries a refused connection by itself, without limit and with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt.<br>A listening socket notices that a peer closed its connection while the ingestor reads, and only then frees the connection's place. |
-| Stalled-peer checks | None: no client deadline key bounds a wait. |
+| Stalled-peer checks | `STALLED PEER handshake_timeout_ms` |
 
 See the [ZEROMQ PULL capability and mirror reference](connector-capabilities.md#zeromq-pull-ingest).
 <!-- connector-matrix:ingest-zeromq-pull:end -->
@@ -3475,12 +3514,27 @@ closes its connection gives its place back as soon as the socket notices, which 
 ingestor reads. The socket therefore holds at most `max_connections` messages of
 `max_message_size` bytes, as the **Buffers** row above declares.
 
-The ingestor reads no deadline key: a `ZEROMQ` client's `timeout_ms` and `connect_timeout_ms` bound
-only an emitter's waits. A connecting socket connects when the ingestor starts. The driver retries a
-refused connection on its own, without limit, about 1.4 s after the first refusal and then at most
-about 5.4 s apart, as its driver limits declare, and waits for the peer's ZMTP handshake without a
-deadline. Until a peer accepts, `DESCRIBE INGESTOR` shows the ingestor not ready, and the refused
-attempts are not reported as a transient error. Any other failure to bind or connect, such as
+A listening client also sets `handshake_timeout_ms`, the time each peer has, from the moment the
+socket accepts its connection, to complete its ZMTP handshake: its greeting and its `READY`
+command. The key has no default: `CREATE CLIENT` refuses a listening client without it or with a
+value that is not a positive whole number of milliseconds, and refuses the key on a connecting
+client, which accepts no peer. A peer that has not completed its handshake by then, such as a port
+scanner, a health check that only opens the port or a hung process, has its connection closed,
+which gives its place back, and the driver logs the peer's address and the timeout at debug level.
+The ingestor keeps reading its other peers meanwhile. Without the bound, a few programs that
+connect and say nothing would hold every place, and every real peer would be closed at once.
+
+When an accept fails for a reason of the listening socket's own, such as the process running out of
+file descriptors, the socket waits the node's `--listener-accept-retry-delay`, the pause every
+listener of the node takes, before it accepts again. An accept that failed because of the arriving
+connection alone, a peer that reset its connection before the socket took it, is retried at once.
+
+The ingestor reads no other deadline key: a `ZEROMQ` client's `timeout_ms` and `connect_timeout_ms`
+bound only an emitter's waits. A connecting socket connects when the ingestor starts. The driver
+retries a refused connection on its own, without limit, about 1.4 s after the first refusal and
+then at most about 5.4 s apart, as its driver limits declare, and waits for the peer's ZMTP
+handshake without a deadline. Until a peer accepts, `DESCRIBE INGESTOR` shows the ingestor not
+ready, and the refused attempts are not reported as a transient error. Any other failure to bind or connect, such as
 another socket holding the address or a host name that does not resolve, is the ingestor's
 transient error. The ingestor then opens a new socket on its [retry cadence](#retry-cadence), the
 node's reconnect policy. A stop or a quiesce change ends a connection attempt that is still waiting.

@@ -965,6 +965,16 @@ schedule and runs none of the recovered branches. A later planned handoff onto i
 checkpoint it stored for that unit with the ones the handoff carries, so it never resumes from the
 tensors it held before.
 
+A forced recovery of a deduplicator or window processor likewise stages, for every branch of the
+lifecycle it recovers, the newest checkpoint that survives on the destination or on another node the
+unit is assigned to, so a promoted replica continues each branch from at least the copy it last
+received. An unparametrized processor offers its lifecycle to its replicas as soon as its one branch
+appears, so a promoted replica continues its work from the copy it holds even when the owner is lost
+before its first lifecycle snapshot: an unparametrized deduplicator keeps dropping the repeats of
+what its copy recorded. When no surviving node holds the lifecycle, every branch starts empty, and
+`SHOW CLUSTER STATUS` reports `state_recovery=reset` with `branch_lifecycle:missing_checkpoint` and
+`deduplicator:expired_branch_metadata` or `window_processor:expired_branch_metadata`.
+
 ## Topology Cases
 
 | Case | Behavior |
@@ -1452,7 +1462,10 @@ that time it waits for the jobs its protected blocking threads still run, flushe
 when it has a collector, stops the native runtime, which waits for the blocking calls its blocking
 threads still run, and returns from `main`. The C library then runs the exit handlers of the
 libraries the process loaded, such as ONNX Runtime's, which every node loads to detect what it can
-run. These steps normally take milliseconds, and the process exits as soon as they end.
+run. That handler would wait, without a limit, for an upload of the library's telemetry that had not
+finished; a server keeps that telemetry off ([ONNX Runtime
+Telemetry](./node-settings.md#onnx-runtime-telemetry)), so it has no upload to wait for. These
+steps normally take milliseconds, and the process exits as soon as they end.
 
 All of them share that one bound, counted from the moment terminal teardown finished. The trace
 flush waits at most what is left of it for the collector to take the spans still queued, so the
@@ -1473,7 +1486,14 @@ teardown has already released the node's tasks, connections and storage. The ste
 
 A node whose run ends before its shutdown begins, such as one the [startup
 preflight](./node-settings.md#the-startup-preflight) refuses, exits within the same bound, counted
-from the end of its run.
+from the end of its run. The exception is a preflight that refuses the node because its property
+detection did not finish. A probe that never answered may hold the dynamic loader's lock, which this
+bound's watchdog, the native runtime's stop and the exit handlers can all wait for, so the process
+writes the refusal straight to standard error and exits with `1` at once, starting no watchdog and
+logging nothing. No thread starts on the way to that refusal either: the preflight hands every probe
+to its thread before any probe begins, as [Detected
+properties](./node-settings.md#detected-properties) describes. Standard error that has stopped
+draining holds that exit up.
 
 ## What Survives
 
@@ -1960,7 +1980,7 @@ Start from the outcome on each phase record.
   returned, such as a startup probe stuck in a driver or a read from storage that stopped answering.
   `flushing the trace export` names a collector that did not take the node's last spans in time,
   and those spans are lost. `running the exit handlers of the libraries the process loaded` names
-  an exit handler of a library the process loaded, such as ONNX Runtime's, that did not return.
+  an exit handler of a library the process loaded that did not return.
   Raise `--shutdown-task-grace-period` only when the wait legitimately needs longer, such as a
   collector that needs longer to take the last spans.
 - **`graceful shutdown cut held work that has no saved form yet`.** Expected for work that only a

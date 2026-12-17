@@ -56,7 +56,10 @@ pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) emitter_readiness:
         DashMap<DomainNodeUnitRef, Arc<AtomicBool>, RandomState>,
     pub(in crate::runtime) emitter_confirmation_waits:
-        DashMap<DomainNodeUnitRef, Arc<AtomicUsize>, RandomState>,
+        DashMap<DomainNodeUnitRef, Arc<crate::runtime_drain_count::DrainCount>, RandomState>,
+    /// Announces that an emitter task registered or retired its status and confirmation counts, so
+    /// a drain registered with a domain's emitters registers with the replacement's.
+    pub(in crate::runtime) emitter_registrations: Notify,
     /// One connector instance per named client on this node, keyed by the client it belongs to and
     /// held open by the emitters and ingestors leasing it.
     pub(in crate::runtime) shared_clients:
@@ -118,7 +121,7 @@ pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) in_flight_by_ingestor:
         DashMap<DomainNodeUnitRef, Arc<AckRootTracker>, RandomState>,
     pub(in crate::runtime) generator_activity_by_domain:
-        DashMap<DomainName, Arc<AtomicUsize>, RandomState>,
+        DashMap<DomainName, Arc<crate::runtime_drain_count::DrainCount>, RandomState>,
     /// What this node's teardown of each stopped domain cut, kept until the stop's owner collects
     /// it or the domain starts again.
     pub(in crate::runtime) stop_ledgers:
@@ -156,8 +159,7 @@ pub(in crate::runtime) struct RuntimeInner {
     /// them, rather than leave one to a deadline past the node's stop.
     pub(in crate::runtime) entity_gate_tasks: EntityGateTasks,
     /// Also held by every outstanding `DomainAlterGuard`, which clears its entry on drop.
-    pub(in crate::runtime) active_domain_alters:
-        Arc<DashMap<DomainName, ActiveDomainAlter, RandomState>>,
+    pub(in crate::runtime) active_domain_alters: entity_gate::DomainAlterations,
     pub(in crate::runtime) state_identities:
         DashMap<DomainNodeUnitRef, SharedStateAssignment, RandomState>,
     /// Immutable routes retain the state installed for each replication relationship. Frames and
@@ -171,6 +173,10 @@ pub(in crate::runtime) struct RuntimeInner {
     /// Volatile consumers and assignments for each client emitter executing on this node.
     pub(in crate::runtime) client_emitters:
         DashMap<DomainNodeRef, Arc<client_emitter::ClientEmitterEndpoint>, RandomState>,
+    /// Changes each time a client ingestor or a client emitter starts executing on this node, so
+    /// that an open refused because this node did not execute its endpoint learns when it might.
+    /// It carries no value: a waiter subscribes, then reads the registries above.
+    pub(in crate::runtime) client_endpoint_starts: watch::Sender<()>,
     /// Endpoint definitions and bound source lifetimes share one immutable publication.
     pub(in crate::runtime) endpoint_intake_routes: EndpointIntakeRoutes<EndpointIngestBinding>,
     pub(in crate::runtime) relay_boundary_fanouts: RelayBoundaryFanoutMap,
@@ -251,15 +257,6 @@ pub(in crate::runtime) struct RuntimeInner {
     )]
     pub(in crate::runtime) prepared_runtime_state_snapshots:
         DashMap<RuntimeStatePlacement, PreparedRuntimeStateSnapshot, RandomState>,
-    #[cfg_attr(
-        nervix_lint,
-        expect(
-            nervix::branch_inversion,
-            reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
-        )
-    )]
-    pub(in crate::runtime) relay_branch_presences:
-        DashMap<RuntimeStatePlacement, RelayBranchPresence, RandomState>,
     /// The holdings every unit of a branch-keyed entity this node owns publishes while its
     /// parametrizer's partition count changes. Each unit's owner registers its publication when it
     /// starts and withdraws it when it ends; claimants and observers read it. No record path
@@ -342,6 +339,10 @@ pub(in crate::runtime) struct RuntimeInner {
         DashMap<RuntimeStatePlacement, Arc<ReplicatedBranchAggregatedState>, RandomState>,
     pub(in crate::runtime) wasm_runtime: WasmRuntime,
     pub(in crate::runtime) connector_host: super::ConnectorHostSettings,
+    /// The pause a listener of this node takes after an accept failed for a reason of its own,
+    /// which a connector's listening socket takes too.
+    pub(in crate::runtime) listener_accept_retry_delay:
+        nervix_models::Setting<nervix_interconnect::AcceptRetryDelay>,
     pub(in crate::runtime) vm_settings: nervix_vm::VmSettings,
     /// The UDF settings every domain's compiled UDFs keep on this node.
     pub(in crate::runtime) udf_settings: nervix_roto::UdfSettings,

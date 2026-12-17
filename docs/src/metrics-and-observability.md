@@ -435,9 +435,15 @@ Transport pools:
 - `nervix_interconnect_stream_resets_total`: streams that ended without a result, by `class` and
   `reason`, where `reason` is `deadline`, `capacity`, `peer`, `shutdown`, or `malformed`
 - `nervix_interconnect_requests_total` and `nervix_interconnect_request_seconds_total`: typed
-  requests completed and the round trip they took, by `operation`. Divide the seconds by the count
-  for average latency; `operation="liveness"` is the peer health probe, so that ratio is health
-  RTT, and `operation="progress"` is replaceable fenced domain-clock progress
+  requests answered at once that completed and the round trip they took, by `operation`. Divide
+  the seconds by the count for average latency; `operation="liveness"` is the peer health probe, so
+  that ratio is health RTT, and `operation="progress"` is replaceable fenced domain-clock progress
+  and the progress reports and queries answered at once
+- `nervix_interconnect_held_requests_total` and `nervix_interconnect_held_request_seconds_total`:
+  typed requests whose answer the answering node holds until it would change, by `operation` and,
+  for the count, `outcome`: the [completion exchanges](./interconnect.md#application-progress) a
+  node keeps open for its waiting barriers. Their round trip includes the hold, so they never enter
+  the latency series above; the seconds are how long the exchanges were open
 - `nervix_interconnect_bulk_bytes_total`: bytes carried by streamed bodies, by `class` and
   `direction`. This rises while a transfer is running, so it reads as bulk progress
 
@@ -543,14 +549,29 @@ Control-plane configuration:
 
 - `nervix_control_plane_cadence_seconds{operation="..."}` is a gauge of the scraped node's
   configured reconcile cadence or failure retry delay. Its fixed `operation` values are
-  `membership`, `scheduling`, `health`, `leadership_sync_retry`,
-  `runtime_state_retry`, `transaction_sweep` and `restore_staging`. The default values are
-  respectively 1, 1, 1, 0.25, 0.5, 0.25 and 1 seconds. Resource replication follows committed
-  changes rather than a cadence; its separate failure retry setting does not schedule idle passes.
+  `membership`, `scheduling`, `health`, `leadership_sync_retry`, `runtime_state_retry` and
+  `restore_staging_memory_retry`. The default values are respectively 1, 1, 1, 0.25, 0.5 and 1
+  seconds. Resource replication, the leader's maintenance, archive retention and restore staging
+  maintenance follow committed changes and due instants rather than a cadence. Their failure retry
+  delays, resource replication's separate setting included, schedule no idle pass: each is armed
+  only while a retry is owed.
   These immutable local capabilities
   change on restart; they do not describe the duration of a pass or its observed frequency. A post-work delay starts after the
   pass completes. [Node Settings](node-settings.md#control-plane-and-session-capabilities)
   lists the options and the matching incarnation claim in `DESCRIBE CLUSTER`.
+- `nervix_control_plane_maintenance_passes_total{loop="..."}` counts the passes each of the scraped
+  node's control-plane maintenance loops ran since it started. Its fixed `loop` values are `leader`
+  (leadership, registry synchronization, resumption, recovery and expiry), `archive_retention` and
+  `restore_staging`. A loop runs a pass only when an event changed what it would do or something it
+  keeps became due, so on an idle node none of the three counts rises.
+- `nervix_control_plane_node_loss_proposals_total{ruling="...",outcome="..."}` counts the changes
+  to the recorded node loss verdicts that the scraped node's loss judge proposed while it led, since
+  it started. `ruling` is `record` (a member's recorded run is lost) or `withdraw` (that verdict),
+  and `outcome` is `applied`, or `refused` when consensus took nothing of the proposal. After a
+  refusal for a lease the leader could not confirm or a full retained log, the judge proposes
+  nothing more until that clears or leadership or membership changes, so a leader cut off from the
+  majority counts one `refused` proposal however long the cut lasts.
+  [Judging A Run Lost](./interconnect.md#judging-a-run-lost) describes the judge.
 
 Consensus retention:
 
@@ -581,15 +602,19 @@ arriving late while bulk work runs shows up as reactor delay and as request seco
 
 ## Restore Staging Metrics
 
-Every node publishes its restore checkpoint maintenance after each sweep that completes:
+Every node publishes its restore checkpoint maintenance as it runs. After each sweep that completes,
 `nervix_restore_staging_bytes`, `nervix_restore_staging_keys` and
-`nervix_restore_staging_limit_bytes` are gauges of the unpublished restored checkpoint key and
-value bytes, their key count and the allowance the node configured or derived from its database
-volume; `nervix_restore_staging_reclaimed_bytes_total` and `nervix_restore_staging_sweeps_total`
-count the bytes completed sweeps removed, together with the chunk sets a newer checkpoint replaced since the previous sweep, and the sweeps themselves; and `nervix_restore_keyspaces_disk_bytes` is the disk allocation of the shared
-checkpoint keyspaces. They read zero until the node's first sweep completes. Backups have no metric
-family of their own: their transfers appear in the interconnection series and their conversions in
-the `bulk` and `restore_metadata` memory classes. [Backup And
+`nervix_restore_staging_limit_bytes` are gauges of the unpublished restored checkpoint key and value
+bytes, their key count and the allowance the node configured or derived from its database volume,
+`nervix_restore_keyspaces_disk_bytes` is the disk allocation of the shared checkpoint keyspaces, and
+`nervix_restore_staging_sweeps_total` counts those sweeps; these read zero until the node's first
+sweep completes. `nervix_restore_staging_reclaimed_bytes_total` counts every byte the maintenance
+reclaimed: what completed sweeps removed, the released chunk sets it reclaimed outside a sweep, and
+the chunk sets a newer checkpoint replaced, which its header switch removed. Archive retention
+publishes `nervix_restore_archive_bytes`, the staged bytes of the restore archives this node retains
+for a restore to read or resume, at its last pass. Backups have no metric family of their own: their
+transfers appear in the interconnection series and their conversions in the `bulk` and
+`restore_metadata` memory classes. [Backup And
 Restore](backup-and-restore.md#restore-checkpoint-storage-quota-and-metrics) defines each series.
 
 <a id="connector-interactions"></a>
@@ -1141,8 +1166,9 @@ snapshotted and replicated without retaining the observations themselves.
 
 Nervix maintains internal metric state for `DESCRIBE`, edge statistics, and runtime recovery.
 Stateful processor summaries may use their node-owned snapshot path. Relay metrics are different:
-the relay owner is their sole authority, and buffer, traffic, concrete-presence, and branch-local
-relay summaries are neither persisted nor replicated.
+the relay owner is their sole authority, and buffer, traffic and branch-local relay summaries are
+neither persisted nor replicated. Whether a branch exists is the parametrizer partition's table,
+which the partition persists and replicates itself.
 
 `DESCRIBE RELAY` and `DESCRIBE RELAY ... WHERE (...)` are routed to that authority. A planned move
 fences the moved subgraph, drains admitted work, and activates the committed revision before the

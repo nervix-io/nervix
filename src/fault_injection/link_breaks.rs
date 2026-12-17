@@ -25,6 +25,10 @@ pub enum LinkBreakRequest {
     SubscriptionInterestVisibility,
     /// The delivery of a domain clock's progress to a node that follows it.
     DomainClockProgress,
+    /// The return of a record's terminal acknowledgement to the node that registered it.
+    RecordAcknowledgement,
+    /// A node's report of its application progress to the leader it observes.
+    ApplicationProgressReport,
 }
 
 /// One-shot link breaks under the next request of one kind sent to a node, each keeping whether a
@@ -76,6 +80,15 @@ impl FaultInjection {
 
     /// Takes the link break armed for `request` to `receiver` when one is still armed, and returns
     /// the token the sender's transport cancels once the link broke.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "a sender takes the one link break a scenario armed under its next request",
+            key = "one test receiver and request kind",
+            bound = "one keyed write and a one-shot transition; no guard across await"
+        )
+    )]
     pub(crate) fn take_link_break(
         &self,
         receiver: &ClusterNodeName,

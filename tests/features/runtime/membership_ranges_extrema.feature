@@ -25,10 +25,9 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
         id STRING,
         open BOOL,
         settled BOOL,
-        known_region BOOL OPTIONAL,
-        foreign_region BOOL OPTIONAL,
-        membership_unknown BOOL,
-        exclusion_unknown BOOL,
+        known_region BOOL,
+        foreign_region BOOL,
+        known_or_unassigned BOOL,
         in_nothing BOOL,
         outside_nothing BOOL,
         urgent BOOL,
@@ -63,8 +62,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
               settled = input.status NOT IN ('open', 'held'),
               known_region = input.region IN ('eu', 'us'),
               foreign_region = input.region NOT IN ('eu', 'us'),
-              membership_unknown = is_null(input.region IN ('eu', 'us')),
-              exclusion_unknown = is_null(input.region NOT IN ('eu', 'us')),
+              known_or_unassigned = input.region IN ('eu', 'us', NULL),
               in_nothing = input.region IN (),
               outside_nothing = input.region NOT IN (),
               urgent = input.priority IN (1 AS I32, -1 AS I32, 2 AS I32),
@@ -93,10 +91,10 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
       """
     Then within "30s" the relay subscription receives payloads containing all fragments
       """
-      "id":"open-eu" | "open":true | "settled":false | "known_region":true | "foreign_region":false | "membership_unknown":false | "exclusion_unknown":false | "in_nothing":false | "outside_nothing":true | "urgent":true | "within_limits":true | "outside_band":false | "same_region":true | "moved":false | "zero_or_half":true | "catalogued":true | "launch_day":true
-      "id":"held-unknown" | "open":true | "settled":false | "membership_unknown":true | "exclusion_unknown":true | "in_nothing":false | "outside_nothing":true | "urgent":false | "within_limits":false | "outside_band":true | "same_region":true | "moved":false | "zero_or_half":false | "catalogued":false | "launch_day":false
-      "id":"closed-moved" | "open":false | "settled":true | "known_region":true | "foreign_region":false | "membership_unknown":false | "exclusion_unknown":false | "in_nothing":false | "outside_nothing":true | "urgent":true | "within_limits":true | "outside_band":false | "same_region":false | "moved":true | "zero_or_half":true | "catalogued":true | "launch_day":true
-      "id":"foreign" | "open":false | "settled":true | "known_region":false | "foreign_region":true | "membership_unknown":false | "exclusion_unknown":false | "in_nothing":false | "outside_nothing":true | "urgent":true | "within_limits":false | "outside_band":true | "same_region":false | "moved":true | "zero_or_half":false | "catalogued":false | "launch_day":false
+      "id":"open-eu" | "open":true | "settled":false | "known_region":true | "foreign_region":false | "known_or_unassigned":true | "in_nothing":false | "outside_nothing":true | "urgent":true | "within_limits":true | "outside_band":false | "same_region":true | "moved":false | "zero_or_half":true | "catalogued":true | "launch_day":true
+      "id":"held-unknown" | "open":true | "settled":false | "known_region":false | "foreign_region":true | "known_or_unassigned":true | "in_nothing":false | "outside_nothing":true | "urgent":false | "within_limits":false | "outside_band":true | "same_region":true | "moved":false | "zero_or_half":false | "catalogued":false | "launch_day":false
+      "id":"closed-moved" | "open":false | "settled":true | "known_region":true | "foreign_region":false | "known_or_unassigned":true | "in_nothing":false | "outside_nothing":true | "urgent":true | "within_limits":true | "outside_band":false | "same_region":false | "moved":true | "zero_or_half":true | "catalogued":true | "launch_day":true
+      "id":"foreign" | "open":false | "settled":true | "known_region":false | "foreign_region":true | "known_or_unassigned":false | "in_nothing":false | "outside_nothing":true | "urgent":true | "within_limits":false | "outside_band":true | "same_region":false | "moved":true | "zero_or_half":false | "catalogued":false | "launch_day":false
       """
 
     Examples:
@@ -486,14 +484,14 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
               amount = input.weight
           FLUSH IMMEDIATE;
       """
-    And these Plexus commands fail with "IN set element 2 is NULL"
+    And these Plexus commands fail with "binary operator Eq requires matching operand types, found Utf8 and Int32"
       """
-      CREATE JUNCTION null_member
+      CREATE JUNCTION incompatible_equality
         FROM samples
         UNPARAMETRIZED
         TO verdicts
           SET id = input.id,
-              flag = input.status IN ('open', NULL),
+              flag = input.status = input.priority,
               amount = input.weight
           FLUSH IMMEDIATE;
       """

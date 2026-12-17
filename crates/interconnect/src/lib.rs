@@ -44,6 +44,7 @@ pub use branch_ownership::{
 };
 pub mod backup;
 mod capability_publication;
+mod client_endpoints;
 pub mod domain_stop;
 pub mod entity_drop;
 mod relay_message_span;
@@ -80,6 +81,10 @@ mod wasm_state;
 mod wire;
 
 pub use authentication::TransportClock;
+pub use client_endpoints::{
+    ClientEndpoint, ClientEndpointEntity, ClientEndpointsAwaitedRequest,
+    ClientEndpointsAwaitedResponse,
+};
 pub use connection::{
     ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
     DuplexSender, EncodedMessage, IncomingByteStream, MemberLink, RelayAdmission,
@@ -103,8 +108,8 @@ pub use node_drain::{
     StoppingNodeUnmoved,
 };
 pub use observation::{
-    ConnectionDirection, ConnectionFailureReason, RelayAdmissionOutcome, RequestOutcome,
-    StreamResetReason, TransferDirection, TransportCounters, TransportSnapshot,
+    ConnectionDirection, ConnectionFailureReason, RelayAdmissionOutcome, RequestAnswer,
+    RequestOutcome, StreamResetReason, TransferDirection, TransportCounters, TransportSnapshot,
 };
 pub use operation::{RemoteOperationFailure, RemoteOperationFailureKind, RemoteOperationSubject};
 pub use partition_transition::{
@@ -131,7 +136,7 @@ pub use request::{
     StreamingResponse,
 };
 use request::{RequestEnvelope, RequestState, ResponseEnvelope};
-pub use retry::{LinkState, PeerRetry, RetryEnd};
+pub use retry::{LinkState, PeerRetry, RetryEnd, Undelivered};
 pub use runtime_state::{
     BranchCheckpointCursor, BranchCheckpointListing, BranchCheckpointListingRequest,
     BranchCheckpointListingResponse, BranchCheckpointPage, BranchCheckpointRevision,
@@ -271,7 +276,8 @@ impl TransportOptions {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum Envelope {
     RelayPayload(RelayPayload),
     Ack(RemoteAckResolution),
@@ -459,7 +465,8 @@ impl RelayPayloadRoute {
     }
 }
 
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum ControlEnvelope {
     Terminate,
     StateReplicationAck(StateReplicationAck),
@@ -851,6 +858,16 @@ pub struct DomainDrainStatusEnvelope {
     pub emitter_publishing: Vec<EmitterPublishingDrainStatusEnvelope>,
 }
 
+impl DomainDrainStatusEnvelope {
+    /// Whether the paused domain's work in flight on the node is gone.
+    pub fn is_drained(&self) -> bool {
+        self.active_ingestors == 0
+            && self.active_generators == 0
+            && self.outstanding_acks == 0
+            && self.buffered_emitter_messages == 0
+    }
+}
+
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq, IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 pub enum EmitterPublishingDrainStateEnvelope {
@@ -874,16 +891,6 @@ pub struct EmitterPublishingDrainStatusEnvelope {
     pub pending_messages: u64,
     pub retry_backoff_millis: Option<u64>,
     pub retry_wait_millis: Option<u64>,
-}
-
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DomainDrainStatusRequest {
-    pub domain: DomainName,
-}
-
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DomainDrainStatusResponse {
-    pub result: Result<DomainDrainStatusEnvelope, RemoteOperationFailure>,
 }
 
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -951,21 +958,90 @@ pub struct EntityDrainRequest {
     pub domain: DomainName,
 }
 
+/// Asks a node to drain its part of a paused domain under a state that includes the pause, and to
+/// announce each new reading of it until the coordinator withdraws the question.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct EntityDrainProgress {
+pub struct PausedDomainDrainRequest {
     pub coordination: CoordinationIdentity,
-    pub result: Result<EntityDrainStatusEnvelope, RemoteOperationFailure>,
+    pub domain: DomainName,
+    /// The runtime revision whose application paused the domain on the asking node. The node
+    /// announces a reading only once it applied this revision itself.
+    pub revision: u64,
+}
+
+/// What a coordinator asks a node about a drain. Each question has its own coordination identity,
+/// which its readings and its answer carry back. A question either settles, and the node answers
+/// it once it reaches the asked state, or stands, and the node announces each new reading until
+/// the coordinator withdraws it: only the coordinator sees every node's readings, and a node whose
+/// part drained still releases work that reaches it later.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DrainWatch {
+    /// Settles once the node's part of an entity gate's hold drained.
+    Entity(EntityDrainRequest),
+    /// Stands: the node's part of a paused domain.
+    PausedDomain(PausedDomainDrainRequest),
+    /// One step of a backup cut's drain, which stands or settles as the step says.
+    BackupCut(backup::BackupCutDrainRequest),
+    /// Settles once the node applied a drop, with what it discarded.
+    DropReport(entity_drop::DropReportRequest),
+}
+
+impl DrainWatch {
+    pub fn coordination(&self) -> &CoordinationIdentity {
+        match self {
+            Self::Entity(request) => &request.coordination,
+            Self::PausedDomain(request) => &request.coordination,
+            Self::BackupCut(request) => &request.coordination,
+            Self::DropReport(request) => &request.coordination,
+        }
+    }
+
+    pub fn domain(&self) -> &DomainName {
+        match self {
+            Self::Entity(request) => &request.domain,
+            Self::PausedDomain(request) => &request.domain,
+            Self::BackupCut(request) => &request.domain,
+            Self::DropReport(request) => &request.domain,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub enum EntityDrainQuestion {
-    Watch(EntityDrainRequest),
+pub enum DrainQuestion {
+    Watch(DrainWatch),
     Cancel(CoordinationIdentity),
 }
 
-/// Carries independent entity drains to one peer in a single flow-controlled exchange.
+/// What a node reports about one question, as a reading or as its answer. The kind follows the
+/// question's.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct EntityDrainExchange;
+pub enum DrainStatus {
+    Entity(EntityDrainStatusEnvelope),
+    PausedDomain(DomainDrainStatusEnvelope),
+    BackupCut(backup::BackupDrainStatus),
+    DropReport(entity_drop::DropReportAnswer),
+}
+
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DrainUpdate {
+    /// A reading the node announces while it holds the question: what it still holds while it has
+    /// not reached the state a settling question asks, or each new reading of a standing one. A
+    /// later update for the same question replaces it.
+    Pending(DrainStatus),
+    /// The node reached the state a settling question asks, or refused the question. Nothing
+    /// follows it.
+    Answered(Result<DrainStatus, RemoteOperationFailure>),
+}
+
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DrainProgress {
+    pub coordination: CoordinationIdentity,
+    pub update: DrainUpdate,
+}
+
+/// Carries every drain a coordinator asks one peer about in a single flow-controlled exchange.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DrainExchange;
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EntityGateReleaseRequest {
@@ -1060,14 +1136,6 @@ impl InterconnectRequest for DataflowNodeStatusRequest {
     const SUBQUOTA: RequestSubquota = RequestSubquota::Liveness;
 }
 
-impl InterconnectRequest for DomainDrainStatusRequest {
-    type Response = DomainDrainStatusResponse;
-
-    const NAME: &'static str = "domain_drain_status";
-    const CLASS: PoolClass = PoolClass::Management;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Liveness;
-}
-
 impl InterconnectRequest for EntityGateRequest {
     type Response = EntityGateResponse;
 
@@ -1080,11 +1148,11 @@ impl InterconnectRequest for EntityGateRequest {
     }
 }
 
-impl InterconnectDuplexRequest for EntityDrainExchange {
-    type Item = EntityDrainQuestion;
-    type Response = EntityDrainProgress;
+impl InterconnectDuplexRequest for DrainExchange {
+    type Item = DrainQuestion;
+    type Response = DrainProgress;
 
-    const NAME: &'static str = "entity_drain";
+    const NAME: &'static str = "drain";
     const CLASS: PoolClass = PoolClass::Management;
     const SUBQUOTA: RequestSubquota = RequestSubquota::Progress;
     const SETUP_DEADLINE: DuplexSetupDeadline = DuplexSetupDeadline::Liveness;
@@ -1267,6 +1335,22 @@ impl Transport {
     ) {
         self.inner
             .break_link_on_next_request_for_test(node, M::NAME, broken);
+    }
+
+    /// Arm one test transport to close the connection the next record acknowledgement to `node`
+    /// leases, before it is sent, as a link that breaks while the acknowledgement is on its way.
+    /// `broken` is cancelled once that connection has closed.
+    #[cfg(feature = "testing")]
+    pub fn break_link_on_next_acknowledgement_for_test(
+        &self,
+        node: ClusterNodeName,
+        broken: nervix_primitives::sync::CancellationToken,
+    ) {
+        self.inner.break_link_on_next_request_for_test(
+            node,
+            connection::ACKNOWLEDGEMENT_LINK_BREAK,
+            broken,
+        );
     }
 
     /// Listen on `listen_addr` as `identity`. Peers' advertised endpoints are resolved through
@@ -1511,6 +1595,14 @@ impl Envelope {
             Self::Control(control) => control.pool_class(),
         }
     }
+
+    /// What the envelope carries, as a log names it: a control envelope by its own kind.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Control(control) => control.into(),
+            Self::RelayPayload(_) | Self::Ack(_) => self.into(),
+        }
+    }
 }
 
 impl ControlEnvelope {
@@ -1604,6 +1696,8 @@ pub enum TransportError {
     Closed(NodeEndpoint),
     #[error("peer handshake is invalid: {0}")]
     InvalidHandshake(String),
+    /// A refused stream opening: the status the peer answered and its diagnostic text. The text is
+    /// display-only; [`Self::refused_until_later`] reads the status.
     #[error("peer returned HTTP status {status}: {message}")]
     RemoteRejected { status: u16, message: String },
     #[error("relay transfer grant was refused: {0}")]
@@ -1754,6 +1848,18 @@ impl TransportError {
             | Self::RefusedByPeer { .. }
             | Self::IncompatiblePeer { .. } => false,
         }
+    }
+
+    /// Whether this is a stream opening the peer refused in a way a later send of the same opening
+    /// may avoid: it has not registered the stream's handler yet, or its memory budget or execution
+    /// pool closed as it stops. Such a refusal, and only such a refusal, answers 503 Service
+    /// Unavailable, as [`RemoteRequestFailure`] declares.
+    pub fn refused_until_later(&self) -> bool {
+        matches!(
+            self,
+            Self::RemoteRejected { status, .. }
+                if *status == http::StatusCode::SERVICE_UNAVAILABLE.as_u16()
+        )
     }
 
     /// Preserve a typed cause while retaining the transport's existing failure wording.

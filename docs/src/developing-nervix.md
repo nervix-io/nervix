@@ -144,8 +144,10 @@ backtraces keep their files and lines, and debuggers step by source line, but va
 are not described. Full type information for every generic instantiation made the test binaries
 several gigabytes and was the largest code-generation and linking cost of an incremental rebuild.
 For a debugger session that needs variables, build with `CARGO_PROFILE_DEV_DEBUG=full`, which
-rebuilds the dependency graph under that setting. The `loom` profile keeps full debug information,
-and the `fuzz` profile sets its own.
+rebuilds the dependency graph under that setting. The `loom` profile carries no debug information,
+so the `loom` job's instrumented server build fits its runner ([CI runners](#ci-runners)). A Loom
+failure still reports its panic location, Loom's location trace and its replay checkpoint, and its
+backtraces name functions without their files and lines. The `fuzz` profile sets its own.
 
 ## Build Container Images
 
@@ -215,7 +217,8 @@ so they add only their own layers. A run from this repository pushes all four to
 `<build>-al2023-arm64`, `<build>-cuda` and `<build>-chaos-client-amd64`. The CUDA image is amd64
 only, so its tag names no architecture. A pull request from a fork builds the images without
 pushing them and skips the chaos client image. Only the CPU images enter the multi-architecture
-`al2023-latest` manifest.
+`al2023-latest` manifest, which moves together with the operator's `latest` after both
+[deployment checks](installation-kubernetes.md#deployment-qualification) pass.
 
 The FIPS targets, `cpu-fips` and `cuda-fips`, take the same runtime bases. `just docker-build-fips`
 and `just docker-build-cuda-fips` run the builder with `NERVIX_CRYPTO_MODULE=fips`, which builds
@@ -532,12 +535,12 @@ compiler analyses and starts those analyses after the validation lints finish.
 after the shard, as in `just validate-ci 1/2 4`, sets the recipe limit explicitly.
 The first checks formatting, ordinary, Turmoil and Deloxide lints, and source, dependency and
 documentation rules. The second checks the Shuttle and Loom modes and compiler tooling, then runs
-the typed ratchet and the script tests. CI runs the shards on separate Boat runners and passes no
-count: within each shard the sizing owner admits every step and sizes every Cargo command from the
-runner, and the memory shares keep the server's checks within its 32 GB, which four overlapping
-server Clippy builds exceeded in checks 48887704333 and 48894234906 and one recipe per CPU in the
-cold check 41126961308. Each shard writes its decisions to the job summary and keeps them in its
-`runner-load-checks-<shard>` record, as every job that records its load does.
+the typed ratchet and the script tests. CI runs the shards on separate Blacksmith runners and passes
+no count: within each shard the sizing owner admits every step and sizes every Cargo command from
+the runner. Earlier 32 GB runners could not hold four overlapping server Clippy builds in checks
+48887704333 and 48894234906 or one recipe per CPU in the cold check 41126961308. Each shard writes
+its decisions to the job summary and keeps them in its `runner-load-checks-<shard>` record, as every
+job that records its load does.
 [How much runs at once](#how-much-runs-at-once) lists the current controls and how they change.
 The ratchet's server analyses use their own queue after the lints because running them beside the
 lints caused an out-of-memory kill in check 41066649586.
@@ -591,17 +594,19 @@ For test runs:
 just test
 ```
 
-For a registered sequential proof, first run `just install-kani` to build the pinned Kani
-driver with the host's compiler wrapper. `just validate-kani` checks the inventory without
-running a solver. `just test-kani relay-exact-fit` checks the production relay budget decision
-for every positive `u64` limit and every used count below that limit when the requested weight
-equals the remaining room. The result includes the exact target, assumptions, three reachable
-boundary witnesses, the verifier and solver versions, and any counterexample under
-`target/kani/results`. The filter selects every proof whose identifier contains it, so
-`just test-kani relay` also checks the relay's whole admission precedence, its packed budget word
-in both directions and its publication slot keys. The typed evidence reader lives in the separate
-`tools/nervix-lint` workspace and writes a normalized JSON record beside the raw verifier report.
-A proof establishes only its stated sequential decision; use the relay's unit, public scenario and
+[Kani Proofs](./kani-proofs.md) owns when a decision needs a proof, what a proof establishes and how
+to write, qualify and reproduce one; this section gives the commands and the CI budget. For a
+registered sequential proof, first run `just install-kani` to build the pinned Kani driver with the
+host's compiler wrapper. `just validate-kani` checks the inventory without running a solver. `just
+test-kani relay-exact-fit` checks the production relay budget decision for every positive `u64`
+limit and every used count below that limit when the requested weight equals the remaining room. The
+result includes the exact target, assumptions, three reachable boundary witnesses, the verifier and
+solver versions, and any counterexample under `target/kani/results`. The filter selects every proof
+whose identifier contains it, so `just test-kani relay` also checks the relay's whole admission
+precedence, its packed budget word in both directions, the inline decisions its writer makes on that
+word and its publication slot keys. The typed evidence reader lives in the separate
+`tools/nervix-lint` workspace and writes a normalized JSON record beside the raw verifier report. A
+proof establishes only its stated sequential decision; use the relay's unit, public scenario and
 concurrency checks for delivery and interleavings.
 
 Each run also writes `run.json` beside the evidence of its attempt: the revision and whether its
@@ -611,7 +616,7 @@ solver time, the time per proof family and in all, and the largest peak memory o
 run started. A run stops at its first failure, and its record names that failure and every proof
 it never reached.
 
-On a `boat-large` runner in Check run 49011125460, the proof packages' 90 unit tests took 52 s with
+On the prior 8-vCPU runner in Check run 49011125460, the proof packages' 90 unit tests took 52 s with
 their build, and discovery and the 24 proofs took 4 min 11 s, 2 min 3 s of it in the solver. So CI
 runs the proofs only for a pull request labeled `kani` ([CI labels](#ci-labels)), while `just
 validate-kani`'s registration checks run in every `checks (1 of 2)`. That job took 7 min 41 s in all
@@ -734,7 +739,7 @@ beside the measurements.
 | --- | --- | --- |
 | Recipe bodies, such as the lint lanes of the `[parallel]` groups | `scripts/build_parallelism.py` for validation, linting and the CI build recipes. Just applies an explicit recipe `jobs` argument, `--jobs` or `JUST_JOBS`. | Validation, linting and the CI build recipes use measured sizing by default, and the `checks` shards pass no count. The scenario coverage build starts its builds together, and the owner admits each. |
 | Memory a step holds while it compiles the server | `scripts/build_parallelism.py`, for validation, linting and the CI build recipes | 11 GiB for a step that checks all of `nervix-server`'s or `nervix-scenarios`' targets, 7 GiB for one that checks only the library or one test target, each the smallest whole GiB above the peak measured on 2026-12-14 |
-| Compiler processes of one Cargo invocation | `scripts/build_parallelism.py` for validation, linting, every CI job's builds and the image builds. Cargo honors explicit `--jobs` and `CARGO_BUILD_JOBS`. | Validation, linting and every CI job's and image's builds use measured sizing by default. The `loom` job sets 8, by the human's decision of 2026-12-14, because its instrumented server build ran out of the runner's 32 GB with the 14 to 16 the owner measured. Other recipes use Cargo's usual CPU allowance unless a count is set. |
+| Compiler processes of one Cargo invocation | `scripts/build_parallelism.py` for validation, linting, every CI job's builds and the image builds. Cargo honors explicit `--jobs` and `CARGO_BUILD_JOBS`. | Validation, linting and every CI job's and image's builds use measured sizing by default, and no job sets a count. The `loom` job's instrumented server build fits its runner at the owner's count because the `loom` profile carries no debug information (the human's decision of 2026-12-15). Other recipes use Cargo's usual CPU allowance unless a count is set. |
 | Scenarios | `TestParallelism` in `crates/test-environment`: the CPUs it detects times `--concurrency-factor` | A factor of 1 locally; `NERVIX_TEST_CONCURRENCY_FACTOR` sets 3 in the `scenarios` job and 2 in `client-conformance`; focused recipes pass `--concurrency` 1, 2 or 4 |
 | Shuttle checks | `--jobs` of `scripts/shuttle_checks.py` | One per CPU the process may run on |
 | Typed ratchet configurations | `--jobs` or `NERVIX_TYPED_RATCHET_JOBS` | 4, beside the ratchet's own host memory queue |
@@ -747,7 +752,7 @@ its local store's budget and its remote, so kache's own defaults decide.
 
 ### CI runners
 
-Each CI job's `runs-on` label picks one of three kinds of machine.
+Each CI job's `runs-on` label picks a machine for its work.
 
 GitHub's own hosted runners, which are free for a public repository, run the jobs that coordinate a
 run or need little of a machine: the test selection, the PR title check, the image metadata and
@@ -757,62 +762,32 @@ shards, on the workers the suites were qualified on. `ubuntu-24.04` has 4 CPUs, 
 a 14 GB SSD, and `ubuntu-24.04-arm` is the same machine on arm64, so each deployment check runs on
 its image's own architecture. The organization's GitHub plan runs at most 20 hosted jobs at once
 across its repositories; in a week of October 2026 the other jobs had at most 10 running at once, so
-a soak suite's shards, which need more, wait for one another. On Boat's workers a container's run,
-inspection or stop took 8 to 29 seconds against the chaos suite's 30-second bound of a fault
-operation, and three of fourteen soak shards failed their network qualification.
+a soak suite's shards, which need more, wait for one another.
 
-[Boat](https://boat.dev) machines, which the boat CI GitHub App starts for every job whose `runs-on`
-names a Boat size, run every other job but those that run on Blacksmith. Each gets a fresh
-x86_64 Ubuntu 24.04 virtual machine with Docker, deleted when the job ends.
-`.github/actionlint.yaml` declares the Boat labels to `just validate-workflows`. Boat runs a public
-repository's jobs only for the GitHub users its account setting lists, and only when both a run's
-author and the user who started it are on that list, so it refuses any other run, such as one for a
-pull request from a fork. Each job starts one machine, and Boat's plan limits how many start each
-minute, hour and day. A job's size follows the memory and disk its builds use rather than its CPUs,
-since a Boat machine has only 2 GB of memory per CPU, with 4 GB of swap beside it:
+[Blacksmith](https://docs.blacksmith.sh/blacksmith-runners/overview) supplies fresh Ubuntu 24.04
+runners for the build and test jobs. `.github/actionlint.yaml` declares its labels to
+`just validate-workflows`. The workflow selects a tier with the required CPU, memory and storage:
 
-- `boat-xlarge`, with 16 CPUs, 32 GB and 251 GB of disk, runs validation, the diagnostic evidence,
-  the extra checks, Shuttle, Loom, the Deloxide
-  lane, the Bolero randomized properties, the image builds and the benchmarks. In October 2026 the
-  extra checks used about 95 GiB of disk and the amd64 image build lost its runner on a 16 GB
-  machine.
-  Sixteen compilers of the instrumented Loom build exceed the machine's 32 GB, so the `loom` job
-  sets `CARGO_BUILD_JOBS` to eight; its build peaked at 21 GiB in October 2026, and the job at
-  29,521 of 32,093 MiB in Check 49083020574. When the sizing owner gave that build 14 to 16
-  compilers in Check 49233376445, its server compilation ran out of memory although kache weighed
-  each compilation by its memory, so the human kept the eight on 2026-12-14.
-- `boat-large`, with 8 CPUs, 16 GB and 111 GB, runs Turmoil and the Kani proofs. A proof runs the
-  solver on one CPU, so more CPUs would only shorten the verifier's build.
+- `blacksmith-16vcpu-ubuntu-2404` has 16 CPUs, 64 GB of memory and 750 GB of advertised storage.
+  It runs validation, diagnostic evidence, extra checks, Shuttle, Loom, Deloxide, both Bolero jobs,
+  image builds, benchmarks, the scenario build, Loom qualification and client conformance. The extra
+  checks have used about 95 GiB of disk. The address-sanitized server build needs more than 32 GB,
+  even with eight compilers.
+- `blacksmith-8vcpu-ubuntu-2404` has 8 CPUs, 32 GB and 160 GB. It runs Turmoil, Kani and the
+  scenario shards. A proof runs its solver on one CPU, so the larger tier would shorten only its
+  build. Scenario shards need the same checkout path as the scenario build.
+- `blacksmith-4vcpu-ubuntu-2404` has 4 CPUs, 16 GB and 80 GB of advertised storage. It runs the
+  unit tests. The job records total, used and available bytes for its checkout and temporary
+  directory before downloading the compressed archive, which shares storage with the restored
+  tests. Runner allocation and image contents determine the available space; the advertised tier
+  alone does not establish that the archive fits. The archive's path checks, test workload and
+  30-minute job limit remain in force.
 
-A Boat machine sets the `en_US.UTF-8` locale, whose collation orders `sort` output differently from
-the `C.UTF-8` of GitHub's runner image, so every workflow sets `LC_ALL=C.UTF-8`. Its Docker daemon
-can start a few seconds after a job begins, so a Boat job whose first steps use Docker waits for it.
-Its own Node.js comes from nvm, which a job's shell may not load, so a Boat job that runs Node.js or
-npm pins it with `actions/setup-node`. Its Rust toolchain is installed system-wide under
-`/usr/local/cargo`, so a job creates `~/.cargo` before it writes its Cargo configuration there. Its
-git is Ubuntu's 2.43, older than the 2.44 whose `--no-lazy-fetch` the test selection passes, so the
-Boat jobs that run the selection's tests install the current git from the git-core PPA, as GitHub's
-runner image does.
-
-[Blacksmith](https://www.blacksmith.sh)'s `blacksmith-16vcpu-ubuntu-2404`, with 16 CPUs, 64 GB and
-GitHub's runner image, runs the scenario build, the Bolero sanitizer shards, the Loom qualification
-shards and client conformance. The sanitizer shards' address-sanitized server build
-needs more than Boat's 32 GB, even with eight compilers. The other two are compile-bound builds that kache serves slowly on Boat: in
-Check run 40991534806 kache's downloads spent most of their time waiting for the lock of its local
-store, 1.8 to 4.6 seconds each against 0.4 seconds on Blacksmith, the Loom qualification shards
-reached their two-hour limit after about 107 minutes of compiling, and the client conformance build
-took 49 of its job's 60 minutes.
-
-The scenario shards are timing sensitive, and they run on Blacksmith's
-`blacksmith-8vcpu-ubuntu-2404`, with 8 CPUs, 32 GB and 160 GB of disk. On `boat-xlarge` a shard
-lost on average a tenth of its CPU to its host and up to 58% at peaks, and its failures followed
-that loss. The unit tests run on `blacksmith-4vcpu-ubuntu-2404`, with 4 CPUs, 16 GB RAM and
-[80 GB advertised storage](https://docs.blacksmith.sh/blacksmith-runners/overview). The job records
-total, used and available bytes for its checkout and temporary directory before downloading the
-compressed archive, which shares storage with the restored tests. Runner allocation and image
-contents determine the available space; the advertised tier alone does not establish that the
-archive fits. The archive's path checks, test workload and 30-minute job limit remain in force.
-`.github/actionlint.yaml` declares the Blacksmith labels as well.
+The build and test workflows set `LC_ALL=C.UTF-8` for consistent sorting. Jobs that use Node.js pin
+it with `actions/setup-node`. Jobs writing Cargo configuration create `~/.cargo` first, and jobs
+running the test selection install Git with `--no-lazy-fetch` support. Image and benchmark jobs wait
+for Docker to answer before using it. The `loom` profile carries no debug information, so its job
+uses the sizing owner's compiler count ([The Loom build's memory](#the-loom-builds-memory)).
 
 An archive restores only at the checkout path it was built in, and it checks that path before it
 restores any file. The scenario build and the scenario shards run on Blacksmith, whose runners
@@ -820,40 +795,67 @@ check a repository out at the same path, so each shard restores and runs from it
 The build publishes its path, and the `tests` job bind-mounts its checkout there, and restores and
 runs from that physical path.
 
-A kache-backed job uses the cache bucket in its runner's region: the EU bucket on Boat's European
-machines, and the US bucket on GitHub's hosted runners and on Blacksmith's US runners.
+A kache-backed job uses the US cache bucket on both GitHub-hosted and Blacksmith runners.
 [What Runs Where](integration-test-lifecycle.md#what-runs-where) names their settings.
 
 How much a job runs at once on its runner is not part of the runner's choice. It comes from the
-sizing owner, which measures the runner before each step, and no job sets a count but the `loom`
-job's eight compilers above. Only the human directing the session changes the owner's policy or that
-count, as a change for every run and never inside a change made for another purpose. [How much runs
-at once](#how-much-runs-at-once) lists what decides it.
+sizing owner, which measures the runner before each step, and no job sets a count. Only the human
+directing the session changes the owner's policy, as a change for every run and never inside a change
+made for another purpose. [How much runs at once](#how-much-runs-at-once) lists what decides it.
 
-The runs of #1866 on 2026-12-14 set each build job's baseline under the sizing owner. They came
-right after main changed the server, so many of the server's compiles missed the cache, as in the
-third row of the `checks` table above, and a job whose compiles hit the cache finishes sooner. Times
-are whole jobs, memory is the peak of the job's runner-load record, and compilers are the counts the
-owner gave each Cargo command. No job lost a process to memory, and the owner held back no step. The
-Loom build and the arm64 image build come within about 1 GiB of their runner's 31.3 GiB. A step
+The runs of #1866 on 2026-12-14 set each build job's baseline under the sizing owner on the runners
+used at that time. These are historical workload measurements, not measured results on each job's
+current tier. They came right after main changed the server, so many of the server's compiles missed
+the cache, as in the third row of the `checks` table above, and a job whose compiles hit the cache
+finishes sooner. Times are whole jobs, memory is the peak of the job's runner-load record, and
+compilers are the counts the owner gave each Cargo command. No job lost a process to memory, and the
+owner held back no step. The Loom build, which then carried full debug information at eight
+compilers, and the arm64 image build came within about 1 GiB of their runners' 31.3 GiB. A step
 keeps the compilers it started with: the scenario suite's build, which starts beside the other five
-builds of its group, ran with 11. Other branches' scenario builds on the same main took 54.8 to 74.9
-minutes.
+builds of its group, ran with 11. Other branches' scenario builds on
+the same main took 54.8 to 74.9 minutes.
 
 | Job | Runner | Run | Time | Peak memory | Compilers |
 | --- | --- | --- | --- | --- | --- |
-| `diagnostic-evidence` | `boat-xlarge` | check 49315550341 | 1.8 min | 2.7 of 31.3 GiB | 16 |
-| `loom` | `boat-xlarge` | check 49315550341 | 23.3 min | 30.2 of 31.3 GiB | 8, the human's count |
-| `shuttle` | `boat-xlarge` | check 49315550341 | 81.2 min | 27.9 of 31.3 GiB | 14 to 16 |
-| `turmoil` | `boat-large` | check 49339348665 | 14.2 min | 9.3 of 15.6 GiB | 6 to 8 |
-| `extra-tests`, every `extra-*` step | `boat-xlarge` | check 49315550341 | 90.0 min | 17.1 of 31.3 GiB | 11 to 16 |
-| `bolero-random` | `boat-xlarge` | check 49315550341 | 78.8 min | 15.6 of 31.3 GiB | 12 to 16 |
+| `diagnostic-evidence` | prior 16-vCPU, 32 GB tier | check 49315550341 | 1.8 min | 2.7 of 31.3 GiB | 16 |
+| `loom` | prior 16-vCPU, 32 GB tier | check 49315550341 | 23.3 min | 30.2 of 31.3 GiB | 8, the job's count then |
+| `shuttle` | prior 16-vCPU, 32 GB tier | check 49315550341 | 81.2 min | 27.9 of 31.3 GiB | 14 to 16 |
+| `turmoil` | prior 8-vCPU, 16 GB tier | check 49339348665 | 14.2 min | 9.3 of 15.6 GiB | 6 to 8 |
+| `extra-tests`, every `extra-*` step | prior 16-vCPU, 32 GB tier | check 49315550341 | 90.0 min | 17.1 of 31.3 GiB | 11 to 16 |
+| `bolero-random` | prior 16-vCPU, 32 GB tier | check 49315550341 | 78.8 min | 15.6 of 31.3 GiB | 12 to 16 |
 | `loom-qualification`, each shard | `blacksmith-16vcpu-ubuntu-2404` | check 49315550341 | 78.8 and 80.9 min | 46.8 and 45.0 of 62.0 GiB | 14 to 16 |
 | `client-conformance` | `blacksmith-16vcpu-ubuntu-2404` | check 49315550341 | 30.8 min | 11.3 of 62.0 GiB | 15 to 16 |
 | `scenarios-build` | `blacksmith-16vcpu-ubuntu-2404` | check 49339348665 | 55.9 min | 16.5 of 62.0 GiB | 7 to 16, six builds at once |
-| `build-al2023-amd64` | `boat-xlarge` | Docker Build 49315550336 | 36.2 min | 26.2 of 31.3 GiB | 13 to 16, two server payloads at once |
-| `build-al2023-arm64` | `boat-xlarge` | Docker Build 49315550336 | 35.0 min | 30.2 of 31.3 GiB | 14 to 16 |
-| `benchmarks` | `boat-xlarge` | Docker Build 49315550336 | 68.6 min | not sampled beside the measurements | 16 |
+| `build-al2023-amd64` | prior 16-vCPU, 32 GB tier | Docker Build 49315550336 | 36.2 min | 26.2 of 31.3 GiB | 13 to 16, two server payloads at once |
+| `build-al2023-arm64` | prior 16-vCPU, 32 GB tier | Docker Build 49315550336 | 35.0 min | 30.2 of 31.3 GiB | 14 to 16 |
+| `benchmarks` | prior 16-vCPU, 32 GB tier | Docker Build 49315550336 | 68.6 min | not sampled beside the measurements | 16 |
+
+#### The Loom build's memory
+
+The `loom` job's peak sits in one compile, the server's library tests in Loom's test mode with
+coverage instrumentation, which misses the cache on almost every run. The compiler's front end runs
+on one CPU at about 7 GiB for some eight minutes. It then generates the code of the server's 16
+code-generation units, since CI builds are not incremental, in two waves of parallel threads, one
+thread per compiler slot, and the second wave is the job's peak. Debug information is most of what
+each thread holds, so the `loom` profile carries none, by the human's decision of 2026-12-15
+([Build Parallelism 09](https://app.clickup.com/t/1k5v1m7731u)), and the job takes the owner's
+compilers like every other job. A Loom failure keeps its panic location, Loom's location trace and
+its replay checkpoint, which do not depend on debug information.
+
+Memory is the peak of the `loom` job's runner-load record on the prior 16-vCPU, 32 GB runner, which
+every run reached inside the server's compile. The server compile is kache's time for it. The runs
+of the last three profiles were cold builds, since a profile setting changes every unit's cache key.
+Every run
+that finished passed its 33 models, and the Loom coverage report did not change without debug
+information.
+
+| `loom` profile | Compilers | Run | Peak memory | Server compile | Server in the cache |
+| --- | --- | --- | --- | --- | --- |
+| Full debug information | 8 | check 49315550341 | 30.2 of 31.3 GiB, and 3 of 7 runs on 2026-12-14 ran out of memory | 739 s | 4.39 GiB |
+| Full debug information | 14 to 16 | check 49233376445 | out of memory | | |
+| Line tables only | 15 to 16 | check 49395786959 | 29.2 of 31.3 GiB | 665 s | 1.92 GiB |
+| Full debug information, 256 code-generation units | 15 to 16 | check 49401149219 | 30.1 of 31.3 GiB | 745 s | 5.51 GiB |
+| No debug information | 14 to 16 | check 49406650126 | 24.8 of 31.3 GiB | 602 s | 0.77 GiB |
 
 ### CI artifacts
 
@@ -1191,6 +1193,13 @@ model leaves its Loom checkpoint, output and `metadata.json` below
 
 ```bash
 just test-loom-replay target/loom-failures/<package>/<invariant>
+```
+
+The `loom` profile carries no debug information, so a backtrace in a failure names its functions
+without their files and lines. A replay built with them runs the same execution:
+
+```bash
+CARGO_PROFILE_LOOM_DEBUG=line-tables-only just test-loom-replay target/loom-failures/<package>/<invariant>
 ```
 
 `just test-loom-qualification` applies each registered weakening to a copy of the working tree and
@@ -1551,8 +1560,8 @@ request without the label still checks the book's structure and its tooling.
 
 ### Credential Storage Release Note
 
-This revision requires the `raft_ac34e22655ba6477_*` consensus namespace
-and `ClusterState` encoding 87. A stored state with a different namespace or encoding fails with
+This revision requires the `raft_02e77f54df4746e7_*` consensus namespace
+and `ClusterState` encoding 94. A stored state with a different namespace or encoding fails with
 `invalid consensus record storage; recreate the node's stored state` before user records or log
 entries are decoded. Recreate the node's stored state; no credential conversion is performed.
 User backup records require version 3 and contain the complete typed credential and the user's

@@ -717,6 +717,123 @@ async fn wait_for_each_instance_ready_on_its_owner(
     }
 }
 
+/// What one instance block of `DESCRIBE INGESTOR` reports: the node that executes the instance,
+/// whether it is ready, and its transient error, `-` when it has none.
+struct DescribedIngestorInstance {
+    node: String,
+    ready: bool,
+    transient_error: String,
+}
+
+/// Every instance block of a `DESCRIBE INGESTOR` output, by instance index. Each block describes one
+/// unit, and a blank line separates the blocks.
+fn described_ingestor_instances(output: &str) -> BTreeMap<u64, DescribedIngestorInstance> {
+    let mut instances = BTreeMap::new();
+    for block in output.split("\n\n") {
+        let mut instance = None;
+        let mut transient_error = None;
+        for line in block.lines() {
+            let line = line.trim();
+            if let Some(error) = line.strip_prefix("transient error: ") {
+                transient_error = Some(error.to_owned());
+                continue;
+            }
+            let Some(line) = line.strip_prefix("instance ") else {
+                continue;
+            };
+            let Some((index, fields)) = line.split_once(':') else {
+                continue;
+            };
+            let Ok(index) = index.parse::<u64>() else {
+                continue;
+            };
+            let fields = fields
+                .split_whitespace()
+                .filter_map(|field| field.split_once('='))
+                .collect::<BTreeMap<_, _>>();
+            let (Some(node), Some(ready)) = (fields.get("node"), fields.get("ready")) else {
+                panic!("an ingestor instance line names its node and readiness: {output}");
+            };
+            instance = Some((index, node.to_string(), *ready == "true"));
+        }
+        let (Some((index, node, ready)), Some(transient_error)) = (instance, transient_error)
+        else {
+            continue;
+        };
+        let described = DescribedIngestorInstance {
+            node,
+            ready,
+            transient_error,
+        };
+        assert!(
+            instances.insert(index, described).is_none(),
+            "DESCRIBE INGESTOR reports each instance exactly once: {output}"
+        );
+    }
+    instances
+}
+
+#[then(
+    expr = "within {string} every instance of ingestor {string} reports not ready on its \
+            scheduled owner with transient error {string}"
+)]
+async fn wait_for_each_instance_not_ready_on_its_owner(
+    world: &mut ScenarioWorld,
+    duration: String,
+    ingestor: String,
+    transient_error: String,
+) {
+    let duration = parse_duration_text(&duration).assured("the scenario writes a valid timeout");
+    let deadline = PhaseDeadline::after(duration);
+    let node_id = running_leader_node(world).await;
+    let mut last_description = None;
+    let mut last_error = None;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        assert!(
+            !deadline.has_passed(),
+            "every scheduled instance must report its exact owner, no readiness and the transient \
+             error {transient_error:?}; last output={last_description:?}, last \
+             error={last_error:?}"
+        );
+        if let Ok(status) = world.cluster().status_text(&node_id, deadline).await {
+            let scheduled = UnitPlacements::from_status(
+                &status,
+                &world.domain,
+                "ingestor",
+                &ingestor,
+                "instance:",
+            );
+            match run_plexus_commands_on_node(
+                world,
+                &node_id,
+                &format!("DESCRIBE INGESTOR {ingestor};"),
+            )
+            .await
+            {
+                Ok(output) => {
+                    let described = described_ingestor_instances(&output);
+                    let all_waiting = !scheduled.owners.is_empty()
+                        && scheduled.owners.len() == described.len()
+                        && scheduled.owners.iter().all(|(index, owner)| {
+                            described.get(index).is_some_and(|instance| {
+                                instance.node == *owner
+                                    && !instance.ready
+                                    && instance.transient_error == transient_error
+                            })
+                        });
+                    last_description = Some(output);
+                    if all_waiting {
+                        return;
+                    }
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        deadline.pause(Duration::from_millis(100)).await;
+    }
+}
+
 #[then(
     expr = "every scheduled instance of ingestor {string} exposes its instance label in Prometheus"
 )]

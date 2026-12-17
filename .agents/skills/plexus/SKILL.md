@@ -234,7 +234,10 @@ For materialized relay inspection, read [Relay → Inspect Materialized State](.
 for selector, LIMIT/AFTER and FORMAT clause order, typed rows, sensitivity and stale continuations.
 Use `DESCRIBE RELAY <relay>` for per-unit branch, row and byte counts.
 Before explaining a refusal, a count or a continuation of any `SHOW ... STATE` read, read
-[State Inspection](../../../docs/src/state-inspection.md) for how the read is answered.
+[State Inspection](../../../docs/src/state-inspection.md) for how the read is answered. A
+continuation is sealed: pass it back verbatim, never decode or build one, and expect
+`stale_continuation` after `ROTATE CONTINUATION SECRET;`, which [State Inspection →
+Continuations](../../../docs/src/state-inspection.md#continuations) describes.
 For the rows a reorderer holds or a correlator's pending records, read
 [Processors → Inspect Held Rows](../../../docs/src/processors.md#inspect-held-rows) and
 [Inspect Pending Records](../../../docs/src/processors.md#inspect-pending-records); they take the
@@ -419,9 +422,10 @@ Keep an uncertain restore's original execution reference, statement and archive 
 a later local read failure or stream refusal does not settle it. Follow the native-client recovery
 contract in [Restoring](https://docs.nervix.io/client-library.html#restoring).
 
-`BACKUP ... TIMEOUT` bounds each running domain's cut independently. For a cut timeout, inspect its
-active phase and completed phase durations before choosing a new budget; the backup architecture's
-Observability section explains owner-side attribution. Native clients use a separate
+`BACKUP ... TIMEOUT` bounds each running domain's cut independently, including the wait for another
+command to finish changing that domain. For a cut timeout, inspect its active phase and completed
+phase durations before choosing a new budget. The backup architecture's Observability section
+explains owner-side attribution. Native clients use a separate
 bounded overall backup wait (CLI `--backup-wait-timeout`, default `10m`). If that wait is uncertain,
 retain its execution reference and recover with CLI `backup --execution-reference` and the same
 selected domain, scope, resources and capture options; the output file or stdout may change.
@@ -452,7 +456,8 @@ For detected CPU/memory claims, capability rolls, peer receive bounds and placem
 [Node Settings](../../../docs/src/node-settings.md#committed-node-capabilities) and
 [Placement](../../../docs/src/placement.md#capacity-at-the-load-tier). Verify the committed
 incarnation with `DESCRIBE CLUSTER` before attributing a distribution to an override.
-For control-plane cadence, retries of resource copies, session-bound or client-link changes, read
+For control-plane cadence, retries of resource copies or skipped restore staging rounds,
+session-bound or client-link changes, read
 [Node Settings → Control-Plane And Session Capabilities](../../../docs/src/node-settings.md#control-plane-and-session-capabilities)
 and [Client Session Protocol → Session Limits](../../../docs/src/client-session-protocol.md#session-limits).
 Check each incarnation's committed values and reconnect clients to adopt the contacted node's
@@ -690,8 +695,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     which also receives a failed ingestor `PARAMETRIZED BY ... SET`, and expressions that can fail
     stay out of deduplication keys, reorderer `BY`, `CORRELATE WHERE`, inferencer `INPUTS`, and a
     reingestor's `PARAMETRIZED BY ... SET`, which have no error route;
-  - `IN` sets hold non-null constants of the operand's exact type, and string positions count from
-    1 while `nth`, `slice`, and JSON path indexes count from 0;
+  - equality and membership return required `BOOL`. Two `NULL` values compare equal, a simple
+    `CASE` can match `WHEN NULL`, and `IN` sets can contain `NULL` alongside constants of the
+    operand's exact type. See [Comparison And Equality](../../../docs/src/filter-map-functions.md#comparison-and-equality);
+  - string positions count from 1 while `nth`, `slice`, and JSON path indexes count from 0;
   - write the full target list type in `AS` or `TRY_CAST` and check its nesting depth against the
     operand. Use [Lists](../../../docs/src/filter-map-functions.md#lists) for accepted conversions
     and failure handling;
@@ -825,8 +832,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   same payload schema. Unlike ordinary processors, those inputs may use differently named
   branches. Keep collection separate per source relay and branch, and remember that one
   node-wide materialized dependency or message-error relay must be exact-branch compatible with
-  every source. Check [emitter retention](../../../docs/src/emitters.md#branch-semantics) when
-  combining inputs, long flush intervals or required materialized-state waits.
+  every source. An emitter is not a part of any branch: a branch's removal, by TTL or by the limit,
+  never discards rows it holds, so a long flush interval costs latency, not rows. Check
+  [branch semantics](../../../docs/src/emitters.md#branch-semantics) when combining inputs, long
+  flush intervals or required materialized-state waits.
 - Give every emitter an explicit transport-supported `MODE` as the final emitter subclause before
   `ENCODE USING`. Include every required variable: all modes declare `RETRY POLICY BACKOFF <d> MAX
   <d>`; asynchronous confirming modes also declare `ACK SEQUENTIAL` or `ACK PARALLEL MAX <n>` and
@@ -862,9 +871,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   until the application ACKs; `DETACHED` releases them earlier. Retries preserve the bytes
   and delivery identity but use a fresh reference. Consumers are volatile across owner and
   session loss; the Rust client may restore the same handle with a fresh attachment only when the
-  domain `START` generation and endpoint contract still match. The first read after a session gap
-  or endpoint relocation reports interruption, and an old delivery reference cannot ACK a
-  replacement attempt. Design
+  domain `START` generation and endpoint contract still match. `ACK TIMEOUT` runs from the moment
+  the emitter hands an attempt to the consumer, read or not, and the first attempt left unanswered
+  past it ends the consumer, so ask for a window the application answers within it. The first read
+  after a session gap, endpoint relocation or such an end reports interruption, and an old delivery
+  reference cannot ACK a replacement attempt. Design
   application effects for duplicates and uncertain ACK confirmation. Read `Emitters` → `Client emitters`,
   `Sessions` → `Emitter Consumers`, and the Client Implementation Manual for limits and recovery.
 - Use `MAX REQUESTS <positive count>` after an HTTP or ClickHouse client name to limit simultaneous

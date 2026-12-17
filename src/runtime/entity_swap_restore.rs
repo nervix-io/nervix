@@ -1400,7 +1400,7 @@ impl Runtime {
                 relay,
                 *unit,
                 services.clone(),
-                plan.retention,
+                plan.parametrization.parametrizer().cloned(),
             ) {
                 Ok(task) => task,
                 Err(error) => {
@@ -1532,7 +1532,7 @@ impl Runtime {
                     unit: stopped.unit,
                     partitioning: services.partitioning,
                     state,
-                    retention: plan.retention,
+                    parametrizer: plan.parametrization.parametrizer().cloned(),
                     receiver,
                     transition: UnitPartitionTransition::of(previous_node, stopped.unit),
                     parked_capacity: services.owner_capacity(),

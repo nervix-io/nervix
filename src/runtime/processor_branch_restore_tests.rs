@@ -214,7 +214,7 @@ impl OpenWindowFixture {
                 &self.output_relay,
                 Unit::SINGLE,
                 output.services.clone(),
-                RelayRetention::default(),
+                None,
             )
             .expect("the fixture's relay has one owner unit")
     }

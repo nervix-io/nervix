@@ -35,9 +35,9 @@ use crate::{
     runtime::{cast_constant, unary_constant},
     semantics::{
         ArmExecution, BitwiseOperation, BuiltinLowering, CaseMapping, FloatClass, IntegerBits as _,
-        binary_descriptor, binary_output_type, builtin_descriptor, builtin_semantics_for_lowering,
-        builtin_signature, cast_descriptor, expr_semantics, is_temporal_arithmetic,
-        unary_descriptor,
+        NullPropagation, binary_descriptor, binary_output_type, builtin_descriptor,
+        builtin_semantics_for_lowering, builtin_signature, cast_descriptor, expr_semantics,
+        is_temporal_arithmetic, unary_descriptor,
     },
     text_search::ContainsAnyCall,
     url_component,
@@ -289,6 +289,20 @@ enum FoldedValue {
     Null(RegisterType),
 }
 
+impl FoldedValue {
+    fn present(&self) -> Option<&ScalarValue> {
+        match self {
+            Self::NonNull(value) => Some(value),
+            Self::Null(_) => None,
+        }
+    }
+}
+
+/// A constant operand of equality. The occurrence of null carries its own meaning after type
+/// validation, whether it was written directly or came from a typed expression.
+#[derive(Debug, PartialEq)]
+struct FoldedComparisonOperand(Option<ScalarValue>);
+
 /// What constant folding decides about one CASE branch before any row is seen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NodeParametrization {
@@ -303,18 +317,17 @@ enum NodeParametrization {
 impl NodeParametrization {
     /// Decide one `CASE <operand> WHEN <value>` branch, which matches when the WHEN value equals
     /// the operand.
-    fn for_simple_branch(operand: &FoldedValue, folded_when: Option<FoldedValue>) -> Self {
+    fn for_simple_branch(
+        operand: &FoldedComparisonOperand,
+        folded_when: Option<FoldedComparisonOperand>,
+    ) -> Self {
         let Some(folded_when) = folded_when else {
             return Self::RowDependent;
         };
-        let Some(comparison) = fold_binary_expr(BinaryOp::Eq, operand.clone(), folded_when) else {
-            return Self::RowDependent;
-        };
-
-        match comparison {
-            FoldedValue::NonNull(ScalarValue::Boolean(true)) => Self::AlwaysTaken,
-            FoldedValue::NonNull(ScalarValue::Boolean(false)) => Self::NeverTaken,
-            FoldedValue::NonNull(_) | FoldedValue::Null(_) => Self::RowDependent,
+        if operand == &folded_when {
+            Self::AlwaysTaken
+        } else {
+            Self::NeverTaken
         }
     }
 
@@ -1258,6 +1271,91 @@ impl Compiler {
         })
     }
 
+    /// A written NULL takes its type from the comparison. A typed expression retains its type
+    /// even if it always evaluates to null.
+    fn infer_comparison_operand(
+        &self,
+        expr: &SpannedExpr,
+    ) -> error_stack::Result<Option<DataType>, CompileError> {
+        if let Expr::Literal(Literal::Null) = expr.inner {
+            return Ok(None);
+        }
+        Ok(Some(self.infer_expr_type(expr)?))
+    }
+
+    fn infer_simple_case_operand(
+        &self,
+        expr: &SpannedExpr,
+    ) -> error_stack::Result<Option<DataType>, CompileError> {
+        let operand_type = self.infer_comparison_operand(expr)?;
+        if let Some(data_type) = &operand_type
+            && !RegisterType::from_data_type(data_type).is_some_and(RegisterType::is_scalar)
+        {
+            return Err(Report::new(CompileError {
+                code: CompileErrorCode::InvalidCase,
+                message: format!(
+                    "simple CASE equality requires a scalar operand, found {data_type:?}"
+                ),
+                span: expr.span,
+            }));
+        }
+        Ok(operand_type)
+    }
+
+    fn infer_membership_type(
+        &self,
+        operand: &SpannedExpr,
+        set: &[SpannedExpr],
+        span: Span,
+    ) -> error_stack::Result<Option<DataType>, CompileError> {
+        let mut operand_type = self.infer_comparison_operand(operand)?;
+        if let Some(data_type) = &operand_type {
+            Self::validate_membership_type(data_type, span)?;
+        }
+        for (index, element) in set.iter().enumerate() {
+            if let Some(defect) = SetElementDefect::of_shape(element) {
+                return Err(defect.into_compile_error(index, element.span));
+            }
+            let Some(element_type) = self.infer_comparison_operand(element)? else {
+                continue;
+            };
+            if let Some(expected) = &operand_type {
+                if expected != &element_type {
+                    let position = SetElementDefect::position(index);
+                    return Err(Report::new(CompileError {
+                        code: CompileErrorCode::TypeMismatch,
+                        message: format!(
+                            "IN set element {position} has type {element_type:?}, but the operand \
+                             has type {expected:?}"
+                        ),
+                        span: element.span,
+                    }));
+                }
+            } else {
+                Self::validate_membership_type(&element_type, span)?;
+                operand_type = Some(element_type);
+            }
+        }
+        Ok(operand_type)
+    }
+
+    fn validate_membership_type(
+        data_type: &DataType,
+        span: Span,
+    ) -> error_stack::Result<(), CompileError> {
+        if let Some(operand) = RegisterType::from_data_type(data_type)
+            && operand.is_scalar()
+            && operand != RegisterType::Binary
+        {
+            return Ok(());
+        }
+        Err(Report::new(CompileError {
+            code: CompileErrorCode::UnsupportedMembership,
+            message: format!("IN is not valid for {data_type:?}"),
+            span,
+        }))
+    }
+
     fn infer_expr_type(&self, expr: &SpannedExpr) -> error_stack::Result<DataType, CompileError> {
         match &expr.inner {
             Expr::Literal(literal) => Ok(match literal {
@@ -1295,8 +1393,19 @@ impl Compiler {
                     })
             }
             Expr::Binary { op, left, right } => {
-                let left_type = self.infer_expr_type(left)?;
-                let right_type = self.infer_expr_type(right)?;
+                let (left_type, right_type) = if op.equality().is_some() {
+                    let left_type = self.infer_comparison_operand(left)?;
+                    let right_type = self.infer_comparison_operand(right)?;
+                    match (left_type, right_type) {
+                        (Some(left), Some(right)) => (left, right),
+                        (Some(data_type), None) | (None, Some(data_type)) => {
+                            (data_type.clone(), data_type)
+                        }
+                        (None, None) => return Ok(DataType::Boolean),
+                    }
+                } else {
+                    (self.infer_expr_type(left)?, self.infer_expr_type(right)?)
+                };
 
                 let Some(output_type) = binary_output_type(*op, &left_type, &right_type) else {
                     let (code, message) = if left_type == right_type {
@@ -1392,30 +1501,27 @@ impl Compiler {
                         span: expr.span,
                     }));
                 }
-                let operand_type = operand
-                    .as_ref()
-                    .map(|operand| self.infer_expr_type(operand))
-                    .transpose()?;
+                let mut operand_type = match operand {
+                    Some(operand) => self.infer_simple_case_operand(operand)?,
+                    None => None,
+                };
                 let mut result_type = None;
                 for branch in branches {
-                    if let Some(operand_type) = &operand_type {
-                        if matches!(branch.when.inner, Expr::Literal(Literal::Null)) {
-                            return Err(Report::new(CompileError {
-                                code: CompileErrorCode::UntypedNull,
-                                message: "simple CASE WHEN values cannot be bare NULL".to_string(),
-                                span: branch.when.span,
-                            }));
-                        }
-                        let when_type = self.infer_expr_type(&branch.when)?;
-                        if &when_type != operand_type {
-                            return Err(Report::new(CompileError {
-                                code: CompileErrorCode::TypeMismatch,
-                                message: format!(
-                                    "simple CASE operand has type {operand_type:?}, but WHEN \
-                                     value has type {when_type:?}"
-                                ),
-                                span: branch.when.span,
-                            }));
+                    if operand.is_some() {
+                        if let Some(when_type) = self.infer_simple_case_operand(&branch.when)? {
+                            if let Some(expected) = &operand_type
+                                && expected != &when_type
+                            {
+                                return Err(Report::new(CompileError {
+                                    code: CompileErrorCode::TypeMismatch,
+                                    message: format!(
+                                        "simple CASE operand has type {expected:?}, but WHEN \
+                                         value has type {when_type:?}"
+                                    ),
+                                    span: branch.when.span,
+                                }));
+                            }
+                            operand_type.get_or_insert(when_type);
                         }
                     } else {
                         let condition_type = self.infer_expr_type(&branch.when)?;
@@ -1485,35 +1591,7 @@ impl Compiler {
                 Ok(result_type)
             }
             Expr::Membership { operand, set } => {
-                let operand_type = self.infer_expr_type(operand)?;
-                let operand_is_scalar = match RegisterType::from_data_type(&operand_type) {
-                    Some(operand_register) => operand_register.is_scalar(),
-                    None => false,
-                };
-                if !operand_is_scalar || operand_type == DataType::Binary {
-                    return Err(Report::new(CompileError {
-                        code: CompileErrorCode::UnsupportedMembership,
-                        message: format!("IN is not valid for {operand_type:?}"),
-                        span: expr.span,
-                    }));
-                }
-                for (index, element) in set.iter().enumerate() {
-                    if let Some(defect) = SetElementDefect::of_shape(element) {
-                        return Err(defect.into_compile_error(index, element.span));
-                    }
-                    let element_type = self.infer_expr_type(element)?;
-                    if element_type != operand_type {
-                        let position = SetElementDefect::position(index);
-                        return Err(Report::new(CompileError {
-                            code: CompileErrorCode::TypeMismatch,
-                            message: format!(
-                                "IN set element {position} has type {element_type:?}, but the \
-                                 operand has type {operand_type:?}"
-                            ),
-                            span: element.span,
-                        }));
-                    }
-                }
+                self.infer_membership_type(operand, set, expr.span)?;
                 Ok(DataType::Boolean)
             }
             Expr::Between { operand, low, high } => {
@@ -1630,18 +1708,12 @@ impl Compiler {
                 CastFailure::Null => Ok(true),
             },
             Expr::Binary { op, left, right } => {
-                if let BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom = op {
+                if binary_descriptor(*op).semantics.null_propagation == NullPropagation::NeverNull {
                     return Ok(false);
                 }
                 Ok(self.expr_may_be_null(left)? || self.expr_may_be_null(right)?)
             }
-            Expr::Membership { operand, set } => {
-                // No value is an element of an empty set, a null one included.
-                if set.is_empty() {
-                    return Ok(false);
-                }
-                self.expr_may_be_null(operand)
-            }
+            Expr::Membership { .. } => Ok(false),
             Expr::Between { operand, low, high } => Ok(self.expr_may_be_null(operand)?
                 || self.expr_may_be_null(low)?
                 || self.expr_may_be_null(high)?),
@@ -2010,6 +2082,18 @@ impl Compiler {
         self.compile_expr(expr)
     }
 
+    fn compile_binary_operand(
+        &mut self,
+        operand: &SpannedExpr,
+        peer: &SpannedExpr,
+    ) -> error_stack::Result<RegisterRef, CompileError> {
+        if let Expr::Literal(Literal::Null) = operand.inner {
+            let data_type = self.infer_expr_type(peer)?;
+            return self.compile_assignment_expr(operand, &data_type);
+        }
+        self.compile_expr(operand)
+    }
+
     fn compile_expr_uncached(
         &mut self,
         expr: &SpannedExpr,
@@ -2100,12 +2184,19 @@ impl Compiler {
                 Ok(dst)
             }
             Expr::Binary { op, left, right } => {
-                let left_reg = self.compile_expr(left)?;
-                let right_reg = self.compile_expr(right)?;
                 let output_type = RegisterType::from_data_type(&self.infer_expr_type(expr)?)
                     .verified(
                         "type inference above rejected every data type that has no register type",
                     );
+                if let Some(equality) = op.equality()
+                    && let Expr::Literal(Literal::Null) = left.inner
+                    && let Expr::Literal(Literal::Null) = right.inner
+                {
+                    let value = FoldedValue::NonNull(ScalarValue::Boolean(equality.answer(true)));
+                    return Ok(self.emit_folded_value(value, expr.span));
+                }
+                let left_reg = self.compile_binary_operand(left, right)?;
+                let right_reg = self.compile_binary_operand(right, left)?;
                 let dst = self.alloc_temp(output_type);
                 self.emit(
                     InstructionKind::Binary {
@@ -2234,18 +2325,29 @@ impl Compiler {
             // The set's elements are constants, evaluated here once for the program, so a batch
             // computes only the operand and tests it against the prepared set.
             Expr::Membership { operand, set } => {
-                self.infer_expr_type(expr)?;
-                let operand_type = RegisterType::from_data_type(&self.infer_expr_type(operand)?)
-                    .verified("type inference above accepted only operands of a scalar type");
+                let data_type = self.infer_membership_type(operand, set, expr.span)?;
                 let mut elements = Vec::with_capacity(set.len());
+                let mut includes_null = false;
                 for (index, element) in set.iter().enumerate() {
                     let value = evaluate_set_element(element)
                         .map_err(|defect| defect.into_compile_error(index, element.span))?;
-                    elements.push(value);
+                    match value {
+                        Some(value) => elements.push(value),
+                        None => includes_null = true,
+                    }
                 }
-                let prepared = MembershipSet::prepare(operand_type, &elements).verified(
-                    "type inference above accepted only non-null elements of the operand's type",
-                );
+                if let Expr::Literal(Literal::Null) = operand.inner {
+                    let value = FoldedValue::NonNull(ScalarValue::Boolean(includes_null));
+                    return Ok(self.emit_folded_value(value, expr.span));
+                }
+                let data_type = data_type.verified("a typed IN operand determined the set type");
+                let operand_type = RegisterType::from_data_type(&data_type)
+                    .verified("type inference above accepted only supported scalar types");
+                let prepared = MembershipSet::prepare(operand_type, &elements, includes_null)
+                    .verified(
+                        "type inference checked every member, and only present values enter the \
+                         lookup",
+                    );
                 let input = self.compile_expr(operand)?;
                 let dst = self.alloc_temp(RegisterType::Boolean);
                 self.emit(
@@ -2371,7 +2473,7 @@ impl Compiler {
     ) -> error_stack::Result<RegisterRef, CompileError> {
         let outer_selection = self.current_selection;
         let folded_operand = match operand {
-            Some(operand) => fold_constant_expr(operand)?,
+            Some(operand) => fold_comparison_operand(operand)?,
             None => None,
         };
         let mut row_dependent = Vec::with_capacity(branches.len());
@@ -2386,7 +2488,7 @@ impl Compiler {
             let selection = if operand.is_some() {
                 match &folded_operand {
                     Some(folded_operand) => {
-                        let folded_when = fold_constant_expr(&branch.when)?;
+                        let folded_when = fold_comparison_operand(&branch.when)?;
                         NodeParametrization::for_simple_branch(folded_operand, folded_when)
                     }
                     // A non-constant operand decides nothing, so no WHEN value is folded.
@@ -2416,8 +2518,25 @@ impl Compiler {
             return self.compile_case_result(otherwise_result, result_type, outer_selection, span);
         }
 
-        let operand_reg = match operand {
-            Some(operand) => Some(self.compile_expr(operand)?),
+        let subject = match operand {
+            Some(operand) => {
+                let data_type = match self.infer_comparison_operand(operand)? {
+                    Some(data_type) => data_type,
+                    None => {
+                        let typed_match = row_dependent
+                            .iter()
+                            .find(|branch| {
+                                !matches!(branch.when.inner, Expr::Literal(Literal::Null))
+                            })
+                            .verified(
+                                "a literal null subject folded every literal null comparison",
+                            );
+                        self.infer_expr_type(&typed_match.when)?
+                    }
+                };
+                let register = self.compile_assignment_expr(operand, &data_type)?;
+                Some((register, data_type))
+            }
             None => None,
         };
         let mut matched: Option<RegisterRef> = None;
@@ -2432,12 +2551,12 @@ impl Compiler {
                 None => outer_selection,
             };
             let condition = self.with_selection(condition_selection, |compiler| {
-                let when = compiler.compile_expr(&branch.when)?;
-                let Some(operand) = operand_reg else {
-                    return Ok(when);
+                let Some((operand, data_type)) = &subject else {
+                    return compiler.compile_expr(&branch.when);
                 };
+                let when = compiler.compile_assignment_expr(&branch.when, data_type)?;
                 let compared =
-                    compiler.emit_boolean_binary(BinaryOp::Eq, operand, when, branch.when.span);
+                    compiler.emit_boolean_binary(BinaryOp::Eq, *operand, when, branch.when.span);
                 Ok(compared)
             })?;
             // `Select` applies its arms in reverse, so each arm carries the branch's own match and
@@ -2914,18 +3033,15 @@ impl BuiltinPlan {
 enum SetElementDefect {
     /// The element reads something other than a literal, such as a field or a function call.
     NotConstant,
-    /// The element is `NULL`, which no value equals.
-    Null,
     /// Computing the element fails as it would fail for a row, such as a cast out of range.
     Unevaluable(SideErrorReason),
 }
 
 impl SetElementDefect {
-    /// What the element's shape alone rules out. An element is a literal other than `NULL`,
-    /// optionally negated with `-` or `NOT` and cast with `AS`, any number of times.
+    /// What the element's shape alone rules out. An element is a literal, optionally negated or
+    /// cast any number of times.
     fn of_shape(element: &SpannedExpr) -> Option<Self> {
         match &element.inner {
-            Expr::Literal(Literal::Null) => Some(Self::Null),
             Expr::Literal(_) => None,
             Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => Self::of_shape(expr),
             Expr::FieldRef(_)
@@ -2957,14 +3073,6 @@ impl SetElementDefect {
                 ),
                 span,
             }),
-            Self::Null => Report::new(CompileError {
-                code: CompileErrorCode::NullSetElement,
-                message: format!(
-                    "IN set element {position} is NULL, which no value equals; test for null with \
-                     is_null(...)"
-                ),
-                span,
-            }),
             Self::Unevaluable(reason) => Report::new(CompileError {
                 code: CompileErrorCode::InvalidSetElement,
                 message: format!("IN set element {position} cannot be evaluated: {reason}"),
@@ -2979,38 +3087,40 @@ impl SetElementDefect {
 /// Negation and casts run the kernels execution runs, so the element holds exactly the value the
 /// same expression computes for a row, and an element that would fail for every row fails the
 /// statement instead.
-fn evaluate_set_element(element: &SpannedExpr) -> Result<TypedArray, SetElementDefect> {
-    match &element.inner {
+fn evaluate_set_element(element: &SpannedExpr) -> Result<Option<TypedArray>, SetElementDefect> {
+    let value = match &element.inner {
         Expr::Literal(Literal::Int64(value)) => {
-            Ok(TypedArray::Int64(Int64Array::from_value(*value, 1)))
+            TypedArray::Int64(Int64Array::from_value(*value, 1))
         }
         Expr::Literal(Literal::Float64(value)) => {
-            Ok(TypedArray::Float64(Float64Array::from_value(*value, 1)))
+            TypedArray::Float64(Float64Array::from_value(*value, 1))
         }
         Expr::Literal(Literal::Bool(value)) => {
-            Ok(TypedArray::Boolean(BooleanArray::from(vec![*value])))
+            TypedArray::Boolean(BooleanArray::from(vec![*value]))
         }
         Expr::Literal(Literal::String(value)) => {
-            Ok(TypedArray::Utf8(StringArray::from_iter_values([
-                value.as_str()
-            ])))
+            TypedArray::Utf8(StringArray::from_iter_values([value.as_str()]))
         }
-        Expr::Literal(Literal::Duration(value)) => Ok(TypedArray::Duration(
-            DurationNanosecondArray::from_value(*value, 1),
-        )),
-        Expr::Literal(Literal::Null) => Err(SetElementDefect::Null),
+        Expr::Literal(Literal::Duration(value)) => {
+            TypedArray::Duration(DurationNanosecondArray::from_value(*value, 1))
+        }
+        Expr::Literal(Literal::Null) => return Ok(None),
         Expr::Unary { op, expr } => {
-            let value = evaluate_set_element(expr)?;
+            let Some(value) = evaluate_set_element(expr)? else {
+                return Ok(None);
+            };
             unary_constant(*op, &value)
                 .verified("type inference accepted only operators with a kernel for the element")
-                .map_err(SetElementDefect::Unevaluable)
+                .map_err(SetElementDefect::Unevaluable)?
         }
         Expr::Cast {
             expr,
             data_type,
             on_failure,
         } => {
-            let value = evaluate_set_element(expr)?;
+            let Some(value) = evaluate_set_element(expr)? else {
+                return Ok(None);
+            };
             let target = CastTarget::between(&value.data_type(), data_type)
                 .verified("type inference accepted only conversions this pair of types takes");
             // A list is never a constant element of a set.
@@ -3018,13 +3128,9 @@ fn evaluate_set_element(element: &SpannedExpr) -> Result<TypedArray, SetElementD
                 return Err(SetElementDefect::NotConstant);
             };
             match cast_constant(value, target) {
-                Ok(converted) => Ok(converted),
-                // A tolerant conversion yields a typed null for a value it cannot convert, and no
-                // value equals a null element.
-                Err(reason) => match on_failure {
-                    CastFailure::Error => Err(SetElementDefect::Unevaluable(reason)),
-                    CastFailure::Null => Err(SetElementDefect::Null),
-                },
+                Ok(converted) => converted,
+                Err(_) if *on_failure == CastFailure::Null => return Ok(None),
+                Err(reason) => return Err(SetElementDefect::Unevaluable(reason)),
             }
         }
         Expr::FieldRef(_)
@@ -3034,8 +3140,25 @@ fn evaluate_set_element(element: &SpannedExpr) -> Result<TypedArray, SetElementD
         | Expr::Case { .. }
         | Expr::Membership { .. }
         | Expr::Between { .. }
-        | Expr::Json { .. } => Err(SetElementDefect::NotConstant),
+        | Expr::Json { .. } => return Err(SetElementDefect::NotConstant),
+    };
+    Ok(Some(value))
+}
+
+fn fold_comparison_operand(
+    expr: &SpannedExpr,
+) -> error_stack::Result<Option<FoldedComparisonOperand>, CompileError> {
+    if let Expr::Literal(Literal::Null) = expr.inner {
+        return Ok(Some(FoldedComparisonOperand(None)));
     }
+    let Some(value) = fold_constant_expr(expr)? else {
+        return Ok(None);
+    };
+    let value = match value {
+        FoldedValue::NonNull(value) => Some(value),
+        FoldedValue::Null(_) => None,
+    };
+    Ok(Some(FoldedComparisonOperand(value)))
 }
 
 fn fold_constant_expr(
@@ -3058,6 +3181,16 @@ fn fold_constant_expr(
             Ok(fold_unary_expr(*op, value))
         }
         Expr::Binary { op, left, right } => {
+            if let Some(equality) = op.equality() {
+                let Some(left) = fold_comparison_operand(left)? else {
+                    return Ok(None);
+                };
+                let Some(right) = fold_comparison_operand(right)? else {
+                    return Ok(None);
+                };
+                let answer = equality.answer(left == right);
+                return Ok(Some(FoldedValue::NonNull(ScalarValue::Boolean(answer))));
+            }
             let Some(left) = fold_constant_expr(left.as_ref())? else {
                 return Ok(None);
             };
@@ -3082,24 +3215,21 @@ fn fold_constant_expr(
             branches,
             else_result,
         } => {
-            let has_operand = operand.is_some();
-            let operand = operand
-                .as_ref()
-                .map(|operand| fold_constant_expr(operand))
-                .transpose()?
-                .flatten();
-            if has_operand && operand.is_none() {
-                return Ok(None);
-            }
-            for branch in branches {
-                let matches = if let Some(operand) = &operand {
-                    let Some(when) = fold_constant_expr(&branch.when)? else {
+            let operand = match operand {
+                Some(operand) => {
+                    let Some(folded) = fold_comparison_operand(operand)? else {
                         return Ok(None);
                     };
-                    matches!(
-                        fold_binary_expr(BinaryOp::Eq, operand.clone(), when),
-                        Some(FoldedValue::NonNull(ScalarValue::Boolean(true)))
-                    )
+                    Some(folded)
+                }
+                None => None,
+            };
+            for branch in branches {
+                let matches = if let Some(operand) = &operand {
+                    let Some(when) = fold_comparison_operand(&branch.when)? else {
+                        return Ok(None);
+                    };
+                    operand == &when
                 } else {
                     let Some(condition) = fold_constant_expr(&branch.when)? else {
                         return Ok(None);
@@ -3151,46 +3281,6 @@ fn fold_binary_expr(op: BinaryOp, left: FoldedValue, right: FoldedValue) -> Opti
             FoldedValue::NonNull(ScalarValue::Duration(left)),
             FoldedValue::NonNull(ScalarValue::Duration(right)),
         ) => folded_duration(Arithmetic::Sub.integer_lane(left, right)),
-        (
-            BinaryOp::Eq,
-            FoldedValue::NonNull(ScalarValue::Int64(left)),
-            FoldedValue::NonNull(ScalarValue::Int64(right)),
-        ) => Some(FoldedValue::NonNull(ScalarValue::Boolean(left == right))),
-        (
-            BinaryOp::Eq,
-            FoldedValue::NonNull(ScalarValue::Float64(left)),
-            FoldedValue::NonNull(ScalarValue::Float64(right)),
-        ) => Some(FoldedValue::NonNull(ScalarValue::Boolean(left == right))),
-        (
-            BinaryOp::Eq,
-            FoldedValue::NonNull(ScalarValue::Boolean(left)),
-            FoldedValue::NonNull(ScalarValue::Boolean(right)),
-        ) => Some(FoldedValue::NonNull(ScalarValue::Boolean(left == right))),
-        (
-            BinaryOp::Eq,
-            FoldedValue::NonNull(ScalarValue::Utf8(left)),
-            FoldedValue::NonNull(ScalarValue::Utf8(right)),
-        ) => Some(FoldedValue::NonNull(ScalarValue::Boolean(left == right))),
-        (
-            BinaryOp::NotEq,
-            FoldedValue::NonNull(ScalarValue::Int64(left)),
-            FoldedValue::NonNull(ScalarValue::Int64(right)),
-        ) => Some(FoldedValue::NonNull(ScalarValue::Boolean(left != right))),
-        (
-            BinaryOp::NotEq,
-            FoldedValue::NonNull(ScalarValue::Float64(left)),
-            FoldedValue::NonNull(ScalarValue::Float64(right)),
-        ) => Some(FoldedValue::NonNull(ScalarValue::Boolean(left != right))),
-        (
-            BinaryOp::NotEq,
-            FoldedValue::NonNull(ScalarValue::Boolean(left)),
-            FoldedValue::NonNull(ScalarValue::Boolean(right)),
-        ) => Some(FoldedValue::NonNull(ScalarValue::Boolean(left != right))),
-        (
-            BinaryOp::NotEq,
-            FoldedValue::NonNull(ScalarValue::Utf8(left)),
-            FoldedValue::NonNull(ScalarValue::Utf8(right)),
-        ) => Some(FoldedValue::NonNull(ScalarValue::Boolean(left != right))),
         (
             BinaryOp::Gt,
             FoldedValue::NonNull(ScalarValue::Int64(left)),
@@ -3363,49 +3453,14 @@ fn fold_builtin_call(function: &FunctionName, args: &[FoldedValue]) -> Option<Fo
             let [left, right] = args else {
                 return None;
             };
-            match (left, right) {
-                (
-                    FoldedValue::NonNull(ScalarValue::Int64(left)),
-                    FoldedValue::NonNull(ScalarValue::Int64(right)),
-                ) => {
-                    if left == right {
-                        Some(FoldedValue::Null(RegisterType::Int64))
-                    } else {
-                        Some(FoldedValue::NonNull(ScalarValue::Int64(*left)))
-                    }
-                }
-                (
-                    FoldedValue::NonNull(ScalarValue::Float64(left)),
-                    FoldedValue::NonNull(ScalarValue::Float64(right)),
-                ) => {
-                    if left == right {
-                        Some(FoldedValue::Null(RegisterType::Float64))
-                    } else {
-                        Some(FoldedValue::NonNull(ScalarValue::Float64(*left)))
-                    }
-                }
-                (
-                    FoldedValue::NonNull(ScalarValue::Boolean(left)),
-                    FoldedValue::NonNull(ScalarValue::Boolean(right)),
-                ) => {
-                    if left == right {
-                        Some(FoldedValue::Null(RegisterType::Boolean))
-                    } else {
-                        Some(FoldedValue::NonNull(ScalarValue::Boolean(*left)))
-                    }
-                }
-                (
-                    FoldedValue::NonNull(ScalarValue::Utf8(left)),
-                    FoldedValue::NonNull(ScalarValue::Utf8(right)),
-                ) => {
-                    if left == right {
-                        Some(FoldedValue::Null(RegisterType::Utf8))
-                    } else {
-                        Some(FoldedValue::NonNull(ScalarValue::Utf8(left.clone())))
-                    }
-                }
-                _ => None,
+            if left.present() != right.present() {
+                return Some(left.clone());
             }
+            let register_type = match left {
+                FoldedValue::NonNull(value) => value.register_type(),
+                FoldedValue::Null(register_type) => *register_type,
+            };
+            Some(FoldedValue::Null(register_type))
         }
         FunctionName::LeakSensitive => {
             let [value] = args else {

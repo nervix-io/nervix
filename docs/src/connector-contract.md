@@ -1311,7 +1311,11 @@ the listener's ingestor read nor makes the host reconnect. A listening ZeroMQ cl
 'true'`) requires `max_connections` the same way and a connecting one refuses it: its socket, in the
 ZeroMQ driver fork, counts a connection from its accept until it closes and closes one beyond the
 ceiling at once, so a PULL socket holds at most `max_connections` messages of `max_message_size`
-bytes and a PUSH socket at most `max_connections` handshakes. UDP admission separately drops and counts
+bytes and a PUSH socket at most `max_connections` handshakes, and after each handshake one PING
+command of at most 32 bytes while it skips the peer's heartbeats. A place is held only while its
+peer's handshake is on time: a listening ZeroMQ client also requires `handshake_timeout_ms`, and
+its socket closes a peer that has not completed its ZMTP handshake by then, which frees the place
+a silent program would otherwise keep. UDP admission separately drops and counts
 a datagram above `max_message_size`, after receiving it into a fixed 65,535-byte scratch buffer. The
 shared stream intake queue holds at most the node's `syslog-intake-queue-capacity` frames and
 applies backpressure.
@@ -1355,7 +1359,8 @@ operation deadline or `GIVE UP AFTER`. The deadline keys mean the same thing for
 | Key | What it bounds |
 | --- | --- |
 | `timeout_ms` | The whole of one request or operation: name resolution, connection setup, TLS and the answer. |
-| `connect_timeout_ms` | Establishing a connection: name resolution, the address attempts, TLS and the protocol's own handshake. |
+| `connect_timeout_ms` | Establishing a connection the connector opens itself: name resolution, the address attempts, TLS and the protocol's own handshake. |
+| `handshake_timeout_ms` | Everything between a listener accepting a connection and that connection being ready: TLS and the protocol's own opening handshake. Expiry closes that connection, and the listener goes on serving its other peers. |
 | `idle_timeout_ms` | Silence while waiting for peer activity on an established connection, including its liveness probe; expiry closes the connection. Each entity declares its activity and whether cancellation or handoff backpressure retains the activity deadline. |
 | `pool_acquire_timeout_ms` | Opening or testing a connection after a borrower receives a place in the pool, including name resolution, TLS and authentication. The accepted operation has its own deadline. |
 
@@ -1364,8 +1369,13 @@ A read that waits for whatever the peer sends next is bounded by the protocol's 
 number of milliseconds no longer than about 292 years, the vocabulary's `ClientDeadline` rule, and
 the connector contract's `ConfiguredDeadline` reads each key once, so no connector parses its own. A
 connector that dials for itself and reads `connect_timeout_ms` allows 30 seconds where the client
-leaves the key out, and so does a listener that bounds the TLS handshake of a connection it accepted
-by that key. A connection that runs out of its deadline is reported naming the key and its bound.
+leaves the key out. The keys split by direction: a connection the connector opens is bounded by
+`connect_timeout_ms`, and one a listener accepted by `handshake_timeout_ms`, which a listening
+ZeroMQ client requires with no default. The Syslog listener is the one exception: it still bounds
+the TLS handshake of a connection it accepted by `connect_timeout_ms`, 30 seconds where its client
+leaves the key out, until [its follow-up](https://app.clickup.com/t/1k5v1m77bp3) moves it to
+`handshake_timeout_ms`. A connection that runs out of its deadline is reported naming the key and
+its bound.
 
 A connector that dials for itself spends one `OperationBudget` from `nervix-dns` on an operation. The
 caller declares how much of it the name lookup may take: whatever is left for an operation that is
@@ -2692,7 +2702,7 @@ in one of these ways:
 | --- | --- |
 | `KAFKA TOPIC`, `PULSAR TOPIC` | Ends at once, while it waits for a batch's first record or between the records of an `ACK PARALLEL` batch, with every record it gathered. |
 | `MQTT TOPIC` | Returns the publishes already gathered. Cancellation or batch timeout withdraws the request for the next publish, and if the driver has already read its reply, the next read takes that reply first. |
-| `RABBITMQ QUEUE` | Ends at once while waiting for the first delivery or between deliveries of a parallel batch, returning every gathered delivery. A transport failure found after gathering is retained and reported on the next read, after the gathered deliveries reach the host. |
+| `RABBITMQ QUEUE` | Ends at once while waiting for the first delivery or between deliveries of a parallel batch, returning every gathered delivery. A transport failure, or a delivery Lapin refused for a body above the client's `max_message_size`, found after gathering is retained and handed over on the next read, after the gathered deliveries reach the host. |
 | `NATS STREAM` | Ends at once while waiting for the first delivery or between deliveries of a parallel batch, returning every gathered delivery. Its pull request stays outstanding, so a delivery that reaches the instance's inbox afterwards waits there for the next read, which sends no new pull request until that one has brought what it asked for or ended. A transport failure found after gathering is retained and reported on the next read. |
 | `NATS SUBJECT`, `REDIS PUBSUB`, `ZEROMQ PULL`, `WEBSOCKETS CONNECTION`, `SYSLOG LISTENER` | Reads one message at a time and takes nothing until that read returns, so it ends at once while it waits. |
 | `SQS QUEUE` | Sends no further `ReceiveMessage`. SQS hides the messages it returns from other receives until their visibility timeout ends, so the ingestor waits for the receive already in flight and returns its messages with every message the `ACK PARALLEL` batch had already gathered. The receive asks for a long poll of at most one second. If SQS does not answer within 10 seconds of cancellation, or within the receive's `timeout_ms` after its long poll when that ends sooner, the read ends with a typed failure and a message SQS was returning stays invisible until its visibility timeout. A failure found after gathering, such as a failed receive or a message without a receipt handle, is reported on the next read, after the gathered messages reach the host. |
@@ -2824,6 +2834,18 @@ its client's `max_packet_size`, after acknowledging it when required; a `REDIS P
 it for a message above its client's `max_message_size`, which the driver reads past without holding
 it, since Redis announces every length. A stream ingestor that cannot
 identify the next frame closes that connection instead and counts nothing.
+
+An ingestor whose broker keeps an oversized delivery until a client settles it settles that
+delivery for good, then returns `IngestorBatch::OversizedRejection` with a typed error that names
+the delivery, its size and the limit. The host counts it in
+`nervix_ingestor_oversized_payloads_total` and reports the error as a `LIMIT` failure that names no
+row, before it reads again. A `NATS STREAM` ingestor sends `+TERM` for it. A `RABBITMQ QUEUE`
+ingestor's Lapin refuses a delivery whose content header announces a body above the client's
+`max_message_size` and drops each body frame as it arrives, so it holds at most one frame of that
+body. The ingestor then rejects the delivery without requeue in an acknowledged mode, so the broker
+drops it or routes it to the queue's dead-letter exchange, and settles nothing under `NO ACK`,
+where the broker removed it when it sent it. A refusal that ends a parallel batch reaches the host
+on the next read, after the deliveries gathered before it.
 
 ### MQTT session retirement
 
@@ -3112,7 +3134,9 @@ request and no later ACK or NACK traffic. With no broker prefetch to bound it, t
 its Lapin delivery queue through the driver's `with_max_buffered_deliveries`, set from the client's
 `no_ack_buffer_messages`: once the queue holds that many deliveries, Lapin parses and reads nothing
 more from the connection, so TCP holds the broker back, until the ingestor took half of them. The
-acknowledged modes leave the queue to their prefetch. Closing the
+acknowledged modes leave the queue to their prefetch. In every mode the connector bounds the body of
+each delivery through the driver's `with_max_delivery_size`, set from the client's required
+`max_message_size`; see [Oversized payloads](#oversized-payloads). Closing the
 connection drops any auto-acknowledged deliveries it still held, and
 there is no transport position to recover. The gathered batch itself is bounded by the host's
 request: one delivery under `NO ACK` or `ACK SEQUENTIAL`, and at most the parallel maximum otherwise.

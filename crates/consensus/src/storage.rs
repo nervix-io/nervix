@@ -117,7 +117,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "117e94c6a0802403", "_", $role)
+        concat!("raft_", "02e77f54df4746e7", "_", $role)
     };
 }
 
@@ -127,6 +127,7 @@ const KEYSPACE_STATE_MACHINE: &str = consensus_keyspace_name!("state");
 const KEYSPACE_SNAPSHOT: &str = consensus_keyspace_name!("snapshots");
 const KEY_CLUSTER_IDENTITY: &[u8] = b"K";
 const KEY_LICENSING: &[u8] = b"L";
+const KEY_CONTINUATION_SECRET: &[u8] = b"S";
 
 /// The budget one storage operation is charged against. Storage writes votes and metadata as
 /// management work, log entries and normalized state as commands, and snapshot sections as bulk
@@ -293,7 +294,7 @@ fn keyspace_options() -> KeyspaceCreateOptions {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[repr(u8)]
 enum StateEncoding {
-    ClusterState = 88,
+    ClusterState = 94,
 }
 
 #[derive(Debug)]
@@ -445,8 +446,11 @@ impl StateMachineData {
             }
             _ => None,
         };
+        let continuation_secret: Option<crate::continuation_secret::ContinuationSecretRecord> =
+            read_key(sm, KEY_CONTINUATION_SECRET)?;
         let state = Self {
             cluster_identity: identity.map(Arc::new),
+            continuation_secret: continuation_secret.map(Arc::new),
             licensing: licensing.map(Arc::new),
             licensing_environment,
             licensing_verification,
@@ -471,7 +475,7 @@ impl StateMachineData {
             node_losses: Records::load(b'g', sm)?,
             domain_mutations: Records::load(b'x', sm)?,
             domain_restore_installations: Records::load(b'I', sm)?,
-            transactions: Records::load(b't', sm)?,
+            transactions: crate::transaction_records::TransactionRecords::load(sm)?,
             transaction_commit_plans: crate::transaction_plan::TransactionCommitPlanRecords::load(
                 sm,
             )?,
@@ -560,6 +564,7 @@ impl StateMachineData {
     fn stored_records(&self) -> Option<usize> {
         let families = [
             usize::from(self.cluster_identity.is_some()),
+            usize::from(self.continuation_secret.is_some()),
             usize::from(self.licensing.is_some()),
             self.schedule.stored_records()?,
             self.domains.len(),
@@ -641,18 +646,24 @@ impl StateMachineData {
         batch: &mut DurableBatch<'_>,
         sm: &Keyspace,
     ) -> io::Result<()> {
-        match (&self.cluster_identity, &preceding.cluster_identity) {
-            (Some(current), Some(previous)) if Arc::ptr_eq(current, previous) => {}
-            (Some(current), _) => batch.insert(sm, KEY_CLUSTER_IDENTITY, current.as_ref())?,
-            (None, Some(_)) => batch.remove(sm, KEY_CLUSTER_IDENTITY)?,
-            (None, None) => {}
-        }
-        match (&self.licensing, &preceding.licensing) {
-            (Some(current), Some(previous)) if Arc::ptr_eq(current, previous) => {}
-            (Some(current), _) => batch.insert(sm, KEY_LICENSING, current.as_ref())?,
-            (None, Some(_)) => batch.remove(sm, KEY_LICENSING)?,
-            (None, None) => {}
-        }
+        batch.write_singleton(
+            sm,
+            KEY_CLUSTER_IDENTITY,
+            self.cluster_identity.as_ref(),
+            preceding.cluster_identity.as_ref(),
+        )?;
+        batch.write_singleton(
+            sm,
+            KEY_LICENSING,
+            self.licensing.as_ref(),
+            preceding.licensing.as_ref(),
+        )?;
+        batch.write_singleton(
+            sm,
+            KEY_CONTINUATION_SECRET,
+            self.continuation_secret.as_ref(),
+            preceding.continuation_secret.as_ref(),
+        )?;
         self.schedule
             .write_changes(&preceding.schedule, batch, sm)?;
         self.domains
@@ -698,7 +709,7 @@ impl StateMachineData {
             sm,
         )?;
         self.transactions
-            .write_changes(&preceding.transactions, b't', batch, sm)?;
+            .write_changes(&preceding.transactions, batch, sm)?;
         self.transaction_commit_plans.write_changes(
             &preceding.transaction_commit_plans,
             batch,
@@ -856,9 +867,13 @@ pub(super) struct StoreState {
     pub(super) applied_tx: watch::Sender<u64>,
     pub(super) schedule_tx: watch::Sender<u64>,
     pub(super) domain_tx: watch::Sender<u64>,
+    pub(super) domain_mutation_tx: watch::Sender<u64>,
     pub(super) resource_tx: watch::Sender<u64>,
     pub(super) transaction_tx: watch::Sender<u64>,
     pub(super) placement_tx: watch::Sender<u64>,
+    pub(super) command_execution_tx: watch::Sender<u64>,
+    pub(super) restore_retention_tx: watch::Sender<u64>,
+    pub(super) parameters_tx: watch::Sender<u64>,
 }
 
 #[derive(Clone)]
@@ -972,6 +987,13 @@ impl GenerationSeal {
 impl StoreInner {
     pub(super) fn state(&self) -> StateMachineData {
         self.state_machine.read().clone()
+    }
+
+    /// The continuation secret the published state holds.
+    pub(super) fn continuation_secret(
+        &self,
+    ) -> Option<Arc<crate::continuation_secret::ContinuationSecretRecord>> {
+        self.state_machine.read().continuation_secret.clone()
     }
 
     /// The newest entry the published state was applied through.
@@ -1138,7 +1160,11 @@ impl StoreInner {
             None => 0,
         };
         // Swap one coherent revision; destruction and notifications run after releasing the lock.
-        let preceding = std::mem::replace(&mut *self.state_machine.write(), state);
+        // The derived announcements compare tree roots of the two revisions while both are held.
+        let mut current = self.state_machine.write();
+        let preceding = std::mem::replace(&mut *current, state);
+        let derived = current.derived_changes_since(&preceding);
+        drop(current);
         drop(preceding);
         self.applied_tx.send_replace(revision);
         if changes.schedule_changed {
@@ -1146,6 +1172,9 @@ impl StoreInner {
         }
         if changes.domains_changed {
             self.domain_tx.send_replace(revision);
+        }
+        if derived.domain_mutations {
+            self.domain_mutation_tx.send_replace(revision);
         }
         if changes.resources_changed {
             self.resource_tx.send_replace(revision);
@@ -1155,6 +1184,15 @@ impl StoreInner {
         }
         if changes.placement_changed {
             self.placement_tx.send_replace(revision);
+        }
+        if derived.command_executions {
+            self.command_execution_tx.send_replace(revision);
+        }
+        if derived.restore_retention {
+            self.restore_retention_tx.send_replace(revision);
+        }
+        if derived.cluster_parameters {
+            self.parameters_tx.send_replace(revision);
         }
     }
 
@@ -1700,9 +1738,13 @@ impl FjallStore {
                                 applied_tx: watch::channel(0).0,
                                 schedule_tx: watch::channel(0).0,
                                 domain_tx: watch::channel(0).0,
+                                domain_mutation_tx: watch::channel(0).0,
                                 resource_tx: watch::channel(0).0,
                                 transaction_tx: watch::channel(0).0,
                                 placement_tx: watch::channel(0).0,
+                                command_execution_tx: watch::channel(0).0,
+                                restore_retention_tx: watch::channel(0).0,
+                                parameters_tx: watch::channel(0).0,
                             }),
                         },
                     },
@@ -1869,7 +1911,7 @@ impl FjallStore {
         self.inner.open_sealed_snapshot(manifest)
     }
 
-    fn log_reader(&self) -> FjallLogReader {
+    pub(super) fn log_reader(&self) -> FjallLogReader {
         FjallLogReader {
             inner: self.inner.clone(),
         }

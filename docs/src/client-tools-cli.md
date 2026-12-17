@@ -78,8 +78,8 @@ name with underscores. The typed native client definitions supply both help and 
 | `--backup-wait-timeout` | 10 min | how long a backup may go, including recovery, without its answer or a server progress report |
 | `--retry-backoff` | 100 ms | initial reconnect/recovery delay |
 | `--retry-max-backoff` | 1 s | ceiling for doubled retry delays |
-| `--restoration-backoff` | 1 s | first wait before a subscription, clock, producer or consumer restoration the new session refused is sent again on it |
-| `--restoration-max-backoff` | 30 s | ceiling for doubled restoration waits |
+| `--restoration-backoff` | 1 s | first declared retry before a subscription, clock, producer or consumer restoration the new session refused, with nothing to announce its end, is sent again on it |
+| `--restoration-max-backoff` | 30 s | ceiling for doubled declared restoration retries |
 | `--subscription-record-capacity` | 32 | events retained per subscription |
 | `--subscription-retained-frames` | 1 | frame-limit units of bytes retained per subscription, including each event's header |
 | `--subscriptions-retained-in-full` | 4 | multiplier for the aggregate subscription record and byte bounds |
@@ -98,6 +98,8 @@ name with underscores. The typed native client definitions supply both help and 
 | `--max-error-reset-streams` | 1024 | calls reset for the node's protocol errors before the CLI ends the connection |
 | `--remembered-reset-streams` | 50 | cancelled calls remembered at once, so that frames the node sent for them are ignored |
 | `--reset-stream-duration` | 1 s | how long each cancelled call is remembered |
+| `--data-frame-budget-permille` | 500 | framing overhead of small unread DATA frames one connection may hold before the CLI ends it, in thousandths of the connection window |
+| `--max-empty-data-frames` | 100 | empty DATA frames that end no call, beyond each call's allowance, the node may send over one connection's life before the CLI ends it |
 | `--connection-attempt-delay` | 300 ms | how long an attempt to one address family of a node's host name runs before the other family is tried too |
 
 The server reports every request the CLI sends while it still serves it, four times per the shorter

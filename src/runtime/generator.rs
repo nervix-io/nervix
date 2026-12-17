@@ -561,11 +561,14 @@ pub(super) async fn flush_generator_groups(
 }
 
 impl Runtime {
-    pub(super) fn generator_activity_tracker(&self, domain: &DomainName) -> Arc<AtomicUsize> {
+    pub(super) fn generator_activity_tracker(
+        &self,
+        domain: &DomainName,
+    ) -> Arc<crate::runtime_drain_count::DrainCount> {
         self.inner
             .generator_activity_by_domain
             .entry(domain.clone())
-            .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
+            .or_default()
             .clone()
     }
 
@@ -1386,7 +1389,7 @@ mod tests {
             0,
             Vec::new(),
             None,
-            RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+            RelayPartitioning::Whole,
             tracker.clone(),
         ));
         let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);

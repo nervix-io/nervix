@@ -1,7 +1,8 @@
 //! The socket settings carried from a ZeroMQ emitter declaration to its connector.
 //!
 //! Layer: test harness.
-//! - **Owns.** The complete read-back of the ZeroMQ push plan's client entries.
+//! - **Owns.** The complete read-back of the ZeroMQ push plan's client entries and the node's
+//!   listener accept retry delay.
 //! - **Depends on.** Generated declarations and the production plan conversion.
 //! - **Must not know.** Socket I/O, host retries, or how to resolve a mount.
 
@@ -9,6 +10,8 @@
     nervix_lint,
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
+
+use std::time::Duration;
 
 use meticulous::ResultExt as _;
 use nervix_arbitrary::{Arbitrary, Domain, Entropy};
@@ -64,7 +67,8 @@ fn client_entries(entropy: &mut Entropy<'_>) -> Vec<ClientConfigEntry> {
         }
     }
     // A listening client states the most connections its socket holds, up to the largest count the
-    // machine can represent. A connecting client never states it.
+    // machine can represent, and how long each of its peers has for its handshake. A connecting
+    // client states neither.
     if let Some(bind) = bind
         && bind.eq_ignore_ascii_case("true")
     {
@@ -74,6 +78,11 @@ fn client_entries(entropy: &mut Entropy<'_>) -> Vec<ClientConfigEntry> {
         entries.push(ClientConfigEntry {
             key: "max_connections".to_owned(),
             value: max_connections.to_string(),
+        });
+        let handshake_timeout = entropy.boundary_biased(1..=60_000);
+        entries.push(ClientConfigEntry {
+            key: "handshake_timeout_ms".to_owned(),
+            value: handshake_timeout.to_string(),
         });
     }
     let rotation = entropy.count(entries.len());
@@ -110,8 +119,14 @@ fn bolero_zeromq_push_plan_keeps_socket_settings_in_order() {
                 panic!("a ZeroMQ push emitter is planned as one");
             };
 
-            let ZeroMqPushEmitterConfig { config } = plan.connector_config();
+            let accept_retry_delay =
+                Duration::from_millis(arbitrary.entropy().boundary_biased(1..=120_000));
+            let ZeroMqPushEmitterConfig {
+                config,
+                accept_retry_delay: carried,
+            } = plan.connector_config(accept_retry_delay);
             assert_eq!(config, entries);
+            assert_eq!(carried, accept_retry_delay);
             assert_eq!(plan.batch, emitter.batch);
         });
 }

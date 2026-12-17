@@ -25,14 +25,16 @@ use nervix_connector::{RecordEnvelope, physical_time::PhysicalDeadline};
 
 use super::{
     emitter_envelope::BatchEnvelope,
-    emitter_task::branch_retention::EmitterBranchRetirements,
     internal_batch::{
         BatchRole, GiveUpClock, InternalBatchHost, RetainedBatchPayloads, RetryCarrier,
     },
     relay_batch::{RelayRecordBatchError, RelayRecordBatchFailure},
     *,
 };
-use crate::metrics::{EmitterWork, EmitterWorkKind};
+use crate::{
+    metrics::{EmitterWork, EmitterWorkKind},
+    runtime_drain_count::DrainCount,
+};
 
 /// What one emitter unit holds, as its task publishes it for the rest of its node.
 ///
@@ -40,7 +42,9 @@ use crate::metrics::{EmitterWork, EmitterWorkKind};
 /// and nothing relies on reading both at one instant.
 #[derive(Debug, Default)]
 pub(in crate::runtime) struct EmitterHeldMessages {
-    held: AtomicUsize,
+    /// The total of what the unit's buffers publish, which wakes a drain registered with it when it
+    /// falls.
+    held: DrainCount,
     undelivered: AtomicUsize,
 }
 
@@ -57,6 +61,11 @@ impl EmitterHeldMessages {
         self.held.load(Ordering::Acquire)
     }
 
+    /// The count of `held`, which a drain registers with to wake when the emitter lets messages go.
+    pub(in crate::runtime) fn drain_count(&self) -> &DrainCount {
+        &self.held
+    }
+
     /// What a stop reports: the messages the emitter holds that are neither delivered nor
     /// rejected. A message its connector confirmed as delivered leaves this count at once, and one
     /// it rejected once its message error is handled, while the rest of their batch stays. A
@@ -69,10 +78,12 @@ impl EmitterHeldMessages {
     /// The counts of an emitter that holds `held` messages, `undelivered` of them undelivered.
     #[cfg(test)]
     pub(in crate::runtime) fn counting(held: usize, undelivered: usize) -> Self {
-        Self {
-            held: AtomicUsize::new(held),
+        let counts = Self {
+            held: DrainCount::default(),
             undelivered: AtomicUsize::new(undelivered),
-        }
+        };
+        counts.held.add(held);
+        counts
     }
 }
 
@@ -89,6 +100,10 @@ const MESSAGES_IN_MEMORY: &str =
 pub(super) struct EmitterBufferedMessages {
     /// The node's registry holds the same counts, and keeps them between two tasks of one unit.
     published: Arc<EmitterHeldMessages>,
+    /// What this buffer last added to the published `held` count. Each buffer adds and withdraws
+    /// only its own share, so a drain sees every fall of the total, and a buffer that ends without
+    /// clearing withdraws its share as it is dropped.
+    contribution: AtomicUsize,
     /// The messages of the batches the buffer holds, each batch counted whole.
     buffered: AtomicUsize,
     /// The messages of those batches the emitter has neither resolved nor handed to its connector
@@ -105,6 +120,7 @@ impl EmitterBufferedMessages {
     pub(super) fn new(published: Arc<EmitterHeldMessages>) -> Self {
         Self {
             published,
+            contribution: AtomicUsize::new(0),
             buffered: AtomicUsize::new(0),
             unresolved: AtomicUsize::new(0),
             staging: AtomicUsize::new(0),
@@ -189,7 +205,26 @@ impl EmitterBufferedMessages {
             .load(Ordering::Relaxed)
             .checked_add(self.staged.load(Ordering::Relaxed))
             .assured(MESSAGES_IN_MEMORY);
-        self.published.held.store(held, Ordering::Release);
+        self.contribute(held);
+    }
+
+    /// Replaces this buffer's share of the published `held` count with `held`. Only the emitter's
+    /// task writes the share, as it writes every count of its buffer.
+    fn contribute(&self, held: usize) {
+        let previous = self.contribution.load(Ordering::Relaxed);
+        self.contribution.store(held, Ordering::Relaxed);
+        if held > previous {
+            self.published.held.add(held - previous);
+        } else if previous > held {
+            self.published.held.subtract(previous - held);
+        }
+    }
+
+    /// Sets what the buffer holds to `messages`, as a check that drives the emitter's counts
+    /// without an emitter task does.
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(in crate::runtime) fn hold_for_test(&self, messages: usize) {
+        self.set_buffered(messages);
     }
 
     fn publish_undelivered(&self) {
@@ -209,6 +244,12 @@ impl EmitterBufferedMessages {
 impl Default for EmitterBufferedMessages {
     fn default() -> Self {
         Self::new(Arc::new(EmitterHeldMessages::default()))
+    }
+}
+
+impl Drop for EmitterBufferedMessages {
+    fn drop(&mut self) {
+        self.contribute(0);
     }
 }
 
@@ -1580,109 +1621,6 @@ impl EmitterBatchBuffer {
         self.retained_bytes = 0;
         self.cadence.clear();
         self.update_buffered_messages();
-    }
-
-    /// Ends only the named source branches. Stable in-place compaction keeps carrier order and
-    /// remaps every prepared store before publishing the reduced buffer depth. The task owns
-    /// this operation exclusively; yielding between carriers lets terminal teardown cancel it.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "the task supplies a synchronous observer of rows already \
-                                   delivered; local observer bodies retain their \
-                                   recurring-execution checks")
-    )]
-    pub(super) async fn retire_branches(
-        &mut self,
-        retired: &EmitterBranchRetirements,
-        observe_sent: &mut impl FnMut(&PublishReport),
-    ) {
-        if retired.is_empty() {
-            return;
-        }
-        let Some(first) = self
-            .host
-            .pending
-            .iter()
-            .position(|batch| retired.contains(batch.source_relay(), &batch.relay_batch().key))
-        else {
-            return;
-        };
-        let Self {
-            flush_policy: _,
-            host,
-            pending_messages,
-            pending_bytes,
-            retained_bytes,
-            cadence,
-            buffered_messages,
-            observations,
-            held: _,
-        } = self;
-        let InternalBatchHost { pending, payloads } = host;
-        let mut positions = (0..first).map(Some).collect::<Vec<_>>();
-        positions.reserve(
-            pending
-                .len()
-                .checked_sub(first)
-                .verified("first is an index returned by this pending sequence"),
-        );
-        let mut next = first;
-        for index in first..pending.len() {
-            nervix_primitives::task::consume_budget().await;
-            let batch = &pending[index];
-            if retired.contains(batch.source_relay(), &batch.relay_batch().key) {
-                if let Some(report) = batch.delivered_report() {
-                    observe_sent(&report);
-                }
-                batch.fail_owed("emitter source branch retired");
-                buffered_messages.remove_unresolved(batch.unresolved_messages().arch_into());
-                *pending_messages = pending_messages
-                    .checked_sub(batch.message_count())
-                    .assured("retired messages were included when their batch entered this buffer");
-                *pending_bytes = pending_bytes
-                    .checked_sub(batch.estimated_bytes())
-                    .assured("retired bytes were included when their batch entered this buffer");
-                *retained_bytes = retained_bytes
-                    .checked_sub(batch.retained_bytes())
-                    .assured("retired bytes were included when their batch entered this buffer");
-                positions.push(None);
-            } else {
-                positions.push(Some(next));
-                pending.swap(index, next);
-                next = next
-                    .checked_add(1)
-                    .assured("surviving carriers fit in the buffer already allocated");
-            }
-        }
-        pending.truncate(next);
-        payloads.remap_batches(&positions).await;
-        if pending.is_empty() {
-            cadence.clear();
-        }
-        buffered_messages.set_buffered((*pending_messages).arch_into());
-        if let Some(work) = observations {
-            work.set(EmitterWorkKind::Buffered, *pending_messages);
-        }
-    }
-
-    /// Moves from `retired` into `kept` every branch this buffer still holds an unresolved row of:
-    /// the emitter holds that branch's work, so the branch stays.
-    pub(super) fn keep_branches_with_held_work(
-        &self,
-        retired: &mut EmitterBranchRetirements,
-        kept: &mut EmitterBranchRetirements,
-    ) {
-        for batch in &self.host.pending {
-            if batch.unresolved_messages() == 0 {
-                continue;
-            }
-            let key = &batch.relay_batch().key;
-            if retired.remove(batch.source_relay(), key)
-                && let Some(key) = key
-            {
-                kept.insert(batch.source_relay().clone(), [key.clone()]);
-            }
-        }
     }
 
     pub(super) fn start_give_up_clocks(&mut self, clock: GiveUpClock) {

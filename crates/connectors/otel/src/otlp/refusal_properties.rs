@@ -19,8 +19,8 @@ use std::{mem::size_of, num::NonZeroUsize};
 
 use nervix_connector::EmitterRecordId;
 use nervix_models::{ConnectorOutcome, ExternalResponseCode, OTEL_EXPORT_STATUS_CODES};
-use otel_tonic::Code as GrpcCode;
 use reqwest::StatusCode;
+use tonic::Code as GrpcCode;
 
 use super::{refusal::OtlpStatus, *};
 

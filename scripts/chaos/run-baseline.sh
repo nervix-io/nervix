@@ -57,7 +57,8 @@ Options:
                          isolated before startup admission, 20..600 (default: ${isolation_seconds}).
   --fault FAULT          stateful fault: none, owner-crash, owner-pause, owner-partition or
                          cluster-restart; endpoints and lifetimes fault: none, owner-crash,
-                         owner-partition or cluster-restart; binding-endpoints: none, owner-crash,
+                         owner-partition or cluster-restart; repartition fault: none,
+                         holder-crash or claimant-crash; binding-endpoints: none, owner-crash,
                          owner-stop or cluster-restart; domain-time fault: none,
                          voter-crash, voter-pause, voter-partition, voter-stop or
                          cluster-restart. One node supports none and cluster-restart (default:
@@ -65,6 +66,13 @@ Options:
                          owner-partition or rolling-restart, and restore-fault one of
                          leader-crash, leader-partition, owner-crash or reclamation-owner-crash.
   --state-partitions N   Stateful fixture parametrizer partitions: 1 or 4 (default: 1).
+  --partitioning KIND    How repartition changes its parametrizer's partitions: declared grows four
+                         declared partitions to eight; inherited and inherited-group grow both
+                         Kafka sources of inherited partitions from 12 to 16, read with OFFSET BY
+                         DOMAIN INSTANCES PER TRANSPORT PARTITION or by one consumer-group reader
+                         (default: declared).
+  --state-replicas N     repartition runtime state replicas: 1, or 0 for a declared holder-crash
+                         that loses the holding units' state (default: 1).
   --fault-node NODE      For a three-node stateful or lifetimes owner fault, place the affected
                          work on node-1, node-2 or node-3 before the fault.
   --inspect-state        Read every state inspection family of the stateful graph, beside a
@@ -173,6 +181,10 @@ fault=none
 fault_node=""
 stateful_partitions=1
 stateful_partitions_set=false
+repartition_partitioning=declared
+repartition_partitioning_set=false
+repartition_state_replicas=1
+repartition_state_replicas_set=false
 inspect_state=false
 fault_option_set=false
 degradation_profile=all
@@ -237,7 +249,7 @@ while [[ "$#" -gt 0 ]]; do
             elif [[ "${scenario}" == restore-fault || "${scenario}" == restore-volume ]]; then
                 record_count=1000
                 overall_timeout=2400
-            elif [[ "${scenario}" == stateful || "${scenario}" == domain-time ]]; then
+            elif [[ "${scenario}" == stateful || "${scenario}" == domain-time || "${scenario}" == repartition ]]; then
                 record_count=1000
                 overall_timeout=2700
             elif [[ "${scenario}" == endpoints || "${scenario}" == binding-endpoints ]]; then
@@ -364,6 +376,18 @@ while [[ "$#" -gt 0 ]]; do
             [[ "$#" -ge 2 ]] || setup_error '--state-partitions requires a count'
             stateful_partitions="$2"
             stateful_partitions_set=true
+            shift 2
+            ;;
+        --partitioning)
+            [[ "$#" -ge 2 ]] || setup_error '--partitioning requires a kind'
+            repartition_partitioning="$2"
+            repartition_partitioning_set=true
+            shift 2
+            ;;
+        --state-replicas)
+            [[ "$#" -ge 2 ]] || setup_error '--state-replicas requires a count'
+            repartition_state_replicas="$2"
+            repartition_state_replicas_set=true
             shift 2
             ;;
         --inspect-state)
@@ -530,7 +554,7 @@ fi
 case "${scenario}" in
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | alteration-handover | key-failures) ;;
     correlator-comparison | window-result | window-terminal | acknowledgements | inferencer-errors) ;;
-    capability-roll | parameter-return | parameter-live | prerequisite-refusal) ;;
+    capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
 # The node-settings scenarios start every node through node-launch.sh, which applies the settings
@@ -578,9 +602,24 @@ case "${stateful_partitions}" in
     1 | 4) ;;
     *) setup_error '--state-partitions must be 1 or 4' ;;
 esac
+if [[ "${repartition_partitioning_set}" == true && "${scenario}" != repartition ]]; then
+    setup_error '--partitioning applies only to repartition'
+fi
+case "${repartition_partitioning}" in
+    declared | inherited | inherited-group) ;;
+    *) setup_error '--partitioning must be declared, inherited or inherited-group' ;;
+esac
+if [[ "${repartition_state_replicas_set}" == true && "${scenario}" != repartition ]]; then
+    setup_error '--state-replicas applies only to repartition'
+fi
+case "${repartition_state_replicas}" in
+    0 | 1) ;;
+    *) setup_error '--state-replicas must be 0 or 1' ;;
+esac
 case "${scenario}" in
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures) recovery_scenario=true ;;
     correlator-comparison | window-result | window-terminal | acknowledgements | inferencer-errors) recovery_scenario=true ;;
+    repartition) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
     recovery_scenario=true
@@ -622,6 +661,12 @@ case "${scenario}" in
             *) setup_error "--fault for stateful must be none, owner-crash, owner-pause, owner-partition or cluster-restart, not ${fault}" ;;
         esac
         ;;
+    repartition)
+        case "${fault}" in
+            none | holder-crash | claimant-crash) ;;
+            *) setup_error "--fault for repartition must be none, holder-crash or claimant-crash, not ${fault}" ;;
+        esac
+        ;;
     binding-endpoints)
         case "${fault}" in
             none | owner-crash | owner-stop | cluster-restart) ;;
@@ -654,7 +699,7 @@ case "${scenario}" in
         ;;
     *)
         [[ "${fault_option_set}" != true ]] \
-            || setup_error '--fault applies only to stateful, endpoints, binding-endpoints, lifetimes, domain-time, backup-fault and restore-fault'
+            || setup_error '--fault applies only to stateful, repartition, endpoints, binding-endpoints, lifetimes, domain-time, backup-fault and restore-fault'
         ;;
 esac
 if [[ "${node_count}" == 1 && "${fault}" != none && "${fault}" != cluster-restart ]]; then
@@ -669,6 +714,12 @@ if [[ -n "${fault_node}" ]]; then
         || setup_error '--fault-node requires a three-node stateful or lifetimes run'
     [[ "${fault}" == owner-crash || "${fault}" == owner-partition ]] \
         || setup_error '--fault-node requires an owner-crash or owner-partition fault'
+fi
+# Without state replicas a repartition run loses the state of the units its fault kills, which only
+# the holders of a declared change are judged for.
+if [[ "${repartition_state_replicas}" == 0 ]]; then
+    [[ "${repartition_partitioning}" == declared && "${fault}" == holder-crash ]] \
+        || setup_error '--state-replicas 0 requires --partitioning declared and --fault holder-crash'
 fi
 # Inspection reads the stateful graph through a survivor while its owner is down, so it needs the
 # three-node owner crash.
@@ -890,10 +941,12 @@ export CHAOS_TRAFFIC_DIR="${artifact_dir}/traffic"
 export CHAOS_SCRIPT_DIR="${script_dir}"
 export CHAOS_NODE_COUNT="${node_count}"
 if [[ "${scenario}" == pause-resume || "${fault}" == *-pause ]]; then
-    # Election timeouts are six to twelve heartbeats, so this heartbeat gives 9s to 18s: a short
-    # pause stays far below the shortest of them, and a long one fails over within its wait.
-    export CHAOS_RAFT_HEARTBEAT_INTERVAL=1500ms
     export CHAOS_NODE_UNAVAILABILITY_TIMEOUT=15s
+    if [[ "${scenario}" != domain-time ]]; then
+        # Election timeouts are six to twelve heartbeats. This leaves room for short pauses
+        # without an election. Domain-time uses the same election timing for every voter fault.
+        export CHAOS_RAFT_HEARTBEAT_INTERVAL=1500ms
+    fi
 fi
 # The continuous load produces one fixture record per interval.
 case "${scenario}" in
@@ -907,7 +960,7 @@ case "${scenario}" in
         # One record every two seconds keeps the bounded fixture flowing through all four cases.
         load_interval_ms=2000
         ;;
-    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | inferencer-errors | capability-roll | parameter-return | parameter-live | prerequisite-refusal)
+    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | inferencer-errors | capability-roll | parameter-return | parameter-live | prerequisite-refusal)
         # One record a second keeps the bounded fixture flowing through the slowest case.
         load_interval_ms=1000
         ;;
@@ -934,6 +987,16 @@ if [[ "${scenario}" == stateful || "${scenario}" == lifetimes ]]; then
     export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
     if [[ "${node_count}" == 3 ]]; then
         export CHAOS_REPLICA_COUNT=1
+    fi
+fi
+if [[ "${scenario}" == repartition ]]; then
+    # The stateful options, with the replica count the run chooses: without a replica the units its
+    # fault kills come back through forced recovery with their state reset. Inherited partitions
+    # follow the Kafka partition each record's key selects, so that load produces keyed records.
+    export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
+    export CHAOS_REPLICA_COUNT="${repartition_state_replicas}"
+    if [[ "${repartition_partitioning}" != declared ]]; then
+        export CHAOS_STATE_LOAD_KEYED=true
     fi
 fi
 if [[ -n "${restore_guest_bytes}" ]]; then
@@ -1172,7 +1235,7 @@ fi
 if [[ "${scenario}" != "baseline" ]]; then
     compose_args+=(--profile rolling)
 fi
-if [[ "${scenario}" == stateful ]]; then
+if [[ "${scenario}" == stateful || "${scenario}" == repartition ]]; then
     compose_args+=(--profile stateful)
 elif [[ "${scenario}" == endpoints ]]; then
     compose_args+=(--profile endpoints)
@@ -1287,6 +1350,17 @@ kcat() {
     compose run --rm --no-deps -T kcat "$@"
 }
 
+# Bash calls this when a command names no program on the PATH. A condition can turn that failure into
+# any status, and a container that lacks a program also answers 127, so the name left here is what
+# tells wait_for that this host could not evaluate its condition.
+command_not_found_handle() {
+    printf '%s: line %s: %s: command not found\n' "${BASH_SOURCE[1]}" "${BASH_LINENO[0]}" "$1" >&2
+    printf '%s\n' "$1" >"${artifact_dir}/diagnostics/missing-program.txt"
+    return 127
+}
+
+# Polls a condition until it holds. A condition that needs a program this host does not have never
+# holds, whatever the product did, so it ends the run as a setup error.
 wait_for() {
     local description="$1"
     local seconds="$2"
@@ -1296,6 +1370,9 @@ wait_for() {
         if "$@"; then
             printf 'ready: %s\n' "${description}"
             return 0
+        fi
+        if [[ -s "${artifact_dir}/diagnostics/missing-program.txt" ]]; then
+            setup_error "waiting for ${description} needs a program this host does not have: $(<"${artifact_dir}/diagnostics/missing-program.txt")"
         fi
         sleep 1
     done
@@ -1761,6 +1838,13 @@ finish() {
             if [[ "${inspect_state}" == true ]]; then
                 reproducer+=' --inspect-state'
             fi
+        elif [[ "${scenario}" == repartition ]]; then
+            reproducer="$(printf 'just chaos run %q --image %q --fault %q --partitioning %q --state-replicas %q --records %q' \
+                "${scenario}" "${reproducer_image}" "${fault}" "${repartition_partitioning}" \
+                "${repartition_state_replicas}" "${record_count}")"
+            if [[ "${outage_option_set}" == true ]]; then
+                reproducer+="$(printf ' --outage-seconds %q' "${outage_seconds}")"
+            fi
         elif [[ "${scenario}" == alteration-handover || "${scenario}" == correlator-comparison \
             || "${scenario}" == window-result || "${scenario}" == window-terminal || "${scenario}" == inferencer-errors ]]; then
             # These runs take no option beyond their records; window-terminal's restart is part of
@@ -1941,7 +2025,7 @@ finish() {
                 fi
             done
             local case_directory
-            for case_directory in stale former-owner restart stateful endpoints lifetimes domain-time mixed graceful-stop \
+            for case_directory in stale former-owner restart stateful repartition endpoints lifetimes domain-time mixed graceful-stop \
                 alteration-handover key-failures correlator-comparison window-result window-terminal inferencer-errors capability-roll parameter-return \
                 parameter-live prerequisite-refusal; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
@@ -2575,7 +2659,7 @@ fi
 if [[ "${scenario}" != baseline ]]; then
     manifest_load load chaos_input "${load_interval_ms}"
 fi
-if [[ "${scenario}" == stateful ]]; then
+if [[ "${scenario}" == stateful || "${scenario}" == repartition ]]; then
     manifest_load state-load chaos_state_input "${CHAOS_STATE_LOAD_INTERVAL_MS}"
 elif [[ "${scenario}" == lifetimes ]]; then
     manifest_load life-load chaos_life_input "${CHAOS_LIFE_LOAD_INTERVAL_MS}"
@@ -2599,7 +2683,7 @@ elif [[ "${scenario}" == former-owner-restart ]]; then
 elif [[ "${scenario}" == cluster-restart ]]; then
     # shellcheck disable=SC2016
     update_manifest '.recovery = {minimum_outage_seconds: $seconds}' --argjson seconds "${outage_seconds}"
-elif [[ "${scenario}" == stateful || "${scenario}" == endpoints || "${scenario}" == binding-endpoints || "${scenario}" == lifetimes || "${scenario}" == domain-time ]]; then
+elif [[ "${scenario}" == stateful || "${scenario}" == repartition || "${scenario}" == endpoints || "${scenario}" == binding-endpoints || "${scenario}" == lifetimes || "${scenario}" == domain-time ]]; then
     # The dollars in this jq filter are jq variables, not shell expansion.
     # shellcheck disable=SC2016
     update_manifest '.fault = $fault | .deployment = {replica_count: ($replicas | tonumber), state_snapshot_interval: $interval}' \
@@ -2711,11 +2795,23 @@ broker_admin /opt/kafka/bin/kafka-topics.sh \
     --bootstrap-server broker:9092 --describe --topic chaos_output \
     >"${artifact_dir}/public/output-topic.txt"
 scenario_topics=()
+# A topic created with more than one partition; every other topic has one.
+declare -A scenario_topic_partitions=()
 if [[ "${scenario}" == stateful ]]; then
     scenario_topics=(chaos_state_input chaos_profile_input chaos_unique_output chaos_window_output
         chaos_enriched_output chaos_counted_output chaos_inferred_output)
     if [[ "${inspect_state}" == true ]]; then
         scenario_topics+=(chaos_inspect_input)
+    fi
+elif [[ "${scenario}" == repartition ]]; then
+    scenario_topics=(chaos_state_input chaos_profile_input chaos_unique_output chaos_window_output
+        chaos_enriched_output chaos_counted_output chaos_inferred_output chaos_partitioned_output)
+    # The per-partition emitter writes each parametrizer partition to the same Kafka partition, for
+    # every count the run reaches. Inherited partitions start from twelve on both sources.
+    scenario_topic_partitions[chaos_partitioned_output]=16
+    if [[ "${repartition_partitioning}" != declared ]]; then
+        scenario_topic_partitions[chaos_state_input]=12
+        scenario_topic_partitions[chaos_profile_input]=12
     fi
 elif [[ "${scenario}" == endpoints ]]; then
     scenario_topics=(chaos_edge_primary_http chaos_edge_peer_http chaos_edge_frames)
@@ -2755,7 +2851,8 @@ fi
 for scenario_topic in ${scenario_topics[@]+"${scenario_topics[@]}"}; do
     broker_admin /opt/kafka/bin/kafka-topics.sh \
         --bootstrap-server broker:9092 \
-        --create --topic "${scenario_topic}" --partitions 1 --replication-factor 1 \
+        --create --topic "${scenario_topic}" --partitions "${scenario_topic_partitions[${scenario_topic}]:-1}" \
+        --replication-factor 1 \
         >"${artifact_dir}/public/create-topic-${scenario_topic}.txt"
 done
 if [[ "${scenario}" == lifetimes ]]; then
@@ -2811,6 +2908,20 @@ for container_id in "${node_containers[@]}"; do
         || { printf 'container %s uses %s instead of %s\n' "${container_id}" "${running_image}" "${image_id}" >&2; exit 1; }
 done
 
+# Prints the stateful fixture GRAPH with each Kafka source read by domain offsets, one reader per
+# Kafka partition, in place of its consumer group. Fails unless each source names its group once.
+repartition_domain_readers() {
+    local graph="$1"
+    local group clause after_first
+    for group in chaos_stateful chaos_profiles; do
+        clause="OFFSET BY CONSUMER GROUP '${group}' START AT EARLIEST"
+        after_first="${graph#*"${clause}"}"
+        [[ "${after_first}" != "${graph}" && "${after_first}" != *"${clause}"* ]] || return 1
+        graph="${graph/"${clause}"/OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION}"
+    done
+    printf '%s' "${graph}"
+}
+
 phase "Plexus graph installation"
 plexus_fixture="$(<"${fixture_file}")"
 if [[ "${backup_graph}" == true ]]; then
@@ -2821,7 +2932,7 @@ if [[ "${backup_graph}" == true ]]; then
 fi
 cli_command 'CREATE UNPACED DOMAIN chaos_baseline;' \
     >"${artifact_dir}/public/create-domain.txt" 2>&1
-if [[ "${scenario}" == stateful ]]; then
+if [[ "${scenario}" == stateful || "${scenario}" == repartition ]]; then
     # The WASM guest is a prebuilt module in WebAssembly text, which the packaged server loads
     # directly; the run uploads exactly that file and records its identity.
     mkdir -p "${artifact_dir}/fixtures/wasm/processors"
@@ -2893,6 +3004,32 @@ if [[ "${scenario}" == stateful ]]; then
         domain_cli_command "$(<"${script_dir}/fixtures/stateful-inspection.plexus")" \
             >"${artifact_dir}/public/configure-stateful-inspection-plexus.txt" 2>&1
     fi
+elif [[ "${scenario}" == repartition ]]; then
+    # The stateful graph over four declared partitions, or over the twelve its Kafka sources hold;
+    # an inherited run reads each source with domain offsets, one reader per Kafka partition, or
+    # with its consumer group.
+    repartition_declaration='PARTITIONS 4'
+    repartition_graph="$(<"${script_dir}/fixtures/stateful.plexus")"
+    if [[ "${repartition_partitioning}" != declared ]]; then
+        repartition_declaration='PARTITIONS INHERITED'
+    fi
+    if [[ "${repartition_partitioning}" == inherited ]]; then
+        repartition_graph="$(repartition_domain_readers "${repartition_graph}")" \
+            || setup_error 'the stateful fixture does not hold exactly one consumer-group clause for each Kafka source'
+    fi
+    domain_cli_command "CREATE PARAMETRIZER chaos_state_branch SCHEMA chaos_branch_key TTL 5m ${repartition_declaration} MAX BRANCHES 16 EVICT LRU;" \
+        >"${artifact_dir}/public/configure-stateful-branch.txt" 2>&1
+    # The dollars in this jq filter are jq variables, not shell expansion.
+    # shellcheck disable=SC2016
+    update_manifest '.fixtures.repartition = {partitioning: $partitioning, declaration: $declaration}' \
+        --arg partitioning "${repartition_partitioning}" --arg declaration "${repartition_declaration}"
+    printf '%s\n' "${repartition_graph}" >"${artifact_dir}/public/repartition-stateful.plexus"
+    domain_cli_command "${repartition_graph}" \
+        >"${artifact_dir}/public/configure-stateful-plexus.txt" 2>&1
+    domain_cli_command "$(<"${script_dir}/fixtures/stateful-inference.plexus")" \
+        >"${artifact_dir}/public/configure-stateful-inference-plexus.txt" 2>&1
+    domain_cli_command "$(<"${script_dir}/fixtures/repartition.plexus")" \
+        >"${artifact_dir}/public/configure-repartition-plexus.txt" 2>&1
 fi
 if [[ "${scenario}" == lifetimes ]]; then
     domain_cli_command "$(<"${script_dir}/fixtures/lifetimes.plexus")" \
@@ -3090,6 +3227,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=stateful-scenario.sh
         source "${script_dir}/stateful-scenario.sh"
         run_stateful
+    elif [[ "${scenario}" == repartition ]]; then
+        # shellcheck source=repartition-scenario.sh
+        source "${script_dir}/repartition-scenario.sh"
+        run_repartition
     elif [[ "${scenario}" == binding-endpoints ]]; then
         # shellcheck source=endpoints-scenario.sh
         source "${script_dir}/endpoints-scenario.sh"

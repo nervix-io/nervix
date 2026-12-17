@@ -852,8 +852,13 @@ func serverLines(frame []byte, fields, keys []field) ([]string, error) {
 				if refusal == nil {
 					return nil, errors.New("a subscription refusal has no reason")
 				}
-				lines := []string{fmt.Sprintf("REPLY %d SUBSCRIBE_REFUSED refusal=%s message=%s", id,
-					session.EnumNamesSubscriptionRefusal[*refusal], text(outcome.Message()))}
+				recovery := refused.Recovery()
+				if recovery == nil {
+					return nil, errors.New("a subscription refusal has no recovery")
+				}
+				lines := []string{fmt.Sprintf("REPLY %d SUBSCRIBE_REFUSED refusal=%s recovery=%s message=%s", id,
+					session.EnumNamesSubscriptionRefusal[*refusal], session.EnumNamesRefusalRecovery[*recovery],
+					text(outcome.Message()))}
 				for index := 0; index < outcome.DiagnosticsLength(); index++ {
 					diagnostic := new(session.Diagnostic)
 					outcome.Diagnostics(diagnostic, index)
@@ -1027,8 +1032,13 @@ func serverLines(frame []byte, fields, keys []field) ([]string, error) {
 				if refusal == nil {
 					return nil, errors.New("a refused producer has no refusal")
 				}
-				return []string{fmt.Sprintf("REPLY %d INGESTOR_REFUSED refusal=%s message=%s", id,
-					session.EnumNamesProducerRefusal[*refusal], text(outcome.Message()))}, nil
+				recovery := refused.Recovery()
+				if recovery == nil {
+					return nil, errors.New("a refused producer has no recovery")
+				}
+				return []string{fmt.Sprintf("REPLY %d INGESTOR_REFUSED refusal=%s recovery=%s message=%s", id,
+					session.EnumNamesProducerRefusal[*refusal], session.EnumNamesRefusalRecovery[*recovery],
+					text(outcome.Message()))}, nil
 			}
 			return nil, fmt.Errorf("undeclared open disposition %d", outcome.DispositionType())
 		case session.ReplyBodyProducerCreditOutcome:
@@ -1125,8 +1135,13 @@ func serverLines(frame []byte, fields, keys []field) ([]string, error) {
 				if refusal == nil {
 					return nil, errors.New("emitter refusal is absent")
 				}
-				return []string{fmt.Sprintf("REPLY %d EMITTER_REFUSED refusal=%s message=%s", id,
-					session.EnumNamesEmitterOpenRefusal[*refusal], text(outcome.Message()))}, nil
+				recovery := refused.Recovery()
+				if recovery == nil {
+					return nil, errors.New("emitter refusal recovery is absent")
+				}
+				return []string{fmt.Sprintf("REPLY %d EMITTER_REFUSED refusal=%s recovery=%s message=%s", id,
+					session.EnumNamesEmitterOpenRefusal[*refusal], session.EnumNamesRefusalRecovery[*recovery],
+					text(outcome.Message()))}, nil
 			}
 		case session.ReplyBodyReadEmitterBatchOutcome:
 			outcome := new(session.ReadEmitterBatchOutcome)
@@ -1277,6 +1292,20 @@ func serverLines(frame []byte, fields, keys []field) ([]string, error) {
 		}
 		return []string{fmt.Sprintf("EVENT PRODUCER_ADMISSION producer=%d admission=%s",
 			changed.Producer(), session.EnumNamesProducerAdmission[*admission])}, nil
+	case session.ServerBodyRefusedOpenAvailable:
+		available := new(session.RefusedOpenAvailable)
+		if err := union(message.Body, available); err != nil {
+			return nil, err
+		}
+		kind := available.Kind()
+		if kind == nil {
+			return nil, errors.New("an available refused open has no kind")
+		}
+		if available.RequestId() == 0 {
+			return nil, errors.New("an available refused open names request zero")
+		}
+		return []string{fmt.Sprintf("EVENT REFUSED_OPEN_AVAILABLE kind=%s request=%d",
+			session.EnumNamesRefusedOpenKind[*kind], available.RequestId())}, nil
 	case session.ServerBodyProducerEnded:
 		ended := new(session.ProducerEnded)
 		if err := union(message.Body, ended); err != nil {

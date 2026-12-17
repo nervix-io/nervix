@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import tomllib
 import unittest
 
 from scripts.tests.test_native_coverage import job_section, step_section
@@ -86,10 +87,7 @@ class JobTests(unittest.TestCase):
                     self.assertIn("comes from the sizing owner, scripts/build_parallelism.py", comment)
                     self.assertIn("count here is a global decision for the human under AGENTS.md", comment)
 
-    def test_no_job_sets_a_count_but_the_eight_the_human_kept_for_loom(self) -> None:
-        # On 2026-12-14 the human kept the Loom build's eight compilers: the owner's measured sizing
-        # gave it 14 to 16 on its 32 GB runner, and its server build ran out of memory.
-        kept = {("check.yaml", "loom"): [("CARGO_BUILD_JOBS", '"8"')]}
+    def test_no_job_sets_a_count(self) -> None:
         for name, jobs in JOBS.items():
             text = workflow(name)
             for job in jobs:
@@ -97,10 +95,16 @@ class JobTests(unittest.TestCase):
                     section = job_section(text, job)
                     counts = re.findall(r"(?m)^\s+(CARGO_BUILD_JOBS|JUST_JOBS|NERVIX_PARALLELISM): *(\S.*)$",
                                         section)
-                    self.assertEqual(counts, kept.get((name, job), []))
+                    self.assertEqual(counts, [])
                     self.assertIsNone(re.search(r"--jobs[ =][0-9]|\s-j ?[0-9]", section))
-        self.assertIn("each Cargo invocation's compilers, which the human kept at the eight below on 2026-12-14",
-                      job_comment(workflow("check.yaml"), "loom"))
+
+    def test_the_loom_build_carries_no_debug_information(self) -> None:
+        # The loom job's instrumented server build fits its 32 GB runner at the owner's 14 to 16
+        # compilers only without debug information: full debug information ran out of memory and
+        # line tables left 2 GiB spare (the human's decision of 2026-12-15, Build Parallelism 09).
+        manifest = tomllib.loads((REPOSITORY / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["profile"]["loom"]["debug"], 0)
+        self.assertNotIn("CARGO_PROFILE_LOOM", job_section(workflow("check.yaml"), "loom"))
 
     def test_each_job_records_the_owners_decisions_and_publishes_them(self) -> None:
         for name, jobs in JOBS.items():

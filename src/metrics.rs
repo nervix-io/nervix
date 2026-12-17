@@ -69,6 +69,8 @@ pub(crate) use message_errors::NodeMessageErrors;
 mod connector;
 mod control_plane;
 mod interconnection;
+mod maintenance;
+mod node_loss;
 mod restore_staging;
 mod session;
 mod storage_keys;
@@ -82,6 +84,10 @@ pub(crate) use connector::{
 };
 pub use interconnection::NodeObservations;
 use interconnection::{InterconnectionCollector, InterconnectionCollectorHandle};
+pub(crate) use maintenance::MaintenanceLoop;
+use maintenance::MaintenanceMetrics;
+use node_loss::NodeLossMetrics;
+pub(crate) use node_loss::{NodeLossProposalOutcome, NodeLossRuling};
 use restore_staging::RestoreStagingMetrics;
 pub(crate) use restore_staging::RestoreStagingObservation;
 pub(crate) use session::ClientTrafficMetrics;
@@ -1863,7 +1869,7 @@ struct MetricSeries {
         nervix_lint,
         expect(
             nervix::branch_inversion,
-            reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
+            reason = "the node's metric store keeps series per branch; move each branch's series into its parts in https://app.clickup.com/t/1k5v1m77bnr"
         )
     )]
     branch_counters: DashMap<BranchMetricKey, Arc<CounterSeries>>,
@@ -1871,7 +1877,7 @@ struct MetricSeries {
         nervix_lint,
         expect(
             nervix::branch_inversion,
-            reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
+            reason = "the node's metric store keeps series per branch; move each branch's series into its parts in https://app.clickup.com/t/1k5v1m77bnr"
         )
     )]
     branch_histograms: DashMap<BranchMetricKey, Arc<HistogramSeries>>,
@@ -1879,7 +1885,7 @@ struct MetricSeries {
         nervix_lint,
         expect(
             nervix::branch_inversion,
-            reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
+            reason = "the node's metric store keeps series per branch; move each branch's series into its parts in https://app.clickup.com/t/1k5v1m77bnr"
         )
     )]
     branch_references: DashMap<LiveBranchMetricKey, BranchReferences>,
@@ -1912,6 +1918,8 @@ struct PrometheusMetrics {
     registry: Registry,
     command_execution: CommandExecutionMetrics,
     restore_staging: RestoreStagingMetrics,
+    maintenance: MaintenanceMetrics,
+    node_loss: NodeLossMetrics,
     client_traffic: ClientTrafficMetrics,
     /// Registered empty and filled in once the node's transport, executor and consensus observer
     /// exist. See [`RuntimeMetrics::install_node_observations`].
@@ -2732,11 +2740,15 @@ impl PrometheusMetrics {
 
         let command_execution = CommandExecutionMetrics::register(&registry);
         let restore_staging = RestoreStagingMetrics::register(&registry);
+        let maintenance = MaintenanceMetrics::register(&registry);
+        let node_loss = NodeLossMetrics::register(&registry);
         let client_traffic = ClientTrafficMetrics::register(&registry);
         Self {
             registry,
             command_execution,
             restore_staging,
+            maintenance,
+            node_loss,
             client_traffic,
             interconnection,
             messages_total,
@@ -4824,6 +4836,37 @@ impl RuntimeMetrics {
         self.series.prometheus.restore_staging.record(observation);
     }
 
+    /// One pass of a control-plane maintenance loop.
+    pub(crate) fn record_maintenance_pass(&self, maintenance: MaintenanceLoop) {
+        self.series.prometheus.maintenance.record_pass(maintenance);
+    }
+
+    /// One change to the recorded node loss verdicts that this node's loss judge proposed, and
+    /// how consensus answered it.
+    pub(crate) fn record_node_loss_proposal(
+        &self,
+        ruling: NodeLossRuling,
+        outcome: NodeLossProposalOutcome,
+    ) {
+        self.series.prometheus.node_loss.record(ruling, outcome);
+    }
+
+    /// Bytes restore staging maintenance reclaimed outside a whole sweep.
+    pub(crate) fn record_restore_staging_reclaimed(&self, bytes: u64) {
+        self.series
+            .prometheus
+            .restore_staging
+            .record_reclaimed(bytes);
+    }
+
+    /// The staged bytes of the restore archives this node retains.
+    pub(crate) fn record_restore_archive_bytes(&self, bytes: u64) {
+        self.series
+            .prometheus
+            .restore_staging
+            .record_archive_bytes(bytes);
+    }
+
     /// The families the traffic of this node's client listeners is recorded into.
     pub(crate) fn client_traffic(&self) -> &ClientTrafficMetrics {
         &self.series.prometheus.client_traffic
@@ -5416,7 +5459,7 @@ impl RuntimeMetrics {
             nervix_lint,
             expect(
                 nervix::branch_inversion,
-                reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
+                reason = "the node's metric store keeps series per branch; move each branch's series into its parts in https://app.clickup.com/t/1k5v1m77bnr"
             )
         )]
         let mut branches = BTreeMap::<BranchKeyFingerprint, DataflowStatistics>::new();

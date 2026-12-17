@@ -12,7 +12,9 @@
 
 use std::mem::ManuallyDrop;
 
-use nervix_client_host::{EndReason, Event, EventKind, Failure, RestorationCause, Schema};
+use nervix_client_host::{
+    EndReason, Event, EventKind, Failure, RestorationCause, RestorationWaitKind, Schema,
+};
 use nervix_primitives::sync::Arc;
 
 use crate::abi;
@@ -120,6 +122,33 @@ unsafe fn write_restoration_cause(
     let value = unsafe { abi::handle(event, "event") }?.restoration_cause()?;
     // SAFETY: `cause` is non-null, and the caller guarantees it is writable.
     unsafe { abi::write(cause, value) };
+    Ok(())
+}
+
+/// # Safety
+///
+/// `event` is a live event; a non-null `wait` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nx_event_restoration_wait(
+    event: *const Event,
+    wait: *mut RestorationWaitKind,
+) -> *mut Failure {
+    // SAFETY: the header's contract is this function's.
+    abi::outcome(unsafe { write_restoration_wait(event, wait) })
+}
+
+/// # Safety
+///
+/// As [`nx_event_restoration_wait`].
+unsafe fn write_restoration_wait(
+    event: *const Event,
+    wait: *mut RestorationWaitKind,
+) -> Result<(), Failure> {
+    abi::require_out(wait, "wait")?;
+    // SAFETY: the caller guarantees a live event.
+    let value = unsafe { abi::handle(event, "event") }?.restoration_wait()?;
+    // SAFETY: `wait` is non-null, and the caller guarantees it is writable.
+    unsafe { abi::write(wait, value) };
     Ok(())
 }
 

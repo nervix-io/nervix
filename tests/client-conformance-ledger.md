@@ -120,15 +120,17 @@ request and retry deadlines, check that an empty subscription event stream waits
 deadline rather than closing, and repeat the same prepared ATTACH, CREATE SUBSCRIPTION and DELETE
 SUBSCRIPTION executions. ATTACH and CREATE are refused on repeat; DELETE confirms the already
 absent subscription. None uses its reference for durable outcome recovery. The binding's owner
-tests also check both restoration event kinds' borrowed messages and nanosecond waits, wrong-kind
-and missing-output failures, and copied options buffers.
+tests also check both restoration event kinds' borrowed messages, typed waits and the nanosecond
+length only a declared retry has, wrong-kind and missing-output failures, and copied options
+buffers.
 
-`A <runtime> client reads the cause, message and retry wait of a restoration refused for now`
+`A <runtime> client reads the cause, message and typed wait of a restoration refused for now`
 opens a subscription through a forwarded gRPC endpoint on one and three nodes, cuts that
-connection, arms every node to refuse the next subscription opening as unavailable while it is
-down, and restores the connection. The C ABI in process, C, C++ and Java each report the
-interruption, then read the `unavailable` cause, the refusal message and a positive retry wait
-from the restoration failure event. `A <runtime> client reads why a subscription whose relay was
+connection, arms every node to refuse the next subscription opening as unavailable, with nothing
+to announce its end, while it is down, and restores the connection. The C ABI in process, C, C++
+and Java each report the interruption, then read the `unavailable` cause, the refusal message, the
+`retry` wait and its positive length from the restoration failure event; a wait for an event has
+no length to read. `A <runtime> client reads why a subscription whose relay was
 dropped while it was disconnected ended` drops the relay instead while the connection is down, and
 the same runtimes read the `relay_removed` end reason from the ended event, which S-7 makes the
 answer to a reopening of a relay that no longer exists. The owner tests cover the matching

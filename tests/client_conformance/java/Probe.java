@@ -1137,8 +1137,14 @@ public final class Probe {
                 case ENDED -> report("ENDED reason=" + lower(answer.handle.endReason()));
                 case RESTORATION_FAILED -> {
                     Nervix.RestorationFailure failure = answer.handle.restorationFailure();
-                    require(failure.waitNanos() > 0, "the restoration retry wait was zero");
-                    report("RESTORATION cause=" + lower(failure.cause()) + " message=" + failure.message() + " wait=positive");
+                    String waited = " wait=" + lower(failure.restorationWait());
+                    if (failure.restorationWait() == Nervix.RestorationWait.RETRY) {
+                        require(failure.retryAfterNanos() != null && failure.retryAfterNanos() > 0, "the restoration retry wait was zero");
+                        waited += " after=positive";
+                    } else {
+                        require(failure.retryAfterNanos() == null, "a wait for an event carries a retry length");
+                    }
+                    report("RESTORATION cause=" + lower(failure.cause()) + " message=" + failure.message() + waited);
                 }
                 default -> throw new IllegalStateException("the reopening was neither refused nor ended");
             }

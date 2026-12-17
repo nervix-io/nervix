@@ -46,12 +46,13 @@ use nervix_primitives::{
     sync::{Mutex as AsyncMutex, OwnedMutexGuard, StdArc, StdWeak},
 };
 use thiserror::Error;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use super::{
     authentication::{prepare_user_record, verify_password_credential},
     command_result::{CommandDiagnostic, CommandDisposition, CommandResult, OutcomeUnknownCause},
-    domain_clock::current_timestamp,
+    domain_clock::{current_timestamp, subtract_timestamp_duration},
+    maintenance::{LeaderPass, LeaderWork, StepFailure},
     model_mutation::command_error,
     session_service::{SessionServiceImpl, conflicting_reference, expired_reference},
     statement_routing::is_persistent_statement,
@@ -179,18 +180,6 @@ impl CommandExecutionOwners {
             _guard: guard,
             _lock: lock,
         }
-    }
-
-    pub(in crate::application) fn try_lock(
-        &self,
-        reference: CommandExecutionReference,
-    ) -> Option<CommandExecutionOwnerGuard> {
-        let lock = self.lock_for(&reference);
-        let guard = lock.mutex.clone().try_lock_owned().ok()?;
-        Some(CommandExecutionOwnerGuard {
-            _guard: guard,
-            _lock: lock,
-        })
     }
 
     fn lock_for(&self, reference: &CommandExecutionReference) -> StdArc<CommandExecutionLock> {
@@ -528,33 +517,29 @@ impl SessionServiceImpl {
         expired_reference(reference)
     }
 
-    pub(in crate::application) async fn reconcile_persistent_commands(
+    /// Resumes on the leader every command execution a previous attempt left applying, and
+    /// reclaims command history that aged out. A resumption first waits for any attempt that still
+    /// owns the reference, so it never competes with one. A restore whose archive this node does
+    /// not hold waits for its client to send the archive again, until no retry can; then it ends
+    /// where it stopped.
+    pub(in crate::application) async fn resume_applying_commands(
         &self,
-        finished_before: Timestamp,
-        retry_fence: Timestamp,
+        pass: &mut LeaderPass<'_>,
+        now: Timestamp,
     ) {
+        let retry_validity = self.command_execution_policy().retry_validity();
+        let retry_fence = subtract_timestamp_duration(now, retry_validity);
         let reconciliation = self
             .inner
             .consensus
-            .command_execution_reconciliation(finished_before, retry_fence)
+            .command_execution_reconciliation(retry_fence, retry_fence)
             .await;
-        let maintenance_due = reconciliation.maintenance_due;
-        #[cfg(feature = "testing")]
-        let deferred = self
-            .inner
-            .runtime
-            .fault_injection()
-            .deferred_command_reconciliations(self.inner.consensus.local_node_id());
         for reference in reconciliation.applying {
             nervix_primitives::task::consume_budget().await;
-            #[cfg(feature = "testing")]
-            if deferred.contains(&reference) {
+            let work = LeaderWork::Command(reference.clone());
+            if !pass.may_start(&work) {
                 continue;
             }
-            let Some(execution_guard) = self.inner.command_executions.try_lock(reference.clone())
-            else {
-                continue;
-            };
             let Some(execution) = self
                 .inner
                 .consensus
@@ -568,65 +553,138 @@ impl SessionServiceImpl {
             }
             if execution.restore_execution().is_some()
                 && !self.inner.restore_archives.retains(&reference)
+                && let Some(retained_until) = self.restore_retained_until(&reference)
+                && now < retained_until
             {
-                // Only the node its client streamed the archive to can apply a restore. Its
-                // client sends the archive again to this leader to resume it; until then it waits,
-                // and once no retry can send it any more, it ends where it stopped.
-                if self.restore_archive_retry_ended(&reference) {
-                    self.finish_restore_without_archive(execution, execution_guard);
-                }
+                // Only the node its client streamed the archive to can apply a restore. The archive
+                // arriving here or the end of its retry validity wakes this pass again.
+                pass.due_at(retained_until);
                 continue;
             }
-            let owner = execution
-                .owner()
-                .verified("the reconciliation index contains only applying executions")
-                .clone();
-            let request_digest = execution
-                .request_digest()
-                .verified("the reconciliation index contains only applying executions");
             let service = self.clone();
-            self.inner.service_tasks.spawn(async move {
-                let _execution_guard = execution_guard;
-                let execution = if decides_licensing(&execution) {
-                    match service.caught_up_execution(&execution.reference).await {
-                        Ok(execution) if execution.is_applying() => execution,
-                        Ok(_) | Err(_) => return,
-                    }
-                } else {
-                    execution
-                };
-                let mut subscriptions = SessionSubscriptions::for_user(owner.clone());
-                let result = service
-                    .execute_persistent_command(&execution, &mut subscriptions)
-                    .await;
-                if command_awaits_recovery(&result) {
-                    return;
-                }
-                if let Err(error) = service
-                    .finish_persistent_command(
-                        execution.reference.clone(),
-                        owner,
-                        request_digest,
-                        &result,
-                    )
-                    .await
-                    && !command_awaits_recovery(&error)
-                {
-                    service.broadcast_error(format!(
-                        "failed to record resumed command execution '{}': {}",
-                        execution.reference, error.message
-                    ));
-                }
+            pass.spawn(self, work, async move {
+                service.resume_command_execution(reference).await
             });
         }
-        if maintenance_due
+        if reconciliation.maintenance_due
+            && pass.may_start(&LeaderWork::History)
             && let Err(error) = self
                 .inner
                 .consensus
-                .reclaim_command_executions(finished_before, retry_fence)
+                .reclaim_command_executions(retry_fence, retry_fence)
                 .await
         {
-            warn!(error = %format_args!("{error:#}"), "failed to reclaim retained command execution history");
+            let failure = StepFailure::of_report(&error);
+            if failure.is_fatal() {
+                error!(
+                    error = %format_args!("{error:#}"),
+                    "failed to reclaim retained command execution history; not retried until a \
+                     later tenure or a restart"
+                );
+            } else {
+                warn!(error = %format_args!("{error:#}"), "failed to reclaim retained command execution history");
+            }
+            if pass.failed(LeaderWork::History, failure) {
+                return;
+            }
+        }
+        if let Some(oldest) = reconciliation.oldest_history
+            && let Ok(ages_out) = oldest.checked_add(retry_validity)
+            && ages_out > now
+        {
+            pass.due_at(ages_out);
+        }
+    }
+
+    /// Resumes the applying execution `reference` names once no other attempt owns it, and reports
+    /// what can clear a failure that leaves it applying.
+    async fn resume_command_execution(
+        &self,
+        reference: CommandExecutionReference,
+    ) -> Option<StepFailure> {
+        #[cfg(feature = "testing")]
+        self.inner
+            .runtime
+            .fault_injection()
+            .wait_for_command_reconciliation_release(
+                self.inner.consensus.local_node_id(),
+                &reference,
+            )
+            .await;
+        let execution_guard = self.inner.command_executions.lock(reference.clone()).await;
+        let execution = self
+            .inner
+            .consensus
+            .current_command_execution(&reference)
+            .await?;
+        if !execution.is_applying() {
+            return None;
+        }
+        if execution.restore_execution().is_some()
+            && !self.inner.restore_archives.retains(&reference)
+        {
+            if !self.restore_archive_retry_ended(&reference) {
+                // The archive left this node or its retry validity moved; the next pass decides.
+                return Some(StepFailure::Inputs);
+            }
+            return self
+                .finish_restore_without_archive(execution, execution_guard)
+                .await;
+        }
+        let owner = execution
+            .owner()
+            .verified("the reconciliation index contains only applying executions")
+            .clone();
+        let request_digest = execution
+            .request_digest()
+            .verified("the reconciliation index contains only applying executions");
+        let execution = if decides_licensing(&execution) {
+            match self.caught_up_execution(&execution.reference).await {
+                Ok(execution) if execution.is_applying() => execution,
+                Ok(_) => return None,
+                Err(_) => return Some(StepFailure::Inputs),
+            }
+        } else {
+            execution
+        };
+        let mut subscriptions = SessionSubscriptions::for_user(owner.clone());
+        let result = self
+            .execute_persistent_command(&execution, &mut subscriptions)
+            .await;
+        if command_awaits_recovery(&result) {
+            let failure = command_failure(&result);
+            if failure.is_fatal() {
+                error!(
+                    reference = %execution.reference,
+                    error = %result.message,
+                    "failed to resume command execution; not retried until a later tenure or a \
+                     restart"
+                );
+            }
+            return Some(failure);
+        }
+        match self
+            .record_command_outcome(execution.reference.clone(), owner, request_digest, &result)
+            .await
+        {
+            Ok(_) => None,
+            Err(unfinished) => {
+                if unfinished.failure.is_fatal() {
+                    error!(
+                        reference = %execution.reference,
+                        error = %unfinished.result.message,
+                        "failed to record resumed command execution; not retried until a later \
+                         tenure or a restart"
+                    );
+                }
+                if !command_awaits_recovery(&unfinished.result) {
+                    self.broadcast_error(format!(
+                        "failed to record resumed command execution '{}': {}",
+                        execution.reference, unfinished.result.message
+                    ));
+                }
+                Some(unfinished.failure)
+            }
         }
     }
 
@@ -840,6 +898,10 @@ impl SessionServiceImpl {
                     member_at_admission: membership.contains_key(&drop.node_id),
                 }
             }
+            PersistentCommandRequestBody::Statement {
+                source: _,
+                statement: Statement::RotateContinuationSecret(_),
+            } => CommandExecutionEffect::RotateContinuationSecret { rotated: None },
             PersistentCommandRequestBody::Statement {
                 source: _,
                 statement: Statement::StartDomain(start),
@@ -1198,6 +1260,9 @@ impl SessionServiceImpl {
                 identity,
                 member_at_admission,
             } => Box::pin(self.drop_admitted_node(identity, member_at_admission)).await,
+            CommandExecutionEffect::RotateContinuationSecret { rotated } => {
+                Box::pin(self.rotate_continuation_secret(&execution.reference, rotated)).await
+            }
             CommandExecutionEffect::Restore(restore) => {
                 Box::pin(self.execute_restore(execution, *restore)).await
             }
@@ -1211,8 +1276,26 @@ impl SessionServiceImpl {
         request_digest: [u8; 32],
         result: &CommandResult,
     ) -> Result<CommandResult, Box<CommandResult>> {
+        self.record_command_outcome(reference, owner, request_digest, result)
+            .await
+            .map_err(|unfinished| unfinished.result)
+    }
+
+    /// Records `result` as the outcome of `reference`. A failure keeps what can clear it, read
+    /// from the typed consensus failure where there is one, since the session's result renders
+    /// every consensus failure but a lost leadership as one refusal.
+    pub(in crate::application) async fn record_command_outcome(
+        &self,
+        reference: CommandExecutionReference,
+        owner: UserName,
+        request_digest: [u8; 32],
+        result: &CommandResult,
+    ) -> Result<CommandResult, UnfinishedCommand> {
         let holder = self.inner.cluster.local_node_identity().await;
-        let durable_result = durable_command_result(result, &holder)?;
+        let durable_result = match durable_command_result(result, &holder) {
+            Ok(durable_result) => durable_result,
+            Err(unfinished) => return Err(UnfinishedCommand::of_result(unfinished)),
+        };
         #[cfg(feature = "testing")]
         self.inner
             .runtime
@@ -1232,19 +1315,23 @@ impl SessionServiceImpl {
         {
             Ok(execution) => execution,
             Err(error) => {
+                let failure = StepFailure::of_report(&error);
                 if let ConsensusError::LeadershipLost { observed } = error.current_context() {
                     // The effects applied, but recording their outcome may not have reached the
                     // log before leadership moved, or the leader could not confirm its lease. The
                     // node that leads next finishes the command.
                     let redirect = self.redirect_to_leader(observed.clone()).await;
-                    return Err(Box::new(outcome_unknown(
-                        OutcomeUnknownCause::LeadershipLost,
-                        format!(
-                            "{} while command execution reference '{reference}' was being \
-                             finalized; retry it with the same reference to learn its outcome",
-                            redirect.leadership_change()
-                        ),
-                    )));
+                    return Err(UnfinishedCommand {
+                        result: Box::new(outcome_unknown(
+                            OutcomeUnknownCause::LeadershipLost,
+                            format!(
+                                "{} while command execution reference '{reference}' was being \
+                                 finalized; retry it with the same reference to learn its outcome",
+                                redirect.leadership_change()
+                            ),
+                        )),
+                        failure,
+                    });
                 }
                 // The cluster refused to record this run's outcome, so the archive the run
                 // assembled is never offered: the outcome recorded under the reference, now or
@@ -1257,7 +1344,10 @@ impl SessionServiceImpl {
                 let result = self
                     .consensus_error_response(error.current_context(), message)
                     .await;
-                return Err(Box::new(result));
+                return Err(UnfinishedCommand {
+                    result: Box::new(result),
+                    failure,
+                });
             }
         };
         // A restore's archive is read only while its restore applies, so it is released once the
@@ -1265,6 +1355,7 @@ impl SessionServiceImpl {
         self.inner.restore_archives.release(&reference);
         self.result_from_finished_execution(&reference, execution)
             .await
+            .map_err(UnfinishedCommand::of_result)
     }
 
     pub(in crate::application) async fn result_from_finished_execution(
@@ -1477,6 +1568,37 @@ fn outcome_unknown(cause: OutcomeUnknownCause, message: String) -> CommandResult
     }
 }
 
+/// A command outcome that was not recorded: the result a session sees, and what can clear the
+/// failure.
+pub(in crate::application) struct UnfinishedCommand {
+    pub(in crate::application) result: Box<CommandResult>,
+    pub(in crate::application) failure: StepFailure,
+}
+
+impl UnfinishedCommand {
+    /// An outcome left unrecorded by the command's own result rather than by a failed write.
+    fn of_result(result: Box<CommandResult>) -> Self {
+        let failure = command_failure(&result);
+        Self { result, failure }
+    }
+}
+
+/// What can clear a resumed command's failure that leaves its execution applying: a refusal of
+/// this node as leader holds its writes until consensus confirms its lease again or another node
+/// leads, and anything else waits for a new input.
+fn command_failure(result: &CommandResult) -> StepFailure {
+    match &result.disposition {
+        CommandDisposition::NotLeader(_)
+        | CommandDisposition::OutcomeUnknown(OutcomeUnknownCause::LeadershipLost) => {
+            StepFailure::Leadership
+        }
+        CommandDisposition::OutcomeUnknown(OutcomeUnknownCause::WriteRefused(refusal)) => {
+            StepFailure::from(*refusal)
+        }
+        _ => StepFailure::Inputs,
+    }
+}
+
 /// Whether another attempt under the same reference must determine the outcome.
 fn command_awaits_recovery(result: &CommandResult) -> bool {
     matches!(
@@ -1662,8 +1784,9 @@ mod tests {
     use nervix_recovery::Discarded as _;
 
     use super::*;
-    use crate::application::test_fixtures::{
-        TestService, build_test_service, test_execution_reference,
+    use crate::application::{
+        maintenance::{ApplyingRefusal, FatalCause},
+        test_fixtures::{TestService, build_test_service, test_execution_reference},
     };
     #[cfg(feature = "testing")]
     use crate::{
@@ -2315,6 +2438,7 @@ mod tests {
         for cause in [
             OutcomeUnknownCause::LeadershipLost,
             OutcomeUnknownCause::StillApplying,
+            OutcomeUnknownCause::WriteRefused(ApplyingRefusal::LogFull),
             OutcomeUnknownCause::NotYetAuthoritative,
         ] {
             let result = outcome_unknown(cause, "the admitted command needs recovery".to_string());
@@ -2322,6 +2446,37 @@ mod tests {
             assert_eq!(
                 durable_command_result(&result, &holder()),
                 Err(Box::new(result))
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_kept_applying_by_a_refused_write_waits_for_what_clears_the_refusal() {
+        let cases = [
+            (OutcomeUnknownCause::StillApplying, StepFailure::Inputs),
+            (
+                OutcomeUnknownCause::WriteRefused(ApplyingRefusal::LogFull),
+                StepFailure::LogRoom,
+            ),
+            (
+                OutcomeUnknownCause::WriteRefused(ApplyingRefusal::Fatal(FatalCause::Storage)),
+                StepFailure::Fatal(FatalCause::Storage),
+            ),
+            (
+                OutcomeUnknownCause::WriteRefused(ApplyingRefusal::Fatal(
+                    FatalCause::BrokenInvariant,
+                )),
+                StepFailure::Fatal(FatalCause::BrokenInvariant),
+            ),
+            (OutcomeUnknownCause::LeadershipLost, StepFailure::Leadership),
+        ];
+        for (cause, expected) in cases {
+            let result =
+                outcome_unknown(cause, "the admitted command is still applying".to_string());
+            assert_eq!(
+                command_failure(&result),
+                expected,
+                "a resumed command left {cause:?}"
             );
         }
     }
@@ -2386,8 +2541,11 @@ mod tests {
             created.succeeded(),
             "the persistent command finishes: {created:?}"
         );
-        // The command finished before this instant, so its history is due for reclamation.
+        // A pass past this instant by the retry validity finds the command's history due.
         let finished_before = current_timestamp();
+        let due = finished_before
+            .checked_add(service.command_execution_policy().retry_validity())
+            .assured("the fixture's retry validity keeps the instant representable");
         probe.storage_fault().fail_next(
             "reclaim-command-executions".to_string(),
             StorageBoundary::BeforeCommit,
@@ -2397,9 +2555,7 @@ mod tests {
         // `#[nervix_primitives::test]` runs the whole future on the calling thread, so the
         // thread-local default the guard installs stays in force across the await.
         let guard = tracing::subscriber::set_default(logs.subscriber());
-        service
-            .reconcile_persistent_commands(finished_before, finished_before)
-            .await;
+        service.run_leader_pass_at(due).await;
         drop(guard);
         let logs = logs.contents();
 

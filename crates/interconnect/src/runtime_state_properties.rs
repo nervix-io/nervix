@@ -23,11 +23,14 @@ use nervix_models::{
 use super::*;
 use crate::{
     CaptureOwnershipHandoffStateRequest, ConfirmOwnershipHandoffStateRequest,
-    DescribeIngestorRequest, DuplexCodec, EmitterPublishingDrainStateEnvelope,
-    EmitterPublishingDrainStatusEnvelope, EntityDrainExchange, EntityDrainProgress,
-    EntityDrainQuestion, EntityDrainRequest, EntityDrainStatusEnvelope, EntityGatePurpose,
-    EntityGateReleaseRequest, EntityGateRequest, OwnershipHandoffFailure, OwnershipHandoffResponse,
+    DescribeIngestorRequest, DomainDrainStatusEnvelope, DrainExchange, DrainProgress,
+    DrainQuestion, DrainStatus, DrainUpdate, DrainWatch, DuplexCodec,
+    EmitterPublishingDrainStateEnvelope, EmitterPublishingDrainStatusEnvelope, EntityDrainRequest,
+    EntityDrainStatusEnvelope, EntityGatePurpose, EntityGateReleaseRequest, EntityGateRequest,
+    OwnershipHandoffFailure, OwnershipHandoffResponse, PausedDomainDrainRequest,
     PrepareOwnershipHandoffStateRequest, RemoteOperationSubject, TransportError,
+    backup::{BackupCutDrainRequest, BackupCutDrainStep, BackupDrainStatus},
+    entity_drop::{DropReportAnswer, DropReportRequest},
     request::RkyvMessage,
 };
 
@@ -1045,11 +1048,36 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 deadline_millis: messages.number(),
                 reason: messages.arbitrary.string(),
             };
-            let watch = EntityDrainQuestion::Watch(EntityDrainRequest {
+            let entity = DrainWatch::Entity(EntityDrainRequest {
                 coordination: coordination.clone(),
                 domain: domain.clone(),
             });
-            let cancel = EntityDrainQuestion::Cancel(coordination.clone());
+            let paused = DrainWatch::PausedDomain(PausedDomainDrainRequest {
+                coordination: coordination.clone(),
+                domain: domain.clone(),
+                revision: messages.number(),
+            });
+            let step = match messages.arbitrary.entropy().byte() % 3 {
+                0 => BackupCutDrainStep::Quiet,
+                1 => BackupCutDrainStep::Confirm,
+                _ => BackupCutDrainStep::StillQuiet,
+            };
+            let cut = DrainWatch::BackupCut(BackupCutDrainRequest {
+                coordination: coordination.clone(),
+                domain: domain.clone(),
+                step,
+            });
+            let drop_report = DrainWatch::DropReport(DropReportRequest {
+                coordination: coordination.clone(),
+                domain: domain.clone(),
+                revision: messages.number(),
+                through_revision: if messages.arbitrary.entropy().flag() {
+                    Some(messages.number())
+                } else {
+                    None
+                },
+            });
+            let cancel = DrainQuestion::Cancel(coordination.clone());
             let publishing = EmitterPublishingDrainStatusEnvelope {
                 emitter: messages.arbitrary.rule_name(),
                 unit: nervix_models::Unit::SINGLE,
@@ -1070,6 +1098,32 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 outstanding_acks: 0,
                 emitter_publishing: Vec::new(),
             };
+            let paused_status = DomainDrainStatusEnvelope {
+                active_ingestors: messages.number(),
+                active_generators: messages.number(),
+                outstanding_acks: messages.number(),
+                buffered_emitter_messages: messages.number(),
+                emitter_publishing: pending.emitter_publishing.clone(),
+            };
+            let cut_status = BackupDrainStatus {
+                admitting_ingestors: messages.number(),
+                active_generators: messages.number(),
+                admitted_acks: messages.number(),
+                admitting_relays: messages.number(),
+                buffered_relay_batches: messages.number(),
+                node_work_items: messages.number(),
+                buffered_emitter_messages: messages.number(),
+                publishing_emitters: messages.number(),
+                parked_required_waits: messages.number(),
+                force_flush_obligations: messages.number(),
+            };
+            let statuses = [
+                DrainStatus::Entity(pending),
+                DrainStatus::Entity(drained),
+                DrainStatus::PausedDomain(paused_status),
+                DrainStatus::BackupCut(cut_status),
+                DrainStatus::DropReport(DropReportAnswer::Unknown),
+            ];
             let failed = messages.failure();
             let release = EntityGateReleaseRequest {
                 coordination,
@@ -1095,20 +1149,35 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
             let executor = Executor::default();
             runtime.block_on(async {
                 round_trip(&executor, EntityGateRequest::CLASS, &gate).await;
-                let codec = DuplexCodec::of::<EntityDrainExchange>(&executor);
-                round_trip_drain_frame(&codec, EntityDrainExchange).await;
-                round_trip_drain_frame(&codec, watch).await;
-                round_trip_drain_frame(&codec, cancel).await;
-                for result in [Ok(pending), Ok(drained), Err(failed)] {
-                    round_trip_drain_frame(
-                        &codec,
-                        EntityDrainProgress {
-                            coordination: gate.coordination.clone(),
-                            result,
-                        },
-                    )
-                    .await;
+                let codec = DuplexCodec::of::<DrainExchange>(&executor);
+                round_trip_drain_frame(&codec, DrainExchange).await;
+                for watch in [entity, paused, cut, drop_report] {
+                    round_trip_drain_frame(&codec, DrainQuestion::Watch(watch)).await;
                 }
+                round_trip_drain_frame(&codec, cancel).await;
+                for status in statuses {
+                    for update in [
+                        DrainUpdate::Pending(status.clone()),
+                        DrainUpdate::Answered(Ok(status)),
+                    ] {
+                        round_trip_drain_frame(
+                            &codec,
+                            DrainProgress {
+                                coordination: gate.coordination.clone(),
+                                update,
+                            },
+                        )
+                        .await;
+                    }
+                }
+                round_trip_drain_frame(
+                    &codec,
+                    DrainProgress {
+                        coordination: gate.coordination.clone(),
+                        update: DrainUpdate::Answered(Err(failed)),
+                    },
+                )
+                .await;
                 round_trip(&executor, EntityGateReleaseRequest::CLASS, &release).await;
                 round_trip(&executor, DescribeIngestorRequest::CLASS, &describe).await;
             });

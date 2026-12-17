@@ -16,6 +16,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
+    num::NonZeroU64,
     time::Duration,
 };
 
@@ -332,6 +333,12 @@ pub enum CommandExecutionEffect {
     DropNode {
         identity: ClusterNodeIdentity,
         member_at_admission: bool,
+    },
+    /// A `ROTATE CONTINUATION SECRET`. The consensus write that replaces the secret records the
+    /// generation it installed in `rotated`, so an execution resumed after a leader change only
+    /// waits for every live node to apply that generation and never rotates again.
+    RotateContinuationSecret {
+        rotated: Option<NonZeroU64>,
     },
     /// A restore, with the steps it has applied so far.
     Restore(Box<RestoreExecution>),
@@ -654,6 +661,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::ReleaseLicense { .. }
                 | CommandExecutionEffect::ActivateLicense { .. }
                 | CommandExecutionEffect::DropNode { .. }
+                | CommandExecutionEffect::RotateContinuationSecret { .. }
                 | CommandExecutionEffect::Restore(_),
             )
             | None => None,
@@ -678,7 +686,8 @@ impl CommandExecution {
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
                 | CommandExecutionEffect::ReleaseLicense { .. }
                 | CommandExecutionEffect::ActivateLicense { .. }
-                | CommandExecutionEffect::DropNode { .. },
+                | CommandExecutionEffect::DropNode { .. }
+                | CommandExecutionEffect::RotateContinuationSecret { .. },
             )
             | None => None,
         }
@@ -716,6 +725,15 @@ impl CommandExecution {
         outcome.as_ref()
     }
 
+    /// The continuation secret generation the `ROTATE CONTINUATION SECRET` this execution applies
+    /// installed, once the rotation committed.
+    pub fn continuation_secret_rotation(&self) -> Option<NonZeroU64> {
+        let CommandExecutionEffect::RotateContinuationSecret { rotated } = self.effect()? else {
+            return None;
+        };
+        *rotated
+    }
+
     /// The revision at which the `START` this execution applies started its domain, once the
     /// start committed.
     pub fn domain_start_revision(&self) -> Option<u64> {
@@ -735,6 +753,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::ReleaseLicense { .. }
                 | CommandExecutionEffect::ActivateLicense { .. }
                 | CommandExecutionEffect::DropNode { .. }
+                | CommandExecutionEffect::RotateContinuationSecret { .. }
                 | CommandExecutionEffect::Restore(_),
             )
             | None => None,
@@ -773,6 +792,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::ReleaseLicense { .. }
                 | CommandExecutionEffect::ActivateLicense { .. }
                 | CommandExecutionEffect::DropNode { .. }
+                | CommandExecutionEffect::RotateContinuationSecret { .. }
                 | CommandExecutionEffect::Restore(_) => None,
             },
             CommandExecutionState::Finished { request, .. } => match &request.evidence {
@@ -801,6 +821,7 @@ impl CommandExecution {
                 | CommandExecutionEffect::ResolveOperation { .. }
                 | CommandExecutionEffect::StartDomain { .. }
                 | CommandExecutionEffect::DropNode { .. }
+                | CommandExecutionEffect::RotateContinuationSecret { .. }
                 | CommandExecutionEffect::RotateLicenseClusterKey { .. }
                 | CommandExecutionEffect::ReleaseLicense { .. }
                 | CommandExecutionEffect::ActivateLicense { .. }
@@ -905,6 +926,7 @@ impl CommandExecution {
             | CommandExecutionEffect::ResolveOperation { .. }
             | CommandExecutionEffect::StartDomain { .. }
             | CommandExecutionEffect::DropNode { .. }
+            | CommandExecutionEffect::RotateContinuationSecret { .. }
             | CommandExecutionEffect::RotateLicenseClusterKey { .. }
             | CommandExecutionEffect::ReleaseLicense { .. }
             | CommandExecutionEffect::ActivateLicense { .. }
@@ -1052,6 +1074,10 @@ pub(crate) struct CommandExecutionRecords {
 pub struct CommandExecutionReconciliation {
     pub applying: Vec<CommandExecutionReference>,
     pub maintenance_due: bool,
+    /// The instant the oldest retained history entry was recorded: a finished execution's
+    /// `finished_at` or an expired one's `issued_at`. It ages out once the retry validity passed
+    /// since then, so the caller wakes at that instant rather than looking again.
+    pub oldest_history: Option<Timestamp>,
 }
 
 /// Retained history levels and the durable fence from one applied state revision.
@@ -1170,6 +1196,19 @@ impl CommandExecutionRecords {
     }
 
     /// Transaction identities that applying transaction requests still need for exact recovery.
+    /// Whether both revisions share the same persistent tree of executions; see
+    /// [`Records::shares_entries`].
+    pub(crate) fn shares_entries(&self, other: &Self) -> bool {
+        self.entries.shares_entries(&other.entries)
+    }
+
+    /// Whether the execution `reference` names is a restore that still applies.
+    pub(crate) fn applies_restore(&self, reference: &CommandExecutionReference) -> bool {
+        self.get(reference).is_some_and(|execution| {
+            execution.is_applying() && execution.restore_execution().is_some()
+        })
+    }
+
     pub(crate) fn applying_transaction_targets(&self) -> BTreeSet<&str> {
         let mut targets = BTreeSet::new();
         for reference in &self.applying {
@@ -1258,9 +1297,16 @@ impl CommandExecutionRecords {
             .iter()
             .next()
             .is_some_and(|key| key.issued_at <= retry_fence);
+        let oldest_finished = self.finished.iter().next().map(|key| key.finished_at);
+        let oldest_expired = self.expired.iter().next().map(|key| key.issued_at);
+        let oldest_history = match (oldest_finished, oldest_expired) {
+            (Some(finished), Some(expired)) => Some(finished.min(expired)),
+            (oldest, None) | (None, oldest) => oldest,
+        };
         CommandExecutionReconciliation {
             applying: self.applying.iter().cloned().collect(),
             maintenance_due: finished_due || expired_due,
+            oldest_history,
         }
     }
 

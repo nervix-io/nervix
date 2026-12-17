@@ -237,7 +237,9 @@ For `ZEROMQ CLIENT`, use a `tcp://host:port` or `ipc://path` address. Set `'bind
 socket that listens for peers and `'bind' = 'false'` on a socket that connects; omission also
 selects connect. The Boolean accepts those two values ignoring letter case. A listening client must
 set `max_connections`, without a default: its socket holds at most that many peer connections and
-closes one more at once, before its handshake. A connecting client refuses the key. Every ZeroMQ
+closes one more at once, before its handshake. It must also set `handshake_timeout_ms`, without a
+default: a peer that has not completed its ZMTP handshake that long after it connected is closed,
+which frees its place. A connecting client refuses both keys. Every ZeroMQ
 client must set `max_message_size`, in bytes and without a default: a peer announcing a larger
 message, or a larger handshake frame, loses its connection before anything is reserved for it. So
 does a peer that sends a command after its handshake, such as a heartbeat or a second `READY`, or a
@@ -890,18 +892,20 @@ Choose checks relevant to the configured graph:
   `START` gate stays closed. The same maintenance also reclaims restored chunks made unreachable
   by resumed checkpoints, module rebinding or entity removal; existing snapshot readers can
   retain their disk data.
-  Size the server's `--restore-staging-max-bytes` or
-  `NERVIX_RESTORE_STAGING_MAX_BYTES` allowance for all concurrent unpublished checkpoints on that
-  node; it defaults to the smaller of `128GiB` and the node database's volume, a larger value
-  refuses the node's start, and it counts keys and values, including incomplete chunks. It is
-  separate from archive-file staging and does not bound snapshot retention or filesystem
-  overhead. Observe `nervix_restore_staging_bytes`, `nervix_restore_staging_limit_bytes` and
-  `nervix_restore_staging_reclaimed_bytes_total` at `/metrics`; the backup chapter distinguishes
-  logical usage from SST allocation. Recover an uncertain applying restore by sending it again
-  under its exact execution reference, as the Rust client's `restore_with_reference` does;
-  `nervix-cli restore` starts every run under a fresh reference, while a `RESTORE` statement the CLI
-  reported as not known yet is sent again under its reference when it runs again at the prompt or
-  with `--execution-reference`. After a terminal failed restore, restore into a fresh target name.
+  Size the server's `--restore-staging-max-bytes` or `NERVIX_RESTORE_STAGING_MAX_BYTES` allowance
+  for all concurrent unpublished checkpoints on that node; it defaults to the smaller of `128GiB`
+  and the node database's volume, a larger value refuses the node's start, and it counts keys and
+  values, including incomplete chunks. It is separate from archive-file staging and does not bound
+  snapshot retention or filesystem overhead. Observe `nervix_restore_staging_bytes`,
+  `nervix_restore_staging_limit_bytes` and `nervix_restore_staging_reclaimed_bytes_total` at
+  `/metrics`, and the staged restore archives a node still retains as
+  `nervix_restore_archive_bytes`; the backup chapter distinguishes logical usage from SST allocation
+  and says when a node releases a restore's archive. Recover an uncertain applying restore by
+  sending it again under its exact execution reference, as the Rust client's
+  `restore_with_reference` does; `nervix-cli restore` starts every run under a fresh reference,
+  while a `RESTORE` statement the CLI reported as not known yet is sent again under its reference
+  when it runs again at the prompt or with `--execution-reference`. After a terminal failed restore,
+  restore into a fresh target name.
   Restore metadata preparation has a separate per-node `restore_metadata` memory grant, defaulting
   to 2 GiB and admitted before decoding or planning. Native lifecycle, Kafka, deduplicator and
   window checkpoints stream through quota-owned files and 64 KiB windows with a fixed 2 MiB bulk

@@ -111,11 +111,11 @@ value ends with its owning reference. Freeing a session leaves its endpoint-held
 
 An `nx_connect_options` draft carries copied credentials, TLS requirement, CA PEM, seeds,
 connection/request/retry/backup waits, the HTTP/2 keepalive interval and timeout, the stream and
-connection receive windows, the call queue, header list, send buffer and reset-stream limits, and
-the connection attempt delay. Connect reads its snapshot; keep the draft unmodified
-during that call and free it afterwards. An HTTPS start requires HTTPS on every seed and
-redirect. [Manual B-1 through B-17](client-implementation-manual.md#using-the-c-abi) specify the
-application's recovery, cancellation, ownership and settlement duties.
+connection receive windows, the call queue, header list, send buffer, reset-stream, data frame
+budget and empty DATA frame limits, and the connection attempt delay. Connect reads its snapshot;
+keep the draft unmodified during that call and free it afterwards. An HTTPS start requires HTTPS on
+every seed and redirect. [Manual B-1 through B-17](client-implementation-manual.md#using-the-c-abi)
+specify the application's recovery, cancellation, ownership and settlement duties.
 
 ## Failure Projection
 
@@ -151,7 +151,11 @@ Subscription and clock events keep their semantic kinds, and so do server notice
 host runtime's `Notice` keeps the notice's level and kind, and a runtime notice about a classified
 error carries the error's class and the producing node's kind and name, all three present or all
 absent, which every binding projects without re-deriving them from the text. A restoration failure
-carries a typed cause, message and retry wait. A removed or redefined subscription generation ends; a retryable
+carries a typed cause, message and wait, the shared runtime's `RestorationWaitKind` (announcement,
+transaction end, request answered or declared retry), with the retry's length only for a declared
+retry: the C ABI's `nx_restoration_wait` and `*_restoration_retry_after`, Python's and Ruby's
+`RestorationWait` with a `retry_after_nanos` that is `None` or `nil` otherwise, and the JVM's
+`RestorationWait` with a null `retryAfterNanos()`. A removed or redefined subscription generation ends; a retryable
 refusal remains interrupted until restoration succeeds or the application deletes it. The
 bounded session event queue's overflow is a failure of the wait, distinct from a subscription's
 consumer-overflow event. Endpoint interruption, reopening and uncertain settlement retain the
@@ -450,7 +454,9 @@ Installation stays in the recipes: no test runs Cargo, a compiler or a package m
 A suite observes only what its graph, its own statements and the declared testing-build actions
 provoke. The declared faults refuse the next subscription opening as unavailable or the next clock
 attachment as in-transaction on every node, so every host suite reads both refused restorations
-live, checks their typed cause, message and positive retry wait, and observes recovery. Unused
+live, checks their typed cause, message and wait, a declared retry with its positive length for the
+subscription and the end of the session's transaction for the clock, which a session that holds
+none sends again at once, and observes recovery. Unused
 refusals are cleared in teardown. A domain-removed clock end stays binding owner-test evidence:
 there is no public domain-removal statement to provoke it. A passing suite qualifies its host on
 the revision it ran; C and C++

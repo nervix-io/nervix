@@ -7,10 +7,11 @@
 //! - **Depends on.** The session request exchange and typed consumer wire contract.
 //! - **Must not know.** Which node executes the emitter or how its output is produced.
 //!
-//! A read the server answers with a batch assigns that attempt to the consumer. A caller that
-//! stops waiting for a read therefore parks it with its consumer, and the next read of the same
-//! attachment takes it over instead of asking for another batch, so a cancelled wait never strands
-//! an assigned attempt until its ACK timeout.
+//! The server assigns an attempt to the consumer before any read asks for it, and the attempt's
+//! ACK timeout runs from then; a read the server answers with a batch hands that attempt to the
+//! client. A caller that stops waiting for a read therefore parks it with its consumer, and the
+//! next read of the same attachment takes it over instead of asking for another batch, so a
+//! cancelled wait never strands an attempt until its ACK timeout ends the consumer.
 
 #![cfg_attr(
     nervix_lint,
@@ -217,7 +218,7 @@ impl Client {
                             };
                             let description = match outcome.disposition {
                                 OpenEmitterDisposition::Opened(opened) => *opened,
-                                OpenEmitterDisposition::Refused(refusal) => {
+                                OpenEmitterDisposition::Refused { refusal, .. } => {
                                     return Err(Report::new(ClientError::ConsumerRefused {
                                         refusal,
                                         message: outcome.message,
