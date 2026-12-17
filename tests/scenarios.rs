@@ -15720,6 +15720,46 @@ async fn when_runtime_installation_is_paused_on_every_node(world: &mut ScenarioW
     }
 }
 
+/// Holds the next wait for a committed change on a node between two of its rounds: after a round
+/// whose barriers waited out their whole budget with a live node still short of the change, before
+/// the next round begins. A scenario changes what the next round finds while the node sits there.
+#[given(expr = "the next wait for a committed change on node {string} pauses between two rounds")]
+fn given_completion_round_pauses(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .pause_next_completion_round_on(crate::common::cluster::node_name(&node_id));
+}
+
+#[then(expr = "within {string} node {string} reaches the pause between two rounds")]
+async fn then_completion_round_pause_is_reached(
+    world: &mut ScenarioWorld,
+    within: String,
+    node_id: String,
+) {
+    let bound = parse_duration_text(&within).expect("the step's bound is a valid duration");
+    let node_id = expand_placeholders(world, &node_id);
+    nervix_primitives::time::timeout(
+        bound,
+        world
+            .fault_injection
+            .wait_for_completion_round_pause(&crate::common::cluster::node_name(&node_id)),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("node '{node_id}' did not reach the pause between two rounds within {within}")
+    });
+}
+
+#[when(expr = "the pause between two rounds on node {string} is released")]
+fn when_completion_round_pause_is_released(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world.background_plexus_unblocked_at = Some(Instant::now());
+    world
+        .fault_injection
+        .release_completion_round_pause(&crate::common::cluster::node_name(&node_id));
+}
+
 #[when("runtime installation on every node is released")]
 async fn when_runtime_installation_is_released_on_every_node(world: &mut ScenarioWorld) {
     for node_id in world.cluster().node_ids() {

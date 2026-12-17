@@ -4,7 +4,8 @@
 //! Layer: control plane.
 //!
 //! - **Owns.** The barriers for a fixed revision over every live node or over named live nodes:
-//!   authoritative visibility, runtime preparation and readiness, and HTTPS listener installation.
+//!   authoritative visibility, runtime preparation and readiness, and HTTPS listener installation;
+//!   which of their failures a wait for a committed change waits out, and the rounds it runs them in.
 //! - **Depends on.** Consensus for the committed revision, cluster availability, and the
 //!   incarnation-bound application progress each node records, reports and answers queries for.
 //! - **Must not know.** Session transports, Plexus syntax, data-plane tasks, or payloads.
@@ -43,6 +44,9 @@ mod held_tests;
 mod model;
 mod observation;
 mod progress;
+mod rounds;
+#[cfg(all(test, feature = "shuttle"))]
+mod rounds_shuttle_tests;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests;
 
@@ -58,6 +62,7 @@ pub(in crate::application) use progress::{
     ApplicationProgressState, register_application_progress_report_handler,
     spawn_application_progress_reporting, spawn_authoritative_progress_recording,
 };
+pub(in crate::application) use rounds::{CompletionRounds, FirstRound, Round, Rounds};
 
 /// Registers the handler that answers this incarnation's progress record to a revision query, once
 /// that record differs from the one the asker holds.
@@ -797,6 +802,17 @@ pub(in crate::application) enum CompletionError {
     },
 }
 
+impl CompletionError {
+    /// Whether the failure only says that some live node had not applied an authoritative revision
+    /// by the barrier's deadline, which the change that committed the revision waits out with
+    /// another round instead of failing. Every other failure, the deadline that cannot be
+    /// represented included, ends the change that waits: a round that never waited would begin the
+    /// next one at once, again and again.
+    pub(in crate::application) fn waits_for_visibility(&self) -> bool {
+        matches!(self, Self::Visibility { .. })
+    }
+}
+
 impl SessionServiceImpl {
     /// When a completion barrier started now stops waiting: a node that cannot answer leaves the
     /// live set within the node-unavailability timeout, and a live node answers within the
@@ -999,6 +1015,17 @@ impl SessionServiceImpl {
         .await
         .map_err(|incomplete| incomplete.readiness_error(revision))
     }
+
+    /// Holds a wait for a committed change between two of its rounds, after a round whose barriers
+    /// waited out their whole budget, while a test armed that pause on this node.
+    pub(in crate::application) async fn pause_between_completion_rounds_if_armed(&self) {
+        #[cfg(feature = "testing")]
+        self.inner
+            .runtime
+            .fault_injection()
+            .pause_completion_round_if_armed(self.inner.consensus.local_node_id())
+            .await;
+    }
 }
 
 #[cfg(feature = "testing")]
@@ -1078,8 +1105,38 @@ mod tests {
     use super::{
         super::test_fixtures::{TestService, build_test_service},
         ApplicationRevisionIncomplete, ApplicationRevisionParticipants, ApplicationRevisionPhase,
-        CompletionParticipants, accepted_completion_participants, wait_for_application_revision,
+        CompletionError, CompletionParticipants, accepted_completion_participants,
+        wait_for_application_revision,
     };
+
+    /// Only an authoritative revision some live node had not applied by the barrier's deadline is
+    /// waited out with another round. A deadline that cannot be represented returns before any
+    /// wait, so it ends the change, as an HTTPS listener's failed or pending installation does.
+    #[test]
+    fn only_a_revision_some_node_had_not_applied_by_the_deadline_is_waited_out() {
+        let node = ClusterNodeName::parse("node-2").assured("the test node name is valid");
+        let visibility = CompletionError::Visibility {
+            revision: 7,
+            pending_nodes: vec![node.clone()],
+        };
+        let overflow = CompletionError::DeadlineOverflow {
+            node_unavailability_timeout: Duration::MAX,
+            propagation_bound: Duration::from_secs(1),
+        };
+        let failed = CompletionError::HttpsListenerInstallation {
+            node: node.clone(),
+            revision: 7,
+            reason: "the certificate did not load".to_string(),
+        };
+        let pending = CompletionError::HttpsListenerPending {
+            revision: 7,
+            pending_nodes: vec![node],
+        };
+        assert!(visibility.waits_for_visibility());
+        assert!(!overflow.waits_for_visibility());
+        assert!(!failed.waits_for_visibility());
+        assert!(!pending.waits_for_visibility());
+    }
 
     #[test]
     fn completion_peers_require_the_current_leader_and_include_the_local_incarnation() {
