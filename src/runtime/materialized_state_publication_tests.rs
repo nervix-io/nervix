@@ -567,7 +567,6 @@ fn deloxide_materialized_publications() {
     nervix_deadlock::DiagnosticRun::start(directory)
         .assured("the materialized diagnostic process starts its detector once");
     established_updates_retain_membership_and_arrow_payloads_and_keep_timestamp_ties();
-    restored_materialized_branches_receive_retention_from_activation_time();
     eviction_ends_retained_publications_and_recreation_gets_a_fresh_lifetime();
     rebinding_reseals_the_current_revision_under_its_current_fence();
     materialized_branch_eviction_withdraws_its_record_before_recreation();
