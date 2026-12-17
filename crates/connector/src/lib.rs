@@ -139,7 +139,7 @@ pub use ingestor::{
     IngestorPollBody, IngestorPollMessage, IngestorReadBudget, IngestorReadCancellation,
     IngestorReadHold, IngestorReadOutcome, IngestorResult, IngestorResume, IngestorResumeOutcome,
     IngestorSettlement, IngestorSettlementOperation, IngestorSettlementOutcome,
-    IngestorSuspendCause, PacedIngestorConnector,
+    IngestorSuspendCause, PacedIngestorConnector, RefusedPollAnswer,
 };
 pub use nervix_execution::{HeldBytes, HeldLine};
 pub use nervix_tls::OutwardTlsPolicy;

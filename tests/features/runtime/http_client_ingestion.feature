@@ -764,3 +764,107 @@ Feature: HTTP client ingestion
       | cluster_size |
       | 1            |
       | 3            |
+
+  # The statement's ON RESPONSE arms say what each answer to a poll means. A refused answer is an
+  # error of the ingestor's own, which its arms read with the answer's status and body, and the
+  # next poll runs on schedule.
+  @http_polling_responses
+  Scenario Outline: A poll the ON RESPONSE arms refuse reaches the ingestor's own error arms with its status and body on <cluster_size> nodes
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers with
+      """
+      respond <status>; body {"error":"no such feed"}
+      respond 200; body {"user_id":42}
+      """
+    And HTTP receiver "api" answers unscripted requests with "respond 204"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (user_id I64);
+      CREATE SCHEMA refused_poll (
+        class STRING, operation STRING, external_code STRING OPTIONAL, body BYTES OPTIONAL
+      );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY refused_polls SCHEMA refused_poll UNPARAMETRIZED;
+      CREATE HTTP CLIENT source CONFIG {
+        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+      };
+      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET'
+        ON RESPONSE 2xx OK
+        ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+        ON RESPONSE ANY REFUSED
+        EVERY 1s
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
+        ON REJECTED ERROR SEND TO refused_polls
+          SET class = error.class, operation = error.operation,
+              external_code = error.external_code, body = leak_sensitive(error.payload)
+        TO events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION refused_poll_subscription TO refused_polls;
+      START;
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "class":"<class>" | "operation":"poll" | "external_code":"<status>" | "body":"eyJlcnJvciI6Im5vIHN1Y2ggZmVlZCJ9"
+      """
+    And HTTP receiver "api" eventually receives at least 2 requests
+
+    Examples:
+      | cluster_size | status | class             |
+      | 1            | 404    | refused           |
+      | 3            | 404    | refused           |
+      | 1            | 413    | destination_limit |
+      | 3            | 413    | destination_limit |
+
+  @http_polling_responses
+  Scenario Outline: A poll the ON RESPONSE arms call MISCONFIGURED is shown as misconfigured until the endpoint accepts it on <cluster_size> nodes
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers with
+      """
+      respond 401
+      respond 401
+      respond 200; body {"user_id":42}
+      """
+    And HTTP receiver "api" answers unscripted requests with "respond 204"
+    And node-1 starts with connector-reconnect-max-delay = 1s
+    And node-2 starts with connector-reconnect-max-delay = 1s
+    And node-3 starts with connector-reconnect-max-delay = 1s
+    And a <cluster_size> node nervix cluster is started
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (user_id I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE HTTP CLIENT source CONFIG {
+        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+      };
+      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET'
+        ON RESPONSE 2xx OK ON RESPONSE 401 MISCONFIGURED ON RESPONSE ANY RETRY EVERY 1s
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION event_subscription TO events;
+      START;
+      """
+    Then within "20s" DESCRIBE INGESTOR "polled" on the leader node contains
+      """
+      HTTP ingestor returned status 401 Unauthorized
+      """
+    And within "30s" the relay subscription receives a payload
+      """
+      {"user_id":42}
+      """
+    And within "20s" DESCRIBE INGESTOR "polled" on the leader node contains
+      """
+      misconfigured: -
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

@@ -93,6 +93,48 @@ impl HttpStatusPattern {
     }
 }
 
+/// Why text does not name a status pattern.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "pure conversion of the text of one status pattern an arm writes"
+    )
+)]
+#[error("'{text}' is not an HTTP status such as 409 or a hundred such as 4xx")]
+pub struct HttpStatusPatternError {
+    pub text: String,
+}
+
+impl std::str::FromStr for HttpStatusPattern {
+    type Err = Report<HttpStatusPatternError>;
+
+    /// `409`: three digits; `4xx`: one digit and `xx` in either case. The pattern is not yet held
+    /// to the statuses a service answers with, which [`HttpResponseRules::validate`] does.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let refused = || {
+            Report::new(HttpStatusPatternError {
+                text: text.to_string(),
+            })
+        };
+        let all_digits =
+            |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+        if let [digit, suffix @ ..] = text.as_bytes()
+            && suffix.eq_ignore_ascii_case(b"xx")
+            && digit.is_ascii_digit()
+        {
+            let value = digit.checked_sub(b'0').ok_or_else(refused)?;
+            return Ok(Self::Hundred(value));
+        }
+        if text.len() == 3 && all_digits(text) {
+            let status = text.parse::<u16>().map_err(|_| refused())?;
+            return Ok(Self::Status(status));
+        }
+        Err(refused())
+    }
+}
+
 impl fmt::Display for HttpStatusPattern {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

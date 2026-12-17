@@ -137,6 +137,8 @@ mod render_stack_tests;
 mod resource_binding_draft;
 mod resource_binding_editor;
 mod resource_pin_draft;
+mod response_arms_draft;
+mod response_arms_editor;
 mod schema_draft;
 mod schema_editor;
 mod signaling_draft;

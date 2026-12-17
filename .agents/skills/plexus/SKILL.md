@@ -944,7 +944,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   and the producer's `queue.buffering.max.kbytes`. Lower them on a node that runs many such
   entities; each entity's manual lists its buffers and the key that bounds each one.
 - For an HTTP emitter, write `CREATE HTTP REQUEST EMITTER <name> FROM <relay> TO <client> METHOD
-  '<method>' PATH '<path>' [HEADERS { … }] ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED MODE ACK RETRY POLICY BACKOFF <duration> MAX <duration>`
+  '<method>' PATH '<path>' [HEADERS { … }] MODE ACK RETRY POLICY BACKOFF <duration> MAX <duration>`
   followed by exactly one of `ENCODE USING <codec>` or `WITHOUT BODY`. `METHOD` and `PATH` are
   string literals and `HEADERS` has the polling ingestor's form, so the statement fixes the head of
   every request and a record supplies only the body: send different paths through separate emitters

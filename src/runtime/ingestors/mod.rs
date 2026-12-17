@@ -791,6 +791,9 @@ mod tests {
                 method: "GET".to_owned(),
                 headers: Vec::new(),
                 max_body_size: None,
+                responses: nervix_models::HttpResponseRules::every_status(
+                    nervix_models::HttpResponseOutcome::Retry,
+                ),
                 every: "1s"
                     .parse()
                     .assured("the fixture cadence is a positive duration"),
@@ -896,6 +899,9 @@ mod tests {
                     method: "GET".to_owned(),
                     headers: Vec::new(),
                     max_body_size: None,
+                    responses: nervix_models::HttpResponseRules::every_status(
+                        nervix_models::HttpResponseOutcome::Retry,
+                    ),
                     every: cadence,
                     mode: nervix_models::HttpRequestIngestMode::NoAck,
                     quiesce: IngestQuiesceMode::Suspend,

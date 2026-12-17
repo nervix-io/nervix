@@ -193,3 +193,25 @@ fn a_pattern_an_earlier_pattern_already_names_is_refused_as_unreachable() {
     );
     assert_eq!(narrowed.validate().ok(), Some(()));
 }
+
+#[test]
+fn a_pattern_reads_back_from_the_text_it_writes() {
+    for pattern in [
+        HttpStatusPattern::Status(100),
+        HttpStatusPattern::Status(409),
+        HttpStatusPattern::Hundred(4),
+        HttpStatusPattern::Hundred(5),
+    ] {
+        assert_eq!(
+            pattern.to_string().parse::<HttpStatusPattern>().ok(),
+            Some(pattern)
+        );
+    }
+    assert_eq!(
+        "5XX".parse::<HttpStatusPattern>().ok(),
+        Some(HttpStatusPattern::Hundred(5))
+    );
+    for text in ["", "40", "4090", "4x", "xx", "40x", " 409", "4.0", "+409"] {
+        assert!(text.parse::<HttpStatusPattern>().is_err(), "{text:?}");
+    }
+}

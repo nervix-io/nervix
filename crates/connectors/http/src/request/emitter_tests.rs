@@ -276,7 +276,7 @@ fn a_retryable_status_carries_only_the_delay_its_retry_after_asks_for() {
 
     let unstated = final_response(401, &[]);
     let error = HttpRequestEmitter::retryable_status_error(
-        HttpAttemptError::Authentication { status: 401 },
+        HttpAttemptError::RetryableStatus { status: 401 },
         &unstated,
     );
     assert!(error.downcast_ref::<BackoffHint>().is_none());
@@ -352,6 +352,42 @@ fn a_failed_attempt_describes_its_status_or_every_cause_beneath_it() {
     );
 }
 
+/// Arms a statement could write for a service that reads its statuses as HTTP describes them:
+/// success delivers, a refused login is a wrong setup, a busy or failing server is retried, a
+/// request too large is refused as such, and every other status refuses the record.
+fn status_rules() -> HttpResponseRules {
+    use nervix_models::{
+        HttpResponseArm,
+        HttpStatusPattern::{Hundred, Status},
+    };
+    let arm = |statuses: Vec<nervix_models::HttpStatusPattern>, outcome| HttpResponseArm {
+        statuses,
+        outcome,
+    };
+    HttpResponseRules {
+        arms: vec![
+            arm(vec![Hundred(2)], HttpResponseOutcome::Ok),
+            arm(vec![Status(403)], HttpResponseOutcome::Misconfigured),
+            arm(
+                vec![
+                    Status(401),
+                    Status(407),
+                    Status(408),
+                    Status(425),
+                    Status(429),
+                    Hundred(5),
+                ],
+                HttpResponseOutcome::Retry,
+            ),
+            arm(
+                vec![Status(413)],
+                HttpResponseOutcome::RefusedAsDestinationLimit,
+            ),
+        ],
+        any: HttpResponseOutcome::Refused,
+    }
+}
+
 /// The handle of a node that provides `dns` as its resolver, with the default outward TLS policy.
 fn host_resolving_through(dns: DnsResolver) -> EmitterHost {
     nervix_connector_fake::FakeEmitterHost::default()
@@ -400,6 +436,7 @@ async fn emitter_with(
         HttpRequestEmitterConfig {
             config: declared,
             head,
+            responses: status_rules(),
             header_limits: HttpHeaderLimits::default(),
         },
         host_resolving_through(dns),
@@ -415,6 +452,7 @@ async fn an_emitter_on_a_node_without_its_resolver_fails_to_open_and_names_the_r
         HttpRequestEmitterConfig {
             config: Vec::new(),
             head: post_to("https://api.example.com", "/events"),
+            responses: status_rules(),
             header_limits: HttpHeaderLimits::default(),
         },
         nervix_connector_fake::FakeEmitterHost::default().host(),
@@ -1011,6 +1049,7 @@ async fn emitter_resolving_through(
                 value: timeout_ms,
             }],
             head,
+            responses: status_rules(),
             header_limits: HttpHeaderLimits::default(),
         },
         host_resolving_through(dns),

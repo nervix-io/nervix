@@ -249,6 +249,14 @@ scenarios = [
 ]
 
 [[capability]]
+capability = "ON RESPONSE"
+entity = "HTTP REQUEST INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/http_client_ingestion.feature", scenario = "A poll the ON RESPONSE arms refuse reaches the ingestor's own error arms with its status and body on <cluster_size> nodes" },
+  { feature = "tests/features/runtime/http_client_ingestion.feature", scenario = "A poll the ON RESPONSE arms call MISCONFIGURED is shown as misconfigured until the endpoint accepts it on <cluster_size> nodes" },
+]
+
+[[capability]]
 capability = "metadata.status"
 entity = "HTTP REQUEST INGESTOR"
 scenarios = [
@@ -2791,4 +2799,13 @@ entity = "SQS QUEUE EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/sqs_emission.feature", scenario = "An SQS emitter whose queue is deleted gives up its row with the queue service's error code" },
   { feature = "tests/features/runtime/sqs_emission.feature", scenario = "The queue service's refusal of one message rejects its row identically under SEND SINGLE and SEND BATCH" },
+]
+
+[[capability]]
+capability = "ON RESPONSE"
+entity = "HTTP REQUEST EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/http_emitter_responses.feature", scenario = "A status the ON RESPONSE arms call OK delivers its record" },
+  { feature = "tests/features/runtime/http_emitter_responses.feature", scenario = "A status the ON RESPONSE arms refuse rejects only its record" },
+  { feature = "tests/features/runtime/http_emitter_responses.feature", scenario = "A status the ON RESPONSE arms call <outcome> keeps its record until the endpoint accepts it" },
 ]

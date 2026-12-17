@@ -30,6 +30,7 @@ use super::{
     ingestor_route_draft::{AssignmentDraft, FlushDraft, InheritDraft, InvocationDraft},
     processor_draft::StateDependencyDraft,
     processor_input_draft::InputDraft,
+    response_arms_draft::ResponseArmsDraftError,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -477,4 +478,6 @@ pub(super) enum EmitterDraftError {
     DuplicateInput,
     #[error("Choose each materialized dependency only once")]
     DuplicateState,
+    #[error("{0}")]
+    ResponseArms(ResponseArmsDraftError),
 }

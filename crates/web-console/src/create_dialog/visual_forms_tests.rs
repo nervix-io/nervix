@@ -866,6 +866,10 @@ fn ingestor_editor_shows_source_specific_fields_and_route_construction_sections(
                 "create-ingestor-every",
             ),
             (
+                IngestorEntityKind::Http(HttpIngestorEntity::Request),
+                "create-ingestor-response-arms",
+            ),
+            (
                 IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic),
                 "create-ingestor-offset",
             ),

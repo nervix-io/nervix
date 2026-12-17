@@ -1099,7 +1099,7 @@ pub(crate) use ingestors::{
     mqtt::{MqttSessionRetirementPayment, MqttSessionRetirementPaymentError},
 };
 pub(crate) use message_error_decode::{DecodeRefuser, DecodeRejection, TransportPosition};
-use message_error_decode::{DecodeRejections, RefusedPayload};
+use message_error_decode::{DecodeRejections, RefusedPayload, RefusedPoll};
 pub use nervix_models::{
     StateInspectionMaxRows, StateInspectionMaxSections, StateInspectionReadTimeout,
     StateInspectionSettings, StateInspectionSettingsError,

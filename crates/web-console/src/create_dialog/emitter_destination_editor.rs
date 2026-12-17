@@ -12,8 +12,8 @@
 
 use leptos::prelude::*;
 use nervix_models::{
-    EmitterBodyForm, EmitterEntityKind, OptionDeclaration, OptionForm, OptionPresence, OptionValue,
-    OtelAggregationTemporality,
+    EmitterBodyForm, EmitterEntityKind, HTTP_RESPONSE_ARM_CLAUSE, OptionDeclaration, OptionForm,
+    OptionPresence, OptionValue, OtelAggregationTemporality,
 };
 
 use super::{
@@ -25,6 +25,7 @@ use super::{
     },
     event_target_checked, event_target_value,
     ingestor_source_draft::RequestHeaderDraft,
+    response_arms_editor::{ResponseArmsEditor, ResponseArmsOwner},
 };
 
 #[component]
@@ -94,6 +95,7 @@ fn EmitterOption(
             "METHOD" => view! { <EmitterText label=keyword class_name="create-emitter-method" signals=signals read=|draft| draft.destination.method.clone() write=|draft, value| draft.destination.method = value /> }.into_any(),
             "PATH" => view! { <EmitterText label=keyword class_name="create-emitter-path" signals=signals read=|draft| draft.destination.path.clone() write=|draft, value| draft.destination.path = value /> }.into_any(),
             "HEADERS" => view! { <EmitterRequestHeadersEditor signals=signals /> }.into_any(),
+            HTTP_RESPONSE_ARM_CLAUSE => view! { <ResponseArmsEditor signals=signals owner=ResponseArmsOwner::Emitter /> }.into_any(),
             "SUBJECT" => view! { <EmitterText label=keyword class_name="create-emitter-subject" signals=signals read=|draft| draft.destination.subject.clone() write=|draft, value| draft.destination.subject = value /> }.into_any(),
             "ROUTING KEY" => view! { <EmitterText label=keyword class_name="create-emitter-routing-key" signals=signals multiline=true read=|draft| draft.destination.routing_key.clone() write=|draft, value| draft.destination.routing_key = value /> }.into_any(),
             "FIFO GROUP" => view! { <EmitterOptionalText label=keyword class_name="create-emitter-fifo-group" signals=signals read=|draft| draft.destination.fifo_group.clone() write=|draft, value| draft.destination.fifo_group = value /> }.into_any(),

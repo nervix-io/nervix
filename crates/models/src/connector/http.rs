@@ -418,6 +418,14 @@ const HTTP_REQUEST_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            holds: "the body of an answer the ON RESPONSE arms refuse, read whole for its error's \
+                    payload, with either codec",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting(HTTP_MAX_BODY_SIZE_CLAUSE),
+                overflow: BufferOverflow::OmitPayload,
+            },
+        },
+        DeclaredBuffer {
             holds: "response bodies retained during a BUFFER pause, per node and ingestor, a body \
                     read value by value read whole while it fits",
             bound: BufferBound::Bounded {

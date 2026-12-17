@@ -196,12 +196,12 @@ Feature: HTTP REQUEST emitter response classification
 
     Examples:
       | cluster_size | status | error_field     | failure                                | retry_gap | retry_backoff | attempt_outcome |
-      | 1            | 401    | transient error | authentication or authorization status | 200ms     | 250ms         | transient       |
-      | 3            | 401    | transient error | authentication or authorization status | 200ms     | 250ms         | transient       |
-      | 1            | 403    | misconfigured   | authentication or authorization status | 200ms     | 250ms         | misconfigured   |
-      | 3            | 403    | misconfigured   | authentication or authorization status | 200ms     | 250ms         | misconfigured   |
-      | 1            | 407    | transient error | authentication or authorization status | 200ms     | 250ms         | transient       |
-      | 3            | 407    | transient error | authentication or authorization status | 200ms     | 250ms         | transient       |
+      | 1            | 401    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 3            | 401    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 1            | 403    | misconfigured   | misconfigured status                   | 200ms     | 250ms         | misconfigured   |
+      | 3            | 403    | misconfigured   | misconfigured status                   | 200ms     | 250ms         | misconfigured   |
+      | 1            | 407    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | 3            | 407    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
       | 1            | 408    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
       | 3            | 408    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
       | 1            | 425    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
@@ -457,3 +457,259 @@ Feature: HTTP REQUEST emitter response classification
       | 3            | malformed final name       | respond 200; header Bad Name: value                         | invalid HTTP header parsed                                 |
       | 1            | outside the status range   | respond 600                                                 | HTTP response status 600 is outside the range HTTP defines |
       | 3            | outside the status range   | respond 600                                                 | HTTP response status 600 is outside the range HTTP defines |
+
+  # The statement's ON RESPONSE arms, not a table in Nervix, say what each status means: these
+  # arms deliver on 409, call 404 a wrong setup, retry 422 and refuse 503, each against what HTTP
+  # would suggest.
+  @http_emitter_responses
+  Scenario Outline: A status the ON RESPONSE arms call OK delivers its record
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers with
+      """
+      respond 409
+      """
+    And HTTP receiver "api" answers unscripted requests with "respond 204"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA outbound_event (event_id STRING);
+      CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
+      CREATE SCHEMA rejected_request (
+        event_id STRING, code STRING, operation STRING, message STRING,
+        external_code STRING OPTIONAL
+      );
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
+      CREATE VHOST edge http-emitter-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
+        FROM outgoing_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE HTTP CLIENT api CONFIG {
+        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
+      };
+      CREATE HTTP REQUEST EMITTER published FROM outgoing
+        TO api
+          METHOD 'POST'
+          PATH '/events'
+          ON RESPONSE 2xx, 409 OK
+          ON RESPONSE 404 MISCONFIGURED
+          ON RESPONSE 422 RETRY
+          ON RESPONSE ANY REFUSED
+          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
+          ENCODE USING outbound_events_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO rejected_requests
+          SET event_id = input.event_id,
+              code = error.class,
+              operation = error.operation,
+              message = error.message,
+              external_code = error.external_code;
+      CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
+      START;
+      """
+    And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
+      """
+      [{"event_id":"1"},{"event_id":"2"}]
+      """
+    Then HTTP receiver "api" eventually receives at least 2 requests
+    And within "30s" DESCRIBE EMITTER "published" on the leader node contains
+      """
+      misconfigured: -
+      """
+    And the last command output owner is saved as placeholder "http_emitter_owner"
+    And node "{{http_emitter_owner}}" observability metric "nervix_emitter_publish_attempts_total" with labels eventually equals 2
+      """
+      emitter="published"
+      connector="HTTP"
+      entity="REQUEST"
+      operation="publish"
+      outcome="succeeded"
+      """
+    And HTTP receiver "api" request 1 is
+      """
+      POST /events
+
+      {"event_id": "1"}
+      """
+    And HTTP receiver "api" request 2 is
+      """
+      POST /events
+
+      {"event_id": "2"}
+      """
+    And HTTP receiver "api" has captured exactly 2 requests
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @http_emitter_responses
+  Scenario Outline: A status the ON RESPONSE arms refuse rejects only its record
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers with
+      """
+      respond 503; header Retry-After: 30
+      respond 204
+      """
+    And HTTP receiver "api" answers unscripted requests with "respond 204"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA outbound_event (event_id STRING);
+      CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
+      CREATE SCHEMA rejected_request (
+        event_id STRING, code STRING, operation STRING, message STRING,
+        external_code STRING OPTIONAL
+      );
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
+      CREATE VHOST edge http-emitter-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
+        FROM outgoing_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE HTTP CLIENT api CONFIG {
+        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
+      };
+      CREATE HTTP REQUEST EMITTER published FROM outgoing
+        TO api
+          METHOD 'POST'
+          PATH '/events'
+          ON RESPONSE 2xx, 409 OK
+          ON RESPONSE 404 MISCONFIGURED
+          ON RESPONSE 422 RETRY
+          ON RESPONSE ANY REFUSED
+          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
+          ENCODE USING outbound_events_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO rejected_requests
+          SET event_id = input.event_id,
+              code = error.class,
+              operation = error.operation,
+              message = error.message,
+              external_code = error.external_code;
+      CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
+      START;
+      """
+    And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
+      """
+      [{"event_id":"1"},{"event_id":"2"}]
+      """
+    Then within "20s" the relay subscription receives payloads containing all fragments
+      """
+      "event_id":"1" | "code":"refused" | "operation":"publish" | "message":"HTTP endpoint answered with status 503" | "external_code":"503"
+      """
+    And HTTP receiver "api" eventually receives at least 2 requests
+    And HTTP receiver "api" request 2 is
+      """
+      POST /events
+
+      {"event_id": "2"}
+      """
+    And HTTP receiver "api" has captured exactly 2 requests
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @http_emitter_responses
+  Scenario Outline: A status the ON RESPONSE arms call <outcome> keeps its record until the endpoint accepts it
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers with
+      """
+      respond <status>
+      hold response until released
+      """
+    And HTTP receiver "api" answers unscripted requests with "respond 204"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA outbound_event (event_id STRING);
+      CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
+      CREATE SCHEMA rejected_request (
+        event_id STRING, code STRING, operation STRING, message STRING,
+        external_code STRING OPTIONAL
+      );
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
+      CREATE VHOST edge http-emitter-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
+        FROM outgoing_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE HTTP CLIENT api CONFIG {
+        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
+      };
+      CREATE HTTP REQUEST EMITTER published FROM outgoing
+        TO api
+          METHOD 'POST'
+          PATH '/events'
+          ON RESPONSE 2xx, 409 OK
+          ON RESPONSE 404 MISCONFIGURED
+          ON RESPONSE 422 RETRY
+          ON RESPONSE ANY REFUSED
+          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
+          ENCODE USING outbound_events_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO rejected_requests
+          SET event_id = input.event_id,
+              code = error.class,
+              operation = error.operation,
+              message = error.message,
+              external_code = error.external_code;
+      CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
+      START;
+      """
+    And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
+      """
+      [{"event_id":"1"},{"event_id":"2"}]
+      """
+    Then HTTP receiver "api" eventually receives at least 2 requests
+    And within "30s" DESCRIBE EMITTER "published" on the leader node contains
+      """
+      <error_field>: HTTP endpoint answered with <failure> <status>
+      """
+    When HTTP receiver "api" releases its held responses with "respond 204"
+    Then HTTP receiver "api" eventually receives at least 3 requests
+    And HTTP receiver "api" request 2 repeats request 1
+    And HTTP receiver "api" request 3 is
+      """
+      POST /events
+
+      {"event_id": "2"}
+      """
+    And HTTP receiver "api" has captured exactly 3 requests
+
+    Examples:
+      | cluster_size | status | outcome       | error_field     | failure              |
+      | 1            | 404    | MISCONFIGURED | misconfigured   | misconfigured status |
+      | 3            | 404    | MISCONFIGURED | misconfigured   | misconfigured status |
+      | 1            | 422    | RETRY         | transient error | retryable status     |
+      | 3            | 422    | RETRY         | transient error | retryable status     |
