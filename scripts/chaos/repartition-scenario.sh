@@ -960,39 +960,7 @@ run_repartition() {
     wait_for 'stateful outputs stable' 60 stateful_outputs_stable "${case_dir}/change/outputs-before.json" \
         || repartition_fail product 'stateful outputs kept changing after the source drained'
 
-    phase "repartition: ${repartition_previous} to ${repartition_current} partitions"
-    repartition_change "${case_dir}"
-    wait_for "partition epoch ${repartition_epoch} with ${repartition_current} partitions begun" \
-        "${repartition_change_bound}" repartition_opened "${case_dir}/change/opened" \
-        || repartition_fail product "the parametrizer did not begin its epoch of ${repartition_current} partitions"
-    claimant_units="$(repartition_claimant_units)"
-    if [[ "${repartition_partitioning}" == declared ]]; then
-        # The new partitions start where the scheduler places them and claim the profile rows at
-        # once. Once they have, the claimants of both keys move onto the claimant node together,
-        # while the load still holds.
-        wait_for 'profile rows claimed by the new partitions' "${repartition_claim_bound}" \
-            repartition_rows_claimed "${case_dir}/change/rows-claimed" \
-            || repartition_fail product 'the materialized relay did not claim its rows for the new partitions'
-        wait_for "claimed profile rows at version ${stateful_profile_volatile}" 30 \
-            stateful_profiles_at "${stateful_profile_volatile}" "${node_hosts[0]}" "${case_dir}/change/profiles-claimed" \
-            || repartition_fail product 'a profile row the new partitions claimed lost its version'
-        local partition claimant_selection=()
-        for partition in $(jq -r '.[]' <<<"${claimant_units}"); do
-            mapfile -t -O "${#claimant_selection[@]}" claimant_selection \
-                < <(repartition_partition_units "${partition}")
-        done
-        selection="$(printf '%s, ' "${claimant_selection[@]}")"
-        domain_cli_command "RELOCATE ${selection%, } ONTO NODE ${claimant_node} IGNORE PREFERENCES;" \
-            >"${case_dir}/change/relocate-claimants.txt" 2>&1 \
-            || repartition_fail product "the claimant partitions did not move onto ${claimant_node} during the transition"
-    fi
-    wait_for "claimant partitions on ${claimant_node}" "${stateful_placement_bound}" \
-        repartition_placed "${holder_node}" "${claimant_node}" "${claimant_units}" "${leader}" \
-        "${repartition_current}" "${repartition_previous}" "${case_dir}/change/placement" \
-        || repartition_fail product "the claimant partitions did not settle on ${claimant_node}"
-    wait_for 'moving keys held in their previous partitions' "${repartition_claim_bound}" \
-        repartition_keys_in_place "${case_dir}/change/keys-in-place" \
-        || repartition_fail product 'the moving keys did not stay in their previous partitions while the load held'
+    repartition_open_transition "${case_dir}" "${holder_node}" "${claimant_node}" "${leader}"
     # A claimed row persists on its claimant before its holder forgets it; the replicas take it at
     # the next snapshot publications.
     local interval_ms hold_ms
@@ -1046,6 +1014,52 @@ run_repartition() {
     repartition_progress "${case_dir}" "${leader}" "${holder_node}" "${claimant_node}" "${target_node:-none}" \
         "${fault_seconds}"
     recovery_final_boundary
+}
+
+# Begins the change while the load holds and the cluster is whole, and waits until every key it moves
+# still lies in its previous partition: the epoch of the current count begins, a declared change's
+# new partitions claim the profile rows and its claimant partitions move onto CLAIMANT, the
+# claimant partitions settle there, and every lazily claimed entity still holds each moving key in
+# its previous unit.
+repartition_open_transition() {
+    local case_dir="$1"
+    local holder_node="$2"
+    local claimant_node="$3"
+    local leader="$4"
+    local claimant_units selection
+    phase "repartition: ${repartition_previous} to ${repartition_current} partitions"
+    repartition_change "${case_dir}"
+    wait_for "partition epoch ${repartition_epoch} with ${repartition_current} partitions begun" \
+        "${repartition_change_bound}" repartition_opened "${case_dir}/change/opened" \
+        || repartition_fail product "the parametrizer did not begin its epoch of ${repartition_current} partitions"
+    claimant_units="$(repartition_claimant_units)"
+    if [[ "${repartition_partitioning}" == declared ]]; then
+        # The new partitions start where the scheduler places them and claim the profile rows at
+        # once. Once they have, the claimants of both keys move onto the claimant node together,
+        # while the load still holds.
+        wait_for 'profile rows claimed by the new partitions' "${repartition_claim_bound}" \
+            repartition_rows_claimed "${case_dir}/change/rows-claimed" \
+            || repartition_fail product 'the materialized relay did not claim its rows for the new partitions'
+        wait_for "claimed profile rows at version ${stateful_profile_volatile}" 30 \
+            stateful_profiles_at "${stateful_profile_volatile}" "${node_hosts[0]}" "${case_dir}/change/profiles-claimed" \
+            || repartition_fail product 'a profile row the new partitions claimed lost its version'
+        local partition claimant_selection=()
+        for partition in $(jq -r '.[]' <<<"${claimant_units}"); do
+            mapfile -t -O "${#claimant_selection[@]}" claimant_selection \
+                < <(repartition_partition_units "${partition}")
+        done
+        selection="$(printf '%s, ' "${claimant_selection[@]}")"
+        domain_cli_command "RELOCATE ${selection%, } ONTO NODE ${claimant_node} IGNORE PREFERENCES;" \
+            >"${case_dir}/change/relocate-claimants.txt" 2>&1 \
+            || repartition_fail product "the claimant partitions did not move onto ${claimant_node} during the transition"
+    fi
+    wait_for "claimant partitions on ${claimant_node}" "${stateful_placement_bound}" \
+        repartition_placed "${holder_node}" "${claimant_node}" "${claimant_units}" "${leader}" \
+        "${repartition_current}" "${repartition_previous}" "${case_dir}/change/placement" \
+        || repartition_fail product "the claimant partitions did not settle on ${claimant_node}"
+    wait_for 'moving keys held in their previous partitions' "${repartition_claim_bound}" \
+        repartition_keys_in_place "${case_dir}/change/keys-in-place" \
+        || repartition_fail product 'the moving keys did not stay in their previous partitions while the load held'
 }
 
 # Writes results/repartition-progress.json: the deployment, the roles, the boundaries, the timings
