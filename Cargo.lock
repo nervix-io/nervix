@@ -4475,7 +4475,7 @@ checksum = "17e2ac29387b1aa07a1e448f7bb4f35b500787971e965b02842b900afa5c8f6f"
 [[package]]
 name = "h2"
 version = "0.4.21"
-source = "git+https://github.com/nervix-io/h2.git?rev=1799e262b00fdaa5c74ba1a5e49d3812f5c70f5e#1799e262b00fdaa5c74ba1a5e49d3812f5c70f5e"
+source = "git+https://github.com/nervix-io/h2.git?rev=36781ab409b9e7f097b24db8d468c1111a78dcea#36781ab409b9e7f097b24db8d468c1111a78dcea"
 dependencies = [
  "atomic-waker",
  "bytes",
