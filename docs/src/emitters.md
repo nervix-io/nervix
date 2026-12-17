@@ -133,27 +133,20 @@ A node-wide materialized-state dependency and a relay the error arms send to mus
 exact-branch compatible with every source. Consequently, an emitter whose inputs use different
 parametrizers cannot configure one branch-bound dependency or error relay across those inputs.
 
-Nervix applies each source's declared branch TTL and `MAX BRANCHES ... EVICT LRU` to the work
-this emitter still holds for that source, each source partition within its share of the branch
-limit.
-Equal keys from different source relays remain separate. An unparametrized source has no branches
-to expire. An upstream relay and another emitter keep their own branch lifetimes. See
+An emitter is not a part of any branch. A row that reaches an emitter has left its branch: the
+branch's path ends at the exit from the parametrization subgraph, before the emitter. So the
+emitter keeps no branch lifetime of its own. It keeps no list of its sources' branches, applies no
+branch TTL or `MAX BRANCHES`, and follows no decision of the parametrizer partition. See
 [TTL](relay.md#ttl).
 
-A branch's TTL never retires work this emitter still holds. When the TTL of a source branch
-passes while the emitter holds unresolved host-buffered rows for it, or is processing a batch of it,
-such as one waiting for materialized state, the branch stays and its TTL counts again from that
-maintenance scan. A destination that is slow or unavailable therefore costs those rows latency,
-however long it holds them back, and never a negative acknowledgement. A branch whose held rows
-have all been delivered expires at its next TTL.
-
-LRU eviction discards the evicted source branch's unresolved host-buffered rows, prepared output
-and pending materialized-state wait, and leaves the discarded members unacknowledged. Rows already
-transferred to a staging connector keep its commit and acknowledgement lifecycle. State becoming
-ready later cannot revive the discarded input, and a later input with the same key starts fresh
-work. Surviving branches keep their prepared bytes, member mappings and accepted execution
-snapshots. These retention rules apply with and without `BATCH`, and retain no history of completed
-work.
+A branch's removal, by its TTL or by the limit, never discards work this emitter holds. Its
+unresolved host-buffered rows, its prepared output and a batch it is processing, such as one
+waiting for materialized state, stay with the emitter and are delivered on the emitter's own flush.
+None of them is left unacknowledged because its branch was removed. A destination that is slow or
+unavailable therefore costs those rows latency, however long it holds them back, and never a
+negative acknowledgement. Rows already transferred to a staging connector keep its commit and
+acknowledgement lifecycle. These rules apply with and without `BATCH`, and the emitter retains no
+history of completed work.
 
 All emitters declare `FLUSH EACH <duration> MAX BATCH SIZE <bytes>` or `FLUSH IMMEDIATE`, and
 `DESCRIBE EMITTER` reports the declared policy on its `flush:` line. `FLUSH`

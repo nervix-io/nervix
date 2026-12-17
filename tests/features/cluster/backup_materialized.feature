@@ -368,7 +368,7 @@ Feature: Materialized backup and archived lifecycle resumption
       | 3            | 1             |
 
   @restore_installation @deloxide_stress
-  Scenario Outline: Restarted materialized branches measure idle lifetime from activation time
+  Scenario Outline: Restarted materialized branches keep the reopened partition's lifetime despite past event times
     Given branch expiration scan interval is configured as "1ms"
     And runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And the production sticky scheduler is configured
@@ -390,7 +390,7 @@ Feature: Materialized backup and archived lifecycle resumption
       | 3            | 1             |
 
   @restore_installation @deloxide_stress_restore @slots_3
-  Scenario Outline: Restored materialized branches measure idle lifetime from activation time
+  Scenario Outline: Restored materialized branches keep the restored partition's lifetime despite past event times
     Given branch expiration scan interval is configured as "1ms"
     And runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And the production sticky scheduler is configured

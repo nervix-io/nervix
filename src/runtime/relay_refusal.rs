@@ -58,8 +58,6 @@ pub(in crate::runtime) enum RelayRefusal {
     OwnerDispatcherUnavailable,
     #[error("remote dispatcher unavailable for attached delivery")]
     RemoteDispatcherUnavailable,
-    #[error("could not read the relay's domain time")]
-    DomainTime,
     #[error("could not store the acknowledgements of a delivery to another node")]
     RemoteAcknowledgements,
     #[error("could not encode a delivery to another node")]

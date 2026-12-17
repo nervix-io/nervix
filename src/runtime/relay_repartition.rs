@@ -34,7 +34,6 @@ use nervix_primitives::sync::Arc;
 use super::{
     ExecutionBuildError, ExecutionRevision, ExecutionStep, RelayPartitioning,
     RelaySubscriptionDefinition, RelayUnitRef, Runtime, RuntimeError,
-    domain_rebuild::branch_relays_from_plans,
     entity_swap_restore::{EntitySwapJournal, RelayRepartitionSwap},
 };
 
@@ -133,7 +132,6 @@ impl Runtime {
                 }
             }
         }
-        let branch_relays = branch_relays_from_plans(&revision.processors, &revision.entrypoints);
         let mut replaced = BTreeSet::new();
         for (relay, previous) in repartitioned {
             nervix_primitives::task::consume_budget().await;
@@ -197,21 +195,7 @@ impl Runtime {
             ))
             .await;
             let partitioning = RelayPartitioning::of(Some(&relay.parametrization));
-            let branch_relay = branch_relays.contains(&relay.name);
-            let presences = self
-                .relay_branch_presences(domain, &relay.name, partitioning, |unit| {
-                    // An unplaced graph owns every unit wherever it runs.
-                    let local = match local_node_id {
-                        Some(local) => node.unit_executes_on(unit, local),
-                        None => true,
-                    };
-                    branch_relay && local
-                })
-                .change_context_lazy(|| ExecutionBuildError::RelayBranchPresence {
-                    relay: relay.name.clone(),
-                })
-                .change_context_lazy(build)?;
-            let services = Arc::new(previous.repartitioned(presences));
+            let services = Arc::new(previous.repartitioned(partitioning));
             {
                 let Some(mut execution) = self.inner.executions.get_mut(domain) else {
                     return Err(execution_unavailable());
@@ -238,7 +222,7 @@ impl Runtime {
                         &relay.name,
                         unit,
                         services.clone(),
-                        relay.retention,
+                        relay.parametrization.parametrizer().cloned(),
                     )
                     .change_context_lazy(build)?;
                 let Some(mut execution) = self.inner.executions.get_mut(domain) else {

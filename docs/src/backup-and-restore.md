@@ -435,10 +435,11 @@ partitions its current ingestor assignment contains and clamped to their live lo
 watermarks. Materialized state binds to the exact restored schema fingerprint and archived start
 generation before a branch or generator starts. Its rows, typed keys, watermarks, revision and
 branch generation are preserved. A new assignment establishes its own ownership fence.
-Materialized row watermarks are preserved event times, including explicit `TIMESTAMP AT` values,
-but branch activity is not archived with those rows: a resumed or restarted relay starts its
-restored branches' retention at its activation-time domain-clock snapshot, so a preserved past or
-future event timestamp cannot expire a restored branch early or extend its idle lifetime.
+Materialized row watermarks are preserved event times, including explicit `TIMESTAMP AT` values.
+They do not decide how long a row lives: a row lives exactly as long as the parametrizer partition
+holds its branch, and the partition restores each branch's incarnation and last activity from its
+own archived registry. A preserved past or future event timestamp therefore cannot expire a
+restored branch early or extend its idle lifetime.
 
 A deduplicator branch restores every archived key under the restored schema fingerprint, with the
 time the key was first seen in the source cluster. Each key is normalized as the restored

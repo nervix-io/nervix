@@ -6,9 +6,11 @@ which tells the parts when a branch starts or ends.
 
 A record stays in the same parametrization and partition between its entry point and the
 reingestor or emitter that ends the branch. A reingestor can enter a different parametrization by
-computing its destination key, or send the record onward unparametrized. The registry compares the
-destination parametrizer with every input relay's parametrizer. The scheduler can place the units that
-serve a partition on different cluster nodes.
+computing its destination key, or send the record onward unparametrized. An emitter is not a part
+of any branch: the rows it receives have left their branch, so it keeps no branch state and follows
+no decision of the parametrizer partition, and a branch's removal never discards rows it holds.
+The registry compares the destination parametrizer with every input relay's parametrizer. The
+scheduler can place the units that serve a partition on different cluster nodes.
 
 The
 [repository rule](https://github.com/nervix-io/nervix/blob/main/AGENTS.md#a-branch-owns-its-runtime)
