@@ -3240,7 +3240,18 @@ The leader judges when a probe result or a committed placement input changes, at
 transition, and when Raft reports new leadership or membership. It proposes each change under
 the tenure that judged it. A new leader judges after it has [caught
 up](./consensus-storage-and-replication.md#a-leaders-catch-up) with what its predecessors committed,
-so the recorded runs and the verdicts it judges by are the cluster's. The verdict records the run,
+so the recorded runs and the verdicts it judges by are the cluster's.
+
+Consensus can refuse a proposal for a cause that refuses every proposal alike: the leader could not
+confirm its lease, or its retained log has no room. The leader then proposes nothing more until
+consensus reports the progress that can clear that cause, a majority acknowledging it again or a
+purge that makes room, or until leadership or membership changes. A probe result, a placement input
+or a silence transition that arrives meanwhile changes only what it would propose, so it wakes
+nothing, and the next judgement reads the probes and the committed state as they stand by then. A
+leader cut off from the majority therefore proposes a verdict once and logs its refusal once,
+however many rounds its probes run, and records the verdict as soon as a majority confirms its lease
+again. Any other refusal clears with what the leader already waits on: a new term or membership, or
+another run's committed record. The verdict records the run,
 the leader's clock when it recorded it and the leader's term. It is refused once another leader
 leads, when the node is no member, or when its committed record names another run. The first verdict
 about a run stands until it ends: the leader withdraws it when the run answers again, and a newer run
