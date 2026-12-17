@@ -1095,7 +1095,13 @@ Unexpected owner loss remains a termination and uses the failover path. The fail
 volatile buffers disappear immediately, attached work is negatively acknowledged, and the scheduler
 promotes a live replica or chooses a fresh owner. Failover does not wait for the planned handoff gate.
 If a former owner disappears while a planned hold is active, that hold aborts without publishing its
-candidate; ordinary failover then relocates from the last committed schedule.
+candidate; ordinary failover then relocates from the last committed schedule. A placement or model
+change planned after a run was recorded lost moves none of that run's units: its schedule keeps them
+where the committed schedule places them, and failover moves them once the change ends. A planned
+handoff from that run could not complete, since the run can neither drain nor hand its state over,
+and its hold would first wait, until the gate deadline, for work in motion to the run, which no
+answer ends. The leader starts no failover of a domain while a transaction or an alteration of that
+domain is under way, so the change delays the failover of its domain by its own commit.
 
 Every survivor applies the failover revision on its own, and a partitioned parametrizer promotes
 each unit's replica separately, so a relay unit and an attached consumer it routes to can continue
