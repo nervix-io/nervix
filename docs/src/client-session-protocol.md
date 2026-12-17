@@ -2280,7 +2280,7 @@ A subscription is refused, and waits, as follows:
 | `Unavailable` | The relay's target could not be read from the committed schedule, or its rows could not be described or framed | `Announced` | The next committed schedule change |
 | `Unavailable` | The serving node has not installed the relay yet | `Announced` | The serving node's own application progress advancing |
 | `Unavailable` | Every live node that did not confirm the interest left the membership, or the relay was redefined while the subscription opened | `Announced` | Nothing more: it is announced at once |
-| `Unavailable` | The live nodes did not all report the current runtime revision ready within the readiness bound | `Retry` | A declared retry; nothing announces it yet ([Event Waits 32](https://app.clickup.com/t/1k5v1m772af) converts it) |
+| `Unavailable` | A live node had yet to report the current runtime revision ready at the deadline, or reported a failure applying it | `Announced` | Every live node reporting that revision or a newer one ready through the [all-live-node barrier](command-completion.md#all-live-node-barriers) |
 | `Unavailable` | A node that stays did not confirm the interest, or the serving node met another failure | `Retry` | A declared retry: nothing can say when such a failure passes |
 | `InTransaction` | The session holds a transaction | `Retry` | The client's own transaction ending |
 | `NameInUse` | The session holds a subscription of that name | `Retry` | The name becoming free, which the client decides itself |
@@ -2297,6 +2297,11 @@ The client waits for exactly what its refusal names: the announcement, its own t
 one of its requests being answered, or a declared retry, and a detach, a deletion or the end of the
 session ends any of these waits. The announcement means ask again and nothing more. A client that no
 longer wants the open ignores it, and an announcement whose session ended is never sent.
+
+For example, a node can take several seconds to finish a graph change. If it is still applying the
+change when a subscription reopen reaches its deadline, Nervix refuses the attempt and keeps
+watching the progress of that revision. Once every live node is ready at that revision or a later
+one, the serving node sends the availability notice. The client can reopen as soon as it arrives.
 
 ## Resource Uploads
 

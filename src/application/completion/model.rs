@@ -52,6 +52,27 @@ pub(super) fn ready(identity: ClusterNodeIdentity, revision: u64) -> Application
     progress
 }
 
+/// Runs the production readiness observer with the model node as its own leader.
+#[cfg(feature = "shuttle")]
+pub(in crate::application) async fn wait_for_model_runtime_revision_ready(
+    progress: super::ApplicationProgressState,
+    revision: u64,
+) {
+    use super::{BarrierNode, CompletionExchanges};
+
+    let local = progress.identity();
+    let leadership = ModelLeadership::new(Some(tenure(&local, 1)));
+    let availability = ModelAvailability::new(BTreeSet::new());
+    let exchanges = CompletionExchanges::new();
+    let barrier = BarrierNode {
+        leadership: &leadership,
+        availability: &availability,
+        exchanges: &exchanges,
+        progress: &progress,
+    };
+    barrier.wait_until_runtime_revision_ready(revision).await;
+}
+
 /// The leadership a model node observes: a value the check publishes.
 #[derive(Clone)]
 pub(super) struct ModelLeadership {
