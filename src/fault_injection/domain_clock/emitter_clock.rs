@@ -38,12 +38,14 @@ impl FaultInjection {
     /// Withdraws the clock `emitter` reads on the node that runs it, as a clock whose authority
     /// is unassigned is, until [`Self::install_emitter_clock_again`].
     pub fn withdraw_emitter_clock(&self, emitter: &str) {
-        let mut registered = self
+        let Some(mut registered) = self
             .inner
             .domain_clock_hooks
             .emitter_clocks
             .get_mut(&emitter.to_ascii_lowercase())
-            .unwrap_or_else(|| panic!("emitter '{emitter}' registered no domain clock"));
+        else {
+            panic!("emitter '{emitter}' registered no domain clock");
+        };
         assert!(
             registered.withdrawn.is_none(),
             "the clock of emitter '{emitter}' is already withdrawn"
@@ -54,13 +56,21 @@ impl FaultInjection {
 
     /// Installs the clock withdrawn from `emitter` again.
     pub fn install_emitter_clock_again(&self, emitter: &str) {
-        let withdrawn = self
-            .inner
-            .domain_clock_hooks
-            .emitter_clocks
-            .get_mut(&emitter.to_ascii_lowercase())
-            .and_then(|mut registered| registered.withdrawn.take())
-            .unwrap_or_else(|| panic!("the clock of emitter '{emitter}' is not withdrawn"));
+        // The map's guard ends with this block, before the clock is installed again.
+        let withdrawn = {
+            let Some(mut registered) = self
+                .inner
+                .domain_clock_hooks
+                .emitter_clocks
+                .get_mut(&emitter.to_ascii_lowercase())
+            else {
+                panic!("emitter '{emitter}' registered no domain clock");
+            };
+            registered.withdrawn.take()
+        };
+        let Some(withdrawn) = withdrawn else {
+            panic!("the clock of emitter '{emitter}' is not withdrawn");
+        };
         withdrawn.install_again();
     }
 }

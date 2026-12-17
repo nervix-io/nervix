@@ -51,14 +51,19 @@ impl FaultInjection {
         domain: &str,
     ) -> ClusterNodeName {
         let domain = domain.to_ascii_lowercase();
-        let pause = self
-            .inner
-            .domain_clock_hooks
-            .authority_installations
-            .holds
-            .get(&domain)
-            .map(|pause| pause.value().clone())
-            .unwrap_or_else(|| panic!("no installation hold is armed for domain '{domain}'"));
+        // The map's guard ends with this block, before the wait.
+        let pause = {
+            let Some(pause) = self
+                .inner
+                .domain_clock_hooks
+                .authority_installations
+                .holds
+                .get(&domain)
+            else {
+                panic!("no installation hold is armed for domain '{domain}'");
+            };
+            pause.value().clone()
+        };
         pause.wait_until_reached().await;
         self.inner
             .domain_clock_hooks
