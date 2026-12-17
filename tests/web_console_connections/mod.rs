@@ -1,11 +1,11 @@
 //! Steps that observe the WebSocket connections a web console page makes, and that make the page
-//! lose its session connection.
+//! lose its session connection or an archive download's.
 //!
 //! Layer: test harness.
 //! - **Owns.** Starting a console page with its connection recorder and bounded session frame
-//!   gate, reading the page's record, releasing the gate, closing the session connection the
-//!   page holds, saving its first serving leader, and checking the record against the scenario's
-//!   consoles and reported leaders.
+//!   gate, reading the page's record, releasing the gate, closing the session or the download
+//!   connection the page holds, saving its first serving leader, and checking the record against the
+//!   scenario's consoles and reported leaders.
 //! - **Depends on.** The scenario's browser page and cluster, and the console connection record
 //!   and its checks.
 //! - **Must not know.** How the console drives its session, or how a node serves it.
@@ -15,8 +15,8 @@ use std::time::Duration;
 use cucumber::{then, when};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
-    LeaderRedirect, SessionEndReason, SessionEnding, SessionLimits,
-    websocket::{CONSOLE_SESSION_PATH, ServerWebSocketCodec},
+    Leadership, LeadershipObserved, SessionLimits,
+    websocket::{CONSOLE_BACKUP_DOWNLOAD_PATH, CONSOLE_SESSION_PATH, ServerWebSocketCodec},
 };
 use nervix_models::DomainName;
 use nervix_primitives::time::{Instant, sleep};
@@ -40,6 +40,7 @@ pub(super) enum InitialSession {
     Deliver,
     Hold,
     Leaderless,
+    CountTimers,
     ObserveRequests,
     UnreadableReplies,
 }
@@ -62,6 +63,7 @@ pub(super) async fn record_console_connections(
     let initial_hold = match initial_session {
         InitialSession::Deliver
         | InitialSession::Leaderless
+        | InitialSession::CountTimers
         | InitialSession::ObserveRequests
         | InitialSession::UnreadableReplies => "false",
         InitialSession::Hold => "true",
@@ -78,17 +80,21 @@ pub(super) async fn record_console_connections(
         InitialSession::Deliver | InitialSession::Hold => script,
         InitialSession::Leaderless => {
             let limits = SessionLimits::DEFAULT;
-            let ending = SessionEnding {
-                reason: SessionEndReason::LeaderRedirect(LeaderRedirect { leader: None }),
+            let observed = LeadershipObserved {
+                leadership: Leadership::Unknown,
             }
             .encode(&limits)
-            .assured("a redirect without a leader fits the default session limits");
-            let bytes = Vec::from(ServerWebSocketCodec::new(limits).encode(ending));
+            .assured("an observation without a leader fits the default session limits");
+            let bytes = Vec::from(ServerWebSocketCodec::new(limits).encode(observed));
             let frame = serde_json::to_string(&bytes).assured("frame bytes serialize");
-            let fixture = include_str!("leaderless_sessions.js")
+            let fixture = include_str!("leaderless_opening.js")
                 .replace("__NERVIX_CONSOLE_SESSION_PATH__", &path)
-                .replace("__NERVIX_LEADERLESS_ENDING__", &frame);
+                .replace("__NERVIX_LEADERLESS_OBSERVATION__", &frame);
             format!("{script}\n{fixture}")
+        }
+        InitialSession::CountTimers => {
+            let counter = super::web_console_event_waits::timer_counter_script();
+            format!("{script}\n{counter}")
         }
         InitialSession::UnreadableReplies => {
             let fixture = super::web_console_unreadable::fixture_script();
@@ -102,17 +108,29 @@ pub(super) async fn record_console_connections(
     page.add_init_script(&script).await
 }
 
-#[when("the web console is opened on the leader node with three leaderless session endings")]
-async fn open_console_with_leaderless_sessions(world: &mut ScenarioWorld) {
+#[when(
+    "the web console is opened on the leader node with a session told three times that no leader is \
+     known"
+)]
+async fn open_console_with_leaderless_opening(world: &mut ScenarioWorld) {
+    open_console_on_leader(world, InitialSession::Leaderless).await;
+}
+
+/// Opens a new page on the leader's console, whose first session is delivered as `initial_session`
+/// says.
+pub(super) async fn open_console_on_leader(
+    world: &mut ScenarioWorld,
+    initial_session: InitialSession,
+) {
     super::close_browser(world).await;
     let leader = current_leader_node(world).await;
     let url = world
         .cluster()
         .web_console_url(&leader)
         .assured("the started leader serves its console");
-    open_recorded_web_console_page(world, &url, InitialSession::Leaderless)
+    open_recorded_web_console_page(world, &url, initial_session)
         .await
-        .assured("the browser opens the console with the leaderless session fixture");
+        .assured("the browser opens the console with the scenario's session fixture");
 }
 
 #[when(expr = "the web console is opened on node {string} through resettable endpoint {string}")]
@@ -390,15 +408,36 @@ fn console_of(world: &ScenarioWorld, node_id: &str) -> ConsoleAddress {
 
 #[when("the web console loses its session connection")]
 async fn when_web_console_loses_its_session_connection(world: &mut ScenarioWorld) {
+    lose_connection(world, "session", CONSOLE_SESSION_PATH).await;
+}
+
+#[when("the web console loses its archive download connection")]
+async fn when_web_console_loses_its_archive_download_connection(world: &mut ScenarioWorld) {
+    lose_connection(world, "archive download", CONSOLE_BACKUP_DOWNLOAD_PATH).await;
+}
+
+/// Closes the newest `purpose` connection the page holds at `path`, as a connection lost under the
+/// console closes.
+async fn lose_connection(world: &ScenarioWorld, purpose: &str, path: &str) {
     let page = browser_page(world);
     let lost = page
-        .evaluate::<&str, bool>(LOSE_CONNECTION, Some(&CONSOLE_SESSION_PATH))
+        .evaluate::<&str, bool>(LOSE_CONNECTION, Some(&path))
         .await
         .assured("every console page starts with the connection recorder");
     if !lost {
         let record = read_record(page).await;
-        panic!("the web console held no session connection to lose; its connections:{record}");
+        panic!("the web console held no {purpose} connection to lose; its connections:{record}");
     }
+}
+
+#[then(expr = "the web console has opened {int} session connection(s)")]
+async fn then_web_console_opened_session_connections(world: &mut ScenarioWorld, expected: usize) {
+    let record = read_record(browser_page(world)).await;
+    let opened = record.session_connection_count();
+    assert_eq!(
+        opened, expected,
+        "the web console opened {opened} session connections; its connections:{record}"
+    );
 }
 
 #[then("the web console's session reconnected where it lost its connection")]

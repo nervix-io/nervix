@@ -328,6 +328,7 @@ mod waiting_operations;
 mod wasm_state_inspection;
 mod web_console_command_retry;
 mod web_console_connections;
+mod web_console_event_waits;
 mod web_console_request_window;
 mod web_console_restore_faults;
 mod web_console_unreadable;

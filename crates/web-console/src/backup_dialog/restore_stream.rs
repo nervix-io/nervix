@@ -14,8 +14,9 @@
 //!
 //! Every attempt sends the same reference, statement and archive, so a restore the leader already
 //! admitted is joined or its outcome recovered, never applied twice. A redirect streams the restore
-//! again to the leader, an unknown outcome streams it again after a pause, and a failure in
-//! transport streams it again from its first byte, until the reference's retry validity ends: its
+//! again to the leader, an answer without a leader once the console's session names one, an unknown
+//! outcome or a failure in transport after a pause, each from its first byte, until the reference's
+//! retry validity ends: its
 //! UUIDv7 issue time on the browser's clock plus the validity the cluster committed, after which
 //! the leader holds no restore under it. No attempt is bounded as a whole: the connection must take
 //! each chunk within the request timeout of the node the attempt reached, and the reply must arrive
@@ -45,8 +46,12 @@ use nervix_models::{ArchiveDigest, CommandExecutionReference, RestoreArchive, Ti
 use thiserror::Error;
 use url::Url;
 
-use super::browser::{ArchiveFile, Browser, CallSocket as _, Received};
+use super::{
+    attempt_wait::{AttemptCause, AttemptLimits, AttemptWait, next_attempt},
+    browser::{ArchiveFile, Browser, CallSocket as _, Received},
+};
 use crate::{
+    leader_watch::LeaderFollower,
     pacing::ConsolePacing,
     redirect_chain::{NextAttempt, RedirectChain},
     web_console_websocket_url_from_base,
@@ -334,7 +339,8 @@ pub(crate) enum ReplyStep {
     End(RestoreEnd),
     /// The node is not the leader: stream the restore again to the leader's console.
     Redirect(Url),
-    /// No leader is known, or it advertises no console: stream the restore again after a pause.
+    /// No leader is known, or it advertises no console: stream the restore again once the session
+    /// names one.
     AwaitElection,
     /// The restore's outcome is not known yet, so the leader may have admitted it: stream it again
     /// after a pause.
@@ -441,6 +447,8 @@ pub(crate) struct RestoreUpload<F> {
     pub(crate) file: F,
     /// The console the restore is streamed to: the leader's, as the session follows it.
     pub(crate) base_url: Option<String>,
+    /// What the console's session learns about the leader while the restore runs.
+    pub(crate) leader: LeaderFollower,
     pub(crate) auth_token: String,
     /// The pacing the restore follows: the session's when it starts, and then that of the node
     /// each attempt's opening reached.
@@ -466,6 +474,7 @@ impl<F: ArchiveFile> RestoreUpload<F> {
         let mut consoles = RedirectChain::starting_at(self.base_url.as_deref());
         loop {
             progress(0, self.archive.total_bytes.get());
+            self.leader.begin_attempt();
             let attempt = self.attempt(browser, progress).await;
             let reply = match attempt.reply {
                 Ok(reply) => reply,
@@ -475,10 +484,10 @@ impl<F: ArchiveFile> RestoreUpload<F> {
                         return Err(admission.ending(failure));
                     }
                     last_failure = failure;
-                    if self.retry_validity_ended(browser, issued_at) {
+                    let cause = AttemptCause::Unannounced;
+                    if !self.wait(browser, cause, issued_at, &mut consoles).await {
                         return Err(admission.ending(last_failure));
                     }
-                    self.pause(browser, &mut consoles).await;
                     continue;
                 }
             };
@@ -486,7 +495,8 @@ impl<F: ArchiveFile> RestoreUpload<F> {
                 Ok(step) => step,
                 Err(failure) => return Err(admission.after(attempt.streamed).ending(failure)),
             };
-            let next = match step {
+            // Why the next attempt has to wait, or `None` when it goes out at once.
+            let cause = match step {
                 // The leader refused this attempt's stream before it ran anything from it, which
                 // settles nothing an earlier attempt may have had admitted.
                 ReplyStep::End(RestoreEnd::Refused { failure, message }) => {
@@ -499,47 +509,62 @@ impl<F: ArchiveFile> RestoreUpload<F> {
                     let console = console.to_string();
                     let next = consoles.follow(&console);
                     self.base_url = Some(console);
-                    next
+                    match next {
+                        NextAttempt::AtOnce => None,
+                        NextAttempt::AfterPause => Some(AttemptCause::Unannounced),
+                    }
                 }
                 ReplyStep::AwaitElection => {
                     admission = admission.after(attempt.streamed);
-                    NextAttempt::AfterPause
+                    Some(AttemptCause::NoLeader)
                 }
                 ReplyStep::AwaitOutcome => {
                     admission = Admission::Possible;
-                    NextAttempt::AfterPause
+                    Some(AttemptCause::Unannounced)
                 }
                 // The leader admits nothing under a reference it no longer holds, so only an
                 // earlier attempt can have had the restore admitted.
                 ReplyStep::ReferenceExpired(outcome) => return admission.expired(outcome),
             };
             last_failure = Report::new(RestoreStreamError::Exhausted);
-            // Once the reference's retry validity ends, the leader holds no restore under it.
-            if self.retry_validity_ended(browser, issued_at) {
+            let goes_on = match cause {
+                Some(cause) => self.wait(browser, cause, issued_at, &mut consoles).await,
+                None => !self.limits(issued_at).are_over(browser),
+            };
+            if !goes_on {
                 return Err(admission.ending(last_failure));
             }
-            if let NextAttempt::AfterPause = next {
-                self.pause(browser, &mut consoles).await;
-            }
         }
     }
 
-    /// Whether the retry validity of the restore's reference, issued at `issued_at` on the
-    /// browser's clock, has ended.
-    fn retry_validity_ended<B: Browser>(&self, browser: &B, issued_at: Timestamp) -> bool {
-        match issued_at.checked_add(self.pacing.command_retry_validity()) {
-            Ok(ends) => browser.now() >= ends,
-            // A validity that would end past the last representable instant has not ended.
-            Err(_) => false,
+    /// The pause between two attempts, and the end of the retry validity of the restore's reference,
+    /// issued at `issued_at` on the browser's clock: after it the leader holds no restore under it.
+    fn limits(&self, issued_at: Timestamp) -> AttemptLimits {
+        AttemptLimits {
+            pause: self.pacing.web_console().restoration_backoff(),
+            over_at: issued_at
+                .checked_add(self.pacing.command_retry_validity())
+                .ok(),
         }
     }
 
-    /// Pauses before the next attempt, which goes to the console the restore is addressed to.
-    async fn pause<B: Browser>(&self, browser: &B, consoles: &mut RedirectChain) {
+    /// Waits for the next attempt, and addresses it to the leader's console when the session named a
+    /// leader meanwhile. Returns `false` once no attempt can learn the outcome any more.
+    async fn wait<B: Browser>(
+        &mut self,
+        browser: &B,
+        cause: AttemptCause,
+        issued_at: Timestamp,
+        consoles: &mut RedirectChain,
+    ) -> bool {
+        let limits = self.limits(issued_at);
+        match next_attempt(browser, &mut self.leader, cause, limits).await {
+            AttemptWait::Over => return false,
+            AttemptWait::LeaderNamed => self.base_url = self.leader.console(),
+            AttemptWait::Paused => {}
+        }
         consoles.paused_at(self.base_url.as_deref());
-        nervix_primitives::expect_lint!(nervix::undeclared_timer, "Tries the restore again after leadership or completion was uncertain. https://app.clickup.com/t/86bd9gtxu", browser
-            .wait(self.pacing.web_console().restoration_backoff()))
-            .await;
+        true
     }
 
     /// Streams the restore once and waits for the reply that answers it.

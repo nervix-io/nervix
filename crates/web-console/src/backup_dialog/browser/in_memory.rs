@@ -4,7 +4,7 @@
 //! Test harness outside the product layer order.
 //! - **Owns.** Connections that answer from a script after an opening that announces the pacing
 //!   the test chose and record what was sent, timers that elapse at once, are recorded and move the
-//!   browser's clock on, archives kept and saved in memory, archive files held as bytes that may
+//!   browser's clock on, or that never run out, archives kept and saved in memory, archive files held as bytes that may
 //!   stop being readable after a number of reads, and a storage map.
 //! - **Depends on.** The browser traits the dialog's drivers and its pending backup record speak
 //!   to.
@@ -91,7 +91,8 @@ pub(crate) fn clock_start() -> Timestamp {
 }
 
 /// The browser the tests drive. Each connection it opens follows the next script, it refuses to
-/// open one once the scripts run out, and every timer elapses at once and moves its clock on.
+/// open one once the scripts run out, and every timer elapses at once and moves its clock on,
+/// unless the test holds its timers.
 pub(crate) struct InMemoryBrowser {
     scripts: RefCell<VecDeque<Script>>,
     observed: Rc<RefCell<Observed>>,
@@ -101,6 +102,8 @@ pub(crate) struct InMemoryBrowser {
     pacing: SessionPacing,
     /// The browser's UTC: [`clock_start`] and every timer that ran out since.
     clock: Rc<Cell<Timestamp>>,
+    /// Whether no timer runs out, so only what a test does can end a wait.
+    holds_timers: bool,
 }
 
 impl Default for InMemoryBrowser {
@@ -111,6 +114,7 @@ impl Default for InMemoryBrowser {
             refuses_saves: false,
             pacing: SessionPacing::default(),
             clock: Rc::new(Cell::new(clock_start())),
+            holds_timers: false,
         }
     }
 }
@@ -135,6 +139,14 @@ impl InMemoryBrowser {
     /// The same browser, whose scripted servers announce `pacing` when a connection opens.
     pub(crate) fn announcing(self, pacing: SessionPacing) -> Self {
         Self { pacing, ..self }
+    }
+
+    /// The same browser, whose timers never run out.
+    pub(crate) fn holding_timers(self) -> Self {
+        Self {
+            holds_timers: true,
+            ..self
+        }
     }
 
     /// What the browser saw so far.
@@ -172,7 +184,11 @@ impl Browser for InMemoryBrowser {
     fn wait(&self, duration: Duration) -> impl Future<Output = ()> {
         let observed = Rc::clone(&self.observed);
         let clock = Rc::clone(&self.clock);
+        let is_held = self.holds_timers;
         async move {
+            if is_held {
+                pending::<()>().await;
+            }
             // Recorded as it elapses: a timer the caller drops unpolled never ran out.
             observed.borrow_mut().waits.push(duration);
             let now = clock

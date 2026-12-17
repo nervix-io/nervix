@@ -254,8 +254,7 @@ struct ToldLeadership {
 enum LeadershipStep {
     /// The session is told this leadership.
     Tell(Leadership),
-    /// The session is told nothing: it was told this leadership last, or it is a console session
-    /// waiting for an election's outcome.
+    /// The session is told nothing: it was told this leadership last.
     Nothing,
     /// The console session ends with this redirect.
     Redirect(WireLeaderRedirect),
@@ -269,28 +268,21 @@ impl ToldLeadership {
         }
     }
 
-    /// The step `observed` takes. A session is told a leadership unless it was told that one
-    /// last. A console session is served only by the leader: it is redirected when its node
-    /// observes that another node leads, and when it opens while its node knows no leader. One
-    /// that its node serves stays open while no leader is known and is told nothing, so an
-    /// election ends it with one redirect, straight to the node that won, and leaves it served
-    /// when its node leads again.
+    /// The step `observed` takes. A session is told a leadership unless it was told that one last.
+    ///
+    /// A console session is served only by the leader, so it is redirected once its node can name
+    /// the console of another node that leads. Until then it stays open, whether it was served
+    /// before or opened without a leader, and is told what its node knows: that no leader is known,
+    /// or that the leader's console is not. An election therefore ends it with one redirect, straight
+    /// to the node that won, or tells it that its own node leads again.
     fn step(&mut self, observed: Leadership) -> LeadershipStep {
-        if let SessionTransport::Console = self.transport {
-            match &observed {
-                Leadership::ServingNode(_) => {}
-                Leadership::Remote(leader) => {
-                    return LeadershipStep::Redirect(WireLeaderRedirect {
-                        leader: Some(leader.clone()),
-                    });
-                }
-                Leadership::Unknown => {
-                    if self.last.is_some() {
-                        return LeadershipStep::Nothing;
-                    }
-                    return LeadershipStep::Redirect(WireLeaderRedirect { leader: None });
-                }
-            }
+        if let SessionTransport::Console = self.transport
+            && let Leadership::Remote(leader) = &observed
+            && leader.web_console_uri.is_some()
+        {
+            return LeadershipStep::Redirect(WireLeaderRedirect {
+                leader: Some(leader.clone()),
+            });
         }
         if self.last.as_ref() == Some(&observed) {
             return LeadershipStep::Nothing;

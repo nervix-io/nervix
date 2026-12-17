@@ -381,9 +381,9 @@ async fn session_is_told_nothing_more(world: &mut ScenarioWorld, name: String, q
     );
 }
 
-/// The console's first ending is a redirect naming `leader`, and before it the console was told
-/// once that its own node leads and nothing else: an election in between ends it with one redirect,
-/// straight to the node that won.
+/// The console's first ending is a redirect naming `leader`. Before it the console was told that its
+/// own node leads, and after that at most that no leader was known: an election in between ends the
+/// session with one redirect, straight to the node that won.
 #[then(expr = "within {string} console session {string} is redirected straight to node {string}")]
 async fn console_is_redirected(
     world: &mut ScenarioWorld,
@@ -412,17 +412,25 @@ async fn console_is_redirected(
         "console session '{name}' on node '{}' was not redirected to node '{leader}'; {heard:?}",
         watcher.node
     );
-    let [(_, told)] = heard.leadership.as_slice() else {
+    let Some(((_, first), later)) = heard.leadership.split_first() else {
         panic!(
-            "console session '{name}' on node '{}' was told about leadership more than once \
-             before its redirect; {heard:?}",
+            "console session '{name}' on node '{}' was told nothing about leadership before its \
+             redirect; {heard:?}",
             watcher.node
         );
     };
     assert!(
-        names_serving_node(told, &watcher.node),
-        "console session '{name}' on node '{}' was told something other than that its own node \
-         leads before its redirect; {heard:?}",
+        names_serving_node(first, &watcher.node),
+        "console session '{name}' on node '{}' was not told first that its own node leads; \
+         {heard:?}",
+        watcher.node
+    );
+    assert!(
+        later
+            .iter()
+            .all(|(_, told)| matches!(told, Leadership::Unknown)),
+        "console session '{name}' on node '{}' was told something other than that no leader was \
+         known between its node's lead and its redirect; {heard:?}",
         watcher.node
     );
     let elapsed = ended_at.saturating_duration_since(anchor);

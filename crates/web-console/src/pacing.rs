@@ -77,8 +77,8 @@ impl ConsolePacing {
         }
     }
 
-    /// The backoff of interrupted subscription tabs, whose first wait is also the period of the
-    /// session's retry timer.
+    /// The backoff of a subscription tab whose restoration was refused for a cause nothing announces
+    /// the end of.
     pub(crate) fn restoration(&self) -> Backoff {
         let web_console = self.web_console();
         Backoff {

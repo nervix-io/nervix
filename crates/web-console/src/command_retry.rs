@@ -26,6 +26,22 @@ impl RetryState {
     }
 }
 
+/// Why a command waits before it is repeated on the same connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RetryCause {
+    /// Its outcome is unknown: the leader may have admitted it.
+    OutcomeUnknown,
+    /// The node that leads did not run it, and may not have confirmed its lease.
+    LeaderUnconfirmed,
+}
+
+#[derive(Clone, Copy)]
+struct CommandRetry {
+    state: RetryState,
+    /// Whether an attempt left the command's outcome unknown, so it may have run already.
+    uncertain: bool,
+}
+
 /// Timer work owned by the connection that received the uncertain reply. It carries no payload.
 pub(super) struct CommandRetryWait {
     pub(super) order: IssueOrder,
@@ -35,49 +51,66 @@ pub(super) struct CommandRetryWait {
 #[derive(Default)]
 pub(super) struct CommandRetries {
     /// Only retained commands have entries, so the session's outstanding-request bound applies.
-    retries: BTreeMap<IssueOrder, RetryState>,
+    retries: BTreeMap<IssueOrder, CommandRetry>,
 }
 
 impl CommandRetries {
     /// Waits the first wait of `backoff` before a command's first repetition, and twice the last
     /// wait, up to the backoff's ceiling, before every further one.
-    pub(super) fn wait(&mut self, order: IssueOrder, backoff: Backoff) -> CommandRetryWait {
+    pub(super) fn wait(
+        &mut self,
+        order: IssueOrder,
+        cause: RetryCause,
+        backoff: Backoff,
+    ) -> CommandRetryWait {
+        let uncertain = match cause {
+            RetryCause::OutcomeUnknown => true,
+            RetryCause::LeaderUnconfirmed => false,
+        };
         let delay;
         match self.retries.entry(order) {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 delay = backoff.first();
-                entry.insert(RetryState::Waiting(delay));
+                entry.insert(CommandRetry {
+                    state: RetryState::Waiting(delay),
+                    uncertain,
+                });
             }
             std::collections::btree_map::Entry::Occupied(mut entry) => {
-                let RetryState::Ready(previous) = *entry.get() else {
+                let retry = entry.get_mut();
+                let RetryState::Ready(previous) = retry.state else {
                     panic!(
                         "only a command whose retry wait ended can have another attempt answered"
                     );
                 };
                 delay = backoff.after(previous);
-                entry.insert(RetryState::Waiting(delay));
+                retry.state = RetryState::Waiting(delay);
+                retry.uncertain |= uncertain;
             }
         }
         CommandRetryWait { order, delay }
     }
 
+    /// Whether the command may have run already, so only the server can tell its outcome.
     pub(super) fn is_uncertain(&self, order: IssueOrder) -> bool {
-        self.retries.contains_key(&order)
+        match self.retries.get(&order) {
+            Some(retry) => retry.uncertain,
+            None => false,
+        }
     }
 
     pub(super) fn is_waiting(&self, order: IssueOrder) -> bool {
-        if let Some(state) = self.retries.get(&order) {
-            state.is_waiting()
-        } else {
-            false
+        match self.retries.get(&order) {
+            Some(retry) => retry.state.is_waiting(),
+            None => false,
         }
     }
 
     pub(super) fn ready(&mut self, order: IssueOrder) {
-        if let Some(state) = self.retries.get_mut(&order)
-            && let RetryState::Waiting(delay) = *state
+        if let Some(retry) = self.retries.get_mut(&order)
+            && let RetryState::Waiting(delay) = retry.state
         {
-            *state = RetryState::Ready(delay);
+            retry.state = RetryState::Ready(delay);
         }
     }
 
@@ -85,12 +118,13 @@ impl CommandRetries {
         self.retries.remove(&order);
     }
 
-    /// The ended connection drops its timer futures. Its retained commands can be replayed
-    /// after the replacement's setup; further uncertain answers retain their growing backoff.
-    pub(super) fn connection_ended(&mut self) {
-        for state in self.retries.values_mut() {
-            if let RetryState::Waiting(delay) = *state {
-                *state = RetryState::Ready(delay);
+    /// Ends every wait, because a repetition can be answered now: the node said that it leads, or the
+    /// connection ended and the next one carries the commands. The session loop drops the timers of
+    /// the ended waits. Further uncertain answers retain their growing backoff.
+    pub(super) fn end_waits(&mut self) {
+        for retry in self.retries.values_mut() {
+            if let RetryState::Waiting(delay) = retry.state {
+                retry.state = RetryState::Ready(delay);
             }
         }
     }
@@ -110,12 +144,37 @@ mod tests {
         ConsolePacing::default().retry()
     }
 
+    /// A wait for an unknown outcome.
+    fn unknown(retries: &mut CommandRetries, order: IssueOrder) -> CommandRetryWait {
+        retries.wait(order, RetryCause::OutcomeUnknown, declared_backoff())
+    }
+
+    #[test]
+    fn only_an_unknown_outcome_makes_a_command_uncertain() {
+        let mut retries = CommandRetries::default();
+        let order = IssueOrder(1);
+        retries.wait(order, RetryCause::LeaderUnconfirmed, declared_backoff());
+        assert!(retries.is_waiting(order));
+        assert!(
+            !retries.is_uncertain(order),
+            "a command the leader refused to run has not run"
+        );
+        retries.ready(order);
+        unknown(&mut retries, order);
+        retries.ready(order);
+        retries.wait(order, RetryCause::LeaderUnconfirmed, declared_backoff());
+        assert!(
+            retries.is_uncertain(order),
+            "a later refusal does not settle an earlier attempt's outcome"
+        );
+    }
+
     #[test]
     fn repeated_answers_grow_the_existing_delay_up_to_its_ceiling() {
         let mut retries = CommandRetries::default();
         let order = IssueOrder(1);
         for millis in [250, 500, 1000, 2000, 4000, 5000, 5000] {
-            let wait = retries.wait(order, declared_backoff());
+            let wait = unknown(&mut retries, order);
             assert_eq!(wait.order, order);
             assert_eq!(wait.delay, Duration::from_millis(millis));
             assert!(retries.is_waiting(order));
@@ -129,21 +188,21 @@ mod tests {
         let mut retries = CommandRetries::default();
         let first = IssueOrder(1);
         let second = IssueOrder(2);
-        retries.wait(first, declared_backoff());
+        unknown(&mut retries, first);
         retries.ready(first);
         assert_eq!(
-            retries.wait(first, declared_backoff()).delay,
+            unknown(&mut retries, first).delay,
             Duration::from_millis(500)
         );
         assert_eq!(
-            retries.wait(second, declared_backoff()).delay,
+            unknown(&mut retries, second).delay,
             declared_backoff().first()
         );
         retries.finished(first);
         assert_eq!(retries.retries.len(), 1);
         assert!(retries.is_waiting(second));
         assert_eq!(
-            retries.wait(IssueOrder(3), declared_backoff()).delay,
+            unknown(&mut retries, IssueOrder(3)).delay,
             declared_backoff().first()
         );
         retries.clear();
@@ -151,14 +210,14 @@ mod tests {
     }
 
     #[test]
-    fn replacement_connections_release_waits_and_retain_the_next_delay() {
+    fn an_ended_wait_retains_the_next_delay() {
         let mut retries = CommandRetries::default();
         let order = IssueOrder(1);
-        retries.wait(order, declared_backoff());
-        retries.connection_ended();
+        unknown(&mut retries, order);
+        retries.end_waits();
         assert!(!retries.is_waiting(order));
         assert_eq!(
-            retries.wait(order, declared_backoff()).delay,
+            unknown(&mut retries, order).delay,
             Duration::from_millis(500)
         );
     }
