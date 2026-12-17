@@ -221,9 +221,9 @@ fn whole_nodes_deliver_a_checkpoint_offer_across_a_broken_link() {
     Scenario {
         name: "a replica catches up with the checkpoint it missed while its link was down",
         fault_plan: "partition the deduplicator's replica, publish a second key and let a save \
-                     offer it, stop every later save, repair the link, wait until the node is the \
-                     replica again, then crash the owner and read both keys from the promoted \
-                     replica",
+                     offer it, repair the link within the node unavailability timeout, check the \
+                     node is still the replica, wait past the ping bound, then crash the owner and \
+                     read both keys from the promoted replica",
         seeds: &[41],
     }
     .check(configuration, |run| {
@@ -2320,20 +2320,17 @@ async fn replica_freshness_plan(
     }
     request(&faults, Fault::Partition(replica_host)).await?;
     publish(first, EVENT_KEY + 1).await?;
-    // A one-second save takes the key and offers it to the replica, whose link is down.
+    // A one-second save takes the key and offers it to the replica, whose link is down. A save
+    // makes a revision only when the state changed, so no later save offers anything. The link is
+    // repaired well within the node unavailability timeout, so membership keeps the replica.
     sleep(Duration::from_secs(3)).await;
-    command(
-        first,
-        "ALTER CLUSTER SET RUNTIME_STATE_SNAPSHOT_INTERVAL = 1h;",
-    )
-    .await?;
     trace.record(
         "observer",
-        format!("saved a second key while {replica_host} was cut off, then stopped saving"),
+        format!("saved a second key while {replica_host} was cut off"),
     );
     request(&faults, Fault::Repair(replica_host)).await?;
-    // While cut off, the replica left the schedule. Once it is the replica again it says it takes
-    // offers, and the owner offers it the checkpoint it missed.
+    // The offer the save made waits for the replica's answer over a connection the partition broke.
+    // Once pings end that connection, the owner sends the offer again over a new one.
     timeout(READY, async {
         loop {
             consume_budget().await;
@@ -2352,10 +2349,12 @@ async fn replica_freshness_plan(
         }
     })
     .await
-    .map_err(|_| io::Error::other(format!("{replica_host} never became the replica again")))?;
-    trace.record("observer", format!("{replica_host} is the replica again"));
-    // Delivering the offer and one catch-up round take well under this.
-    sleep(Duration::from_secs(5)).await;
+    .map_err(|_| io::Error::other(format!("{replica_host} left the deduplicator's replicas")))?;
+    trace.record("observer", format!("{replica_host} is still the replica"));
+    // Pings find the broken connection within one ping interval and timeout of the partition, 5 s
+    // and 2.5 s at the 10 s node unavailability timeout; dialing again, the offer and one catch-up
+    // round take well under the rest.
+    sleep(Duration::from_secs(15)).await;
     let (_, survivor) = NODES
         .into_iter()
         .zip(sessions)
