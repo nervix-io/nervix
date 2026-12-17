@@ -57,6 +57,7 @@ mod cluster_identity;
 mod command_pause_point;
 mod command_reconciliation;
 mod command_reply;
+mod completion_round;
 mod consensus;
 mod domain_clock;
 mod domain_drain;
