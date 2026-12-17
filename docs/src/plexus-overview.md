@@ -1300,7 +1300,7 @@ General notes:
   independent of branch count
 - materialized state adds scheduler-selected state replicas to the relay rather than a separate
   runtime-node kind; ordinary relays report no replicas
-- ingestors and reingestors construct branch keys, and a relay owner applies branch TTL and
-  `MAX BRANCHES` across all producers for that relay, each partition owner on its own keys within
-  its partition's share
+- ingestors and reingestors construct branch keys, and the parametrizer partition applies branch
+  TTL and `MAX BRANCHES` once for every relay of its branches, each partition on its own keys within
+  its share; relay owners and materialized relays follow its decisions
 - `DESCRIBE INGESTOR` exposes runtime-facing ingestor state, including memory-backpressure state and committed Kafka `OFFSET BY DOMAIN` partition assignment

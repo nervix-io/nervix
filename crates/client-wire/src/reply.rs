@@ -7,6 +7,7 @@ use nervix_models::{DomainName, RelayName, TransactionInspection, TransactionIns
 use crate::{
     codec::{Decoder, EncodedUnion, Encoder, WireDecodeError, WireEncodeError, wire_enum},
     common::{Diagnostic, LeaderRedirect, RequestId},
+    refused_open::RefusalRecovery,
     row::RowSchema,
     subscription::{SubscriptionHandle, SubscriptionType},
     transaction::{decode_inspection, encode_inspection},
@@ -312,7 +313,11 @@ pub enum SubscribeDisposition {
     Opened(Box<SubscriptionOpened>),
     /// The subscription was not opened. The refusal says why, and the outcome's message and
     /// diagnostics describe it.
-    Refused(SubscriptionRefusal),
+    Refused {
+        refusal: SubscriptionRefusal,
+        /// What the client waits for before it subscribes again.
+        recovery: RefusalRecovery,
+    },
 }
 
 /// The depth of an opened subscription's schema table in its reply frame: the server message, the
@@ -358,11 +363,12 @@ impl SubscribeOutcome {
                 );
                 EncodedUnion::new(wire::SubscribeDisposition::SubscriptionOpened, opened)
             }
-            SubscribeDisposition::Refused(refusal) => {
+            SubscribeDisposition::Refused { refusal, recovery } => {
                 let refused = wire::SubscriptionRefused::create(
                     encoder.fbb(),
                     &wire::SubscriptionRefusedArgs {
                         refusal: Some((*refusal).into()),
+                        recovery: Some((*recovery).into()),
                     },
                 );
                 EncodedUnion::new(wire::SubscribeDisposition::SubscriptionRefused, refused)
@@ -409,7 +415,9 @@ impl SubscribeOutcome {
         } else if let Some(refused) = outcome.disposition_as_subscription_refused() {
             let refusal =
                 decoder.required_enumeration("SubscriptionRefused.refusal", refused.refusal())?;
-            SubscribeDisposition::Refused(refusal)
+            let recovery =
+                decoder.required_enumeration("SubscriptionRefused.recovery", refused.recovery())?;
+            SubscribeDisposition::Refused { refusal, recovery }
         } else {
             return Err(
                 decoder.unknown_union("SubscribeOutcome.disposition", outcome.disposition_type().0)

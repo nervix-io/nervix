@@ -270,7 +270,6 @@ class InventoryTests(unittest.TestCase):
             "client-jvm-fields",
             "client-ruby-columns",
             "client-ruby-fields",
-            "branch-membership",
             "restore-installation-wire",
             "partition-transition-wire",
             "branch-ownership-wire",
@@ -598,6 +597,7 @@ class InventoryTests(unittest.TestCase):
             "inferencer-describe-envelope",
             "dns-operation-budget",
             "held-memory-wire",
+            "client-endpoints-awaited-wire",
             "described-held-memory",
         })
         self.assertEqual({target.package for target in inventory.targets}, {
@@ -617,7 +617,6 @@ class InventoryTests(unittest.TestCase):
             "nervix-models",
             "nervix-duration-interchange",
             "nervix-backup",
-            "nervix-branches",
             "nervix-interconnect",
             "nervix-deadlock",
             "nervix-consensus",

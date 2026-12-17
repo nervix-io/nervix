@@ -265,12 +265,6 @@ impl ParametrizedProcessorSpec {
         }
         relays
     }
-
-    pub(crate) fn relay_ids(&self) -> HashSet<RelayName> {
-        let mut relays = self.output_relays();
-        relays.extend(self.input_relays.iter().cloned());
-        relays
-    }
 }
 
 /// Every parametrizer one set of validated Models declares, keyed by its name.

@@ -131,7 +131,7 @@ impl Route {
                         &named(relay),
                         Unit::SINGLE,
                         boundary.clone(),
-                        RelayRetention::default(),
+                        None,
                     )
                     .assured("a whole relay schedules its single unit"),
             );

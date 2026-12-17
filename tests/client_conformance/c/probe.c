@@ -167,6 +167,17 @@ static const char *restoration_cause_name(nx_restoration_cause cause) {
     return NULL;
 }
 
+static const char *restoration_wait_name(nx_restoration_wait wait) {
+    switch (wait) {
+    case NX_RESTORATION_WAIT_ANNOUNCEMENT: return "announcement";
+    case NX_RESTORATION_WAIT_TRANSACTION_END: return "transaction_end";
+    case NX_RESTORATION_WAIT_REQUEST_ANSWERED: return "request_answered";
+    case NX_RESTORATION_WAIT_RETRY: return "retry";
+    }
+    fail("the binding reported an unknown restoration wait");
+    return NULL;
+}
+
 static const char *end_reason_name(nx_end_reason reason) {
     switch (reason) {
     case NX_END_RELAY_REMOVED: return "relay_removed";
@@ -208,17 +219,23 @@ static int run_restoration(nx_session *session) {
         printf("ENDED reason=%s\n", end_reason_name(reason));
     } else if (kind == NX_EVENT_RESTORATION_FAILED) {
         nx_restoration_cause cause = 0;
+        nx_restoration_wait wait = 0;
         const uint8_t *message = NULL;
         size_t message_len = 0;
         uint64_t wait_nanos = 0;
         check(nx_event_restoration_cause(event, &cause), "restoration cause");
         check(nx_event_restoration_message(event, &message, &message_len), "restoration message");
-        check(nx_event_restoration_retry_after(event, &wait_nanos), "restoration wait");
-        if (wait_nanos == 0) {
-            fail("the restoration retry wait was zero");
+        check(nx_event_restoration_wait(event, &wait), "restoration wait");
+        printf("RESTORATION cause=%s message=%.*s wait=%s", restoration_cause_name(cause),
+               (int)message_len, (const char *)message, restoration_wait_name(wait));
+        if (wait == NX_RESTORATION_WAIT_RETRY) {
+            check(nx_event_restoration_retry_after(event, &wait_nanos), "restoration retry");
+            if (wait_nanos == 0) {
+                fail("the restoration retry wait was zero");
+            }
+            printf(" after=positive");
         }
-        printf("RESTORATION cause=%s message=%.*s wait=positive\n", restoration_cause_name(cause),
-               (int)message_len, (const char *)message);
+        printf("\n");
     } else {
         fail("the reopening was neither refused nor ended");
     }

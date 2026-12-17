@@ -26,9 +26,8 @@ use super::{
 };
 use crate::{
     runtime::{
-        BranchKey, BranchPresence, DomainRoutingSnapshot, PageReply, RelayBoundaryFanout,
-        RelayBoundaryServices, RelayBranchPresences, RelayPartitioning, RelayRecordBatch,
-        RelayRetention, RelayRuntimeFanIn, RelayStateTaskSpec, Runtime,
+        BranchKey, DomainRoutingSnapshot, PageReply, RelayBoundaryFanout, RelayBoundaryServices,
+        RelayPartitioning, RelayRecordBatch, RelayRuntimeFanIn, RelayStateTaskSpec, Runtime,
         RuntimeMaterializedRelaySpec, RuntimeState, RuntimeStatePlacement, VmSchemaSensitivity,
         domain, install_unpaced_test_domain, named, publish_state_identity, test_schema,
     },
@@ -80,7 +79,7 @@ async fn subscription_delivery_can_precede_the_materialized_inspection_generatio
             0,
             Vec::new(),
             None,
-            RelayBranchPresences::single(nervix_primitives::sync::Arc::new(BranchPresence::new())),
+            RelayPartitioning::Whole,
             nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
         );
         let specs = [(
@@ -198,7 +197,7 @@ async fn subscription_delivery_can_precede_the_materialized_inspection_generatio
                 unit: Unit::SINGLE,
                 partitioning: RelayPartitioning::Whole,
                 state,
-                retention: RelayRetention::default(),
+                parametrizer: None,
                 receiver: RelayRuntimeFanIn::new(materializer),
                 transition: None,
                 parked_capacity: 1,

@@ -37,9 +37,9 @@ use nervix_primitives::sync::{Arc, StdArc};
 use tempfile::TempDir;
 
 use super::{
-    BranchPresence, BranchRuntime, DomainRoutingSnapshot, RelayBoundaryFanout,
-    RelayBoundaryServices, RelayBranchPresences, RelayOwnerTask, RelayRecordBatch, RelayRetention,
-    RelayRuntimeFanIn, RetainedStateOpening, Runtime, planning,
+    BranchRuntime, DomainRoutingSnapshot, RelayBoundaryFanout, RelayBoundaryServices,
+    RelayOwnerTask, RelayPartitioning, RelayRecordBatch, RelayRuntimeFanIn, RetainedStateOpening,
+    Runtime, planning,
 };
 use crate::{
     registry::{PlannedModel, parametrized_node_specs_from_models},
@@ -229,18 +229,12 @@ impl InferencerBranchFixture {
                 0,
                 Vec::new(),
                 None,
-                RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+                RelayPartitioning::Whole,
                 Arc::new(AckRootTracker::default()),
             ));
             owners.push(
                 runtime
-                    .spawn_relay_owner_task(
-                        &domain,
-                        &relay,
-                        Unit::SINGLE,
-                        services.clone(),
-                        RelayRetention::default(),
-                    )
+                    .spawn_relay_owner_task(&domain, &relay, Unit::SINGLE, services.clone(), None)
                     .assured("a whole relay schedules its single unit"),
             );
             relay_schemas.insert(relay.clone(), output_schema.clone());

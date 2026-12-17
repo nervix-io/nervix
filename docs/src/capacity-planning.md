@@ -266,6 +266,8 @@ The claim does not itself resize executor pools or memory budgets.
   population reflects the TTL plus that scan latency. See [TTL](relay.md#ttl).
 - `MAX BRANCHES <n> EVICT LRU` trades branch coverage against a hard branch-population ceiling.
   Eviction drops the least recently used branch and its suspended or buffered branch-local work.
+  Rows an emitter already holds are not branch-local work: they are delivered whatever happens to
+  their branch.
   The ceiling is the parametrizer's total: each partition owner applies its partition's share, so
   `PARTITIONS 4 MAX BRANCHES 2000` holds at most 2000 live branches, 500 in each partition, and
   adding partitions divides the same total rather than raising it. Partitions start empty. A

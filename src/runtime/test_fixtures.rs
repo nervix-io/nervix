@@ -47,6 +47,7 @@ use super::{
     *,
 };
 use crate::{
+    registry::EntrypointPlans,
     runtime_ack::AckSet,
     runtime_schema::{
         RuntimeRecordBatch, RuntimeRow, RuntimeValue, compile_schema, test_runtime_row,
@@ -381,9 +382,7 @@ pub(super) fn test_relay_boundary_services() -> Arc<super::RelayBoundaryServices
         0,
         Vec::new(),
         None,
-        RelayBranchPresences::single(nervix_primitives::sync::Arc::new(
-            super::BranchPresence::new(),
-        )),
+        RelayPartitioning::Whole,
         nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ))
 }

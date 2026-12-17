@@ -18,9 +18,12 @@ use nervix_primitives::{
 };
 
 use super::{
-    DomainClockLifecycle, NodeQuiesceCounters, RelayBroadcast, RelayMessage, RelayRecordBatch,
-    RelayRuntimeFanIn, RuntimeInputCollectPolicy, RuntimeWake,
+    BranchKey, DomainClockLifecycle, NodeQuiesceCounters, RelayBroadcast, RelayMessage,
+    RelayRecordBatch, RelayRuntimeFanIn, Runtime, RuntimeInputCollectPolicy, RuntimeWake,
     force_flush::DomainForceFlush,
+    relay_boundary::{
+        RELAY_BUFFER_DIRECTION_CONCRETE, RelayOwnerBatchBranch, RelayOwnerBranchState,
+    },
     relay_interaction::{
         RELAY_INTERACTION_COMMAND_CAPACITY, RelayInteraction, RelayInteractionCommand,
         RelayInteractionEvent, RelayInteractionInput,
@@ -378,4 +381,86 @@ fn delivery_batch(rows: usize, spacing: Duration, delivered_at: Timestamp) -> Re
     }
     RelayRecordBatch::from_messages(schema, messages)
         .assured("every message shares the unparametrized key and the schema declared above")
+}
+
+/// The key of one tenant's branch for [`RelayOwnerBranchStep`], built outside the measured step.
+pub struct RelayOwnerBranchStepKey(BranchKey);
+
+impl RelayOwnerBranchStepKey {
+    /// The branch of tenant `index`.
+    pub fn tenant(index: usize) -> Self {
+        let field = FieldName::parse("tenant").assured("the benchmark's branch field is valid");
+        let key =
+            BranchKey::from_fields([(field, RuntimeValue::String(format!("tenant-{index}")))])
+                .assured("one string field is a valid branch key");
+        Self(key)
+    }
+}
+
+/// A relay owner that holds the parts of established branches. Each step is the branch step of
+/// one batch in the owner's fan-out: finding the part of the branch the batch belongs to. The
+/// parametrizer partition alone decides which branches exist, so a batch of an established branch
+/// reads no clock, touches no order of use and publishes nothing.
+pub struct RelayOwnerBranchStep {
+    runtime: Runtime,
+    domain: DomainName,
+    relay: RelayName,
+    branches: RelayOwnerBranchState,
+    _stop: watch::Sender<bool>,
+}
+
+impl RelayOwnerBranchStep {
+    /// An owner holding the parts of tenants `0..held`, made by one batch of each.
+    pub fn new(held: usize) -> Self {
+        let runtime = Runtime::new();
+        let domain = DomainName::parse("relay_owner").assured("the fixture domain is valid");
+        let relay = RelayName::parse("orders").assured("the fixture relay is valid");
+        let (stop, owner_stop) = watch::channel(false);
+        let global_metrics = runtime.inner.metrics.resolve_relay_metrics(
+            &domain,
+            &relay,
+            nervix_models::Unit::SINGLE,
+            None,
+            RELAY_BUFFER_DIRECTION_CONCRETE,
+            None,
+        );
+        let branches = RelayOwnerBranchState {
+            instances: Default::default(),
+            global_metrics,
+            physical_node_id: None,
+            parametrizer: Some(
+                nervix_models::ParametrizerName::parse("by_tenant")
+                    .assured("the fixture parametrizer is valid"),
+            ),
+            owner_stop,
+        };
+        let mut step = Self {
+            runtime,
+            domain,
+            relay,
+            branches,
+            _stop: stop,
+        };
+        for index in 0..held {
+            assert!(
+                step.step(&RelayOwnerBranchStepKey::tenant(index)),
+                "a branch's first batch makes its part"
+            );
+        }
+        step
+    }
+
+    /// One batch of `key`'s branch reaches the owner; whether the owner delivers it through a part.
+    pub fn step(&mut self, key: &RelayOwnerBranchStepKey) -> bool {
+        matches!(
+            self.runtime.follow_relay_owner_branch(
+                &self.domain,
+                &self.relay,
+                nervix_models::Unit::SINGLE,
+                &mut self.branches,
+                &key.0,
+            ),
+            RelayOwnerBatchBranch::Held(_)
+        )
+    }
 }

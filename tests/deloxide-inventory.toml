@@ -2244,9 +2244,9 @@ coverage = "Materialized branch retention after restore and restart with past ev
 examples = 2
 feature = "tests/features/cluster/backup_materialized.feature"
 id = "scenario.materialized-retention-activation"
-invariant = "Restored materialized branches retain their rows for the domain-clock lifetime begun at activation, independently of row event timestamps."
+invariant = "Restored materialized branches retain their rows for as long as the restored parametrizer partition holds their branches, independently of row event timestamps."
 invocation = "scenarios"
-scenario = "Restored materialized branches measure idle lifetime from activation time"
+scenario = "Restored materialized branches keep the restored partition's lifetime despite past event times"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -2254,9 +2254,9 @@ coverage = "Materialized branch retention after an independent cluster restart w
 examples = 2
 feature = "tests/features/cluster/backup_materialized.feature"
 id = "scenario.materialized-restart-retention"
-invariant = "Reopened materialized branches retain their rows for the domain-clock lifetime begun at activation, independently of row event timestamps."
+invariant = "Reopened materialized branches retain their rows for as long as the reopened parametrizer partition holds their branches, independently of row event timestamps."
 invocation = "scenarios"
-scenario = "Restarted materialized branches measure idle lifetime from activation time"
+scenario = "Restarted materialized branches keep the reopened partition's lifetime despite past event times"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -3368,9 +3368,9 @@ coverage = "Under scheduling stress: materialized branch retention after restore
 examples = 2
 feature = "tests/features/cluster/backup_materialized.feature"
 id = "stress.materialized-retention-activation"
-invariant = "Restored materialized branches retain their rows for the domain-clock lifetime begun at activation, independently of row event timestamps."
+invariant = "Restored materialized branches retain their rows for as long as the restored parametrizer partition holds their branches, independently of row event timestamps."
 invocation = "stress-restore-scenarios"
-scenario = "Restored materialized branches measure idle lifetime from activation time"
+scenario = "Restored materialized branches keep the restored partition's lifetime despite past event times"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
@@ -3378,9 +3378,9 @@ coverage = "Under scheduling stress: materialized branch retention after an inde
 examples = 2
 feature = "tests/features/cluster/backup_materialized.feature"
 id = "stress.materialized-restart-retention"
-invariant = "Reopened materialized branches retain their rows for the domain-clock lifetime begun at activation, independently of row event timestamps."
+invariant = "Reopened materialized branches retain their rows for as long as the reopened parametrizer partition holds their branches, independently of row event timestamps."
 invocation = "stress-scenarios"
-scenario = "Restarted materialized branches measure idle lifetime from activation time"
+scenario = "Restarted materialized branches keep the reopened partition's lifetime despite past event times"
 selections = ["deloxide-stress"]
 
 [[workload]]

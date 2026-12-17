@@ -114,6 +114,12 @@ module RubySuite
           NX::RestorationCause::REJECTED => 6,
           NX::RestorationCause::FAILED => 7,
         },
+        NX::RestorationWait => {
+          NX::RestorationWait::ANNOUNCEMENT => 1,
+          NX::RestorationWait::TRANSACTION_END => 2,
+          NX::RestorationWait::REQUEST_ANSWERED => 3,
+          NX::RestorationWait::RETRY => 4,
+        },
         NX::CellState => {
           NX::CellState::VALUE => 1,
           NX::CellState::NULL => 2,
