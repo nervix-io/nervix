@@ -69,6 +69,7 @@ mod validation;
 
 pub(crate) use branch_state_schemas::{
     BranchStateSchemas, WindowAccumulatorShape, WindowStateSchemas, WindowStateSkip,
+    deduplicator_skip_reason,
 };
 pub(crate) use creation_order::creation_order;
 pub(crate) use domain_activation_plan::{

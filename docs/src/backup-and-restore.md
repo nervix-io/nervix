@@ -298,7 +298,8 @@ It inventories WASM guest saves by processor and branch fingerprint, Kafka offse
 their partition count, branch lifecycle records by processor and branch count, and materialized
 relays by schema fingerprint, revision, fence, branch generation, row count and bounded Arrow
 groups. `FORMAT JSON` also lists every Kafka position by topic and partition. Deduplicator keyspaces
-are listed by branch fingerprint with their key count, groups, revision and schema fingerprint.
+are listed by branch fingerprint with their key count, groups, branch incarnation, revision and
+schema fingerprint.
 Window processor state is listed by branch fingerprint with its retained rows, groups, branch
 incarnation, next admission sequence, pending delayed histogram removals, revision, schema
 fingerprint and window model digest. Inferencer state lists the unit, branch fingerprint, model
@@ -326,7 +327,7 @@ domains:
   resource_versions:
   - resource=proto version=1 state=completed root_checksum=… manifest_checksum=… file_count=3 total_bytes=18204 archive_bytes=24576 created_by_node=node-1 created_at=2026-09-20 08:15:00 UTC archive=included blake3=…
   runtime_state:
-  - deduplicator=unique_payment_filter branch=4f2a… keys=1204 groups=1 revision=37 schema_fingerprint=…
+  - deduplicator=unique_payment_filter branch=4f2a… keys=1204 groups=1 incarnation=1 revision=37 schema_fingerprint=…
   - window_processor=latency_window branch=4f2a… rows=1 groups=1 incarnation=1 next_sequence=6 delayed_removals=4 revision=12 schema_fingerprint=… model=…
 ```
 
@@ -377,7 +378,8 @@ RESTORE DOMAIN payments FROM './payments.nvxb' WITHOUT SOURCE OFFSETS;
   [Archived Branch Keys](#archived-branch-keys).
 - A window whose restored window processor is not the archived window model, or whose branch
   incarnation is not the one the restored branch lifecycle holds for that branch, is skipped with a
-  warning naming the reason, and that branch's window starts empty.
+  warning naming the reason, and that branch's window starts empty. A deduplicator branch whose
+  incarnation is not the one that lifecycle holds is skipped the same way and starts without keys.
 - A state record whose header names another state kind than the manifest declares for its
   section, or a record version the reader does not support, is also skipped with a warning,
   together with the sections it owns. The archive reader still rejects malformed records of a
@@ -448,7 +450,9 @@ A deduplicator branch restores every archived key under the restored schema fing
 time the key was first seen in the source cluster. Each key is normalized as the restored
 `DEDUPLICATE ON` expressions key the values they produce, so a duplicate of an archived message is
 suppressed once the restored domain runs, and the key expires `MAX TIME` after its archived first
-sighting rather than after the restore. A window branch task re-admits the archived rows in their
+sighting rather than after the restore. The keys belong to the branch lifetime they were archived
+from: a branch the restored branch lifecycle holds in another lifetime starts without them, and the
+restore warns that it skipped them. A window branch task re-admits the archived rows in their
 admission order when it starts, which rebuilds every aggregate structure, including sketches, and
 then restores each linear histogram's pending delayed removals. A window that was partly filled at
 the cut therefore closes over rows from both sides of the backup. The window must still be the
@@ -497,7 +501,7 @@ routing could not reach.
 Planning checks every branch lifecycle entry and the branch of every WASM, deduplicator, window and inferencer
 descriptor whose entity the planned schedule holds under the archived schema fingerprint. A section
 skipped because its entity is absent or holds another schema fingerprint is not checked, while a
-window skipped only for its window model or branch incarnation still is. The conversion of a materialized relay checks the branch of each
+window skipped only for its window model or branch incarnation, or a deduplicator branch skipped only for its incarnation, still is. The conversion of a materialized relay checks the branch of each
 record identity as it reads it. A dry run runs the same checks, and a restore `WITHOUT STATE`
 installs no archived key and checks none. A key that does not belong refuses the whole restore
 before it changes anything. The refusal names the archive section, the lifecycle entry, descriptor
@@ -875,7 +879,7 @@ arrives.
 | `domains/<domain>/state/materialized_relay/<relay>/<unit>/descriptor.rkyv` | Domain/relay identity, raw schema fingerprint, revision, fence, branch generation, row and group counts | Every captured materialized relay unless `WITHOUT STATE` |
 | `domains/<domain>/state/materialized_relay/<relay>/<unit>/groups/<group>/identities.rkyv` | Typed branch keys and low/high watermarks for the group's rows | Every nonempty materialized group |
 | `domains/<domain>/state/materialized_relay/<relay>/<unit>/groups/<group>/columns.arrow` | Exact-schema Arrow IPC columns in identity order | With each identity group |
-| `domains/<domain>/state/deduplicator/<deduplicator>/<unit>/<branch>/descriptor.rkyv` | Deduplicator identity, schema fingerprint, typed branch key, revision, key count and group count | Every captured deduplicator branch unless `WITHOUT STATE` |
+| `domains/<domain>/state/deduplicator/<deduplicator>/<unit>/<branch>/descriptor.rkyv` | Deduplicator identity, schema fingerprint, typed branch key, revision, branch incarnation, key count and group count | Every captured deduplicator branch that published a key unless `WITHOUT STATE` |
 | `domains/<domain>/state/deduplicator/<deduplicator>/<unit>/<branch>/groups/<group>/keys.arrow` | Arrow IPC with one typed column per `DEDUPLICATE ON` expression and the `seen_at` timestamp of each key | Every nonempty deduplicator group |
 | `domains/<domain>/state/window_processor/<processor>/<unit>/<branch>/descriptor.rkyv` | Window identity, schema fingerprint, window model digest, typed branch key, revision, branch incarnation, row sequences and watermarks, group count, delayed histogram removals and whether the window is a final copy or a running copy with the domain time it was published at | Every captured window branch with a branch lifetime unless `WITHOUT STATE` |
 | `domains/<domain>/state/window_processor/<processor>/<unit>/<branch>/groups/<group>/input.arrow` | The retained input rows as Arrow IPC of the window's input relay schema | Every nonempty window group |
@@ -950,7 +954,7 @@ its format version, each a little-endian 16-bit integer. The rest is an
 | Branch lifecycle | 7 | 5 | The scheduled unit, owner kind, schema fingerprint, branch keys, last ingestion times and incarnations in LRU order |
 | Materialized relay descriptor | 8 | 4 | Domain and relay names, scheduled unit, schema fingerprint, revision, ownership fence, branch generation, row count and group count |
 | Materialized record identities | 9 | 5 | The scheduled unit and ordered row identities: an unparametrized identity or typed branch fields, and low/high ingestion watermarks |
-| Deduplicator keyspace descriptor | 10 | 5 | Domain and deduplicator names, scheduled unit, schema fingerprint, branch fingerprint and typed branch fields, revision, key count and group count |
+| Deduplicator keyspace descriptor | 10 | 6 | Domain and deduplicator names, scheduled unit, schema fingerprint, branch fingerprint and typed branch fields, revision, branch incarnation, absent for unparametrized work, key count and group count |
 | Window state descriptor | 11 | 6 | Domain and window processor names, scheduled unit, schema fingerprint, window model digest, branch fingerprint and typed branch fields, revision, branch incarnation, first and next admission sequence, each retained row's low/high ingestion watermarks, group count, each aggregate's structure: rebuilt from the retained rows, or a linear histogram with its delayed removals as expiry time and bucket, and the copy kind: final, holding every row the window confirmed, or running, with the domain time it was published at |
 | Inferencer state descriptor | 12 | 2 | Domain and inferencer names, scheduled unit, schema and pinned model fingerprints, typed branch key and fingerprint, nonzero branch incarnation, revision, ordered shapes and the exact raw section byte length and BLAKE3 digest |
 | Partition topology | 13 | 1 | The domain's captured external partition sets, each inherited parametrizer's partition epoch and grouping, the units still holding keys of a previous count, and the installed intake count of each per-partition ingestor |

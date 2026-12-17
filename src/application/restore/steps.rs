@@ -52,7 +52,7 @@ use crate::{
         resource::ImportedResourceVersion,
         session_service::SessionServiceImpl,
     },
-    registry::{PlannedDomain, RestorePlan},
+    registry::{PlannedDomain, RestorePlan, deduplicator_skip_reason},
     runtime::{
         RESTORE_STATE_CHUNK_BYTES, RESTORE_STATE_WORKING_BYTES, RestoredRuntimeState,
         StagedArtifact,
@@ -621,6 +621,17 @@ impl SessionServiceImpl {
                         else {
                             continue;
                         };
+                        if let Some(reason) =
+                            deduplicator_skip_reason(descriptor, lifecycles.iter().copied())
+                        {
+                            tracing::warn!(
+                                domain = %domain.target,
+                                entity = %descriptor.entity,
+                                reason,
+                                "skipped archived deduplicator state"
+                            );
+                            continue;
+                        }
                         #[cfg(feature = "testing")]
                         self.inner
                             .runtime

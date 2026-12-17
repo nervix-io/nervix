@@ -1023,7 +1023,7 @@ fn forced_recovery_replay_preserves_source_offsets_and_branch_processor_state() 
     );
     let deduplicator_key =
         DeduplicatorKey::new(vec![ReorderKeyPart::Utf8("order-123".to_string())]);
-    let mut deduplicator_keyspace = ReplicatedDeduplicatorState::keyspace(&deduplicator_state);
+    let mut deduplicator_keyspace = ReplicatedDeduplicatorState::keyspace(&deduplicator_state, 1);
     assert!(deduplicator_keyspace.reserve_new_key(
         deduplicator_key.clone(),
         Timestamp::from_unix_nanos(1),
@@ -1226,7 +1226,8 @@ fn forced_recovery_replay_preserves_source_offsets_and_branch_processor_state() 
             ReplicatedDeduplicatorState::new(deduplicator_placement, Some(deduplicator_snapshot))
                 .expect("preserved branch checkpoint should decode"),
         );
-        let mut restored_keyspace = ReplicatedDeduplicatorState::keyspace(&restored_deduplicator);
+        let mut restored_keyspace =
+            ReplicatedDeduplicatorState::keyspace(&restored_deduplicator, 1);
         assert!(!restored_keyspace.reserve_new_key(
             deduplicator_key,
             Timestamp::from_unix_nanos(2),
@@ -1326,7 +1327,7 @@ async fn deduplicator_snapshot_task_persists_published_keys_on_interval() {
             (),
         )
         .expect("persisted runtime should spawn a snapshot task");
-    let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state);
+    let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state, 1);
     assert!(keyspace.reserve_new_key(
         DeduplicatorKey::new(vec![ReorderKeyPart::Utf8("txn-1".to_string())]),
         Timestamp::from_unix_nanos(1),
@@ -1389,7 +1390,7 @@ async fn deduplicator_snapshot_task_persists_published_keys_after_the_branch_tas
             (),
         )
         .expect("persisted runtime should spawn a snapshot task");
-    let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state);
+    let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state, 1);
     assert!(keyspace.reserve_new_key(
         DeduplicatorKey::new(vec![ReorderKeyPart::Utf8("txn-1".to_string())]),
         Timestamp::from_unix_nanos(1),
@@ -1909,7 +1910,7 @@ async fn state_sync_request_returns_latest_snapshot_only_when_lsm_advances() {
         .await
         .expect("state sync request at the initial LSM should succeed");
     assert!(unchanged_initial.is_none());
-    let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state);
+    let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state, 1);
     assert!(keyspace.reserve_new_key(
         DeduplicatorKey::new(vec![ReorderKeyPart::Utf8("txn-1".to_string())]),
         Timestamp::from_unix_nanos(1),
@@ -2109,7 +2110,7 @@ fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: Mod
             unreachable!("this fixture constructs deduplicator and window publications")
         }
         PublishedBranchState::Deduplicator(state) => {
-            let mut keyspace = ReplicatedDeduplicatorState::keyspace(state);
+            let mut keyspace = ReplicatedDeduplicatorState::keyspace(state, 1);
             assert!(keyspace.reserve_new_key(
                 DeduplicatorKey::new(vec![ReorderKeyPart::Utf8("txn-1".to_string())]),
                 Timestamp::from_unix_nanos(1),
@@ -2163,7 +2164,7 @@ fn deduplicator_key_reservation_reports_new_and_duplicate_keys() {
         ReplicatedDeduplicatorState::new(placement, None)
             .expect("deduplicator state should initialize"),
     );
-    let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state);
+    let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state, 1);
     let seen_at = Timestamp::from_unix_nanos(1);
     let max_time = Duration::from_secs(600);
 
@@ -2836,9 +2837,7 @@ async fn evicting_a_window_branch_withdraws_the_state_of_the_unit_that_evicts_it
             .replicated_window_processor_states
             .contains_key(&placement)
     );
-    runtime
-        .release_evicted_window_state(&domain, &processor, unit, &branch)
-        .expect("the evicting unit's placement resolves");
+    runtime.release_departed_branch_state(&placement);
     assert!(
         !runtime
             .inner
@@ -2846,4 +2845,63 @@ async fn evicting_a_window_branch_withdraws_the_state_of_the_unit_that_evicts_it
             .contains_key(&placement),
         "the evicted branch's window state stays retained under its partition unit"
     );
+}
+
+/// An inferencer branch that left its unit without a task to end, since a key's claimant had it
+/// released, leaves no route here: this node no longer answers for tensors of a branch its
+/// partition removed. Its sibling keeps its own.
+#[nervix_primitives::test]
+async fn a_departed_inferencer_branch_leaves_no_route_at_its_unit() {
+    let runtime = Runtime::default();
+    let domain = DomainName::parse("payments").expect("the test domain is valid");
+    let processor = ModelName::parse("score_orders").expect("the test processor is valid");
+    let unit = nervix_models::Unit::partition(3);
+    runtime.publish_unit_state_assignment(
+        DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(domain.clone(), ModelKind::Inferencer, processor.clone()),
+            unit,
+        ),
+        ScheduledStateAssignment {
+            identity: ScheduledStateIdentity {
+                schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
+                inferencer_model: Some(nervix_models::InferencerModelFingerprint::from_digest(
+                    [9; 32],
+                )),
+                wasm_state_generations: None,
+            },
+            checkpoint_owners: None,
+        },
+    );
+    let placed = |tenant: &str| {
+        runtime
+            .state_placement_for_unit(
+                &domain,
+                RuntimeStateKind::Inferencer,
+                ModelKind::Inferencer,
+                processor.clone(),
+                unit,
+                crate::runtime::test_fixtures::string_branch_key("tenant", tenant),
+            )
+            .expect("the partition unit's tensors are placed")
+    };
+    let departed = placed("acme");
+    let sibling = placed("beta");
+    for placement in [&departed, &sibling] {
+        runtime.publish_state_replication_route(
+            placement,
+            ReplicatedState::Inferencer(Arc::new(ReplicatedInferencerState::from_generations(
+                placement.clone(),
+                crate::runtime::published_generation::PublishedGenerations::restored(0, None),
+            ))),
+        );
+    }
+
+    runtime.withdraw_released_branch_state(&departed);
+
+    let routing = &runtime.inner.state_replication_routing;
+    assert!(
+        routing.inferencer(&departed).is_none(),
+        "the node still answers for a departed branch's tensors"
+    );
+    assert!(routing.inferencer(&sibling).is_some());
 }
