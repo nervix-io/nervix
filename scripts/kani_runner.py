@@ -137,7 +137,7 @@ def launcher(source_dir: Path) -> list[str]:
     """The pinned build's own launcher, started as cargo starts a subcommand.
 
     `cargo kani` would let cargo choose: cargo searches Cargo's bin directory first when PATH does
-    not list it, as on a Boat runner, and there the released `cargo-kani` that `just install-kani`
+    not list it, as on some CI runners, and there the released `cargo-kani` that `just install-kani`
     installs answered instead of this build. The driver selects its pinned toolchain for the builds
     it starts."""
     return [str(source_dir / "scripts/cargo-kani"), "kani"]
