@@ -8,10 +8,10 @@ Feature: A node counts the batches its graphs hold and shows the total
   live node for its figures. Nothing waits on these figures and no limit applies to them.
 
   The batch below carries 8 ids of 4096 bytes each, 32 KiB, beside an amount and a tenant per row,
-  and its rows alternate between two tenants, so two branches hold them. A line counts the bytes
-  the batch's columns carry, so the relay's line lies between 32 KiB and 36 KiB. The total counts
-  the memory those columns were allocated in, which Arrow rounds up and a builder may have grown to
-  twice what it holds, so the relay's share of the total lies between 32 KiB and 72 KiB.
+  and its rows alternate between two tenant values, so two branches hold them. A line counts the
+  bytes the batch's columns carry, so the relay's line lies between 32 KiB and 36 KiB. The total
+  counts the memory those columns were allocated in, which Arrow rounds up and a builder may have
+  grown to twice what it holds, so the relay's share of the total lies between 32 KiB and 72 KiB.
 
   A client producer sends the batch encoded, 32 KiB to 36 KiB, under a credit of exactly that size.
   The credit's memory counts in the ingest line and the total of the node serving the producer from
@@ -82,15 +82,15 @@ Feature: A node counts the batches its graphs hold and shows the total
     And node "node-1" eventually shows every node holding "total" between 0 and 0 bytes
 
     # On one node, that node also serves the producer and runs its ingestor, so it holds the
-    # producer's one credit beside the relay's batch. On three, the producer is served by node-3
-    # and forwarded to node-1, which each hold their share of its credit, and node-2 holds the batch.
+    # producer's one credit beside the relay's batch. On three, the producer is served by node-3 and
+    # forwarded to node-1, which each hold their share of its credit, and node-2 holds the batch.
     #
-    # Once the relay lets the batch go, the emitter prepares one delivery per tenant, about 16 KiB
-    # each, from records of about as much. On one node it takes both tenants' rows at once and keeps
-    # both deliveries and their records, about 64 KiB. On three, each tenant's rows reach node-3 on
-    # their own, and while the first delivery is unsettled the emitter keeps that one delivery and
-    # its records, about 32 KiB, as the other tenant's rows wait among node-3's relays. A delivery
-    # counted twice would add its 16 KiB again, beyond either range.
+    # Once the relay lets the batch go, the emitter prepares one delivery per branch, about 16 KiB
+    # each, from records of about as much. On one node it takes both branches' rows at once and
+    # keeps both deliveries and their records, about 64 KiB. On three, each branch's rows reach
+    # node-3 on their own, and while the first delivery is unsettled the emitter keeps that one
+    # delivery and its records, about 32 KiB, as the other branch's rows wait among node-3's relays.
+    # A delivery counted twice would add its 16 KiB again, beyond either range.
     Examples:
       | cluster_size | relay_node | emitter_node | relay_total_low | relay_total_high | emitters_low | emitters_high |
       | 1            | node-1     | node-1       | 65536           | 110592           | 65536        | 73727         |
