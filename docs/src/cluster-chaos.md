@@ -385,8 +385,8 @@ inspection where a verdict depends on them:
 
 | Setting | Default deployment | Changed for |
 | --- | --- | --- |
-| Raft heartbeat, and the election window derived from it | 250 ms, so 1.5 to 3 seconds | 1.5 seconds, so 9 to 18 seconds, for `pause-resume`, `--fault owner-pause` and `--fault voter-pause`; 1 second for the one refused process of `prerequisite-refusal` |
-| Node unavailability timeout | 10 seconds | 15 seconds for the same pause deployments |
+| Raft heartbeat, and the election window derived from it | 250 ms, so 1.5 to 3 seconds | 1.5 seconds, so 9 to 18 seconds, for `pause-resume`, `--fault owner-pause` and other `--fault voter-pause` deployments outside `domain-time`; 1 second for the one refused process of `prerequisite-refusal` |
+| Node unavailability timeout | 10 seconds | 15 seconds for `pause-resume`, `--fault owner-pause` and `--fault voter-pause` |
 | Raft snapshot entry threshold, covered log entries retained | 10,000; 1,000 | 64; 16 for `stale-follower` |
 | State snapshot interval, replica count | 30 seconds; 0 | 1 second, and on three nodes one replica, for `stateful` and `lifetimes`; one replica for `restore-fault` and `restore-volume` |
 | Command retry validity | 15 minutes | 3 minutes for `restore-fault --fault reclamation-owner-crash` |
@@ -2832,10 +2832,13 @@ order:
 - `cluster-restart` kills every node and starts each from its own volume
 - `none` observes the healthy domain
 
-Before each round, one acknowledged `RELOCATE` moves the paced graph onto another node, or onto the
-voter itself for a graceful stop, and the cluster must be settled and connected. While a fault holds
-away from the graph, its windows must keep closing. After each round, the cluster must settle, every
-observer must tick again, and windows must close again.
+Before a crash, pause or partition, the controller drains the target voter, moving the branch
+ownership held by its parametrizer along with any other scheduled work. It uncordons the voter
+before the fault and uses `RELOCATE` to put the paced graph's readers, relays, window and writer on
+another node. A graceful stop starts with those components on the voter itself. The cluster must
+be settled and connected before the fault. While a fault holds away from the graph, its windows
+must keep closing. After each round, the cluster must settle, every observer must tick again, and
+windows must close again.
 
 **The clock verdict.** `verify-clock-evidence.sh` judges what the observers recorded, with these
 requirements:
