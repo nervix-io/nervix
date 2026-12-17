@@ -980,7 +980,6 @@ mod sealing_tests {
 
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests {
-    use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_model_harness::shuttle::check_interleavings;
     use nervix_primitives::{
         sync::{Arc, Mutex as SecretCell},
