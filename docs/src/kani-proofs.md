@@ -404,9 +404,9 @@ Every pull request runs `just validate-kani` in the first CI validation shard, s
 cannot drift from its harness unnoticed. The complete inventory runs only for a pull request
 labeled `kani`, in the `kani` job of the Check workflow. On December 11, 2026, the product owner
 chose a label if the full suite took substantially longer than the unit tests, and the measurements
-showed it did: on a `boat-large` runner in Check run 49011125460, the proof packages' 90 unit tests
-took 52 seconds with their build, while discovery and the 24 proofs took 4 minutes 11 seconds, 2
-minutes 3 seconds of it in the solver.
+showed it did: on the prior 8-vCPU runner in Check run 49011125460, the proof packages' 90 unit
+tests took 52 seconds with their build, while discovery and the 24 proofs took 4 minutes 11
+seconds, 2 minutes 3 seconds of it in the solver.
 
 A change carries the label when it touches a registered proof, a decision a proof checks, or the
 Kani tooling: the inventory, the runner, the evidence reader, the installer, the wrapper patch or a
@@ -424,9 +424,9 @@ complete:
    counterexamples as `kani-results` whatever the verdict.
 
 The job's 30-minute limit leaves room for a growing inventory beside its measured 7 minutes 41
-seconds, which peaked at 3.4 GiB of the runner's 16 GB. A proof solves on one CPU, so a larger
-runner would shorten only the verifier's build. [CI labels](./developing-nervix.md#ci-labels) lists
-the label beside the others.
+seconds, which peaked at 3.4 GiB of the prior 8-vCPU runner's 16 GB. A proof solves on one CPU,
+so a larger runner would shorten only the verifier's build.
+[CI labels](./developing-nervix.md#ci-labels) lists the label beside the others.
 
 ## Release Records
 
