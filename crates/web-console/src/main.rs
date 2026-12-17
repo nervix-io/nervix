@@ -1885,6 +1885,12 @@ struct ResourceVersionView {
 }
 
 impl ConsoleConnectionState {
+    /// Whether a leader served the current connection, however the cluster's leadership changed on
+    /// it since.
+    fn was_served(self) -> bool {
+        self == Self::Connected
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Connecting => "CONNECTING",
@@ -3085,8 +3091,10 @@ async fn run_websocket_session(
                     // The connection adopted the pacing its node announced.
                     reconnect_delay = signals.pacing.get_untracked().retry().first();
                     auth_error.set(None);
-                    if requests.is_served_by_leader() {
-                        // The session arrived, so a later redirect starts a chain of its own.
+                    if state.get_untracked().was_served() {
+                        // The session arrived at a leader, so the redirect that follows starts a
+                        // chain of its own, also when that leader lost the lead before it could
+                        // name the next one.
                         consoles.paused_at(leader.console().as_deref());
                     }
                     requests.end_connection();
@@ -3829,7 +3837,7 @@ fn apply_leadership(
             return follow_or_miss_leader(signals, state, requests, redirect);
         }
     };
-    let already_served = state.get_untracked() == ConsoleConnectionState::Connected;
+    let already_served = state.get_untracked().was_served();
     // A node that leads again tells a session it already served. The terminal says so only when it
     // had said that no leader is known.
     if !already_served || requests.last_unresolved_redirect.is_some() {
@@ -4869,7 +4877,7 @@ fn follow_or_miss_leader(
     }
     requests.miss_leader(redirect);
     signals.leader.no_leader_known();
-    let already_served = state.get_untracked() == ConsoleConnectionState::Connected;
+    let already_served = state.get_untracked().was_served();
     if !already_served {
         state.set(ConsoleConnectionState::Waiting);
     }

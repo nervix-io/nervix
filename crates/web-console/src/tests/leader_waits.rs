@@ -148,6 +148,23 @@ fn a_session_goes_to_the_leader_as_soon_as_its_node_can_name_the_leaders_console
         let named = Leadership::Remote(leader_endpoints(Some(LEADER_CONSOLE)));
         let step = session.told(named);
         assert!(matches!(step, SessionStep::Redirect(console) if console == leader_console()));
+        assert!(
+            !session.state.get_untracked().was_served(),
+            "no leader served this connection, so being sent back here can mean that nodes \
+             disagree"
+        );
+    });
+}
+
+#[test]
+fn a_session_a_leader_served_stays_served_until_it_is_sent_to_the_next_leader() {
+    Owner::new().with(|| {
+        let mut session = Session::served();
+        session.told(Leadership::Unknown);
+        let named = Leadership::Remote(leader_endpoints(Some(LEADER_CONSOLE)));
+        let step = session.told(named);
+        assert!(matches!(step, SessionStep::Redirect(console) if console == leader_console()));
+        assert!(session.state.get_untracked().was_served());
     });
 }
 

@@ -39,6 +39,27 @@ Feature: The web console continues when the event it waits for happens
     And within "20s" of timestamp placeholder "leadership moved" selector ".subscription-tab[data-subscription-name='watching'][data-subscription-state='active']" contains "ITEMS"
     And within "20s" of timestamp placeholder "leadership moved" selector ".terminal" contains "quiesce level: DYNAMIC; planned relocations: 0"
 
+  # The page was opened on the node that leads next, which had sent it to the old leader. Being sent
+  # back can mean that two nodes disagree about the leader, and then the console pauses first. Here a
+  # leader served it in between, so it goes back at once. The old leader says that no leader is known
+  # before it names the next one, and the session counts as served all the same.
+  Scenario: The console goes back without pausing to the node it was opened on once that node leads
+    Given node-1 starts with web-console-retry-max-backoff = 60s
+    And node-1 starts with web-console-retry-backoff = 60s
+    And node-2 starts with web-console-retry-max-backoff = 60s
+    And node-2 starts with web-console-retry-backoff = 60s
+    And node-3 starts with web-console-retry-max-backoff = 60s
+    And node-3 starts with web-console-retry-backoff = 60s
+    And a 3 node nervix cluster is started
+    Then the current leader node is saved as placeholder "old_leader"
+    And a node other than placeholder "old_leader" is saved as placeholder "own_node"
+    When the web console is opened on node "{{own_node}}"
+    Then selector ".topbar-status .pill.ok" contains "CONNECTED"
+    And selector ".terminal" contains "connected to leader '{{old_leader}}'"
+    When leadership is transferred from node "{{old_leader}}" to node "{{own_node}}"
+    And the current time is saved as timestamp placeholder "leadership moved"
+    Then within "20s" of timestamp placeholder "leadership moved" selector ".terminal" contains "connected to leader '{{own_node}}'"
+
   # The leader that serves the page is cut off from its peers, so it can decide nothing the operator
   # starts, and the others elect another leader. Once it learns that, it answers that it does not lead
   # and sends the session on: that is the event the command, the upload and the restore wait for. An
