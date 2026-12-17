@@ -1180,13 +1180,17 @@ fn resolved_start_point(arbitrary: &mut Arbitrary<'_>) -> DomainStartPoint {
 
 /// What a command admitted under `reference` applies: a domain to create, a statement applied
 /// through a transaction of its own, a transaction request, any other statement, a domain to stop
-/// or start, a user to create, a node to drop, or a restore. A statement of its own is a `BACKUP`
-/// as often as any other statement, and a start has recorded the revision of its start or not.
+/// or start, a user to create, a node to drop, a continuation secret rotation, or a restore. A
+/// statement of its own is a `BACKUP` as often as any other statement, a start has recorded the
+/// revision of its start or not, and a rotation the generation it installed or not.
 fn command_execution_effect(
     arbitrary: &mut Arbitrary<'_>,
     reference: &CommandExecutionReference,
 ) -> CommandExecutionEffect {
-    match arbitrary.entropy().byte() % 15 {
+    match arbitrary.entropy().byte() % 16 {
+        15 => CommandExecutionEffect::RotateContinuationSecret {
+            rotated: optional(arbitrary, Arbitrary::positive_u64),
+        },
         14 => resolve_operation_effect(arbitrary),
         13 => CommandExecutionEffect::StartDomain {
             start: nervix_models::StartDomain {
@@ -1442,7 +1446,8 @@ fn command_execution_result(
         | CommandExecutionEffect::RotateLicenseClusterKey { .. }
         | CommandExecutionEffect::ReleaseLicense { .. }
         | CommandExecutionEffect::ActivateLicense { .. }
-        | CommandExecutionEffect::DropNode { .. } => {}
+        | CommandExecutionEffect::DropNode { .. }
+        | CommandExecutionEffect::RotateContinuationSecret { .. } => {}
     }
     result
 }
@@ -2145,6 +2150,7 @@ fn command_of(arbitrary: &mut Arbitrary<'_>, variant: CommandVariant) -> Consens
             secret: continuation_secret_bytes(arbitrary),
         },
         CommandVariant::RotateContinuationSecret => ConsensusCommand::RotateContinuationSecret {
+            reference: arbitrary.retry_reference(),
             secret: continuation_secret_bytes(arbitrary),
         },
         CommandVariant::BeginClusterKeyRotation => ConsensusCommand::BeginClusterKeyRotation {
@@ -2508,7 +2514,7 @@ fn seeded_bytes(seed: u64, length: usize) -> Vec<u8> {
 
 /// Every variant and shape of the transaction, commit plan, report and command execution records
 /// [`state_machine`] promises to reach, as [`RecordWalk`] names them.
-const EXPECTED_RECORDS: [&str; 59] = [
+const EXPECTED_RECORDS: [&str; 61] = [
     "ReplicatedTransaction::session",
     "ReplicatedTransaction::command",
     "ReplicatedTransaction::latest_preview",
@@ -2553,6 +2559,8 @@ const EXPECTED_RECORDS: [&str; 59] = [
     "CommandExecutionEffect::RotateLicenseClusterKey",
     "CommandExecutionEffect::ReleaseLicense",
     "CommandExecutionEffect::DropNode",
+    "CommandExecutionEffect::RotateContinuationSecret",
+    "CommandExecutionEffect::RotateContinuationSecret::rotated",
     "CommandExecutionEffect::Restore",
     "RestoreExecution::completed_steps",
     "RestoreExecution::restored_users",
@@ -2766,6 +2774,12 @@ impl RecordWalk {
                 self.see("CommandExecutionEffect::CreateUser");
             }
             CommandExecutionEffect::DropNode { .. } => self.see("CommandExecutionEffect::DropNode"),
+            CommandExecutionEffect::RotateContinuationSecret { rotated } => {
+                self.see("CommandExecutionEffect::RotateContinuationSecret");
+                if rotated.is_some() {
+                    self.see("CommandExecutionEffect::RotateContinuationSecret::rotated");
+                }
+            }
             CommandExecutionEffect::Restore(restore) => {
                 self.see("CommandExecutionEffect::Restore");
                 if !restore.completed_steps().is_empty() {

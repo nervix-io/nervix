@@ -1115,9 +1115,12 @@ archive carries it, so a restored cluster keeps sealing with its own.
 `InstallContinuationSecret` installs the first secret, under generation 1. The leader's maintenance
 proposes it whenever the committed state holds none, as a newly formed cluster's does, and the first
 committed secret wins: a later proposal changes nothing and its unused bytes are dropped.
-`RotateContinuationSecret` replaces the secret under the next generation, which `ROTATE
-CONTINUATION SECRET` proposes. Both commands draw their bytes from the cryptography boundary before
-proposing, so applying them reads no randomness and every node applies the same secret. Their log
+`RotateContinuationSecret` replaces the secret under the next generation for the applying `ROTATE
+CONTINUATION SECRET` execution it names, and records that generation in the execution's effect in
+the same write. A second proposal of the same rotation, by a leader that resumed the execution,
+changes nothing, and one whose execution is not an applying rotation is refused with
+`ContinuationSecretExecutionMissing`. Both commands draw their bytes from the cryptography boundary
+before proposing, so applying them reads no randomness and every node applies the same secret. Their log
 entries and the applied record carry the bytes; their labels and the record's diagnostics never do.
 
 Recovery reads the singleton with the rest of the applied state, and snapshot installation carries

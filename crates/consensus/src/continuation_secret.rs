@@ -3,7 +3,8 @@
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** The replicated secret record, its first installation, its replacement under the
-//!   next generation, and the derivation of a key from it.
+//!   next generation, recorded in the execution that asked for it, and the derivation of a key
+//!   from it.
 //! - **Depends on.** The cryptography boundary's randomness, key derivation and secret cells, and
 //!   consensus state.
 //! - **Must not know.** How a continuation is encoded or sealed, statements, sessions or reads.
@@ -20,14 +21,15 @@ use std::{fmt, num::NonZeroU64};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_crypto::{kdf, random, secret::SecretBytes};
+use nervix_models::CommandExecutionReference;
 use nervix_primitives::sync::Arc;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize as _;
 
 use crate::{
-    AppliedConsensusCommand, ConsensusCommand, ConsensusError, Observer, Proposer,
-    StateMachineChanges, StateMachineData,
+    AppliedConsensusCommand, CommandExecutionEffect, CommandExecutionState, ConsensusCommand,
+    ConsensusConflict, ConsensusError, Observer, Proposer, StateMachineChanges, StateMachineData,
 };
 
 /// The width of the continuation secret, in bytes.
@@ -170,17 +172,41 @@ pub(super) fn install(
 }
 
 /// Replaces the continuation secret with `secret`, under the generation after the current one, or
-/// under generation 1 when the cluster holds none yet.
+/// under generation 1 when the cluster holds none yet, for the `ROTATE CONTINUATION SECRET`
+/// execution `reference` names. The same write records the installed generation in that execution,
+/// so a second proposal of the same rotation, by a leader that resumed it, changes nothing.
 pub(super) fn rotate(
     state: &mut StateMachineData,
+    reference: &CommandExecutionReference,
     secret: &ContinuationSecretBytes,
 ) -> AppliedConsensusCommand {
+    let Some(mut execution) = state.command_executions.get(reference).cloned() else {
+        return AppliedConsensusCommand::conflict(
+            ConsensusConflict::ContinuationSecretExecutionMissing,
+        );
+    };
+    let CommandExecutionState::Applying { effect, .. } = &mut execution.state else {
+        return AppliedConsensusCommand::conflict(
+            ConsensusConflict::ContinuationSecretExecutionMissing,
+        );
+    };
+    let CommandExecutionEffect::RotateContinuationSecret { rotated } = effect.as_mut() else {
+        return AppliedConsensusCommand::conflict(
+            ConsensusConflict::ContinuationSecretExecutionMissing,
+        );
+    };
+    if rotated.is_some() {
+        // An earlier proposal of this same rotation applied and recorded its generation.
+        return AppliedConsensusCommand::applied(StateMachineChanges::default());
+    }
     let generation = match &state.continuation_secret {
         Some(current) => current.generation.checked_add(1).assured(
             "a rotation is one committed entry, and a cluster commits far fewer than 2^64 entries",
         ),
         None => NonZeroU64::MIN,
     };
+    *rotated = Some(generation);
+    state.command_executions.replace(execution);
     state.continuation_secret = Some(Arc::new(ContinuationSecretRecord {
         generation,
         secret: secret.clone(),
@@ -213,11 +239,17 @@ impl Proposer {
         Self::applied_response(response.data)
     }
 
-    /// Proposes fresh secret bytes in place of the continuation secret, under its next generation.
-    pub async fn rotate_continuation_secret(&self) -> error_stack::Result<(), ConsensusError> {
+    /// Proposes fresh secret bytes in place of the continuation secret, under its next generation,
+    /// for the applying `ROTATE CONTINUATION SECRET` execution `reference`. A rotation that
+    /// execution already applied stays the one it recorded.
+    pub async fn rotate_continuation_secret(
+        &self,
+        reference: CommandExecutionReference,
+    ) -> error_stack::Result<(), ConsensusError> {
         let response = self
             .inner
             .client_write(ConsensusCommand::RotateContinuationSecret {
+                reference,
                 secret: ContinuationSecretBytes::random(),
             })
             .await?;

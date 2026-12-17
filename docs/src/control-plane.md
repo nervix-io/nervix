@@ -1283,10 +1283,11 @@ It runs outside domain transactions, as an admitted command under its execution 
 leader draws 256 new random bits and commits them under the next generation of the secret; the
 command answers `continuation secret rotated` once every live node applied the change, so a
 continuation sealed before it is refused as `stale_continuation` through any node, and a read that
-starts after it pages normally. A resumed command that rotates again only invalidates the same
-continuations once more. [State Inspection](state-inspection.md#sealing) owns how a continuation is
-sealed and [Consensus Storage](consensus-storage-and-replication.md#the-continuation-secret) owns the
-record.
+starts after it pages normally. The write that replaces the secret records the new generation in
+the command's execution, so a command the next leader resumes after a leader change only waits for
+that generation and never rotates again. [State Inspection](state-inspection.md#sealing) owns how a
+continuation is sealed and [Consensus
+Storage](consensus-storage-and-replication.md#the-continuation-secret) owns the record.
 
 ## Cluster Policy Administration
 

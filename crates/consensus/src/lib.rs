@@ -464,8 +464,11 @@ pub enum ConsensusCommand {
     InstallContinuationSecret {
         secret: ContinuationSecretBytes,
     },
-    /// Replaces the continuation secret under its next generation.
+    /// Replaces the continuation secret under its next generation for the `ROTATE CONTINUATION
+    /// SECRET` execution `reference` names, which records that generation in the same write, so a
+    /// second proposal of the same rotation changes nothing.
     RotateContinuationSecret {
+        reference: nervix_models::CommandExecutionReference,
         secret: ContinuationSecretBytes,
     },
     BeginClusterKeyRotation {
@@ -848,6 +851,8 @@ pub enum ConsensusConflict {
     ClusterParametersUnseeded,
     #[error("the admitted ALTER CLUSTER SET execution is unavailable")]
     ClusterParameterExecutionMissing,
+    #[error("the admitted ROTATE CONTINUATION SECRET execution is unavailable")]
+    ContinuationSecretExecutionMissing,
     #[error("{issue}")]
     InvalidClusterParameter {
         issue: nervix_models::ClusterParameterError,
@@ -7030,8 +7035,8 @@ fn apply_consensus_command_at(
         ConsensusCommand::InstallContinuationSecret { secret } => {
             return continuation_secret::install(state, secret);
         }
-        ConsensusCommand::RotateContinuationSecret { secret } => {
-            return continuation_secret::rotate(state, secret);
+        ConsensusCommand::RotateContinuationSecret { reference, secret } => {
+            return continuation_secret::rotate(state, reference, secret);
         }
         ConsensusCommand::BeginClusterKeyRotation {
             identity,

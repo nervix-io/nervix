@@ -2,8 +2,9 @@
 //! finds none, and replacing it with `ROTATE CONTINUATION SECRET`.
 //!
 //! Layer: control plane.
-//! - **Owns.** The leader maintenance step that commits a missing secret, and the rotation command
-//!   with its wait for every live node to adopt the new secret.
+//! - **Owns.** The leader maintenance step that commits a missing secret, and the rotation command,
+//!   which rotates once under its execution reference, with its wait for every live node to adopt
+//!   the new secret.
 //! - **Depends on.** The consensus proposer's secret operations, the leader's maintenance pass and
 //!   the completion barrier.
 //! - **Must not know.** The secret's bytes, key derivation, or how a continuation is sealed.
@@ -16,6 +17,9 @@
     )
 )]
 
+use std::num::NonZeroU64;
+
+use nervix_models::CommandExecutionReference;
 use tracing::warn;
 
 use super::{
@@ -49,10 +53,22 @@ impl SessionServiceImpl {
         });
     }
 
-    /// `ROTATE CONTINUATION SECRET`: replaces the secret under its next generation and answers once
-    /// every live node applied it, so a continuation sealed before is refused through any node.
-    pub(in crate::application) async fn rotate_continuation_secret(&self) -> CommandResult {
-        if let Err(error) = self.inner.consensus.rotate_continuation_secret().await {
+    /// `ROTATE CONTINUATION SECRET`, admitted under `reference`: replaces the secret under its
+    /// next generation and answers once every live node applied it, so a continuation sealed before
+    /// is refused through any node. An execution that already `rotated` the secret, which a leader
+    /// resumes after a leader change, only waits for that generation and never rotates again.
+    pub(in crate::application) async fn rotate_continuation_secret(
+        &self,
+        reference: &CommandExecutionReference,
+        rotated: Option<NonZeroU64>,
+    ) -> CommandResult {
+        if rotated.is_none()
+            && let Err(error) = self
+                .inner
+                .consensus
+                .rotate_continuation_secret(reference.clone())
+                .await
+        {
             return self
                 .consensus_report_response(
                     &error,

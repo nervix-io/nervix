@@ -2,9 +2,10 @@
 //! production owner.
 //!
 //! Layer: test harness.
-//! - **Owns.** Checks that the first committed secret wins, that a rotation advances the generation
-//!   and replaces the bytes, that keys follow the secret and the input, and that no diagnostic
-//!   shows the bytes.
+//! - **Owns.** Checks that the first committed secret wins, that a rotation advances the generation,
+//!   replaces the bytes and records its generation in its execution, that a rotation proposed
+//!   again or without its execution changes nothing, that keys follow the secret and the input,
+//!   and that no diagnostic shows the bytes.
 //! - **Depends on.** The secret's owner and the consensus state it changes.
 //! - **Must not know.** Raft scheduling, storage, or how a continuation is sealed.
 
@@ -13,9 +14,13 @@
     nervix::layer(harness, reason = "owns continuation secret verification")
 )]
 
-use meticulous::OptionExt as _;
+use std::time::Duration;
+
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_models::{Timestamp, UserName};
 
 use super::*;
+use crate::{CommandExecution, CommandExecutionAdmissionPolicy, ConsensusResponse};
 
 /// A secret whose every byte is `byte`, so a diagnostic that showed the bytes would show it.
 fn secret(byte: u8) -> ContinuationSecretBytes {
@@ -29,6 +34,46 @@ fn installed(state: &StateMachineData) -> ContinuationSecret {
             .clone()
             .assured("the test installed a secret before reading it"),
     )
+}
+
+/// Admits the execution `name` applying `effect`, as the session admits a persistent command.
+fn admit(
+    state: &mut StateMachineData,
+    name: &str,
+    effect: CommandExecutionEffect,
+) -> CommandExecutionReference {
+    let reference =
+        CommandExecutionReference::parse(name).assured("the test execution reference is valid");
+    let execution = CommandExecution::applying(
+        reference.clone(),
+        UserName::parse("operator").assured("the fixture user is valid"),
+        None,
+        [3; 32],
+        Timestamp::from_unix_nanos(1),
+        effect,
+    );
+    let policy = CommandExecutionAdmissionPolicy::at(
+        Timestamp::from_unix_nanos(1),
+        Duration::from_secs(60),
+        16,
+    );
+    state.command_executions.insert_admitted(execution, &policy);
+    reference
+}
+
+fn admit_rotation(state: &mut StateMachineData, name: &str) -> CommandExecutionReference {
+    admit(
+        state,
+        name,
+        CommandExecutionEffect::RotateContinuationSecret { rotated: None },
+    )
+}
+
+/// The generation the rotation `reference` recorded, once it applied.
+fn recorded(state: &StateMachineData, reference: &CommandExecutionReference) -> Option<u64> {
+    let execution = state.command_executions.get(reference)?;
+    let generation = execution.continuation_secret_rotation()?;
+    Some(generation.get())
 }
 
 #[test]
@@ -49,19 +94,29 @@ fn the_first_committed_secret_wins_and_a_later_installation_changes_nothing() {
 }
 
 #[test]
-fn a_rotation_replaces_the_secret_under_the_next_generation() {
+fn a_rotation_replaces_the_secret_under_the_next_generation_and_records_it() {
     let mut state = StateMachineData::default();
-    rotate(&mut state, &secret(0x01));
+    let first_rotation = admit_rotation(&mut state, "rotation.1");
+    assert_eq!(
+        rotate(&mut state, &first_rotation, &secret(0x01)).response,
+        ConsensusResponse::Applied
+    );
     let first = installed(&state);
     assert_eq!(
         first.generation(),
         NonZeroU64::MIN,
         "a cluster that held no secret takes its first from a rotation"
     );
+    assert_eq!(recorded(&state, &first_rotation), Some(1));
 
-    rotate(&mut state, &secret(0x02));
+    let second_rotation = admit_rotation(&mut state, "rotation.2");
+    assert_eq!(
+        rotate(&mut state, &second_rotation, &secret(0x02)).response,
+        ConsensusResponse::Applied
+    );
     let second = installed(&state);
     assert_eq!(second.generation().get(), 2);
+    assert_eq!(recorded(&state, &second_rotation), Some(2));
     assert!(
         !second
             .derive_key(b"fixed input")
@@ -75,6 +130,60 @@ fn a_rotation_replaces_the_secret_under_the_next_generation() {
         2,
         "an installation never replaces a rotated secret"
     );
+}
+
+#[test]
+fn a_rotation_proposed_again_by_a_resuming_leader_changes_nothing() {
+    let mut state = StateMachineData::default();
+    install(&mut state, &secret(0x01));
+    let rotation = admit_rotation(&mut state, "rotation.1");
+    assert_eq!(
+        rotate(&mut state, &rotation, &secret(0x02)).response,
+        ConsensusResponse::Applied
+    );
+    let rotated = installed(&state);
+    assert_eq!(rotated.generation().get(), 2);
+
+    // The leader that resumes the execution proposes its own fresh bytes under the same reference.
+    assert_eq!(
+        rotate(&mut state, &rotation, &secret(0x03)).response,
+        ConsensusResponse::Applied
+    );
+    let after = installed(&state);
+    assert_eq!(after.generation().get(), 2, "the rotation applied once");
+    assert!(
+        after
+            .derive_key(b"fixed input")
+            .constant_time_eq(&rotated.derive_key(b"fixed input")),
+        "the secret the first proposal installed stays"
+    );
+    assert_eq!(recorded(&state, &rotation), Some(2));
+}
+
+#[test]
+fn a_rotation_without_its_applying_execution_changes_nothing() {
+    let mut state = StateMachineData::default();
+    install(&mut state, &secret(0x01));
+    let unknown = CommandExecutionReference::parse("unknown.1")
+        .assured("the test execution reference is valid");
+    let statement =
+        nervix_models::Statement::RotateContinuationSecret(nervix_models::RotateContinuationSecret);
+    let another_effect = admit(
+        &mut state,
+        "statement.1",
+        CommandExecutionEffect::Statement {
+            source: "ROTATE CONTINUATION SECRET;".to_owned(),
+            statement: Box::new(statement),
+        },
+    );
+    for reference in [unknown, another_effect] {
+        assert_eq!(
+            rotate(&mut state, &reference, &secret(0x02)).response,
+            ConsensusResponse::Conflict(ConsensusConflict::ContinuationSecretExecutionMissing),
+            "{reference}"
+        );
+        assert_eq!(installed(&state).generation(), NonZeroU64::MIN);
+    }
 }
 
 #[test]
@@ -92,6 +201,8 @@ fn a_key_follows_the_secret_and_the_complete_input() {
 fn no_diagnostic_shows_the_secret_bytes() {
     let mut state = StateMachineData::default();
     install(&mut state, &secret(0xab));
+    let reference = CommandExecutionReference::parse("rotation.1")
+        .assured("the test execution reference is valid");
     let record = state
         .continuation_secret
         .clone()
@@ -109,12 +220,14 @@ fn no_diagnostic_shows_the_secret_bytes() {
         format!(
             "{:?}",
             ConsensusCommand::RotateContinuationSecret {
+                reference: reference.clone(),
                 secret: secret(0xab)
             }
         ),
         format!(
             "{}",
             ConsensusCommand::RotateContinuationSecret {
+                reference,
                 secret: secret(0xab)
             }
         ),
