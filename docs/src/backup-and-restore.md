@@ -815,8 +815,9 @@ describes the dialog itself.
   that is another node. It hands the archive to the browser as a download only once its size and BLAKE3
   digest match the backup's summary, under the last component of the file the statement names.
   A download that fails in transport starts again from the first byte after a pause of the node's
-  `--web-console-restoration-backoff`, one second by default, for as long as the archive is
-  retained: until the instant the backup's summary names. A download the server refuses ends with
+  `--web-console-restoration-backoff`, one second by default, or as soon as the console's session
+  names a leader, for as long as the archive is retained: until the instant the backup's summary
+  names. A download the server refuses ends with
   its reason, and the backup itself completed.
 - **A reload resumes a backup.** The browser tab records the backup's execution reference, query
   text, and domain until its archive is downloaded. A reloaded page sends the backup again under
@@ -834,8 +835,9 @@ describes the dialog itself.
   archive. A redirect streams it again to the leader, and a lost connection or an unknown outcome
   streams it again from its first byte, until the reference's retry validity ends: the committed
   `COMMAND_RETRY_VALIDITY`, 15 minutes by default, after the console issued the reference. After
-  that the console reports the outcome as unknown and names the reference. The node's
-  [web console pacing](node-settings.md#web-console-pacing) sets the pause between attempts and
+  that the console reports the outcome as unknown and names the reference. An attempt answered
+  without a leader is repeated as soon as the console's session names one. The node's
+  [web console pacing](node-settings.md#web-console-pacing) sets the pause after any other attempt and
   how long each frame and reply may take. An attempt that sent the whole archive without
   learning the outcome, or an answer that the outcome is not known yet, may have had the restore
   admitted. The console then also reports the outcome as unknown under the reference, never as

@@ -204,6 +204,7 @@ use crate::common::{
         ScenarioWeight, prioritize_features,
     },
     scenario_shard::{ScenarioShard, ScenarioShardArgs},
+    scenario_steps::StepPublisher,
     server_process::{
         HeldResourceUpload, HeldUploadProgress, ServerProcess, ServerProcessHttpLoad,
         ServerProcessLaunch, ServerProcessOption, describe_exit,
@@ -328,6 +329,7 @@ mod waiting_operations;
 mod wasm_state_inspection;
 mod web_console_command_retry;
 mod web_console_connections;
+mod web_console_event_waits;
 mod web_console_request_window;
 mod web_console_restore_faults;
 mod web_console_unreadable;
@@ -16068,6 +16070,31 @@ async fn then_consensus_connectivity_restored_once_node_led(
                  {error}"
             )
         });
+}
+
+#[when(expr = "another task holds the gossip state of node {string} for {string} at a time")]
+async fn when_gossip_state_is_held_in_turns(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    hold: String,
+) {
+    let hold = parse_duration_text(&hold).expect("step duration must be a valid duration");
+    let node_id = crate::common::cluster::node_name(&expand_placeholders(world, &node_id));
+    world
+        .fault_injection
+        .hold_gossip_state_in_turns(node_id.clone(), hold);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(30),
+        world.fault_injection.wait_for_gossip_state_turn(&node_id),
+    )
+    .await
+    .expect("no task took the gossip state of the node");
+}
+
+#[when(expr = "the gossip state of node {string} is left free")]
+async fn when_gossip_state_is_left_free(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = crate::common::cluster::node_name(&expand_placeholders(world, &node_id));
+    world.fault_injection.leave_gossip_state_free(&node_id);
 }
 
 #[when(expr = "gossip exchanges involving node {string} are restored")]
@@ -37990,10 +38017,6 @@ async fn then_named_client_observes_refused_restoration(
     subscription_name: String,
     cause: String,
 ) {
-    let duration =
-        parse_duration_text(&duration).assured("the restoration deadline is a valid duration");
-    let client_name = expand_placeholders(world, &client_name);
-    let subscription_name = expand_placeholders(world, &subscription_name);
     let expected_cause = match cause.as_str() {
         "InTransaction" => nervix_client_core::SubscriptionRestorationCause::InTransaction,
         "InvalidStatement" => nervix_client_core::SubscriptionRestorationCause::InvalidStatement,
@@ -38002,6 +38025,54 @@ async fn then_named_client_observes_refused_restoration(
         "Unavailable" => nervix_client_core::SubscriptionRestorationCause::Unavailable,
         other => panic!("the scenario names a restoration cause the client does not have: {other}"),
     };
+    let failure =
+        named_client_restoration_failure(world, &duration, &client_name, &subscription_name).await;
+    assert_eq!(
+        failure.cause, expected_cause,
+        "client '{client_name}' reported the restoration failure {:?}",
+        failure.message
+    );
+}
+
+#[then(
+    expr = "within {string} client {string} observes subscription {string} refused waiting for \
+            runtime readiness on node {string}"
+)]
+async fn then_named_client_observes_refused_runtime_readiness(
+    world: &mut ScenarioWorld,
+    duration: String,
+    client_name: String,
+    subscription_name: String,
+    node_id: String,
+) {
+    let failure =
+        named_client_restoration_failure(world, &duration, &client_name, &subscription_name).await;
+    let node_id = expand_placeholders(world, &node_id);
+    assert_eq!(
+        failure.cause,
+        nervix_client_core::SubscriptionRestorationCause::Unavailable
+    );
+    assert!(
+        failure
+            .message
+            .contains("timed out waiting for runtime revision")
+            && failure.message.contains(&node_id),
+        "expected a runtime readiness timeout naming '{node_id}', got {:?}",
+        failure.message
+    );
+}
+
+/// Reads the refusal of a named restoration from the client's subscription event stream.
+async fn named_client_restoration_failure(
+    world: &ScenarioWorld,
+    duration: &str,
+    client_name: &str,
+    subscription_name: &str,
+) -> nervix_client_core::SubscriptionRestorationFailure {
+    let duration =
+        parse_duration_text(duration).assured("the restoration deadline is a valid duration");
+    let client_name = expand_placeholders(world, client_name);
+    let subscription_name = expand_placeholders(world, subscription_name);
     let client = world
         .transaction_clients
         .get(&client_name)
@@ -38017,11 +38088,7 @@ async fn then_named_client_observes_refused_restoration(
         panic!("client '{client_name}' did not report a failed restoration: {event:?}");
     };
     assert_eq!(failure.subscription.name.as_str(), subscription_name);
-    assert_eq!(
-        failure.cause, expected_cause,
-        "client '{client_name}' reported the restoration failure {:?}",
-        failure.message
-    );
+    failure
 }
 
 #[then(expr = "client {string} subscription {string} is interrupted")]
@@ -44594,7 +44661,9 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 }
             })
         })
-        .with_writer(writer)
+        // The writer holds a scenario's events back until the scenario ends, so the step a
+        // scenario never returns from is published on its way in.
+        .with_writer(StepPublisher::new(writer))
         // Must wrap the configured writer, not precede it: `with_writer` replaces the writer it is
         // given, so calling this first silently discards the guard and lets an unmatched step skip
         // its scenario while the suite still reports green.

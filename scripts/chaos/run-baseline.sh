@@ -58,7 +58,8 @@ Options:
   --fault FAULT          stateful fault: none, owner-crash, owner-pause, owner-partition or
                          cluster-restart; endpoints and lifetimes fault: none, owner-crash,
                          owner-partition or cluster-restart; repartition fault: none,
-                         holder-crash or claimant-crash; binding-endpoints: none, owner-crash,
+                         holder-crash, claimant-crash, or leader-crash with --growth
+                         sequential; binding-endpoints: none, owner-crash,
                          owner-stop or cluster-restart; domain-time fault: none,
                          voter-crash, voter-pause, voter-partition, voter-stop or
                          cluster-restart. One node supports none and cluster-restart (default:
@@ -71,6 +72,10 @@ Options:
                          Kafka sources of inherited partitions from 12 to 16, read with OFFSET BY
                          DOMAIN INSTANCES PER TRANSPORT PARTITION or by one consumer-group reader
                          (default: declared).
+  --growth KIND          How an inherited repartition grows its two Kafka sources: together, in
+                         one administration request, or sequential, one after the other, with the
+                         fault and its restart while their partition counts disagree (default:
+                         together).
   --state-replicas N     repartition runtime state replicas: 1, or 0 for a declared holder-crash
                          that loses the holding units' state (default: 1).
   --fault-node NODE      For a three-node stateful or lifetimes owner fault, place the affected
@@ -183,6 +188,8 @@ stateful_partitions=1
 stateful_partitions_set=false
 repartition_partitioning=declared
 repartition_partitioning_set=false
+repartition_growth=together
+repartition_growth_set=false
 repartition_state_replicas=1
 repartition_state_replicas_set=false
 inspect_state=false
@@ -388,6 +395,12 @@ while [[ "$#" -gt 0 ]]; do
             [[ "$#" -ge 2 ]] || setup_error '--state-replicas requires a count'
             repartition_state_replicas="$2"
             repartition_state_replicas_set=true
+            shift 2
+            ;;
+        --growth)
+            [[ "$#" -ge 2 ]] || setup_error '--growth requires a kind'
+            repartition_growth="$2"
+            repartition_growth_set=true
             shift 2
             ;;
         --inspect-state)
@@ -612,6 +625,17 @@ esac
 if [[ "${repartition_state_replicas_set}" == true && "${scenario}" != repartition ]]; then
     setup_error '--state-replicas applies only to repartition'
 fi
+if [[ "${repartition_growth_set}" == true && "${scenario}" != repartition ]]; then
+    setup_error '--growth applies only to repartition'
+fi
+case "${repartition_growth}" in
+    together | sequential) ;;
+    *) setup_error '--growth must be together or sequential' ;;
+esac
+# Only Kafka sources grow, so only an inherited repartition says how.
+if [[ "${repartition_growth_set}" == true && "${repartition_partitioning}" == declared ]]; then
+    setup_error '--growth requires --partitioning inherited or inherited-group'
+fi
 case "${repartition_state_replicas}" in
     0 | 1) ;;
     *) setup_error '--state-replicas must be 0 or 1' ;;
@@ -663,9 +687,12 @@ case "${scenario}" in
         ;;
     repartition)
         case "${fault}" in
-            none | holder-crash | claimant-crash) ;;
-            *) setup_error "--fault for repartition must be none, holder-crash or claimant-crash, not ${fault}" ;;
+            none | holder-crash | claimant-crash | leader-crash) ;;
+            *) setup_error "--fault for repartition must be none, holder-crash, claimant-crash or leader-crash, not ${fault}" ;;
         esac
+        # The leader is killed for the topology it observes and publishes while the sources disagree.
+        [[ "${fault}" != leader-crash || "${repartition_growth}" == sequential ]] \
+            || setup_error '--fault leader-crash for repartition requires --growth sequential'
         ;;
     binding-endpoints)
         case "${fault}" in
@@ -941,10 +968,12 @@ export CHAOS_TRAFFIC_DIR="${artifact_dir}/traffic"
 export CHAOS_SCRIPT_DIR="${script_dir}"
 export CHAOS_NODE_COUNT="${node_count}"
 if [[ "${scenario}" == pause-resume || "${fault}" == *-pause ]]; then
-    # Election timeouts are six to twelve heartbeats, so this heartbeat gives 9s to 18s: a short
-    # pause stays far below the shortest of them, and a long one fails over within its wait.
-    export CHAOS_RAFT_HEARTBEAT_INTERVAL=1500ms
     export CHAOS_NODE_UNAVAILABILITY_TIMEOUT=15s
+    if [[ "${scenario}" != domain-time ]]; then
+        # Election timeouts are six to twelve heartbeats. This leaves room for short pauses
+        # without an election. Domain-time uses the same election timing for every voter fault.
+        export CHAOS_RAFT_HEARTBEAT_INTERVAL=1500ms
+    fi
 fi
 # The continuous load produces one fixture record per interval.
 case "${scenario}" in
@@ -1348,6 +1377,17 @@ kcat() {
     compose run --rm --no-deps -T kcat "$@"
 }
 
+# Bash calls this when a command names no program on the PATH. A condition can turn that failure into
+# any status, and a container that lacks a program also answers 127, so the name left here is what
+# tells wait_for that this host could not evaluate its condition.
+command_not_found_handle() {
+    printf '%s: line %s: %s: command not found\n' "${BASH_SOURCE[1]}" "${BASH_LINENO[0]}" "$1" >&2
+    printf '%s\n' "$1" >"${artifact_dir}/diagnostics/missing-program.txt"
+    return 127
+}
+
+# Polls a condition until it holds. A condition that needs a program this host does not have never
+# holds, whatever the product did, so it ends the run as a setup error.
 wait_for() {
     local description="$1"
     local seconds="$2"
@@ -1357,6 +1397,9 @@ wait_for() {
         if "$@"; then
             printf 'ready: %s\n' "${description}"
             return 0
+        fi
+        if [[ -s "${artifact_dir}/diagnostics/missing-program.txt" ]]; then
+            setup_error "waiting for ${description} needs a program this host does not have: $(<"${artifact_dir}/diagnostics/missing-program.txt")"
         fi
         sleep 1
     done
@@ -1826,6 +1869,9 @@ finish() {
             reproducer="$(printf 'just chaos run %q --image %q --fault %q --partitioning %q --state-replicas %q --records %q' \
                 "${scenario}" "${reproducer_image}" "${fault}" "${repartition_partitioning}" \
                 "${repartition_state_replicas}" "${record_count}")"
+            if [[ "${repartition_partitioning}" != declared ]]; then
+                reproducer+="$(printf ' --growth %q' "${repartition_growth}")"
+            fi
             if [[ "${outage_option_set}" == true ]]; then
                 reproducer+="$(printf ' --outage-seconds %q' "${outage_seconds}")"
             fi
@@ -3005,8 +3051,9 @@ elif [[ "${scenario}" == repartition ]]; then
         >"${artifact_dir}/public/configure-stateful-branch.txt" 2>&1
     # The dollars in this jq filter are jq variables, not shell expansion.
     # shellcheck disable=SC2016
-    update_manifest '.fixtures.repartition = {partitioning: $partitioning, declaration: $declaration}' \
-        --arg partitioning "${repartition_partitioning}" --arg declaration "${repartition_declaration}"
+    update_manifest '.fixtures.repartition = {partitioning: $partitioning, declaration: $declaration, growth: $growth}' \
+        --arg partitioning "${repartition_partitioning}" --arg declaration "${repartition_declaration}" \
+        --arg growth "${repartition_growth}"
     printf '%s\n' "${repartition_graph}" >"${artifact_dir}/public/repartition-stateful.plexus"
     domain_cli_command "${repartition_graph}" \
         >"${artifact_dir}/public/configure-stateful-plexus.txt" 2>&1
