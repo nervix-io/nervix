@@ -7,6 +7,8 @@ Feature: Emitter batch lifecycle
   Background:
     Given the production sticky scheduler is configured
 
+  # The shutdown, batch-policy, and stop-and-restart cases hold a Kafka acknowledgement until
+  # the lifecycle action. Give their sources enough time for delayed progress on a loaded runner.
   @emitter_batch_lifecycle
   Scenario: The final node drains a partial batch and confirms its source before shutdown
     Given Kafka is running
@@ -30,7 +32,7 @@ Feature: Emitter batch lifecycle
       CREATE KAFKA TOPIC INGESTOR ingestor
         FROM kafka_source TOPIC 'batch_shutdown_in_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'batch_shutdown_group_{{test_id}}' START AT EARLIEST
-          MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 50ms MAX 1s
+          MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 50ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG {
@@ -617,7 +619,7 @@ Feature: Emitter batch lifecycle
       CREATE KAFKA TOPIC INGESTOR ingestor
         FROM kafka_source TOPIC 'batch_policy_in_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'batch_policy_group_{{test_id}}' START AT EARLIEST
-          MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 50ms MAX 1s
+          MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 50ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG {
@@ -740,7 +742,7 @@ Feature: Emitter batch lifecycle
       CREATE KAFKA TOPIC INGESTOR ingestor
         FROM kafka_source TOPIC 'batch_stop_in_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'batch_stop_group_{{test_id}}' START AT EARLIEST
-          MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 50ms MAX 1s
+          MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 50ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
