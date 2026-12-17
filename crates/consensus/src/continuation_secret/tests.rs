@@ -20,7 +20,10 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{Timestamp, UserName};
 
 use super::*;
-use crate::{CommandExecution, CommandExecutionAdmissionPolicy, ConsensusResponse};
+use crate::{
+    CommandExecution, CommandExecutionAdmissionPolicy, CommandExecutionDisposition,
+    CommandExecutionResult, ConsensusResponse, apply_consensus_command,
+};
 
 /// A secret whose every byte is `byte`, so a diagnostic that showed the bytes would show it.
 fn secret(byte: u8) -> ContinuationSecretBytes {
@@ -183,7 +186,72 @@ fn a_rotation_without_its_applying_execution_changes_nothing() {
             "{reference}"
         );
         assert_eq!(installed(&state).generation(), NonZeroU64::MIN);
+        assert_eq!(recorded(&state, &reference), None);
     }
+}
+
+#[test]
+fn a_rotation_whose_execution_finished_changes_nothing() {
+    let mut state = StateMachineData::default();
+    let install_first = ConsensusCommand::InstallContinuationSecret {
+        secret: secret(0x01),
+    };
+    assert_eq!(
+        apply_consensus_command(&mut state, &install_first).response,
+        ConsensusResponse::Applied
+    );
+    let rotation = admit_rotation(&mut state, "rotation.1");
+    let rotate_with = |byte| ConsensusCommand::RotateContinuationSecret {
+        reference: rotation.clone(),
+        secret: secret(byte),
+    };
+    assert_eq!(
+        apply_consensus_command(&mut state, &rotate_with(0x02)).response,
+        ConsensusResponse::Applied
+    );
+    assert_eq!(installed(&state).generation().get(), 2);
+    let finish = ConsensusCommand::FinishCommandExecution {
+        reference: rotation.clone(),
+        owner: UserName::parse("operator").assured("the fixture user is valid"),
+        request_digest: [3; 32],
+        at: Timestamp::from_unix_nanos(2),
+        result: Box::new(CommandExecutionResult {
+            disposition: CommandExecutionDisposition::Completed {
+                already_existed: false,
+            },
+            message: "continuation secret rotated".to_owned(),
+            diagnostics: Vec::new(),
+            statements: Vec::new(),
+            transaction: None,
+            transaction_admission: None,
+            backup: None,
+            restore: None,
+            drop_report: None,
+            stop_report: None,
+        }),
+    };
+    assert_eq!(
+        apply_consensus_command(&mut state, &finish).response,
+        ConsensusResponse::Applied
+    );
+    assert_eq!(
+        apply_consensus_command(&mut state, &rotate_with(0x03)).response,
+        ConsensusResponse::Conflict(ConsensusConflict::ContinuationSecretExecutionMissing),
+        "a rotation names an execution that still applies"
+    );
+    assert_eq!(installed(&state).generation().get(), 2);
+}
+
+#[test]
+fn every_proposal_draws_fresh_secret_bytes() {
+    let first = ContinuationSecretBytes::random();
+    let second = ContinuationSecretBytes::random();
+    assert_ne!(first, second, "two draws of 256 random bits never coincide");
+    assert_ne!(
+        first,
+        ContinuationSecretBytes::from_bytes([0; CONTINUATION_SECRET_LEN]),
+        "the generator fills the secret"
+    );
 }
 
 #[test]
@@ -213,6 +281,12 @@ fn no_diagnostic_shows_the_secret_bytes() {
         format!("{:?}", installed(&state)),
         format!(
             "{:?}",
+            ConsensusCommand::InstallContinuationSecret {
+                secret: secret(0xab)
+            }
+        ),
+        format!(
+            "{}",
             ConsensusCommand::InstallContinuationSecret {
                 secret: secret(0xab)
             }
