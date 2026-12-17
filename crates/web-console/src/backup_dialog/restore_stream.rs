@@ -532,8 +532,9 @@ impl<F: ArchiveFile> RestoreUpload<F> {
         }
     }
 
-    /// The pause between two attempts, and the end of the retry validity of the restore's reference,
-    /// issued at `issued_at` on the browser's clock: after it the leader holds no restore under it.
+    /// The pause between two attempts, and the end of the retry validity of the restore's
+    /// reference, issued at `issued_at` on the browser's clock: after it the leader holds no
+    /// restore under it.
     fn limits(&self, issued_at: Timestamp) -> AttemptLimits {
         AttemptLimits {
             pause: self.pacing.web_console().restoration_backoff(),
@@ -543,8 +544,8 @@ impl<F: ArchiveFile> RestoreUpload<F> {
         }
     }
 
-    /// Waits for the next attempt, and addresses it to the leader's console when the session named a
-    /// leader meanwhile. Returns `false` once no attempt can learn the outcome any more.
+    /// Waits for the next attempt, and addresses it to the leader's console when the session named
+    /// a leader meanwhile. Returns `false` once no attempt can learn the outcome any more.
     async fn wait<B: Browser>(
         &mut self,
         browser: &B,

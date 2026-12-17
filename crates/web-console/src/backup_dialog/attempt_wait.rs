@@ -1,8 +1,8 @@
 //! What a backup download and a restore wait for between two attempts.
 //!
 //! Layer: edges.
-//! - **Owns.** Which event ends a transfer's wait, its pause for a cause whose end nothing announces,
-//!   and the end of the wait once no further attempt can succeed.
+//! - **Owns.** Which event ends a transfer's wait, its pause for a cause whose end nothing
+//!   announces, and the end of the wait once no further attempt can succeed.
 //! - **Depends on.** The browser boundary and what the console's session learns about the leader.
 //! - **Must not know.** Sockets, frames, or what a transfer carries.
 
@@ -22,8 +22,8 @@ use crate::{
 pub(crate) enum AttemptCause {
     /// The last answer named no leader, which the console's session learns of.
     NoLeader,
-    /// Nothing announces that the last attempt's cause has passed: its connection failed, the node it
-    /// was sent to has no known console, or the outcome is not known yet.
+    /// Nothing announces that the last attempt's cause has passed: its connection failed, the node
+    /// it was sent to has no known console, or the outcome is not known yet.
     Unannounced,
 }
 
@@ -96,8 +96,8 @@ pub(crate) async fn next_attempt<B: Browser>(
         let pause = || {
             nervix_primitives::declare_timer!(
                 retry,
-                "Streams again after a failure, an unknown outcome or a possibly unconfirmed lease, \
-                 whose end nothing announces",
+                "Streams again after a failure, an unknown outcome or a possibly unconfirmed \
+                 lease, whose end nothing announces",
                 setting = "--web-console-restoration-backoff" => browser.wait(limits.pause)
             )
         };

@@ -12,9 +12,9 @@
 //! was answered without a leader therefore goes on when the session names one.
 //!
 //! Such an answer has a second cause that nothing announces: the node still leads, but could not
-//! confirm its lease. While the session knows of a leader, the answer can mean that, so the transfer
-//! also asks again after its retry pause. Once the session was told that no leader is known, only an
-//! election can help, and the transfer arms no pause.
+//! confirm its lease. While the session knows of a leader, the answer can mean that, so the
+//! transfer also asks again after its retry pause. Once the session was told that no leader is
+//! known, only an election can help, and the transfer arms no pause.
 
 #![cfg_attr(
     nervix_lint,
@@ -141,7 +141,8 @@ impl LeaderWatch {
     fn knows_no_leader(self) -> bool {
         match self.report.try_get_value() {
             Some(report) => report.leader == LeaderKnowledge::NoneKnown,
-            // A page that is gone learns of no leader, and arms no pause for work that ends with it.
+            // A page that is gone learns of no leader, and arms no pause for work that ends with
+            // it.
             None => true,
         }
     }
@@ -165,8 +166,8 @@ pub(crate) struct LeaderFollower {
 }
 
 impl LeaderFollower {
-    /// Begins an attempt. Call it before reading where the leader's console is: a leader named after
-    /// this ends the attempt's wait, however long the attempt itself took.
+    /// Begins an attempt. Call it before reading where the leader's console is: a leader named
+    /// after this ends the attempt's wait, however long the attempt itself took.
     pub(crate) fn begin_attempt(&mut self) {
         self.named = self.watch.named();
     }
@@ -176,9 +177,9 @@ impl LeaderFollower {
         self.watch.console()
     }
 
-    /// Waits until an attempt that was answered without a leader can be made again: once the session
-    /// names one. While the session knows of a leader, the answer can also mean that this leader
-    /// could not confirm its lease, so the pause `retry` arms ends the wait too.
+    /// Waits until an attempt that was answered without a leader can be made again: once the
+    /// session names one. While the session knows of a leader, the answer can also mean that this
+    /// leader could not confirm its lease, so the pause `retry` arms ends the wait too.
     pub(crate) async fn leader<Pause>(&mut self, retry: impl Fn() -> Pause) -> LeaderWait
     where
         Pause: Future<Output = ()>,
@@ -198,8 +199,8 @@ impl LeaderFollower {
         LeaderWait::Named
     }
 
-    /// Waits until an attempt that failed for another reason can be made again: after `pause`, or as
-    /// soon as the session names a leader, which can have cleared the failure.
+    /// Waits until an attempt that failed for another reason can be made again: after `pause`, or
+    /// as soon as the session names a leader, which can have cleared the failure.
     pub(crate) async fn leader_or(&mut self, pause: impl Future<Output = ()>) -> LeaderWait {
         let mut pause = pin!(pause);
         while !self.was_named() {
@@ -212,8 +213,8 @@ impl LeaderFollower {
         LeaderWait::Named
     }
 
-    /// Whether the session named a leader since the current attempt began. A page that is gone names
-    /// none.
+    /// Whether the session named a leader since the current attempt began. A page that is gone
+    /// names none.
     fn was_named(&self) -> bool {
         match self.watch.named() {
             Some(named) => Some(named) != self.named,

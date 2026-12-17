@@ -124,7 +124,8 @@ mod tests {
         Owner::new().with(|| {
             let credentials = Credentials::new(None);
             let mut follower = credentials.follow();
-            // The sign-in this connection was opened with is still announced when it starts to wait.
+            // The sign-in this connection was opened with is still announced when it starts to
+            // wait.
             credentials.sign_in("operator".to_string());
             let mut waiting = Box::pin(follower.replaced("operator"));
             assert!(waiting.as_mut().now_or_never().is_none());

@@ -381,9 +381,9 @@ async fn session_is_told_nothing_more(world: &mut ScenarioWorld, name: String, q
     );
 }
 
-/// The console's first ending is a redirect naming `leader`. Before it the console was told that its
-/// own node leads, and after that at most that no leader was known: an election in between ends the
-/// session with one redirect, straight to the node that won.
+/// The console's first ending is a redirect naming `leader`. Before it the console was told that
+/// its own node leads, and after that at most that no leader was known: an election in between ends
+/// the session with one redirect, straight to the node that won.
 #[then(expr = "within {string} console session {string} is redirected straight to node {string}")]
 async fn console_is_redirected(
     world: &mut ScenarioWorld,

@@ -534,8 +534,8 @@ impl WebConsoleSignals {
             .with_untracked(|status| transaction_is_active(status.as_ref()))
     }
 
-    /// Ends the wait of the refused tabs `is_over` names, so the session restores them as soon as it
-    /// can.
+    /// Ends the wait of the refused tabs `is_over` names, so the session restores them as soon as
+    /// it can.
     fn end_restoration_waits(self, is_over: impl Fn(u64, RestorationWait) -> bool) {
         let is_released = |tab: &SubscriptionTabView| match &tab.state {
             SubscriptionTabState::Refused { wait, .. } => is_over(tab.id, *wait),
@@ -1072,8 +1072,8 @@ struct SessionRequests {
     last_unresolved_redirect: Option<LeaderRedirect>,
     /// A transaction attach blocks ordered commands while waiting for capacity and in flight.
     attaching: Option<IssueOrder>,
-    /// A transaction attach that was answered without a leader. It goes out again before any ordered
-    /// command, once the leader can answer it.
+    /// A transaction attach that was answered without a leader. It goes out again before any
+    /// ordered command, once the leader can answer it.
     attach_owed: Option<IssuedRequest>,
     /// The pauses of tabs refused since the session loop last took them.
     tab_pauses: Vec<TabPause>,
@@ -1137,8 +1137,8 @@ impl SessionRequests {
         self.leader == LeaderStanding::Serving
     }
 
-    /// Whether a transaction attach is waiting for capacity, in flight, or waiting for a leader that
-    /// can answer it.
+    /// Whether a transaction attach is waiting for capacity, in flight, or waiting for a leader
+    /// that can answer it.
     fn is_attaching(&self) -> bool {
         self.attaching.is_some() || self.attach_owed.is_some()
     }
@@ -1185,8 +1185,8 @@ impl SessionRequests {
         self.attach_owed.take()
     }
 
-    /// Forgets the transaction attach that was answered without a leader: the session it was for, or
-    /// its connection, is over.
+    /// Forgets the transaction attach that was answered without a leader: the session it was for,
+    /// or its connection, is over.
     fn forget_owed_attach(&mut self) {
         if let Some(owed) = self.attach_owed.take() {
             self.command_retries.finished(owed.order);
@@ -1732,8 +1732,8 @@ impl SessionRequests {
 enum SessionStep {
     /// Keep serving the connection.
     Continue,
-    /// Keep the connection open while this request waits to repeat in its place, a command under its
-    /// original identity.
+    /// Keep the connection open while this request waits to repeat in its place, a command under
+    /// its original identity.
     RetryCommand(CommandRetryWait),
     /// The node that serves the connection leads: every request that waited to repeat goes out now.
     LeaderConfirmed,
@@ -3667,8 +3667,8 @@ async fn wait_for_browser_delay(delay: Duration) {
     let mut scheduled = None;
     let promise = js_sys::Promise::new(&mut |resolve, _reject| {
         if let Some(window) = web_sys::window() {
-            // A timer the browser refuses to schedule leaves the promise pending until the caller is
-            // dropped.
+            // A timer the browser refuses to schedule leaves the promise pending until the caller
+            // is dropped.
             if let Ok(id) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
                 &resolve,
                 i32::try_from(delay.as_millis()).unwrap_or(i32::MAX),
@@ -4856,7 +4856,8 @@ fn redirect_step(
 /// on which the node names it as soon as it can.
 ///
 /// The terminal says that no leader is known when something waits for one: the session that opened
-/// without it, or what the session holds. An election that passes while nothing waits leaves no line.
+/// without it, or what the session holds. An election that passes while nothing waits leaves no
+/// line.
 fn follow_or_miss_leader(
     signals: WebConsoleSignals,
     state: RwSignal<ConsoleConnectionState>,
@@ -4894,8 +4895,8 @@ fn report_missing_leader(signals: WebConsoleSignals, requests: &mut SessionReque
 /// the leader's console when the answer names it, and otherwise on this connection once the node
 /// says that it leads.
 ///
-/// A node that said last that it leads may have refused the request because it could not confirm its
-/// lease. Nothing announces when it can, so the request also takes a pause of its own then.
+/// A node that said last that it leads may have refused the request because it could not confirm
+/// its lease. Nothing announces when it can, so the request also takes a pause of its own then.
 fn repeat_at_leader(
     signals: WebConsoleSignals,
     requests: &mut SessionRequests,
@@ -5063,9 +5064,9 @@ fn cancellation_reason(cancelled: RequestCancelled) -> String {
     }
 }
 
-/// A failed restoration reports inside its tab, preserving the REPL's operator history. The tab ends
-/// or waits as [`TabRestoration::failed`] decides, and the pause it may take is returned for the
-/// session loop to time.
+/// A failed restoration reports inside its tab, preserving the REPL's operator history. The tab
+/// ends or waits as [`TabRestoration::failed`] decides, and the pause it may take is returned for
+/// the session loop to time.
 #[must_use = "the session loop times the pause of a tab that could not be restored"]
 fn fail_subscription_start(
     signals: WebConsoleSignals,
@@ -6449,11 +6450,11 @@ fn event_target_input(event: &ev::Event) -> web_sys::HtmlInputElement {
 /// Uploads the files selected in `input` as a new version of `resource`, and returns what the
 /// dialog shows of the outcome.
 ///
-/// Every attempt posts the same files under one upload identity to the leader the console knows
-/// at that moment. After an answer that decided nothing, from a node that could not act as the
-/// leader, the files are sent again as soon as the session names a leader, for as long as the dialog
-/// keeps the upload; every other answer ends it. The answer does not say whether the leader is gone
-/// or only could not confirm its lease, so while the session knows of a leader the upload also takes
+/// Every attempt posts the same files under one upload identity to the leader the console knows at
+/// that moment. After an answer that decided nothing, from a node that could not act as the leader,
+/// the files are sent again as soon as the session names a leader, for as long as the dialog keeps
+/// the upload; every other answer ends it. The answer does not say whether the leader is gone or
+/// only could not confirm its lease, so while the session knows of a leader the upload also takes
 /// the pause the console's reconnects take, doubling up to their longest. The pauses follow the
 /// pacing the session announced last.
 async fn upload_resource_files(
@@ -6519,8 +6520,8 @@ async fn upload_resource_files(
         let pause = || {
             nervix_primitives::declare_timer!(
                 retry,
-                "Sends an upload again whose leader may not have confirmed its lease, which nothing \
-                 announces",
+                "Sends an upload again whose leader may not have confirmed its lease, which \
+                 nothing announces",
                 setting = "--web-console-retry-backoff" => wait_for_browser_delay(retry_delay)
             )
         };

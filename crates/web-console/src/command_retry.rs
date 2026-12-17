@@ -118,9 +118,9 @@ impl CommandRetries {
         self.retries.remove(&order);
     }
 
-    /// Ends every wait, because a repetition can be answered now: the node said that it leads, or the
-    /// connection ended and the next one carries the commands. The session loop drops the timers of
-    /// the ended waits. Further uncertain answers retain their growing backoff.
+    /// Ends every wait, because a repetition can be answered now: the node said that it leads, or
+    /// the connection ended and the next one carries the commands. The session loop drops the
+    /// timers of the ended waits. Further uncertain answers retain their growing backoff.
     pub(super) fn end_waits(&mut self) {
         for retry in self.retries.values_mut() {
             if let RetryState::Waiting(delay) = retry.state {

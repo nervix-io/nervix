@@ -2,8 +2,8 @@
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** The tasks that follow one fact, and at most one pending announcement for each, so any
-//!   number of changes between two looks wakes a task once.
+//! - **Owns.** The tasks that follow one fact, and at most one pending announcement for each, so
+//!   any number of changes between two looks wakes a task once.
 //! - **Depends on.** The channels of the browser's event loop.
 //! - **Must not know.** What the fact is, or what a task does when it changed.
 //!

@@ -273,8 +273,8 @@ impl ToldLeadership {
     /// A console session is served only by the leader, so it is redirected once its node can name
     /// the console of another node that leads. Until then it stays open, whether it was served
     /// before or opened without a leader, and is told what its node knows: that no leader is known,
-    /// or that the leader's console is not. An election therefore ends it with one redirect, straight
-    /// to the node that won, or tells it that its own node leads again.
+    /// or that the leader's console is not. An election therefore ends it with one redirect,
+    /// straight to the node that won, or tells it that its own node leads again.
     fn step(&mut self, observed: Leadership) -> LeadershipStep {
         if let SessionTransport::Console = self.transport
             && let Leadership::Remote(leader) = &observed

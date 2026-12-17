@@ -4,7 +4,8 @@
 //!   growing pause of a refusal whose end nothing announces.
 //! - **Depends on.** The client wire schema, its subscription refusals and request identities, and
 //!   the restoration backoff of the pacing the console follows.
-//! - **Must not know.** Browser transport, browser timers, rendered output or server graph ownership.
+//! - **Must not know.** Browser transport, browser timers, rendered output or server graph
+//!   ownership.
 
 #![cfg_attr(
     nervix_lint,
@@ -23,8 +24,8 @@ use nervix_primitives::sync::Arc;
 use crate::pacing::Backoff;
 
 /// The desired tab's original contract and the refusals of its current sequence. State clones share
-/// the schema while a request gets its own wire value; no attempt rebuilds it from a relay's current
-/// schema.
+/// the schema while a request gets its own wire value; no attempt rebuilds it from a relay's
+/// current schema.
 #[derive(Clone)]
 pub(crate) struct TabRestoration {
     schema: Arc<RowSchema>,
@@ -43,7 +44,8 @@ pub(crate) enum RestorationFailure {
         refusal: SubscriptionRefusal,
         recovery: RefusalRecovery,
     },
-    /// The request was rejected, cancelled or never sent, which says nothing about the subscription.
+    /// The request was rejected, cancelled or never sent, which says nothing about the
+    /// subscription.
     Unanswered,
 }
 
@@ -94,7 +96,8 @@ impl TabRestoration {
 
     /// What the tab does after `failure`. `holds_transaction` says whether the console's session
     /// holds an open transaction, whose end the console learns itself. A pause lasts the first wait
-    /// of `backoff`, and twice the last pause, up to the backoff's ceiling, after every further one.
+    /// of `backoff`, and twice the last pause, up to the backoff's ceiling, after every further
+    /// one.
     pub(crate) fn failed(
         &mut self,
         failure: RestorationFailure,

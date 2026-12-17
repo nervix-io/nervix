@@ -7,13 +7,13 @@
 //! only once its exact size and BLAKE3 digest match, so a partial or foreign archive is never
 //! saved under the name the operator asked for.
 //!
-//! A download that fails in transport, stalls or ends early starts again from the first byte after a
-//! pause, and one that is answered without a leader once the console's session names one, for as long
-//! as the server retains the archive: until the instant the backup's summary names, which the
+//! A download that fails in transport, stalls or ends early starts again from the first byte after
+//! a pause, and one that is answered without a leader once the console's session names one, for as
+//! long as the server retains the archive: until the instant the backup's summary names, which the
 //! browser's clock measures because the console issued the backup's execution reference on it. Each
-//! frame must arrive within the request timeout of the node the attempt reached; the download
-//! as a whole is not bounded, because an archive may be far larger than any reply. A frame that
-//! arrives as its timeout ends still counts.
+//! frame must arrive within the request timeout of the node the attempt reached; the download as a
+//! whole is not bounded, because an archive may be far larger than any reply. A frame that arrives
+//! as its timeout ends still counts.
 
 use std::{num::NonZeroU64, pin::pin, time::Duration};
 

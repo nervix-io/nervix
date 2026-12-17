@@ -2,10 +2,10 @@
 //! lose its session connection, an archive download's or a restore's.
 //!
 //! Layer: test harness.
-//! - **Owns.** Starting a console page with its connection recorder and bounded session frame
-//!   gate, reading the page's record, releasing the gate, closing the session, download or restore
-//!   connection the page holds, saving its first serving leader, and checking the record against the
-//!   scenario's consoles and reported leaders.
+//! - **Owns.** Starting a console page with its connection recorder and bounded session frame gate,
+//!   reading the page's record, releasing the gate, closing the session, download or restore
+//!   connection the page holds, saving its first serving leader, and checking the record against
+//!   the scenario's consoles and reported leaders.
 //! - **Depends on.** The scenario's browser page and cluster, and the console connection record
 //!   and its checks.
 //! - **Must not know.** How the console drives its session, or how a node serves it.

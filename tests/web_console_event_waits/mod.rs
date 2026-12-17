@@ -2,9 +2,10 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The time from an event a scenario saved to the moment the page shows what that event
-//!   should have caused, and the bound it must keep; the timers a page arms and the browser runs for
-//!   it while it waits for nothing; the moment an upload begins to wait; a tab whose restoration is
-//!   refused until it is announced; and a page whose own credentials its nodes refuse from now on.
+//!   should have caused, and the bound it must keep; the timers a page arms and the browser runs
+//!   for it while it waits for nothing; the moment an upload begins to wait; a tab whose
+//!   restoration is refused until it is announced; and a page whose own credentials its nodes
+//!   refuse from now on.
 //! - **Depends on.** The scenario's browser page and its gate for session requests, the client wire
 //!   contract, the scenario's placeholders and the instants it saved.
 //! - **Must not know.** How the console waits, or how a node serves it.
@@ -12,7 +13,7 @@
 use std::time::Duration;
 
 use cucumber::{then, when};
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_client_wire::{
     ClientMessage, ClientRequest, RefusalRecovery, RefusedOpenAvailable, RefusedOpenKind, Reply,
     ReplyBody, ReplyDelivery, RequestId, SessionLimits, SubscribeDisposition, SubscribeOutcome,
@@ -80,8 +81,8 @@ const READ_UNDECIDED_UPLOADS: &str = "() => performance.getEntriesByType('resour
         && entry.responseStatus === 409)
     .length";
 
-/// Waits until `count` of the page's uploads were answered that nothing was decided, so each of them
-/// waits when the scenario goes on.
+/// Waits until `count` of the page's uploads were answered that nothing was decided, so each of
+/// them waits when the scenario goes on.
 #[then(expr = "within {string} {int} upload answer(s) without a leader reached the web console")]
 async fn uploads_are_answered_without_a_leader(
     world: &mut ScenarioWorld,
@@ -137,8 +138,8 @@ fn held_restoration(requests: &[Vec<u8>], codec: &ServerWebSocketCodec) -> (usiz
     *restoration
 }
 
-/// Answers the tab's restoration in the page, as a node answers one it cannot open yet and announces
-/// once it can. No node receives that request, and every other held one goes out.
+/// Answers the tab's restoration in the page, as a node answers one it cannot open yet and
+/// announces once it can. No node receives that request, and every other held one goes out.
 #[when("the held restoration is refused until the server announces that it can be opened")]
 async fn held_restoration_is_refused(world: &mut ScenarioWorld) {
     let page = browser_page(world);

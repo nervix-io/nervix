@@ -23,18 +23,18 @@
 //!
 //! The nodes tell the page which node leads on the page's own connections. The leader opens every
 //! console session it serves by reporting that it leads. Any other node ends a console session with
-//! a redirect that names the leader's console, and answers a command, a backup download or a restore
-//! it cannot serve because it does not lead with such a redirect too. Each report therefore comes
-//! first or last on its connection, where the recorder keeps the frames, since the console lets a
-//! session go as soon as a redirect names another leader. A node that knows no leader keeps the
-//! session instead and says so, which names no node, and reports that it leads once it does; a page
-//! that waits for a leader receives few other frames before that report. The recorder numbers each frame as the page receives it, before the page can act on it,
-//! so a report comes before every connection the page makes because of it. The console makes a
-//! connection where a report sent it, or again where it connected before, so once its session
-//! followed its first redirect, every connection it makes reaches a node reported to it as the
-//! leader before it made that connection. However often leadership moves, a move only adds the new
-//! leader to those reports, while a connection to the page's origin or to any node no report named
-//! still breaks the check.
+//! a redirect that names the leader's console, and answers a command, a backup download or a
+//! restore it cannot serve because it does not lead with such a redirect too. Each report therefore
+//! comes first or last on its connection, where the recorder keeps the frames, since the console
+//! lets a session go as soon as a redirect names another leader. A node that knows no leader keeps
+//! the session instead and says so, which names no node, and reports that it leads once it does; a
+//! page that waits for a leader receives few other frames before that report. The recorder numbers
+//! each frame as the page receives it, before the page can act on it, so a report comes before
+//! every connection the page makes because of it. The console makes a connection where a report
+//! sent it, or again where it connected before, so once its session followed its first redirect,
+//! every connection it makes reaches a node reported to it as the leader before it made that
+//! connection. However often leadership moves, a move only adds the new leader to those reports,
+//! while a connection to the page's origin or to any node no report named still breaks the check.
 
 use std::{collections::BTreeMap, fmt};
 
@@ -737,8 +737,6 @@ impl ConsoleConnectionRecord {
         Ok(leaders)
     }
 
-    /// Checks that the page held at most one session connection at any moment: it let go of each
-    /// session connection before it constructed the next.
     /// How many session connections the page constructed, whatever became of them.
     pub(crate) fn session_connection_count(&self) -> usize {
         self.connections
@@ -747,6 +745,8 @@ impl ConsoleConnectionRecord {
             .count()
     }
 
+    /// Checks that the page held at most one session connection at any moment: it let go of each
+    /// session connection before it constructed the next.
     pub(crate) fn one_session_connection_at_a_time(&self) -> Result<(), ConnectionRecordViolation> {
         let mut held: Option<(usize, &RecordedConnection)> = None;
         for (number, connection) in self.numbered() {
