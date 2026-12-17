@@ -112,15 +112,6 @@ impl Fixture {
         self.attachments
             .attach(request.target.node_id(), RUN, request)
     }
-
-    fn attach_from(
-        &self,
-        run: u64,
-        request: &DomainClockAttachRequest,
-    ) -> DomainClockAttachReceipt {
-        self.attachments
-            .attach(request.target.node_id(), run, request)
-    }
 }
 
 impl DomainClockAttachmentObserver {
@@ -144,6 +135,18 @@ impl DomainClockAttachmentObserver {
 #[cfg(not(feature = "shuttle"))]
 mod ordinary {
     use super::*;
+
+    impl Fixture {
+        /// Attaches `request` as the receiver run with process epoch `run` sent it.
+        fn attach_from(
+            &self,
+            run: u64,
+            request: &DomainClockAttachRequest,
+        ) -> DomainClockAttachReceipt {
+            self.attachments
+                .attach(request.target.node_id(), run, request)
+        }
+    }
 
     #[test]
     fn a_duplicate_acceptance_invalidates_one_snapshot_without_replacing_its_lifetime() {

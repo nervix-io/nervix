@@ -282,6 +282,13 @@ impl DomainClockProgressDelivery {
     }
 }
 
+/// What a producer follows to keep its delivery targets current: the attachments its authority
+/// accepted and the receiver runs the interconnect's connections bound.
+struct ProducerObservation {
+    attachments: DomainClockAttachmentObserver,
+    runs: PeerRunChanges,
+}
+
 #[derive(Default)]
 struct DomainClockProgressDeliveries {
     targets: HashMap<ClusterNodeIdentity, DomainClockProgressDelivery>,
@@ -292,15 +299,14 @@ impl DomainClockProgressDeliveries {
         &mut self,
         service: &SessionServiceImpl,
         spec: &DomainClockTaskSpec,
-        attachments: &mut DomainClockAttachmentObserver,
-        runs: &mut PeerRunChanges,
+        observation: &mut ProducerObservation,
         latest: Option<&DomainClockProgress>,
         shutdown: &CancellationToken,
         domain_id: &DomainName,
     ) -> bool {
         // Register for attachments and receiver runs before reading membership and the runs.
-        attachments.prepare_observation();
-        runs.mark_seen();
+        observation.attachments.prepare_observation();
+        observation.runs.mark_seen();
         let members = service
             .inner
             .consensus
@@ -309,7 +315,10 @@ impl DomainClockProgressDeliveries {
             .into_keys()
             .collect();
         let interconnect = &service.inner.interconnect;
-        let mut desired = match attachments.observe(&members, |node| interconnect.peer_run(node)) {
+        let mut desired = match observation
+            .attachments
+            .observe(&members, |node| interconnect.peer_run(node))
+        {
             DomainClockAttachmentObservation::Current(targets) => targets,
             // Its unseen attachment version wakes the producer for a fresh membership read.
             DomainClockAttachmentObservation::Refresh => return true,
@@ -813,11 +822,14 @@ async fn run_domain_clock(
     service: SessionServiceImpl,
     domain_id: DomainName,
     spec: DomainClockTaskSpec,
-    mut attachments: DomainClockAttachmentObserver,
+    attachments: DomainClockAttachmentObserver,
     shutdown: CancellationToken,
 ) {
     let mut membership = service.inner.consensus.subscribe_topology();
-    let mut runs = service.inner.interconnect.subscribe_peer_runs();
+    let mut observation = ProducerObservation {
+        attachments,
+        runs: service.inner.interconnect.subscribe_peer_runs(),
+    };
     // Reconciliation checked this node's installed mapping and authority fence before starting
     // the producer. Another node's preparation or graph activation must not delay its progress.
 
@@ -837,8 +849,7 @@ async fn run_domain_clock(
             .reconcile(
                 &service,
                 &spec,
-                &mut attachments,
-                &mut runs,
+                &mut observation,
                 latest_progress.as_ref(),
                 &shutdown,
                 &domain_id,
@@ -890,8 +901,8 @@ async fn run_domain_clock(
                         _ = shutdown.cancelled() => break,
                         _ = nervix_primitives::declare_timer!(cadence, "Minimum wall spacing between two ticks", sleep(remaining)) => {},
                         open = membership.changed() => if !open { break },
-                        open = runs.changed() => if !open { break },
-                        _ = attachments.changed() => {},
+                        open = observation.runs.changed() => if !open { break },
+                        _ = observation.attachments.changed() => {},
                     }
                     continue;
                 }
@@ -958,8 +969,8 @@ async fn run_domain_clock(
             _ = shutdown.cancelled() => break,
             _ = nervix_primitives::declare_timer!(cadence, "Sleeps to the next tick boundary", sleep(wait)) => {}
             open = membership.changed() => if !open { break },
-            open = runs.changed() => if !open { break },
-            _ = attachments.changed() => {}
+            open = observation.runs.changed() => if !open { break },
+            _ = observation.attachments.changed() => {}
         }
     }
     deliveries.stop_all().await;
