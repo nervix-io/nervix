@@ -646,24 +646,24 @@ impl StateMachineData {
         batch: &mut DurableBatch<'_>,
         sm: &Keyspace,
     ) -> io::Result<()> {
-        match (&self.cluster_identity, &preceding.cluster_identity) {
-            (Some(current), Some(previous)) if Arc::ptr_eq(current, previous) => {}
-            (Some(current), _) => batch.insert(sm, KEY_CLUSTER_IDENTITY, current.as_ref())?,
-            (None, Some(_)) => batch.remove(sm, KEY_CLUSTER_IDENTITY)?,
-            (None, None) => {}
-        }
-        match (&self.licensing, &preceding.licensing) {
-            (Some(current), Some(previous)) if Arc::ptr_eq(current, previous) => {}
-            (Some(current), _) => batch.insert(sm, KEY_LICENSING, current.as_ref())?,
-            (None, Some(_)) => batch.remove(sm, KEY_LICENSING)?,
-            (None, None) => {}
-        }
-        match (&self.continuation_secret, &preceding.continuation_secret) {
-            (Some(current), Some(previous)) if Arc::ptr_eq(current, previous) => {}
-            (Some(current), _) => batch.insert(sm, KEY_CONTINUATION_SECRET, current.as_ref())?,
-            (None, Some(_)) => batch.remove(sm, KEY_CONTINUATION_SECRET)?,
-            (None, None) => {}
-        }
+        batch.write_singleton(
+            sm,
+            KEY_CLUSTER_IDENTITY,
+            self.cluster_identity.as_ref(),
+            preceding.cluster_identity.as_ref(),
+        )?;
+        batch.write_singleton(
+            sm,
+            KEY_LICENSING,
+            self.licensing.as_ref(),
+            preceding.licensing.as_ref(),
+        )?;
+        batch.write_singleton(
+            sm,
+            KEY_CONTINUATION_SECRET,
+            self.continuation_secret.as_ref(),
+            preceding.continuation_secret.as_ref(),
+        )?;
         self.schedule
             .write_changes(&preceding.schedule, batch, sm)?;
         self.domains
