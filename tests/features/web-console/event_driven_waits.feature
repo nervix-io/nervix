@@ -33,11 +33,11 @@ Feature: The web console continues when the event it waits for happens
     When selector ".repl-toolbar button:has-text('Plexus REPL')" is clicked
     And leadership is transferred from node "{{old_leader}}" to node "{{new_leader}}"
     And the current time is saved as timestamp placeholder "leadership moved"
-    And selector ".prompt-row input" is filled with "CREATE DOMAIN created_after_move;"
+    And selector ".prompt-row input" is filled with "CREATE SCHEMA created_after_move ( id I64 );"
     And selector ".prompt-row input" is pressed with "Enter"
     Then within "20s" of timestamp placeholder "leadership moved" selector ".terminal" contains "connected to leader '{{new_leader}}'"
     And within "20s" of timestamp placeholder "leadership moved" selector ".subscription-tab[data-subscription-name='watching'][data-subscription-state='active']" contains "ITEMS"
-    And within "20s" of timestamp placeholder "leadership moved" selector ".terminal" contains "created domain 'created_after_move'"
+    And within "20s" of timestamp placeholder "leadership moved" selector ".terminal" contains "quiesce level: DYNAMIC; planned relocations: 0"
 
   # The leader that serves the page is cut off from its peers, so it can decide nothing the operator
   # starts, and the others elect another leader. Once it learns that, it answers that it does not lead
@@ -100,11 +100,11 @@ Feature: The web console continues when the event it waits for happens
     And the web console loses its restore connection
     And selector ".nav-item.resources:has-text('waiting_bundle')" is clicked by script
     And selector ".resource-dialog .file-upload-input" uploads resource directory "kept_upload"
-    And selector ".prompt-row input" is filled with "CREATE DOMAIN created_after_election;"
+    And selector ".prompt-row input" is filled with "CREATE SCHEMA created_after_election ( id I64 );"
     And selector ".prompt-row input" is pressed with "Enter"
     And consensus connectivity for node "{{old_leader}}" is restored
     And the current time is saved as timestamp placeholder "leadership learned"
-    Then within "20s" of timestamp placeholder "leadership learned" selector ".terminal" contains "created domain 'created_after_election'"
+    Then within "20s" of timestamp placeholder "leadership learned" selector ".terminal" contains "quiesce level: DYNAMIC; planned relocations: 0"
     And within "20s" of timestamp placeholder "leadership learned" selector ".resource-upload-status" contains "uploaded resource version 1"
     And within "20s" of timestamp placeholder "leadership learned" selector ".restore-status" contains "restored"
     And selector ".resource-version-row[data-version='1'] .resource-file-list" contains "kept.txt"
