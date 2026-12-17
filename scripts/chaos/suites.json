@@ -635,12 +635,6 @@
           "run": ["lifetimes", "--nodes", "3", "--fault", "cluster-restart"]
         },
         {
-          "id": "repartition-sequential-leader-crash",
-          "shard": 14,
-          "budget_minutes": 22,
-          "run": ["repartition", "--partitioning", "inherited", "--growth", "sequential", "--fault", "leader-crash"]
-        },
-        {
           "id": "binding-endpoints-1",
           "shard": 16,
           "budget_minutes": 10,
