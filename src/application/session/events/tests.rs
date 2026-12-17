@@ -2,9 +2,9 @@
 //! produces.
 //!
 //! Layer: test harness.
-//! - **Owns.** That a native session is told each leadership an election passes through, that a
-//!   console session its node serves waits through an election for the node that won, and that a
-//!   console session that opens on a node that does not lead is redirected at once.
+//! - **Owns.** That a native session is told each leadership an election passes through, and that a
+//!   console session stays open while its node cannot name the leader's console, is told so, and is
+//!   redirected as soon as its node can.
 //! - **Depends on.** The session's leadership steps.
 //! - **Must not know.** Frames, transports, Raft or gossip.
 
@@ -74,8 +74,13 @@ fn a_console_session_its_node_serves_waits_through_an_election_for_the_node_that
     );
     assert_eq!(
         told.step(Leadership::Unknown),
+        LeadershipStep::Tell(Leadership::Unknown),
+        "the console stays open and learns that what needs the leader has to wait"
+    );
+    assert_eq!(
+        told.step(Leadership::Unknown),
         LeadershipStep::Nothing,
-        "the console stays open, told nothing, while no leader is known"
+        "the console is not told again what it was told last"
     );
     assert_eq!(
         told.step(Leadership::Remote(advertised("node-2"))),
@@ -85,22 +90,20 @@ fn a_console_session_its_node_serves_waits_through_an_election_for_the_node_that
 }
 
 #[test]
-fn a_console_session_whose_node_wins_the_election_again_stays_served() {
+fn a_console_session_whose_node_wins_the_election_again_is_told_so() {
     let mut told = ToldLeadership::new(SessionTransport::Console);
     assert_eq!(
         told.step(Leadership::ServingNode(node("node-1"))),
         LeadershipStep::Tell(Leadership::ServingNode(node("node-1")))
     );
-    assert_eq!(told.step(Leadership::Unknown), LeadershipStep::Nothing);
-    assert_eq!(
-        told.step(Leadership::ServingNode(node("node-1"))),
-        LeadershipStep::Nothing,
-        "the console was never told otherwise, so it is not told again that its node leads"
-    );
     assert_eq!(
         told.step(Leadership::Unknown),
-        LeadershipStep::Nothing,
-        "the console waits through each election its node serves it across"
+        LeadershipStep::Tell(Leadership::Unknown)
+    );
+    assert_eq!(
+        told.step(Leadership::ServingNode(node("node-1"))),
+        LeadershipStep::Tell(Leadership::ServingNode(node("node-1"))),
+        "the observation the console waits for with everything that needs the leader"
     );
     assert_eq!(
         told.step(Leadership::Remote(advertised("node-2"))),
@@ -109,17 +112,50 @@ fn a_console_session_whose_node_wins_the_election_again_stays_served() {
 }
 
 #[test]
-fn a_console_session_that_opens_on_a_node_that_does_not_lead_is_redirected_at_once() {
-    let mut on_a_follower = ToldLeadership::new(SessionTransport::Console);
+fn a_console_session_that_opens_on_a_follower_is_redirected_at_once() {
+    let mut told = ToldLeadership::new(SessionTransport::Console);
     assert_eq!(
-        on_a_follower.step(Leadership::Remote(advertised("node-2"))),
+        told.step(Leadership::Remote(advertised("node-2"))),
         redirect_to("node-2")
     );
-    let mut without_a_leader = ToldLeadership::new(SessionTransport::Console);
+}
+
+#[test]
+fn a_console_session_that_opens_without_a_leader_stays_open_until_its_node_knows_one() {
+    let mut told = ToldLeadership::new(SessionTransport::Console);
     assert_eq!(
-        without_a_leader.step(Leadership::Unknown),
-        LeadershipStep::Redirect(WireLeaderRedirect { leader: None }),
-        "a console that opens while its node knows no leader was never served there, so it has no \
-         election of its node's to wait for"
+        told.step(Leadership::Unknown),
+        LeadershipStep::Tell(Leadership::Unknown)
+    );
+    let mut elected_elsewhere = ToldLeadership::new(SessionTransport::Console);
+    assert_eq!(
+        elected_elsewhere.step(Leadership::Unknown),
+        LeadershipStep::Tell(Leadership::Unknown)
+    );
+    assert_eq!(
+        told.step(Leadership::ServingNode(node("node-1"))),
+        LeadershipStep::Tell(Leadership::ServingNode(node("node-1")))
+    );
+    assert_eq!(
+        elected_elsewhere.step(Leadership::Remote(advertised("node-2"))),
+        redirect_to("node-2")
+    );
+}
+
+#[test]
+fn a_console_session_waits_for_the_console_of_a_leader_discovery_has_not_established() {
+    let undiscovered = NodeEndpoints {
+        web_console_uri: None,
+        ..advertised("node-2")
+    };
+    let mut told = ToldLeadership::new(SessionTransport::Console);
+    assert_eq!(
+        told.step(Leadership::Remote(undiscovered.clone())),
+        LeadershipStep::Tell(Leadership::Remote(undiscovered)),
+        "a redirect that names no console would send the page nowhere"
+    );
+    assert_eq!(
+        told.step(Leadership::Remote(advertised("node-2"))),
+        redirect_to("node-2")
     );
 }
