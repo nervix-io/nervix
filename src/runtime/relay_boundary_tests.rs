@@ -16,11 +16,11 @@ use std::time::Duration;
 
 use ahash::HashMap;
 use arrow_array::Array;
-use nervix_interconnect::{EntityGatePurpose, RelayPayload, RelayPayloadKind};
+use nervix_interconnect::{BranchDecisionKind, EntityGatePurpose, RelayPayload, RelayPayloadKind};
 use nervix_models::{
     AckMode, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, CreateRelay,
-    CreateSchema, DomainName, ModelKind, ModelName, NodeRef, ParseAsType, RelayName,
-    RelayParametrization, RemoteAckRegistration, ScheduledDomain, SchemaName, Timestamp,
+    CreateSchema, DomainName, ModelKind, ModelName, NodeRef, ParametrizerName, ParseAsType,
+    RelayName, RelayParametrization, RemoteAckRegistration, ScheduledDomain, SchemaName, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, StdArc, watch},
@@ -36,7 +36,7 @@ use crate::{
 
 #[path = "relay_boundary_tests/fixtures.rs"]
 mod fixtures;
-use fixtures::{relay_metrics, single_ingress_cancelled, single_presence};
+use fixtures::{relay_metrics, single_ingress_cancelled};
 
 #[nervix_primitives::test(start_paused = true)]
 async fn runtime_report_chain_detached_relay_delivery_log() {
@@ -65,7 +65,7 @@ async fn runtime_report_chain_detached_relay_delivery_log() {
             unit_modes: BTreeMap::new(),
         }],
         Some(dispatcher),
-        RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+        RelayPartitioning::Whole,
         nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
     );
     let batch = RelayRecordBatch::single(
@@ -287,7 +287,7 @@ async fn a_producer_waiting_for_room_answers_its_owner_ending_as_before() {
         0,
         Vec::new(),
         None,
-        RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+        RelayPartitioning::Whole,
         Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ));
     let batch = |acks| {
@@ -362,7 +362,7 @@ async fn a_swap_fence_completes_while_a_producer_waits_for_room_in_the_owner_buf
         0,
         Vec::new(),
         None,
-        RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+        RelayPartitioning::Whole,
         Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ));
     let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
@@ -371,13 +371,7 @@ async fn a_swap_fence_completes_while_a_producer_waits_for_room_in_the_owner_buf
         .fault_injection
         .pause_owner_relay_fanout(domain.as_str());
     let owner_task = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &relay,
-            Unit::SINGLE,
-            services.clone(),
-            RelayRetention::default(),
-        )
+        .spawn_relay_owner_task(&domain, &relay, Unit::SINGLE, services.clone(), None)
         .expect("a whole relay schedules its single unit");
 
     // The owner takes the first batch and stops before its hand-on, the second fills the owner's
@@ -493,13 +487,7 @@ async fn relay_dispatch_detaches_subscription_delivery_from_ack_chain() {
     let schema = test_schema(&[("customer_id", ParseAsType::String)]);
     let services = test_relay_boundary_services();
     let owner_task = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &relay,
-            Unit::SINGLE,
-            services.clone(),
-            RelayRetention::default(),
-        )
+        .spawn_relay_owner_task(&domain, &relay, Unit::SINGLE, services.clone(), None)
         .expect("a whole relay schedules its single unit");
     let mut subscription_rx = services.subscription_receiver();
     let mut runtime_rx = services
@@ -563,13 +551,7 @@ async fn relay_dispatch_detaches_detached_runtime_consumers_from_ack_chain() {
     let schema = test_schema(&[("user_id", ParseAsType::U32)]);
     let services = test_relay_boundary_services();
     let owner_task = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &relay,
-            Unit::SINGLE,
-            services.clone(),
-            RelayRetention::default(),
-        )
+        .spawn_relay_owner_task(&domain, &relay, Unit::SINGLE, services.clone(), None)
         .expect("a whole relay schedules its single unit");
     let mut runtime_rx = services
         .fanout
@@ -618,13 +600,7 @@ async fn relay_runtime_consumer_broadcast_fans_out_to_multiple_attached_receiver
     let schema = test_schema(&[("user_id", ParseAsType::U32)]);
     let services = test_relay_boundary_services();
     let owner_task = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &relay,
-            Unit::SINGLE,
-            services.clone(),
-            RelayRetention::default(),
-        )
+        .spawn_relay_owner_task(&domain, &relay, Unit::SINGLE, services.clone(), None)
         .expect("a whole relay schedules its single unit");
     let mut first_consumer = services
         .fanout
@@ -696,17 +672,11 @@ async fn concrete_relay_reuses_branch_collapse_for_runtime_consumers() {
         0,
         Vec::new(),
         None,
-        RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+        RelayPartitioning::Whole,
         nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ));
     let owner_task = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &relay,
-            Unit::SINGLE,
-            services.clone(),
-            RelayRetention::default(),
-        )
+        .spawn_relay_owner_task(&domain, &relay, Unit::SINGLE, services.clone(), None)
         .expect("a whole relay schedules its single unit");
     let mut relay_runtime = ConcreteRelayRuntime::new(ConcreteRelayRuntimeBuild {
         delivery_lifetime: CancellationToken::new(),
@@ -1064,130 +1034,6 @@ fn relay_fanout_shares_arrow_columns_and_exposes_row_views() {
     assert_eq!(row_value(&row, "user_id"), Some(RuntimeValue::U32(43)));
 }
 
-#[nervix_primitives::test]
-async fn owner_ingress_publishes_branch_presence_to_the_relay_state_placement() {
-    let runtime = Runtime::default();
-    let domain = DomainName::parse("default").expect("valid domain");
-    let relay_id = RelayName::parse("notifications").expect("valid identifier");
-    publish_state_identity(&runtime, &domain, ModelKind::Relay, &relay_id);
-    let placement_presence = runtime
-        .relay_branch_presence(&domain, &relay_id, Unit::SINGLE)
-        .expect("the relay's state identity is published");
-    let services = Arc::new(RelayBoundaryServices::new(
-        RelayBoundaryFanout::direct_with_capacity(STUPID_CHANNEL_CAPACITY_REMOVE_ME),
-        0,
-        0,
-        Vec::new(),
-        None,
-        RelayBranchPresences::single(placement_presence.clone()),
-        nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
-    ));
-    let (shutdown, _) = watch::channel(false);
-    let schema = test_schema(&[("user_id", ParseAsType::U32)]);
-    let mut relay_schemas = HashMap::default();
-    relay_schemas.insert(relay_id.clone(), schema.clone());
-    let mut relay_services = HashMap::default();
-    relay_services.insert(relay_id.clone(), services.clone());
-    runtime.install_domain_execution(
-        &domain,
-        DomainExecution {
-            mqtt_ingestor_clients: HashMap::default(),
-            revision: test_execution_revision(&domain, Vec::new()),
-            start_version: 0,
-            domain_clock: test_domain_clock(&domain),
-            shutdown,
-            routing: runtime.stage_domain_routing(
-                &domain,
-                DomainRoutingSnapshot {
-                    relay_schemas,
-                    relay_services,
-                    ..DomainRoutingSnapshot::default()
-                },
-            ),
-
-            parametrized_entrypoints: HashMap::default(),
-            endpoint_routes: HashMap::default(),
-            node_tasks: HashMap::default(),
-            emitter_tasks: HashMap::default(),
-            generator_tasks: HashMap::default(),
-            reingestor_tasks: HashMap::default(),
-            placement_tasks: HashMap::default(),
-            relay_state_tasks: BTreeMap::default(),
-            relay_owner_tasks: BTreeMap::default(),
-            tasks: Vec::new(),
-        },
-    );
-    let batch_ipc = schema
-        .batch_from_test_rows([[("user_id".to_string(), RuntimeValue::U32(42))]])
-        .expect("batch should build")
-        .encode_arrow_ipc(runtime.executor())
-        .await
-        .expect("batch ipc should serialize");
-
-    let key = u32_branch_key("user_id", 42);
-    let owner_task = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &relay_id,
-            Unit::SINGLE,
-            services,
-            RelayRetention::default(),
-        )
-        .expect("a whole relay schedules its single unit");
-    runtime
-        .handle_remote_stream_payload_with_owner_ingress(
-            RelayPayload {
-                ack_timing: nervix_models::RemoteAckTiming::default(),
-                decoded_bytes: 0,
-                delivery: RelayDelivery {
-                    channel_incarnation: [1; 16],
-                    sequence: 0,
-                },
-                route: RelayPayloadRoute::Ingress,
-                domain: domain.clone(),
-                relay: relay_id.clone(),
-                unit: Unit::SINGLE,
-                key: BranchKey::to_remote_key(&key),
-                batch_ipc,
-                metadata: vec![
-                    test_runtime_row([("user_id".to_string(), RuntimeValue::U32(42))])
-                        .with_ingested_at_watermarks(Timestamp::from_unix_nanos(42))
-                        .metadata()
-                        .to_remote(),
-                ],
-                acks: vec![None],
-                admission: None,
-            },
-            true,
-        )
-        .await
-        .expect("remote relay payload should dispatch");
-    timeout(Duration::from_secs(1), async {
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            if runtime
-                .describe_local_stream_exists(&domain, &relay_id, &key)
-                .expect("stream existence should be queryable")
-            {
-                break;
-            }
-            nervix_primitives::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("owner should admit and observe the relay branch");
-    assert!(
-        placement_presence.contains(key.as_ref()),
-        "materialized reads observe the owner's presence through the relay's state placement"
-    );
-    owner_task
-        .stop(crate::runtime::TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("relay owner should drain");
-}
-
 /// One relay owned by a runtime that joined a loopback cluster, and the registration an earlier
 /// run of that node handed out, so a watcher of it ends as soon as it starts.
 struct JoinedRelayOwner {
@@ -1290,9 +1136,11 @@ async fn a_delivery_held_for_its_acknowledgement_watches_reaches_its_relay_once_
             &owner.relay,
             Unit::SINGLE,
             owner.services.clone(),
-            RelayRetention::default(),
+            None,
         )
         .expect("a whole relay schedules its single unit");
+    // The relay's subscribers see every batch its owner fans out, and hold no acknowledgement.
+    let mut fanned_out = owner.services.subscription_receiver();
     let memory = owner.relay_memory();
     let room = memory
         .capacity_bytes
@@ -1314,10 +1162,7 @@ async fn a_delivery_held_for_its_acknowledgement_watches_reaches_its_relay_once_
         "a delivery whose watches the full budget cannot hold is held back, not refused"
     );
     assert!(
-        !owner
-            .runtime
-            .describe_local_stream_exists(&owner.domain, &owner.relay, &key)
-            .expect("stream existence should be queryable"),
+        matches!(fanned_out.try_recv(), RelayTryRecv::Empty),
         "a held delivery has not reached its relay"
     );
     assert_eq!(owner.relay_memory().refused, 0);
@@ -1327,21 +1172,14 @@ async fn a_delivery_held_for_its_acknowledgement_watches_reaches_its_relay_once_
         .await
         .expect("the held delivery is admitted once room returns")
         .expect("the held delivery reaches its relay");
-    timeout(Duration::from_secs(30), async {
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            if owner
-                .runtime
-                .describe_local_stream_exists(&owner.domain, &owner.relay, &key)
-                .expect("stream existence should be queryable")
-            {
-                break;
-            }
-            nervix_primitives::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the relay owner observes the delivered branch");
+    let delivered = timeout(Duration::from_secs(30), fanned_out.recv())
+        .await
+        .expect("the relay owner fans the delivered batch out")
+        .expect("the relay's subscription stays open while its owner runs");
+    assert_eq!(
+        delivered.key, key,
+        "the relay owner fans the batch out on its own branch"
+    );
     owner_task
         .stop(crate::runtime::TaskStopWait::Finish {
             report_after: Duration::from_secs(1),
@@ -1872,7 +1710,7 @@ async fn a_detached_consumer_joining_during_attached_backpressure_receives_the_b
         0,
         Vec::new(),
         None,
-        RelayBranchPresences::fresh(partitioning),
+        partitioning,
         Arc::new(crate::runtime_ack::AckRootTracker::default()),
     );
     let key = string_branch_key("tenant", "acme");
@@ -1910,141 +1748,6 @@ async fn a_detached_consumer_joining_during_attached_backpressure_receives_the_b
         "detached publication begins after attached admission completes"
     );
     assert!(matches!(detached.try_recv(), RelayTryRecv::Empty));
-}
-
-#[nervix_primitives::test]
-async fn relay_owner_enforces_branch_capacity_across_batches() {
-    let runtime = Runtime::default();
-    let domain = domain("default");
-    install_unpaced_test_domain(&runtime, &domain);
-    let relay = named("orders");
-    let services = test_relay_boundary_services();
-    let owner_task = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &relay,
-            Unit::SINGLE,
-            services.clone(),
-            Some(crate::registry::PlannedRelayRetention {
-                ttl: Duration::from_secs(300),
-                max_branches: nonzero!(2u64),
-            }),
-        )
-        .expect("a whole relay schedules its single unit");
-    let schema = test_schema(&[]);
-    let keys = [
-        string_branch_key("tenant", "acme"),
-        string_branch_key("tenant", "globex"),
-        string_branch_key("tenant", "initech"),
-    ];
-    for key in &keys {
-        nervix_primitives::task::consume_budget().await;
-        let batch = RelayRecordBatch::single(
-            schema.clone(),
-            key.clone(),
-            test_runtime_row([]),
-            AckSet::empty(),
-        )
-        .expect("relay batch should build");
-        services
-            .enqueue_owner_batch(&batch, Unit::SINGLE)
-            .await
-            .expect("owner should admit the batch");
-    }
-
-    timeout(Duration::from_secs(1), async {
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            if !services.holds_branch(&keys[0])
-                && services.holds_branch(&keys[1])
-                && services.holds_branch(&keys[2])
-            {
-                break;
-            }
-            nervix_primitives::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("relay owner should evict the least-recently-used branch");
-    owner_task
-        .stop(crate::runtime::TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("relay owner should stop");
-}
-
-#[cfg(feature = "testing")]
-#[nervix_primitives::test]
-async fn relay_owner_expires_branch_presence_by_ttl() {
-    let fault_injection = ConfiguredFaultInjection::default();
-    let environment = RuntimeEnvironment {
-        fault_injection,
-        ..RuntimeEnvironment::transient(nervix_execution::Executor::default())
-    };
-    let mut settings = RuntimeSettings::resolve(Some(Duration::from_secs(60)), None)
-        .expect("the runtime settings declare no validation");
-    settings.data_plane =
-        nervix_models::DataPlaneSettings::resolve(nervix_models::DataPlaneSettingOverrides {
-            branch_expiration_scan: Some(Duration::from_millis(5)),
-            ..Default::default()
-        })
-        .expect("the fixture scan cadence is valid");
-    let runtime = Runtime::with_environment(environment, settings).expect("runtime should build");
-    let domain = domain("default");
-    install_unpaced_test_domain(&runtime, &domain);
-    let relay = named("orders");
-    let key = string_branch_key("tenant", "acme");
-    let services = test_relay_boundary_services();
-    let owner_task = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &relay,
-            Unit::SINGLE,
-            services.clone(),
-            Some(crate::registry::PlannedRelayRetention {
-                ttl: Duration::from_millis(20),
-                max_branches: nonzero!(1024u64),
-            }),
-        )
-        .expect("a whole relay schedules its single unit");
-    let batch = RelayRecordBatch::single(
-        test_schema(&[]),
-        key.clone(),
-        test_runtime_row([]),
-        AckSet::empty(),
-    )
-    .expect("relay batch should build");
-    services
-        .enqueue_owner_batch(&batch, Unit::SINGLE)
-        .await
-        .expect("owner should admit the batch");
-
-    timeout(Duration::from_secs(1), async {
-        while !services.holds_branch(&key) {
-            nervix_primitives::task::consume_budget().await;
-            nervix_primitives::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("relay owner should observe branch presence");
-    timeout(Duration::from_secs(1), async {
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            if !services.holds_branch(&key) {
-                break;
-            }
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("relay owner should expire idle branch presence");
-    owner_task
-        .stop(crate::runtime::TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("relay owner should stop");
 }
 
 /// The relays of one domain a relay owner's expiry test publishes: the relay whose owner ends a
@@ -2085,176 +1788,183 @@ impl BranchKeySiblingRelays {
             Unit::SINGLE,
         )
     }
-
-    async fn enqueue_owner_batch(&self, key: &Option<BranchKey>) {
-        let batch = RelayRecordBatch::single(
-            test_schema(&[]),
-            key.clone(),
-            test_runtime_row([]),
-            AckSet::empty(),
-        )
-        .expect("relay batch should build");
-        self.ending_services
-            .enqueue_owner_batch(&batch, Unit::SINGLE)
-            .await
-            .expect("owner should admit the batch");
-    }
 }
 
-/// A relay owner that expires an idle branch retires the channels it holds for that branch, and
-/// only those. Another relay of the domain keeps its own branch for the same key, together with
-/// the delivery its producer has in flight on that branch's channel.
-#[cfg(feature = "testing")]
+/// The parametrizer whose partition the relay owners of these tests follow.
+fn followed_parametrizer() -> ParametrizerName {
+    named("by_tenant")
+}
+
+/// A relay owner retires the channels it holds for a branch once the parametrizer partition
+/// removes the branch, and only those: the partition's other branch keeps its channels, and so
+/// does another relay's branch with the same key.
 #[nervix_primitives::test]
-async fn relay_owner_expiry_retires_only_its_own_channels_for_the_branch_key() {
-    let fault_injection = ConfiguredFaultInjection::default();
-    let environment = RuntimeEnvironment {
-        fault_injection,
-        ..RuntimeEnvironment::transient(nervix_execution::Executor::default())
-    };
-    let mut settings = RuntimeSettings::resolve(Some(Duration::from_secs(60)), None)
-        .expect("the runtime settings declare no validation");
-    settings.data_plane =
-        nervix_models::DataPlaneSettings::resolve(nervix_models::DataPlaneSettingOverrides {
-            branch_expiration_scan: Some(Duration::from_millis(5)),
-            ..Default::default()
+async fn a_relay_owner_retires_only_the_channels_of_the_branch_its_partition_removes() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    let relays = BranchKeySiblingRelays::publish(&runtime, &domain);
+    let removed = string_branch_key("tenant", "acme");
+    let kept = string_branch_key("tenant", "globex");
+    let partition = runtime.install_test_branch_partition(
+        &domain,
+        &followed_parametrizer(),
+        Unit::SINGLE,
+        named("node-1"),
+        [
+            (removed.clone().expect("a concrete key"), 1),
+            (kept.clone().expect("a concrete key"), 2),
+        ],
+    );
+    let removed_route = relays.ending_route(&removed);
+    let kept_route = relays.ending_route(&kept);
+    let sibling_ingress = relays.sibling_services.ingress_slot(&removed, Unit::SINGLE);
+    let owner_task = runtime
+        .spawn_relay_owner_task(
+            &domain,
+            &relays.ending,
+            Unit::SINGLE,
+            relays.ending_services.clone(),
+            Some(followed_parametrizer()),
+        )
+        .expect("a whole relay schedules its single unit");
+    fan_out_through_owner(&relays.ending_services, &removed).await;
+    fan_out_through_owner(&relays.ending_services, &kept).await;
+    assert!(
+        !removed_route.cancellation().is_cancelled(),
+        "a branch the partition holds keeps its channels"
+    );
+
+    partition.publish(
+        2,
+        [(
+            removed.clone().expect("a concrete key"),
+            1,
+            BranchDecisionKind::Remove,
+        )],
+    );
+
+    timeout(
+        Duration::from_secs(10),
+        removed_route.cancellation().cancelled(),
+    )
+    .await
+    .expect("the relay owner should retire the removed branch's channel");
+    assert!(
+        !kept_route.cancellation().is_cancelled(),
+        "the partition's other branch keeps its channel"
+    );
+    assert!(
+        !sibling_ingress.cancellation().is_cancelled(),
+        "another relay's channel for the removed branch's key must stay open"
+    );
+    owner_task
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
-        .expect("the fixture scan cadence is valid");
-    let runtime = Runtime::with_environment(environment, settings).expect("runtime should build");
+        .await
+        .expect("relay owner should stop");
+}
+
+/// A batch that reaches a relay owner after the parametrizer partition removed its branch is still
+/// delivered, as a removed branch's buffered batches always are, and the channels its delivery bound
+/// on the owner's node end with it.
+#[nervix_primitives::test]
+async fn a_relay_owner_delivers_a_removed_branchs_batch_and_retires_its_channels() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    let relays = BranchKeySiblingRelays::publish(&runtime, &domain);
+    let removed = string_branch_key("tenant", "acme");
+    let held = string_branch_key("tenant", "globex");
+    runtime.install_test_branch_partition(
+        &domain,
+        &followed_parametrizer(),
+        Unit::SINGLE,
+        named("node-1"),
+        [(held.clone().expect("a concrete key"), 2)],
+    );
+    let removed_route = relays.ending_route(&removed);
+    let sibling_ingress = relays.sibling_services.ingress_slot(&removed, Unit::SINGLE);
+    let owner_task = runtime
+        .spawn_relay_owner_task(
+            &domain,
+            &relays.ending,
+            Unit::SINGLE,
+            relays.ending_services.clone(),
+            Some(followed_parametrizer()),
+        )
+        .expect("a whole relay schedules its single unit");
+
+    fan_out_through_owner(&relays.ending_services, &removed).await;
+
+    timeout(
+        Duration::from_secs(10),
+        removed_route.cancellation().cancelled(),
+    )
+    .await
+    .expect("the channels a removed branch's delivery bound end with it");
+    assert!(
+        !sibling_ingress.cancellation().is_cancelled(),
+        "another relay's channel for the same key must stay open"
+    );
+    owner_task
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
+        })
+        .await
+        .expect("relay owner should stop");
+}
+
+/// A branch's first batch can reach its relay owner before the owner's node holds the partition's
+/// table. The part it creates then follows the incarnation the table holds once it arrives, and
+/// ends when the partition later removes that incarnation.
+#[nervix_primitives::test]
+async fn a_relay_owner_part_made_before_its_table_arrives_follows_the_table_once_it_does() {
+    let runtime = Runtime::default();
     let domain = domain("default");
     install_unpaced_test_domain(&runtime, &domain);
     let relays = BranchKeySiblingRelays::publish(&runtime, &domain);
     let key = string_branch_key("tenant", "acme");
-    let ending_route = relays.ending_route(&key);
-    let sibling_ingress = relays.sibling_services.ingress_slot(&key, Unit::SINGLE);
+    let concrete = key.clone().expect("a concrete key");
+    let partition = runtime.install_test_branch_partition_without_table(
+        &domain,
+        &followed_parametrizer(),
+        Unit::SINGLE,
+        named("node-1"),
+    );
+    let route = relays.ending_route(&key);
     let owner_task = runtime
         .spawn_relay_owner_task(
             &domain,
             &relays.ending,
             Unit::SINGLE,
             relays.ending_services.clone(),
-            Some(crate::registry::PlannedRelayRetention {
-                ttl: Duration::from_millis(20),
-                max_branches: nonzero!(1024u64),
-            }),
+            Some(followed_parametrizer()),
         )
         .expect("a whole relay schedules its single unit");
-    relays.enqueue_owner_batch(&key).await;
+    fan_out_through_owner(&relays.ending_services, &key).await;
+    assert!(
+        !route.cancellation().is_cancelled(),
+        "a table this node cannot read removes nothing"
+    );
 
-    timeout(
-        Duration::from_secs(10),
-        ending_route.cancellation().cancelled(),
-    )
-    .await
-    .expect("the relay owner should retire its own channel when the branch expires");
+    partition.replace(4, [(concrete.clone(), 4)]);
+    // The owner keeps the part through the table's arrival, which holds its branch, and adopts
+    // the incarnation the table holds; a removal of that incarnation then ends it.
+    fan_out_through_owner(&relays.ending_services, &key).await;
+    assert!(!route.cancellation().is_cancelled());
+    partition.publish(5, [(concrete, 4, BranchDecisionKind::Remove)]);
+
+    timeout(Duration::from_secs(10), route.cancellation().cancelled())
+        .await
+        .expect("the part ends with the incarnation it follows");
     owner_task
         .stop(crate::runtime::TaskStopWait::Finish {
             report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
-
-    assert!(
-        !sibling_ingress.cancellation().is_cancelled(),
-        "another relay's channel for the expired branch key must stay open"
-    );
-}
-
-/// A relay owner that evicts its least recently used branch retires the channels it holds for that
-/// branch, and only those.
-#[nervix_primitives::test]
-async fn relay_owner_lru_eviction_retires_only_its_own_channels_for_the_branch_key() {
-    let runtime = Runtime::default();
-    let domain = domain("default");
-    install_unpaced_test_domain(&runtime, &domain);
-    let relays = BranchKeySiblingRelays::publish(&runtime, &domain);
-    let evicted = string_branch_key("tenant", "acme");
-    let admitted = string_branch_key("tenant", "globex");
-    let ending_route = relays.ending_route(&evicted);
-    let sibling_ingress = relays.sibling_services.ingress_slot(&evicted, Unit::SINGLE);
-    let owner_task = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &relays.ending,
-            Unit::SINGLE,
-            relays.ending_services.clone(),
-            Some(crate::registry::PlannedRelayRetention {
-                ttl: Duration::from_secs(300),
-                max_branches: nonzero!(1u64),
-            }),
-        )
-        .expect("a whole relay schedules its single unit");
-    relays.enqueue_owner_batch(&evicted).await;
-    relays.enqueue_owner_batch(&admitted).await;
-
-    timeout(
-        Duration::from_secs(10),
-        ending_route.cancellation().cancelled(),
-    )
-    .await
-    .expect("the relay owner should retire its own channel when it evicts the branch");
-    owner_task
-        .stop(crate::runtime::TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("relay owner should stop");
-
-    assert!(
-        !sibling_ingress.cancellation().is_cancelled(),
-        "another relay's channel for the evicted branch key must stay open"
-    );
-}
-
-#[nervix_primitives::test]
-async fn stop_domain_execution_leaves_relay_branch_presence_to_its_owner() {
-    let runtime = Runtime::default();
-    let domain = domain("default");
-    let relay = named("notifications");
-    let branch = string_branch_key("tenant", "acme");
-    publish_state_identity(&runtime, &domain, ModelKind::Relay, &relay);
-    let presence = runtime
-        .relay_branch_presence(&domain, &relay, Unit::SINGLE)
-        .expect("the relay's state identity is published");
-    let mut owner = OwnedBranches::<BranchKey, ()>::claim(presence.clone());
-    owner
-        .admit(
-            branch.as_ref(),
-            Timestamp::from_unix_nanos(1),
-            None,
-            |_, _| Ok::<(), std::convert::Infallible>(()),
-        )
-        .expect("the test constructor cannot fail");
-    let (shutdown, _) = watch::channel(false);
-
-    runtime
-        .stop_domain_execution(
-            &domain,
-            DomainExecution {
-                mqtt_ingestor_clients: HashMap::default(),
-                revision: test_execution_revision(&domain, Vec::new()),
-                start_version: 0,
-                domain_clock: test_domain_clock(&domain),
-                shutdown,
-                routing: DomainRouting::new(DomainRoutingSnapshot::default()),
-
-                parametrized_entrypoints: HashMap::default(),
-                endpoint_routes: HashMap::default(),
-                node_tasks: HashMap::default(),
-                emitter_tasks: HashMap::default(),
-                generator_tasks: HashMap::default(),
-                reingestor_tasks: HashMap::default(),
-                placement_tasks: HashMap::default(),
-                relay_state_tasks: BTreeMap::default(),
-                relay_owner_tasks: BTreeMap::default(),
-                tasks: Vec::new(),
-            },
-            runtime.emitter_finish_deadline(),
-        )
-        .await;
-
-    assert!(presence.contains(branch.as_ref()));
-    drop(owner);
 }
 
 /// A batch for `key` whose completion reports when the relay owner has fanned it out.
@@ -2320,169 +2030,6 @@ async fn fan_out_through_owner(services: &RelayBoundaryServices, key: &Option<Br
     assert_eq!(outcome, AckOutcome::Ack);
 }
 
-/// Relay services of their own that report to `presence`, as a rebuilt execution's services report
-/// to the presence the relay's state placement keeps.
-fn services_reporting_to(presence: RelayBranchPresence) -> Arc<RelayBoundaryServices> {
-    Arc::new(RelayBoundaryServices::new(
-        RelayBoundaryFanout::direct_with_capacity(STUPID_CHANNEL_CAPACITY_REMOVE_ME),
-        0,
-        0,
-        Vec::new(),
-        None,
-        RelayBranchPresences::single(presence),
-        nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
-    ))
-}
-
-#[nervix_primitives::test]
-async fn an_established_relay_branch_publishes_its_presence_once_across_successive_batches() {
-    let runtime = Runtime::default();
-    let domain = domain("default");
-    install_unpaced_test_domain(&runtime, &domain);
-    let relay = named("orders");
-    let services = test_relay_boundary_services();
-    let owner_task = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &relay,
-            Unit::SINGLE,
-            services.clone(),
-            Some(crate::registry::PlannedRelayRetention {
-                ttl: Duration::from_secs(300),
-                max_branches: nonzero!(4u64),
-            }),
-        )
-        .expect("a whole relay schedules its single unit");
-    let acme = string_branch_key("tenant", "acme");
-
-    fan_out_through_owner(&services, &acme).await;
-    let published = single_presence(&services).load();
-    assert!(published.contains(acme.as_ref()));
-    for _ in 0..16 {
-        nervix_primitives::task::consume_budget().await;
-        fan_out_through_owner(&services, &acme).await;
-    }
-
-    assert!(
-        StdArc::ptr_eq(&published, &single_presence(&services).load()),
-        "batches for an established branch must leave its published presence untouched"
-    );
-    owner_task
-        .stop(crate::runtime::TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("relay owner should stop");
-    assert!(!services.holds_branch(&acme));
-}
-
-#[nervix_primitives::test]
-async fn a_successor_owner_starts_from_an_empty_presence_after_its_predecessor_was_aborted() {
-    let runtime = Runtime::default();
-    let domain = domain("default");
-    install_unpaced_test_domain(&runtime, &domain);
-    let relay = named("orders");
-    let presence: RelayBranchPresence = Arc::new(BranchPresence::new());
-    let acme = string_branch_key("tenant", "acme");
-    let beta = string_branch_key("tenant", "beta");
-    let predecessor_services = services_reporting_to(presence.clone());
-    let predecessor = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &relay,
-            Unit::SINGLE,
-            predecessor_services.clone(),
-            RelayRetention::default(),
-        )
-        .expect("a whole relay schedules its single unit");
-    fan_out_through_owner(&predecessor_services, &acme).await;
-    assert!(presence.contains(acme.as_ref()));
-
-    // An enforced stop ends the owner task at once, before its teardown runs.
-    predecessor.task.abort();
-    predecessor
-        .task
-        .join_after_shutdown("aborted relay owner")
-        .await;
-    let successor_services = services_reporting_to(presence.clone());
-    let successor = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &relay,
-            Unit::SINGLE,
-            successor_services.clone(),
-            RelayRetention::default(),
-        )
-        .expect("a whole relay schedules its single unit");
-
-    assert!(
-        !presence.contains(acme.as_ref()),
-        "a successor must not report a branch only its aborted predecessor held"
-    );
-    fan_out_through_owner(&successor_services, &beta).await;
-    assert!(presence.contains(beta.as_ref()));
-    assert!(!presence.contains(acme.as_ref()));
-    successor
-        .stop(crate::runtime::TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("relay owner should stop");
-}
-
-#[nervix_primitives::test]
-async fn an_ending_predecessor_owner_cannot_clear_its_successors_presence() {
-    let runtime = Runtime::default();
-    let domain = domain("default");
-    install_unpaced_test_domain(&runtime, &domain);
-    let relay = named("orders");
-    let presence: RelayBranchPresence = Arc::new(BranchPresence::new());
-    let acme = string_branch_key("tenant", "acme");
-    let beta = string_branch_key("tenant", "beta");
-    let predecessor_services = services_reporting_to(presence.clone());
-    let predecessor = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &relay,
-            Unit::SINGLE,
-            predecessor_services.clone(),
-            RelayRetention::default(),
-        )
-        .expect("a whole relay schedules its single unit");
-    fan_out_through_owner(&predecessor_services, &acme).await;
-
-    let successor_services = services_reporting_to(presence.clone());
-    let successor = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &relay,
-            Unit::SINGLE,
-            successor_services.clone(),
-            RelayRetention::default(),
-        )
-        .expect("a whole relay schedules its single unit");
-    fan_out_through_owner(&successor_services, &beta).await;
-    predecessor
-        .stop(crate::runtime::TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("the predecessor drains and ends");
-
-    assert!(
-        presence.contains(beta.as_ref()),
-        "an ending predecessor must not clear the branches its successor holds"
-    );
-    assert!(!presence.contains(acme.as_ref()));
-    successor
-        .stop(crate::runtime::TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("relay owner should stop");
-    assert!(!presence.contains(beta.as_ref()));
-}
-
 #[nervix_primitives::test]
 async fn relay_state_shutdown_drains_every_ready_batch() {
     let runtime = Runtime::default();
@@ -2520,7 +2067,7 @@ async fn relay_state_shutdown_drains_every_ready_batch() {
             unit: Unit::SINGLE,
             partitioning: RelayPartitioning::Whole,
             state,
-            retention: RelayRetention::default(),
+            parametrizer: None,
             receiver,
             transition: None,
             parked_capacity: 1,
@@ -2962,3 +2509,6 @@ mod subscription_tests;
 
 #[path = "relay_boundary_channel_tests.rs"]
 mod channel_tests;
+
+#[path = "relay_boundary_following_tests.rs"]
+mod following_tests;

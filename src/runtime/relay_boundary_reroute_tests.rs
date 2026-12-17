@@ -48,7 +48,7 @@ async fn runtime_forwarding_to_a_departed_owner() -> (Runtime, Arc<RelayBoundary
         0,
         Vec::new(),
         Some(dispatcher),
-        RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+        RelayPartitioning::Whole,
         Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ));
     services.replace_owner_routes(RelayOwnerRoutes::single(named::<ClusterNodeName>("node-2")));
@@ -123,7 +123,7 @@ impl FailoverInstallation {
                 &named("orders"),
                 Unit::SINGLE,
                 services.clone(),
-                RelayRetention::default(),
+                None,
             )
             .expect("a whole relay schedules its single unit");
         services.replace_owner_routes(self.route);

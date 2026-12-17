@@ -201,7 +201,7 @@ impl InterconnectRelayPayloadLane {
             nervix_lint,
             expect(
                 nervix::branch_inversion,
-                reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
+                reason = "remote relay delivery queues payloads per branch; deliver them through the branch's own relay channel in https://app.clickup.com/t/86bd1z226"
             )
         )]
         let mut queued =

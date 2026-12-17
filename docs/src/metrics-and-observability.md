@@ -1158,8 +1158,9 @@ snapshotted and replicated without retaining the observations themselves.
 
 Nervix maintains internal metric state for `DESCRIBE`, edge statistics, and runtime recovery.
 Stateful processor summaries may use their node-owned snapshot path. Relay metrics are different:
-the relay owner is their sole authority, and buffer, traffic, concrete-presence, and branch-local
-relay summaries are neither persisted nor replicated.
+the relay owner is their sole authority, and buffer, traffic and branch-local relay summaries are
+neither persisted nor replicated. Whether a branch exists is the parametrizer partition's table,
+which the partition persists and replicates itself.
 
 `DESCRIBE RELAY` and `DESCRIBE RELAY ... WHERE (...)` are routed to that authority. A planned move
 fences the moved subgraph, drains admitted work, and activates the committed revision before the

@@ -723,6 +723,7 @@ impl EntrypointPlans {
     }
 
     /// Every route of every planned ingestor and reingestor.
+    #[cfg(test)]
     pub(crate) fn routes(&self) -> impl Iterator<Item = &PlannedEntryRoute> {
         let ingestor_routes = self
             .ingestors()
