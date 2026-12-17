@@ -53,6 +53,7 @@ mod backup_cut;
 mod backup_cut_tests;
 mod client_inspection;
 mod clock_attachment;
+mod clock_authority_installation;
 mod cluster_identity;
 mod command_pause_point;
 mod command_reconciliation;
@@ -62,6 +63,7 @@ mod consensus;
 mod domain_clock;
 mod domain_drain;
 mod domain_resume;
+mod emitter_clock;
 mod emitter_lifecycle;
 mod emitter_mode;
 mod entity_drain;
@@ -505,6 +507,10 @@ struct FaultInjectionState {
     /// Runtime and harness waiters clone a pause so it remains alive after its map guard drops.
     domain_clock_progress_pauses:
         DashMap<DomainClockProgressPausePoint, Arc<TestPause>, RandomState>,
+    /// The clock each running emitter bound, by emitter name, for scenarios that withdraw it.
+    emitter_clocks: DashMap<String, emitter_clock::EmitterClock, RandomState>,
+    /// Domain-scoped holds of the clock controller about to install a domain's clock.
+    clock_authority_installations: clock_authority_installation::ClockAuthorityInstallationHolds,
     /// One-shot, node-scoped refusals of the next domain-clock authority reconciliation the node
     /// proposes as leader, consumed before the proposal reaches Raft.
     domain_clock_authority_proposal_rejections: DashMap<ClusterNodeName, (), RandomState>,
@@ -772,6 +778,8 @@ impl Default for FaultInjection {
                 lowered_membership: Default::default(),
                 forced_recovery_pauses: DashMap::default(),
                 domain_clock_progress_pauses: DashMap::default(),
+                emitter_clocks: DashMap::default(),
+                clock_authority_installations: Default::default(),
                 domain_clock_authority_proposal_rejections: DashMap::default(),
                 clock_authority_proposal_probes: DashMap::default(),
                 wasm_checkpoint_pauses: DashMap::default(),

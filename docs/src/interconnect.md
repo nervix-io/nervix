@@ -1265,6 +1265,14 @@ decision, and it arms no timer. A connection whose peer sent a GOAWAY still coun
 request until it closes, although every new request on it fails at once; a request sent again over
 such a link waits out the retry back-off below, so it never loops on it.
 
+The runs the connections bound follow the same rule. `Transport::peer_run` reads the run of a
+member its latest authenticated connection bound, and `Transport::target_is_live` whether the live
+membership the node gave the transport lists the member. `Transport::subscribe_peer_runs` wakes at
+each republication of those runs: a connection binding a run, a newer one included, and each live
+membership the transport is given. A waiter marks it seen with `PeerRunChanges::mark_seen` before it
+reads them, so a change after the read wakes it. [Domain clock delivery](#domain-clock-progress)
+ends an attachment and resumes a delivery on these runs, never on gossip.
+
 ### Sending A Request Again
 
 A typed request that fails on the way, because the connection under it broke or its peer could not
@@ -3053,21 +3061,29 @@ its local installed-clock phase reaches that revision, ahead of graph readiness,
 attachment after a newer installation or authority reassignment. A receiver whose graph preparation
 waits on a departed node can therefore still receive progress.
 
-The authority checks the authenticated node name, live incarnation, addressed fence and installed
-revision. The typed receipt distinguishes acceptance, a foreign target, an unavailable target, a
-superseded authority and a stale revision. Equal repeated requests are idempotent; a newer
-attachment cancels the preceding delivery lifetime, and an older request from the same receiver
-incarnation cannot replace it. A replacement incarnation inherits no installed revision from its
-predecessor and must meet the authority's minimum revision. A reassigned authority begins without
-targets. Accepted attachments intersected with effective availability select delivery tasks; a
-newly attached or reconnected target receives the newest retained frontier. Inactive attachment
-metadata is bounded by current members and live joiners, one incarnation per node name, and holds
-no delivery task or pending report.
+The authority checks the authenticated node name, addressed fence and installed revision. The
+request's own connection proves the receiver's run: the authority keeps that connection's process
+epoch with the attachment and reads no gossip or availability view. The typed receipt distinguishes
+acceptance, registration, a foreign target, a superseded target, a superseded authority and a stale
+revision. Registration answers a request that names a revision newer than the one the authority last
+installed its clocks for, while the authority holds no clock at the addressed fence: the authority
+keeps it, at most one per receiver node and domain, and accepts it itself once it installs that
+revision with a matching clock, or drops it once its installation shows it cannot. Every other
+answer is final, so the receiver never asks again while its request stands. Equal repeated requests
+are idempotent; a newer attachment cancels the preceding delivery lifetime, and an older request
+from the same receiver incarnation cannot replace it. A replacement incarnation inherits no
+installed revision from its predecessor and must meet the authority's minimum revision. A
+reassigned authority begins without targets. Every accepted attachment has a delivery task, and a
+newly attached or reconnected target receives the newest retained frontier. A delivery waits while
+its receiver's run is not connected or membership does not list it live. Another connected run of
+the receiver's node ends the attachment, and so does membership no longer listing the node while no
+run of it is connected. Attachment metadata is bounded by current members and connected joiners, one
+incarnation per node name.
 
-An attachment accepted while the producer reads availability invalidates that observation before
-it can prune targets. A delayed handler also cannot replace an accepted newer receiver incarnation
-using a preceding availability view. These checks keep an accepted attachment alive without asking
-its receiver to retry an already successful request.
+An attachment accepted while the producer reads membership and the interconnect's runs invalidates
+that observation before it can prune targets. A delayed handler also cannot replace an accepted
+newer receiver incarnation. These checks keep an accepted attachment alive without asking its
+receiver to send an already successful request again.
 
 This includes retries whose preceding acceptance reply was lost: the first duplicate overlapping
 the observation invalidates it without replacing its lifetime. Later duplicates in that read, and
@@ -3076,11 +3092,10 @@ duplicates outside a read, send no redundant notification.
 A progress request that fails on the way is sent again with the newest frontier, as [Sending A
 Request Again](#sending-a-request-again) describes: as soon as a connection to its receiver can
 carry it, or after the retry back-off while the connection that carried the failure stays, and the
-end of the receiver's run ends it. A failed attachment waits
-`--control-plane-domain-clock-progress-retry-interval`, 200 milliseconds by default, before the
-receiver sends the current attachment again. Replacement and authority shutdown cancel both active
-requests and their waits. Revision installation reaches the authority directly through attachment;
-gossip supplies membership and availability.
+end of the receiver's run ends it. An attachment that fails on the way is sent again the same way,
+and nothing else sends it again: an attachment the authority cannot accept yet is registered, not
+asked again. Replacement and authority shutdown cancel both active requests and their waits.
+Revision installation reaches the authority directly through attachment.
 
 The authority retains the authenticated receiver transport's process epoch with its attachment.
 Each progress request checks that epoch on the selected connection lease before sending, so a

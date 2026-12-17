@@ -250,6 +250,27 @@ impl LinkState {
     }
 }
 
+/// A subscription to the runs a transport's connections bound and the live membership they
+/// follow: it wakes when a connection binds a run, a newer one included, and when the transport is
+/// given a live membership. Mark it seen before reading what it follows, so a change after the read
+/// wakes the wait that follows it.
+pub struct PeerRunChanges {
+    subscription: watch::Receiver<()>,
+}
+
+impl PeerRunChanges {
+    /// Marks every change so far seen, so [`Self::changed`] waits for a later one.
+    pub fn mark_seen(&mut self) {
+        self.subscription.mark_unchanged();
+    }
+
+    /// Resolves at the first change after the last one this subscription marked seen, or with
+    /// `false` once the transport stopped publishing its runs.
+    pub async fn changed(&mut self) -> bool {
+        self.subscription.changed().await.is_ok()
+    }
+}
+
 /// Resolves once the link `subscription` follows can carry a new request of `class`, at once when
 /// it can now, or with `false` once its publication ended. The subscription marks every link it
 /// reads seen, so a change between a read and the wait that follows it ends that wait.
@@ -305,6 +326,15 @@ impl Transport {
             transport: self.clone(),
             node: node.clone(),
             subscription: self.inner.subscribe_link(node),
+        }
+    }
+
+    /// Subscribes to the runs this transport's connections bound, which [`Self::peer_run`] reads,
+    /// and the live membership [`Self::target_is_live`] reads. Like the link, it reports what
+    /// connections and membership already decide, and arms no timer.
+    pub fn subscribe_peer_runs(&self) -> PeerRunChanges {
+        PeerRunChanges {
+            subscription: self.inner.subscribe_peer_runs(),
         }
     }
 

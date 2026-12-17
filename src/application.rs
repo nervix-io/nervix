@@ -1828,10 +1828,10 @@ impl Application {
             .register_handler::<nervix_interconnect::DomainClockAttachRequest, _, _>(move |context, request| {
                 let service = clock_attach_service.clone();
                 async move {
-                    let availability = service.inner.cluster.availability_state().await;
                     service.inner.domain_clock_attachments.attach(
-                        context.peer_node_id(), context.peer_process_epoch(), &request,
-                        &availability.live_identities(),
+                        context.peer_node_id(),
+                        context.peer_process_epoch(),
+                        &request,
                     )
                 }
             })
