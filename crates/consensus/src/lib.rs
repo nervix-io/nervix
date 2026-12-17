@@ -100,6 +100,7 @@ mod archive_count_tests;
 mod cluster_identity;
 mod cluster_parameters;
 mod command_execution;
+mod continuation_secret;
 mod licensing;
 pub use licensing::{
     ActivationBinding, ActivationState, AwaitingLicenseRelease, ClusterLicensingState,
@@ -123,6 +124,9 @@ pub use cluster_identity::{
     ClusterSigner, PendingClusterKey,
 };
 pub use cluster_parameters::ClusterParameterPlanningInputs;
+pub use continuation_secret::{
+    CONTINUATION_KEY_LEN, CONTINUATION_SECRET_LEN, ContinuationSecret, ContinuationSecretBytes,
+};
 pub use node_losses::{LedMembers, NodeLossRefusal, RecordedMember};
 pub use node_records::CommittedNodeObservations;
 mod connectivity_fault;
@@ -455,6 +459,17 @@ pub enum ConsensusCommand {
     },
     InstallClusterIdentity {
         identity: Box<ClusterIdentityRecord>,
+    },
+    /// Installs the cluster's first continuation secret. A secret already installed stays.
+    InstallContinuationSecret {
+        secret: ContinuationSecretBytes,
+    },
+    /// Replaces the continuation secret under its next generation for the `ROTATE CONTINUATION
+    /// SECRET` execution `reference` names, which records that generation in the same write, so a
+    /// second proposal of the same rotation changes nothing.
+    RotateContinuationSecret {
+        reference: nervix_models::CommandExecutionReference,
+        secret: ContinuationSecretBytes,
     },
     BeginClusterKeyRotation {
         identity: Box<ClusterIdentity>,
@@ -836,6 +851,8 @@ pub enum ConsensusConflict {
     ClusterParametersUnseeded,
     #[error("the admitted ALTER CLUSTER SET execution is unavailable")]
     ClusterParameterExecutionMissing,
+    #[error("the admitted ROTATE CONTINUATION SECRET execution is unavailable")]
+    ContinuationSecretExecutionMissing,
     #[error("{issue}")]
     InvalidClusterParameter {
         issue: nervix_models::ClusterParameterError,
@@ -933,6 +950,8 @@ impl std::fmt::Display for ConsensusCommand {
                 write!(f, "announce-node-record:{}", record.identity())
             }
             Self::InstallClusterIdentity { .. } => f.write_str("install-cluster-identity"),
+            Self::InstallContinuationSecret { .. } => f.write_str("install-continuation-secret"),
+            Self::RotateContinuationSecret { .. } => f.write_str("rotate-continuation-secret"),
             Self::ActivateLicense { .. } => f.write_str("activate-license"),
             Self::ApplyLicenseDecision { .. } => f.write_str("apply-license-decision"),
             Self::InstallTrustDocuments { .. } => f.write_str("install-trust-documents"),
@@ -1940,6 +1959,7 @@ struct MembershipJudgments {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StateMachineData {
     cluster_identity: Option<Arc<ClusterIdentityRecord>>,
+    continuation_secret: Option<Arc<continuation_secret::ContinuationSecretRecord>>,
     licensing: Option<Arc<LicensingRecord>>,
     licensing_environment: Arc<LicensingEnvironment>,
     licensing_verification: Option<LicenseVerification>,
@@ -1977,6 +1997,7 @@ impl StateMachineData {
     fn empty(licensing_environment: Arc<LicensingEnvironment>) -> Self {
         Self {
             cluster_identity: None,
+            continuation_secret: None,
             licensing: None,
             licensing_environment,
             licensing_verification: None,
@@ -7010,6 +7031,12 @@ fn apply_consensus_command_at(
         }
         ConsensusCommand::InstallClusterIdentity { identity } => {
             return cluster_identity::install(state, identity);
+        }
+        ConsensusCommand::InstallContinuationSecret { secret } => {
+            return continuation_secret::install(state, secret);
+        }
+        ConsensusCommand::RotateContinuationSecret { reference, secret } => {
+            return continuation_secret::rotate(state, reference, secret);
         }
         ConsensusCommand::BeginClusterKeyRotation {
             identity,

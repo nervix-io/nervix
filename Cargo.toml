@@ -307,6 +307,8 @@ nervix-arbitrary = { workspace = true }
 nervix-client-core = { workspace = true, features = ["arrow"] }
 nervix-connector-fake = { workspace = true }
 nervix-consensus = { workspace = true, features = ["testing"] }
+# The continuation seal's tests start a key at its invocation limit.
+nervix-crypto = { workspace = true, features = ["testing"] }
 nervix-licensing-protocol = { workspace = true, features = ["testing"] }
 nervix-model-harness = { workspace = true }
 # The runtime's timer tests advance a paused clock.

@@ -57,6 +57,7 @@ In practice, the control plane covers:
 - node cordon and uncordon with `CORDON NODE <node_id>` and `UNCORDON NODE <node_id>`
 - node drain with `DRAIN NODE <node_id>`, which cordons the node and moves scheduled graph nodes away one at a time
 - explicit relocation with `RELOCATE <selection> ONTO NODE <node_id>`, which moves a selected subgraph onto a named cluster node, and `DESCRIBE RELOCATION`, which shows the plan without executing it
+- the continuation secret that seals state inspection continuations, committed by the leader's maintenance and replaced with `ROTATE CONTINUATION SECRET`
 - primary and replica assignment
 - Kafka `OFFSET BY DOMAIN` partition-to-instance assignment and rebalance
 - domain `START` and `STOP`
@@ -127,8 +128,12 @@ or as soon as a new schedule commits.
 
 On the leader, the maintenance also wakes when a transaction change commits, a command execution
 changes, the committed cluster parameters change, a restore archive arrives on this node, this
-node's application progress changes, or a resumption or recovery it started ends. Without such an
-input it wakes only at the earliest instant something it read becomes due:
+node's application progress changes, or a resumption or recovery it started ends. A leader whose
+committed state holds no continuation secret, as a newly formed cluster's does, commits one: 256
+random bits that seal [state inspection continuations](state-inspection.md#sealing). The first
+secret committed wins, so a later leader that finds one installed changes nothing, and a leader
+whose write was refused tries again when what refused it clears, as below. Without such an input it
+wakes only at the earliest instant something it read becomes due:
 
 - the inactivity deadline of an open transaction, `TRANSACTION_IDLE_TIMEOUT` after its last
   activity;
@@ -232,9 +237,9 @@ that bind the named resource.
 Read-only `SHOW`, `DESCRIBE`, and `LOOKUP` statements are rejected at queue time. A single
 `SHOW LABELS` request reads beside the queue. `CREATE DOMAIN`, `CREATE USER` and domain or
 user label edits are administrative commands that run outside the transaction.
-Session subscriptions, `UPLOAD RESOURCE`, `BACKUP`, `RESTORE`, and node scheduling or membership
-operations (`CORDON`, `UNCORDON`, `DRAIN`, `DROP NODE`, and `RELOCATE`) are also immediate,
-non-transaction content. Run those statements outside `BEGIN`/`COMMIT`.
+Session subscriptions, `UPLOAD RESOURCE`, `BACKUP`, `RESTORE`, `ROTATE CONTINUATION SECRET`, and
+node scheduling or membership operations (`CORDON`, `UNCORDON`, `DRAIN`, `DROP NODE`, and `RELOCATE`)
+are also immediate, non-transaction content. Run those statements outside `BEGIN`/`COMMIT`.
 
 Queue admission is not a blind append. The leader replays the replicated transaction prefix into a
 side-effect-free ordered plan, then checks the new statement against that plan. The planner uses one
@@ -1095,7 +1100,13 @@ Unexpected owner loss remains a termination and uses the failover path. The fail
 volatile buffers disappear immediately, attached work is negatively acknowledged, and the scheduler
 promotes a live replica or chooses a fresh owner. Failover does not wait for the planned handoff gate.
 If a former owner disappears while a planned hold is active, that hold aborts without publishing its
-candidate; ordinary failover then relocates from the last committed schedule.
+candidate; ordinary failover then relocates from the last committed schedule. A placement or model
+change planned after a run was recorded lost moves none of that run's units: its schedule keeps them
+where the committed schedule places them, and failover moves them once the change ends. A planned
+handoff from that run could not complete, since the run can neither drain nor hand its state over,
+and its hold would first wait, until the gate deadline, for work in motion to the run, which no
+answer ends. The leader starts no failover of a domain while a transaction or an alteration of that
+domain is under way, so the change delays the failover of its domain by its own commit.
 
 Every survivor applies the failover revision on its own, and a partitioned parametrizer promotes
 each unit's replica separately, so a relay unit and an attached consumer it routes to can continue
@@ -1271,6 +1282,19 @@ retryable. A later leader can finish an interrupted bootstrap without replacing 
 identity. First-commit-wins application needs no graph notification or new coordination protocol.
 [Consensus Storage](consensus-storage-and-replication.md#permanent-cluster-identity) owns persistence
 and recovery; [Node Settings](node-settings.md#permanent-cluster-identity) owns public inspection.
+
+## Continuation Secret Rotation
+
+`ROTATE CONTINUATION SECRET;` replaces the cluster's continuation secret without a selected domain.
+It runs outside domain transactions, as an admitted command under its execution reference. The
+leader draws 256 new random bits and commits them under the next generation of the secret; the
+command answers `continuation secret rotated` once every live node applied the change, so a
+continuation sealed before it is refused as `stale_continuation` through any node, and a read that
+starts after it pages normally. The write that replaces the secret records the new generation in
+the command's execution, so a command the next leader resumes after a leader change only waits for
+that generation and never rotates again. [State Inspection](state-inspection.md#sealing) owns how a
+continuation is sealed and [Consensus
+Storage](consensus-storage-and-replication.md#the-continuation-secret) owns the record.
 
 ## Cluster Policy Administration
 

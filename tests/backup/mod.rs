@@ -93,7 +93,7 @@ const _: () = assert!(
 const MODELS_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// Where a scenario's archive named `name` lives.
-fn archive_path(world: &mut ScenarioWorld, name: &str) -> PathBuf {
+pub(crate) fn archive_path(world: &mut ScenarioWorld, name: &str) -> PathBuf {
     let name = expand_placeholders(world, name);
     let directory = world.backup_directory.get_or_insert_with(|| {
         tempfile::Builder::new()

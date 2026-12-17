@@ -703,6 +703,7 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         Statement::RefreshLicense(_) => "REFRESH LICENSE",
         Statement::ReleaseLicense(_) => "RELEASE LICENSE",
         Statement::RotateLicenseClusterKey(_) => "ROTATE LICENSE CLUSTER KEY",
+        Statement::RotateContinuationSecret(_) => "ROTATE CONTINUATION SECRET",
         Statement::CreateUser(_) => "CREATE USER",
         Statement::UploadResource(_) => "UPLOAD RESOURCE",
         Statement::Backup(_) => "BACKUP",

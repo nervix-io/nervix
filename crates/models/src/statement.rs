@@ -48,9 +48,9 @@ use crate::{
     ParametrizerName, ParametrizerPartitions, PlacementName, ProcessorOutput, ProcessorOutputs,
     RebindResource, RefreshLicense, ReingestorName, RelayName, ReleaseLicense, ReordererName,
     RequestedResourceVersion, ResetWasmState, ResolvedParametrizerPartitions, ResourceName,
-    Restore, RotateLicenseClusterKey, SchemaName, ShowWasmProcessorState, SignalingProtocolName,
-    SubscriptionName, Timestamp, TransactionInspectionRequest, UdfName, Unit, UserName, VhostName,
-    WindowProcessorName, WireSchemaName,
+    Restore, RotateContinuationSecret, RotateLicenseClusterKey, SchemaName, ShowWasmProcessorState,
+    SignalingProtocolName, SubscriptionName, Timestamp, TransactionInspectionRequest, UdfName,
+    Unit, UserName, VhostName, WindowProcessorName, WireSchemaName,
 };
 
 #[derive(
@@ -64,6 +64,7 @@ pub enum Statement {
     RefreshLicense(RefreshLicense),
     ReleaseLicense(ReleaseLicense),
     RotateLicenseClusterKey(RotateLicenseClusterKey),
+    RotateContinuationSecret(RotateContinuationSecret),
     CreateDomain(CreateStatement<CreateDomain>),
     CreateUser(CreateStatement<CreateUser>),
     CreateResource(CreateStatement<CreateResource>),
@@ -195,6 +196,7 @@ impl Statement {
             | Self::RefreshLicense(_)
             | Self::ReleaseLicense(_)
             | Self::RotateLicenseClusterKey(_)
+            | Self::RotateContinuationSecret(_)
             | Self::CreateDomain(_)
             | Self::CreateUser(_)
             | Self::CreateResource(_)

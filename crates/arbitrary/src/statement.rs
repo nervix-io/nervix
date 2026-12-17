@@ -191,6 +191,7 @@ pub enum StatementVariant {
     ResolveOperation,
     ShowOperations,
     AlterClient,
+    RotateContinuationSecret,
 }
 
 impl StatementVariant {
@@ -278,6 +279,7 @@ impl StatementVariant {
             Statement::RefreshLicense(_) => Self::RefreshLicense,
             Statement::ReleaseLicense(_) => Self::ReleaseLicense,
             Statement::RotateLicenseClusterKey(_) => Self::RotateLicenseClusterKey,
+            Statement::RotateContinuationSecret(_) => Self::RotateContinuationSecret,
         }
     }
 }
@@ -963,6 +965,9 @@ impl Arbitrary<'_> {
             }
             StatementVariant::RotateLicenseClusterKey => {
                 Statement::RotateLicenseClusterKey(nervix_models::RotateLicenseClusterKey)
+            }
+            StatementVariant::RotateContinuationSecret => {
+                Statement::RotateContinuationSecret(nervix_models::RotateContinuationSecret)
             }
         }
     }
