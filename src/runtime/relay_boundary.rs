@@ -35,6 +35,9 @@ mod channels;
 mod sizing_position;
 use channels::{RelayBranchChannels, RelayChannels};
 pub(super) use sizing_position::UnusedRelayPosition;
+#[path = "relay_owner_routes.rs"]
+mod owner_routes;
+pub(super) use owner_routes::RelayOwnerRoutes;
 
 #[path = "relay_boundary_remote_consumers.rs"]
 mod remote_consumers;
@@ -91,51 +94,6 @@ fn default_idle_rotation() -> Duration {
 pub(super) fn addressable_count(configured: NonZeroU64) -> NonZeroUsize {
     NonZeroUsize::new(configured.get().arch_into())
         .assured("a non-zero configured count is still non-zero at this target's pointer width")
-}
-
-/// Where the owner of each unit of one relay runs, as the committed schedule places it. A unit the
-/// table does not name is owned wherever the relay runs, as on a graph no schedule has placed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct RelayOwnerRoutes {
-    by_unit: BTreeMap<Unit, ClusterNodeName>,
-}
-
-impl RelayOwnerRoutes {
-    pub(super) fn new(by_unit: BTreeMap<Unit, ClusterNodeName>) -> Self {
-        Self { by_unit }
-    }
-
-    pub(super) fn owner_of(&self, unit: Unit) -> Option<&ClusterNodeName> {
-        self.by_unit.get(&unit)
-    }
-
-    pub(super) fn units(&self) -> impl Iterator<Item = Unit> + '_ {
-        self.by_unit.keys().copied()
-    }
-
-    /// The owner table of a relay that is not divided into partitions, owned on `owner`.
-    #[cfg(test)]
-    pub(super) fn single(owner: ClusterNodeName) -> Self {
-        Self {
-            by_unit: BTreeMap::from([(Unit::SINGLE, owner)]),
-        }
-    }
-
-    /// Whether a committed schedule places the relay's owners at all. Every unit of a relay is
-    /// placed by the same schedule, so either every unit has an owner here or none has.
-    pub(super) fn is_placed(&self) -> bool {
-        !self.by_unit.is_empty()
-    }
-
-    /// The units whose owner differs between this table and `other`.
-    fn changed_units(&self, other: &Self) -> Vec<Unit> {
-        let mut units = self.by_unit.keys().copied().collect::<BTreeSet<_>>();
-        units.extend(other.by_unit.keys().copied());
-        units
-            .into_iter()
-            .filter(|unit| self.by_unit.get(unit) != other.by_unit.get(unit))
-            .collect()
-    }
 }
 
 pub(super) struct ConcreteRelayRuntime {
@@ -224,6 +182,10 @@ pub(super) struct RelayOutboundSlot {
     pub(super) gate: Mutex<()>,
     sequence: nervix_primitives::sync::blocking::Mutex<RelayOutboundSequence>,
     cancellation: CancellationToken,
+    /// Cancelled when a forced swap withdraws the route this slot delivers on from the owner it
+    /// names, because failover replaced that owner. A slot that delivers to no owner never sees it
+    /// cancelled.
+    withdrawn: CancellationToken,
 }
 
 #[derive(Debug)]
@@ -270,12 +232,25 @@ impl RelayOutboundSlot {
     }
 
     fn with_cancellation(cancellation: CancellationToken) -> Self {
+        Self::to_owner(cancellation, CancellationToken::new())
+    }
+
+    /// A slot that delivers to an owner and learns through `withdrawn` that failover replaced it.
+    #[cfg(test)]
+    pub(super) fn to_owner_withdrawn_by(withdrawn: CancellationToken) -> Self {
+        Self::to_owner(CancellationToken::new(), withdrawn)
+    }
+
+    /// A slot that delivers to the owner its route names, ending with `cancellation` and learning
+    /// through `withdrawn` that failover replaced that owner.
+    fn to_owner(cancellation: CancellationToken, withdrawn: CancellationToken) -> Self {
         Self {
             gate: Mutex::new(()),
             sequence: nervix_primitives::sync::blocking::Mutex::new(
                 RelayOutboundSequence::opened_at(Instant::now()),
             ),
             cancellation,
+            withdrawn,
         }
     }
 
@@ -303,6 +278,13 @@ impl RelayOutboundSlot {
 
     pub(super) fn cancellation(&self) -> &CancellationToken {
         &self.cancellation
+    }
+
+    /// Resolves once a forced swap has withdrawn the route this slot delivers on from the owner it
+    /// names: failover replaced that owner. It never resolves for a slot whose route a successor
+    /// replaced or whose relay retired, nor for one that delivers to no owner.
+    pub(super) async fn route_withdrawn(&self) {
+        self.withdrawn.cancelled().await;
     }
 
     #[cfg_attr(
@@ -1580,7 +1562,9 @@ impl RelayBoundaryServices {
 
     /// A committed forced move cannot drain through its fenced former owner. Retire only a
     /// changed route's preceding channels while its dispatch gate is closed; normal publication
-    /// creates the successor generation after the swap has installed its consumers.
+    /// creates the successor generation after the swap has installed its consumers. A unit whose
+    /// owner moves is withdrawn from that owner first, so a delivery already sent to it stops
+    /// waiting for its answer once this node cannot reach it, and gives the gate back.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1593,12 +1577,13 @@ impl RelayBoundaryServices {
         routes: &RelayOwnerRoutes,
         consumers: &[RemoteRuntimeConsumer],
     ) {
-        let mut changed = self.owners.load().changed_units(routes);
+        let moved_owners = self.owners.load().changed_units(routes);
+        let mut changed = moved_owners.clone();
         changed.extend(self.changed_consumer_units(consumers));
         changed.sort_unstable();
         changed.dedup();
         if !changed.is_empty() {
-            self.channels.fence_routing_of(&changed);
+            self.channels.fence_routing_of(&changed, &moved_owners);
         }
     }
 

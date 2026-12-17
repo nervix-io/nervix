@@ -1635,7 +1635,13 @@ stream scheduling or async memory admission.
 
 A replica's progress only rises. Acknowledgements travel independently, and a replica acknowledges
 what it holds again whenever it is offered a checkpoint, so an acknowledgement of an older revision
-can arrive after a newer one; it leaves the newer one in place. Each wait for replicas registers for
+can arrive after a newer one; it leaves the newer one in place. The registered [Kani
+proofs](./kani-proofs.md), `just test-kani replica-progress`, check that bookkeeping for every
+sequence of up to four reports over three replicas with full-width revisions: a report changes the
+progress exactly when it raises a replica's highest revision or is its first, and the replicas
+counted as holding a requested revision, and those still awaited, are exactly the selected ones
+whose highest report meets it or does not. They cover the reports the ledger receives, not their
+arrival or the storage of the checkpoints they name. Each wait for replicas registers for
 the next report before it reads the progress: a WASM checkpoint waiting for the replicas its
 boundary names, a Kafka offset commit waiting for its replica quorum, and a WASM state reset waiting
 for the branch lifecycle that authorizes its first checkpoint. The reset wait retains its route,
@@ -2825,10 +2831,12 @@ checks the full retained state against an independent model. The Loom models exe
 the production atomics for link visibility, retirement, seal completion, charge
 publication and wake-up. The Shuttle checks exercise the async entry points, including
 a delayed link with another producer completing ahead of it.
-The registered Kani proofs, `just test-kani relay`, check the synchronous budget decisions for
-every input within their stated bounds: the order in which a charge refuses (closed, no readers,
-oversized, then waiting, including after a shrink) and the exact weight a grant adds, which
-states the inline budget word carries and its field layout in both directions, and the
+The registered [Kani proofs](./kani-proofs.md), `just test-kani relay`, check the synchronous
+budget decisions for every input within their stated bounds: the order in which a charge refuses
+(closed, no readers, oversized, then waiting, including after a shrink) and the exact weight a
+grant adds, which states the inline budget word carries and its field layout in both directions,
+the decisions the writer makes on that word without decoding it (a reservation, the first queued
+request's grant with a returned charge, and a returned charge with and without deferral), and the
 publication keys' layout, their separation from the inline tag and their retirement at the last
 generation. They make no claim about publication order, fairness or waiting, which the models and
 checks above cover.

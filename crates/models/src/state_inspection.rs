@@ -1,7 +1,8 @@
 //! Shared scope and metadata for bounded state observations.
 //!
 //! Layer: vocabulary.
-//! - **Owns.** Complete state counts, captured owner origins, read selectors, cursor positions and refusals.
+//! - **Owns.** Complete state counts, captured owner origins, read selectors, cursor positions and
+//!   refusals, and the statement that replaces the secret continuations are sealed with.
 //! - **Depends on.** Node, branch and execution-unit identities and serialization.
 //! - **Must not know.** Row encodings, storage, runtime tasks, sessions or Plexus grammar.
 
@@ -14,6 +15,13 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use crate::{BranchKeyFingerprint, ClusterNodeIdentity, DomainNodeRef, Unit};
+
+/// `ROTATE CONTINUATION SECRET`: replaces the secret the cluster seals every state inspection
+/// continuation with, so a continuation issued before it no longer opens.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct RotateContinuationSecret;
 
 /// A cluster observation has no fabricated domain or graph-node identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
