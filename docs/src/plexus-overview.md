@@ -661,13 +661,13 @@ of Plexus.
 
 Supported expression surface:
 
-- [literals](filter-map-functions.md#literals): `I64` integers, `F64` floats, `BOOL`, and
-  `STRING`
+- [literals](filter-map-functions.md#literals): `I64` integers, `F64` floats, `BOOL`, `STRING`,
+  `DURATION`, and `NULL`
 - identifiers: field references from the current row
 - arithmetic: `+`, `-`, `*`, `/`, `%`
-- comparisons: `=`, `!=`, `>`, `<`, `>=`, `<=`
-- [null-safe equality](filter-map-functions.md#comparison-and-equality): `IS DISTINCT FROM`,
+- [equality](filter-map-functions.md#comparison-and-equality): `=`, `!=`, `IS DISTINCT FROM`,
   `IS NOT DISTINCT FROM`
+- ordering comparisons: `>`, `<`, `>=`, `<=`
 - [membership and ranges](filter-map-functions.md#membership-and-ranges): `value [NOT] IN
   (constant, ...)` and `value [NOT] BETWEEN low AND high`
 - [boolean logic](filter-map-functions.md#logical-operators): `AND`, `OR`, `NOT`

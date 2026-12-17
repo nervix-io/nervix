@@ -43,7 +43,7 @@ use arrow_cast::{
     cast::{CastOptions, cast_with_options},
     display::FormatOptions,
 };
-use arrow_ord::cmp::{eq, gt, gt_eq, lt, lt_eq, neq};
+use arrow_ord::cmp::{distinct, eq, gt, gt_eq, lt, lt_eq, not_distinct};
 use arrow_schema::{ArrowError, DataType, Field};
 use arrow_select::{
     filter::{FilterBuilder, FilterPredicate, prep_null_mask_filter},
@@ -94,7 +94,7 @@ use crate::{
     },
     regexp::{ActivePattern, BatchPatterns, PatternSource, RegexpCall, RegexpFunction},
     semantics::{
-        ArmExecution, BitwiseOperation, BuiltinLowering, CaseMapping, FloatClass,
+        ArmExecution, BitwiseOperation, BuiltinLowering, CaseMapping, Equality, FloatClass,
         TemporalArithmetic, Volatility, binary_arm_execution, builtin_arm_execution,
         builtin_semantics_for_lowering, unary_arm_execution,
     },
@@ -1736,30 +1736,6 @@ impl Instruction {
         op: BinaryOp,
         row_errors: &mut RowErrors,
     ) -> error_stack::Result<TypedArray, RuntimeError> {
-        if let BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom = op {
-            let left_operand = registers.any_operand(left)?;
-            let right_operand = registers.any_operand(right)?;
-            // Two present values are distinct exactly where `=` is false, so floats compare by IEEE
-            // 754 here as `=` does, rather than by the total order of the Arrow equality kernel.
-            let equal = match left.ty {
-                RegisterType::Float32 => Comparison::Eq.evaluate(
-                    registers.operand::<Float32Array>(left)?,
-                    registers.operand::<Float32Array>(right)?,
-                ),
-                RegisterType::Float64 => Comparison::Eq.evaluate(
-                    registers.operand::<Float64Array>(left)?,
-                    registers.operand::<Float64Array>(right)?,
-                ),
-                _ => eq(&left_operand, &right_operand)
-                    .map_err(|error| arrow_kernel_error("distinctness eq kernel failed", error))?,
-            };
-            return Ok(TypedArray::Boolean(execute_distinctness(
-                left_operand,
-                right_operand,
-                &equal,
-                op,
-            )));
-        }
         if let Some(arithmetic) = TemporalArithmetic::of(op, left.ty, right.ty) {
             return execute_temporal_arithmetic(
                 registers, left, right, arithmetic, row_errors, self.span,
@@ -1975,42 +1951,15 @@ impl NumericBinary {
             BinaryOp::Mul => Some(Self::Arithmetic(Arithmetic::Mul)),
             BinaryOp::Div => Some(Self::Arithmetic(Arithmetic::Div)),
             BinaryOp::Rem => Some(Self::Arithmetic(Arithmetic::Rem)),
-            BinaryOp::Eq => Some(Self::Comparison(Comparison::Eq)),
-            BinaryOp::NotEq => Some(Self::Comparison(Comparison::NotEq)),
             BinaryOp::Lt => Some(Self::Comparison(Comparison::Lt)),
             BinaryOp::LtEq => Some(Self::Comparison(Comparison::LtEq)),
             BinaryOp::Gt => Some(Self::Comparison(Comparison::Gt)),
             BinaryOp::GtEq => Some(Self::Comparison(Comparison::GtEq)),
-            BinaryOp::And
-            | BinaryOp::Or
-            | BinaryOp::IsDistinctFrom
-            | BinaryOp::IsNotDistinctFrom => None,
+            _ => op
+                .equality()
+                .map(|equality| Self::Comparison(Comparison::for_equality(equality))),
         }
     }
-}
-
-/// `IS DISTINCT FROM`, or `IS NOT DISTINCT FROM` for its negation, over two operands and the
-/// equality `=` found between them.
-///
-/// Two nulls are not distinct, a null and a value are, and two values are distinct exactly where
-/// `equal` is false, so the result is never null. `equal` holds a meaningful bit only where both
-/// operands are present, which is the only place it is read.
-fn execute_distinctness(
-    left: Operand<'_, dyn Array>,
-    right: Operand<'_, dyn Array>,
-    equal: &BooleanArray,
-    op: BinaryOp,
-) -> BooleanArray {
-    let rows = equal.len();
-    let left_present = left.validity(rows);
-    let right_present = right.validity(rows);
-    let both_present = &left_present & &right_present;
-    let both_absent = &!&left_present & &!&right_present;
-    let not_distinct = &(&both_present & equal.values()) | &both_absent;
-    if let BinaryOp::IsDistinctFrom = op {
-        return BooleanArray::new(!&not_distinct, None);
-    }
-    BooleanArray::new(not_distinct, None)
 }
 
 fn execute_integer_binary<T>(
@@ -2391,16 +2340,14 @@ fn execute_binary_bool(
             registers.column::<BooleanArray>(right)?,
         )
         .map_err(|error| arrow_kernel_error("boolean or kernel failed", error))?,
-        BinaryOp::Eq => eq(
-            &registers.operand::<BooleanArray>(left)?,
-            &registers.operand::<BooleanArray>(right)?,
-        )
-        .map_err(|error| arrow_kernel_error("boolean eq kernel failed", error))?,
-        BinaryOp::NotEq => neq(
-            &registers.operand::<BooleanArray>(left)?,
-            &registers.operand::<BooleanArray>(right)?,
-        )
-        .map_err(|error| arrow_kernel_error("boolean neq kernel failed", error))?,
+        BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => {
+            compare_with_arrow_ord(
+                &registers.operand::<BooleanArray>(left)?,
+                &registers.operand::<BooleanArray>(right)?,
+                op,
+                "boolean comparison",
+            )?
+        }
         _ => {
             return Err(Report::new(RuntimeError::InvalidRegisterType {
                 reg: RegisterRef::new(RegisterSpace::Temp, RegisterType::Boolean, 0),
@@ -2418,10 +2365,6 @@ fn compare_with_arrow_ord(
     context: &str,
 ) -> error_stack::Result<BooleanArray, RuntimeError> {
     match op {
-        BinaryOp::Eq => eq(left, right)
-            .map_err(|error| arrow_kernel_error(&format!("{context} eq kernel failed"), error)),
-        BinaryOp::NotEq => neq(left, right)
-            .map_err(|error| arrow_kernel_error(&format!("{context} neq kernel failed"), error)),
         BinaryOp::Gt => gt(left, right)
             .map_err(|error| arrow_kernel_error(&format!("{context} gt kernel failed"), error)),
         BinaryOp::Lt => lt(left, right)
@@ -2435,10 +2378,21 @@ fn compare_with_arrow_ord(
                 message: format!("{context} comparison helper received arithmetic operator {op:?}"),
             }))
         }
-        BinaryOp::And | BinaryOp::Or | BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => {
-            Err(Report::new(RuntimeError::InvalidBatch {
-                message: format!("{context} comparison helper received boolean operator {op:?}"),
-            }))
+        BinaryOp::And | BinaryOp::Or => Err(Report::new(RuntimeError::InvalidBatch {
+            message: format!("{context} comparison helper received boolean operator {op:?}"),
+        })),
+        BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => {
+            match op
+                .equality()
+                .verified("this arm matches the four equality operators")
+            {
+                Equality::Equal => not_distinct(left, right).map_err(|error| {
+                    arrow_kernel_error(&format!("{context} eq kernel failed"), error)
+                }),
+                Equality::Unequal => distinct(left, right).map_err(|error| {
+                    arrow_kernel_error(&format!("{context} neq kernel failed"), error)
+                }),
+            }
         }
     }
 }
@@ -2464,8 +2418,7 @@ fn execute_nullif(
         Some(predicate) => predicate,
         None => {
             let left = left.as_array();
-            eq(&left, &right)
-                .map_err(|error| arrow_kernel_error("nullif eq kernel failed", error))?
+            compare_with_arrow_ord(&left, &right, BinaryOp::Eq, "nullif")?
         }
     };
     let output = nullif(left.as_array(), &predicate)
@@ -8345,8 +8298,8 @@ mod tests {
             &parsed,
             schema.clone(),
             vec![
-                Field::new("equal", DataType::Boolean, true),
-                Field::new("nullified", DataType::Boolean, true),
+                Field::new("equal", DataType::Boolean, false),
+                Field::new("nullified", DataType::Boolean, false),
             ],
         );
         let batch = TypedBatch::try_new(
@@ -8357,12 +8310,16 @@ mod tests {
                     Some(0.0),
                     Some(1.5),
                     None,
+                    None,
+                    Some(1.5),
                 ])),
                 TypedArray::Float64(Float64Array::from(vec![
                     Some(f64::NAN),
                     Some(-0.0),
                     Some(1.5),
                     Some(1.5),
+                    None,
+                    None,
                 ])),
             ],
         )
@@ -8377,17 +8334,14 @@ mod tests {
             panic!("nullified must be Boolean");
         };
 
-        // `nullif` nulls its first argument exactly where `=` holds. NaN equals nothing, including
-        // itself, and `0.0` equals `-0.0`.
-        assert!(!equal.value(0));
-        assert!(!nullified.value(0));
-        assert!(equal.value(1));
-        assert!(nullified.value(1));
-        assert!(equal.value(2));
-        assert!(nullified.value(2));
-        // A null operand makes the comparison null and leaves the already-null value in place.
-        assert!(equal.is_null(3));
-        assert!(nullified.value(3));
+        assert_eq!(
+            equal,
+            &BooleanArray::from(vec![false, true, true, false, true, false])
+        );
+        assert_eq!(
+            nullified,
+            &BooleanArray::from(vec![false, true, true, true, true, false])
+        );
     }
 
     #[test]
