@@ -16,10 +16,7 @@
 )]
 
 use chumsky::prelude::*;
-use nervix_models::{
-    HttpResponseArm, HttpResponseOutcome, HttpResponseRules, HttpResponseStatuses,
-    HttpStatusPattern,
-};
+use nervix_models::{HttpResponseArm, HttpResponseOutcome, HttpResponseRules, HttpStatusPattern};
 
 use super::{ParseError, kw, kw_phrase, kw_phrase2, tok, unlabelled_kw};
 use crate::lexer::{Identifier, Token};
@@ -33,19 +30,16 @@ pub(crate) fn response_arms<'src>() -> Grammar<'src, HttpResponseRules> {
     // arm, so the list ends exactly at the arm that names `ANY`. The arms are collected from the
     // last one back, then put in written order.
     let arms_from_last = recursive(|later_arms| {
-        let last = kw(Identifier::Any).ignore_then(outcome()).map(|outcome| {
-            vec![HttpResponseArm {
-                statuses: HttpResponseStatuses::Any,
-                outcome,
-            }]
-        });
+        let last = kw(Identifier::Any)
+            .ignore_then(outcome())
+            .map(|any| HttpResponseRules {
+                arms: Vec::new(),
+                any,
+            });
         let listed = status_patterns().then(outcome()).then(later_arms).map(
-            |((patterns, outcome), mut arms_from_last): (_, Vec<_>)| {
-                arms_from_last.push(HttpResponseArm {
-                    statuses: HttpResponseStatuses::Listed(patterns),
-                    outcome,
-                });
-                arms_from_last
+            |((statuses, outcome), mut rules): (_, HttpResponseRules)| {
+                rules.arms.push(HttpResponseArm { statuses, outcome });
+                rules
             },
         );
         kw_phrase2(Identifier::On, Identifier::Response)
@@ -53,9 +47,8 @@ pub(crate) fn response_arms<'src>() -> Grammar<'src, HttpResponseRules> {
             .boxed()
     });
     arms_from_last
-        .try_map(|mut arms: Vec<HttpResponseArm>, span| {
-            arms.reverse();
-            let rules = HttpResponseRules { arms };
+        .try_map(|mut rules: HttpResponseRules, span| {
+            rules.arms.reverse();
             match rules.validate() {
                 Ok(()) => Ok(rules),
                 Err(report) => Err(Rich::custom(

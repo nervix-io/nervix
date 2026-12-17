@@ -15,8 +15,8 @@
 
 use nervix_models::{
     EmitterEntity, HttpEmitter, HttpRequestEmitterChange, HttpRequestIngestorChange,
-    HttpResponseArm, HttpResponseOutcome, HttpResponseRules, HttpResponseStatuses,
-    HttpStatusPattern, IngestorEntity, Model,
+    HttpResponseArm, HttpResponseOutcome, HttpResponseRules, HttpStatusPattern, IngestorEntity,
+    Model,
 };
 
 use crate::{
@@ -73,14 +73,7 @@ impl Writer {
 
 fn listed(patterns: &[HttpStatusPattern], outcome: HttpResponseOutcome) -> HttpResponseArm {
     HttpResponseArm {
-        statuses: HttpResponseStatuses::Listed(patterns.to_vec()),
-        outcome,
-    }
-}
-
-fn any(outcome: HttpResponseOutcome) -> HttpResponseArm {
-    HttpResponseArm {
-        statuses: HttpResponseStatuses::Any,
+        statuses: patterns.to_vec(),
         outcome,
     }
 }
@@ -114,8 +107,8 @@ fn every_http_request_reads_its_arms_in_written_order() {
                 &[HttpStatusPattern::Status(413)],
                 HttpResponseOutcome::RefusedAsDestinationLimit,
             ),
-            any(HttpResponseOutcome::Refused),
         ],
+        any: HttpResponseOutcome::Refused,
     };
     for writer in WRITERS {
         assert_eq!(writer.rules(arms), expected, "{}", writer.statement(arms));
@@ -173,7 +166,7 @@ fn an_arm_that_can_never_match_is_refused() {
         }
         // A status before its hundred narrows it.
         let narrowed = "ON RESPONSE 409 OK ON RESPONSE 4xx REFUSED ON RESPONSE ANY RETRY";
-        assert_eq!(writer.rules(narrowed).arms.len(), 3);
+        assert_eq!(writer.rules(narrowed).arms.len(), 2);
     }
 }
 
@@ -205,13 +198,11 @@ fn completion_offers_each_next_word_of_an_arm() {
 #[test]
 fn alter_restates_the_whole_list_of_arms() {
     let rules = HttpResponseRules {
-        arms: vec![
-            listed(
-                &[HttpStatusPattern::Status(423)],
-                HttpResponseOutcome::Retry,
-            ),
-            any(HttpResponseOutcome::Refused),
-        ],
+        arms: vec![listed(
+            &[HttpStatusPattern::Status(423)],
+            HttpResponseOutcome::Retry,
+        )],
+        any: HttpResponseOutcome::Refused,
     };
     let emitter_change = HttpRequestEmitterChange::Responses(rules.clone());
     let poller_change = HttpRequestIngestorChange::Responses(rules);

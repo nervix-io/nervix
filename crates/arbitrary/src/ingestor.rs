@@ -182,9 +182,7 @@ impl Arbitrary<'_> {
     /// statuses and hundreds at their edges included, with no pattern an earlier one names, and the
     /// final `ANY` arm.
     pub fn http_response_rules(&mut self) -> nervix_models::HttpResponseRules {
-        use nervix_models::{
-            HttpResponseArm, HttpResponseOutcome, HttpResponseStatuses, HttpStatusPattern,
-        };
+        use nervix_models::{HttpResponseArm, HttpResponseOutcome, HttpStatusPattern};
         let mut written: Vec<HttpStatusPattern> = Vec::new();
         let mut arms = Vec::new();
         for _ in 0..self.entropy().count(4) {
@@ -214,15 +212,14 @@ impl Arbitrary<'_> {
                 continue;
             }
             arms.push(HttpResponseArm {
-                statuses: HttpResponseStatuses::Listed(patterns),
+                statuses: patterns,
                 outcome: self.entropy().pick(HttpResponseOutcome::ALL),
             });
         }
-        arms.push(HttpResponseArm {
-            statuses: HttpResponseStatuses::Any,
-            outcome: self.entropy().pick(HttpResponseOutcome::ALL),
-        });
-        nervix_models::HttpResponseRules { arms }
+        nervix_models::HttpResponseRules {
+            arms,
+            any: self.entropy().pick(HttpResponseOutcome::ALL),
+        }
     }
 
     /// An HTTP request polled on a cadence of domain time.

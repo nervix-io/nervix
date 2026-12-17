@@ -2106,18 +2106,11 @@ mod tests {
                 headers: Vec::new(),
                 max_body_size: None,
                 responses: nervix_models::HttpResponseRules {
-                    arms: vec![
-                        nervix_models::HttpResponseArm {
-                            statuses: nervix_models::HttpResponseStatuses::Listed(vec![
-                                nervix_models::HttpStatusPattern::Hundred(2)
-                            ]),
-                            outcome: nervix_models::HttpResponseOutcome::Ok,
-                        },
-                        nervix_models::HttpResponseArm {
-                            statuses: nervix_models::HttpResponseStatuses::Any,
-                            outcome: nervix_models::HttpResponseOutcome::Retry,
-                        },
-                    ],
+                    arms: vec![nervix_models::HttpResponseArm {
+                        statuses: vec![nervix_models::HttpStatusPattern::Hundred(2)],
+                        outcome: nervix_models::HttpResponseOutcome::Ok,
+                    }],
+                    any: nervix_models::HttpResponseOutcome::Retry,
                 },
                 every: "1s"
                     .parse()

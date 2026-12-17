@@ -102,43 +102,6 @@ impl fmt::Display for HttpStatusPattern {
     }
 }
 
-/// The statuses one arm names.
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub enum HttpResponseStatuses {
-    /// `ANY`: every status, written only on the last arm.
-    Any,
-    /// `<pattern>, …`: the statuses the patterns name, at least one pattern.
-    Listed(Vec<HttpStatusPattern>),
-}
-
-impl HttpResponseStatuses {
-    fn matches(&self, status: u16) -> bool {
-        match self {
-            Self::Any => true,
-            Self::Listed(patterns) => patterns.iter().any(|pattern| pattern.matches(status)),
-        }
-    }
-}
-
-impl fmt::Display for HttpResponseStatuses {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Any => formatter.write_str("ANY"),
-            Self::Listed(patterns) => {
-                for (position, pattern) in patterns.iter().enumerate() {
-                    if position > 0 {
-                        formatter.write_str(", ")?;
-                    }
-                    write!(formatter, "{pattern}")?;
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
 /// What an answer means, and so what Nervix does with it. These are the outcomes every connector
 /// sorts its outside answers into, plus `OK`.
 #[derive(
@@ -199,22 +162,29 @@ impl fmt::Display for HttpResponseOutcome {
     }
 }
 
-/// `ON RESPONSE <statuses> <outcome>`: one arm.
+/// `ON RESPONSE <status>, … <outcome>`: one arm that names statuses, at least one pattern.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub struct HttpResponseArm {
-    pub statuses: HttpResponseStatuses,
+    pub statuses: Vec<HttpStatusPattern>,
     pub outcome: HttpResponseOutcome,
 }
 
-impl fmt::Display for HttpResponseArm {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{HTTP_RESPONSE_ARM_CLAUSE} {} {}",
-            self.statuses, self.outcome
-        )
+impl HttpResponseArm {
+    fn matches(&self, status: u16) -> bool {
+        self.statuses.iter().any(|pattern| pattern.matches(status))
+    }
+
+    /// The statuses and outcome, as the arm writes them after `ON RESPONSE`.
+    fn after_keywords(&self) -> String {
+        let statuses = self
+            .statuses
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{statuses} {}", self.outcome)
     }
 }
 
@@ -228,12 +198,6 @@ impl fmt::Display for HttpResponseArm {
     )
 )]
 pub enum HttpResponseRulesError {
-    #[error("it writes no ON RESPONSE arm; the last arm must be ON RESPONSE ANY")]
-    Empty,
-    #[error("its last ON RESPONSE arm must name ANY, so that every status has an outcome")]
-    MissingFinalAny,
-    #[error("ON RESPONSE arm {arm} names ANY, which only the last arm can name")]
-    AnyBeforeLast { arm: usize },
     #[error("ON RESPONSE arm {arm} names no status")]
     NoStatus { arm: usize },
     #[error("'{pattern}' is not an HTTP status from 100 to 599 or a hundred from 1xx to 5xx")]
@@ -248,43 +212,34 @@ pub enum HttpResponseRulesError {
     },
 }
 
-/// The `ON RESPONSE` arms of one HTTP request's statement, in written order.
+/// The `ON RESPONSE` arms of one HTTP request's statement: the arms that name statuses, in written
+/// order, and the outcome of the last arm, `ON RESPONSE ANY`, which every other status takes.
 ///
-/// A statement's list is complete: it holds at least one arm, only its last arm names `ANY`, and
-/// every pattern can match a status no earlier pattern names. [`Self::validate`] holds a list to
-/// that; the grammar and the registry both call it, so a stored list always is.
+/// The last arm is a field of its own, so every list judges every status. [`Self::validate`] holds
+/// the named statuses to ones a service can answer with, each reachable; the grammar and the
+/// registry both call it, so a stored list always is.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub struct HttpResponseRules {
     pub arms: Vec<HttpResponseArm>,
+    /// `ON RESPONSE ANY <outcome>`: the outcome of every status no arm above names.
+    pub any: HttpResponseOutcome,
 }
 
 impl HttpResponseRules {
-    /// Holds the arms to a complete list: at least one arm, `ANY` on the last arm and nowhere
-    /// else, statuses a service can answer with, and no pattern an earlier pattern already names.
-    /// Arms are counted from 1, as a statement writes them.
+    /// Holds the arms to statuses a service can answer with, at least one an arm, and no pattern
+    /// an earlier pattern already names. Arms are counted from 1, as a statement writes them.
     pub fn validate(&self) -> error_stack::Result<(), HttpResponseRulesError> {
-        let Some((last, earlier)) = self.arms.split_last() else {
-            return Err(Report::new(HttpResponseRulesError::Empty));
-        };
-        if last.statuses != HttpResponseStatuses::Any {
-            return Err(Report::new(HttpResponseRulesError::MissingFinalAny));
-        }
         let mut written: Vec<(HttpStatusPattern, usize)> = Vec::new();
-        for (index, arm) in earlier.iter().enumerate() {
+        for (index, arm) in self.arms.iter().enumerate() {
             let position = index + 1;
-            let HttpResponseStatuses::Listed(patterns) = &arm.statuses else {
-                return Err(Report::new(HttpResponseRulesError::AnyBeforeLast {
-                    arm: position,
-                }));
-            };
-            if patterns.is_empty() {
+            if arm.statuses.is_empty() {
                 return Err(Report::new(HttpResponseRulesError::NoStatus {
                     arm: position,
                 }));
             }
-            for pattern in patterns {
+            for pattern in &arm.statuses {
                 pattern.validate()?;
                 if let Some((_, covered_by)) =
                     written.iter().find(|(earlier, _)| earlier.covers(*pattern))
@@ -301,22 +256,20 @@ impl HttpResponseRules {
         Ok(())
     }
 
-    /// The outcome of a final `status`: that of the first arm whose statuses match it. A complete
-    /// list ends with `ANY`, so only a list [`Self::validate`] refuses can match nothing.
-    pub fn outcome_of(&self, status: u16) -> Option<HttpResponseOutcome> {
-        self.arms
-            .iter()
-            .find(|arm| arm.statuses.matches(status))
-            .map(|arm| arm.outcome)
+    /// The outcome of a final `status`: that of the first arm whose statuses match it, or the
+    /// `ANY` arm's.
+    pub fn outcome_of(&self, status: u16) -> HttpResponseOutcome {
+        match self.arms.iter().find(|arm| arm.matches(status)) {
+            Some(arm) => arm.outcome,
+            None => self.any,
+        }
     }
 
     /// One arm, `ON RESPONSE ANY <outcome>`, which gives every status `outcome`.
     pub fn every_status(outcome: HttpResponseOutcome) -> Self {
         Self {
-            arms: vec![HttpResponseArm {
-                statuses: HttpResponseStatuses::Any,
-                outcome,
-            }],
+            arms: Vec::new(),
+            any: outcome,
         }
     }
 
@@ -326,17 +279,15 @@ impl HttpResponseRules {
     }
 
     /// The arms as the declared `ON RESPONSE` option writes them after its own first keywords: the
-    /// first arm's statuses and outcome, then every later arm whole.
+    /// first arm's statuses and outcome, then every later arm whole, the `ANY` arm last.
     pub fn option_value(&self) -> String {
-        let mut words = Vec::new();
-        for (position, arm) in self.arms.iter().enumerate() {
-            if position == 0 {
-                words.push(format!("{} {}", arm.statuses, arm.outcome));
-            } else {
-                words.push(arm.to_string());
-            }
-        }
-        words.join(" ")
+        let mut arms = self
+            .arms
+            .iter()
+            .map(HttpResponseArm::after_keywords)
+            .collect::<Vec<_>>();
+        arms.push(format!("ANY {}", self.any));
+        arms.join(&format!(" {HTTP_RESPONSE_ARM_CLAUSE} "))
     }
 }
 
