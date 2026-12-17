@@ -2829,9 +2829,11 @@ order:
 - `none` observes the healthy domain
 
 Before each round, one acknowledged `RELOCATE` moves the paced graph onto another node, or onto the
-voter itself for a graceful stop, and the cluster must be settled and connected. While a fault holds
-away from the graph, its windows must keep closing. After each round, the cluster must settle, every
-observer must tick again, and windows must close again.
+voter itself for a graceful stop. Before a crash, pause or partition, the runner also drains the
+voter to move its remaining work, including any internal parametrizer unit that owns the branch
+keys. It lifts the drain's cordon and waits for the cluster to settle and connect before injecting
+the fault. While a fault holds away from the graph, its windows must keep closing. After each round,
+the cluster must settle, every observer must tick again, and windows must close again.
 
 **The clock verdict.** `verify-clock-evidence.sh` judges what the observers recorded, with these
 requirements:

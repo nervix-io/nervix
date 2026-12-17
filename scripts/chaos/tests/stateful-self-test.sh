@@ -1036,6 +1036,49 @@ expect_failure 'paced window with rows of both branches' 'mixed rows of the two 
     "${tmp_dir}/windows.json" "${clock}" windows --output "${tmp_dir}/windows-mixed.log" "${window_args[@]}" \
     --result "${tmp_dir}/windows.json"
 
+# A voter can still own the parametrizer after the five named graph entities move. Finish moving
+# its work and make the voter eligible again before injecting the fault.
+(
+    script_dir="${chaos_dir}"
+    artifact_dir="${tmp_dir}/domain-time-placement"
+    # shellcheck source=../domain-time-scenario.sh
+    source "${chaos_dir}/domain-time-scenario.sh"
+    domain_time_case_dir="${artifact_dir}"
+    node_hosts=(nervix-1 nervix-2 nervix-3)
+    node_count=3
+    fault=voter-partition
+    parametrizer_host=node-1
+    cordoned=false
+    fault_injected=false
+
+    phase() { :; }
+    wait_for() { :; }
+    check_support_containers() { :; }
+    domain_time_recover() { :; }
+    domain_time_place() {
+        [[ "$1" == node-2 ]] || fail 'the paced graph was moved onto the faulted voter'
+    }
+    cli_command() {
+        case "$1" in
+            'DRAIN NODE node-1;')
+                parametrizer_host=node-3
+                cordoned=true
+                ;;
+            'UNCORDON NODE node-1;')
+                cordoned=false
+                ;;
+            *) fail "unexpected paced placement command: $1" ;;
+        esac
+    }
+    node_fault_isolate() {
+        [[ "${parametrizer_host}" != node-1 ]] || fail 'the paced parametrizer was left on the faulted voter'
+        [[ "${cordoned}" == false ]] || fail 'the voter was still cordoned when the fault began'
+        fault_injected=true
+    }
+    domain_time_voter_round 1 nervix-1 30
+    [[ "${fault_injected}" == true ]] || fail 'the voter fault was not injected'
+)
+
 script_dir="${chaos_dir}"
 artifact_dir="${tmp_dir}/partition-placement"
 mkdir -p "${artifact_dir}/results"
