@@ -1083,6 +1083,8 @@ async fn clock_attachment_plan(
         "observer",
         format!("{receiver_host} follows a clock {authority_host} has not installed"),
     );
+    // A restarted receiver's node is served by a new session; the others keep this one.
+    let mut restarted = None;
     let released = match fault {
         AttachmentFault::LinkBreak => {
             request(faults, Fault::Sever(authority_host, receiver_host)).await?;
@@ -1105,21 +1107,31 @@ async fn clock_attachment_plan(
             Instant::now()
         }
         AttachmentFault::ReceiverRestart => {
+            // The preceding run stops with its files, as the other restart plans stop a node, so
+            // the new run opens them.
+            request(faults, Fault::Crash(receiver_host)).await?;
             request(faults, Fault::Restart(receiver_host)).await?;
-            timeout(READY, async {
-                while command(receiver, "SHOW CLUSTER STATUS;").await.is_err() {
-                    sleep(POLL).await;
-                }
-            })
-            .await
-            .map_err(|_| io::Error::other("the restarted receiver never served its session"))?;
+            let session = ready(receiver_host).await?;
+            session.set_domain(Some(domain.clone())).await;
+            session
+                .attach_domain_clock(domain.clone())
+                .await
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            // The new run asks the held authority once it installed the clock again; a simulated
+            // second lets that request replace its predecessor's.
+            sleep(Duration::from_secs(1)).await;
+            restarted = Some(session);
             pauses.release_domain_clock_authority_installation(CLOCK);
             Instant::now()
         }
     };
+    let watcher = match &restarted {
+        Some(session) => session,
+        None => receiver,
+    };
     timeout(FIRST_TICK_BOUND, async {
         loop {
-            match receiver.next_domain_clock_event().await {
+            match watcher.next_domain_clock_event().await {
                 Ok(DomainClockEvent::Ticked(_)) => return Ok(()),
                 Ok(_) => {}
                 Err(report) => return Err(io::Error::other(report.into_error())),
