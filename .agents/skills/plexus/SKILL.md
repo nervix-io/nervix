@@ -692,8 +692,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     which also receives a failed ingestor `PARAMETRIZED BY ... SET`, and expressions that can fail
     stay out of deduplication keys, reorderer `BY`, `CORRELATE WHERE`, inferencer `INPUTS`, and a
     reingestor's `PARAMETRIZED BY ... SET`, which have no error route;
-  - `IN` sets hold non-null constants of the operand's exact type, and string positions count from
-    1 while `nth`, `slice`, and JSON path indexes count from 0;
+  - equality and membership return required `BOOL`. Two `NULL` values compare equal, a simple
+    `CASE` can match `WHEN NULL`, and `IN` sets can contain `NULL` alongside constants of the
+    operand's exact type. See [Comparison And Equality](../../../docs/src/filter-map-functions.md#comparison-and-equality);
+  - string positions count from 1 while `nth`, `slice`, and JSON path indexes count from 0;
   - write the full target list type in `AS` or `TRY_CAST` and check its nesting depth against the
     operand. Use [Lists](../../../docs/src/filter-map-functions.md#lists) for accepted conversions
     and failure handling;

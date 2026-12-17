@@ -152,6 +152,7 @@ class InventoryTests(unittest.TestCase):
             "client-python-command-reports",
             "client-jvm-command-reports",
             "vm-node-tags",
+            "vm-null-equality",
             "entity-label-decoding",
             "entity-label-maps",
             "entity-label-mutations",

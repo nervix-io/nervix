@@ -15,6 +15,7 @@
 
 use arrow_array::{BooleanArray, Float64Array, Int32Array, Int64Array, StringArray};
 use arrow_schema::{DataType, Field, Schema};
+use meticulous::ResultExt as _;
 use nervix_models::Timestamp;
 use nervix_primitives::sync::StdArc;
 
@@ -66,6 +67,202 @@ fn floats(batch: &TypedBatch, name: &str) -> Vec<Option<f64>> {
 
 fn boolean(name: &str) -> Field {
     Field::new(name, DataType::Boolean, true)
+}
+
+#[test]
+fn literal_and_typed_nulls_share_the_equality_rule_in_constant_expressions() {
+    let input = StdArc::new(Schema::new(vec![Field::new(
+        "row_id",
+        DataType::Int64,
+        false,
+    )]));
+    let batch = TypedBatch::try_new(
+        input.clone(),
+        vec![TypedArray::Int64(Int64Array::from(vec![1, 2]))],
+    )
+    .assured("the required I64 column matches the input schema");
+    let cases = [
+        ("NULL = NULL", true),
+        ("NULL != NULL", false),
+        ("NULL = 42", false),
+        ("42 = NULL", false),
+        ("NULL != 42", true),
+        ("42 != NULL", true),
+        ("nullif(42, 42) = NULL", true),
+        ("nullif(nullif(42, 42), nullif(42, 42)) = NULL", true),
+        ("nullif(42, 7) != NULL", true),
+        ("TRY_CAST('unreadable' AS I64) = NULL", true),
+        (
+            "CASE NULL WHEN 1 THEN FALSE WHEN NULL THEN TRUE ELSE FALSE END",
+            true,
+        ),
+        (
+            "CASE nullif(42, 42) WHEN NULL THEN TRUE ELSE FALSE END",
+            true,
+        ),
+        (
+            "CASE NULL WHEN TRY_CAST('unreadable' AS I64) THEN TRUE ELSE FALSE END",
+            true,
+        ),
+        ("NULL IN (1, NULL)", true),
+        ("NULL IN (1)", false),
+        ("NULL NOT IN (1, NULL)", false),
+        ("NULL NOT IN (1)", true),
+        ("NULL IN ()", false),
+        ("NULL NOT IN ()", true),
+        ("NULL IN (TRY_CAST('unreadable' AS I64))", true),
+        ("NULL IN (-TRY_CAST('unreadable' AS I64))", true),
+        ("TRY_CAST('unreadable' AS I64) IN (42, NULL)", true),
+        ("TRY_CAST('unreadable' AS I64) NOT IN (42, NULL)", false),
+        ("42 IN (NULL)", false),
+        ("42 NOT IN (NULL)", true),
+    ];
+    for (expression, expected) in cases {
+        let compiled = compile(
+            &format!("SET answer = {expression}"),
+            &input,
+            vec![Field::new("answer", DataType::Boolean, false)],
+        );
+        let output = execute_program_sync(&compiled, &batch)
+            .assured("the case uses valid scalar expressions without failing operands");
+        assert_eq!(
+            flags(&output, "answer"),
+            [Some(expected); 2],
+            "{expression}"
+        );
+        assert!(output.errors().is_error_free(), "{expression}");
+    }
+}
+
+#[test]
+fn equality_with_null_still_evaluates_the_other_operand() {
+    let input = StdArc::new(Schema::new(vec![Field::new(
+        "divisor",
+        DataType::Int64,
+        false,
+    )]));
+    let batch = TypedBatch::try_new(
+        input.clone(),
+        vec![TypedArray::Int64(Int64Array::from(vec![2, 0]))],
+    )
+    .assured("the required I64 column matches the input schema");
+    for (expression, expected) in [
+        ("NULL = 42 / input.divisor", false),
+        ("42 / input.divisor != NULL", true),
+    ] {
+        let compiled = compile(
+            &format!("SET answer = {expression}"),
+            &input,
+            vec![Field::new("answer", DataType::Boolean, false)],
+        );
+        let output = execute_program_sync(&compiled, &batch)
+            .assured("division by zero is reported as a row error in the result batch");
+        assert_eq!(flags(&output, "answer")[0], Some(expected));
+        assert!(output.errors().row(0).is_empty());
+        assert_eq!(output.errors().row(1).len(), 1, "{expression}");
+    }
+}
+
+#[derive(Debug, bolero::TypeGenerator)]
+struct EqualityLane {
+    choices: u8,
+    left_bits: u64,
+    right_bits: u64,
+}
+
+impl EqualityLane {
+    fn operands(&self) -> (Option<f64>, Option<f64>) {
+        let left = f64::from_bits(self.left_bits);
+        let right = f64::from_bits(self.right_bits);
+        let (left, right) = match self.choices & 0b1100 {
+            0b0000 => (left, right),
+            0b0100 => (left, left),
+            0b1000 => (-0.0, 0.0),
+            _ => (f64::NAN, f64::NAN),
+        };
+        let left = (self.choices & 1 != 0).then_some(left);
+        let right = (self.choices & 2 != 0).then_some(right);
+        (left, right)
+    }
+}
+
+#[test]
+fn bolero_equality_matches_scalar_values_for_every_operand_shape() {
+    let input = StdArc::new(Schema::new(vec![
+        Field::new("first_value", DataType::Float64, true),
+        Field::new("second_value", DataType::Float64, true),
+    ]));
+
+    bolero::check!()
+        .with_type::<[EqualityLane; 73]>()
+        .for_each(|lanes| {
+            let compiled = compile(
+                "SET equal = input.first_value = input.second_value, different = \
+                 input.first_value != input.second_value, same = input.first_value IS NOT \
+                 DISTINCT FROM input.second_value, distinct_value = input.first_value IS DISTINCT \
+                 FROM input.second_value, is_zero = input.first_value = 0.0, is_present = \
+                 TRY_CAST('unreadable' AS F64) != input.second_value, member = input.first_value \
+                 IN (0.0, 2.5, NULL)",
+                &input,
+                [
+                    "equal",
+                    "different",
+                    "same",
+                    "distinct_value",
+                    "is_zero",
+                    "is_present",
+                    "member",
+                ]
+                .into_iter()
+                .map(|name| Field::new(name, DataType::Boolean, false))
+                .collect(),
+            );
+            let (left, right): (Vec<_>, Vec<_>) = lanes.iter().map(EqualityLane::operands).unzip();
+            let left_array =
+                Float64Array::from_iter([None].into_iter().chain(left.iter().copied()));
+            let right_array =
+                Float64Array::from_iter([None, None].into_iter().chain(right.iter().copied()));
+            let batch = TypedBatch::try_new(
+                input.clone(),
+                vec![
+                    TypedArray::Float64(left_array.slice(1, lanes.len())),
+                    TypedArray::Float64(right_array.slice(2, lanes.len())),
+                ],
+            )
+            .assured("the two nullable F64 columns match the input schema and share a length");
+            let output = execute_program_sync(&compiled, &batch)
+                .assured("the comparisons and membership run on validated F64 operands");
+
+            let expected_equal = left.iter().zip(&right).map(|(a, b)| Some(a == b));
+            let expected_different = left.iter().zip(&right).map(|(a, b)| Some(a != b));
+            assert!(flags(&output, "equal").into_iter().eq(expected_equal));
+            assert!(
+                flags(&output, "different")
+                    .into_iter()
+                    .eq(expected_different)
+            );
+            assert_eq!(flags(&output, "same"), flags(&output, "equal"));
+            assert_eq!(
+                flags(&output, "distinct_value"),
+                flags(&output, "different")
+            );
+            assert!(
+                flags(&output, "is_zero")
+                    .into_iter()
+                    .eq(left.iter().map(|value| Some(*value == Some(0.0))))
+            );
+            assert!(
+                flags(&output, "is_present")
+                    .into_iter()
+                    .eq(right.iter().map(|value| Some(value.is_some())))
+            );
+            assert!(
+                flags(&output, "member").into_iter().eq(left
+                    .iter()
+                    .map(|value| Some([Some(0.0), Some(2.5), None].contains(value))))
+            );
+            assert!(output.errors().is_error_free());
+        });
 }
 
 #[test]
@@ -137,29 +334,29 @@ fn membership_decides_equality_as_the_comparison_operator_does() {
 
     assert_eq!(
         flags(&output, "open"),
-        [Some(true), Some(false), None, Some(true)]
+        [Some(true), Some(false), Some(false), Some(true)]
     );
     assert_eq!(
         flags(&output, "settled"),
-        [Some(false), Some(true), None, Some(false)]
+        [Some(false), Some(true), Some(true), Some(false)]
     );
     assert_eq!(flags(&output, "nothing"), [Some(false); 4]);
     assert_eq!(flags(&output, "anything"), [Some(true); 4]);
     assert_eq!(
         flags(&output, "urgent"),
-        [Some(true), Some(true), None, Some(false)]
+        [Some(true), Some(true), Some(false), Some(false)]
     );
     assert_eq!(
         flags(&output, "zero"),
-        [Some(true), Some(false), None, Some(true)]
+        [Some(true), Some(false), Some(false), Some(true)]
     );
     assert_eq!(
         flags(&output, "day"),
-        [Some(true), Some(false), None, Some(true)]
+        [Some(true), Some(false), Some(false), Some(true)]
     );
     assert_eq!(
         flags(&output, "catalogued"),
-        [Some(true), Some(false), None, Some(true)]
+        [Some(true), Some(false), Some(false), Some(true)]
     );
     assert!(output.errors().is_error_free());
 }

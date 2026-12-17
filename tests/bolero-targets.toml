@@ -4047,6 +4047,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/__fuzz__/runtime__comparison_tests__bolero_equality_matches_scalar_values_for_every_operand_shape/corpus"
+domain_version = 1
+features = []
+id = "vm-null-equality"
+invariant = "Every Boolean produced by F64 equality, inequality, their DISTINCT spellings and membership matches the scalar answer over optional values, including NaN and signed zero. Sliced columns and scalar operands in both positions agree with the same reference without row errors."
+manifest = "Cargo.toml"
+max_input_bytes = 2048
+package = "nervix-vm"
+random_iterations = 128
+source = "crates/nervix-vm/src/runtime_comparison_tests.rs"
+test = "runtime::comparison_tests::bolero_equality_matches_scalar_values_for_every_operand_shape"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/nervix-vm/src/numeric/__fuzz__/numeric__decimal_rounding__tests__bolero_rounded_float_columns_match_the_exact_decimal_expansion/corpus"
 domain_version = 1
 features = []
