@@ -707,7 +707,9 @@ mod ordinary {
     #[test]
     fn clearing_the_installation_drops_every_registration() {
         let mut fixture = Fixture::new();
+        let later = DomainName::parse("later_clock").assured("the fixture name is valid");
         let mut request = fixture.request.clone();
+        request.domain_id = later.clone();
         request.installed_revision = 9;
         assert_eq!(
             fixture.attach(&request),
@@ -715,15 +717,88 @@ mod ordinary {
         );
         fixture.installation.clear();
         fixture.installation.install(
+            &Fixture::desired([(later.clone(), fixture.spec.clone())]),
+            9,
+        );
+        assert!(
+            fixture
+                .attachments
+                .observer(&later, &fixture.spec)
+                .assured("the fixture installed the later clock")
+                .observe_current(&fixture.members, &fixture.runs)
+                .assured("the later clock is installed")
+                .is_empty(),
+            "a request kept before the installation was cleared is not accepted by the next one"
+        );
+    }
+
+    #[test]
+    fn replacing_one_receivers_registration_keeps_another_receivers_registration() {
+        let mut fixture = Fixture::new();
+        let later = DomainName::parse("later_clock").assured("the fixture name is valid");
+        let mut first = fixture.request.clone();
+        first.domain_id = later.clone();
+        first.installed_revision = 9;
+        let mut second = first.clone();
+        second.target = Fixture::identity("other_receiver", 4);
+        assert_eq!(fixture.attach(&first), DomainClockAttachReceipt::Registered);
+        assert_eq!(
+            fixture.attach(&second),
+            DomainClockAttachReceipt::Registered
+        );
+        let mut replacement = first.clone();
+        replacement.target = Fixture::identity("receiver", 3);
+        assert_eq!(
+            fixture.attach_from(LATER_RUN, &replacement),
+            DomainClockAttachReceipt::Registered
+        );
+        fixture.installation.install(
+            &Fixture::desired([(later.clone(), fixture.spec.clone())]),
+            9,
+        );
+        let runs = BTreeMap::from([
+            (replacement.target.node_id().clone(), LATER_RUN),
+            (second.target.node_id().clone(), RUN),
+        ]);
+        let targets = fixture
+            .attachments
+            .observer(&later, &fixture.spec)
+            .assured("the fixture installed the later clock")
+            .observe_current(&fixture.members, &runs)
+            .assured("the later clock is installed");
+        assert_eq!(
+            targets.keys().cloned().collect::<BTreeSet<_>>(),
+            BTreeSet::from([replacement.target.clone(), second.target.clone()]),
+            "a node's newer request replaces only that node's registration"
+        );
+    }
+
+    #[test]
+    fn a_registration_for_a_clock_the_installation_does_not_hold_is_dropped_for_good() {
+        let mut fixture = Fixture::new();
+        let later = DomainName::parse("later_clock").assured("the fixture name is valid");
+        let mut request = fixture.request.clone();
+        request.domain_id = later.clone();
+        request.installed_revision = 9;
+        assert_eq!(
+            fixture.attach(&request),
+            DomainClockAttachReceipt::Registered
+        );
+        fixture.installation.install(
             &Fixture::desired([(fixture.domain.clone(), fixture.spec.clone())]),
             9,
         );
         assert!(
             fixture
-                .observer()
-                .observe_current(&fixture.members, &fixture.runs)
-                .assured("the clock is installed again")
-                .is_empty()
+                .attachments
+                .observer(&later, &fixture.spec)
+                .is_none(),
+            "the installation the request waited for holds no clock for its domain"
+        );
+        assert_eq!(
+            fixture.attach(&request),
+            DomainClockAttachReceipt::SupersededAuthority,
+            "the authority installed the named revision without the addressed clock"
         );
     }
 

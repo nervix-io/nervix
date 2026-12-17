@@ -582,6 +582,48 @@ fn remote_relay_frame_cost_with_another_peers_guard_held() {
     drop(guard);
 }
 
+/// A subscription to the peer runs starts with every republication seen and is woken by the
+/// republication of a connection binding and of a membership retirement after it marked them seen.
+#[test]
+fn a_peer_run_subscription_sees_each_republication_after_the_ones_it_marked_seen() {
+    let runs = PeerRuns::default();
+    let owners = ArcSwap::from_pointee(RelayOwnersPublication::default());
+    let mut subscription = runs.subscribe();
+    assert!(
+        !subscription
+            .has_changed()
+            .assured("the peer runs keep their sender"),
+        "a new subscription starts with every republication seen"
+    );
+
+    let node = ClusterNodeName::parse("receiver").assured("the fixture node name is valid");
+    let owner = StdArc::new(RelayPeerOwner::new(RelayPeerCapacity { attempts: 1 }));
+    assert!(owner.bind_epoch(101, 1, true));
+    owners.store(StdArc::new(RelayOwnersPublication {
+        owners: BTreeMap::from([(node.clone(), owner)]),
+        live_nodes: None,
+    }));
+    runs.republish(&owners);
+    assert!(
+        subscription
+            .has_changed()
+            .assured("the peer runs keep their sender"),
+        "a binding's republication wakes the subscription"
+    );
+    assert_eq!(runs.run(&node), Some(101));
+
+    subscription.mark_unchanged();
+    owners.store(StdArc::new(RelayOwnersPublication::default()));
+    runs.republish(&owners);
+    assert!(
+        subscription
+            .has_changed()
+            .assured("the peer runs keep their sender"),
+        "a membership retirement's republication wakes it too"
+    );
+    assert_eq!(runs.run(&node), None);
+}
+
 #[test]
 fn a_late_connection_binding_cannot_restore_a_previous_peer_epoch() {
     let fixture = PeerFixture::new(1);
