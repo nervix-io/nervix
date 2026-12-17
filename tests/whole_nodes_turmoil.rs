@@ -279,6 +279,23 @@ fn whole_nodes_resume_placement_work_after_a_partition_and_election() {
 }
 
 #[test]
+fn whole_nodes_commit_statements_while_the_leader_cannot_reach_a_relay_owner() {
+    Scenario {
+        name: "a quorum that can communicate commits statements during a one-way loss",
+        fault_plan: "place the ingestor on the leader and its relay on a follower, keep a \
+                     producer sending, drop every packet the leader sends to that follower, and \
+                     once the cluster records the follower's run lost commit statements through \
+                     the third node for longer than one entity gate deadline",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::OneWayLoss)
+    });
+}
+
+#[test]
 fn whole_nodes_keep_a_branch_on_another_node_until_its_delayed_removal_arrives() {
     Scenario {
         name: "a materialized relay on another node follows a delayed branch removal",
@@ -359,6 +376,7 @@ enum Check {
     ResourceJoin,
     ForwardedConsumers,
     Placement,
+    OneWayLoss,
     BackupOwnerDeparture,
     Barrier(BarrierFault),
     ReplicaFreshness,
@@ -410,6 +428,11 @@ enum Fault {
     Release(&'static str, &'static str),
     Crash(&'static str),
     Restart(&'static str),
+    /// Every packet `from` sends to `to` is lost, while `to` still reaches `from`.
+    OneWayLoss {
+        from: &'static str,
+        to: &'static str,
+    },
 }
 
 struct FaultRequest {
@@ -441,6 +464,7 @@ impl Fault {
                 simulation.crash(node);
             }
             Self::Restart(node) => simulation.bounce(node),
+            Self::OneWayLoss { from, to } => simulation.partition_oneway(from, to),
         }
     }
 }
@@ -548,6 +572,7 @@ impl Fixture {
             | Check::BackupOwnerDeparture
             | Check::Placement
             | Check::ReplicaFreshness
+            | Check::OneWayLoss
             | Check::Barrier(_)
             | Check::BranchFollowing => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
@@ -744,6 +769,9 @@ async fn exercise(
         Check::Placement => return placement_fault_plan(trace, faults, pauses, leader).await,
         Check::ReplicaFreshness => {
             return replica_freshness_plan(trace, [&first, &second, &third], faults, leader).await;
+        }
+        Check::OneWayLoss => {
+            return one_way_loss_plan(trace, [&first, &second, &third], faults, leader).await;
         }
         Check::BranchFollowing => {
             return branch_following_plan(trace, [&first, &second, &third], &faults, &leader).await;
@@ -2107,6 +2135,29 @@ async fn wait_for_node_lost(client: &Client, node: &str) -> io::Result<()> {
     .map_err(|_| io::Error::other(format!("{node}'s loss never became visible")))
 }
 
+/// Waits until the cluster records `node`'s run lost. Unlike [`wait_for_node_lost`], it does not
+/// need the answering node to stop seeing `node`: after a one-way loss the lost node still gossips
+/// with every peer, while the leader's health probes of it fail.
+async fn wait_for_node_recorded_lost(client: &Client, node: &str) -> io::Result<()> {
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            if let Ok(outcome) = command(client, "SHOW NODES;").await
+                && let Some(inspection) = outcome.node_inspection
+                && inspection
+                    .nodes
+                    .iter()
+                    .any(|row| row.name.as_str() == node && row.lost.is_some())
+            {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("no loss of {node}'s run was ever recorded")))
+}
+
 async fn wait_for_node_live(client: &Client, node: &str) -> io::Result<()> {
     timeout(READY, async {
         loop {
@@ -2261,11 +2312,11 @@ async fn fault_plan(
 }
 
 /// The deduplicator's owner saves a second key while its replica is cut off from every peer, and
-/// offers the checkpoint, which never arrives. Every later save stops before the link returns, and
-/// the replica never asks within the scenario, so it holds the key only because its owner offers
-/// it again when the link returns, or when the replica, back in the schedule, says it takes
-/// offers again: nothing offers on a timer. After the owner crashes, the promoted replica serves
-/// both keys.
+/// offers the checkpoint while the link is down. The link is repaired within the node
+/// unavailability timeout, no later save makes a revision, and the replica never asks within the
+/// scenario, so it holds the key only because the offer waits for the replica's answer and is sent
+/// again over the connection that replaces the broken one: nothing offers on a timer. After the
+/// owner crashes, the promoted replica serves both keys.
 async fn replica_freshness_plan(
     trace: SemanticTrace,
     sessions: [&Client; NODES.len()],
@@ -2398,6 +2449,132 @@ async fn replica_freshness_plan(
         format!("{replica_host} took over with both keys"),
     );
     Ok(())
+}
+
+/// How soon a statement through the third node must commit while the leader cannot reach one
+/// follower. A failover swap that waited for the lost follower's deliveries would hold the
+/// leader's application of every revision until the 30-second entity gate deadline.
+const ONE_WAY_LOSS_STATEMENT_BOUND: Duration = Duration::from_secs(10);
+/// How long the third node keeps committing statements after it reports the follower lost: longer
+/// than one entity gate deadline, so a swap that waits on the lost follower holds one of them.
+const ONE_WAY_LOSS_WINDOW: Duration = Duration::from_secs(45);
+/// The pause between two statements of that window.
+const ONE_WAY_LOSS_STATEMENT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The chaos `partition-asymmetric` case under the simulated network: the leader loses every
+/// packet it sends to the follower that owns the relay its ingestor feeds, while every other
+/// direction works. The two nodes that can communicate keep a quorum, so a statement through the
+/// third node must commit within its bound for the whole window after the follower is reported
+/// lost.
+async fn one_way_loss_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; NODES.len()],
+    faults: mpsc::Sender<FaultRequest>,
+    leader: ClusterNodeName,
+) -> io::Result<()> {
+    let sender = host_name(&leader)?;
+    let mut followers = NODES
+        .into_iter()
+        .zip(sessions)
+        .filter(|(name, _)| *name != sender);
+    let (receiver, _) = followers
+        .next()
+        .assured("three nodes leave a follower beside the leader");
+    let (bystander, bystander_session) = followers
+        .next()
+        .assured("three nodes leave a second follower beside the leader");
+    let (_, sender_session) = NODES
+        .into_iter()
+        .zip(sessions)
+        .find(|(name, _)| *name == sender)
+        .assured("the fixture opened one client session on the leader's host");
+    command(sender_session, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    for session in sessions {
+        consume_budget().await;
+        session.set_domain(Some(domain())).await;
+    }
+    command(sender_session, "BEGIN;").await?;
+    command(sender_session, GRAPH).await?;
+    command(sender_session, "COMMIT;").await?;
+    command(sender_session, "START;").await?;
+    command(
+        sender_session,
+        &format!("RELOCATE INGESTOR ingest ONTO NODE {sender} IGNORE PREFERENCES;"),
+    )
+    .await?;
+    command(
+        sender_session,
+        &format!("RELOCATE RELAY inbound ONTO NODE {receiver} IGNORE PREFERENCES;"),
+    )
+    .await?;
+    publish(sender_session, EVENT_KEY).await?;
+    wait_for_state(sender_session, None).await?;
+    trace.record(
+        "observer",
+        format!("ingestor ingest on {sender} feeds relay inbound on {receiver}"),
+    );
+    let sending = AbortOnDropHandle::new(spawn(keep_sending(sender_session.clone())));
+    request(
+        &faults,
+        Fault::OneWayLoss {
+            from: sender,
+            to: receiver,
+        },
+    )
+    .await?;
+    trace.record(
+        "observer",
+        format!("{sender} loses every packet it sends to {receiver}"),
+    );
+    wait_for_node_recorded_lost(bystander_session, receiver).await?;
+    trace.record(
+        "observer",
+        format!("{bystander} reports the run of {receiver} recorded lost"),
+    );
+    let window_ends = Instant::now() + ONE_WAY_LOSS_WINDOW;
+    let mut committed = 0_u32;
+    while Instant::now() < window_ends {
+        consume_budget().await;
+        let statement = format!("CREATE SCHEMA during_one_way_loss_{committed} ( id I64 );");
+        let answer = timeout(
+            ONE_WAY_LOSS_STATEMENT_BOUND,
+            command(bystander_session, &statement),
+        )
+        .await;
+        let Ok(answer) = answer else {
+            return Err(io::Error::other(format!(
+                "statement {committed} through {bystander} did not commit within {}s while \
+                 {sender} could not reach {receiver}",
+                ONE_WAY_LOSS_STATEMENT_BOUND.as_secs()
+            )));
+        };
+        answer?;
+        committed = committed
+            .checked_add(1)
+            .assured("one window holds fewer statements than u32 counts");
+        sleep(ONE_WAY_LOSS_STATEMENT_INTERVAL).await;
+    }
+    trace.record(
+        "observer",
+        format!("{bystander} committed {committed} statements, each within its bound"),
+    );
+    drop(sending);
+    Ok(())
+}
+
+/// Sends one-row batches through `client` until it is dropped, so a delivery from the ingestor to
+/// its relay is on its way whenever the loss begins. A send the loss holds keeps waiting.
+async fn keep_sending(client: Client) -> io::Result<()> {
+    let producer = open_event_producer(&client).await?;
+    let mut key = EVENT_KEY;
+    loop {
+        consume_budget().await;
+        key = key
+            .checked_add(1)
+            .assured("the window sends far fewer batches than i64 counts");
+        send_event(&producer, key).await?;
+        sleep(POLL).await;
+    }
 }
 
 async fn request(faults: &mpsc::Sender<FaultRequest>, fault: Fault) -> io::Result<()> {
@@ -2716,6 +2893,18 @@ fn host_name(node: &ClusterNodeName) -> io::Result<&'static str> {
 }
 
 async fn publish(client: &Client, key: i64) -> io::Result<()> {
+    let producer = open_event_producer(client).await?;
+    let outcome = send_event(&producer, key).await?;
+    if outcome != ProducerOutcome::Completed {
+        return Err(io::Error::other(format!(
+            "the producer did not confirm the batch: {outcome:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// A producer of the graph's `ingest` ingestor through `client`'s session.
+async fn open_event_producer(client: &Client) -> io::Result<Producer> {
     let limits = ClientProducerLimits {
         batches: NonZeroU32::MIN,
         bytes: NonZeroU64::new(65_536).assured("the test permits one small Arrow batch"),
@@ -2731,26 +2920,24 @@ async fn publish(client: &Client, key: i64) -> io::Result<()> {
     let name = "ingest"
         .parse()
         .assured("the fixture ingestor name is valid");
-    let producer = client
+    client
         .open_ingestor(domain(), name, fields, limits)
         .await
-        .map_err(|report| io::Error::other(report.into_error()))?;
+        .map_err(|report| io::Error::other(report.into_error()))
+}
+
+/// Sends one event with `key` through `producer` and returns what became of it.
+async fn send_event(producer: &Producer, key: i64) -> io::Result<ProducerOutcome> {
     let array = StdArc::new(Int64Array::from(vec![key]));
     let batch = RecordBatch::try_new(StdArc::new(producer.arrow_schema()), vec![array])
         .map_err(io::Error::other)?;
     let batch = producer
         .batch(&batch)
         .map_err(|report| io::Error::other(report.into_error()))?;
-    let outcome = producer
+    producer
         .send(batch)
         .await
-        .map_err(|report| io::Error::other(report.into_error()))?;
-    if outcome != ProducerOutcome::Completed {
-        return Err(io::Error::other(format!(
-            "the producer did not confirm the batch: {outcome:?}"
-        )));
-    }
-    Ok(())
+        .map_err(|report| io::Error::other(report.into_error()))
 }
 
 async fn wait_for_state(

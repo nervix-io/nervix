@@ -268,6 +268,10 @@ pub(in crate::application) enum TransactionCommitError {
     ArchiveReport { id: String },
     #[error("transaction '{id}' commit was cancelled because the node's shutdown deadline passed")]
     ShutdownCancelled { id: String },
+    /// The transaction finished, but the wait for its outcome on every live node failed in a way no
+    /// further round waits out. The completion failure beneath says why.
+    #[error("transaction '{id}' finished, but its outcome could not be awaited on every live node")]
+    OutcomeVisibility { id: String },
 }
 
 impl TransactionCommitError {
@@ -699,6 +703,7 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         Statement::RefreshLicense(_) => "REFRESH LICENSE",
         Statement::ReleaseLicense(_) => "RELEASE LICENSE",
         Statement::RotateLicenseClusterKey(_) => "ROTATE LICENSE CLUSTER KEY",
+        Statement::RotateContinuationSecret(_) => "ROTATE CONTINUATION SECRET",
         Statement::CreateUser(_) => "CREATE USER",
         Statement::UploadResource(_) => "UPLOAD RESOURCE",
         Statement::Backup(_) => "BACKUP",

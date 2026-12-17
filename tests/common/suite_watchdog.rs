@@ -21,7 +21,8 @@
 //!
 //! When the budget expires the watchdog reads the registries before it changes anything, so the
 //! diagnostic is the state the run was actually in: every scenario still active, which attempt of
-//! it is running, the phase it is in, how long it has been in that phase, and the nodes it holds.
+//! it is running, the phase it is in, how long it has been in that phase, the step it is running,
+//! and the nodes it holds.
 //! It then asks every live node to stop and waits one [`WATCHDOG_CLEANUP_WINDOW`] for all of them
 //! together, and finally drops the run, which kills the child processes the scenario worlds
 //! started and leaves the nodes they still hold to their keepers. Those nodes end with the

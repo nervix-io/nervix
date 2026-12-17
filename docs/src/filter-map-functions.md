@@ -178,7 +178,7 @@ Every builtin follows these rules unless its own description says otherwise:
 | --- | --- |
 | Types | Arguments are never converted implicitly. A function that accepts several types, such as `abs` over every numeric type, takes each of them as it is. |
 | Nulls | A null argument produces a null result. `coalesce`, `nullif`, `concat`, `concat_ws`, `is_null`, `greatest`, and `least` define their own null handling, and a function can also yield null for present arguments where its description says so, such as `regexp_substr` without a match, `nth` past the end of a list, or `url_host` of a URL without a host. |
-| Optional results | A result is optional when any argument is. `is_null`, `IS [NOT] DISTINCT FROM`, `now`, `uuid_v4`, `uuid_v7`, and `read_headers` are never optional; `coalesce`, `greatest`, and `least` are optional only when every argument is; and `TRY_CAST`, `JSON_VALUE`, `TRY_JSON_VALUE`, `nullif`, `LOOKUP_HASH_MAP`, `read_header`, `url_host`, `url_port`, `url_query`, `url_fragment`, `url_query_value`, the list functions `first`, `last`, `nth`, `sum`, `min`, `max`, and `mean`, and the [list statistics](#list-statistics) are always optional. An optional result initializes a required field only through an expression that is never null, such as `coalesce(<result>, <default>)`; assigning it directly is rejected when the statement is applied with `SET field '<field>' may be null but the output field is required`. |
+| Optional results | A result is optional when any argument is. Equality and membership tests return required `BOOL`. `is_null`, `now`, `uuid_v4`, `uuid_v7`, and `read_headers` are never optional; `coalesce`, `greatest`, and `least` are optional only when every argument is; and `TRY_CAST`, `JSON_VALUE`, `TRY_JSON_VALUE`, `nullif`, `LOOKUP_HASH_MAP`, `read_header`, `url_host`, `url_port`, `url_query`, `url_fragment`, `url_query_value`, the list functions `first`, `last`, `nth`, `sum`, `min`, `max`, and `mean`, and the [list statistics](#list-statistics) are always optional. An optional result initializes a required field only through an expression that is never null, such as `coalesce(<result>, <default>)`; assigning it directly is rejected when the statement is applied with `SET field '<field>' may be null but the output field is required`. |
 | Sensitivity | A result is sensitive when any argument is sensitive, including results such as `length(...)`, `is_null(...)`, and `count(...)` that do not contain the argument's value. A conditional is sensitive when its operand, any condition, or any result is. Literals and calls without arguments are not sensitive. Only `leak_sensitive(...)` removes sensitivity. |
 | Volatility | Every builtin is deterministic except `now()`, which returns one value for an execution, and `uuid_v4()` and `uuid_v7()`, which return a new value for every message. |
 | Errors | A function that can fail reports a per-message error and yields null for that message. Inside a conditional, only the selected arm can report one. [Errors](#errors) describes how an error reaches the route's error arms. |
@@ -279,15 +279,15 @@ names:
 | String | `STRING` | `'text'`, `"text"`, or dollar-quoted `$$text$$` and `$tag$text$tag$`, where the tag is letters, digits, and underscores. A quoted string cannot hold its own quote or a line break; a dollar-quoted string can hold anything but its closing delimiter, line breaks included. No escape sequence is interpreted, so `'a\nb'` is four characters |
 | Boolean | `BOOL` | `TRUE`, `FALSE`, in any letter case |
 | Duration | `DURATION` | One or more parts, each a number and its unit written right after it, such as `30s`, `250ms`, `1.5s` or `1h 30m`. See [Duration Literals](#duration-literals) |
-| Null | the type its destination supplies | `NULL`, only as the whole value of an assignment to an optional field or as a result of a conditional whose other results give it a type |
+| Null | inferred from its use | `NULL` in an optional assignment, a conditional result, an equality operand, a simple `CASE` match, or a membership test |
 
 A literal reads the same wherever its expression is written: in a statement, in a web console form,
 and in `nervix-cli subscribe --where`.
 
-There is no `DATETIME`, `BYTES`, NaN, or infinity literal. Convert a string instead:
-`'2024-02-29T12:00:00Z' AS DATETIME`, `hex_decode('00ff')`, `'NaN' AS F64`, or `'inf' AS F64`. A
-`NULL` anywhere else is rejected with `NULL requires a declared optional assignment target`; a typed
-null comes from a conditional without `ELSE` or from `TRY_CAST`.
+Convert a string to write a `DATETIME`, `BYTES`, NaN, or infinity value:
+`'2024-02-29T12:00:00Z' AS DATETIME`, `hex_decode('00ff')`, `'NaN' AS F64`, or `'inf' AS F64`.
+Equality supplies the type of a bare `NULL` from the other operand and can decide `NULL = NULL`
+directly. A conditional without `ELSE` and a value `TRY_CAST` cannot convert produce typed nulls.
 
 Integer literals are `I64` and float literals `F64`, and operands are never converted, so a
 literal combined with a value of another width is written with a cast:
@@ -439,9 +439,10 @@ CASE <operand>
 END
 ```
 
-Every form uses first-match-wins ordering. A null condition is not a match, and a null operand never
-equals a simple-`CASE` match value. Conditions are `BOOL`, and a simple-`CASE` operand and its match
-values have one exact type; the operand is computed once, before any arm. All non-null results must
+Every form uses first-match-wins ordering. A searched `CASE` or `IF` takes a branch when its
+`BOOL` condition is true. A simple `CASE` computes its operand once and uses ordinary equality to
+test each match value. A null operand matches `WHEN NULL`. The operand and match values share one
+exact scalar type wherever their types are declared. All non-null results must
 have the same exact type, which may be any scalar type but not `ARRAY` or `VEC`; implicit casts are
 not inserted. An omitted `ELSE` is a typed null and therefore requires an optional destination. An
 `IF` always includes `ELSE`. A statement that breaks these rules is rejected with a message such as
@@ -463,28 +464,30 @@ The words `IF`, `CASE`, `WHEN`, `THEN`, `ELSE`, and `END` are [reserved](#reserv
 
 ## Comparison And Equality
 
-`=`, `!=`, `<`, `<=`, `>`, and `>=` require both operands to have the same exact type. `=` and `!=`
-compare any scalar type, `BYTES` included, which compares octet by octet. The ordering comparisons
-`<`, `<=`, `>`, and `>=` accept numeric, `STRING`, `DATETIME`, and `DURATION` operands; a shorter
-duration orders before a longer one. A null operand makes the
-comparison null. No comparison is defined for `ARRAY` and `VEC` values: compare their elements with
-the [array and vector functions](#array-and-vector-functions) instead.
+`=` and `!=` compare scalars and return a required `BOOL`. Two missing values compare equal, and a
+missing value and a present value compare unequal. Present operands use their values. Operands with
+declared types must have the same exact type. A bare `NULL` can appear on either side.
 
-- `STRING` values compare by Unicode code point, which is also the order of their UTF-8 bytes.
-  Comparison is case-sensitive and never depends on a locale.
+| Operands | `=` | `!=` |
+| --- | --- | --- |
+| `NULL` and `NULL` | `TRUE` | `FALSE` |
+| `NULL` and `42` in either order | `FALSE` | `TRUE` |
+| `42` and `42` | `TRUE` | `FALSE` |
+| `42` and `7` | `FALSE` | `TRUE` |
+
+`IS NOT DISTINCT FROM` and `IS DISTINCT FROM` give the same answers as `=` and `!=`, respectively.
+A simple `CASE`, `IN`, and `nullif(a, b)` use the same equality rule. Use the
+[array and vector functions](#array-and-vector-functions) to compare elements of `ARRAY` and `VEC`.
+
+The ordering comparisons `<`, `<=`, `>`, and `>=` accept two numeric, `STRING`, `DATETIME`, or
+`DURATION` operands of the same exact type. A shorter duration orders before a longer one.
+An ordering comparison with a null operand returns null.
+
+- `BYTES` values compare octet by octet. `STRING` values compare by Unicode code point,
+  which is also the order of their UTF-8 bytes. String comparison is case-sensitive.
 - Floating-point comparisons follow IEEE 754. NaN is unequal to every value, including another
-  NaN, so `=` is false, `!=` is true, and every ordering comparison with NaN is false. `0.0` and
-  `-0.0` are equal.
-- `nullif(a, b)`, a simple `CASE <operand> WHEN <value>`, `IS [NOT] DISTINCT FROM`, and `IN` decide
-  equality exactly as `=` does.
-
-`a IS NOT DISTINCT FROM b` is equality under which two nulls are equal: it is true when both
-operands are null or both are present and `a = b`, and false otherwise. `a IS DISTINCT FROM b` is
-its negation, a null-safe `!=`. Neither is ever null, so a required `BOOL` field can hold either,
-and `input.region IS DISTINCT FROM input.home_region` is true where exactly one region is null,
-where `input.region != input.home_region` is null. Both operands must have the same exact scalar
-type. Present floats compare as `=` does, so NaN is distinct from every value, another NaN included,
-and `0.0` is not distinct from `-0.0`.
+  NaN, so `=` is false, `!=` is true, and every ordering comparison with NaN is false.
+  `0.0` and `-0.0` are equal.
 
 `IN`, `BETWEEN`, and `IS [NOT] DISTINCT FROM` bind like the comparison operators and group from the
 left with them, so `a = b IN (TRUE)` tests whether `a = b` is in the set. Unary `NOT` binds more
@@ -507,30 +510,22 @@ input.observed_at NOT BETWEEN input.window_start AND input.window_end
 
 ### Sets
 
-A set lists its elements in parentheses, separated by commas. Every element is a constant: a
-literal, optionally negated with `-` or `NOT` and cast with `AS` or `TRY_CAST`, such as
+A set lists its elements in parentheses, separated by commas. Every element is a constant.
+Write a literal, optionally negated with `-` or `NOT` and cast with `AS` or `TRY_CAST`, such as
 `-1 AS I32` or `'2026-01-01T00:00:00Z' AS DATETIME`. Each element is evaluated once, when the
-statement is applied, exactly as the same expression evaluates for a message, so an element that
-cannot be evaluated, such as `300 AS U8`, rejects the statement, and so does a `TRY_CAST` that
-cannot convert its literal, whose typed null is no valid element. So does an element that reads a
-field or calls a function; to test a value against other fields, compare it with `=` and combine
-the comparisons with `OR`.
+statement is applied. A bare `NULL` or a null produced by a tolerant conversion is a valid member.
+A strict conversion that fails, such as `300 AS U8`, rejects the statement. To test a value against
+other fields, compare it with `=` and combine the comparisons with `OR`.
 
-The operand may have any numeric type, `BOOL`, `STRING`, `DATETIME`, or `DURATION`, and every
-element must have exactly the operand's type. Integer literals are `I64` and float literals `F64`, so a set tested
-against an `I32` or `F32` value casts each element: `input.priority IN (1 AS I32, 2 AS I32)`.
+The operand may be a bare `NULL` or have any numeric type, `BOOL`, `STRING`, `DATETIME`, or
+`DURATION`. The operand and every element with a declared type must share that exact type.
+Integer literals are `I64` and float literals `F64`, so a set tested against an `I32` or `F32` value
+casts each numeric element, as in `input.priority IN (1 AS I32, 2 AS I32, NULL)`.
 
-A value is an element of a set when it equals one of its elements under `=`:
-
-- `NULL` is not a valid element, because no value equals it; test for null with `is_null(...)` or
-  `IS NOT DISTINCT FROM`.
-- An empty set is valid. No value is an element of it, a null one included, so `x IN ()` is false
-  and `x NOT IN ()` true for every message.
-- Otherwise a null operand makes both `IN` and `NOT IN` null, so a `WHERE` selects a message with a
-  null operand for neither.
-- Writing an element twice changes nothing.
-- NaN equals no value, so a NaN element matches nothing and a NaN operand is an element of no set,
-  while `0.0` and `-0.0` are the same element.
+Membership always returns a required `BOOL`. A value is in the set if it equals any element.
+For example, `NULL IN (1, NULL)` is true and `NULL IN (1)` is false. `NOT IN` reverses that answer.
+An empty set makes `IN` false and `NOT IN` true for every operand. Repeated elements give the same
+result as one occurrence. NaN matches no element, and `0.0` and `-0.0` count as one element.
 
 A set is prepared once for its program rather than for every batch or message. A small set of
 numbers, `BOOL`, `DATETIME`, or `DURATION` values is tested by comparing the value with each of its elements,
@@ -998,7 +993,7 @@ literal document fails every message that evaluates it.
 | --- | --- | --- |
 | `coalesce(a, b, ...)` | same type as inputs | Returns the first non-null argument, or a typed null when every argument is null. Takes one or more arguments of one exact type, which may be any type, `ARRAY`, `VEC`, and `BYTES` included |
 | `is_null(x)` | `BOOL` | True when the input is null. Takes one argument of any type. Never null |
-| `nullif(a, b)` | same type as inputs | Returns a typed null when `a = b`, and `a` otherwise, including when `b` is null. Both arguments must have the same type |
+| `nullif(a, b)` | same type as inputs | Returns a typed null when `a = b` and returns `a` when they are unequal. Both arguments have the same exact scalar type |
 
 `coalesce` is optional only when every argument is, so a required last argument makes its result
 required: `coalesce(input.nickname, input.name)` initializes a required field when `name` is
@@ -2445,8 +2440,8 @@ errors. `T` is the argument's type, and a list is an `ARRAY` or a `VEC`.
 | `duration_floor`, `duration_ceil`, `duration_round` | `I64` | [Durations As Whole Units](#durations-as-whole-units) |
 | `to_duration` | `DURATION` | [Durations As Whole Units](#durations-as-whole-units) |
 | `AND`, `OR`, `NOT` | `BOOL` | [Logical Operators](#logical-operators) |
-| `=`, `!=`, `<`, `<=`, `>`, `>=` | `BOOL` | [Comparison And Equality](#comparison-and-equality) |
-| `IS [NOT] DISTINCT FROM` | `BOOL`, never null | [Comparison And Equality](#comparison-and-equality) |
+| `=`, `!=`, `IS [NOT] DISTINCT FROM` | required `BOOL` | [Comparison And Equality](#comparison-and-equality) |
+| `<`, `<=`, `>`, `>=` | `BOOL` | [Comparison And Equality](#comparison-and-equality) |
 | `[NOT] IN (...)` | `BOOL` | [Sets](#sets) |
 | `[NOT] BETWEEN ... AND ...` | `BOOL` | [Ranges](#ranges) |
 | `IF ... END`, `CASE ... END` | the result type | [Conditional Expressions](#conditional-expressions) |

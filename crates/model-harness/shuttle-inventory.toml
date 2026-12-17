@@ -204,6 +204,8 @@ checks = [
   "application::completion::shuttle_tests::shuttle_the_leaders_held_view_answers_every_racing_report_with_the_newest_view",
   "application::completion::shuttle_tests::shuttle_barriers_sharing_a_followers_exchanges_all_complete_and_leave_no_waiter_behind",
   "application::completion::shuttle_tests::shuttle_an_election_between_a_barriers_read_and_its_wait_ends_the_wait",
+  "application::completion::rounds_shuttle_tests::shuttle_a_report_between_two_rounds_is_seen_by_the_next_and_no_round_begins_before_its_predecessors_deadline",
+  "application::completion::rounds_shuttle_tests::shuttle_an_election_before_a_round_ends_the_wait_without_that_round",
   "application::resource::upload_executions::tests::shuttle_waiter_cancellation_and_retirement_keep_one_execution_per_upload",
   "application::resource::upload_executions::tests::shuttle_a_skipped_upload_wakes_when_its_execution_releases",
   "application::resource::wake_shuttle_tests::shuttle_a_committed_resource_racing_the_read_wakes_reconciliation",
@@ -218,6 +220,8 @@ checks = [
   "application::transaction::recovery_shuttle_tests::shuttle_a_released_permit_starts_a_waiting_recovery_past_a_cancelled_one",
   "application::runtime_admission::shuttle_tests::shuttle_an_installation_whose_caller_goes_away_ends_before_the_next_turn_and_the_runtime_stop",
   "application::node_records::shuttle_tests::shuttle_a_burst_of_record_commits_needs_only_one_more_publication",
+  "application::node_loss::shuttle_tests::shuttle_a_refused_proposal_holds_while_the_probes_and_placement_change",
+  "application::node_loss::shuttle_tests::shuttle_a_cleared_refusal_costs_one_judgement_of_the_latest_probes",
   "application::session::leadership::shuttle_tests::shuttle_a_burst_of_announcements_publishes_only_distinct_values",
   "application::session::leadership::shuttle_tests::shuttle_a_session_subscribing_during_a_change_is_told_each_value_once_and_leaves_no_waiter",
   "application::session::leadership::shuttle_tests::shuttle_an_election_and_its_endpoints_racing_the_owners_pass_are_published",
@@ -229,6 +233,7 @@ checks = [
   "application::domain_clock::attachments::tests::modeled::shuttle_a_duplicate_attachment_survives_a_preceding_availability_snapshot",
   "cluster::peer_health_watcher::shuttle_tests::shuttle_a_policy_change_racing_a_retained_health_wait_is_never_missed",
   "cluster::run_probes::shuttle_tests::shuttle_a_first_answer_racing_a_retained_wait_is_never_missed",
+  "cluster::run_probes::shuttle_tests::shuttle_a_first_failure_racing_an_unreachable_wait_is_never_missed",
   "cluster::subscription_interest_shuttle_tests::shuttle_a_withdrawal_racing_a_relay_owners_wait_is_never_missed",
   "runtime::backup_capture_fence::shuttle_tests::shuttle_backup_cut_includes_pre_cut_branch_publication",
   "runtime::backup_state::branch_state_shuttle_tests::shuttle_a_forced_deduplicator_publication_holds_every_key_acknowledged_before_the_cut",
@@ -454,6 +459,7 @@ checks = [
   "runtime_ack::shuttle_tests::parked_remote_progress_survives_a_racing_heartbeat_and_resumes_once",
   "runtime_ack::shuttle_tests::wait_release_racing_the_last_active_ack_holds_domain_and_ingestor_handoff_once",
   "shuttle_selection_tests::shuttle_a_vocabulary_atomic_is_a_scheduling_point_in_the_server_build",
+  "state_inspection_cursor::shuttle_tests::shuttle_a_rotation_while_continuations_are_sealed_and_opened_seals_each_under_one_generation",
 ]
 name = "nervix-server"
 

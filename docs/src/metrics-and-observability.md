@@ -564,6 +564,14 @@ Control-plane configuration:
   (leadership, registry synchronization, resumption, recovery and expiry), `archive_retention` and
   `restore_staging`. A loop runs a pass only when an event changed what it would do or something it
   keeps became due, so on an idle node none of the three counts rises.
+- `nervix_control_plane_node_loss_proposals_total{ruling="...",outcome="..."}` counts the changes
+  to the recorded node loss verdicts that the scraped node's loss judge proposed while it led, since
+  it started. `ruling` is `record` (a member's recorded run is lost) or `withdraw` (that verdict),
+  and `outcome` is `applied`, or `refused` when consensus took nothing of the proposal. After a
+  refusal for a lease the leader could not confirm or a full retained log, the judge proposes
+  nothing more until that clears or leadership or membership changes, so a leader cut off from the
+  majority counts one `refused` proposal however long the cut lasts.
+  [Judging A Run Lost](./interconnect.md#judging-a-run-lost) describes the judge.
 
 Consensus retention:
 

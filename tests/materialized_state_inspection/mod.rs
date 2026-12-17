@@ -17,6 +17,9 @@ use serde_json::Value;
 
 use crate::{ScenarioWorld, client_connect_options, client_domain, docstring, expand_placeholders};
 
+mod continuation_secret;
+mod sealed_continuations;
+
 fn observed_rows(state: &StateInspection) -> Vec<Value> {
     let StateInspectionResult::Page(page) = &state.result else {
         panic!("expected a page: {state:?}");
@@ -262,6 +265,9 @@ async fn every_node_reports_the_same_materialized_records(
 #[derive(Debug, Default)]
 pub(crate) struct Observations {
     cursor: Option<SavedContinuation>,
+    /// Each continuation secret the cluster applied, by its generation, which no output, metric
+    /// or archive may show.
+    continuation_secrets: BTreeMap<u64, [u8; nervix_consensus::CONTINUATION_SECRET_LEN]>,
     full_rows: Vec<String>,
     rows: BTreeSet<String>,
     counts: Option<nervix_models::StateInspectionCounts>,
@@ -475,19 +481,26 @@ fn published_cut_changed(world: &mut ScenarioWorld) {
 
 #[when(expr = "inspection client {string} resumes relay {string} with the saved continuation")]
 async fn resume(world: &mut ScenarioWorld, client: String, relay: String) {
-    let saved = world
+    let token = world
         .inspection_observations
         .cursor
         .as_ref()
-        .assured("a prior page saved its continuation");
+        .assured("a prior page saved its continuation")
+        .token
+        .clone();
+    resume_with(world, &client, &relay, &token).await;
+}
+
+/// Continues the saved read of `relay` through `client` with `token` in place of its continuation.
+async fn resume_with(world: &mut ScenarioWorld, client: &str, relay: &str, token: &str) {
     let query = format!(
         "SHOW RELAY {} MATERIALIZED STATE FOR ALL BRANCHES LIMIT 1 AFTER '{}' FORMAT JSON;",
-        expand_placeholders(world, &relay),
-        saved.token.replace('\'', "''")
+        expand_placeholders(world, relay),
+        token.replace('\'', "''")
     );
     let client = world
         .transaction_clients
-        .get(&client)
+        .get(client)
         .assured("the inspection client is connected")
         .clone();
     let outcome = client

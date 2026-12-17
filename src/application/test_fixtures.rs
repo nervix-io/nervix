@@ -32,9 +32,10 @@ use nervix_models::{
     CreateIngestor, CreateJunction, CreateSchema, CreateWasmProcessor, DomainConfig, DomainName,
     DomainPace, DomainStartPoint, DomainState, DomainStatus, EmitterEntity, IngestorEntity,
     KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model, ModelKind, ModelName, NodeEndpoint,
-    NodeParametrization, NodeRef, NodeSchedule, NodeServiceUrl, PlacementGroup, ProcessorInputs,
-    ProcessorOutputs, SchemaFingerprint, SyslogCollectorEmitter, SyslogEmitter,
-    TransactionLifecycle, TransactionPosition, WasmProcessorLimits,
+    NodeParametrization, NodePlacement, NodeRef, NodeSchedule, NodeServiceUrl, PlacementGroup,
+    ProcessorInputs, ProcessorOutputs, ScheduledDomain, ScheduledUnit, SchemaFingerprint,
+    SyslogCollectorEmitter, SyslogEmitter, TransactionLifecycle, TransactionPosition,
+    WasmProcessorLimits,
 };
 use nervix_primitives::{
     collections::DashMap,
@@ -476,6 +477,9 @@ fn test_session_service(
             backup_stage_additions: nervix_primitives::sync::watch::channel(0).0,
             restored_state_uploads: Default::default(),
             restore_archives: Default::default(),
+            continuations: crate::state_inspection_cursor::ContinuationSeal::new(
+                consensus.proposer().local_node_id().clone(),
+            ),
         }),
     }
 }
@@ -669,6 +673,27 @@ pub(in crate::application) fn placement_group(members: Vec<NodeRef>) -> Placemen
             .map(|node| nervix_models::NodeUnitRef::new(node, nervix_models::Unit::SINGLE))
             .collect(),
     }
+}
+
+/// Where the node at `index` of the domain's Models runs its units.
+pub(in crate::application) fn placement(
+    scheduled: &ScheduledDomain,
+    index: usize,
+) -> &NodePlacement {
+    let (identity, _) = scheduled
+        .schedule
+        .nodes
+        .get_index(index)
+        .expect("the fixture schedules this many nodes");
+    scheduled.placement.of(identity)
+}
+
+/// The one unit of the node at `index` of the domain's Models.
+pub(in crate::application) fn single_unit(
+    scheduled: &ScheduledDomain,
+    index: usize,
+) -> &ScheduledUnit {
+    placement(scheduled, index).single_unit()
 }
 
 pub(in crate::application) async fn create_test_domain(consensus: &Proposer, raw: &str) {

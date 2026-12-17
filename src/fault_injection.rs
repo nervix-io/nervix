@@ -19,6 +19,7 @@
 )]
 
 use std::{
+    collections::BTreeMap,
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -57,6 +58,7 @@ mod cluster_identity;
 mod command_pause_point;
 mod command_reconciliation;
 mod command_reply;
+mod completion_round;
 mod consensus;
 mod domain_clock;
 mod domain_drain;
@@ -72,6 +74,7 @@ mod entity_swap_tests;
 mod execution;
 mod explicit_commit;
 mod forced_recovery;
+mod gossip_state_turns;
 mod handoff_gate_link;
 mod health_links;
 mod health_rounds;
@@ -410,6 +413,9 @@ struct FaultInjectionState {
     /// Published whenever a gossip link may have become open, which an exchange held by a blocked
     /// one waits for.
     gossip_links: watch::Sender<()>,
+    /// The nodes whose gossip state another task holds in turns, as a slow gossip round does.
+    gossip_state_turns:
+        watch::Sender<BTreeMap<ClusterNodeName, gossip_state_turns::GossipStateTurns>>,
     /// Restart regressions retain one relayed heartbeat until the first scheduling pass finishes.
     relayed_voter_gossip: DashMap<ClusterNodeName, RelayedVoterGossip, RandomState>,
     /// Whether a restart fixture waits for a leader of the restarted cluster to judge every voter,
@@ -739,6 +745,7 @@ impl Default for FaultInjection {
                 failed_health_links: DashMap::default(),
                 blocked_gossip_nodes: DashMap::default(),
                 gossip_links: watch::channel(()).0,
+                gossip_state_turns: watch::channel(BTreeMap::new()).0,
                 relayed_voter_gossip: DashMap::default(),
                 restarted_voter_judgement,
                 health_response_pauses: DashMap::default(),

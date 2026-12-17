@@ -204,6 +204,7 @@ use crate::common::{
         ScenarioWeight, prioritize_features,
     },
     scenario_shard::{ScenarioShard, ScenarioShardArgs},
+    scenario_steps::StepPublisher,
     server_process::{
         HeldResourceUpload, HeldUploadProgress, ServerProcess, ServerProcessHttpLoad,
         ServerProcessLaunch, ServerProcessOption, describe_exit,
@@ -15735,6 +15736,46 @@ async fn when_runtime_installation_is_paused_on_every_node(world: &mut ScenarioW
     }
 }
 
+/// Holds the next wait for a committed change on a node between two of its rounds: after a round
+/// whose barriers waited out their whole budget with a live node still short of the change, before
+/// the next round begins. A scenario changes what the next round finds while the node sits there.
+#[given(expr = "the next wait for a committed change on node {string} pauses between two rounds")]
+fn given_completion_round_pauses(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .pause_next_completion_round_on(crate::common::cluster::node_name(&node_id));
+}
+
+#[then(expr = "within {string} node {string} reaches the pause between two rounds")]
+async fn then_completion_round_pause_is_reached(
+    world: &mut ScenarioWorld,
+    within: String,
+    node_id: String,
+) {
+    let bound = parse_duration_text(&within).expect("the step's bound is a valid duration");
+    let node_id = expand_placeholders(world, &node_id);
+    nervix_primitives::time::timeout(
+        bound,
+        world
+            .fault_injection
+            .wait_for_completion_round_pause(&crate::common::cluster::node_name(&node_id)),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("node '{node_id}' did not reach the pause between two rounds within {within}")
+    });
+}
+
+#[when(expr = "the pause between two rounds on node {string} is released")]
+fn when_completion_round_pause_is_released(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world.background_plexus_unblocked_at = Some(Instant::now());
+    world
+        .fault_injection
+        .release_completion_round_pause(&crate::common::cluster::node_name(&node_id));
+}
+
 #[when("runtime installation on every node is released")]
 async fn when_runtime_installation_is_released_on_every_node(world: &mut ScenarioWorld) {
     for node_id in world.cluster().node_ids() {
@@ -16043,6 +16084,31 @@ async fn then_consensus_connectivity_restored_once_node_led(
                  {error}"
             )
         });
+}
+
+#[when(expr = "another task holds the gossip state of node {string} for {string} at a time")]
+async fn when_gossip_state_is_held_in_turns(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    hold: String,
+) {
+    let hold = parse_duration_text(&hold).expect("step duration must be a valid duration");
+    let node_id = crate::common::cluster::node_name(&expand_placeholders(world, &node_id));
+    world
+        .fault_injection
+        .hold_gossip_state_in_turns(node_id.clone(), hold);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(30),
+        world.fault_injection.wait_for_gossip_state_turn(&node_id),
+    )
+    .await
+    .expect("no task took the gossip state of the node");
+}
+
+#[when(expr = "the gossip state of node {string} is left free")]
+async fn when_gossip_state_is_left_free(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = crate::common::cluster::node_name(&expand_placeholders(world, &node_id));
+    world.fault_injection.leave_gossip_state_free(&node_id);
 }
 
 #[when(expr = "gossip exchanges involving node {string} are restored")]
@@ -44569,7 +44635,9 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 }
             })
         })
-        .with_writer(writer)
+        // The writer holds a scenario's events back until the scenario ends, so the step a
+        // scenario never returns from is published on its way in.
+        .with_writer(StepPublisher::new(writer))
         // Must wrap the configured writer, not precede it: `with_writer` replaces the writer it is
         // given, so calling this first silently discards the guard and lets an unmatched step skip
         // its scenario while the suite still reports green.

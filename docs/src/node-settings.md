@@ -539,10 +539,9 @@ not published, every replica keeps its state, and the next scheduling pass prepa
 again. The initial membership and scheduling pass delays derive from the gossip round. Failure
 detection starts its first health round immediately. Derived values have no independent flag.
 
-Local transaction-application and gate release/engagement retries, a receiver's clock attachment,
-and restore conversion admission have their own
-`--control-plane-*` capabilities. Their defaults are 100ms for transaction application and for
-gate release and engagement, 200ms for a receiver's clock attachment
+Gate release and engagement retries, a receiver's clock attachment and restore conversion admission
+have their own `--control-plane-*` capabilities. Their defaults are 100ms for gate release and
+engagement, 200ms for a receiver's clock attachment
 (`--control-plane-domain-clock-progress-retry-interval`), and a 30s restore
 conversion wait retried every 50ms. A change to the Raft heartbeat changes none of them.
 Backups wait for the domain's lease and local alteration guard to become available within each

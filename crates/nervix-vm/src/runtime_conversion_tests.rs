@@ -802,12 +802,12 @@ fn a_tolerant_cast_keeps_its_exact_target_type_and_the_sensitivity_of_its_operan
 }
 
 #[test]
-fn a_tolerant_set_element_is_its_converted_value_or_a_null_the_set_rejects() {
+fn a_tolerant_set_element_is_its_converted_value_or_a_null_member() {
     let input_schema = schema(vec![Field::new("number", DataType::Int64, true)]);
     let compiled = compile(
-        "SET known = input.number IN (TRY_CAST('7' AS I64), 9)",
+        "SET known = input.number IN (TRY_CAST('7' AS I64), 9, TRY_CAST('x' AS I64))",
         &input_schema,
-        vec![Field::new("known", DataType::Boolean, true)],
+        vec![Field::new("known", DataType::Boolean, false)],
     );
     let batch = TypedBatch::try_new(
         input_schema.clone(),
@@ -815,25 +815,13 @@ fn a_tolerant_set_element_is_its_converted_value_or_a_null_the_set_rejects() {
             Some(7),
             Some(8),
             Some(9),
+            None,
         ]))],
     )
     .expect("the batch must build");
     let output = execute_program_sync(&compiled, &batch).expect("execution must succeed");
     assert_eq!(
         output_column(&output, "known"),
-        &TypedArray::Boolean(BooleanArray::from(vec![
-            Some(true),
-            Some(false),
-            Some(true)
-        ]))
+        &TypedArray::Boolean(BooleanArray::from(vec![true, false, true, true]))
     );
-
-    let error = compile_with(
-        "SET known = input.number IN (TRY_CAST('x' AS I64))",
-        &input_schema,
-        vec![Field::new("known", DataType::Boolean, true)],
-        CompileOptions::default(),
-    )
-    .expect_err("an element that does not convert is a typed null");
-    assert_eq!(error.current_context().code(), "null_set_element");
 }

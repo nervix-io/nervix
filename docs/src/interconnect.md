@@ -681,8 +681,10 @@ exchange's questions with their progress and answers, among them the drop report
 and its answers with the kinds of discarded work, the recorded
 runtime publication of each transaction drop step, and the drop report and the stop report a
 command's replicated result carries, the stop report with one count of an entity for each kind a
-node's teardown cut, and the replicated command that calls off or forces through a waiting
-operation with the outcome its own record keeps.
+node's teardown cut, the replicated command that calls off or forces through a waiting
+operation with the outcome its own record keeps, and the replicated commands that install and
+rotate the cluster's continuation secret, together with the `ROTATE CONTINUATION SECRET` statement
+the replicated command records keep.
 
 Emitter statements exchanged through the control plane use explicit `KEY` expressions and
 `PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. The current
@@ -1211,7 +1213,9 @@ the same committed policy, as [Application Health And
 Availability](#application-health-and-availability) describes. A connection that closes fails every
 stream it carried. Membership decides that a peer left: a typed request that requires a live target
 ends as `TargetLeft` when its target leaves the published live set, and a departed or replaced owner
-is replaced by failover, whose route change ends the deliveries and streams that named it. A
+is replaced by failover, whose route change ends the deliveries and streams that named it, including
+a delivery still asking that owner what became of its batch once this node's own probes cannot reach
+the owner ([Cancellation And Branch Changes](#cancellation-and-branch-changes)). A
 stopping node goes on judging its peers until its runtime has stopped, so whatever its runtime's
 stop still waits for ends as it would while the node serves
 ([Terminal Teardown](./shutdown.md#terminal-teardown)).
@@ -1968,9 +1972,17 @@ node's intake closes, a delivery that finds its owner gone, or already waits bec
 its rows at once, as work that reaches a peer after that peer saved is negatively acknowledged; see
 [Saving What The Node Holds](shutdown.md#saving-what-the-node-holds). A delivery that
 may have reached the former owner uses the same cancellation operation, asked again until the
-former owner answers, membership removes it, or the delivery's admission bound passes. The forced
-change follows membership's verdict on that owner, so the delivery need not wait for the fenced
-former owner to resume. An admitted result keeps the receiver's record-ACK
+former owner answers or membership removes it. Its admission bound does not end the asking, because
+whether a live receiver admitted the rows decides whether anything is lost. The forced change
+follows the cluster's loss verdict on that owner, which membership need not share: while the packets
+this node sends the former owner are lost and every other link works, gossip still lists the owner
+live, and no answer comes. The installer therefore withdraws the route of each unit whose owner it
+moves before it retires that route, and a delivery whose route was withdrawn also ends, as
+indeterminate, once this node's own health probes of the former owner's run fail, the evidence
+placement acts on for a run recorded lost. It gives its channel position and dispatch permits back,
+so the installer never waits for an owner the cluster replaced and this node cannot reach, and its
+cancellation guard goes on cancelling it on the former owner in the background. A former owner this
+node still reaches answers as before. An admitted result keeps the receiver's record-ACK
 obligation; an unconfirmed or cancelled delivery fails its held record ACKs for ingestor retry, with
 possible replay duplicates. No transport message or automatic replay contract changes. The installer
 publishes successor routes only after completing the local swap, so another dispatch cannot open a
@@ -3249,7 +3261,18 @@ The leader judges when a probe result or a committed placement input changes, at
 transition, and when Raft reports new leadership or membership. It proposes each change under
 the tenure that judged it. A new leader judges after it has [caught
 up](./consensus-storage-and-replication.md#a-leaders-catch-up) with what its predecessors committed,
-so the recorded runs and the verdicts it judges by are the cluster's. The verdict records the run,
+so the recorded runs and the verdicts it judges by are the cluster's.
+
+Consensus can refuse a proposal for a cause that refuses every proposal alike: the leader could not
+confirm its lease, or its retained log has no room. The leader then proposes nothing more until
+consensus reports the progress that can clear that cause, a majority acknowledging it again or a
+purge that makes room, or until leadership or membership changes. A probe result, a placement input
+or a silence transition that arrives meanwhile changes only what it would propose, so it wakes
+nothing, and the next judgement reads the probes and the committed state as they stand by then. A
+leader cut off from the majority therefore proposes a verdict once and logs its refusal once,
+however many rounds its probes run, and records the verdict as soon as a majority confirms its lease
+again. Any other refusal clears with what the leader already waits on: a new term or membership, or
+another run's committed record. The verdict records the run,
 the leader's clock when it recorded it and the leader's term. It is refused once another leader
 leads, when the node is no member, or when its committed record names another run. The first verdict
 about a run stands until it ends: the leader withdraws it when the run answers again, and a newer run
