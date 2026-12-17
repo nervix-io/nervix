@@ -424,17 +424,32 @@ async fn when_web_console_loses_its_restore_connection(world: &mut ScenarioWorld
     lose_connection(world, "restore", CONSOLE_RESTORE_PATH).await;
 }
 
+/// How long the page may take to open the connection a step makes it lose.
+const HELD_CONNECTION_WAIT: Duration = Duration::from_secs(10);
+
 /// Closes the newest `purpose` connection the page holds at `path`, as a connection lost under the
-/// console closes.
+/// console closes. The action that makes the console open it may have just ended, so the step waits
+/// for the page to hold one.
 async fn lose_connection(world: &ScenarioWorld, purpose: &str, path: &str) {
     let page = browser_page(world);
-    let lost = page
-        .evaluate::<&str, bool>(LOSE_CONNECTION, Some(&path))
-        .await
-        .assured("every console page starts with the connection recorder");
-    if !lost {
-        let record = read_record(page).await;
-        panic!("the web console held no {purpose} connection to lose; its connections:{record}");
+    let deadline = Instant::now() + HELD_CONNECTION_WAIT;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let lost = page
+            .evaluate::<&str, bool>(LOSE_CONNECTION, Some(&path))
+            .await
+            .assured("every console page starts with the connection recorder");
+        if lost {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let record = read_record(page).await;
+            panic!(
+                "the web console held no {purpose} connection to lose within \
+                 {HELD_CONNECTION_WAIT:?}; its connections:{record}"
+            );
+        }
+        sleep(Duration::from_millis(20)).await;
     }
 }
 

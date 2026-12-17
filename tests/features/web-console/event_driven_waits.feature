@@ -87,25 +87,26 @@ Feature: The web console continues when the event it waits for happens
     Then within "20s" 1 upload answer without a leader reached the web console
     When selector ".resource-dialog .dialog-close" is clicked
     Then selector ".resource-dialog" does not exist
-    When consensus connectivity for node "{{old_leader}}" is blocked
-    Then node "{{peer}}" eventually reports a leader other than "{{old_leader}}"
-    When selector ".nav-item.resources:has-text('waiting_bundle')" is clicked
-    And selector ".resource-dialog .file-upload-input" uploads resource directory "kept_upload"
-    And selector ".prompt-row input" is filled with "CREATE DOMAIN created_after_election;"
-    And selector ".prompt-row input" is pressed with "Enter"
-    And selector ".backup-menu-button" is clicked by script
-    And selector ".backup-tab[data-tab='restore']" is clicked by script
+    When selector ".backup-menu-button" is clicked
+    And selector ".backup-tab[data-tab='restore']" is clicked
     And selector ".restore-file" is given backup archive "waiting.nvxb"
     And selector ".restore-domain" is filled with "{{domain}}"
     And selector ".restore-target" is filled with "{{domain}}_copy"
-    And selector ".restore-dry-run" is clicked by script
-    Then selector ".restore-progress-text" reports backup archive "waiting.nvxb" sent in full
-    When the web console loses its restore connection
+    And selector ".restore-dry-run" is clicked
+    Then selector ".restore-status" contains "dry run planned"
+    When consensus connectivity for node "{{old_leader}}" is blocked
+    Then node "{{peer}}" eventually reports a leader other than "{{old_leader}}"
+    When selector ".restore-submit" is clicked
+    And the web console loses its restore connection
+    And selector ".nav-item.resources:has-text('waiting_bundle')" is clicked by script
+    And selector ".resource-dialog .file-upload-input" uploads resource directory "kept_upload"
+    And selector ".prompt-row input" is filled with "CREATE DOMAIN created_after_election;"
+    And selector ".prompt-row input" is pressed with "Enter"
     And consensus connectivity for node "{{old_leader}}" is restored
     And the current time is saved as timestamp placeholder "leadership learned"
     Then within "20s" of timestamp placeholder "leadership learned" selector ".terminal" contains "created domain 'created_after_election'"
     And within "20s" of timestamp placeholder "leadership learned" selector ".resource-upload-status" contains "uploaded resource version 1"
-    And within "20s" of timestamp placeholder "leadership learned" selector ".restore-status" contains "dry run planned"
+    And within "20s" of timestamp placeholder "leadership learned" selector ".restore-status" contains "restored"
     And selector ".resource-version-row[data-version='1'] .resource-file-list" contains "kept.txt"
     And selector ".resource-version-row[data-version='2']" does not exist
 
