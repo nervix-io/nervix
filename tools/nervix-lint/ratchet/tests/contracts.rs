@@ -147,6 +147,7 @@ fn branch_inversions_point_to_each_resolved_collection_declaration() {
             "BranchDirectory",
             "Lookup<BranchIncarnation, u32>",
             "Lookup<Option<BranchKeyWrapper>, u32>",
+            "Lookup<u32, NodePart>",
             "Vec<(BranchTask, PayloadRow)>",
             "Vec<(BranchTask, StoredPayload)>",
             "Vec<BranchTask>",

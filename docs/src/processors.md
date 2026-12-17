@@ -113,7 +113,10 @@ owned unit per partition. A branch key selects the same partition index througho
 Each unit has its own supervisor, branch handles, collection and output buffers, retained state,
 and state replicas. The scheduled parametrizer partition owns the branch registry and makes the
 TTL and `MAX BRANCHES` decisions for its partition. A processor follows its published table and
-removes its local branch part when that owner removes or replaces the branch. Each partition's
+creates its local branch part as soon as that owner creates the branch, before any row of the branch
+arrives, and removes it when that owner removes or replaces the branch. A processor that a branch's
+rows never reach, because an earlier filter drops them, still lists that branch, empty, in its
+`STATE` and its `DESCRIBE` counts. Each partition's
 share of `MAX BRANCHES` bounds its live branches, and the shares add up to the parametrizer's total
 (see [The Branch Maximum](relay.md#the-branch-maximum)).
 

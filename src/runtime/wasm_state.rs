@@ -34,6 +34,7 @@ use super::{
     PersistedRuntimeStateEntry, RuntimeStatePlacement, SharedStateAssignment,
     branch_checkpoint_catalog::{BranchCheckpointCatalog, CatalogRegistration},
     lsm_sequence::LsmSequence,
+    wasm_guest_state_reset::OutstandingWasmRequest,
 };
 
 /// One branch's guest-state checkpoints.
@@ -46,6 +47,10 @@ use super::{
 pub(super) struct ReplicatedWasmProcessorState {
     pub(super) placement: RuntimeStatePlacement,
     pub(super) assignment: SharedStateAssignment,
+    /// Whether this branch's request for a new guest-state lifetime still waits to be taken.
+    pub(super) guest_reset: OutstandingWasmRequest,
+    /// Whether the refusal of this branch's saved state was raised and not answered yet.
+    pub(super) recovery: OutstandingWasmRequest,
     /// The last checkpoint that reached its boundary. Replaced as one pointer, so nothing that
     /// reads it waits for the branch task or makes it copy the guest buffer.
     committed: ArcSwap<WasmGuestState>,
@@ -303,6 +308,8 @@ impl ReplicatedWasmProcessorState {
             assignment,
             current_lsm: LsmSequence::restored(committed.revision),
             published: ArcSwap::from(committed.clone()),
+            guest_reset: OutstandingWasmRequest::default(),
+            recovery: OutstandingWasmRequest::default(),
             committed: ArcSwap::from(committed),
             latest: ArcSwapOption::empty(),
             replication: CheckpointReplication::new(),

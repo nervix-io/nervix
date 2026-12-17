@@ -374,7 +374,7 @@ pub(in crate::runtime) struct GeneratorBranchTaskState {
 
 impl GeneratorBranchTaskState {
     /// An empty part with one buffer for each of the generator's `routes`.
-    fn new(routes: usize) -> Self {
+    pub(in crate::runtime) fn new(routes: usize) -> Self {
         Self {
             routes: (0..routes)
                 .map(|_| GeneratorRouteBranchTaskState::default())

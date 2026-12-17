@@ -313,6 +313,13 @@ impl BranchTableView {
         self
     }
 
+    /// This view without `key`, for a follower that visits the key again in its next pass.
+    pub(super) fn without(&self, key: &BranchKey) -> Self {
+        let mut next = self.clone();
+        next.branches.remove(&ViewKey(key.clone()));
+        next
+    }
+
     /// This view without `key`'s entry once the owner removed it and its last part left.
     fn without_released(&self, key: &BranchKey) -> Option<Self> {
         let key = ViewKey(key.clone());
@@ -1031,6 +1038,41 @@ impl ParametrizerPartitionService {
         self.view
             .rcu(|current| StdArc::new(view.clone().adopting_parts(current)));
         self.changed.send_replace(self.view.load().version);
+    }
+
+    /// The container of `key`'s branch in the lifetime `incarnation`. One the view does not name
+    /// joins it without a decision: a unit restores or claims a lifetime before the owner's table
+    /// reaches this node, or keeps one whose key moved to another partition.
+    pub(super) fn hold(&self, key: &BranchKey, incarnation: u64) -> BranchParts {
+        let view_key = ViewKey(key.clone());
+        let held = blocking::Mutex::new(None);
+        self.view.rcu(|current| {
+            let existing = current.branches.get(&view_key);
+            if let Some(parts) = existing.and_then(|entry| entry.parts.lifetime(incarnation)) {
+                *held.lock() = Some(parts);
+                return current.clone();
+            }
+            // The owner's decision about another lifetime of the key stands: the held one is behind
+            // it, where its unit finds it to stop it.
+            if let Some(entry) = existing.filter(|entry| entry.decision.is_some()) {
+                *held.lock() = Some(entry.parts.link_earlier(incarnation));
+                return current.clone();
+            }
+            let earlier = existing.map(|entry| &entry.parts);
+            let parts = BranchParts::new(incarnation, earlier);
+            *held.lock() = Some(parts.clone());
+            let mut next = BranchTableView::clone(current);
+            next.branches.insert(
+                view_key.clone(),
+                BranchViewEntry {
+                    decision: None,
+                    parts,
+                },
+            );
+            StdArc::new(next)
+        });
+        held.into_inner()
+            .assured("every attempt of the update above records the container it publishes")
     }
 
     /// Let `key`'s entry leave this node's view once the owner removed it and its last part has

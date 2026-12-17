@@ -78,6 +78,35 @@ impl FollowedPartition {
         Some(followed.service.view.load_full())
     }
 
+    /// The partition's current view on this node, without counting its revision as seen: a read
+    /// between two passes must not swallow the change the next pass follows.
+    pub(in crate::runtime) fn current(&self) -> Option<StdArc<BranchTableView>> {
+        Some(self.service()?.view.load_full())
+    }
+
+    /// The service this unit reads now: the followed one, or its successor once it was replaced.
+    fn service(&self) -> Option<Arc<ParametrizerPartitionService>> {
+        let followed = self.followed.as_ref().map(|followed| &followed.service);
+        if let Some(service) = followed
+            && !service.is_superseded()
+        {
+            return Some(service.clone());
+        }
+        self.runtime
+            .installed_branch_partition(&self.domain, &self.parametrizer, self.unit)
+            .or_else(|| followed.cloned())
+    }
+
+    /// The container of `key`'s branch in the lifetime `incarnation`. A lifetime the view does not
+    /// name enters it without a decision, since only the owner decides that a branch exists.
+    pub(in crate::runtime) fn hold(
+        &self,
+        key: &BranchKey,
+        incarnation: u64,
+    ) -> Option<BranchParts> {
+        Some(self.service()?.hold(key, incarnation))
+    }
+
     /// Wait until the followed view changed, or its service was replaced, since [`Self::view`]
     /// last read it.
     pub(in crate::runtime) async fn changed(&mut self) {
@@ -93,8 +122,8 @@ impl FollowedPartition {
 
     /// Let a removed branch's entry leave the view once its last part left.
     pub(in crate::runtime) fn release_removed(&self, key: &BranchKey) {
-        if let Some(followed) = &self.followed {
-            followed.service.release_removed(key);
+        if let Some(service) = self.service() {
+            service.release_removed(key);
         }
     }
 }

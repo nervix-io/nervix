@@ -12,6 +12,35 @@ no decision of the parametrizer partition, and a branch's removal never discards
 The registry compares the destination parametrizer with every input relay's parametrizer. The
 scheduler can place the units that serve a partition on different cluster nodes.
 
+## Where a branch's parts live
+
+Every cluster node keeps one view of each partition's branch table. Each entry of the view holds
+the owner's decision about one branch and the parts this node runs for it: one part for each
+processor and generator of the branch that runs here, found by its graph node. A processor or
+generator unit keeps no list of branches. It finds a branch's part through the view, and an
+unparametrized node has one part that belongs to no branch.
+
+- **A branch is created whole.** As soon as the partition's decision reaches a node, every unit
+  that serves the partition there gets its part, empty, whether or not the branch's rows ever reach
+  that unit. A batch that arrives before the part was built builds it, so input never waits for the
+  decision to be followed. While the partition count changes, a key whose state may still be in
+  another unit gets its part with that state, when its first batch claims it.
+- **A new lifetime has its own parts.** When a key returns after its branch was removed, the new
+  lifetime gets a new entry, linked to the earlier one until each unit has ended the part it still
+  held there.
+- **A removed branch's entry stays until its last part has ended.** It no longer counts as a branch:
+  inspection, limits and page reads list only the branches the owner holds.
+- **A unit can hold a part the owner has not named.** A unit that restores its state before the
+  owner's table arrives, or that keeps a key which moved to another partition until its claimant
+  takes it, holds the part in an entry without a decision. Such an entry never creates a branch.
+- **Parts survive a new table.** A complete table from the owner, a promoted owner and a new
+  partition epoch each replace the decisions and keep the parts of every lifetime they still name.
+- **A unit's parts end with its task**, however the task ends, so no branch keeps a part that
+  nothing runs.
+
+Each part is changed only by the unit of its graph node. One short lock per branch orders those
+units' accesses and is never held across a wait.
+
 The
 [repository rule](https://github.com/nervix-io/nervix/blob/main/AGENTS.md#a-branch-owns-its-runtime)
 defines the ownership and partition contracts.

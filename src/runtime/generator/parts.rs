@@ -212,9 +212,19 @@ impl GeneratorParts {
             match view.entry(&key) {
                 Some(entry) if entry.draining => None,
                 Some(_) => view.parts(&key),
-                None => view.parts(&key).filter(|_| {
-                    held_by_another_partition(&self.runtime, &self.domain, parametrizer, &key)
-                }),
+                // The branch moved to another partition before its materialized row did. This unit
+                // keeps generating from the row it still reads, also when it has just started and
+                // holds nothing of the branch yet.
+                None => match self.runtime.entrypoint_branch_incarnation(
+                    &self.domain,
+                    parametrizer,
+                    &key,
+                ) {
+                    Ok(Some(incarnation)) => partition.hold(&key, incarnation),
+                    Ok(None) => None,
+                    // A table this node cannot read never ends what the unit holds.
+                    Err(_) => view.parts(&key),
+                },
             }
         };
         if let Some(parts) = current() {
@@ -317,3 +327,7 @@ fn end_earlier_parts(node: &NodeRef, parts: &BranchParts) {
     }
     parts.unlink_empty_earlier();
 }
+
+#[cfg(test)]
+#[path = "parts_tests.rs"]
+mod tests;

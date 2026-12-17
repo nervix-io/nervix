@@ -19,7 +19,7 @@ use nervix_primitives::{
 use super::*;
 use crate::{
     runtime::{
-        processor_branch_task::{ProcessorNodeChannels, run_processor_node_runtime},
+        processor_branch_task::{ProcessorNodeChannels, ProcessorUnitStart, run_processor_unit},
         processor_partition_moves::{
             ClaimProgress, ClaimedKey, ProcessorPartitionMoves, ReleasedProcessorBranch,
         },
@@ -388,18 +388,6 @@ impl OpenWindowFixture {
         )
     }
 
-    /// Start the processor's task over `input` on `runtime`, scanning its branches for expiry
-    /// every `interval`.
-    fn start_scanning_every(
-        &self,
-        runtime: &Runtime,
-        domain: &DomainName,
-        input: &RelayBroadcast<RelayRecordBatch>,
-        interval: Duration,
-    ) -> RunningProcessor {
-        self.spawn(runtime, domain, input, Vec::new(), false, interval)
-    }
-
     /// Start the processor's task over `input` on `runtime` as a unit in its template's partition
     /// transition, whose claim tasks report through the task's own commands.
     fn start_in_transition(
@@ -435,9 +423,15 @@ impl OpenWindowFixture {
         } else {
             None
         };
-        let task = nervix_primitives::task::spawn(run_processor_node_runtime(
+        // The fixture feeds keyed batches straight to a unit whose template names no
+        // parametrizer, so its parts follow a partition of this test node instead.
+        let parts = ProcessorParts::over_test_partition(runtime, domain, &self.template.owner);
+        let task = nervix_primitives::task::spawn(run_processor_unit(
             ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
-            self.template.clone(),
+            ProcessorUnitStart {
+                template: self.template.clone(),
+                parts,
+            },
             vec![(
                 self.input_relay.clone(),
                 RelayRuntimeFanIn::new(input.new_receiver()),
@@ -612,7 +606,7 @@ async fn attempt_once(
     restore: &mut PendingProcessorBranchRestore,
     context: &ProcessorRuntimeContext,
     template: &BranchTemplate,
-    instances: &mut ProcessorBranches,
+    instances: &mut ProcessorParts,
     last_persisted_lru_lsm: &mut u64,
 ) -> error_stack::Result<(), ProcessorBranchTaskError> {
     let mut attempt = restore.begin(context, template);
@@ -985,8 +979,8 @@ async fn a_resumed_branch_is_installed_only_while_its_released_slot_holds_its_li
     let released_at = Timestamp::from_unix_nanos(1_000);
 
     for forgotten_while_building in [false, true] {
-        let mut instances = ProcessorBranches::new();
-        instances.insert_restored(
+        let mut instances = ProcessorParts::over_test_partition(&runtime, &domain, &template.owner);
+        instances.restored(
             beta.clone(),
             released_at,
             4,
@@ -1752,7 +1746,8 @@ async fn handed_over_branches_resume_only_under_the_lifecycle_they_belong_to() {
     let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
     let alpha = string_branch_key("tenant", "alpha");
     let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
-    let mut instances = ProcessorBranches::new();
+    let mut instances =
+        ProcessorParts::over_test_partition(&runtime, &domain, &fixture.template.owner);
     let mut last_persisted_lru_lsm = 0;
     let handoff = || ProcessorBranchHandoff {
         key: alpha.clone(),
@@ -1827,7 +1822,7 @@ async fn handed_over_branches_resume_only_under_the_lifecycle_they_belong_to() {
     );
     assert_eq!(kept[0].incarnation, 6);
     assert!(
-        instances.states().is_empty() && instances.version() == 0 && last_persisted_lru_lsm == 0,
+        instances.slots().is_empty() && instances.version() == 0 && last_persisted_lru_lsm == 0,
         "a failed attempt installs nothing"
     );
 }
@@ -1842,7 +1837,8 @@ async fn a_lifecycle_that_names_no_branch_restores_at_once_and_installs_nothing(
     let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
     fixture.store_checkpoints(&runtime, &domain, 4, &[]).await;
     let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
-    let mut instances = ProcessorBranches::new();
+    let mut instances =
+        ProcessorParts::over_test_partition(&runtime, &domain, &fixture.template.owner);
     let mut last_persisted_lru_lsm = 0;
     let mut restore = PendingProcessorBranchRestore::new(
         Vec::new(),
@@ -1866,7 +1862,7 @@ async fn a_lifecycle_that_names_no_branch_restores_at_once_and_installs_nothing(
         )
         .expect("a lifecycle that names no branch restores");
 
-    assert!(instances.states().is_empty(), "no branch is installed");
+    assert!(instances.slots().is_empty(), "no branch is installed");
     assert_eq!(instances.version(), 4);
     assert_eq!(
         last_persisted_lru_lsm, 4,

@@ -2,10 +2,9 @@
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Tests of the unit's supervisor loop with a checkpoint, a claimant's release, an
-//!   eviction to the branch limit or an expiry held by a branch whose batch waits for a place on a
-//!   full data class, and with a WASM reset's preparation held for longer than the unit's
-//!   lifecycle snapshot interval.
+//! - **Owns.** Tests of the unit's supervisor loop with a checkpoint or a claimant's release held
+//!   by a branch whose batch waits for a place on a full data class, and with a WASM reset's
+//!   preparation held for longer than the unit's lifecycle snapshot interval.
 //! - **Depends on.** The window fixture of the processor restore tests, the production supervisor
 //!   loop, the runtime's executor fixtures and the reset preparation's scenario barrier.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -14,8 +13,6 @@
     nervix_lint,
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
-
-use std::num::NonZeroUsize;
 
 use nervix_interconnect::{PartitionClaimOutcome, PartitionClaimStep};
 use nervix_models::StateInspectionBranchSelection as Selection;
@@ -261,117 +258,6 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
         vec![beta.clone()],
         "a released key is read where it is claimed, not here"
     );
-    processor.stop().await;
-}
-
-/// A unit over its branch limit evicts its least recently active branch, whose batch waits for a
-/// held data-path permit. The eviction waits for that branch while the unit keeps
-/// answering reads, which no longer name it, and the branch leaves once it has stopped.
-#[nervix_primitives::test]
-async fn an_eviction_waiting_for_its_busy_branch_leaves_its_unit_answering_reads() {
-    let mut fixture = OpenWindowFixture::offloaded();
-    fixture.template.branch_max_branches = NonZeroUsize::new(1);
-    let directory = tempfile::tempdir().expect("the state directory opens");
-    let executor = single_worker_executor();
-    let (runtime, domain) = fixture.runtime(executor.clone(), &directory);
-    let alpha = string_branch_key("tenant", "alpha");
-    let beta = string_branch_key("tenant", "beta");
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
-    let processor = fixture.start(&runtime, &domain, &input, Vec::new());
-    processor.restored_lifecycle().await;
-    begin_branch(
-        &fixture,
-        &processor,
-        &input,
-        &alpha,
-        std::slice::from_ref(&alpha),
-    )
-    .await;
-
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
-    input
-        .broadcast(fixture.input_batch(&alpha, 20, AckSet::empty()))
-        .await
-        .expect("the input queues");
-    until_a_batch_waits_for_the_data_class(&executor).await;
-    // Beta's first batch takes the unit over its limit of one branch, so the unit evicts alpha,
-    // which cannot stop while its batch waits.
-    input
-        .broadcast(fixture.input_batch(&beta, 30, AckSet::empty()))
-        .await
-        .expect("the input queues");
-    until_inspected(&processor, std::slice::from_ref(&beta)).await;
-    assert!(
-        executor.snapshot().data_path.waiting >= 1,
-        "alpha's batch still waits for the data class while its unit answers"
-    );
-
-    filled.release().await;
-    timeout(WAIT, async {
-        loop {
-            let lifecycle = processor
-                .checkpoint()
-                .await
-                .expect("the processor checkpoints its branches");
-            let keys: Vec<Option<BranchKey>> = branch_lifetimes(&lifecycle)
-                .into_iter()
-                .map(|(key, _)| key)
-                .collect();
-            if keys == vec![beta.clone()] {
-                return;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the evicted branch leaves the unit's lifecycle once it has stopped");
-    processor.stop().await;
-}
-
-/// An expiry scan finds a branch idle whose batch waits for a held data-path permit. The
-/// expiry waits for that branch while the unit keeps answering reads, which no longer name it,
-/// and the branch leaves once it has stopped.
-#[nervix_primitives::test]
-async fn an_expiry_waiting_for_its_busy_branch_leaves_its_unit_answering_reads() {
-    let mut fixture = OpenWindowFixture::offloaded();
-    fixture.template.branch_ttl = Some(Duration::from_millis(1));
-    let directory = tempfile::tempdir().expect("the state directory opens");
-    let executor = single_worker_executor();
-    let (runtime, domain) = fixture.runtime(executor.clone(), &directory);
-    let alpha = string_branch_key("tenant", "alpha");
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
-    let processor =
-        fixture.start_scanning_every(&runtime, &domain, &input, Duration::from_millis(50));
-    processor.restored_lifecycle().await;
-    // Alpha begins with a batch that waits for the full data class, and the next scan finds it
-    // idle past its lifetime of a millisecond.
-    input
-        .broadcast(fixture.input_batch(&alpha, 20, AckSet::empty()))
-        .await
-        .expect("the input queues");
-    until_a_batch_waits_for_the_data_class(&executor).await;
-    until_inspected(&processor, &[]).await;
-    assert!(
-        executor.snapshot().data_path.waiting >= 1,
-        "alpha's batch still waits for the data class while its unit answers"
-    );
-
-    filled.release().await;
-    timeout(WAIT, async {
-        loop {
-            let lifecycle = processor
-                .checkpoint()
-                .await
-                .expect("the processor checkpoints its branches");
-            if branch_lifetimes(&lifecycle).is_empty() {
-                return;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the expired branch leaves the unit's lifecycle once it has stopped");
     processor.stop().await;
 }
 

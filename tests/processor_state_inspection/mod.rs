@@ -351,6 +351,79 @@ async fn holds(
     }
 }
 
+/// Reads `statement` until its page counts `rows` and `branches`, which parts created beside the data
+/// flow reach at different moments, and records the page that does.
+async fn await_counts(
+    world: &mut ScenarioWorld,
+    duration: &str,
+    client: &str,
+    statement: String,
+    (rows, branches): (u64, u64),
+) {
+    let duration = parse_duration_text(duration).assured("the scenario names a valid bound");
+    let deadline = Instant::now() + duration;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let outcome = execute(world, client, statement.clone()).await;
+        let counts = match outcome.state.as_deref().map(|state| &state.result) {
+            Some(StateInspectionResult::Page(page)) => {
+                Some((page.counts.rows, page.counts.branches))
+            }
+            _ => None,
+        };
+        if counts == Some((rows, branches)) {
+            record(world, outcome);
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{statement} never counted {rows} rows in {branches} branches within the bound; last \
+             counts {counts:?}: {}",
+            outcome.message
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[then(
+    expr = "within {string} client {string} sees {word} {string} hold {int} rows in {int} branches"
+)]
+async fn holds_in_branches(
+    world: &mut ScenarioWorld,
+    duration: String,
+    client: String,
+    kind: String,
+    name: String,
+    rows: u64,
+    branches: u64,
+) {
+    let name = expand_placeholders(world, &name);
+    let statement = format!("SHOW {} {name} STATE FORMAT JSON;", statement_kind(&kind));
+    await_counts(world, &duration, &client, statement, (rows, branches)).await;
+}
+
+#[then(
+    expr = "within {string} client {string} sees {word} {string} for branch key {string} hold \
+            {int} rows in {int} branches"
+)]
+async fn branch_holds(
+    world: &mut ScenarioWorld,
+    duration: String,
+    client: String,
+    kind: String,
+    name: String,
+    key: String,
+    rows: u64,
+    branches: u64,
+) {
+    let name = expand_placeholders(world, &name);
+    let statement = format!(
+        "SHOW {} {name} STATE FOR BRANCH KEY {key} FORMAT JSON;",
+        statement_kind(&kind)
+    );
+    await_counts(world, &duration, &client, statement, (rows, branches)).await;
+}
+
 #[then(expr = "the last processor state counts {int} rows in {int} branches")]
 fn counts(world: &mut ScenarioWorld, rows: u64, branches: u64) {
     let state = last_state(world);

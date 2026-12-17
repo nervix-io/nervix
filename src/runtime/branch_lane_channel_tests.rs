@@ -3,8 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Focused tests for the relay channels a processor or entrypoint branch lane retires
-//!   when its branch expires or is evicted, and the channels it leaves to their owners.
-//! - **Depends on.** The production branch expiry and eviction paths and the runtime's test
+//!   when its branch is removed, expires or is evicted, and the channels it leaves to their owners.
+//! - **Depends on.** The production branch removal, expiry and eviction paths and the runtime's test
 //!   fixtures.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
 
@@ -22,9 +22,7 @@ use nonzero_ext::nonzero;
 use super::*;
 use crate::runtime::{
     branch_runtime::{evict_branches_to_capacity, expire_branches},
-    processor_unit_steps::{
-        StepDone, UnitSteps, begin_eviction, begin_expiry, finish_branch_stops,
-    },
+    processor_unit_steps::{StepDone, UnitSteps, begin_owner_removals, finish_branch_stops},
 };
 
 /// The time a branch's last input was accepted at.
@@ -128,16 +126,16 @@ impl BranchKeyIngressSlots {
     }
 }
 
-/// Runs a processor unit's expiry or eviction step to its end and applies what it stopped, as the
+/// Runs a processor unit's removal step to its end and applies what it stopped, as the
 /// unit's supervisor does.
 async fn finish_branch_step(
     context: &ProcessorRuntimeContext,
     template: &Arc<BranchTemplate>,
-    instances: &mut ProcessorBranches,
+    instances: &mut ProcessorParts,
     steps: &mut UnitSteps,
 ) {
     let Some(StepDone::Stopped(stopped)) = steps.next_done().await else {
-        panic!("an expiry or an eviction reports the branches it stopped");
+        panic!("a removal reports the branches it stopped");
     };
     finish_branch_stops(context, template, instances, stopped);
 }
@@ -160,52 +158,22 @@ fn processor_branch_task(instance: BranchLaneRuntime) -> ProcessorBranchTask {
 }
 
 #[nervix_primitives::test]
-async fn an_expiring_processor_branch_ends_only_the_channels_it_publishes_through() {
+async fn a_removed_processor_branch_ends_only_the_channels_it_publishes_through() {
     let lane = LaneRelays::new();
-    let key = string_branch_key("tenant", "acme");
-    let branch = lane.entrypoint_branch(&key).await;
-    let slots = lane.ingress_slots(&key, &branch).await;
-    let mut instances = ProcessorBranches::new();
-    instances.insert_restored(
-        key.clone(),
-        last_input(),
-        1,
-        ProcessorBranchSlot::Live(processor_branch_task(branch)),
-    );
-
-    let context = ProcessorRuntimeContext::new(lane.runtime.clone(), lane.domain.clone());
-    let template = Arc::new(lane.template.clone());
-    let mut steps = UnitSteps::new();
-    begin_expiry(
-        &context,
-        &template,
-        long_after_last_input(),
-        Duration::from_secs(1),
-        &mut instances,
-        &mut steps,
-    );
-    finish_branch_step(&context, &template, &mut instances, &mut steps).await;
-
-    assert!(!instances.contains_key(&key), "the idle branch expires");
-    slots.assert_only_the_published_channel_ended();
-}
-
-#[nervix_primitives::test]
-async fn an_evicted_processor_branch_ends_only_the_channels_it_publishes_through() {
-    let lane = LaneRelays::new();
-    let evicted = string_branch_key("tenant", "acme");
+    let removed = string_branch_key("tenant", "acme");
     let retained = string_branch_key("tenant", "globex");
-    let evicted_branch = lane.entrypoint_branch(&evicted).await;
+    let removed_branch = lane.entrypoint_branch(&removed).await;
     let retained_branch = lane.entrypoint_branch(&retained).await;
-    let slots = lane.ingress_slots(&evicted, &evicted_branch).await;
-    let mut instances = ProcessorBranches::new();
-    instances.insert_restored(
-        evicted.clone(),
+    let slots = lane.ingress_slots(&removed, &removed_branch).await;
+    let mut instances =
+        ProcessorParts::over_test_partition(&lane.runtime, &lane.domain, &lane.template.owner);
+    instances.restored(
+        removed.clone(),
         last_input(),
         1,
-        ProcessorBranchSlot::Live(processor_branch_task(evicted_branch)),
+        ProcessorBranchSlot::Live(processor_branch_task(removed_branch)),
     );
-    instances.insert_restored(
+    instances.restored(
         retained.clone(),
         long_after_last_input(),
         2,
@@ -215,23 +183,23 @@ async fn an_evicted_processor_branch_ends_only_the_channels_it_publishes_through
     let context = ProcessorRuntimeContext::new(lane.runtime.clone(), lane.domain.clone());
     let template = Arc::new(lane.template.clone());
     let mut steps = UnitSteps::new();
-    assert!(
-        begin_eviction(
-            &context,
-            &template,
-            nonzero!(1usize),
-            &mut instances,
-            &mut steps
-        ),
-        "a unit over its branch limit starts an eviction"
+    begin_owner_removals(
+        &context,
+        &template,
+        [removed.clone()],
+        &mut instances,
+        &mut steps,
     );
     finish_branch_step(&context, &template, &mut instances, &mut steps).await;
 
     assert!(
-        !instances.contains_key(&evicted),
-        "the older branch is evicted"
+        !instances.contains_key(&removed),
+        "the branch the partition removed leaves"
     );
-    assert!(instances.contains_key(&retained), "the newer branch stays");
+    assert!(
+        instances.contains_key(&retained),
+        "the branch the partition kept stays"
+    );
     slots.assert_only_the_published_channel_ended();
 }
 
@@ -343,7 +311,8 @@ async fn an_evicted_entrypoint_branch_ends_only_the_channels_it_publishes_throug
 }
 
 /// One fresh diagnostic process installs its detector before any tracked lock exists, then ends
-/// processor and entrypoint branches through their expiry and eviction paths, which stop each
+/// processor branches through their removal and entrypoint branches through expiry and eviction,
+/// which stop each
 /// processor branch task under its tracked task guard.
 #[cfg(feature = "deloxide")]
 #[test]
@@ -354,8 +323,7 @@ fn deloxide_branch_lane_channel_retirement() {
         .map(nervix_deadlock::EvidenceDirectory::new);
     nervix_deadlock::DiagnosticRun::start(directory)
         .assured("the branch lane diagnostic process starts its detector once");
-    an_expiring_processor_branch_ends_only_the_channels_it_publishes_through();
-    an_evicted_processor_branch_ends_only_the_channels_it_publishes_through();
+    a_removed_processor_branch_ends_only_the_channels_it_publishes_through();
     an_expiring_entrypoint_branch_ends_only_the_channels_it_publishes_through();
     an_expiring_entrypoint_preserves_a_second_producers_relay_channel();
     an_evicted_entrypoint_branch_ends_only_the_channels_it_publishes_through();

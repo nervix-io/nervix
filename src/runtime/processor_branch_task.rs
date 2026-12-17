@@ -32,12 +32,12 @@ use super::{
     processor_branch_events::{BranchCommands, beside_commands},
     processor_partition_moves::{
         ClaimProgress, ClaimProgressOutcome, HolderKeyRequest, HolderStepStart,
-        ProcessorBranchSlot, ProcessorBranches, ProcessorPartitionMoves, begin_holder_step,
-        finish_forget, finish_release,
+        ProcessorBranchSlot, ProcessorPartitionMoves, begin_holder_step, finish_forget,
+        finish_release,
     },
     processor_unit_steps::{
-        StepDone, UnitSteps, begin_eviction, begin_expiry, begin_owner_removals,
-        finish_branch_stops, finish_checkpoint, over_branch_limit, start_checkpoint,
+        StepDone, StepReach, UnitSteps, begin_owner_removals, finish_branch_stops,
+        finish_checkpoint, start_checkpoint,
     },
     processor_wasm_state_reset::{
         AfterPreparation, CommitStart, PreparationAsked, ProcessorWasmStateResetContext,
@@ -377,7 +377,7 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
 }
 
 mod node_runtime;
-pub(super) use node_runtime::run_processor_node_runtime;
+pub(super) use node_runtime::{ProcessorUnitStart, run_processor_node_runtime, run_processor_unit};
 
 /// An event the unit took that waits for what came before it.
 enum WaitingEvent {
@@ -432,18 +432,6 @@ enum UnitEvent {
     Progressed,
     /// The parametrizer partition published a new branch lifetime table.
     BranchTable,
-}
-
-async fn until_branch_table_change(receiver: &mut Option<watch::Receiver<u64>>) {
-    match receiver {
-        Some(receiver) => {
-            if receiver.changed().await.is_err() {
-                // A replaced schedule also replaces this view; the unit's stop owns teardown.
-                std::future::pending::<()>().await;
-            }
-        }
-        None => std::future::pending::<()>().await,
-    }
 }
 
 /// How a processor unit ends once no step runs and no event waits.
@@ -538,26 +526,21 @@ type NewBranchBuild = error_stack::Result<PreparedProcessorBranch, ProcessorBran
 /// Returns the batch when a step of the unit is changing its branch, so that it waits for the step.
 pub(super) async fn dispatch_processor_node_input(
     context: ProcessorNodeDispatchContext<'_>,
-    instances: &mut ProcessorBranches,
+    parts: &mut ProcessorParts,
     relay: RelayName,
     batch: RelayRecordBatch,
     dequeued_work: NodeQuiesceWorkGuard,
 ) -> Option<ProcessorBranchInput> {
-    let dispatched = dispatch_processor_node_input_beside_builds(
-        &context,
-        instances,
-        relay,
-        batch,
-        dequeued_work,
-    )
-    .await;
+    let dispatched =
+        dispatch_processor_node_input_beside_builds(&context, parts, relay, batch, dequeued_work)
+            .await;
     match dispatched {
         DispatchedInput::Done => None,
         DispatchedInput::Building(pending) => {
             nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "a key's first batch waits for the build of its branch once",
-                pending.complete(&context, instances)
+                pending.complete(&context, parts)
             )
             .await;
             None
@@ -571,7 +554,7 @@ pub(super) async fn dispatch_processor_node_input(
 /// own and comes back with the batch, which follows it.
 pub(super) async fn dispatch_processor_node_input_beside_builds(
     context: &ProcessorNodeDispatchContext<'_>,
-    instances: &mut ProcessorBranches,
+    parts: &mut ProcessorParts,
     relay: RelayName,
     batch: RelayRecordBatch,
     dequeued_work: NodeQuiesceWorkGuard,
@@ -585,7 +568,7 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
     let key = batch.key.clone();
     // A step running beside the unit is stopping the key's branch or replacing it: the batch waits
     // for the step's outcome, and is dispatched once it has applied.
-    if let Some(state) = instances.get(&key)
+    if let Some(state) = parts.get(&key)
         && state.is_changing()
     {
         return DispatchedInput::Changing(ProcessorBranchInput {
@@ -721,10 +704,10 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
                 }
             }
         }
-        if instances
+        if parts
             .incarnation_of(&key)
             .is_some_and(|stored| stored != incarnation)
-            && let Some(slot) = instances.remove(&key)
+            && let Some(slot) = parts.remove(&key)
             && let Some(task) = slot.live()
         {
             nervix_primitives::expect_lint!(
@@ -743,22 +726,18 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
             );
         }
     }
-    if (key
+    if key
         .as_ref()
         .is_some_and(|key| key.external_partition().is_some())
         || template
             .partition_transition
             .as_ref()
-            .is_some_and(|transition| transition.needs_key_lookup()))
-        && instances
-            .stored_key(&key)
-            .is_some_and(|stored| !BranchKey::same_origin(stored, &key))
+            .is_some_and(|transition| transition.needs_key_lookup())
     {
-        instances.replace_key(key.clone());
+        parts.follow_origin(&key);
     }
-    if let Some(state) = instances.touch(&key, accepted_at) {
-        deliver_processor_node_input(context, instances, state, key, relay, batch, dequeued_work)
-            .await;
+    if let Some(state) = parts.touch(&key, accepted_at) {
+        deliver_processor_node_input(context, parts, state, key, relay, batch, dequeued_work).await;
         return DispatchedInput::Done;
     }
     let first = FirstBatch {
@@ -767,7 +746,7 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
         batch,
         work: dequeued_work,
         accepted_at,
-        incarnation: owned_incarnation.unwrap_or_else(|| instances.next_incarnation()),
+        incarnation: owned_incarnation.unwrap_or_else(|| parts.next_lifetime()),
     };
     let mut attempt = nervix_primitives::expect_lint!(
         nervix::lifecycle_call,
@@ -790,7 +769,7 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
             nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "a key's first batch installs the branch built for it once",
-                first.install(context, instances, built)
+                first.install(context, parts, built)
             )
             .await;
             DispatchedInput::Done
@@ -831,13 +810,13 @@ impl PendingBranchBuild {
     pub(super) async fn finish(
         self,
         context: &ProcessorNodeDispatchContext<'_>,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
         built: Option<NewBranchBuild>,
     ) {
         let Self { first, build } = self;
         drop(build);
         match built {
-            Some(built) => first.install(context, instances, built).await,
+            Some(built) => first.install(context, parts, built).await,
             // The unit is ending with its runtime: the batch's source sends it again.
             None => first.refuse("the processor unit stopped before its key's branch was built"),
         }
@@ -871,10 +850,10 @@ impl PendingBranchBuild {
     pub(super) async fn complete(
         mut self,
         context: &ProcessorNodeDispatchContext<'_>,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
     ) {
         let built = self.ended().await;
-        self.finish(context, instances, built).await;
+        self.finish(context, parts, built).await;
     }
 }
 
@@ -923,7 +902,7 @@ impl FirstBatch {
     async fn install(
         self,
         context: &ProcessorNodeDispatchContext<'_>,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
         built: NewBranchBuild,
     ) {
         let ProcessorNodeDispatchContext {
@@ -957,21 +936,33 @@ impl FirstBatch {
         // registry records the branch under the lifetime it was built for.
         if template.parametrizer.is_none() {
             debug_assert_eq!(
-                instances.next_incarnation(),
+                parts.next_lifetime(),
                 incarnation,
                 "the branch registry changed while a key's first branch was built"
             );
         }
         let task = prepared.start(VecDeque::new());
-        let state = if template.parametrizer.is_some() {
-            instances.insert_external_changed(
-                key.clone(),
-                accepted_at,
-                incarnation,
-                ProcessorBranchSlot::Live(task),
-            )
-        } else {
-            instances.insert_changed(key.clone(), accepted_at, ProcessorBranchSlot::Live(task))
+        let installed = parts.install_changed(
+            &key,
+            incarnation,
+            accepted_at,
+            ProcessorBranchSlot::Live(task),
+        );
+        // A key reaches only a unit that follows its parametrizer's partition, and an absent key
+        // only an unparametrized unit. A batch that breaks this finds no part to install into and
+        // is refused rather than run outside any branch.
+        let Some(state) = installed else {
+            runtime_handle.handle_internal_processor_error_for_acks(
+                domain,
+                template.owner.node.kind,
+                &template.owner.node.identifier,
+                batch.acks.iter(),
+                &Report::new(ProcessorBranchTaskError::OwnerDecision {
+                    branch: BranchScope::from(&key),
+                }),
+            );
+            drop(dequeued_work);
+            return;
         };
         // The branch creation transition registers its one metric identity.
         if template.parametrizer.is_none() {
@@ -996,8 +987,7 @@ impl FirstBatch {
         let offers_lifecycle =
             template.owner.node.kind == ModelKind::WasmProcessor || template.parametrizer.is_none();
         if offers_lifecycle
-            && let Err(error) =
-                publish_branch_lru_snapshot(runtime_handle, domain, template, instances)
+            && let Err(error) = publish_branch_lru_snapshot(runtime_handle, domain, template, parts)
         {
             warn!(
                 domain = domain.as_str(),
@@ -1006,8 +996,7 @@ impl FirstBatch {
                 "failed to offer a new processor branch to its replicas"
             );
         }
-        deliver_processor_node_input(context, instances, state, key, relay, batch, dequeued_work)
-            .await;
+        deliver_processor_node_input(context, parts, state, key, relay, batch, dequeued_work).await;
     }
 
     /// Refuse the batch, so that its source sends it again.
@@ -1022,7 +1011,7 @@ impl FirstBatch {
 /// Deliver one batch to its key's branch, `state`, which the registry holds.
 async fn deliver_processor_node_input(
     context: &ProcessorNodeDispatchContext<'_>,
-    instances: &mut ProcessorBranches,
+    parts: &mut ProcessorParts,
     state: Arc<ProcessorBranchSlot>,
     key: Option<BranchKey>,
     relay: RelayName,
@@ -1060,7 +1049,7 @@ async fn deliver_processor_node_input(
                 branch: BranchScope::from(&key),
             }),
         );
-        if let Some(entry) = instances.remove(&key) {
+        if let Some(entry) = parts.remove(&key) {
             nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "the branch ending or detach transition withdraws its exact metric identity",
@@ -1805,11 +1794,16 @@ pub(super) async fn handoff_all_processor_branches(
     domain: &DomainName,
     processor: impl Into<ModelName>,
     parametrizer: Option<&ParametrizerName>,
-    instances: &mut ProcessorBranches,
+    parts: &mut ProcessorParts,
 ) -> Vec<ProcessorBranchHandoff> {
     let processor = processor.into();
     let mut handoffs = Vec::new();
-    for (key, entry) in instances.drain() {
+    let read = parts.read();
+    let node = parts.node().clone();
+    for HeldBranch { key, .. } in read.held(&node) {
+        let Some(entry) = parts.remove(&key) else {
+            continue;
+        };
         runtime.observe_branch_removed(domain, parametrizer, &key, None);
         let task = match entry.as_ref() {
             ProcessorBranchSlot::Live(task) => task,
@@ -1859,11 +1853,16 @@ pub(super) async fn discard_all_processor_branches(
     domain: &DomainName,
     processor: impl Into<ModelName>,
     parametrizer: Option<&ParametrizerName>,
-    instances: &mut ProcessorBranches,
+    parts: &mut ProcessorParts,
     released: &mut entity_drop::DiscardedWorkCounts,
 ) {
     let processor = processor.into();
-    for (key, entry) in instances.drain() {
+    let read = parts.read();
+    let node = parts.node().clone();
+    for HeldBranch { key, .. } in read.held(&node) {
+        let Some(entry) = parts.remove(&key) else {
+            continue;
+        };
         runtime.observe_branch_removed(domain, parametrizer, &key, None);
         // A released key's branch already stopped and holds nothing in memory.
         let Some(task) = entry.live() else {
@@ -1903,10 +1902,15 @@ pub(super) async fn shutdown_all_processor_branches(
     domain: &DomainName,
     processor: impl Into<ModelName>,
     parametrizer: Option<&ParametrizerName>,
-    instances: &mut ProcessorBranches,
+    parts: &mut ProcessorParts,
 ) {
     let processor = processor.into();
-    for (key, entry) in instances.drain() {
+    let read = parts.read();
+    let node = parts.node().clone();
+    for HeldBranch { key, .. } in read.held(&node) {
+        let Some(entry) = parts.remove(&key) else {
+            continue;
+        };
         runtime.observe_branch_removed(domain, parametrizer, &key, None);
         let Some(task) = entry.live() else {
             continue;

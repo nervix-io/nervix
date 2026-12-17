@@ -816,32 +816,31 @@ impl SelectedStateBranches {
     /// step of the unit is changing, since its task is stopping for that step.
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(reason = "the branch registry's iterator walks its own index map of \
-                                   live and released instances, once per inspection and bounded \
-                                   by the unit's branches, and acquires nothing")
+        nervix::dispatch(reason = "the read walks the partition's published view once per \
+                                   inspection, bounded by the partition's branches, and takes \
+                                   each branch's short lock")
     )]
     pub(super) fn select(
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
         selection: StateInspectionBranchSelection,
     ) -> Self {
         let mut branches = Vec::new();
-        for (key, slot) in instances.branches() {
+        let read = parts.read();
+        for branch in read.held(parts.node()) {
+            let HeldBranch { key, slot, .. } = branch;
             if slot.live().is_none() {
                 continue;
             }
             let selected = match selection {
                 StateInspectionBranchSelection::All => true,
                 StateInspectionBranchSelection::Unparametrized => key.is_none(),
-                StateInspectionBranchSelection::Branch(wanted) => match key {
+                StateInspectionBranchSelection::Branch(wanted) => match &key {
                     Some(key) => key.fingerprint() == wanted,
                     None => false,
                 },
             };
             if selected {
-                branches.push(SelectedStateBranch {
-                    key: key.clone(),
-                    slot: slot.clone(),
-                });
+                branches.push(SelectedStateBranch { key, slot });
             }
         }
         branches.sort_by(|left, right| BranchKey::canonical_order(&left.key, &right.key));
@@ -853,14 +852,14 @@ impl SelectedStateBranches {
     /// refused rather than reporting an incomplete state as complete.
     pub(super) fn answer(
         response: oneshot::Sender<error_stack::Result<Self, BranchStateReadError>>,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
         selection: StateInspectionBranchSelection,
         restore_pending: bool,
     ) {
         let answer = if restore_pending {
             Err(Report::new(BranchStateReadError::Unrestored))
         } else {
-            Ok(Self::select(instances, selection))
+            Ok(Self::select(parts, selection))
         };
         response
             .send(answer)

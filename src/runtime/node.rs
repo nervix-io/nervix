@@ -327,7 +327,6 @@ pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) wasm_state_recovery_requests:
         ArcSwapOption<mpsc::Sender<WasmStateRecoveryRequest>>,
     /// The refused guest-state lifetimes this node has raised and not yet seen answered.
-    pub(in crate::runtime) raised_wasm_state_recoveries: RaisedWasmStateRecoveries,
     #[cfg_attr(
         nervix_lint,
         expect(

@@ -15,6 +15,10 @@
 
 use nervix_interconnect::WasmStateResetTarget;
 use nervix_models::WasmStateGeneration;
+use nervix_primitives::sync::{
+    atomic::{AtomicBool, Ordering},
+    blocking,
+};
 
 use super::*;
 
@@ -54,9 +58,9 @@ impl WasmGuestStateResetFence {
 
 /// The branch whose guest asked for a new state lifetime.
 ///
-/// One branch has at most one outstanding request: a guest that asks again before this node hands
-/// the request over replaces it, and a fenced branch runs no further callback that could ask.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// One branch has at most one request waiting: a guest that asks again before the coordinator took
+/// the last one leaves that one in place, and a fenced branch runs no callback that could ask.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GuestWasmStateResetBranch {
     domain: DomainName,
     processor: ModelName,
@@ -65,11 +69,39 @@ pub(crate) struct GuestWasmStateResetBranch {
 }
 
 /// One branch's guest asking for the state lifetime it ran in to be replaced.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct GuestWasmStateResetRequest {
     branch: GuestWasmStateResetBranch,
     key: Option<BranchKey>,
     generation: WasmStateGeneration,
+    /// Held until the coordinator takes the request, so its branch leaves no second one behind.
+    waiting: Option<WaitingWasmRequest>,
+}
+
+/// Whether the request a branch left with the control plane still waits there. The branch holds it
+/// beside its guest state, so the node keeps no list of the branches that asked.
+#[derive(Debug, Default)]
+pub(super) struct OutstandingWasmRequest(Arc<AtomicBool>);
+
+/// A branch's request while it waits. The branch may ask again once this is dropped, whichever way
+/// the request ends.
+#[derive(Debug)]
+pub(super) struct WaitingWasmRequest(Arc<AtomicBool>);
+
+impl OutstandingWasmRequest {
+    /// Begin a request, or nothing while the branch's last one still waits.
+    pub(super) fn begin(&self) -> Option<WaitingWasmRequest> {
+        if self.0.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(WaitingWasmRequest(self.0.clone()))
+    }
+}
+
+impl Drop for WaitingWasmRequest {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl GuestWasmStateResetRequest {
@@ -90,6 +122,7 @@ impl GuestWasmStateResetRequest {
             branch,
             key,
             generation,
+            waiting: None,
         }
     }
 
@@ -184,19 +217,20 @@ impl WasmGuestStateResetContext<'_> {
     /// it asked from.
     fn hand_over(&self) -> WasmStateGeneration {
         let generation = self.replicated_state.generation();
+        let request = GuestWasmStateResetRequest::new(
+            self.branch.domain.clone(),
+            self.processor.clone(),
+            self.branch.key.clone(),
+            generation,
+            self.branch.runtime.wasm_lifetime_unit(
+                &self.branch.domain,
+                self.processor,
+                self.branch.owner.unit,
+            ),
+        );
         self.branch
             .runtime
-            .request_guest_wasm_state_reset(GuestWasmStateResetRequest::new(
-                self.branch.domain.clone(),
-                self.processor.clone(),
-                self.branch.key.clone(),
-                generation,
-                self.branch.runtime.wasm_lifetime_unit(
-                    &self.branch.domain,
-                    self.processor,
-                    self.branch.owner.unit,
-                ),
-            ));
+            .request_guest_wasm_state_reset(request, &self.replicated_state.guest_reset);
         generation
     }
 }
@@ -264,27 +298,46 @@ pub(super) fn request_wasm_guest_state_reset(
     }
 }
 
-/// The guest-requested state resets this node holds until the control plane coordinates them.
+/// The guest-requested state resets that wait until the control plane coordinates them.
 ///
 /// They live in memory only. A node that stops before a request is coordinated loses it, and the
 /// guest that recreated from the same committed checkpoint asks again from its next callback,
 /// because asking is never proof that a new lifetime became durable.
-#[derive(Default)]
+///
+/// Each branch holds whether its own request still waits, so the queue never holds more than one
+/// request per branch that runs a guest here.
 pub(in crate::runtime) struct PendingGuestWasmStateResets {
-    #[cfg_attr(
-        nervix_lint,
-        expect(
-            nervix::branch_inversion,
-            reason = "processor or generator bookkeeping independently tracks branches; use branch-owned parts or the partition table in https://app.clickup.com/t/86bd1z1bj"
-        )
-    )]
-    requests: DashMap<GuestWasmStateResetBranch, GuestWasmStateResetRequest, RandomState>,
-    /// Wakes the coordinator that drains `requests`.
-    arrived: Notify,
+    requests: mpsc::UnboundedSender<GuestWasmStateResetRequest>,
+    /// The end the coordinator takes once, as the node starts. Requests made before wait in it.
+    unclaimed: blocking::Mutex<Option<mpsc::UnboundedReceiver<GuestWasmStateResetRequest>>>,
+}
+
+impl Default for PendingGuestWasmStateResets {
+    fn default() -> Self {
+        let (requests, receiver) = mpsc::unbounded_channel();
+        Self {
+            requests,
+            unclaimed: blocking::Mutex::new(Some(receiver)),
+        }
+    }
+}
+
+/// The coordinator's end of the node's guest-requested state resets.
+pub(crate) struct GuestWasmStateResets(mpsc::UnboundedReceiver<GuestWasmStateResetRequest>);
+
+impl GuestWasmStateResets {
+    /// The next request, or nothing once the node's runtime has gone. Its branch may ask again from
+    /// here on: what it asks while this request is coordinated is coordinated after it.
+    pub(crate) async fn next(&mut self) -> Option<GuestWasmStateResetRequest> {
+        let mut request = self.0.recv().await?;
+        request.waiting = None;
+        Some(request)
+    }
 }
 
 impl Runtime {
-    /// Hand over a branch's request for a new guest-state lifetime.
+    /// Hand over a branch's request for a new guest-state lifetime, unless `outstanding` says its
+    /// last one still waits.
     ///
     /// The branch fences itself before it asks, so the request it leaves here is the whole of what
     /// it still expects from this node.
@@ -294,15 +347,14 @@ impl Runtime {
             bounded,
             reason = "a guest reset request ends that branch callback lifetime before handover",
             key = "guest branch and state generation",
-            bound = "one outstanding request per fenced guest branch; taking requests drains the \
-                     bounded handover"
+            bound = "one waiting request per fenced guest branch, which the branch itself records"
         )
     )]
-    pub(super) fn request_guest_wasm_state_reset(&self, request: GuestWasmStateResetRequest) {
-        let pending = &self.inner.guest_wasm_state_resets;
-        pending
-            .requests
-            .insert(request.branch.clone(), request.clone());
+    pub(super) fn request_guest_wasm_state_reset(
+        &self,
+        mut request: GuestWasmStateResetRequest,
+        outstanding: &OutstandingWasmRequest,
+    ) {
         info!(
             domain = request.domain().as_str(),
             processor = request.processor().as_str(),
@@ -310,39 +362,24 @@ impl Runtime {
             generation = %request.generation,
             "wasm guest requested a new branch state lifetime"
         );
-        pending.arrived.notify_one();
-    }
-
-    /// Take every guest-requested state reset this node is holding.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            bounded,
-            reason = "a guest reset request ends that branch callback lifetime before handover",
-            key = "guest branch and state generation",
-            bound = "one outstanding request per fenced guest branch; taking requests drains the \
-                     bounded handover"
-        )
-    )]
-    pub(crate) fn take_guest_wasm_state_resets(&self) -> Vec<GuestWasmStateResetRequest> {
-        let pending = &self.inner.guest_wasm_state_resets;
-        let branches = pending
+        let Some(waiting) = outstanding.begin() else {
+            return;
+        };
+        request.waiting = Some(waiting);
+        self.inner
+            .guest_wasm_state_resets
             .requests
-            .iter()
-            .map(|request| request.key().clone())
-            .collect::<Vec<_>>();
-        let mut taken = Vec::with_capacity(branches.len());
-        for branch in branches {
-            if let Some((_, request)) = pending.requests.remove(&branch) {
-                taken.push(request);
-            }
-        }
-        taken
+            .send(request)
+            .means_shutdown("guest state reset coordinator");
     }
 
-    /// Wait until a branch hands over a request for a new guest-state lifetime.
-    pub(crate) async fn guest_wasm_state_reset_requested(&self) {
-        self.inner.guest_wasm_state_resets.arrived.notified().await;
+    /// Take the node's end of the guest-requested state resets. The one coordinator calls it once,
+    /// while the node starts.
+    pub(crate) fn attach_guest_wasm_state_reset_coordinator(&self) -> GuestWasmStateResets {
+        let receiver = self.inner.guest_wasm_state_resets.unclaimed.lock().take();
+        GuestWasmStateResets(
+            receiver.assured("the node starts one coordinator of guest state resets"),
+        )
     }
 }
 
@@ -352,8 +389,6 @@ impl Runtime {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::*;
     use crate::captured_logs::CapturedLogs;
 
@@ -453,41 +488,43 @@ mod tests {
         );
     }
 
-    /// A guest that asks again before its branch is coordinated leaves one request behind, so the
-    /// coordinator never runs the same reset twice.
-    #[test]
-    fn repeated_requests_for_one_branch_are_held_as_one() {
+    /// A guest that asks again before its request is taken leaves one behind, so the coordinator
+    /// never runs the same reset twice. Once it is taken, what the branch asks is kept for after it.
+    #[nervix_primitives::test]
+    async fn a_branch_leaves_one_request_until_the_coordinator_takes_it() {
         let runtime = Runtime::new();
-
-        CapturedLogs::of(|| {
-            runtime.request_guest_wasm_state_reset(request(
-                tenant("alpha"),
-                WasmStateGeneration::FIRST,
-            ));
-            runtime.request_guest_wasm_state_reset(request(
-                tenant("alpha"),
-                WasmStateGeneration::FIRST,
-            ));
-            runtime.request_guest_wasm_state_reset(request(
-                tenant("beta"),
-                WasmStateGeneration::FIRST,
-            ));
-        });
-
-        let taken = runtime.take_guest_wasm_state_resets();
-        let references = taken
-            .iter()
-            .map(GuestWasmStateResetRequest::reference)
-            .collect::<BTreeSet<_>>();
-
-        assert_eq!(
-            references,
-            BTreeSet::from([
-                request(tenant("alpha"), WasmStateGeneration::FIRST).reference(),
-                request(tenant("beta"), WasmStateGeneration::FIRST).reference(),
-            ])
+        let mut resets = runtime.attach_guest_wasm_state_reset_coordinator();
+        let (alpha, beta) = (
+            OutstandingWasmRequest::default(),
+            OutstandingWasmRequest::default(),
         );
-        assert!(runtime.take_guest_wasm_state_resets().is_empty());
+        let ask = |name: &str, outstanding: &OutstandingWasmRequest| {
+            runtime.request_guest_wasm_state_reset(
+                request(tenant(name), WasmStateGeneration::FIRST),
+                outstanding,
+            );
+        };
+        let reference = |name: &str| request(tenant(name), WasmStateGeneration::FIRST).reference();
+
+        ask("alpha", &alpha);
+        ask("alpha", &alpha);
+        ask("beta", &beta);
+
+        let first = resets.next().await.assured("alpha asked");
+        assert_eq!(first.reference(), reference("alpha"));
+        ask("alpha", &alpha);
+        let second = resets.next().await.assured("beta asked");
+        assert_eq!(
+            second.reference(),
+            reference("beta"),
+            "alpha's repeated request left nothing behind"
+        );
+        let third = resets.next().await.assured("alpha asked again");
+        assert_eq!(third.reference(), reference("alpha"));
+        assert!(
+            resets.0.try_recv().is_err(),
+            "each branch left one request at a time"
+        );
     }
 
     /// The record a guest's request leaves names the branch by the fingerprint of its key, the
@@ -498,11 +535,12 @@ mod tests {
         let runtime = Runtime::new();
 
         let logs = CapturedLogs::of(|| {
-            runtime.request_guest_wasm_state_reset(request(
-                tenant("acme-secret"),
-                WasmStateGeneration::FIRST,
-            ));
-            runtime.request_guest_wasm_state_reset(request(None, WasmStateGeneration::FIRST));
+            for key in [tenant("acme-secret"), None] {
+                runtime.request_guest_wasm_state_reset(
+                    request(key, WasmStateGeneration::FIRST),
+                    &OutstandingWasmRequest::default(),
+                );
+            }
         });
 
         let lines = logs.lines().collect::<Vec<_>>();

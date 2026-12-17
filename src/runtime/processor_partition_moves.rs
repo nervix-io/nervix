@@ -44,9 +44,10 @@ use nervix_recovery::NoReceiver as _;
 use tracing::{debug, warn};
 
 use super::{
-    BranchKey, BranchRegistry, BranchScope, BranchTemplate, DomainClock, ProcessorBranchLifetime,
-    ProcessorBranchTask, ProcessorNodeCommand, ProcessorRuntimeContext, RetainedStateOpening,
-    Runtime, RuntimeStateKind, RuntimeStatePlacement, WindowRecoveries,
+    BranchKey, BranchLifecycle as _, BranchScope, BranchTemplate, DomainClock,
+    ProcessorBranchLifetime, ProcessorBranchTask, ProcessorNodeCommand, ProcessorParts,
+    ProcessorRuntimeContext, RetainedStateOpening, Runtime, RuntimeStateKind,
+    RuntimeStatePlacement, WindowRecoveries,
     capacity_attempt::CapacityAttempt,
     partition_claims::{
         CatalogResolution, ClaimAdmission, ClaimRetries, ClaimStart, PartitionClaimError,
@@ -60,10 +61,8 @@ use super::{
     processor_unit_steps::{ChangingBranch, Forgotten, Released, StepDone, StepReach, UnitSteps},
 };
 
-/// The branches of one processor unit, each live or released to the unit claiming it.
-pub(super) type ProcessorBranches = BranchRegistry<Option<BranchKey>, ProcessorBranchSlot>;
-
-/// What one key's entry in a processor unit's branch registry holds.
+/// What a processor unit runs for one branch: its task, or the state it released to the unit
+/// claiming the branch's key.
 pub(in crate::runtime) enum ProcessorBranchSlot {
     /// The key's branch runs here.
     Live(ProcessorBranchTask),
@@ -109,8 +108,8 @@ impl ProcessorBranchSlot {
 /// slot the processor's unit changes, the key as the branch's latest batch here carried it, with
 /// its current inherited origin, and when this processor last accepted input for the branch.
 pub(in crate::runtime) struct ProcessorBranchPart {
-    pub(in crate::runtime) slot: ProcessorBranchSlot,
-    pub(in crate::runtime) key: BranchKey,
+    pub(in crate::runtime) slot: Arc<ProcessorBranchSlot>,
+    pub(in crate::runtime) key: Option<BranchKey>,
     pub(in crate::runtime) last_activity: Timestamp,
 }
 
@@ -202,7 +201,7 @@ pub(super) struct ProcessorPartitionMoves {
 }
 
 impl ProcessorPartitionMoves {
-    /// Begins the moves of one processor unit whose restored branches are `instances`, publishing
+    /// Begins the moves of one processor unit whose restored branches are `parts`, publishing
     /// the keys it holds outside their partition. `capacity` bounds the input it parks.
     #[cfg_attr(
         nervix_lint,
@@ -217,7 +216,7 @@ impl ProcessorPartitionMoves {
         domain: &DomainName,
         template: &BranchTemplate,
         transition: UnitPartitionTransition,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
         commands: nervix_primitives::sync::mpsc::Sender<ProcessorNodeCommand>,
         capacity: usize,
     ) -> Self {
@@ -226,7 +225,7 @@ impl ProcessorPartitionMoves {
             DomainNodeRef::node_in(domain.clone(), entity.kind, entity.identifier.clone()),
             transition.unit,
         );
-        let entries = instances.snapshot_entries();
+        let entries = parts.snapshot_entries();
         let holdings = HoldingsTracker::begin(
             runtime,
             unit,
@@ -271,11 +270,11 @@ impl ProcessorPartitionMoves {
         runtime: &Runtime,
         domain: &DomainName,
         template: &BranchTemplate,
-        instances: &ProcessorBranches,
+        parts: &ProcessorParts,
         input: ProcessorBranchInput,
     ) -> Option<ProcessorBranchInput> {
         let key = input.batch.key.clone();
-        if instances.contains_key(&key)
+        if parts.contains_key(&key)
             && (!self.transition.needs_key_lookup() || !self.holdings.needs_confirmation(&key))
         {
             if self.transition.needs_key_lookup() {
@@ -477,7 +476,7 @@ impl ProcessorPartitionMoves {
         &mut self,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
         progress: ClaimProgress,
     ) -> ClaimProgressOutcome {
         let runtime = &context.runtime_handle;
@@ -489,7 +488,7 @@ impl ProcessorPartitionMoves {
                 result: Ok(holder),
             } => {
                 if holder == Some(self.transition.unit) {
-                    let retained = match instances.get(&Some(key.clone())) {
+                    let retained = match parts.get(&Some(key.clone())) {
                         Some(slot) => match slot.as_ref() {
                             ProcessorBranchSlot::Released(released) => {
                                 Some((released.incarnation, released.last_activity))
@@ -585,7 +584,7 @@ impl ProcessorPartitionMoves {
                 }
             }
             ClaimProgress::Built { install, built } => {
-                released = self.finish_install(context, template, instances, install, *built);
+                released = self.finish_install(context, template, parts, install, *built);
             }
             ClaimProgress::Forgotten { result: Ok(()), .. } => {}
             ClaimProgress::Forgotten {
@@ -650,7 +649,7 @@ impl ProcessorPartitionMoves {
         &mut self,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
-        instances: &mut ProcessorBranches,
+        parts: &mut ProcessorParts,
         install: ClaimedBranchInstall,
         built: ClaimedBranchBuild,
     ) -> Vec<ProcessorBranchInput> {
@@ -668,7 +667,7 @@ impl ProcessorPartitionMoves {
                 // A forget, or the slot's expiry, can end a released slot while the build that
                 // resumes it waits for capacity. The key's location then resolves as if the slot
                 // had never been retained, and the built branch is dropped unstarted.
-                let still_released = match instances.get(&Some(key.clone())) {
+                let still_released = match parts.get(&Some(key.clone())) {
                     Some(slot) => slot.as_ref().released_incarnation() == Some(incarnation),
                     None => false,
                 };
@@ -689,7 +688,7 @@ impl ProcessorPartitionMoves {
                         install_built_branch(
                             context,
                             template,
-                            instances,
+                            parts,
                             &key,
                             incarnation,
                             last_activity,
@@ -711,7 +710,7 @@ impl ProcessorPartitionMoves {
                     install_built_branch(
                         context,
                         template,
-                        instances,
+                        parts,
                         &key,
                         incarnation,
                         last_activity,
@@ -777,10 +776,10 @@ impl ProcessorPartitionMoves {
 
     /// Drops from the published holdings every key this unit no longer holds because it forgot,
     /// expired or evicted it.
-    pub(super) fn retain_held(&mut self, instances: &ProcessorBranches) {
+    pub(super) fn retain_held(&mut self, parts: &ProcessorParts) {
         if self
             .holdings
-            .retain(|key| instances.contains_key(&Some(key.clone())))
+            .retain(|key| parts.contains_key(&Some(key.clone())))
         {
             self.publish();
         }
@@ -810,12 +809,12 @@ fn processor_state_kind(kind: ModelKind) -> RuntimeStateKind {
 /// Restores the branch of `key`, whose released state was installed under this unit, as the
 /// lifetime its holder gave it, and records it in the unit's lifecycle before anything else of it
 /// happens.
-/// Start the branch an install attempt built for `key` and record it in `instances` under the
+/// Start the branch an install attempt built for `key` and record it in `parts` under the
 /// lifetime its holder handed over.
 fn install_built_branch(
     context: &ProcessorRuntimeContext,
     template: &BranchTemplate,
-    instances: &mut ProcessorBranches,
+    parts: &mut ProcessorParts,
     key: &BranchKey,
     incarnation: u64,
     last_activity: Timestamp,
@@ -832,18 +831,18 @@ fn install_built_branch(
         &ModelName::from(&template.owner.node.identifier),
     );
     let task = prepared.start(VecDeque::new());
-    instances.insert_restored(
-        branch.clone(),
-        last_activity,
+    parts.install(
+        &branch,
         incarnation,
+        last_activity,
         ProcessorBranchSlot::Live(task),
     );
-    if instances.version() < incarnation {
-        instances.set_version(incarnation);
+    if parts.version() < incarnation {
+        parts.set_version(incarnation);
     }
     // The claimed branch is a lifecycle change of this unit: refreshing it advances the version, so
     // the lifecycle this unit persists next names it.
-    instances.touch(&branch, last_activity);
+    parts.touch(&branch, last_activity);
     context.runtime_handle.observe_branch_created(
         &context.domain,
         template.parametrizer.as_ref(),
@@ -945,7 +944,7 @@ pub(super) enum HolderStepStart {
 pub(super) fn begin_holder_step(
     context: &ProcessorRuntimeContext,
     template: &Arc<BranchTemplate>,
-    instances: &mut ProcessorBranches,
+    parts: &mut ProcessorParts,
     steps: &mut UnitSteps,
     restoring: bool,
     clock: &DomainClock,
@@ -982,7 +981,7 @@ pub(super) fn begin_holder_step(
     if steps.visits_whole_unit() {
         return HolderStepStart::Waits(request);
     }
-    let Some(slot) = instances.get(&request.key) else {
+    let Some(slot) = parts.get(&request.key) else {
         let outcome = match request.step {
             PartitionClaimStep::Release => PartitionClaimOutcome::NotHeld,
             PartitionClaimStep::Forget => PartitionClaimOutcome::Forgotten,
@@ -999,7 +998,7 @@ pub(super) fn begin_holder_step(
                     answer_holder(request, Ok(outcome));
                 }
                 PartitionClaimStep::Forget => {
-                    instances.remove(&request.key);
+                    parts.remove(&request.key);
                     context.runtime_handle.observe_branch_removed(
                         &context.domain,
                         template.parametrizer.as_ref(),
@@ -1024,7 +1023,7 @@ pub(super) fn begin_holder_step(
             if steps.branch_step_runs() || in_reset {
                 return HolderStepStart::Waits(request);
             }
-            instances.replace_state(&request.key, ProcessorBranchSlot::Changing);
+            parts.replace_slot(&request.key, Arc::new(ProcessorBranchSlot::Changing));
             let HolderKeyRequest {
                 key,
                 step,
@@ -1073,7 +1072,7 @@ pub(super) fn begin_holder_step(
         reason = "a holder releases each key it holds outside its partition once per claim"
     )
 )]
-pub(super) fn finish_release(instances: &mut ProcessorBranches, released: Released) {
+pub(super) fn finish_release(parts: &mut ProcessorParts, released: Released) {
     let Released {
         branch,
         asked_at,
@@ -1083,13 +1082,16 @@ pub(super) fn finish_release(instances: &mut ProcessorBranches, released: Releas
     let answer = match outcome {
         Ok(released) => {
             let outcome = released.outcome();
-            instances.replace_state(&branch.key, ProcessorBranchSlot::Released(released));
+            parts.replace_slot(
+                &branch.key,
+                Arc::new(ProcessorBranchSlot::Released(released)),
+            );
             // A released slot expires by the branch's TTL counted from its release.
-            instances.touch(&branch.key, asked_at);
+            parts.touch(&branch.key, asked_at);
             Ok(outcome)
         }
         Err(failure) => {
-            instances.restore_state(&branch.key, branch.slot);
+            parts.replace_slot(&branch.key, branch.slot);
             Err(failure)
         }
     };
@@ -1107,11 +1109,11 @@ pub(super) fn finish_release(instances: &mut ProcessorBranches, released: Releas
 pub(super) fn finish_forget(
     context: &ProcessorRuntimeContext,
     template: &BranchTemplate,
-    instances: &mut ProcessorBranches,
+    parts: &mut ProcessorParts,
     forgotten: Forgotten,
 ) {
     let Forgotten { branch, response } = forgotten;
-    instances.remove(&branch.key);
+    parts.remove(&branch.key);
     context
         .runtime_handle
         .retire_moved_branch_state(&context.domain, template, &branch.key);

@@ -54,6 +54,15 @@ pub(in crate::runtime) enum NodePart {
 }
 
 impl NodePart {
+    /// The processor part held under a processor's graph node.
+    pub(in crate::runtime) fn processor(&mut self) -> &mut ProcessorBranchPart {
+        let part = match self {
+            Self::Processor(part) => Some(part),
+            Self::Generator(_) => None,
+        };
+        part.assured("only a processor unit installs a part under a processor's graph node")
+    }
+
     /// The generator state of a part held under a generator's graph node.
     pub(in crate::runtime) fn generator(&mut self) -> &mut GeneratorBranchTaskState {
         let state = match self {
@@ -87,10 +96,23 @@ impl BranchParts {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    /// Whether neither this incarnation nor an earlier one holds a part on this node.
+    /// Whether neither this incarnation nor an earlier one holds a part on this node. A link to an
+    /// earlier incarnation whose parts have all ended holds nothing.
     pub(in crate::runtime) fn is_empty(&self) -> bool {
-        let held = self.0.held.lock();
-        held.by_node.is_empty() && held.earlier.is_none()
+        let mut current = self.clone();
+        loop {
+            let earlier = {
+                let held = current.0.held.lock();
+                if !held.by_node.is_empty() {
+                    return false;
+                }
+                held.earlier.clone()
+            };
+            let Some(earlier) = earlier else {
+                return true;
+            };
+            current = earlier;
+        }
     }
 
     /// Run `visit` with the part `node` holds in this incarnation, if any. The container's lock is
@@ -146,6 +168,36 @@ impl BranchParts {
         }
     }
 
+    /// The container of the lifetime `incarnation`, this one or an earlier one of the same key.
+    pub(in crate::runtime) fn lifetime(&self, incarnation: u64) -> Option<BranchParts> {
+        let mut current = self.clone();
+        loop {
+            if current.incarnation() == incarnation {
+                return Some(current);
+            }
+            let earlier = current.0.held.lock().earlier.clone();
+            current = earlier?;
+        }
+    }
+
+    /// The container of the lifetime `incarnation` behind this one, linking an empty one after every
+    /// lifetime already linked when there is none.
+    pub(in crate::runtime) fn link_earlier(&self, incarnation: u64) -> BranchParts {
+        let mut current = self.clone();
+        loop {
+            if current.incarnation() == incarnation {
+                return current;
+            }
+            let next = {
+                let mut held = current.0.held.lock();
+                held.earlier
+                    .get_or_insert_with(|| BranchParts::new(incarnation, None))
+                    .clone()
+            };
+            current = next;
+        }
+    }
+
     /// The newest incarnation before this one in which `node` holds a part.
     pub(in crate::runtime) fn earlier_holding(&self, node: &NodeRef) -> Option<BranchParts> {
         let earlier = self.0.held.lock().earlier.clone()?;
@@ -186,3 +238,7 @@ impl std::fmt::Debug for BranchParts {
             .finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+#[path = "parts_tests.rs"]
+mod tests;

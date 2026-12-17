@@ -88,8 +88,9 @@ those branches share the declared relay's owner buffer, or the buffer of the own
 partition.
 
 A parametrized processor or generator has one supervisor per partition index, placed independently.
-Each supervisor owns its branch registry, buffers, state and lifecycle metrics; prepared programs
-remain shared by the logical node. A processor receives only its input partition, while common
+Each supervisor reaches its parts, with their buffers and state, [through the branches of its
+partition](./branch-owned-runtime.md#where-a-branchs-parts-live) and keeps no branch registry;
+prepared programs remain shared by the logical node. A processor receives only its input partition, while common
 consumers retain one queue across partitions. Materialized dependency reads resolve the requested
 key's unit owner, and generators enumerate only their own unit's materialized rows.
 
