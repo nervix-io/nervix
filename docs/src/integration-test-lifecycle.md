@@ -1129,8 +1129,8 @@ limit on those runs' runner, which used at most 28 GiB of its 62. The archive bu
 `blacksmith-16vcpu-ubuntu-2404`, the unit tests on `blacksmith-4vcpu-ubuntu-2404`, and the scenario shards on
 `blacksmith-8vcpu-ubuntu-2404`, whose 32 GB give each of its 24 slots the memory that runner gave
 each of 48. Each of the three shards keeps every product and harness deadline on 8 CPUs and 24
-slots, half the slots a 16-CPU shard held, so a shard takes about twice as long. The shards left Boat because a Boat
-runner can lose a fifth of its CPU to its host: in Check 41157008321 two of three shards averaged
+slots, half the slots a 16-CPU shard held, so a shard takes about twice as long. Earlier runners
+lost substantial CPU to their hosts: in Check 41157008321 two of three shards averaged
 18% and 20% CPU steal with 54 and 64 retries, and the third averaged 0.9% with one. The runner load
 record shows how close a run comes on memory and how much CPU it lost.
 
@@ -1331,18 +1331,12 @@ builder publishes to `artifacts`. Fork PRs still need credentials to access R2. 
 displays the generic read-only CI policy even when the PR prefix is enabled; the job's daemon
 reports its actual write mode, which the start step prints and publication records.
 
-CI keeps two R2 buckets and gives each kache-backed job the one in its runner's region. Jobs on
-Boat's machines, which run in Europe, use the European bucket: its name and S3 service URL come from
-the required repository secrets `KACHE_EU_BUCKET` and `KACHE_EU_BUCKET_ENDPOINT`, and its
-credentials from the repository secrets `KACHE_EU_BUCKET_ACCESS_KEY_ID` and
-`KACHE_EU_BUCKET_SECRET_ACCESS_KEY`, which hold an R2 API token with object read and write access to
-that bucket. Jobs on GitHub's hosted runners, a sample of which reported Azure's `centralus` region,
-and any job on Blacksmith's US runners use the US bucket: its name and service URL come from the
-required repository variables `KACHE_BUCKET` and `KACHE_BUCKET_ENDPOINT`, and its credentials from
-the repository secrets `KACHE_BUCKET_ACCESS_KEY_ID` and `KACHE_BUCKET_SECRET_ACCESS_KEY`. Both read
-their S3 region from the repository variable `KACHE_BUCKET_REGION`. `scripts/tests/test_kache_ci.py`
-holds every kache-backed job and Docker image build to the bucket of its `runs-on` label. Each
-kache-backed job passes its bucket's settings, as kache's `KACHE_S3_*` environment variables, to
+CI uses one R2 bucket for kache-backed jobs on GitHub-hosted and Blacksmith runners. Its name and
+service URL come from the required repository variables `KACHE_BUCKET` and
+`KACHE_BUCKET_ENDPOINT`, its region from `KACHE_BUCKET_REGION`, and its credentials from the
+repository secrets `KACHE_BUCKET_ACCESS_KEY_ID` and `KACHE_BUCKET_SECRET_ACCESS_KEY`.
+`scripts/tests/test_kache_ci.py` holds every kache-backed job and Docker image build to those
+settings. Each job passes the settings as kache's `KACHE_S3_*` environment variables to
 `python3 scripts/kache_remote.py start` right after the setup action. Docker image builds pass the
 same settings to their builder, whose build command runs `scripts/kache_remote.py configure` before
 it starts the daemon. Before the build, the job's `Lighten the build volume` step remounts the ext4 volume holding
@@ -1350,11 +1344,9 @@ Docker's root directory, where BuildKit keeps that cache mount, with `noatime` a
 the start step does for the store of every other kache-backed job. Either way the service URL is
 written into the daemon's TOML configuration before startup.
 
-For Cloudflare R2, set `KACHE_BUCKET_REGION` to `auto` and each bucket's endpoint to the account's
-service URL, without the bucket name in the URL. That is
-`https://<account-id>.eu.r2.cloudflarestorage.com` for a bucket created in the EU jurisdiction,
-which R2 serves only through that endpoint, and `https://<account-id>.r2.cloudflarestorage.com` for
-any other bucket. The bucket name belongs in `KACHE_EU_BUCKET` or `KACHE_BUCKET`.
+For Cloudflare R2, set `KACHE_BUCKET_REGION` to `auto` and `KACHE_BUCKET_ENDPOINT` to the account's
+S3 service URL, `https://<account-id>.r2.cloudflarestorage.com`, without the bucket name in the URL.
+The bucket name belongs in `KACHE_BUCKET`.
 `scripts/kache_remote.py` rejects URLs with a bucket path; supplying the full bucket URL can make the
 remote cache appear empty.
 
@@ -1371,7 +1363,7 @@ its `KACHE_S3_*` settings, names none when it is given none of them, as a local 
 and is refused for some without the rest. It lets the local store hold a quarter of the
 volume that holds the store, rounded to the nearest GiB and at least kache's own floor of 5 GiB, so
 the budget still follows the cache volume when the runner changes. Kache's own default, 5% of the
-volume and at most 100 GiB, gave a Boat runner 15 GiB, while the `checks` job's store reached 33
+volume and at most 100 GiB, gave an earlier runner 15 GiB, while the `checks` job's store reached 33
 GiB: the store stayed over its budget, where kache's sweeps evict from it while the job still
 builds. Within the budget the daemon applies its normal eviction while the compiler wrapper and
 shared remote stay enabled. The `Start kache remote` step that follows the action:
@@ -1379,7 +1371,7 @@ shared remote stay enabled. The `Start kache remote` step that follows the actio
 1. writes the daemon's configuration, `$RUNNER_TEMP/kache-remote.toml`, with the local store's
    budget, its index mode and the bucket, region, service URL, base prefix and pull-request prefix.
    The credentials stay in the environment. Nothing on a single-use runner needs to survive a
-   crash, and on Boat kache's downloads spent most of their time waiting for the lock of its SQLite
+   crash. Earlier kache downloads spent most of their time waiting for the lock of its SQLite
    index, whose holders wait on the disk, so the configuration sets `index_mode = "off"`: SQLite
    never synchronizes the index with the disk. Kache selects that mode only when a configuration
    names it, in CI as well. A killed process loses nothing in either mode; after a kernel crash or
@@ -4154,7 +4146,7 @@ it kept.
 
 The build job also runs the failed backup cut cleanup check from its own build, which took under a
 minute in the unsharded job, so the shards start once it ends. Its 90-minute limit funds a setup that
-took up to 13 minutes on Boat, a build that took 10 to 26 minutes warm or a cold one, cache
+took up to 13 minutes on a prior runner, a build that took 10 to 26 minutes warm or a cold one, cache
 publication, packing and the upload.
 
 ### Unit Test Archive
@@ -4247,7 +4239,7 @@ Deloxide selections reach its Rust and Python drivers on one-node and three-node
 
 | Part of the job | Budget | Basis |
 | --- | --- | --- |
-| Work before the scenario binary starts | 15 minutes | A shard's setup, and the download and restore of an archive of about 1.4 GiB; the unsharded job's setup steps took up to five minutes on Boat in Check 41010408001, and fifteen minutes funds twice that with the archive's transfer and restore beside it |
+| Work before the scenario binary starts | 15 minutes | A shard's setup, and the download and restore of an archive of about 1.4 GiB; the unsharded job's setup steps took up to five minutes in Check 41010408001, and fifteen minutes funds twice that with the archive's transfer and restore beside it |
 | The scenario run | 85 minutes | What the limit leaves; twice the 40-minute healthy shard ceiling plus five minutes |
 | After the budget expires | 15-minute reserve | At most 60 seconds of cleanup, 2 minutes of dependency stop and 60 seconds of runtime shutdown; eleven further minutes fund slow coverage export and uploads after a successful run, which took 0.7 to 1.9 minutes in the unsharded scenarios jobs of 22 Check runs of 21-27 October 2026 |
 
@@ -4267,7 +4259,7 @@ before it on one inventory of about 3,620 attempts took 2,688.7 to 4,501.9 secon
 budget: every scenario of a run took the same multiple of its median, from 0.74 to
 1.25, so the slowest runners ran the suite 1.7 times as long as the fastest, and the slowest run
 exhausted the budget. Those distributed slowdowns justify proportional headroom, and twice the
-measured ceiling covers that spread. On Boat, Check 41010408001 ran the unsharded suite's 4,406
+measured ceiling covers that spread. Check 41010408001 ran the unsharded suite's 4,406
 attempts in 85.5 minutes, and the 40-minute healthy shard ceiling rests on its longest attempt, as
 [Scenario Shards](#scenario-shards) explains.
 
@@ -4289,7 +4281,7 @@ execution guards; a missing completion is reported as incomplete evidence.
 
 | Guard | Evidence | Current allowance and decision |
 | --- | --- | --- |
-| Scenario suite and jobs | Unsharded on Boat, 85.5 minutes in 41010408001 with a 37.5-minute longest attempt; 49m31s in 40419254390, and 17 earlier runs of one inventory took 44m49s to 75m02s with a 1.7-times spread between runners | 85-minute suite in each 115-minute shard job, including 15 minutes before and 15 after the suite; 90-minute build job |
+| Scenario suite and jobs | Unsharded, 85.5 minutes in 41010408001 with a 37.5-minute longest attempt; 49m31s in 40419254390, and 17 earlier runs of one inventory took 44m49s to 75m02s with a 1.7-times spread between runners | 85-minute suite in each 115-minute shard job, including 15 minutes before and 15 after the suite; 90-minute build job |
 | Ordinary Bolero job | 47m10s in run 39649567371 | 90 minutes; 1.5 times the measurement is 70m45s |
 | Sanitizer shards | The current 205-target, three-shard plan estimates at most 114 minutes before discovery, qualification and uploads | 240 minutes; 1.5 times the estimate is 171 minutes, leaving 69 for surrounding work and cold-build variation |
 | Ordinary image builds | 65m01s for amd64 in Docker Build 39534273321; 56m43s in 39654966533 | 120 minutes; 1.5 times the slower complete build is about 98 minutes |
@@ -4471,10 +4463,10 @@ whatever the verdict.
 | --- | --- | --- |
 | Setup before the lane | No bound of its own | Toolchain, LLVM, Go, TinyGo and kache installation, as in the other native jobs: 46 seconds for `deloxide` and 40 for `deloxide-order` in the measured run |
 | Diagnostic builds | 80 minutes, `build_budget_seconds` in the inventory | A separate bound for all selected test and driver builds. A measured cold stressed scenario build on a loaded local host took 33m08s; CI builds measured 5.5–11 minutes. The bound leaves time for the other builds and variation without reducing workload time |
-| Workloads | 240 minutes, `budget_seconds` in the inventory | Starts after every diagnostic build succeeds. On CI's Boat runner the order selection's workloads take about three times as long as on the previous runner, about 180 minutes by the progress of Check run 40926015015. Per-invocation bounds and the six-minute scenario teardown reserve still apply; workload time reduces the time left for later invocations |
+| Workloads | 240 minutes, `budget_seconds` in the inventory | Starts after every diagnostic build succeeds. On a prior CI runner the order selection's workloads took about three times as long as on its predecessor, about 180 minutes by the progress of Check run 40926015015. Per-invocation bounds and the six-minute scenario teardown reserve still apply; workload time reduces the time left for later invocations |
 | Prerequisites, both stages and the coverage export | 335 minutes, one deadline the build step sets: its own `timeout`, then what remains for the lane's step after the build and the cache publication | The 80-minute build and 240-minute workload bounds plus 15 minutes for prerequisites and export. The historical combined-stage run took 25m02s for `deloxide` and 23m24s for `deloxide-order`; prerequisites took 3m05s and 2m46s, and export 2 seconds each |
 | Supervision qualification | 10 minutes, `timeout` in the step | A small probe build and up to seven bounded cases; only the untracked wait runs to its bound, 15 seconds, and the others end in milliseconds. It took 40 and 41 seconds in the measured run |
-| Uploads and the kache report | The rest of the 360-minute job limit, the six hours a Boat CI job may run | Attempt directories, completion records and LCOV reports, uploaded after either step's verdict, then [cache publication](#cache-publication), which waits at most 120 seconds. In the measured run the uploads took 4 and 3 seconds |
+| Uploads and the kache report | The rest of the 360-minute job limit | Attempt directories, completion records and LCOV reports, uploaded after either step's verdict, then [cache publication](#cache-publication), which waits at most 120 seconds. In the measured run the uploads took 4 and 3 seconds |
 
 The table's historical CI measurements come from the run of 2026-10-07 in which both selections passed with
 every owner of tracked locks reached: 110 workloads in `deloxide` and 118 in `deloxide-order`,
@@ -4501,8 +4493,8 @@ owner tests with the disturbance, the probe that proves it, the `stress-scenario
 the inventory's lifecycle scenario runs tagged `@deloxide_stress`, bounded at 66 minutes, and the
 `stress-paced-simulation` invocation of the 36 paced-driver runs with the stressed Rust driver,
 bounded at 40. The six transaction-retention and ten endpoint ACK examples run in separate serial
-invocations, each bounded at 15 minutes, within the same selection workload budget. On CI's Boat
-runner the 154 `stress-scenarios` runs take about 39 minutes one at a time: Check run
+invocations, each bounded at 15 minutes, within the same selection workload budget. On a prior CI
+runner the 154 `stress-scenarios` runs took about 39 minutes one at a time: Check run
 40909456410 completed 153 of them in 2,342 seconds, about 22 percent longer than the same 153
 took on the previous runner. The 66-minute bound leaves 60 minutes of suite time after the
 teardown reserve, about 1.5 times that measurement.
