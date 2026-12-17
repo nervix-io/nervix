@@ -365,13 +365,14 @@ address, the HTTPS listener's address is preferred. The certificate and key are 
 startup; rotation requires a restart. Console HTTPS configuration is independent of native gRPC
 TLS configuration.
 
-The console session is served only by the leader. A console session on any other node is ended at
-once with a `SessionEnding` whose reason is a `LeaderRedirect` naming the leader, or naming none
-while that node knows no leader, and the console reconnects to the leader's advertised console
-endpoint. A console session also ends this way as soon as its node observes that another node
-leads. While the node serving a console session knows no leader, during an election, the session
-stays open and is told nothing, so the election ends it with one redirect, straight to the node
-that won, or leaves it open when its node leads again.
+The console session is served only by the leader. A console session whose node observes that another
+node leads is ended with a `SessionEnding` whose reason is a `LeaderRedirect` naming the leader's
+advertised console endpoint, at once when the session opens on such a node, and the console
+reconnects there. While its node knows no leader, during an election, or while discovery has not
+established the leader's console endpoint, the session stays open, also when it opened then, and
+`LeadershipObserved` tells the console so. It is told again when its own node leads. An election
+therefore ends a console session with one redirect, straight to the node that won, or leaves it open
+when its node leads again.
 
 The console listener serves three WebSockets, each carrying one kind of call with exactly the
 frames its gRPC method carries:
@@ -823,7 +824,9 @@ mean an unconfirmed lease on the node that still leads; it does not by itself id
 endpoint. The Rust client and web console back off and repeat there under the same execution
 reference. A subsequent redirect, a session-ending event, or a transport ending supplies the reason
 to reconnect. The console starts its per-command wait at 250 milliseconds, doubles it up to five
-seconds while the answer remains unknown, and keeps processing session messages during the wait.
+seconds while the answer remains unknown, because nothing announces that such a cause has passed on a
+node that still leads. An observation that its node leads, and the end of the session, each end that
+wait at once. The console keeps processing session messages meanwhile.
 Held commands retain their issue order, and the selected domain, clock and subscription tabs keep
 their existing attachments. Only a terminal disposition is rendered as the command's outcome.
 
@@ -922,10 +925,11 @@ alteration, and removal (including corridor and domain-wide placement rules), `R
 `CREATE DOMAIN`, `CREATE USER`,
 `CREATE RESOURCE`, `START`, `STOP`, `DROP NODE`, `CORDON NODE`, `UNCORDON NODE`, `DRAIN NODE`,
 `RELOCATE`, `RESET WASM PROCESSOR ... STATE`, `ALTER CLUSTER SET`, `ACTIVATE LICENSE`,
-`RELEASE LICENSE`, `ROTATE LICENSE CLUSTER KEY`, and `BACKUP`. So is every transaction request: a
-request that begins, commits, or reverts a transaction, one sent while the session is bound to a
-transaction, and one that carries an expected transaction position. An ordinary request carries at
-most one persistent statement; several statements in one request always form a transaction request.
+`RELEASE LICENSE`, `ROTATE LICENSE CLUSTER KEY`, `ROTATE CONTINUATION SECRET`, and `BACKUP`. So is
+every transaction request: a request that begins, commits, or reverts a transaction, one sent while
+the session is bound to a transaction, and one that carries an expected transaction position. An
+ordinary request carries at most one persistent statement; several statements in one request always
+form a transaction request.
 
 Reads record nothing. `SHOW`, `DESCRIBE`, `LOOKUP`, `DESCRIBE TRANSACTION`, and `SHOW TRANSACTIONS`
 accept any well-formed reference, and repeating one reads again. Uploads have an identity of their
@@ -1325,11 +1329,11 @@ client reconnects to the leader and repeats the request. Because persistent comm
 transactions only ever run on the leader, a follower holds no execution state a client could lose.
 
 The console session is the exception: the web console is served only by the leader. A console
-session on any other node, and a console session whose node observes that another node leads, is
-ended with a `SessionEnding` that names the leader, and the console reconnects to the leader's
-console endpoint. A console session whose node knows no leader during an election stays open until
-the node knows the election's outcome, and meanwhile a request of it that needs the leader is
-answered with `LeaderRedirect` as on any node that does not lead.
+session whose node observes that another node leads is ended with a `SessionEnding` that names the
+leader's console endpoint, and the console reconnects there. A console session whose node knows no
+leader, or no console endpoint of the leader, stays open and is told so, and meanwhile a request of
+it that needs the leader is answered with `LeaderRedirect` as on any node that does not lead. The web
+console holds such requests until it is told that its node leads, or is redirected.
 
 ### Deadlines And Cancellation
 
@@ -2329,10 +2333,13 @@ The console posts the selected files to its own HTTP path, `/console/resources/u
 upload identity it chooses once per upload. A node that cannot propose for the upload as the
 leader, because another node leads, none is known, or it could not confirm its lease, answers
 `409 Conflict`. That refusal decided nothing, so the console sends the same files under the same
-upload identity again, to the leader it knows by then, after the wait it takes before reconnecting,
-which doubles from 250 ms up to five seconds, for as long as its upload dialog stays open, as the
-Rust client opens another call after a redirect or a reply without a leader. A success names the
-installed version, and every other answer is final.
+upload identity again as soon as its session names a leader, for as long as its upload dialog stays
+open, as the Rust client opens another call after a redirect or a reply without a leader. The status
+does not say which cause refused the upload, and nothing announces that a leader can confirm its
+lease again, so while its session knows of a leader the console also repeats after the wait it takes
+before reconnecting, which doubles from 250 ms up to five seconds. While its session was told that no
+leader is known, it repeats nothing. A success names the installed version, and every other answer is
+final.
 
 The Rust client builds one deterministic archive in a temporary file before opening an upload
 call. Archive construction uses bounded 1 MiB read and write buffers. Only a successfully
@@ -2622,8 +2629,9 @@ leader its session follows. It reads the archive file the operator chose once to
 it before the start, and again as it streams. The stream ends with the chunk that completes the
 declared size instead of a half-close, and the console watches for a reply that arrives before
 every chunk was sent. It repeats a redirected, interrupted, or still-applying restore under the
-same reference, statement and archive, and reports the outcome as unknown, naming the reference,
-when ten minutes of repetitions leave it unknown. It reports the outcome as unknown as well when
+same reference, statement and archive, and one that was answered without a leader as soon as its
+session names one. It reports the outcome as unknown, naming the reference, when the reference's
+retry validity ends without it. It reports the outcome as unknown as well when
 the restore ends without it after an attempt may have had the restore admitted, by sending the
 whole archive without learning the outcome or by an `OutcomeUnknown` answer: when the file can no
 longer be read, a reply cannot be accepted, the leader refuses a later stream, or the leader no
@@ -2676,9 +2684,9 @@ with origin `Recovered`; if it was not, the repetition admits it for the first t
 **Leadership change.** A gRPC session on the former leader receives `LeadershipObserved` naming the
 new leader, or no leader during an election, and its next leader operation is redirected. A command
 that leadership moved under returns `OutcomeUnknown` with cause `LeadershipLost`, and repeating it
-on the new leader recovers its outcome. A console session on the former leader stays open through
-the election, then ends with a `SessionEnding` that names the new leader, and the console
-reconnects there.
+on the new leader recovers its outcome. A console session on the former leader is told that no leader
+is known and stays open through the election, then ends with a `SessionEnding` that names the new
+leader, and the console reconnects there at once.
 
 **Full restart.** When every node stops and restarts from its own storage, the cluster reopens its
 committed state, including every retained execution record, transaction, and upload record.
@@ -2910,7 +2918,7 @@ The protocol makes a client's view of its own work explicit rather than inferred
   server ended. The web console shows each tab's state on the tab: pending, active, interrupted,
   restoring, ended, resubscribing, or closing. Console restoration carries the acknowledged
   schema and ends a tab on `DomainNotFound`, `RelayNotFound` or `RelayChanged`. Other failures
-  report their typed cause, diagnostics and bounded retry wait only in that tab, leaving REPL
+  report their typed cause, diagnostics and what the tab waits for only in that tab, leaving REPL
   history intact; see [Web Console](./client-tools-web-console.md). Each node exports `nervix_session_subscriptions`, the
   number of subscription leases it holds per relay, and
   `nervix_session_subscription_dropped_rows_total`, the rows its `DROPPING` subscriptions discarded,

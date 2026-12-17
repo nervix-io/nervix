@@ -68,6 +68,37 @@ expect_setup_rejection 'other scenarios reject state partitions' '--state-partit
 expect_setup_rejection 'the stateful fixture bounds its partition choices' '--state-partitions must be 1 or 4' \
     "${chaos_dir}/run-baseline.sh" --scenario stateful --image fixture --state-partitions 2
 
+(
+    script_dir="${chaos_dir}"
+    artifact_dir="${tmp_dir}/domain-round"
+    domain_time_case_dir="${artifact_dir}/domain-time"
+    scenario=domain-time
+    # shellcheck source=../domain-time-scenario.sh
+    source "${chaos_dir}/domain-time-scenario.sh"
+    node_hosts=(nervix-1 nervix-2 nervix-3)
+    node_count=3
+    phase() { :; }
+    wait_for() { shift 2; "$@"; }
+    cluster_settled_and_connected() { :; }
+    check_support_containers() { :; }
+    cli_command() { printf '%s\n' "$1" >>"${tmp_dir}/domain-preparation.txt"; }
+    domain_time_place() { printf 'place %s\n' "$1" >>"${tmp_dir}/domain-preparation.txt"; }
+    node_fault_pause() { printf 'pause %s\n' "$2" >>"${tmp_dir}/domain-preparation.txt"; }
+    node_fault_stop() { printf 'stop %s\n' "$2" >>"${tmp_dir}/domain-preparation.txt"; }
+    domain_time_recover() { :; }
+
+    fault=voter-pause
+    domain_time_voter_round 1 nervix-1 30
+    [[ "$(<"${tmp_dir}/domain-preparation.txt")" == $'DRAIN NODE node-1;\nUNCORDON NODE node-1;\nplace node-2\npause nervix-1' ]] \
+        || fail 'the clock test did not move all ownership off the voter before pausing it'
+
+    : >"${tmp_dir}/domain-preparation.txt"
+    fault=voter-stop
+    domain_time_voter_round 1 nervix-1 8
+    [[ "$(<"${tmp_dir}/domain-preparation.txt")" == $'place node-1\nstop nervix-1' ]] \
+        || fail 'the graceful stop did not start with the paced graph on the stopped voter'
+)
+
 # One hundred and twenty stateful records: sequences below 52 precede the milestone, 52 through 59
 # form the volatile interval and the rest were produced after recovery. Each branch then holds 26
 # rows at the milestone, two of them in an open window of 12.

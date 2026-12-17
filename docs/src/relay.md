@@ -124,6 +124,9 @@ remainder of `n / P`, so the shares add up to exactly `n`:
 | `PARTITIONS 2 MAX BRANCHES 100` | 50, 50 | 100 |
 | `PARTITIONS 4 MAX BRANCHES 10` | 3, 3, 2, 2 | 10 |
 
+The share calculation and the groups reported by `DESCRIBE PARAMETRIZER` are checked across the
+full range of supported totals and partition counts. [Kani Proofs](./kani-proofs.md#the-registered-families)
+
 A full partition evicts its own least recently used branch, and nothing evicts a branch of another
 partition to make room. The scheduled parametrizer partition owner applies its share and publishes
 the removal. The ingestor or reingestor entry point, processors, generators, relay owners and
@@ -555,6 +558,14 @@ Complete counts remain counts of the selected state, not just this page. Tokens 
 control revision, schema, all captured source lifetimes/origins and the last branch/offset. A changed
 cut is refused as `stale_continuation`; obtain a fresh first page. Inspection retains no historical
 cursor cache and does not provide a snapshot spanning independent requests.
+
+A token is sealed with a secret only the cluster keeps: a client passes it back verbatim and can
+neither read the position inside it nor change it. It continues the read through any node and after
+restarts, and only the read it was issued for, with the same statement, relay and selector. A token
+changed in any character, shortened or used with another read is refused as `stale_continuation`.
+`ROTATE CONTINUATION SECRET;` replaces the secret, so every token issued before it is refused as
+`stale_continuation` and a new read starts from its first page; see
+[Continuations](state-inspection.md#continuations).
 
 A non-owner requests a bounded native Arrow page from each unit owner through the interconnect's
 snapshot subquota. Selection and row/byte bounds apply before transport. Session reply encoding

@@ -301,6 +301,13 @@ reason = "The dialog's download and restore run as tasks on the browser's event 
 [[permission]]
 items = ["futures::mpsc"]
 limit = "The browser console runs in no execution mode, so nothing it does is modeled."
+owner = "The browser console's announcements of a changed fact to its own tasks."
+path = "crates/web-console/src/announcement.rs"
+reason = "The console tells its session loop and its transfers that a sign-in or the session's news of the leader changed on the browser's event loop, which no execution mode runs and where the boundary's native channels do not exist."
+
+[[permission]]
+items = ["futures::mpsc"]
+limit = "The browser console runs in no execution mode, so nothing it does is modeled."
 owner = "The browser console's request hand-off."
 path = "crates/web-console/src/request_handoff.rs"
 reason = "The console's controls hand requests to its session loop on the browser's event loop, which no execution mode runs and where the boundary's native channels do not exist."

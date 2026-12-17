@@ -113,6 +113,16 @@ enum FailedRelayAdmissionResolution {
     Indeterminate(Report<RemoteDispatchError>),
 }
 
+/// The attempt of a delivery whose send or admission wait failed: the node it was sent to, its
+/// position on its channel, and the slot of the route it was sent on, whose withdrawal tells that
+/// failover replaced that node as the route's owner.
+#[derive(Clone, Copy)]
+struct FailedRelayAttempt<'a> {
+    receiver: &'a ClusterNodeName,
+    delivery: RelayDelivery,
+    route: &'a RelayOutboundSlot,
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub(super) enum RemoteDispatchError {
     #[error("node '{target}' requires a smaller relay batch")]
@@ -159,6 +169,10 @@ pub(super) enum RemoteDispatchError {
     /// removed by membership, before it admitted the delivery.
     #[error("the run of node '{target}' that granted a relay batch ended before admitting it")]
     ReceiverRunEnded { target: ClusterNodeName },
+    /// Failover replaced the receiver as the owner of the route the delivery was sent on, and this
+    /// node's own probes cannot reach the receiver's run, so the delivery waits for it no more.
+    #[error("failover replaced node '{target}' as the relay owner, and this node cannot reach it")]
+    OwnerReplaced { target: ClusterNodeName },
     #[error("timed out after {timeout:?} waiting for relay admission from node '{target}'")]
     AdmissionTotalTimeout {
         target: ClusterNodeName,
@@ -373,6 +387,9 @@ pub(super) struct RemoteDispatcher {
     pub(super) local_intake: watch::Receiver<LocalIntake>,
     /// The cluster's subscription interest publication, kept from the moment the node attached.
     pub(super) subscription_interest: cluster::SubscriptionInterestWatch,
+    /// This node's run probes, kept from the moment the node attached, so a delivery still asking
+    /// an owner that failover replaced ends once this node cannot reach that owner.
+    pub(super) run_probes: cluster::RunProbesWatch,
 }
 
 /// An outbound delivery retains every registration until admission, or resolves its held shares
@@ -820,8 +837,11 @@ impl RemoteDispatcher {
             };
             let resolution = self
                 .resolve_failed_relay_admission(
-                    node_id,
-                    delivery,
+                    FailedRelayAttempt {
+                        receiver: node_id,
+                        delivery,
+                        route: channel.slot,
+                    },
                     error,
                     &mut cancellation_guard,
                     payload.ack_timing,
@@ -862,8 +882,11 @@ impl RemoteDispatcher {
             self.clear_pending_relay_admission(&registration);
             let resolution = self
                 .resolve_failed_relay_admission(
-                    node_id,
-                    delivery,
+                    FailedRelayAttempt {
+                        receiver: node_id,
+                        delivery,
+                        route: channel.slot,
+                    },
                     error,
                     &mut cancellation_guard,
                     payload.ack_timing,
@@ -892,17 +915,25 @@ impl RemoteDispatcher {
     /// receiver stays live, are asked again at the delivery's retry cadence, and each ask keeps the
     /// receiver's record of the attempt. The outcome stays indeterminate only when the receiver
     /// leaves the cluster, the run that held the attempt ended, which the run that replaced it
-    /// answers for the channels it never opened, or the transport refuses the cancellation for good;
-    /// the delivery's cancellation guard then keeps cancelling it in the background.
+    /// answers for the channels it never opened, the transport refuses the cancellation for good,
+    /// or failover replaced the receiver as the owner of the attempt's route and this node cannot
+    /// reach it; the delivery's cancellation guard then keeps cancelling it in the background. The last
+    /// ends the delivery as the route change that replaced its owner ends every delivery that named
+    /// that owner: a forced swap that waits for the delivery's dispatch gates never waits for an
+    /// owner this node cannot reach and the cluster has replaced.
     async fn resolve_failed_relay_admission(
         &self,
-        node_id: &ClusterNodeName,
-        delivery: RelayDelivery,
+        attempt: FailedRelayAttempt<'_>,
         original_error: Report<RemoteDispatchError>,
         cancellation_guard: &mut RelayCancellationGuard,
         timing: nervix_models::RemoteAckTiming,
         earlier_run_may_have_admitted: bool,
     ) -> FailedRelayAdmissionResolution {
+        let FailedRelayAttempt {
+            receiver: node_id,
+            delivery,
+            route,
+        } = attempt;
         let indeterminate = |original_error: Report<RemoteDispatchError>| {
             FailedRelayAdmissionResolution::Indeterminate(
                 Report::new(RemoteDispatchError::AdmissionIndeterminate {
@@ -920,11 +951,21 @@ impl RemoteDispatcher {
         };
         let target_left = self.interconnect.target_left(node_id);
         tokio::pin!(target_left);
+        let replaced = self.owner_replaced(node_id, route);
+        tokio::pin!(replaced);
+        let replaced_owner = |original_error: Report<RemoteDispatchError>| {
+            indeterminate(
+                original_error.change_context(RemoteDispatchError::OwnerReplaced {
+                    target: node_id.clone(),
+                }),
+            )
+        };
         let status = loop {
             nervix_primitives::task::consume_budget().await;
             let answer = nervix_primitives::select! {
                 biased;
                 () = &mut target_left => return indeterminate(original_error),
+                () = &mut replaced => return replaced_owner(original_error),
                 answer = self.interconnect.cancel_relay(node_id, delivery, timing) => answer,
             };
             match answer {
@@ -972,6 +1013,7 @@ impl RemoteDispatcher {
             nervix_primitives::select! {
                 biased;
                 () = &mut target_left => return indeterminate(original_error),
+                () = &mut replaced => return replaced_owner(original_error),
                 () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Re-ask the status of a cancelled relay delivery. https://app.clickup.com/t/86bd8220c", sleep_until(ask_again)) => {}
             }
         };
@@ -1030,6 +1072,15 @@ impl RemoteDispatcher {
                 .attach_printable(original_error),
             ),
         }
+    }
+
+    /// Resolves once failover has replaced `node_id` as the owner `route` delivers to, and this
+    /// node's own probes cannot reach the run `node_id`'s record names. That is the verdict that
+    /// moves a run's work, recorded lost and unreachable, as this node sees it: a forced swap
+    /// withdraws a route only from an owner whose run is recorded lost.
+    async fn owner_replaced(&self, node_id: &ClusterNodeName, route: &RelayOutboundSlot) {
+        route.route_withdrawn().await;
+        self.run_probes.until_unreachable(node_id).await;
     }
 
     /// Resolves once the run of `node_id` with process epoch `receiver_run` is gone, as liveness
@@ -1515,6 +1566,7 @@ impl Runtime {
         // gives up the acknowledgements that receiver admitted.
         let membership = interconnect.clone();
         let subscription_interest = cluster.subscription_interest_watch();
+        let run_probes = cluster.run_probes_watch();
         let dispatcher = RemoteDispatcher {
             cluster,
             interconnect,
@@ -1528,6 +1580,7 @@ impl Runtime {
             fault_injection: self.inner.fault_injection.clone(),
             local_intake: self.inner.local_intake.subscribe(),
             subscription_interest,
+            run_probes,
         };
         self.inner
             .remote_dispatcher
