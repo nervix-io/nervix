@@ -40,6 +40,7 @@ pub(crate) use inferencer_archive_plan::InferencerArchivePlan;
 pub(crate) use ingestor_delivery::BrokerAcknowledgement;
 mod ingestor_units;
 mod message_error_plan;
+mod model_run;
 mod mutation;
 mod node_capacity;
 mod node_rules;
