@@ -4,8 +4,8 @@
 //!
 //! - **Owns.** The phases a scenario passes through, the registry of the scenarios that have
 //!   started and not yet finished, which attempt of a scenario each of them is, what length it
-//!   declares and how many run slots it holds, when each of them entered the phase it is in, and
-//!   the suite summary of their times.
+//!   declares and how many run slots it holds, when each of them entered the phase it is in, the
+//!   step each of them is running, and the suite summary of their times.
 //! - **Depends on.** Tokio's monotonic clock, and the admission vocabulary of the run slots.
 //! - **Must not know.** What a phase does, how a cluster is torn down, or scenario state.
 
@@ -93,6 +93,35 @@ impl fmt::Display for ScenarioIdentity {
     }
 }
 
+/// The step a scenario is running.
+#[derive(Clone, Debug)]
+pub(crate) struct RunningStep {
+    /// The step as its feature file writes it, with an outline's values filled in.
+    pub(crate) text: String,
+    /// The line of the feature file the step is written on.
+    pub(crate) line: usize,
+    started_at: Instant,
+}
+
+impl RunningStep {
+    /// How long ago this step started.
+    pub(crate) fn age(&self) -> Duration {
+        self.started_at.elapsed()
+    }
+}
+
+impl fmt::Display for RunningStep {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "step={:?} step_line={} step_age={:?}",
+            self.text,
+            self.line,
+            self.age()
+        )
+    }
+}
+
 /// A scenario that has started and has not yet finished its cleanup.
 #[derive(Clone, Debug)]
 pub(crate) struct ActiveScenario {
@@ -107,6 +136,8 @@ pub(crate) struct ActiveScenario {
     slot_started_at: Option<Instant>,
     /// The run slots this attempt holds while it runs, from its weight and retry share.
     run_slots: u32,
+    /// The step in flight, absent between two steps and outside the scenario's body.
+    pub(crate) step: Option<RunningStep>,
 }
 
 impl ActiveScenario {
@@ -138,6 +169,26 @@ impl ActiveScenario {
     /// How long ago this scenario entered the phase it is in.
     pub(crate) fn phase_age(&self) -> Duration {
         self.phase_started_at.elapsed()
+    }
+
+    /// Publishes the step the newest attempt of `identity` has started.
+    ///
+    /// Cucumber names the scenario a step belongs to and not the attempt. Only the newest
+    /// attempt runs steps: a retry is taken up once the attempt before it has ended.
+    pub(crate) fn step_started(identity: &ScenarioIdentity, text: String, line: usize) {
+        let started = RunningStep {
+            text,
+            line,
+            started_at: Instant::now(),
+        };
+        ACTIVE_SCENARIOS
+            .lock()
+            .publish_step(identity, Some(started));
+    }
+
+    /// Publishes that the step the newest attempt of `identity` was running has ended.
+    pub(crate) fn step_ended(identity: &ScenarioIdentity) {
+        ACTIVE_SCENARIOS.lock().publish_step(identity, None);
     }
 
     /// Every scenario the suite has taken up and not yet dropped, oldest registration first. A
@@ -196,6 +247,9 @@ impl fmt::Display for ActiveScenario {
         if let Some(reason) = self.waiting_for {
             write!(formatter, " waiting_for={reason}")?;
         }
+        if let Some(step) = &self.step {
+            write!(formatter, " {step}")?;
+        }
         Ok(())
     }
 }
@@ -207,6 +261,9 @@ struct ActiveScenarios {
     /// binary and a name repeats across outlines and retries, so the key is the registration
     /// rather than anything the feature file supplies.
     entries: BTreeMap<u64, ActiveScenario>,
+    /// The registration of each scenario's newest attempt, which is the one whose steps run. The
+    /// entry of an attempt that failed stays in `entries` while its retry runs.
+    newest: BTreeMap<ScenarioIdentity, u64>,
     next_registration: u64,
 }
 
@@ -217,8 +274,29 @@ impl ActiveScenarios {
         self.next_registration = registration
             .checked_add(1)
             .assured("a suite takes up far fewer than 2^64 scenarios");
+        self.newest.insert(active.identity.clone(), registration);
         self.entries.insert(registration, active);
         registration
+    }
+
+    /// Publishes what the newest attempt of `identity` is running. A scenario the suite never
+    /// registered, or has already dropped, publishes nothing.
+    fn publish_step(&mut self, identity: &ScenarioIdentity, step: Option<RunningStep>) {
+        let Some(registration) = self.newest.get(identity) else {
+            return;
+        };
+        if let Some(active) = self.entries.get_mut(registration) {
+            active.step = step;
+        }
+    }
+
+    /// Takes the entry `registration` owns out of the registry.
+    fn remove(&mut self, registration: u64) -> Option<ActiveScenario> {
+        let removed = self.entries.remove(&registration)?;
+        if self.newest.get(&removed.identity) == Some(&registration) {
+            self.newest.remove(&removed.identity);
+        }
+        Some(removed)
     }
 }
 
@@ -544,6 +622,7 @@ impl ActiveScenarioRegistration {
             phase_started_at: started_at,
             slot_started_at: None,
             run_slots: 1,
+            step: None,
         };
         let registration = ACTIVE_SCENARIOS.lock().register(active);
         let run = NonZeroU32::new(attempt).verified("take_up counts runs from one");
@@ -621,6 +700,8 @@ impl ActiveScenarioRegistration {
         }
         active.phase = phase;
         active.phase_started_at = now;
+        // Steps run only in the body, and a body that ends leaves none in flight.
+        active.step = None;
         active.clone()
     }
 
@@ -642,7 +723,7 @@ impl ActiveScenarioRegistration {
 
 impl Drop for ActiveScenarioRegistration {
     fn drop(&mut self) {
-        if let Some(active) = ACTIVE_SCENARIOS.lock().entries.remove(&self.registration)
+        if let Some(active) = ACTIVE_SCENARIOS.lock().remove(self.registration)
             && active.phase != ScenarioPhase::Finished
         {
             let mut measurement = MEASUREMENTS.lock();
