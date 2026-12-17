@@ -116,3 +116,80 @@ pub(crate) async fn next_attempt<B: Browser>(
     }
     AttemptWait::Over
 }
+
+#[cfg(test)]
+mod tests {
+    use futures_util::FutureExt as _;
+    use leptos::prelude::Owner;
+
+    use super::{
+        super::browser::in_memory::{InMemoryBrowser, clock_start},
+        *,
+    };
+    use crate::leader_watch::LeaderWatch;
+
+    const PAUSE: Duration = Duration::from_secs(1);
+
+    /// How the wait for `cause` ended within `limits`, or `None` while it goes on, in a page whose
+    /// session was told that no leader is known.
+    fn without_a_leader(
+        browser: &InMemoryBrowser,
+        cause: AttemptCause,
+        limits: AttemptLimits,
+    ) -> Option<AttemptWait> {
+        Owner::new().with(|| {
+            let session = LeaderWatch::new(None);
+            session.no_leader_known();
+            let mut leader = session.follow();
+            next_attempt(browser, &mut leader, cause, limits).now_or_never()
+        })
+    }
+
+    #[test]
+    fn a_transfer_whose_attempts_have_no_end_arms_no_timer_for_one() {
+        let browser = InMemoryBrowser::default();
+        let limits = AttemptLimits {
+            pause: PAUSE,
+            over_at: None,
+        };
+        assert!(!limits.are_over(&browser));
+        let ended = without_a_leader(&browser, AttemptCause::NoLeader, limits);
+        assert_eq!(ended, None, "only the session's news can end this wait");
+        assert!(browser.observed().waits.is_empty());
+    }
+
+    #[test]
+    fn a_wait_after_the_last_useful_attempt_is_over_at_once() {
+        for cause in [AttemptCause::NoLeader, AttemptCause::Unannounced] {
+            let browser = InMemoryBrowser::default();
+            let limits = AttemptLimits {
+                pause: PAUSE,
+                over_at: Some(clock_start()),
+            };
+            let ended = without_a_leader(&browser, cause, limits);
+            assert_eq!(ended, Some(AttemptWait::Over));
+            assert!(browser.observed().waits.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_cause_nothing_announces_keeps_its_pause_whatever_the_session_was_told() {
+        let browser = InMemoryBrowser::default();
+        let limits = AttemptLimits {
+            pause: PAUSE,
+            over_at: None,
+        };
+        let ended = without_a_leader(&browser, AttemptCause::Unannounced, limits);
+        assert_eq!(ended, Some(AttemptWait::Paused));
+        assert_eq!(browser.observed().waits, vec![PAUSE]);
+    }
+
+    #[test]
+    fn only_a_redirect_back_to_a_reached_console_has_to_wait() {
+        assert_eq!(AttemptCause::of_redirect(NextAttempt::AtOnce), None);
+        assert_eq!(
+            AttemptCause::of_redirect(NextAttempt::AfterPause),
+            Some(AttemptCause::Unannounced)
+        );
+    }
+}

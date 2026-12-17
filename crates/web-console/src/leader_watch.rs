@@ -327,6 +327,24 @@ mod tests {
     }
 
     #[test]
+    fn a_session_that_starts_over_names_no_leader_and_returns_to_its_own_console() {
+        Owner::new().with(|| {
+            let watch = LeaderWatch::new(Some("http://node-1".to_string()));
+            watch.leader_at("http://node-2".to_string());
+            watch.no_leader_known();
+            let mut follower = watch.follow();
+            watch.start_over(Some("http://node-1".to_string()));
+            assert_eq!(follower.console().as_deref(), Some("http://node-1"));
+            let pauses = Pauses::default();
+            assert!(follower.leader(|| pauses.arm()).now_or_never().is_none());
+            assert!(
+                pauses.armed.get() > 0,
+                "what the former session was told says nothing about this one"
+            );
+        });
+    }
+
+    #[test]
     fn a_leader_named_while_an_attempt_ran_ends_its_wait_at_once() {
         Owner::new().with(|| {
             let watch = LeaderWatch::new(None);

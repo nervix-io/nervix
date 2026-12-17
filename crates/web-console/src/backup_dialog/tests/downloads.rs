@@ -381,6 +381,20 @@ fn a_download_without_a_leader_ends_with_its_retention_and_arms_no_pause() {
 }
 
 #[test]
+fn a_download_follows_no_redirect_once_its_archive_is_retained_no_longer() {
+    let redirect = Script::answering([redirected(Some(LEADER_CONSOLE))]);
+    let browser = InMemoryBrowser::with_scripts([redirect, whole_archive()]);
+    let expired = ArchiveDownload {
+        summary: summary_retained_for(ARCHIVE, Duration::ZERO),
+        ..download()
+    };
+    let ended = run(expired, &browser);
+    assert_eq!(*ended.failure(), DownloadError::RedirectLoop);
+    assert_eq!(browser.observed().opened, vec![download_address(CONSOLE)]);
+    assert!(browser.observed().waits.is_empty());
+}
+
+#[test]
 fn a_download_that_is_sent_back_to_a_console_it_reached_pauses_before_it_follows() {
     let to_leader = Script::answering([redirected(Some(LEADER_CONSOLE))]);
     let back = Script::answering([redirected(Some(CONSOLE))]);

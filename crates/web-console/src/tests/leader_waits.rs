@@ -362,6 +362,18 @@ fn the_end_of_a_connection_forgets_the_attach_it_owes() {
 }
 
 #[test]
+fn a_session_that_is_over_drops_the_attach_it_owes_with_everything_it_holds() {
+    Owner::new().with(|| {
+        let (mut session, _) = session_with_an_owed_attach(Session::served());
+        assert!(session.send(repl_command("COMMIT;")).is_none());
+        session.requests.clear_held();
+        assert!(!session.requests.holds_leader_work());
+        assert!(session.requests.take_owed_attach().is_none());
+        assert!(session.requests.release_held().is_empty());
+    });
+}
+
+#[test]
 fn a_session_the_server_ends_without_a_console_reconnects_and_names_the_reason_once() {
     Owner::new().with(|| {
         let mut session = Session::served();

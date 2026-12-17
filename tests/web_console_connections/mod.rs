@@ -1,9 +1,9 @@
 //! Steps that observe the WebSocket connections a web console page makes, and that make the page
-//! lose its session connection or an archive download's.
+//! lose its session connection, an archive download's or a restore's.
 //!
 //! Layer: test harness.
 //! - **Owns.** Starting a console page with its connection recorder and bounded session frame
-//!   gate, reading the page's record, releasing the gate, closing the session or the download
+//!   gate, reading the page's record, releasing the gate, closing the session, download or restore
 //!   connection the page holds, saving its first serving leader, and checking the record against the
 //!   scenario's consoles and reported leaders.
 //! - **Depends on.** The scenario's browser page and cluster, and the console connection record
@@ -16,7 +16,10 @@ use cucumber::{then, when};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
     Leadership, LeadershipObserved, SessionLimits,
-    websocket::{CONSOLE_BACKUP_DOWNLOAD_PATH, CONSOLE_SESSION_PATH, ServerWebSocketCodec},
+    websocket::{
+        CONSOLE_BACKUP_DOWNLOAD_PATH, CONSOLE_RESTORE_PATH, CONSOLE_SESSION_PATH,
+        ServerWebSocketCodec,
+    },
 };
 use nervix_models::DomainName;
 use nervix_primitives::time::{Instant, sleep};
@@ -285,7 +288,7 @@ pub(super) fn browser_page(world: &ScenarioWorld) -> &playwright_rs::Page {
         .assured("the scenario opened the console before observing its connections")
 }
 
-pub(super) async fn read_record(page: &playwright_rs::Page) -> ConsoleConnectionRecord {
+async fn read_record(page: &playwright_rs::Page) -> ConsoleConnectionRecord {
     page.evaluate::<(), ConsoleConnectionRecord>(READ_RECORD, None::<&()>)
         .await
         .assured("every console page starts with the connection recorder")
@@ -414,6 +417,11 @@ async fn when_web_console_loses_its_session_connection(world: &mut ScenarioWorld
 #[when("the web console loses its archive download connection")]
 async fn when_web_console_loses_its_archive_download_connection(world: &mut ScenarioWorld) {
     lose_connection(world, "archive download", CONSOLE_BACKUP_DOWNLOAD_PATH).await;
+}
+
+#[when("the web console loses its restore connection")]
+async fn when_web_console_loses_its_restore_connection(world: &mut ScenarioWorld) {
+    lose_connection(world, "restore", CONSOLE_RESTORE_PATH).await;
 }
 
 /// Closes the newest `purpose` connection the page holds at `path`, as a connection lost under the

@@ -3808,6 +3808,41 @@ fn waiting_line(waiting: &WaitingOperation, id: &CommandExecutionReference) -> S
     )
 }
 
+/// Applies what the serving node says about the leader: that it leads itself, so it runs what the
+/// session sends, or which other node leads, or that it knows none.
+fn apply_leadership(
+    signals: WebConsoleSignals,
+    state: RwSignal<ConsoleConnectionState>,
+    requests: &mut SessionRequests,
+    leadership: Leadership,
+) -> SessionStep {
+    let node = match leadership {
+        Leadership::ServingNode(node) => node,
+        Leadership::Remote(leader) => {
+            let redirect = LeaderRedirect {
+                leader: Some(leader),
+            };
+            return follow_or_miss_leader(signals, state, requests, redirect);
+        }
+        Leadership::Unknown => {
+            let redirect = LeaderRedirect { leader: None };
+            return follow_or_miss_leader(signals, state, requests, redirect);
+        }
+    };
+    let already_served = state.get_untracked() == ConsoleConnectionState::Connected;
+    // A node that leads again tells a session it already served. The terminal says so only when it
+    // had said that no leader is known.
+    if !already_served || requests.last_unresolved_redirect.is_some() {
+        signals.terminal_lines.update(|lines| {
+            lines.push(TermLine::info(format!("connected to leader '{node}'")));
+        });
+    }
+    state.set(ConsoleConnectionState::Connected);
+    requests.confirm_leader();
+    signals.leader.leader_named();
+    SessionStep::LeaderConfirmed
+}
+
 /// Applies a message the server sent without a request.
 fn apply_event(
     signals: WebConsoleSignals,
@@ -3817,32 +3852,9 @@ fn apply_event(
 ) -> SessionStep {
     match event {
         ServerEvent::SessionOpened(_) => SessionStep::Abandon,
-        ServerEvent::Leadership(observed) => match observed.leadership {
-            Leadership::ServingNode(node) => {
-                let already_served = state.get_untracked() == ConsoleConnectionState::Connected;
-                // A node that leads again tells a session it already served. The terminal says so
-                // only when it had said that no leader is known.
-                if !already_served || requests.last_unresolved_redirect.is_some() {
-                    signals.terminal_lines.update(|lines| {
-                        lines.push(TermLine::info(format!("connected to leader '{node}'")));
-                    });
-                }
-                state.set(ConsoleConnectionState::Connected);
-                requests.confirm_leader();
-                signals.leader.leader_named();
-                SessionStep::LeaderConfirmed
-            }
-            Leadership::Remote(leader) => {
-                let redirect = LeaderRedirect {
-                    leader: Some(leader),
-                };
-                follow_or_miss_leader(signals, state, requests, redirect)
-            }
-            Leadership::Unknown => {
-                let redirect = LeaderRedirect { leader: None };
-                follow_or_miss_leader(signals, state, requests, redirect)
-            }
-        },
+        ServerEvent::Leadership(observed) => {
+            apply_leadership(signals, state, requests, observed.leadership)
+        }
         ServerEvent::Notice(notice) => {
             match notice.kind {
                 NoticeKind::Membership | NoticeKind::Leadership => {

@@ -3,11 +3,10 @@
 //! Layer: test harness.
 //! - **Owns.** The time from an event a scenario saved to the moment the page shows what that event
 //!   should have caused, and the bound it must keep; the timers a page arms and the browser runs for
-//!   it while it waits for nothing; the moment an upload or a restore begins to wait; a tab whose
-//!   restoration is refused until it is announced; and a page whose own credentials its nodes refuse
-//!   from now on.
-//! - **Depends on.** The scenario's browser page, its gate for session requests and its connection
-//!   record, the client wire contract, the scenario's placeholders and the instants it saved.
+//!   it while it waits for nothing; the moment an upload begins to wait; a tab whose restoration is
+//!   refused until it is announced; and a page whose own credentials its nodes refuse from now on.
+//! - **Depends on.** The scenario's browser page and its gate for session requests, the client wire
+//!   contract, the scenario's placeholders and the instants it saved.
 //! - **Must not know.** How the console waits, or how a node serves it.
 
 use std::time::Duration;
@@ -27,7 +26,7 @@ use super::{
     ScenarioWorld, append_cucumber_log_line,
     backup::branch_state::elapsed_since_saved_instant,
     expand_placeholders,
-    web_console_connections::{InitialSession, browser_page, open_console_on_leader, read_record},
+    web_console_connections::{InitialSession, browser_page, open_console_on_leader},
 };
 
 /// How long a step looks at the page, however short its bound is. It outlasts every pause these
@@ -90,40 +89,21 @@ async fn uploads_are_answered_without_a_leader(
     count: usize,
 ) {
     let page = browser_page(world);
-    watch_page(
-        &bound,
-        &format!("{count} uploads answered without a leader"),
-        async || {
-            let undecided = page
-                .evaluate::<(), usize>(READ_UNDECIDED_UPLOADS, None::<&()>)
-                .await
-                .assured("the browser lists the page's requests");
-            undecided >= count
-        },
-    )
-    .await;
-}
-
-/// Waits until an attempt of the page's restore ended, so the restore waits for its next one when the
-/// scenario goes on.
-#[then(expr = "within {string} an attempt of the web console's restore has ended")]
-async fn restore_attempt_has_ended(world: &mut ScenarioWorld, bound: String) {
-    let page = browser_page(world);
-    watch_page(&bound, "an ended restore attempt", async || {
-        read_record(page).await.ended_restore_attempts() > 0
-    })
-    .await;
-}
-
-/// Looks at the page until `holds`, and fails naming `what` once `bound` passed.
-async fn watch_page(bound: &str, what: &str, mut holds: impl AsyncFnMut() -> bool) {
-    let bound = parse_duration_text(bound).assured("a valid observation bound");
+    let bound = parse_duration_text(&bound).assured("a valid observation bound");
     let deadline = Instant::now() + bound;
-    while !holds().await {
+    loop {
         nervix_primitives::task::consume_budget().await;
+        let undecided = page
+            .evaluate::<(), usize>(READ_UNDECIDED_UPLOADS, None::<&()>)
+            .await
+            .assured("the browser lists the page's requests");
+        if undecided >= count {
+            return;
+        }
         assert!(
             Instant::now() < deadline,
-            "the web console showed no {what} within {bound:?}"
+            "the web console received {undecided} upload answers without a leader within \
+             {bound:?}, not {count}"
         );
         sleep(Duration::from_millis(20)).await;
     }

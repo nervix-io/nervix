@@ -39,9 +39,10 @@ Feature: The web console continues when the event it waits for happens
     And within "20s" of timestamp placeholder "leadership moved" selector ".subscription-tab[data-subscription-name='watching'][data-subscription-state='active']" contains "ITEMS"
     And within "20s" of timestamp placeholder "leadership moved" selector ".terminal" contains "created domain 'created_after_move'"
 
-  # Without its peers the leader cannot confirm its lease, so it answers that it cannot act as one, and
-  # nothing would tell the console when it can. The operator leaves a command, an upload and a restore
-  # waiting, and cancels an earlier upload. The leader the session names next is the event they need.
+  # The leader that serves the page is cut off from its peers, so it can decide nothing the operator
+  # starts, and the others elect another leader. Once it learns that, it answers that it does not lead
+  # and sends the session on: that is the event the command, the upload and the restore wait for. An
+  # upload the operator cancelled meanwhile is not sent again.
   Scenario: A command, an upload and a restore left without a leader continue at the next one
     Given node-1 starts with web-console-retry-max-backoff = 60s
     And node-1 starts with web-console-retry-backoff = 60s
@@ -74,39 +75,37 @@ Feature: The web console continues when the event it waits for happens
       CREATE RESOURCE waiting_bundle;
       """
     Then the current leader node is saved as placeholder "old_leader"
-    And a node other than placeholder "old_leader" is saved as placeholder "new_leader"
-    And a node other than placeholders "old_leader" and "new_leader" is saved as placeholder "bystander"
+    And a node other than placeholder "old_leader" is saved as placeholder "peer"
     When the CLI backs up "domain {{domain}}" from node "{{old_leader}}" into "waiting.nvxb" reporting JSON
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
     When the web console is opened on node "{{old_leader}}"
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
     And selector ".nav-item.resources" contains "waiting_bundle"
-    When node "{{new_leader}}" is stopped
-    And node "{{bystander}}" is stopped
-    And selector ".nav-item.resources:has-text('waiting_bundle')" is clicked
+    Given node "{{old_leader}}" refuses its next resource upload start as a leader that could not confirm its lease
+    When selector ".nav-item.resources:has-text('waiting_bundle')" is clicked
     And selector ".resource-dialog .file-upload-input" uploads resource directory "cancelled_upload"
-    Then within "30s" 1 upload answer without a leader reached the web console
+    Then within "20s" 1 upload answer without a leader reached the web console
     When selector ".resource-dialog .dialog-close" is clicked
     Then selector ".resource-dialog" does not exist
+    When consensus connectivity for node "{{old_leader}}" is blocked
+    Then node "{{peer}}" eventually reports a leader other than "{{old_leader}}"
     When selector ".nav-item.resources:has-text('waiting_bundle')" is clicked
     And selector ".resource-dialog .file-upload-input" uploads resource directory "kept_upload"
-    Then within "30s" 2 upload answers without a leader reached the web console
-    When selector ".backup-menu-button" is clicked by script
+    And selector ".prompt-row input" is filled with "CREATE DOMAIN created_after_election;"
+    And selector ".prompt-row input" is pressed with "Enter"
+    And selector ".backup-menu-button" is clicked by script
     And selector ".backup-tab[data-tab='restore']" is clicked by script
     And selector ".restore-file" is given backup archive "waiting.nvxb"
     And selector ".restore-domain" is filled with "{{domain}}"
     And selector ".restore-target" is filled with "{{domain}}_copy"
     And selector ".restore-dry-run" is clicked by script
-    Then within "30s" an attempt of the web console's restore has ended
-    When selector ".prompt-row input" is filled with "CREATE DOMAIN created_after_election;"
-    And selector ".prompt-row input" is pressed with "Enter"
-    Then selector ".terminal" contains "topology: not-a-leader"
-    When node "{{new_leader}}" is started until public observation is available
-    And leadership is transferred from node "{{old_leader}}" to node "{{new_leader}}"
-    And the current time is saved as timestamp placeholder "leadership moved"
-    Then within "20s" of timestamp placeholder "leadership moved" selector ".terminal" contains "created domain 'created_after_election'"
-    And within "20s" of timestamp placeholder "leadership moved" selector ".resource-upload-status" contains "uploaded resource version 1"
-    And within "20s" of timestamp placeholder "leadership moved" selector ".restore-status" contains "dry run planned"
+    Then selector ".restore-progress-text" reports backup archive "waiting.nvxb" sent in full
+    When the web console loses its restore connection
+    And consensus connectivity for node "{{old_leader}}" is restored
+    And the current time is saved as timestamp placeholder "leadership learned"
+    Then within "20s" of timestamp placeholder "leadership learned" selector ".terminal" contains "created domain 'created_after_election'"
+    And within "20s" of timestamp placeholder "leadership learned" selector ".resource-upload-status" contains "uploaded resource version 1"
+    And within "20s" of timestamp placeholder "leadership learned" selector ".restore-status" contains "dry run planned"
     And selector ".resource-version-row[data-version='1'] .resource-file-list" contains "kept.txt"
     And selector ".resource-version-row[data-version='2']" does not exist
 
