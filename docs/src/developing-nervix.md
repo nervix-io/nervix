@@ -594,17 +594,19 @@ For test runs:
 just test
 ```
 
-For a registered sequential proof, first run `just install-kani` to build the pinned Kani
-driver with the host's compiler wrapper. `just validate-kani` checks the inventory without
-running a solver. `just test-kani relay-exact-fit` checks the production relay budget decision
-for every positive `u64` limit and every used count below that limit when the requested weight
-equals the remaining room. The result includes the exact target, assumptions, three reachable
-boundary witnesses, the verifier and solver versions, and any counterexample under
-`target/kani/results`. The filter selects every proof whose identifier contains it, so
-`just test-kani relay` also checks the relay's whole admission precedence, its packed budget word
-in both directions and its publication slot keys. The typed evidence reader lives in the separate
-`tools/nervix-lint` workspace and writes a normalized JSON record beside the raw verifier report.
-A proof establishes only its stated sequential decision; use the relay's unit, public scenario and
+[Kani Proofs](./kani-proofs.md) owns when a decision needs a proof, what a proof establishes and how
+to write, qualify and reproduce one; this section gives the commands and the CI budget. For a
+registered sequential proof, first run `just install-kani` to build the pinned Kani driver with the
+host's compiler wrapper. `just validate-kani` checks the inventory without running a solver. `just
+test-kani relay-exact-fit` checks the production relay budget decision for every positive `u64`
+limit and every used count below that limit when the requested weight equals the remaining room. The
+result includes the exact target, assumptions, three reachable boundary witnesses, the verifier and
+solver versions, and any counterexample under `target/kani/results`. The filter selects every proof
+whose identifier contains it, so `just test-kani relay` also checks the relay's whole admission
+precedence, its packed budget word in both directions, the inline decisions its writer makes on that
+word and its publication slot keys. The typed evidence reader lives in the separate
+`tools/nervix-lint` workspace and writes a normalized JSON record beside the raw verifier report. A
+proof establishes only its stated sequential decision; use the relay's unit, public scenario and
 concurrency checks for delivery and interleavings.
 
 Each run also writes `run.json` beside the evidence of its attempt: the revision and whether its
@@ -1558,8 +1560,8 @@ request without the label still checks the book's structure and its tooling.
 
 ### Credential Storage Release Note
 
-This revision requires the `raft_c67026b2411fc7c0_*` consensus namespace
-and `ClusterState` encoding 94. A stored state with a different namespace or encoding fails with
+This revision requires the `raft_8f685aef7a7c4c16_*` consensus namespace
+and `ClusterState` encoding 95. A stored state with a different namespace or encoding fails with
 `invalid consensus record storage; recreate the node's stored state` before user records or log
 entries are decoded. Recreate the node's stored state; no credential conversion is performed.
 User backup records require version 3 and contain the complete typed credential and the user's

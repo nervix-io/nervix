@@ -235,6 +235,7 @@ checks = [
   "application::domain_clock::attachments::tests::modeled::shuttle_a_replaced_registration_leaves_nothing_behind",
   "cluster::peer_health_watcher::shuttle_tests::shuttle_a_policy_change_racing_a_retained_health_wait_is_never_missed",
   "cluster::run_probes::shuttle_tests::shuttle_a_first_answer_racing_a_retained_wait_is_never_missed",
+  "cluster::run_probes::shuttle_tests::shuttle_a_first_failure_racing_an_unreachable_wait_is_never_missed",
   "cluster::subscription_interest_shuttle_tests::shuttle_a_withdrawal_racing_a_relay_owners_wait_is_never_missed",
   "runtime::backup_capture_fence::shuttle_tests::shuttle_backup_cut_includes_pre_cut_branch_publication",
   "runtime::backup_state::branch_state_shuttle_tests::shuttle_a_forced_deduplicator_publication_holds_every_key_acknowledged_before_the_cut",
@@ -459,6 +460,7 @@ checks = [
   "runtime_ack::shuttle_tests::parked_remote_progress_survives_a_racing_heartbeat_and_resumes_once",
   "runtime_ack::shuttle_tests::wait_release_racing_the_last_active_ack_holds_domain_and_ingestor_handoff_once",
   "shuttle_selection_tests::shuttle_a_vocabulary_atomic_is_a_scheduling_point_in_the_server_build",
+  "state_inspection_cursor::shuttle_tests::shuttle_a_rotation_while_continuations_are_sealed_and_opened_seals_each_under_one_generation",
 ]
 name = "nervix-server"
 

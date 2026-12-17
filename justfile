@@ -6020,6 +6020,11 @@ test-chaos-correctness-harness:
 test-chaos-alteration-handover:
     exec bash scripts/chaos/tests/alteration-handover-self-test.sh
 
+# Run the acknowledgements observations with only the required run tools on the PATH, and the setup
+# error of a wait that needs any other program, without the other external harness checks.
+test-chaos-acknowledgements:
+    exec bash scripts/chaos/tests/acknowledgements-self-test.sh
+
 # Run the correlator-comparison option checks, its fixture generator, its expected pairs and its
 # verdict over the reported comparison failures without the other external harness checks.
 test-chaos-correlator-comparison:

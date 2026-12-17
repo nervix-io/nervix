@@ -62,7 +62,7 @@ use crate::{
         MaterializedStateCapture, StatePageReadError,
         state_inspection_exchange::{receive_materialized_page, stream_materialized_page},
     },
-    state_inspection_cursor::StateInspectionCursor,
+    state_inspection_cursor::{ContinuationScope, InspectedState, StateInspectionCursor},
 };
 
 /// A channel holds at least one message, even for a relay with no unit to report.
@@ -93,6 +93,11 @@ struct InspectionPlan {
     rows: usize,
     sections: usize,
     cursor: Option<StateInspectionCursor>,
+    /// The continuation secret this node applied when the read was planned, which seals the
+    /// continuation the read issues.
+    secret: Option<nervix_consensus::ContinuationSecret>,
+    /// The read a continuation of this plan belongs to.
+    continuation_scope: ContinuationScope,
     limits: SessionLimits,
     moving_partitions: Option<nervix_models::ResolvedParametrizerPartitions>,
     /// The read's deadline, which each page's exchange and the owner's capture end at; absent for a
@@ -502,20 +507,26 @@ impl SessionServiceImpl {
             return Err(StateInspectionRejection::InvalidLimit);
         }
         let token = page.and_then(|page| page.after.as_deref());
+        let secret = self.inner.consensus.continuation_secret();
+        let scope = ContinuationScope::new(
+            InspectedState::MaterializedRelay,
+            domain.clone(),
+            NodeRef::new(ModelKind::Relay, name.clone()),
+            selection,
+        );
         let cursor = match token {
-            Some(token) => Some(
-                StateInspectionCursor::decode(token, limits.string_bytes()).map_err(|error| {
-                    inspection_refusal(error, StateInspectionRejection::StaleContinuation)
-                })?,
-            ),
+            Some(token) => Some(self.open_continuation::<StateInspectionCursor>(
+                secret.as_ref(),
+                &scope,
+                token,
+                limits.string_bytes(),
+            )?),
             None => None,
         };
+        // The seal bound the continuation to this domain, relay and selector.
         if cursor.as_ref().is_some_and(|cursor| {
-            cursor.domain != *domain
-                || cursor.entity != NodeRef::new(ModelKind::Relay, name.clone())
-                || cursor.schema != relay.placed.node.schema_fingerprint
+            cursor.schema != relay.placed.node.schema_fingerprint
                 || cursor.control_revision != state.revision
-                || cursor.selection != selection
         }) {
             return Err(StateInspectionRejection::StaleContinuation);
         }
@@ -552,6 +563,8 @@ impl SessionServiceImpl {
                 .get()
                 .min(limits.collection_entries()),
             cursor,
+            secret,
+            continuation_scope: scope,
             limits,
             moving_partitions,
             deadline,
@@ -765,20 +778,20 @@ impl SessionServiceImpl {
             return Err(StateInspectionRejection::StaleContinuation);
         }
         let continuation = if more {
+            let cursor = StateInspectionCursor {
+                schema: plan.scheduled.node.schema_fingerprint,
+                control_revision: plan.control_revision,
+                generations,
+                position: position.ok_or(StateInspectionRejection::ReplyTooLarge)?,
+            };
             Some(
-                StateInspectionCursor {
-                    domain: plan.domain.clone(),
-                    entity: NodeRef::new(ModelKind::Relay, plan.relay.clone()),
-                    schema: plan.scheduled.node.schema_fingerprint,
-                    control_revision: plan.control_revision,
-                    generations,
-                    selection: plan.selection,
-                    position: position.ok_or(StateInspectionRejection::ReplyTooLarge)?,
-                }
-                .encode(plan.limits.string_bytes())
-                .map_err(|error| {
-                    inspection_refusal(error, StateInspectionRejection::ReplyTooLarge)
-                })?,
+                self.seal_continuation(
+                    plan.secret.as_ref(),
+                    &plan.continuation_scope,
+                    &cursor,
+                    plan.limits.string_bytes(),
+                )
+                .await?,
             )
         } else {
             None

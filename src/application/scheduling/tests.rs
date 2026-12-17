@@ -14,8 +14,7 @@
 use std::collections::BTreeSet;
 
 use nervix_models::{
-    ClusterNodeName, DomainName, Model, ModelKind, NodePlacement, ScheduledDomain, ScheduledUnit,
-    WasmStateGenerations,
+    ClusterNodeName, DomainName, Model, ModelKind, ScheduledDomain, WasmStateGenerations,
 };
 use nonzero_ext::nonzero;
 
@@ -23,24 +22,10 @@ use super::super::{
     ownership_handoff::{DrainMove, prefer_former_owners_as_replicas},
     session_service::SessionServiceImpl,
     test_fixtures::{
-        named, node_named, placement_group, placement_member, scheduled_node, scheduled_node_on,
+        named, node_named, placement, placement_group, placement_member, scheduled_node,
+        scheduled_node_on, single_unit,
     },
 };
-
-/// Where the node at `index` of the domain's Models runs its units.
-fn placement(scheduled: &ScheduledDomain, index: usize) -> &NodePlacement {
-    let (identity, _) = scheduled
-        .schedule
-        .nodes
-        .get_index(index)
-        .expect("the fixture schedules this many nodes");
-    scheduled.placement.of(identity)
-}
-
-/// The one unit of the node at `index` of the domain's Models.
-fn single_unit(scheduled: &ScheduledDomain, index: usize) -> &ScheduledUnit {
-    placement(scheduled, index).single_unit()
-}
 
 /// The node the domain's first hard group runs on.
 fn group_host(scheduled: &ScheduledDomain) -> Option<&ClusterNodeName> {

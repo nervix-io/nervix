@@ -24,6 +24,12 @@ use super::*;
 
 const JOINS: &str = "Shuttle fails an execution when a model thread panics";
 
+/// Whether `slot` has learned that failover replaced the owner it delivers to.
+fn route_withdrawn(slot: &RelayOutboundSlot) -> bool {
+    use futures_util::FutureExt as _;
+    slot.route_withdrawn().now_or_never().is_some()
+}
+
 #[test]
 fn shuttle_forced_routing_fence_cancels_racing_bindings_until_successor_publication() {
     check_interleavings(|| {
@@ -38,16 +44,23 @@ fn shuttle_forced_routing_fence_cancels_racing_bindings_until_successor_publicat
             })
         });
         let fencing = channels.clone();
-        let fence = thread::spawn(move || fencing.fence_routing_of(&[Unit::SINGLE]));
+        let fence = thread::spawn(move || {
+            fencing.fence_routing_of(&[Unit::SINGLE], &[Unit::SINGLE]);
+        });
         let racing = producer.join().assured(JOINS);
         fence.join().assured(JOINS);
         assert!(retained.cancellation().is_cancelled());
         assert!(racing.cancellation().is_cancelled());
+        // The fence moved the owner: the ingress, which delivers to it, learns that failover
+        // replaced it, and the outbound channel, which delivers to a consumer, does not.
+        assert!(route_withdrawn(&retained));
+        assert!(!route_withdrawn(&racing));
         let during = channels.bind_relay(&None, Unit::SINGLE).ingress();
         assert!(during.cancellation().is_cancelled());
         channels.replace_destinations();
         let successor = channels.bind_relay(&None, Unit::SINGLE).ingress();
         assert!(!successor.cancellation().is_cancelled());
+        assert!(!route_withdrawn(&successor));
         assert!(retained.cancellation().is_cancelled());
         assert!(racing.cancellation().is_cancelled());
         assert!(during.cancellation().is_cancelled());
@@ -234,7 +247,9 @@ fn shuttle_fencing_one_partition_holds_only_its_bindings_until_successor_publica
                 .ingress()
         });
         let fencing = channels.clone();
-        let fence = thread::spawn(move || fencing.fence_routing_of(&[Unit::partition(0)]));
+        let fence = thread::spawn(move || {
+            fencing.fence_routing_of(&[Unit::partition(0)], &[Unit::partition(0)]);
+        });
         let staying_slot = producer.join().assured(JOINS);
         fence.join().assured(JOINS);
 

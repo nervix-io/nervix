@@ -234,7 +234,10 @@ For materialized relay inspection, read [Relay → Inspect Materialized State](.
 for selector, LIMIT/AFTER and FORMAT clause order, typed rows, sensitivity and stale continuations.
 Use `DESCRIBE RELAY <relay>` for per-unit branch, row and byte counts.
 Before explaining a refusal, a count or a continuation of any `SHOW ... STATE` read, read
-[State Inspection](../../../docs/src/state-inspection.md) for how the read is answered.
+[State Inspection](../../../docs/src/state-inspection.md) for how the read is answered. A
+continuation is sealed: pass it back verbatim, never decode or build one, and expect
+`stale_continuation` after `ROTATE CONTINUATION SECRET;`, which [State Inspection →
+Continuations](../../../docs/src/state-inspection.md#continuations) describes.
 For the rows a reorderer holds or a correlator's pending records, read
 [Processors → Inspect Held Rows](../../../docs/src/processors.md#inspect-held-rows) and
 [Inspect Pending Records](../../../docs/src/processors.md#inspect-pending-records); they take the
