@@ -130,6 +130,7 @@ impl Runtime {
             restore_staging_max_bytes,
             fault_injection,
             temp_dir,
+            listener_accept_retry_delay,
         } = environment;
         let state_snapshot_interval = settings.state_snapshot_interval();
         let restore_staging_max_bytes = restore_staging_max_bytes.as_u64();
@@ -184,6 +185,7 @@ impl Runtime {
             inner: Arc::new(RuntimeInner {
                 data_plane: settings.data_plane,
                 connector_host: settings.connector_host,
+                listener_accept_retry_delay,
                 vm_settings: settings.vm,
                 udf_settings: settings.udf,
                 inspection_instances: AtomicU64::new(0),

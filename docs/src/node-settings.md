@@ -81,7 +81,7 @@ that HTTP connectors may use.
 | `--public-listener-http1-request-head-timeout` | 30 s | Complete HTTP/1 request head |
 | `--public-listener-tls-handshake-timeout` | 10 s | HTTPS, console TLS and gRPC TLS handshake |
 | `--public-listener-io-idle-timeout` | 60 s | Accepted public I/O without read or write byte progress, except while an HTTP endpoint prepares a request's answer |
-| `--listener-accept-retry-delay` | 100 ms | Public and interconnect accepts after a node-local failure |
+| `--listener-accept-retry-delay` | 100 ms | Public, interconnect and ZeroMQ listening socket accepts after a node-local failure |
 | `--public-listener-http1-keepalive` | true | HTTP/1 connection reuse |
 | `--endpoint-http-max-request-body-bytes` | 32 MiB | Complete HTTP endpoint payload, including chunked input |
 | `--endpoint-http-request-body-copy-unit-bytes` | 64 KiB | Body bytes one cooperative unit of a body move copies before it yields, at most 64 KiB |
@@ -1875,7 +1875,8 @@ A control that several services read stays one setting, named for the scope it a
 its help names every service it reaches. The `--public-listener-*` controls are read by the graph
 endpoints, the web console and the observability listener, and the TCP, idle and TLS handshake ones
 also by the session server; `--listener-accept-retry-delay` is read by the public and interconnect
-listeners ([Listener Bounds](#listener-bounds) lists each scope). A shared control is not split into
+listeners and by the listening sockets of ZeroMQ clients ([Listener Bounds](#listener-bounds) lists
+each scope). A shared control is not split into
 one option per consumer, and an option named for one consumer never governs another.
 
 A node that serves native client sessions and graph endpoints over HTTPS shows the rule:
