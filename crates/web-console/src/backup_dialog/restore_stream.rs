@@ -45,11 +45,12 @@ use nervix_models::{ArchiveDigest, CommandExecutionReference, RestoreArchive, Ti
 use thiserror::Error;
 use url::Url;
 
-use super::{
-    browser::{ArchiveFile, Browser, CallSocket as _, Received},
+use super::browser::{ArchiveFile, Browser, CallSocket as _, Received};
+use crate::{
+    pacing::ConsolePacing,
     redirect_chain::{NextAttempt, RedirectChain},
+    web_console_websocket_url_from_base,
 };
-use crate::{pacing::ConsolePacing, web_console_websocket_url_from_base};
 
 /// Archive bytes one read of the file digests at a time.
 #[cfg_attr(

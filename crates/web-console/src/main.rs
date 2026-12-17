@@ -83,6 +83,7 @@ mod command_retry;
 mod create_dialog;
 mod node_panel;
 mod pacing;
+mod redirect_chain;
 mod request_handoff;
 mod resource_upload;
 mod tab_restoration;

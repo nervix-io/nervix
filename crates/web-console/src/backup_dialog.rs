@@ -27,7 +27,6 @@ mod archive_download;
 mod backup_draft;
 mod browser;
 mod pending_backup;
-mod redirect_chain;
 mod reports;
 mod restore_draft;
 mod restore_stream;

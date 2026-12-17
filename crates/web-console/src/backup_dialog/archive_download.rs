@@ -27,11 +27,12 @@ use nervix_client_wire::{
 use nervix_models::{ArchiveDigest, BackupArchiveSummary, CommandExecutionReference};
 use thiserror::Error;
 
-use super::{
-    browser::{Browser, CallSocket as _, DownloadedArchive, Received},
+use super::browser::{Browser, CallSocket as _, DownloadedArchive, Received};
+use crate::{
+    pacing::ConsolePacing,
     redirect_chain::{NextAttempt, RedirectChain},
+    web_console_websocket_url_from_base,
 };
-use crate::{pacing::ConsolePacing, web_console_websocket_url_from_base};
 
 /// Why a backup's archive was not downloaded. The backup itself completed either way.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
