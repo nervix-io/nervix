@@ -562,6 +562,32 @@ fn a_session_constructed_while_another_is_held_is_a_second_session() {
 }
 
 #[test]
+fn every_session_connection_counts_whatever_became_of_it() {
+    let sessions_beside_streams = record(
+        vec![
+            json!({ "address": LEADER, "path": CONSOLE_SESSION_PATH,
+                    "opened": 1, "connected": 2, "released": 4,
+                    "frames": [frame(3, serving())] }),
+            // The node did not answer, so this one never opened.
+            json!({ "address": LEADER, "path": CONSOLE_SESSION_PATH,
+                    "opened": 5, "connected": null, "released": 6, "frames": [] }),
+            json!({ "address": LEADER, "path": CONSOLE_SESSION_PATH,
+                    "opened": 7, "connected": 8, "released": null,
+                    "frames": [frame(9, serving())] }),
+            json!({ "address": LEADER, "path": CONSOLE_BACKUP_DOWNLOAD_PATH,
+                    "opened": 10, "connected": 11, "released": 13,
+                    "frames": [frame(12, download_completed())] }),
+            json!({ "address": LEADER, "path": CONSOLE_RESTORE_PATH,
+                    "opened": 14, "connected": 15, "released": 16, "frames": [] }),
+        ],
+        &[],
+    );
+
+    assert_eq!(sessions_beside_streams.session_connection_count(), 3);
+    assert_eq!(record(Vec::new(), &[]).session_connection_count(), 0);
+}
+
+#[test]
 fn a_session_must_start_where_the_page_was_opened_and_follow_its_redirect() {
     let started_elsewhere = record(
         vec![json!({ "address": LEADER, "path": CONSOLE_SESSION_PATH,

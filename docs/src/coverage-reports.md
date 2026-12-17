@@ -302,7 +302,8 @@ job's time limit keeps what its build stored. The jobs upload `lcov.info`, `comp
 `coverage-loom` and `coverage-turmoil`, whatever the verdict. The `kani` job, which runs only for a
 pull request labeled `kani`, is no producer: a proof establishes its claim for every input within
 its bounds rather than executing lines, so neither the ordinary report nor the full union reads its
-results, which stay in its own `kani-results` artifact. The [ordinary workspace
+results, which stay in its own `kani-results` artifact ([Kani
+Proofs](./kani-proofs.md#proof-evidence-and-coverage)). The [ordinary workspace
 report](#the-ordinary-workspace-report) merges ordinary collections only; mode reports describe
 modeled or diagnostic execution and retain separate attribution, which the [full workspace
 union](#the-full-workspace-union) keeps when it combines them. `just coverage-shuttle <output>

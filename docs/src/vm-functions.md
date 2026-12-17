@@ -277,8 +277,10 @@ constant that fails. The folder is deliberately small. It folds only:
 - among binary operators, comparisons, `AND`, `OR`, and `+` and `-` over two `DURATION` values
 - among unary operators, `NOT` and `-` over a `DURATION`
 
-Casts, numeric arithmetic, membership, ranges, JSON, and every other builtin are never folded. No
-`DATETIME` is a literal, so no other temporal form meets two folded values.
+Casts, numeric arithmetic, ranges, JSON, and every other builtin are left to execution. Membership
+prepares its constant elements at compilation and can answer a literal null probe from the set's
+null membership. Equality folding compares literal and typed nulls by the same rule as execution.
+A `DATETIME` value reaches a constant expression through a conversion.
 
 Folding applies the catalog's value contracts rather than calling the runtime kernels, so a folded
 call and an executed call agree by construction. The duration operators fold through
@@ -871,8 +873,10 @@ cases:
 - **Numeric comparisons.** Arrow's comparison kernels order floats by the IEEE 754 total order.
   Plexus comparison is IEEE 754 equality and ordering, in which NaN equals nothing and the two zeros
   are equal. `numeric::Comparison` evaluates every numeric comparison, integers included, over the
-  value buffers. `IS DISTINCT FROM`, `nullif`, list `contains`, `IN`, `greatest`, `least`, and
-  `clamp` apply the same float rules.
+  value buffers. All four equality spellings share the numeric equality result. Simple `CASE`,
+  `nullif`, and membership use the same equality rule. List `contains` uses IEEE equality for
+  present values. `greatest`, `least`, and `clamp` follow the ordering contracts in the
+  [expression reference](filter-map-functions.md#extrema).
 - **Arithmetic.** Arrow's wrapping or erroring arithmetic cannot report which rows failed. The
   checked lanes described below compute arithmetic instead.
 - **List `sum` and fixed-width float `dot`.** These keep ordered accumulation, checked integer
@@ -1004,9 +1008,11 @@ records the generated instructions and interleaved Criterion rounds of the expli
 
 ### Nulls, NaN, Overflow, And Unicode
 
-- **Nulls.** A strict kernel's result is null wherever any operand is null. Membership
-  and length results reuse the input's null buffer as it is. `IS [NOT] DISTINCT FROM` combines both
-  validity bitmaps into a never-null result.
+- **Nulls.** A strict kernel's result is null wherever any operand is null. Length reuses the
+  input's validity. Equality uses the operands' validity and the comparison of present values to
+  produce a required Boolean for each lane. A prepared membership set records whether it includes
+  null. The kernel selects the lookup strategy once per batch and adjusts the result bitmap in
+  place for missing values.
 - **Cast failures.** A strict cast runs Arrow's safe cast, which nulls a value it cannot convert. It
   then reports the rows that became null without being null in the input, and skips that check
   when the null counts are equal. `TRY_CAST` keeps those nulls silently.

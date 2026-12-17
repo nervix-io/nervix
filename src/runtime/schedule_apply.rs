@@ -937,11 +937,13 @@ impl Runtime {
                             unit: *unit,
                             partitioning: services.partitioning,
                             state,
-                            retention: activation_plan
+                            parametrizer: activation_plan
                                 .relays
                                 .get(&relay)
                                 .verified("the domain plan covers every scheduled relay")
-                                .retention,
+                                .parametrization
+                                .parametrizer()
+                                .cloned(),
                             receiver,
                             transition: UnitPartitionTransition::of(desired_node, *unit),
                             parked_capacity: services.owner_capacity(),
@@ -978,13 +980,15 @@ impl Runtime {
                     if !services.declares_unit(*unit) {
                         continue;
                     }
-                    let retention = activation_plan
+                    let parametrizer = activation_plan
                         .relays
                         .get(&relay)
                         .verified("the domain plan covers every scheduled relay")
-                        .retention;
+                        .parametrization
+                        .parametrizer()
+                        .cloned();
                     let task = self
-                        .spawn_relay_owner_task(domain, &relay, *unit, services, retention)
+                        .spawn_relay_owner_task(domain, &relay, *unit, services, parametrizer)
                         .change_context_lazy(build)?;
                     if let Some(mut execution) = self.inner.executions.get_mut(domain) {
                         execution

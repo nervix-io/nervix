@@ -30,6 +30,7 @@ use crate::{
         ALL_OUTCOME_UNCERTAINTIES, ALL_PROCESSING_FAILURES, ALL_PRODUCER_ADMISSIONS,
         ALL_PRODUCER_CREDIT_REFUSALS, ALL_PRODUCER_END_REASONS, ALL_PRODUCER_REFUSALS,
     },
+    refused_open::{ALL_REFUSAL_RECOVERIES, ALL_REFUSED_OPEN_KINDS},
     reply::{
         ALL_CANCEL_STATES, ALL_CANCELLATION_STAGES, ALL_INSPECTION_REJECTIONS,
         ALL_REQUEST_REJECTIONS, ALL_SUGGESTION_KINDS,
@@ -175,6 +176,8 @@ fn every_enum_maps_exactly_to_its_schema_enum() {
         wire::ProducerAdmission::ENUM_VALUES,
     );
     assert_exact_mapping(ALL_PRODUCER_REFUSALS, wire::ProducerRefusal::ENUM_VALUES);
+    assert_exact_mapping(ALL_REFUSAL_RECOVERIES, wire::RefusalRecovery::ENUM_VALUES);
+    assert_exact_mapping(ALL_REFUSED_OPEN_KINDS, wire::RefusedOpenKind::ENUM_VALUES);
     assert_exact_mapping(
         ALL_EMITTER_OPEN_REFUSALS,
         wire::EmitterOpenRefusal::ENUM_VALUES,
@@ -369,6 +372,14 @@ fn every_undeclared_enum_byte_is_refused() {
     assert_undeclared_refused::<nervix_models::ClientProducerRefusal, _>(
         wire::ProducerRefusal::ENUM_MAX,
         wire::ProducerRefusal,
+    );
+    assert_undeclared_refused::<crate::RefusalRecovery, _>(
+        wire::RefusalRecovery::ENUM_MAX,
+        wire::RefusalRecovery,
+    );
+    assert_undeclared_refused::<crate::RefusedOpenKind, _>(
+        wire::RefusedOpenKind::ENUM_MAX,
+        wire::RefusedOpenKind,
     );
     assert_undeclared_refused::<nervix_models::ClientProcessingFailure, _>(
         wire::ProcessingFailure::ENUM_MAX,

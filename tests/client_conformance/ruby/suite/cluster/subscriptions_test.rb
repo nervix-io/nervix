@@ -90,6 +90,9 @@ module RubySuite
         assert_instance_of NX::RestorationFailure, failure
         assert_equal NX::RestorationCause::UNAVAILABLE, failure.cause
         refute_empty failure.message
+        # Nothing announces the end of this refusal, so the session opens the subscription again
+        # after a declared retry; a wait for an event has no length.
+        assert_equal NX::RestorationWait::RETRY, failure.wait
         assert_operator failure.retry_after_nanos, :>, 0
         # Keep the subscription and let a later opening succeed.
         after = nil

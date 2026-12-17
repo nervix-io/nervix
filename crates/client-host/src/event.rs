@@ -18,7 +18,7 @@ use std::time::Duration;
 use arch_into::ArchInto as _;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::{
-    DomainClockRestorationCause, SubscriptionEvent, SubscriptionRestorationCause,
+    DomainClockRestorationCause, RestorationWait, SubscriptionEvent, SubscriptionRestorationCause,
     wire::{CellView, CellsView, RowBatchView, SubscriptionEndReason},
 };
 use nervix_models::{ParseAsType, SchemaField};
@@ -106,6 +106,49 @@ impl From<DomainClockRestorationCause> for RestorationCause {
             DomainClockRestorationCause::Rejected(_) => Self::Rejected,
             DomainClockRestorationCause::Failed => Self::Failed,
         }
+    }
+}
+
+/// What a restoration the session refused for now waits for before the library sends it again,
+/// with its stable values. Only [`Self::Retry`] has a length, which
+/// [`declared_retry`] reads; every other wait ends at its event. A clock's restoration never waits
+/// for `Announcement`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum RestorationWaitKind {
+    /// The server announces when the cause of the refusal has passed.
+    Announcement = 1,
+    /// The session's transaction ends.
+    TransactionEnd = 2,
+    /// One of the session's requests in flight has its terminal reply.
+    RequestAnswered = 3,
+    /// Nothing announces the cause's end: the library sends the restoration again after a declared
+    /// retry.
+    Retry = 4,
+}
+
+impl From<RestorationWait> for RestorationWaitKind {
+    fn from(wait: RestorationWait) -> Self {
+        match wait {
+            RestorationWait::Announcement => Self::Announcement,
+            RestorationWait::TransactionEnd => Self::TransactionEnd,
+            RestorationWait::RequestAnswered => Self::RequestAnswered,
+            RestorationWait::Retry { .. } => Self::Retry,
+        }
+    }
+}
+
+/// How long the library waits before it sends a restoration again, when `wait` is a declared
+/// retry. A wait for an event has no length, and reading one is a type failure.
+pub fn declared_retry(wait: RestorationWait) -> Result<Duration, Failure> {
+    match wait {
+        RestorationWait::Retry { after } => Ok(after),
+        RestorationWait::Announcement
+        | RestorationWait::TransactionEnd
+        | RestorationWait::RequestAnswered => Err(Failure::new(
+            FailureKind::Type,
+            "the restoration waits for an event, not a declared retry",
+        )),
     }
 }
 
@@ -311,10 +354,20 @@ impl Event {
         }
     }
 
-    /// How long the client will wait before its next restoration attempt.
+    /// What the client waits for before its next restoration attempt.
+    pub fn restoration_wait(&self) -> Result<RestorationWaitKind, Failure> {
+        Ok(RestorationWaitKind::from(self.restoration_failure_wait()?))
+    }
+
+    /// How long the client waits before its next restoration attempt, when it waits for a declared
+    /// retry.
     pub fn restoration_retry_after(&self) -> Result<Duration, Failure> {
+        declared_retry(self.restoration_failure_wait()?)
+    }
+
+    fn restoration_failure_wait(&self) -> Result<RestorationWait, Failure> {
         match &self.event {
-            SubscriptionEvent::RestorationFailed(failure) => Ok(failure.retry_after),
+            SubscriptionEvent::RestorationFailed(failure) => Ok(failure.wait),
             _ => Err(Failure::new(
                 FailureKind::Type,
                 "the event carries no restoration failure",

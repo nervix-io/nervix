@@ -300,9 +300,29 @@ fn restoration(
         "restore refused: precise cause"
     );
     let wait = env
-        .call_method(&restored, jni_str!("waitNanos"), jni_sig!("()J"), &[])?
+        .call_method(
+            &restored,
+            jni_str!("restorationWait"),
+            jni_sig!("()Lio/nervix/client/Nervix$RestorationWait;"),
+            &[],
+        )?
+        .l()?;
+    assert_eq!(
+        JavaConstant::read(env, &wait)?,
+        JavaConstant::expected(4, "RETRY")
+    );
+    let retry_after = env
+        .call_method(
+            &restored,
+            jni_str!("retryAfterNanos"),
+            jni_sig!("()Ljava/lang/Long;"),
+            &[],
+        )?
+        .l()?;
+    let retry_after = env
+        .call_method(&retry_after, jni_str!("longValue"), jni_sig!("()J"), &[])?
         .j()?;
-    assert_eq!(wait, 7_000_000_009);
+    assert_eq!(retry_after, 7_000_000_009);
     let restored_cause = env
         .call_method(
             &restored,
@@ -333,7 +353,9 @@ fn restoration_events_keep_the_complete_message_and_physical_wait() {
             domain: "example".try_into().assured("the domain name is valid"),
             cause: nervix_client_core::DomainClockRestorationCause::InTransaction,
             message: "restore refused: precise cause".into(),
-            retry_after: std::time::Duration::from_nanos(7_000_000_009),
+            wait: nervix_client_core::RestorationWait::Retry {
+                after: std::time::Duration::from_nanos(7_000_000_009),
+            },
         });
         restoration(
             env,
@@ -351,7 +373,9 @@ fn restoration_events_keep_the_complete_message_and_physical_wait() {
             },
             cause: nervix_client_core::SubscriptionRestorationCause::Unavailable,
             message: "restore refused: precise cause".into(),
-            retry_after: std::time::Duration::from_nanos(7_000_000_009),
+            wait: nervix_client_core::RestorationWait::Retry {
+                after: std::time::Duration::from_nanos(7_000_000_009),
+            },
         });
         let event =
             nervix_client_host::Event::new(event).assured("the restoration event needs no rows");

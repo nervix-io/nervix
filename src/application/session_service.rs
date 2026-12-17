@@ -244,6 +244,10 @@ pub(in crate::application) struct SessionServiceInner {
     pub(in crate::application) client_producers: ClientProducerRouter,
     /// Routes each client emitter consumer to its current execution owner.
     pub(in crate::application) client_consumers: ClientConsumerRouter,
+    /// Learns when the client endpoints the refused opens of this node's sessions wait for
+    /// execute, and answers other nodes that wait for this node's own.
+    pub(in crate::application) client_endpoint_availability:
+        super::client_endpoint_availability::ClientEndpointAvailability,
     pub(in crate::application) service_tasks: ServiceTasks,
     pub(in crate::application) authentication_pacing: AuthenticationPacing,
     pub(in crate::application) authentication_salts: AuthenticationSalts,
@@ -290,6 +294,8 @@ pub(in crate::application) struct SessionServiceInner {
     /// The verified archives this node's restores read, until each restore finishes or its retry
     /// validity ends.
     pub(in crate::application) restore_archives: ServerRestoreArchives,
+    /// Seals the state inspection continuations this node issues.
+    pub(in crate::application) continuations: crate::state_inspection_cursor::ContinuationSeal,
 }
 
 pub(in crate::application) fn error_response(

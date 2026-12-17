@@ -236,7 +236,7 @@ impl ClockEvent {
         Some(RestorationFailure::new(
             host::RestorationCause::from(failure.cause),
             &failure.message,
-            failure.retry_after,
+            failure.wait,
         ))
     }
 }

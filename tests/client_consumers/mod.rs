@@ -15,7 +15,7 @@ use std::{
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_ipc::reader::StreamReader;
 use cucumber::{then, when};
-use nervix_client_core::{ClientError, EmitterConsumer, EmitterDelivery};
+use nervix_client_core::{ClientError, ConsumerConnection, EmitterConsumer, EmitterDelivery};
 use nervix_client_wire::{
     ClientRequest, CloseEmitterRequest, ConsumerId, EmitterBatchDecision, EmitterBatchReceived,
     EmitterOpenRefusal, EmitterSettlement, OpenEmitterDisposition, OpenEmitterRequest,
@@ -257,7 +257,7 @@ async fn open(
                     session: session.to_string(),
                     id: ConsumerId::opened_by(request),
                 }),
-                OpenEmitterDisposition::Refused(reason) => Err(reason),
+                OpenEmitterDisposition::Refused { refusal, .. } => Err(refusal),
             }
         } else {
             let client = world
@@ -473,7 +473,7 @@ async fn open_refused(
         };
         match outcome.disposition {
             OpenEmitterDisposition::Opened(_) => panic!("consumer open unexpectedly succeeded"),
-            OpenEmitterDisposition::Refused(refusal) => refusal,
+            OpenEmitterDisposition::Refused { refusal, .. } => refusal,
         }
     } else {
         let client = world
@@ -497,6 +497,7 @@ async fn open_refused(
         "invalid limits" => EmitterOpenRefusal::InvalidLimits,
         "domain stopped" => EmitterOpenRefusal::DomainStopped,
         "session capacity exhausted" => EmitterOpenRefusal::SessionCapacityExhausted,
+        "endpoint unavailable" => EmitterOpenRefusal::EndpointUnavailable,
         other => panic!("undeclared consumer refusal expectation '{other}'"),
     };
     assert_eq!(refusal, expected);
@@ -599,6 +600,80 @@ async fn when_consumer_starts_read(world: &mut ScenarioWorld, consumer: String, 
             .pending_reads
             .insert(batch, AbortOnDropHandle::new(wait))
             .is_none()
+    );
+}
+
+/// Starts a read that drives the consumer's restoration, as `consumer {string} starts waiting for
+/// output batch {string}` does, but waits for its batch as long as the step says, so a scenario can
+/// outlast a restoration backoff longer than the ordinary read wait.
+#[when(expr = "consumer {string} starts waiting up to {string} for output batch {string}")]
+async fn when_consumer_starts_bounded_read(
+    world: &mut ScenarioWorld,
+    consumer: String,
+    bound: String,
+    batch: String,
+) {
+    let bound = parse_duration_text(&bound).expect("the step's read bound is a valid duration");
+    let ScenarioConsumer::Native(client) = world
+        .consumers
+        .open
+        .get(&consumer)
+        .unwrap_or_else(|| panic!("consumer '{consumer}' is not open"))
+    else {
+        panic!("a read that drives a restoration uses a native client");
+    };
+    let client = client.clone();
+    let wait = nervix_primitives::task::spawn(async move {
+        nervix_primitives::time::timeout(bound, client.next_batch())
+            .await
+            .unwrap_or_else(|_| panic!("the consumer read was not answered within {bound:?}"))
+            .expect("consumer read reply")
+            .expect("consumer endpoint stayed open")
+    });
+    assert!(
+        world
+            .consumers
+            .pending_reads
+            .insert(batch, AbortOnDropHandle::new(wait))
+            .is_none()
+    );
+}
+
+/// Measures how long after the event saved in a timestamp placeholder the consumer's attachment
+/// was restored, and requires it within the step's bound. The wait itself outlasts the bound, so a
+/// restoration that only comes back after the client's own backoff fails with its measured delay.
+#[then(
+    expr = "consumer {string} is attached again within {string} of timestamp placeholder {string}"
+)]
+async fn then_consumer_is_attached_again_within(
+    world: &mut ScenarioWorld,
+    consumer: String,
+    bound: String,
+    anchor: String,
+) {
+    let bound = parse_duration_text(&bound).expect("the step's delay bound is a valid duration");
+    let ScenarioConsumer::Native(client) = world
+        .consumers
+        .open
+        .get(&consumer)
+        .unwrap_or_else(|| panic!("consumer '{consumer}' is not open"))
+    else {
+        panic!("a restored attachment is observed on a native consumer");
+    };
+    let client = client.clone();
+    let what = format!("consumer '{consumer}'");
+    let delay = measured_restoration_delay(
+        world,
+        &anchor,
+        &what,
+        || client.connection() == ConsumerConnection::Active,
+        || format!("{:?}", client.connection()),
+    )
+    .await;
+    assert!(
+        delay < bound,
+        "consumer '{consumer}' was attached again {delay:?} after timestamp placeholder \
+         '{anchor}', not within {bound:?}"
     );
 }
 

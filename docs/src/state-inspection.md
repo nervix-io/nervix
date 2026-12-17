@@ -35,7 +35,8 @@ guest-state facts.
 | Language | Plexus | The `SHOW ... STATE` heads and the clauses they share: the `FOR` selector, `LIMIT` with its `AFTER` continuation and `FORMAT`, lowered into `ShowRelayMaterializedState`, `ShowProcessorState` and `ShowWasmProcessorState`. |
 | Engines and infrastructure | The client wire | The `StateInspection` FlatBuffers tables, the Row sections written straight from Arrow columns by the shared Row encoder, and the text and JSON projections of the same value. |
 | Engines and infrastructure | The interconnect | The three bounded page operations a coordinator asks a unit's owner with: materialized, processor and WASM state pages. |
-| Engines and infrastructure | The continuation codec | The canonical encoding of a read's cursor and its identity checks, per inspected kind. |
+| Engines and infrastructure | The continuation codec | The canonical encoding of a read's cursor, per inspected kind, and the sealing that binds it to its read: the key each node derives from the cluster's continuation secret, the sealed token's layout, and opening a token only for the read it was sealed for. |
+| Engines and infrastructure | Consensus | The cluster's continuation secret: 256 random bits replicated to every node, installed when the cluster is first formed and replaced by `ROTATE CONTINUATION SECRET`. |
 | Engines and infrastructure | The WASM host and the guest protocol | Rendering a guest's description of its committed checkpoint on a scratch instance, and the `StateDescription` payload the guest returns. |
 | Data plane | The owners of the state | Answering a bounded read: the materialized relay state, the deduplicator, window and inferencer generations a branch publishes, the reorderer and correlator branch tasks, and the WASM processor's committed guest-state facts. |
 | Control plane | The inspection coordinator | Planning a read against one committed schedule, routing each execution unit to its owner, the census during a partition transition, fencing continuations, assembling the page and the `DESCRIBE` counts of stateful processors. The licensing policy answers `DESCRIBE LICENSE` the same way. |
@@ -118,7 +119,8 @@ A read passes through the same stages for every kind.
 2. **Plan.** The coordinator takes one committed runtime state, the domain's schedule and its
    control revision, and checks the read against it: the entity exists with the inspected kind,
    it has the state the statement reads, its schema and parametrization are resolved, the selector fits
-   its parametrization, the limit fits the bounds, and a continuation decodes and names this very read.
+   its parametrization, the limit fits the bounds, and a continuation opens under the cluster's
+   continuation secret for this very read.
 3. **Route.** The entity's execution units are read in unit order. Each unit's owner is the node
    the schedule runs it on, or the coordinator itself for a unit that runs on every node; a unit no
    live node runs has no owner to ask. The coordinator reads a unit it owns itself in place, and
@@ -248,19 +250,51 @@ A page that leaves selected state unread carries a continuation, and
 `LIMIT n AFTER '<continuation>'` reads the next page. A page can end before `LIMIT` rows, when the
 reply's bytes or the owner's memory share end it, and still carry a continuation.
 
-The continuation is an opaque token. Today it is the cursor's canonical JSON in unpadded URL-safe
-base64, within the session's string bound, but a client passes it back verbatim and never reads or
-builds one. A materialized relay or processor cursor names the domain, the inspected node, its
-schema fingerprint, the committed control revision, the cut fingerprint of every captured source,
-the resolved selector and the position, either after a whole unit or a unit, branch and row offset
-within it. A WASM cursor names the domain, the processor, the committed control revision, the
-selector, the unit and the last entry returned.
+The continuation is a sealed token. A client hands it back verbatim; it can neither read the
+position inside it nor change it, because the cluster encrypts and authenticates it with a secret
+only the cluster knows. The token works through any node and after restarts, and only for the read
+it was issued for.
+
+Inside the seal, a materialized relay or processor cursor names the schema fingerprint, the
+committed control revision, the cut fingerprint of every captured source and the position, either
+after a whole unit or a unit, branch and row offset within it. A WASM cursor names the committed
+control revision, the unit and the last entry returned. The read the cursor belongs to (which
+statement, the domain, the inspected entity and the resolved selector) is not stored in the token:
+it is bound to the seal as associated data, so a token opens only for that read.
+
+### Sealing
+
+The cluster's continuation secret is 256 random bits from the cryptography boundary. The cluster
+creates it when it is first formed: the leader's maintenance commits one whenever the committed
+state holds none. It is replicated through consensus and lives only in the consensus store and in
+memory; no `DESCRIBE`, log, metric, settings report or archive carries it, so a restored cluster
+seals with its own.
+
+Each node seals with a key it derives, by NIST SP 800-108 counter mode with HMAC-SHA-256, from the
+secret, the secret's generation, its own name, the start identity it draws at random when it starts,
+and a key generation. Each sealing is AES-256-GCM through `nervix-crypto`, with the 96-bit nonce
+generated inside the module and the full 128-bit tag; the read's identity is the associated data.
+No two nodes or starts share a key, and a node that has sealed the 2^32 values one key allows
+derives the key of its next generation. A node never returns to an earlier secret: once it has
+sealed under a rotated secret, a read that began before the rotation reached the node seals under
+the rotated secret too, so the node never derives an earlier key again and counts every value each
+key seals. The token, in unpadded URL-safe base64 within the session's string bound, carries the
+issuer's name and start identity, the secret and key generations, the nonce and the sealed cursor,
+so any node derives the key that opens it. The token's encoding is canonical, and an encoding that
+decodes to the same values but is written differently is refused.
+
+`ROTATE CONTINUATION SECRET` replaces the secret with a new one under the next generation, and
+answers once every live node applied the change. A token sealed before is refused as
+`stale_continuation`, and a new read pages normally. Reading state in pieces is a base feature: it
+needs no license and no operator-supplied key.
 
 A resume is a new read under the same fences. It must use the same statement head and selector,
-and it is refused as `stale_continuation` when the token is not canonical, belongs to another kind,
-entity or selector, or names a revision, schema, unit, source lifetime, publication or position the
-owner no longer has. A refused resume starts again from a first page; its rows are never combined
-with the abandoned sequence. Nervix keeps no cursor or page cache between requests and promises no
+and it is refused as `stale_continuation` when the token does not open, which is when it was
+changed in any byte, shortened, written in another encoding, sealed for another kind, entity,
+domain or selector, or sealed under a secret that was replaced since, or when it names a revision,
+schema, unit, source lifetime, publication or position the owner no longer has. The refusal gives no
+detail of which. A refused resume starts again from a first page; its rows are never combined with
+the abandoned sequence. Nervix keeps no cursor or page cache between requests and promises no
 snapshot that spans requests: each page is captured afresh and accepted only when its fences still
 hold.
 
@@ -276,9 +310,9 @@ complete chain where the refusal is constructed, and no refusal names a branch f
 | `not_materialized` | The relay has no materialized state, or the inferencer declares no `STATE` | Read a stateful entity |
 | `invalid_selection` | The selector does not fit the entity's parametrization, or a branch key is incomplete or mistyped | Write a selector its key schema admits |
 | `invalid_limit` | `LIMIT` exceeds the serving node's row bound or the session's collection bound | Ask for fewer rows |
-| `stale_continuation` | The continuation is malformed or any of its fences changed, or a change committed between planning the read and the owner's answer | Start a new read |
+| `stale_continuation` | The continuation does not open for this read (it was changed, shortened, sealed for another read or under a secret replaced since) or any of its fences changed, or a change committed between planning the read and the owner's answer | Start a new read |
 | `owner_unavailable` | A unit has no running owner, as a stopped domain's reorderer or correlator has none, its owner or branch is stopping, or the owner's page could not be opened before the read's deadline or before liveness ended the owner | Read again once the unit runs |
-| `not_ready` | The owner cannot answer yet: a unit still restores its branches, a partition census raced a branch's installation or removal, the entity's schema or parametrization is not resolved, or the owner admits no more work | Read again |
+| `not_ready` | The owner cannot answer yet: a unit still restores its branches, a partition census raced a branch's installation or removal, the entity's schema or parametrization is not resolved, or the owner admits no more work; or the page needs a continuation before the new cluster's leader committed its continuation secret | Read again |
 | `deadline` | The whole read passed `state-inspection-read-timeout`, or a receiver found no memory for a page before it; a summary in `DESCRIBE`, which has no time limit, never reports it | Read again, or with a smaller `LIMIT` |
 | `reply_too_large` | A page, or a single row, could never fit the owner's or receiver's memory class or the snapshot section bound, the message projecting the page exceeds the session's string bound, or the complete reply exceeds the session's reply bound | Ask for fewer rows; a single oversized row cannot be read |
 
@@ -461,7 +495,8 @@ A read guarantees:
 - counts of the complete selected state of every unit it read, whatever the page returns;
 - one captured cut per unit, named by its origin's fingerprint, from which every returned row of
   that unit comes;
-- a continuation that resumes only under the fences of the cut it was issued for;
+- a continuation that resumes only under the fences of the cut it was issued for, and only for the
+  read it was sealed for, which a client can neither read nor change;
 - no partial batch of a reorderer or correlator, and no wait for the batch a branch is running,
   and no duplicated or missing branch during a partition transition;
 - sensitive values redacted on every path, and guest-state values never carried;
@@ -504,10 +539,10 @@ arrives. The web console displays those lines as they arrive too. See
 
 | Method | What it establishes |
 | --- | --- |
-| Cucumber | One- and three-node public scenarios, most of them with interleaved keys of two branches: `tests/features/runtime/materialized_state_inspection.feature`, `processor_state_inspection.feature`, `published_processor_state_inspection.feature`, `inferencer_state_inspection.feature`, `wasm_state_inspection.feature`, `partition_state_inspection.feature` and `native_binding_inspection.feature` |
-| Shuttle | The branch task's answer to a read, whole batches in arrival order or a refusal after the end, also while a batch is under way, over the production owner and its driver of commands beside a batch (`shuttle_a_branch_inspection_answers_whole_batches_in_arrival_order_or_is_refused_after_the_end`); an answer while a batch waits for room only the answer releases, with a planned stop that waits for that batch and a drop that does not (`shuttle_a_branch_answers_an_inspection_and_takes_a_stop_while_its_batch_waits_for_room`) |
+| Cucumber | One- and three-node public scenarios, most of them with interleaved keys of two branches: `tests/features/runtime/materialized_state_inspection.feature`, `processor_state_inspection.feature`, `published_processor_state_inspection.feature`, `inferencer_state_inspection.feature`, `wasm_state_inspection.feature`, `partition_state_inspection.feature`, `native_binding_inspection.feature` and `state_inspection_continuations.feature`, which hands a continuation back through another node and after its issuer restarts, changes each of its characters, shortens it, uses it with another read and rotates the secret, and looks for every spelling of the secret, before and after a rotation, in command output, every node's metrics and a backup archive |
+| Shuttle | Continuations sealed while a rotation replaces the secret: each is sealed under one generation, at least its read's, opens under it and no other, and the seal never returns to an earlier secret, so the rotated key is derived once and counts every continuation sealed under it (`shuttle_a_rotation_while_continuations_are_sealed_and_opened_seals_each_under_one_generation`); the branch task's answer to a read, whole batches in arrival order or a refusal after the end, also while a batch is under way, over the production owner and its driver of commands beside a batch (`shuttle_a_branch_inspection_answers_whole_batches_in_arrival_order_or_is_refused_after_the_end`); an answer while a batch waits for room only the answer releases, with a planned stop that waits for that batch and a drop that does not (`shuttle_a_branch_answers_an_inspection_and_takes_a_stop_while_its_batch_waits_for_room`) |
 | Turmoil | Materialized pages recovering after a partition and lost stream chunks (`materialized_inspection_pages_recover_after_partition_and_lost_stream_chunks`) |
-| Bolero | Lossless round trips of the envelope, the published processor sections, both cursor kinds, the three page messages, the guest's state description on both sides, the host views and the Python enums (`client-state-inspection`, `client-published-processor-sections`, `state-inspection-cursor`, `wasm-state-inspection-cursor`, `interconnect-state-inspection`, `interconnect-processor-state-inspection`, `interconnect-wasm-state-inspection`, `wasm-state-descriptions`, `wasm-host-state-descriptions`, `client-host-inspection-views`, `client-python-inspection-enums`) |
+| Bolero | Lossless round trips of the envelope, the published processor sections, both cursor kinds, the three page messages, the guest's state description on both sides, the host views and the Python enums (`client-state-inspection`, `client-published-processor-sections`, `state-inspection-cursor`, `wasm-state-inspection-cursor`, `state-inspection-sealed-continuation`, `state-inspection-sealed-continuation-malformed`, `interconnect-state-inspection`, `interconnect-processor-state-inspection`, `interconnect-wasm-state-inspection`, `wasm-state-descriptions`, `wasm-host-state-descriptions`, `client-host-inspection-views`, `client-python-inspection-enums`) |
 | Chaos | Every `SHOW ... STATE` family read through the packaged CLI while the three-node `owner-crash` fault kills the state owner and it recovers ([State Inspection During Failover](./cluster-chaos.md#state-inspection-during-failover)) |
 | Benchmark | `just bench-state-inspection`: the cost a concurrent reader adds to a materialized relay owner and a window branch, at the default row bound and near the session transfer bound; `just bench-processor-branches`: what a junction's, a reorderer's and a correlator's branch task spends on each batch, the ready copy included |
 | Client conformance | The Python, Ruby and JVM suites' cluster-tier inspection tests and the C suite's contract read the typed envelope through each binding |

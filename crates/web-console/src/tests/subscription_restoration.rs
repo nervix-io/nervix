@@ -1,9 +1,73 @@
 //! Relay-tab restoration through the production tab and reply owners.
 
-use nervix_client_wire::RowParametrization;
+use nervix_client_wire::{
+    RefusalRecovery, RefusedOpenAvailable, RowParametrization, SubscriptionRefusal,
+};
 use nervix_models::{FieldName, ParametrizerName, ParseAsType, SchemaField};
 
 use super::*;
+
+/// The outcome of a restoration the server refused for now.
+fn refused(refusal: SubscriptionRefusal, recovery: RefusalRecovery) -> SubscribeOutcome {
+    SubscribeOutcome {
+        disposition: SubscribeDisposition::Refused { refusal, recovery },
+        message: "not available on this attempt".to_string(),
+        diagnostics: Vec::new(),
+    }
+}
+
+/// Answers the restoration of the one tab, sent as `request`, with `outcome`.
+fn answer_restoration(
+    signals: WebConsoleSignals,
+    requests: &mut SessionRequests,
+    request: RequestId,
+    outcome: SubscribeOutcome,
+) {
+    apply_subscribe_outcome(
+        signals,
+        requests,
+        SubscriptionStarted {
+            request_id: request,
+            tab_id: 1,
+            statement: "CREATE SUBSCRIPTION live TO orders;",
+            origin: SubscriptionOrigin::Restoration,
+        },
+        outcome,
+    );
+}
+
+/// The wait of the one tab, which the server refused to restore for now.
+fn refused_wait(signals: WebConsoleSignals) -> RestorationWait {
+    signals.subscription_tabs.with_untracked(|tabs| {
+        let SubscriptionTabState::Refused { wait, .. } = &tabs[0].state else {
+            panic!("a transient refusal keeps the tab's contract and what it waits for");
+        };
+        *wait
+    })
+}
+
+/// Fails the restoration of the one tab without an answer, as when its request was cancelled.
+fn fail_restoration(signals: WebConsoleSignals) -> Option<TabPause> {
+    fail_subscription_start(
+        signals,
+        1,
+        SubscriptionOrigin::Restoration,
+        RestorationFailure::Unanswered,
+        vec![TermLine::error("request cancelled")],
+    )
+}
+
+/// The console's status of an open transaction.
+fn open_transaction() -> TransactionStatus {
+    TransactionStatus::new(
+        "transaction".to_string(),
+        domain_name("tenant"),
+        TransactionLifecycle::Open,
+        TransactionPosition::new(1),
+        0,
+    )
+    .assured("no operation of the open test transaction applied")
+}
 
 #[test]
 fn restoring_a_tab_carries_the_schema_its_acknowledged_generation_announced() {
@@ -66,22 +130,9 @@ fn a_terminal_restoration_refusal_keeps_the_tabs_rows_and_ends_its_attempts() {
             });
             interrupt_subscription_tabs(signals);
             assert_eq!(signals.begin_restorations().len(), 1);
-            let mut requests =
-                SessionRequests::new(Some(nervix_client_wire::SessionLimits::DEFAULT));
-            apply_subscribe_outcome(
-                signals,
-                &mut requests,
-                SubscriptionStarted {
-                    tab_id: 1,
-                    statement: "CREATE SUBSCRIPTION live TO orders;",
-                    origin: SubscriptionOrigin::Restoration,
-                },
-                SubscribeOutcome {
-                    disposition: SubscribeDisposition::Refused(refusal),
-                    message: "the relay contract cannot be restored".to_string(),
-                    diagnostics: Vec::new(),
-                },
-            );
+            let mut requests = SessionRequests::new(Some(SESSION_LIMITS));
+            let outcome = refused(refusal, RefusalRecovery::Retry);
+            answer_restoration(signals, &mut requests, request_id(1), outcome);
             signals.subscription_tabs.with_untracked(|tabs| {
                 assert!(matches!(tabs[0].state, SubscriptionTabState::Ended));
                 assert_eq!(
@@ -90,7 +141,12 @@ fn a_terminal_restoration_refusal_keeps_the_tabs_rows_and_ends_its_attempts() {
                 );
                 assert!(tabs[0].state.can_resubscribe());
             });
+            assert!(
+                requests.tab_pauses.is_empty(),
+                "an ended tab takes no pause"
+            );
             interrupt_subscription_tabs(signals);
+            assert!(!signals.has_interrupted_tab());
             assert!(signals.begin_restorations().is_empty());
             assert_eq!(signals.active_subscription_tab.get_untracked(), Some(1));
         });
@@ -106,21 +162,9 @@ fn a_restoration_refusal_preserves_the_operators_repl_history() {
         });
         interrupt_subscription_tabs(signals);
         assert_eq!(signals.begin_restorations().len(), 1);
-        let mut requests = SessionRequests::new(Some(nervix_client_wire::SessionLimits::DEFAULT));
-        apply_subscribe_outcome(
-            signals,
-            &mut requests,
-            SubscriptionStarted {
-                tab_id: 1,
-                statement: "CREATE SUBSCRIPTION live TO orders;",
-                origin: SubscriptionOrigin::Restoration,
-            },
-            SubscribeOutcome {
-                disposition: SubscribeDisposition::Refused(SubscriptionRefusal::Unavailable),
-                message: "the serving node could not open the subscription now".to_string(),
-                diagnostics: Vec::new(),
-            },
-        );
+        let mut requests = SessionRequests::new(Some(SESSION_LIMITS));
+        let outcome = refused(SubscriptionRefusal::Unavailable, RefusalRecovery::Retry);
+        answer_restoration(signals, &mut requests, request_id(1), outcome);
         let history = signals.terminal_lines.get_untracked().into_lines();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].line.text, "the operator's own output");
@@ -128,33 +172,83 @@ fn a_restoration_refusal_preserves_the_operators_repl_history() {
 }
 
 #[test]
-fn a_refused_restoration_waits_before_another_attempt_can_be_issued() {
+fn the_announcement_of_its_own_request_restores_a_refused_tab_at_once() {
     Owner::new().with(|| {
         let signals = subscription_signals(SubscriptionTabState::Open(test_stream()));
+        let state = RwSignal::new(ConsoleConnectionState::Connected);
         interrupt_subscription_tabs(signals);
         assert_eq!(signals.begin_restorations().len(), 1);
-        let mut requests = SessionRequests::new(Some(nervix_client_wire::SessionLimits::DEFAULT));
-        apply_subscribe_outcome(
-            signals,
-            &mut requests,
-            SubscriptionStarted {
-                tab_id: 1,
-                statement: "CREATE SUBSCRIPTION live TO orders;",
-                origin: SubscriptionOrigin::Restoration,
-            },
-            SubscribeOutcome {
-                disposition: SubscribeDisposition::Refused(SubscriptionRefusal::Unavailable),
-                message: "the serving node could not open the subscription now".to_string(),
-                diagnostics: Vec::new(),
-            },
+        let mut requests = SessionRequests::new(Some(SESSION_LIMITS));
+        let outcome = refused(SubscriptionRefusal::Unavailable, RefusalRecovery::Announced);
+        answer_restoration(signals, &mut requests, request_id(7), outcome);
+        assert_eq!(
+            refused_wait(signals),
+            RestorationWait::Announcement(request_id(7))
         );
-        assert!(signals.begin_restorations().is_empty());
-        assert!(signals.begin_restorations().is_empty());
+        assert!(
+            requests.tab_pauses.is_empty(),
+            "a refusal whose end is announced takes no pause"
+        );
+        for (kind, request) in [
+            (RefusedOpenKind::Subscription, request_id(6)),
+            (RefusedOpenKind::Producer, request_id(7)),
+        ] {
+            let other = ServerEvent::RefusedOpenAvailable(RefusedOpenAvailable {
+                request_id: request,
+                kind,
+            });
+            let step = apply_event(signals, state, &mut requests, other);
+            assert!(matches!(step, SessionStep::Continue));
+            assert!(
+                !signals.has_interrupted_tab(),
+                "the announcement of another open restores nothing"
+            );
+        }
+        let available = ServerEvent::RefusedOpenAvailable(RefusedOpenAvailable {
+            request_id: request_id(7),
+            kind: RefusedOpenKind::Subscription,
+        });
+        let step = apply_event(signals, state, &mut requests, available);
+        assert!(matches!(step, SessionStep::Continue));
+        assert!(signals.has_interrupted_tab());
+        assert_eq!(signals.begin_restorations().len(), 1);
     });
 }
 
 #[test]
-fn transient_refusals_back_off_to_the_ceiling_without_issuing_early_or_in_flight() {
+fn a_tab_the_consoles_transaction_holds_back_waits_for_that_transaction_alone() {
+    Owner::new().with(|| {
+        let signals = subscription_signals(SubscriptionTabState::Open(test_stream()));
+        interrupt_subscription_tabs(signals);
+        assert_eq!(signals.begin_restorations().len(), 1);
+        signals.transaction_status.set(Some(open_transaction()));
+        let mut requests = SessionRequests::new(Some(SESSION_LIMITS));
+        let outcome = refused(SubscriptionRefusal::InTransaction, RefusalRecovery::Retry);
+        answer_restoration(signals, &mut requests, request_id(1), outcome);
+        assert!(
+            requests.tab_pauses.is_empty(),
+            "the transaction's end is no timer's business"
+        );
+        assert!(signals.has_interrupted_tab());
+        assert!(signals.holds_transaction());
+        signals.subscription_tabs.with_untracked(|tabs| {
+            let told = tabs[0].lines.clone().into_lines();
+            assert!(
+                told.iter().any(|entry| entry
+                    .line
+                    .text
+                    .contains("restoring once the session's transaction ends")),
+                "the tab says what it waits for"
+            );
+        });
+        signals.transaction_status.set(Some(reverted_transaction()));
+        assert!(!signals.holds_transaction());
+        assert_eq!(signals.begin_restorations().len(), 1);
+    });
+}
+
+#[test]
+fn a_refusal_nothing_announces_pauses_the_tab_for_a_growing_time_of_its_own() {
     for refusal in [
         SubscriptionRefusal::InTransaction,
         SubscriptionRefusal::InvalidStatement,
@@ -166,39 +260,31 @@ fn transient_refusals_back_off_to_the_ceiling_without_issuing_early_or_in_flight
             let signals = subscription_signals(SubscriptionTabState::Open(test_stream()));
             interrupt_subscription_tabs(signals);
             assert_eq!(signals.begin_restorations().len(), 1);
-            let mut requests =
-                SessionRequests::new(Some(nervix_client_wire::SessionLimits::DEFAULT));
-            for delay in [1, 2, 4, 5, 5] {
-                apply_subscribe_outcome(
-                    signals,
-                    &mut requests,
-                    SubscriptionStarted {
-                        tab_id: 1,
-                        statement: "CREATE SUBSCRIPTION live TO orders;",
-                        origin: SubscriptionOrigin::Restoration,
-                    },
-                    SubscribeOutcome {
-                        disposition: SubscribeDisposition::Refused(refusal),
-                        message: "not available on this attempt".to_string(),
-                        diagnostics: Vec::new(),
-                    },
-                );
+            let mut requests = SessionRequests::new(Some(SESSION_LIMITS));
+            for seconds in [1, 2, 4, 5, 5] {
+                let outcome = refused(refusal, RefusalRecovery::Retry);
+                answer_restoration(signals, &mut requests, request_id(1), outcome);
+                let taken = std::mem::take(&mut requests.tab_pauses);
+                let [pause] = taken.as_slice() else {
+                    panic!("each refusal hands the session loop one pause: {taken:?}");
+                };
+                assert_eq!(pause.pause.delay, Duration::from_secs(seconds));
+                assert_eq!(refused_wait(signals), RestorationWait::Pause(pause.pause));
                 signals.subscription_tabs.with_untracked(|tabs| {
-                    let SubscriptionTabState::RetryWaiting { wait, .. } = &tabs[0].state else {
-                        panic!("a transient refusal retains the desired contract and wait");
-                    };
-                    assert_eq!(wait.delay, Duration::from_secs(delay));
                     assert_eq!(tabs[0].state.label(), "interrupted");
                     assert!(!tabs[0].state.can_resubscribe());
                 });
-                assert!(signals.begin_restorations().is_empty());
-                for _ in 0..delay {
-                    signals.subscription_retry_tick.update(RetryTick::advance);
-                    assert!(signals.begin_restorations().is_empty());
-                }
-                signals.subscription_retry_tick.update(RetryTick::advance);
+                assert!(
+                    signals.begin_restorations().is_empty(),
+                    "nothing restores a tab that still pauses"
+                );
+                signals
+                    .end_restoration_waits(|_, wait| wait == RestorationWait::Pause(pause.pause));
                 assert_eq!(signals.begin_restorations().len(), 1);
-                assert!(signals.begin_restorations().is_empty());
+                assert!(
+                    signals.begin_restorations().is_empty(),
+                    "a tab whose restoration is in flight is not restored twice"
+                );
             }
             assert!(
                 signals
@@ -212,22 +298,35 @@ fn transient_refusals_back_off_to_the_ceiling_without_issuing_early_or_in_flight
 }
 
 #[test]
-fn closing_a_retry_wait_removes_the_tab_and_releases_its_name() {
+fn a_pause_of_an_earlier_refusal_does_not_cut_a_later_one_short() {
+    Owner::new().with(|| {
+        let signals = subscription_signals(SubscriptionTabState::Open(test_stream()));
+        interrupt_subscription_tabs(signals);
+        assert_eq!(signals.begin_restorations().len(), 1);
+        let first = fail_restoration(signals).assured("an unanswered restoration pauses");
+        // The connection ended and its replacement refused the tab again, while the first pause
+        // was still running.
+        interrupt_subscription_tabs(signals);
+        assert_eq!(signals.begin_restorations().len(), 1);
+        let second = fail_restoration(signals).assured("an unanswered restoration pauses");
+        assert_eq!(first.pause.delay, second.pause.delay);
+        signals.end_restoration_waits(|_, wait| wait == RestorationWait::Pause(first.pause));
+        assert_eq!(refused_wait(signals), RestorationWait::Pause(second.pause));
+        signals.end_restoration_waits(|_, wait| wait == RestorationWait::Pause(second.pause));
+        assert!(signals.has_interrupted_tab());
+    });
+}
+
+#[test]
+fn closing_a_waiting_tab_removes_it_and_releases_its_name() {
     Owner::new().with(|| {
         let signals = subscription_signals(SubscriptionTabState::Restoring(test_restoration()));
-        fail_subscription_start(
-            signals,
-            1,
-            SubscriptionOrigin::Restoration,
-            None,
-            vec![TermLine::error("request cancelled")],
-        );
+        let pause = fail_restoration(signals).assured("an unanswered restoration pauses");
         assert!(signals.begin_subscription_close(1).is_none());
         assert!(signals.subscription_tabs.get_untracked().is_empty());
         assert_eq!(signals.active_subscription_tab.get_untracked(), None);
-        for _ in 0..10 {
-            signals.subscription_retry_tick.update(RetryTick::advance);
-        }
+        signals.end_restoration_waits(|_, wait| wait == RestorationWait::Pause(pause.pause));
+        assert!(!signals.has_interrupted_tab());
         assert!(signals.begin_restorations().is_empty());
     });
 }
@@ -240,13 +339,7 @@ fn reconnect_retries_a_waiting_contract_immediately_and_resets_its_delay() {
         let signals = subscription_signals(SubscriptionTabState::Open(stream));
         interrupt_subscription_tabs(signals);
         assert_eq!(signals.begin_restorations().len(), 1);
-        fail_subscription_start(
-            signals,
-            1,
-            SubscriptionOrigin::Restoration,
-            None,
-            vec![TermLine::error("request cancelled")],
-        );
+        fail_restoration(signals).assured("an unanswered restoration pauses");
         assert!(signals.begin_restorations().is_empty());
         interrupt_subscription_tabs(signals);
         let starts = signals.begin_restorations();
@@ -254,19 +347,11 @@ fn reconnect_retries_a_waiting_contract_immediately_and_resets_its_delay() {
             panic!("the replacement session immediately restores the desired tab");
         };
         assert_eq!(request.expected_schema, Some(schema));
-        fail_subscription_start(
-            signals,
-            1,
-            SubscriptionOrigin::Restoration,
-            None,
-            vec![TermLine::error("request cancelled")],
+        let pause = fail_restoration(signals).assured("the replacement keeps its retry policy");
+        assert_eq!(
+            pause.pause.delay,
+            ConsolePacing::default().restoration().first()
         );
-        signals.subscription_tabs.with_untracked(|tabs| {
-            let SubscriptionTabState::RetryWaiting { wait, .. } = &tabs[0].state else {
-                panic!("an unanswered replacement still keeps its retry policy");
-            };
-            assert_eq!(wait.delay, ConsolePacing::default().restoration().first());
-        });
     });
 }
 
@@ -275,16 +360,11 @@ fn a_late_failed_restoration_of_a_closing_tab_does_not_enter_the_repl() {
     Owner::new().with(|| {
         let signals = subscription_signals(SubscriptionTabState::Restoring(test_restoration()));
         assert!(signals.begin_subscription_close(1).is_none());
-        fail_subscription_start(
-            signals,
-            1,
-            SubscriptionOrigin::Restoration,
-            Some(SubscriptionRefusal::Unavailable),
-            vec![TermLine::error(
-                "the serving node could not reopen the subscription",
-            )],
-        );
+        let mut requests = SessionRequests::new(Some(SESSION_LIMITS));
+        let outcome = refused(SubscriptionRefusal::Unavailable, RefusalRecovery::Retry);
+        answer_restoration(signals, &mut requests, request_id(1), outcome);
         assert!(signals.subscription_tabs.get_untracked().is_empty());
+        assert!(requests.tab_pauses.is_empty());
         assert!(
             signals
                 .terminal_lines

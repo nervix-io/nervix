@@ -539,10 +539,9 @@ not published, every replica keeps its state, and the next scheduling pass prepa
 again. The initial membership and scheduling pass delays derive from the gossip round. Failure
 detection starts its first health round immediately. Derived values have no independent flag.
 
-Local transaction-application and gate release/engagement retries, a receiver's clock attachment,
-and restore conversion admission have their own
-`--control-plane-*` capabilities. Their defaults are 100ms for transaction application and for
-gate release and engagement, 200ms for a receiver's clock attachment
+Gate release and engagement retries, a receiver's clock attachment and restore conversion admission
+have their own `--control-plane-*` capabilities. Their defaults are 100ms for gate release and
+engagement, 200ms for a receiver's clock attachment
 (`--control-plane-domain-clock-progress-retry-interval`), and a 30s restore
 conversion wait retried every 50ms. A change to the Raft heartbeat changes none of them.
 Backups wait for the domain's lease and local alteration guard to become available within each
@@ -623,9 +622,9 @@ node's capability line, and changing one requires restarting that node.
 | --- | --- | --- |
 | `--web-console-request-timeout` | 2m | how long a backup download waits for its opening and for each next frame, and a restore for its connection to take a chunk and for its reply once the last chunk was sent |
 | `--web-console-connect-timeout` | 3s | how long the console waits for the answer to its credential check after a connection failed, before it keeps the credentials for the next attempt |
-| `--web-console-retry-backoff` | 250ms | the first wait before the console connects again, and before it repeats a command whose outcome is unknown; each further wait doubles |
+| `--web-console-retry-backoff` | 250ms | the first wait before the console connects again to a node that did not answer, and before it repeats a command whose outcome is unknown, or a command or an upload whose leader may not have confirmed its lease; each further wait doubles |
 | `--web-console-retry-max-backoff` | 5s, at least each first wait | the longest wait those doubling backoffs and the subscription restoration backoff reach |
-| `--web-console-restoration-backoff` | 1s | the first wait before an interrupted subscription tab is restored again, which doubles; the period of the session's retry timer; and the pause before a download or a restore is streamed again |
+| `--web-console-restoration-backoff` | 1s | the first wait before a subscription tab is restored again after a refusal nothing announces the end of, which doubles; and the pause before a download or a restore is streamed again for a cause nothing announces the end of |
 | `--web-console-restore-frame-capacity` | 4 frames | restore frames the browser keeps queued on its connection: 1 MiB at the default 4 MiB session frame |
 
 Every wait is a whole number of milliseconds from 1ms through 24 hours, because browser timers

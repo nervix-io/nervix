@@ -78,8 +78,8 @@ transition and how to inspect it.
        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
    ```
 
-2. **Keep the key through processing.** A parametrized relay holds the branch's presence and, when
-   materialized, its last row. Its partition buffer may carry separate batches for different
+2. **Keep the key through processing.** A parametrized relay holds the branch's part on that relay
+   and, when materialized, its last row. Its partition buffer may carry separate batches for different
    branches. A processor keeps its mutable state for each branch, such as a deduplicator's history,
    a window's retained rows or an inferencer's tensors. Processor and generator routes that
    preserve parametrization use the same parametrizer and carry the same key. A new `acme` order

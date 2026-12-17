@@ -37,6 +37,7 @@ mod events;
 mod exchange;
 mod outcome;
 mod producer;
+mod refused_opens;
 mod restoration;
 mod restore;
 mod session_open;
@@ -99,6 +100,7 @@ pub use producer::{
     PendingSubmission, Producer, ProducerBatch, ProducerConnection, ProducerEnd, ProducerError,
     ProducerOutcome, ProducerReopenReason, SubmissionId, SubmissionUncertainty,
 };
+pub use restoration::RestorationWait;
 pub use subscriptions::{
     SubscriptionInterruption, SubscriptionLifecycle, SubscriptionRestorationCause,
     SubscriptionRestorationFailure,

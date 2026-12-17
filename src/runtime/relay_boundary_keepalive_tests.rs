@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use nervix_interconnect::RelayPayloadKind;
 use nervix_models::{AckMode, ClusterNodeName, ParseAsType, RelayName};
-use nervix_primitives::{sync::Arc, time::timeout};
+use nervix_primitives::time::timeout;
 
 use super::*;
 use crate::{
@@ -98,7 +98,7 @@ async fn a_delivery_to_a_remote_consumer_reports_its_records_alive_while_it_wait
             unit_modes: BTreeMap::new(),
         }],
         Some(dispatcher),
-        RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+        RelayPartitioning::Whole,
         nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
     );
     let (acks, mut completion) = AckSet::root();
@@ -177,7 +177,7 @@ async fn a_held_delivery_reports_its_records_alive_at_the_committed_alive_interv
             unit_modes: BTreeMap::new(),
         }],
         Some(dispatcher),
-        RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+        RelayPartitioning::Whole,
         nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
     );
     let (acks, mut completion) = AckSet::root();

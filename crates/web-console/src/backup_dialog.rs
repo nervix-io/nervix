@@ -24,10 +24,10 @@
 )]
 
 mod archive_download;
+mod attempt_wait;
 mod backup_draft;
 mod browser;
 mod pending_backup;
-mod redirect_chain;
 mod reports;
 mod restore_draft;
 mod restore_stream;
@@ -64,8 +64,9 @@ use self::{
 };
 use crate::{
     CommandPurpose, ConsoleRequest, SESSION_UNAVAILABLE, TermLine, TermLineHistory,
-    command_execution_reference, command_outcome_lines, pacing::ConsolePacing,
-    request_handoff::RequestSender, transaction_inspector::ImpactReportView, transaction_is_active,
+    command_execution_reference, command_outcome_lines, leader_watch::LeaderWatch,
+    pacing::ConsolePacing, request_handoff::RequestSender, transaction_inspector::ImpactReportView,
+    transaction_is_active,
 };
 
 /// The two forms of the dialog.
@@ -395,9 +396,10 @@ impl RestoreProgress {
 /// The parts of the console the dialog drives.
 #[derive(Clone, Copy)]
 pub(crate) struct ConsoleHandles {
-    /// The console the session currently talks to: the leader's, once the session followed it.
-    pub(crate) base_url: RwSignal<Option<String>>,
-    pub(crate) auth_token: RwSignal<Option<String>>,
+    /// What the session learned about the leader, and the console it currently talks to: the
+    /// leader's, once the session followed it.
+    pub(crate) leader: LeaderWatch,
+    pub(crate) auth_token: ReadSignal<Option<String>>,
     pub(crate) terminal_lines: RwSignal<TermLineHistory>,
     pub(crate) transaction_status: RwSignal<Option<TransactionStatus>>,
     /// The pacing the session's last opening announced, which a download or a restore starts
@@ -697,10 +699,12 @@ impl BackupSignals {
             });
             return;
         };
+        let leader = self.console.leader.follow();
         let download = ArchiveDownload {
             reference: command.reference.clone(),
             summary: summary.clone(),
-            base_url: self.console.base_url.get_untracked(),
+            base_url: leader.console(),
+            leader,
             auth_token,
             file_name: command.file_name.clone(),
             pacing: self.console.pacing.get_untracked(),
@@ -881,7 +885,7 @@ impl BackupSignals {
         self.restore.set(RestoreProgress::Streaming { mode });
         self.plan_domain.set(None);
         self.restore_transfer.set(None);
-        let base_url = self.console.base_url.get_untracked();
+        let leader = self.console.leader.follow();
         let pacing = self.console.pacing.get_untracked();
         let (abort, registration) = AbortHandle::new_pair();
         if let Some(previous) = self.restore_abort.get_untracked() {
@@ -900,7 +904,8 @@ impl BackupSignals {
                 statement: upload_statement,
                 archive,
                 file,
-                base_url,
+                base_url: leader.console(),
+                leader,
                 auth_token,
                 pacing,
             };

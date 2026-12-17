@@ -72,8 +72,7 @@ pub(crate) use branch_state_schemas::{
 };
 pub(crate) use creation_order::creation_order;
 pub(crate) use domain_activation_plan::{
-    DomainActivationPlan, PlannedCodec, PlannedCodecWireFormat, PlannedRelayRetention,
-    PlannedSignalingProtocol,
+    DomainActivationPlan, PlannedCodec, PlannedCodecWireFormat, PlannedSignalingProtocol,
 };
 pub(crate) use entity_gate::{
     EntityGatePlan, entity_pause_relays_for_schedule, gate_boundary,
@@ -131,9 +130,9 @@ pub(crate) use placement::{
     placement_members,
 };
 pub(crate) use processor_plan::{
-    InferencerStatePlan, InferencerStatePortPlan, ParametrizedNodeSpecs,
-    ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
-    ParametrizedProcessorOutputSpec, ParametrizedProcessorOutputsSpec, ParametrizedProcessorSpec,
+    InferencerStatePlan, InferencerStatePortPlan, ParametrizedProcessorNodeSpec,
+    ParametrizedProcessorOperationSpec, ParametrizedProcessorOutputSpec,
+    ParametrizedProcessorOutputsSpec, ParametrizedProcessorSpec,
 };
 #[cfg(any(test, feature = "benchmarks"))]
 pub(crate) use processor_plan::{PlannedModel, parametrized_node_specs_from_models};
