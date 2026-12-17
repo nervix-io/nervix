@@ -7,12 +7,13 @@
 //! only once its exact size and BLAKE3 digest match, so a partial or foreign archive is never
 //! saved under the name the operator asked for.
 //!
-//! A download that fails in transport, stalls or ends early starts again from the first byte, for
-//! as long as the server retains the archive: until the instant the backup's summary names, which
-//! the browser's clock measures because the console issued the backup's execution reference on it.
-//! Each frame must arrive within the request timeout of the node the attempt reached; the download
-//! as a whole is not bounded, because an archive may be far larger than any reply. A frame that
-//! arrives as its timeout ends still counts.
+//! A download that fails in transport, stalls or ends early starts again from the first byte after
+//! a pause, and one that is answered without a leader once the console's session names one, for as
+//! long as the server retains the archive: until the instant the backup's summary names, which the
+//! browser's clock measures because the console issued the backup's execution reference on it. Each
+//! frame must arrive within the request timeout of the node the attempt reached; the download as a
+//! whole is not bounded, because an archive may be far larger than any reply. A frame that arrives
+//! as its timeout ends still counts.
 
 use std::{num::NonZeroU64, pin::pin, time::Duration};
 
@@ -28,10 +29,13 @@ use nervix_models::{ArchiveDigest, BackupArchiveSummary, CommandExecutionReferen
 use thiserror::Error;
 
 use super::{
+    attempt_wait::{AttemptCause, AttemptLimits, AttemptWait, next_attempt},
     browser::{Browser, CallSocket as _, DownloadedArchive, Received},
-    redirect_chain::{NextAttempt, RedirectChain},
 };
-use crate::{pacing::ConsolePacing, web_console_websocket_url_from_base};
+use crate::{
+    leader_watch::LeaderFollower, pacing::ConsolePacing, redirect_chain::RedirectChain,
+    web_console_websocket_url_from_base,
+};
 
 /// Why a backup's archive was not downloaded. The backup itself completed either way.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -218,6 +222,8 @@ pub(crate) struct ArchiveDownload {
     /// The console of the node whose session reported the backup, where the download starts. That
     /// node streams the archive when it retains it, or names the node that does.
     pub(crate) base_url: Option<String>,
+    /// What the console's session learns about the leader while the download runs.
+    pub(crate) leader: LeaderFollower,
     pub(crate) auth_token: String,
     /// The name the browser saves the archive under.
     pub(crate) file_name: String,
@@ -247,15 +253,18 @@ impl ArchiveDownload {
     ) -> Result<(), Report<DownloadError>> {
         // Every attempt that does not end the download names why, before the retention is checked.
         let mut last_failure: Report<DownloadError>;
-        // The console the download started from, which a download that fails at the archive's
-        // holder asks again: that node names the holder again, or answers why it cannot.
-        let reporting_console = self.base_url.clone();
+        // The console the download started from, or the leader's once the session named one, which
+        // a download that fails at the archive's holder asks again: that node names the holder
+        // again, or answers why it cannot.
+        let mut reporting_console = self.base_url.clone();
         let mut at_holder = false;
         let mut consoles = RedirectChain::starting_at(self.base_url.as_deref());
         loop {
             progress(0);
+            self.leader.begin_attempt();
             let ended = self.attempt(browser, progress).await;
-            let next = match ended {
+            // Why the next attempt has to wait, or `None` when it goes out at once.
+            let cause = match ended {
                 Ok(AttemptEnd::Complete(archive)) => return self.save(archive),
                 Ok(AttemptEnd::Redirect(redirect)) => match redirect_console(&redirect) {
                     Some(leader) => {
@@ -263,12 +272,12 @@ impl ArchiveDownload {
                         self.base_url = Some(leader);
                         at_holder = false;
                         last_failure = Report::new(DownloadError::RedirectLoop);
-                        next
+                        AttemptCause::of_redirect(next)
                     }
-                    // No leader is known yet: wait for an election, then ask again.
+                    // No leader is known yet: wait until the session names one, then ask again.
                     None => {
                         last_failure = Report::new(DownloadError::NoLeader);
-                        NextAttempt::AfterPause
+                        Some(AttemptCause::NoLeader)
                     }
                 },
                 Ok(AttemptEnd::Holder(holder)) => match holder.web_console_uri {
@@ -278,12 +287,13 @@ impl ArchiveDownload {
                         self.base_url = Some(console);
                         at_holder = true;
                         last_failure = Report::new(DownloadError::RedirectLoop);
-                        next
+                        AttemptCause::of_redirect(next)
                     }
-                    // The holder advertises no console yet: wait for discovery, then ask again.
+                    // The holder advertises no console yet, and no message tells the console when
+                    // discovery established it: ask again after a pause.
                     None => {
                         last_failure = Report::new(DownloadError::HolderUnreachable);
-                        NextAttempt::AfterPause
+                        Some(AttemptCause::Unannounced)
                     }
                 },
                 Err(failure) => {
@@ -295,19 +305,30 @@ impl ArchiveDownload {
                         at_holder = false;
                     }
                     last_failure = failure;
-                    NextAttempt::AfterPause
+                    Some(AttemptCause::Unannounced)
                 }
             };
-            // The server retains the archive no longer, so no later attempt can download it.
-            if browser.now() >= self.summary.retained_until {
-                return Err(last_failure);
+            // Once the server retains the archive no longer, no later attempt can download it.
+            let limits = AttemptLimits {
+                pause: self.pacing.web_console().restoration_backoff(),
+                over_at: Some(self.summary.retained_until),
+            };
+            let Some(cause) = cause else {
+                if limits.are_over(browser) {
+                    return Err(last_failure);
+                }
+                continue;
+            };
+            match next_attempt(browser, &mut self.leader, cause, limits).await {
+                AttemptWait::Over => return Err(last_failure),
+                AttemptWait::LeaderNamed => {
+                    self.base_url = self.leader.console();
+                    reporting_console.clone_from(&self.base_url);
+                    at_holder = false;
+                }
+                AttemptWait::Paused => {}
             }
-            if let NextAttempt::AfterPause = next {
-                consoles.paused_at(self.base_url.as_deref());
-                nervix_primitives::expect_lint!(nervix::undeclared_timer, "Tries the archive download again after a refused attempt. https://app.clickup.com/t/86bd9gtxu", browser
-                    .wait(self.pacing.web_console().restoration_backoff()))
-                    .await;
-            }
+            consoles.paused_at(self.base_url.as_deref());
         }
     }
 

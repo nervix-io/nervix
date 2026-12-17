@@ -23,10 +23,10 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use bytes::Bytes;
 use error_stack::Report;
 use futures_util::{
-    FutureExt, SinkExt, StreamExt, future::LocalBoxFuture, stream::FuturesUnordered,
+    FutureExt, SinkExt, Stream, StreamExt, future::LocalBoxFuture, stream::FuturesUnordered,
 };
 use gloo_net::websocket::{
-    Message as WebSocketMessage, State as WebSocketState, futures::WebSocket,
+    Message as WebSocketMessage, State as WebSocketState, WebSocketError, futures::WebSocket,
 };
 use leptos::{ev, mount::mount_to_body, prelude::*};
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -38,15 +38,15 @@ use nervix_client_wire::{
     Diagnostic, DomainClockAttachDisposition, DomainClockAttachOutcome,
     DomainClockDetachDisposition, DomainClockDetachOutcome, DomainEntity, DomainInfo,
     DomainSelection, DomainSnapshotObserved, InspectTransactionRequest, InspectionOutcome,
-    LeaderRedirect, Leadership, MAX_IN_FLIGHT_REQUESTS, NoticeKind, NoticeLevel, ReplyBody,
-    RequestCancelled, RequestId, RowBatchView, RowSchema, SelectDomainRequest, ServerEvent,
-    ServerFrame, ServerMessage, ServerNotice, SessionEndReason, SessionLimits,
+    LeaderRedirect, Leadership, MAX_IN_FLIGHT_REQUESTS, NoticeKind, NoticeLevel, RefusedOpenKind,
+    ReplyBody, RequestCancelled, RequestId, RowBatchView, RowSchema, SelectDomainRequest,
+    ServerEvent, ServerFrame, ServerMessage, ServerNotice, SessionEndReason, SessionLimits,
     StatementDisposition, StatementOutcome, SubscribeDisposition, SubscribeOutcome,
-    SubscribeRequest, SubscriptionEnded, SubscriptionHandle, SubscriptionOpened,
-    SubscriptionRefusal, SubscriptionRows, SubscriptionType, SuggestRequest,
-    Suggestion as WireSuggestion, SuggestionKind, SuggestionStatus, TextEdit, TransferAssembly,
-    TransferError, TransferPart, UnsubscribeDisposition, UnsubscribeOutcome, UnsubscribeRequest,
-    VerifiedFrame, WaitingOperation, WasmStateReadSequence, WasmStateRecord, WireDecodeError,
+    SubscribeRequest, SubscriptionEnded, SubscriptionHandle, SubscriptionOpened, SubscriptionRows,
+    SubscriptionType, SuggestRequest, Suggestion as WireSuggestion, SuggestionKind,
+    SuggestionStatus, TextEdit, TransferAssembly, TransferError, TransferPart,
+    UnsubscribeDisposition, UnsubscribeOutcome, UnsubscribeRequest, VerifiedFrame,
+    WaitingOperation, WasmStateReadSequence, WasmStateRecord, WireDecodeError,
     websocket::{CONSOLE_SESSION_PATH, ClientWebSocketCodec, WebSocketData},
 };
 use nervix_dataflow_graph::{
@@ -77,12 +77,16 @@ use url::Url;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
+mod announcement;
 mod backup_dialog;
 mod clock_display;
 mod command_retry;
 mod create_dialog;
+mod credentials;
+mod leader_watch;
 mod node_panel;
 mod pacing;
+mod redirect_chain;
 mod request_handoff;
 mod resource_upload;
 mod tab_restoration;
@@ -93,18 +97,23 @@ use backup_dialog::{
     boxed_session_storage,
 };
 use clock_display::{ClockDisplay, ClockPanel, ClockSelection, ClockSelectionChange, ClockStatus};
-use command_retry::{CommandRetries, CommandRetryWait};
+use command_retry::{CommandRetries, CommandRetryWait, RetryCause};
 use create_dialog::{
     ChoiceControl, ChoiceRequestContext, CommandDispatch, CreateCommandContext, CreateDialog,
     CreateDispatch, CreateKind, CreateMenu, CreateSignals, CreateSubmission,
     EndpointPauseSettingsResponse, KnownLabelTarget, LabelReadResponse, LabelTarget,
     LabelTargetKind, SubscriptionDispatch,
 };
+use credentials::{Credentials, CredentialsFollower};
+use leader_watch::{LeaderWait, LeaderWatch};
 use node_panel::{ClusterEventLog, NodePanel};
 use pacing::ConsolePacing;
+use redirect_chain::{NextAttempt, RedirectChain};
 use request_handoff::{RequestReceiver, RequestSender, request_handoff};
 use resource_upload::UploadAnswer;
-use tab_restoration::{RetryTick, RetryWait, TabRestoration};
+use tab_restoration::{
+    AfterFailure, RestorationFailure, RestorationPause, RestorationWait, TabRestoration,
+};
 use transaction_inspector::{InspectorSignals, TransactionInspector};
 
 const RUNTIME_VERSION_LABEL: &str = concat!("nervix runtime v", env!("CARGO_PKG_VERSION"));
@@ -178,7 +187,7 @@ enum RequestRefusal {
     Closed,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConsoleConnectionState {
     Connecting,
     Connected,
@@ -189,8 +198,8 @@ enum ConsoleConnectionState {
 struct WebConsoleSession {
     state: RwSignal<ConsoleConnectionState>,
     request_tx: RwSignal<Option<RequestSender>>,
-    upload_base_url: RwSignal<Option<String>>,
-    auth_token: RwSignal<Option<String>>,
+    leader: LeaderWatch,
+    auth_token: ReadSignal<Option<String>>,
     pacing: RwSignal<ConsolePacing>,
 }
 
@@ -235,22 +244,22 @@ struct WebConsoleSignals {
     domains: RwSignal<Vec<DomainView>>,
     resource_details: RwSignal<BTreeMap<String, ResourceDetailView>>,
     subscription_tabs: RwSignal<Vec<SubscriptionTabView>>,
-    subscription_retry_tick: RwSignal<RetryTick>,
     /// The pacing the node of the session's last opening announced, which the console keeps
     /// across reconnects and follows for its waits, its retries and its graph's freshness.
     pacing: RwSignal<ConsolePacing>,
     active_subscription_tab: RwSignal<Option<u64>>,
     domains_loaded: RwSignal<bool>,
-    auth_token: RwSignal<Option<String>>,
+    credentials: Credentials,
     auth_error: RwSignal<Option<String>>,
     session_generation: RwSignal<u64>,
     create: CreateSignals,
     selected_resource: RwSignal<Option<String>>,
     upload_status: RwSignal<String>,
     backups: BackupSignals,
-    /// The console the session talks to: the page's own, or the leader's once the session
-    /// followed a redirect. Uploads, downloads and restores go there.
-    upload_base_url: RwSignal<Option<String>>,
+    /// What the session learned about the leader, and the console it talks to: the page's own, or
+    /// the leader's once the session followed a redirect. Uploads, downloads and restores go there
+    /// and wait for what it learns.
+    leader: LeaderWatch,
 }
 
 impl WebConsoleSignals {
@@ -460,7 +469,7 @@ impl WebConsoleSignals {
                 return None;
             }
             SubscriptionTabState::Interrupted(_)
-            | SubscriptionTabState::RetryWaiting { .. }
+            | SubscriptionTabState::Refused { .. }
             | SubscriptionTabState::Ended => {
                 remove_subscription_tab(
                     self.subscription_tabs,
@@ -486,18 +495,11 @@ impl WebConsoleSignals {
     /// subscriptions again, each under its name as a new generation of the current session.
     fn begin_restorations(self) -> Vec<ConsoleRequest> {
         let mut restorations = Vec::new();
-        let now = self.subscription_retry_tick.get_untracked();
         self.subscription_tabs.update(|tabs| {
             // Bounded by the subscription tabs the operator has open in this console.
             for tab in tabs.iter_mut() {
-                let restoration = match &tab.state {
-                    SubscriptionTabState::Interrupted(restoration) => restoration,
-                    SubscriptionTabState::RetryWaiting { restoration, wait }
-                        if now >= wait.ready_at =>
-                    {
-                        restoration
-                    }
-                    _ => continue,
+                let SubscriptionTabState::Interrupted(restoration) = &tab.state else {
+                    continue;
                 };
                 let expected_schema = restoration.schema();
                 tab.state = SubscriptionTabState::Restoring(restoration.clone());
@@ -514,6 +516,48 @@ impl WebConsoleSignals {
             }
         });
         restorations
+    }
+
+    /// Whether a tab waits for nothing but a session that can restore it.
+    fn has_interrupted_tab(self) -> bool {
+        self.subscription_tabs.with_untracked(|tabs| {
+            // Bounded by the subscription tabs the operator has open in this console.
+            tabs.iter()
+                .any(|tab| matches!(&tab.state, SubscriptionTabState::Interrupted(_)))
+        })
+    }
+
+    /// Whether the console's session holds a transaction, during which the server opens no
+    /// subscription for it.
+    fn holds_transaction(self) -> bool {
+        self.transaction_status
+            .with_untracked(|status| transaction_is_active(status.as_ref()))
+    }
+
+    /// Ends the wait of the refused tabs `is_over` names, so the session restores them as soon as
+    /// it can.
+    fn end_restoration_waits(self, is_over: impl Fn(u64, RestorationWait) -> bool) {
+        let is_released = |tab: &SubscriptionTabView| match &tab.state {
+            SubscriptionTabState::Refused { wait, .. } => is_over(tab.id, *wait),
+            _ => false,
+        };
+        // Bounded by the subscription tabs the operator has open in this console. An announcement
+        // for a tab the operator closed, or a pause a later refusal replaced, names none of them.
+        if !self
+            .subscription_tabs
+            .with_untracked(|tabs| tabs.iter().any(is_released))
+        {
+            return;
+        }
+        self.subscription_tabs.update(|tabs| {
+            for tab in tabs.iter_mut() {
+                if is_released(tab)
+                    && let SubscriptionTabState::Refused { restoration, .. } = &tab.state
+                {
+                    tab.state = SubscriptionTabState::Interrupted(restoration.clone());
+                }
+            }
+        });
     }
 
     /// Opens an ended tab's subscription again, under its name and with the statement that first
@@ -564,7 +608,7 @@ impl WebConsoleSignals {
                     SubscriptionTabState::Pending
                     | SubscriptionTabState::Open(_)
                     | SubscriptionTabState::Interrupted(_)
-                    | SubscriptionTabState::RetryWaiting { .. }
+                    | SubscriptionTabState::Refused { .. }
                     | SubscriptionTabState::Restoring(_)
                     | SubscriptionTabState::Ended
                     | SubscriptionTabState::Resubscribing
@@ -885,8 +929,30 @@ impl ConsoleWasmRead {
 
 /// A request and the terminal reply that answers it.
 struct AnsweredRequest {
+    /// The identity the request carried on this connection.
+    request_id: RequestId,
     request: IssuedRequest,
     body: ReplyBody,
+}
+
+/// What the node that serves the connection said last about the leader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LeaderStanding {
+    /// Nothing yet.
+    Untold,
+    /// The node leads, so it runs what the session sends.
+    Serving,
+    /// The node cannot name the leader's console: it knows no leader, or discovery has not
+    /// established that console. What needs the leader waits on this connection, which the node
+    /// redirects, or confirms, as soon as it can.
+    Missing(LeaderRedirect),
+}
+
+/// The pause a refused tab takes, which the session loop times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TabPause {
+    tab_id: u64,
+    pause: RestorationPause,
 }
 
 /// What became of a request one of the console's controls issued.
@@ -1000,12 +1066,17 @@ struct SessionRequests {
     /// The latest request for each structured control. Older replies cannot overwrite a newer
     /// draft or search.
     latest_choices: BTreeMap<ChoiceControl, LookupPosition>,
-    /// Whether the server confirmed that the node serving the connection leads the cluster.
-    leader_confirmed: bool,
-    /// The redirect already shown while these connections are still looking for a leader.
+    /// Whether the node serving the connection leads the cluster, as far as it said.
+    leader: LeaderStanding,
+    /// The redirect already shown while the session is still looking for a leader.
     last_unresolved_redirect: Option<LeaderRedirect>,
     /// A transaction attach blocks ordered commands while waiting for capacity and in flight.
     attaching: Option<IssueOrder>,
+    /// A transaction attach that was answered without a leader. It goes out again before any
+    /// ordered command, once the leader can answer it.
+    attach_owed: Option<IssuedRequest>,
+    /// The pauses of tabs refused since the session loop last took them.
+    tab_pauses: Vec<TabPause>,
 }
 
 impl SessionRequests {
@@ -1031,9 +1102,11 @@ impl SessionRequests {
             describe_streams: BTreeSet::new(),
             latest_suggestion: None,
             latest_choices: BTreeMap::new(),
-            leader_confirmed: false,
+            leader: LeaderStanding::Untold,
             last_unresolved_redirect: None,
             attaching: None,
+            attach_owed: None,
+            tab_pauses: Vec::new(),
         }
     }
 
@@ -1056,18 +1129,68 @@ impl SessionRequests {
     /// Whether ordered requests can be sent: the connection is served by the leader, and the
     /// session's transaction is not being attached.
     fn is_ready(&self) -> bool {
-        self.leader_confirmed && self.attaching.is_none()
+        self.is_served_by_leader() && !self.is_attaching()
     }
 
-    /// Whether a transaction attach is waiting for capacity or in flight.
+    /// Whether the node that serves the connection said last that it leads.
+    fn is_served_by_leader(&self) -> bool {
+        self.leader == LeaderStanding::Serving
+    }
+
+    /// Whether a transaction attach is waiting for capacity, in flight, or waiting for a leader
+    /// that can answer it.
     fn is_attaching(&self) -> bool {
-        self.attaching.is_some()
+        self.attaching.is_some() || self.attach_owed.is_some()
     }
 
-    /// Records that the node serving the connection leads the cluster.
+    /// Records that the node serving the connection leads the cluster, which ends the wait of every
+    /// command that waited to be repeated.
     fn confirm_leader(&mut self) {
-        self.leader_confirmed = true;
+        self.leader = LeaderStanding::Serving;
         self.last_unresolved_redirect = None;
+        self.command_retries.end_waits();
+    }
+
+    /// Records that the node serving the connection cannot name the leader's console, as `redirect`
+    /// says.
+    fn miss_leader(&mut self, redirect: LeaderRedirect) {
+        self.leader = LeaderStanding::Missing(redirect);
+    }
+
+    /// Whether a request of the operator or the session's transaction waits for the leader.
+    fn holds_leader_work(&self) -> bool {
+        !self.held.is_empty() || self.attach_owed.is_some()
+    }
+
+    /// Keeps a request that was answered without a leader in its place, until the leader can answer
+    /// it.
+    fn hold_for_leader(&mut self, issued: IssuedRequest) {
+        if let ConsoleRequest::AttachTransaction(_) = &issued.request {
+            self.attach_owed = Some(issued);
+            return;
+        }
+        self.hold_again(issued);
+    }
+
+    /// Takes the transaction attach that was answered without a leader, once the node leads and the
+    /// pause the attach may have taken is over.
+    fn take_owed_attach(&mut self) -> Option<IssuedRequest> {
+        if !self.is_served_by_leader() {
+            return None;
+        }
+        let owed = self.attach_owed.as_ref()?;
+        if self.command_retries.is_waiting(owed.order) {
+            return None;
+        }
+        self.attach_owed.take()
+    }
+
+    /// Forgets the transaction attach that was answered without a leader: the session it was for,
+    /// or its connection, is over.
+    fn forget_owed_attach(&mut self) {
+        if let Some(owed) = self.attach_owed.take() {
+            self.command_retries.finished(owed.order);
+        }
     }
 
     /// Records a new reason to retry the current destination so it can be shown once.
@@ -1360,6 +1483,7 @@ impl SessionRequests {
         self.command_retries.clear();
         self.replay_waits_for_opening = None;
         self.unconfirmed_commands = None;
+        self.forget_owed_attach();
         let connection_held = std::mem::take(&mut self.connection_held);
         for held in connection_held.into_values() {
             let request = held.request;
@@ -1457,6 +1581,7 @@ impl SessionRequests {
         }
         match self.answer(request_id) {
             Some(request) => Routed::Reply(Box::new(AnsweredRequest {
+                request_id,
                 request,
                 body: reply.body,
             })),
@@ -1557,7 +1682,10 @@ impl SessionRequests {
     /// belongs to the ended connection ends with it.
     fn end_connection(&mut self) {
         self.limits = None;
-        self.command_retries.connection_ended();
+        self.command_retries.end_waits();
+        // The next connection attaches the session's transaction itself.
+        self.forget_owed_attach();
+        self.tab_pauses.clear();
         self.replay_waits_for_opening = None;
         let handoff = self.last_handoff.take();
         let in_flight = std::mem::take(&mut self.in_flight);
@@ -1595,7 +1723,7 @@ impl SessionRequests {
         self.next_request_id = NonZeroU64::MIN;
         self.latest_suggestion = None;
         self.latest_choices.clear();
-        self.leader_confirmed = false;
+        self.leader = LeaderStanding::Untold;
         self.attaching = None;
     }
 }
@@ -1604,8 +1732,11 @@ impl SessionRequests {
 enum SessionStep {
     /// Keep serving the connection.
     Continue,
-    /// Keep the connection open while this command waits to repeat under its original identity.
+    /// Keep the connection open while this request waits to repeat in its place, a command under
+    /// its original identity.
     RetryCommand(CommandRetryWait),
+    /// The node that serves the connection leads: every request that waited to repeat goes out now.
+    LeaderConfirmed,
     /// Attach the session's transaction again. The requests held for it follow once it is
     /// attached.
     Reattach { transaction_id: String },
@@ -1676,12 +1807,13 @@ enum SubscriptionTabState {
     Pending,
     /// The subscription streams its rows into the tab.
     Open(TabStream),
-    /// The previous connection ended. The next connection restores the acknowledged contract.
+    /// The tab waits only for a session that can restore the acknowledged contract: for the next
+    /// connection, or for the end of the transaction the session holds.
     Interrupted(TabRestoration),
-    /// A transient refusal waits for its backoff before another attempt on this session.
-    RetryWaiting {
+    /// The server refused to restore the tab for now, and the tab waits for what ends the refusal.
+    Refused {
         restoration: TabRestoration,
-        wait: RetryWait,
+        wait: RestorationWait,
     },
     /// A desired tab's subscription is being opened again under its acknowledged contract.
     Restoring(TabRestoration),
@@ -1700,7 +1832,7 @@ impl SubscriptionTabState {
         match self {
             Self::Pending => "pending",
             Self::Open(_) => "active",
-            Self::Interrupted(_) | Self::RetryWaiting { .. } => "interrupted",
+            Self::Interrupted(_) | Self::Refused { .. } => "interrupted",
             Self::Restoring(_) => "restoring",
             Self::Ended => "ended",
             Self::Resubscribing => "resubscribing",
@@ -1712,7 +1844,7 @@ impl SubscriptionTabState {
         match self {
             Self::Open(_)
             | Self::Interrupted(_)
-            | Self::RetryWaiting { .. }
+            | Self::Refused { .. }
             | Self::Restoring(_)
             | Self::Ended
             | Self::Resubscribing
@@ -1728,7 +1860,7 @@ impl SubscriptionTabState {
             Self::Pending
             | Self::Open(_)
             | Self::Interrupted(_)
-            | Self::RetryWaiting { .. }
+            | Self::Refused { .. }
             | Self::Restoring(_)
             | Self::Resubscribing
             | Self::Closing(_) => false,
@@ -1753,6 +1885,12 @@ struct ResourceVersionView {
 }
 
 impl ConsoleConnectionState {
+    /// Whether a leader served the current connection, however the cluster's leadership changed on
+    /// it since.
+    fn was_served(self) -> bool {
+        self == Self::Connected
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Connecting => "CONNECTING",
@@ -1846,17 +1984,18 @@ fn App() -> impl IntoView {
     let cluster_events = RwSignal::new(ClusterEventLog::default());
     let resource_details = RwSignal::new(BTreeMap::<String, ResourceDetailView>::new());
     let domains_loaded = RwSignal::new(false);
-    let auth_token = RwSignal::new(web_console_auth_token_from_location());
+    let credentials = Credentials::new(web_console_auth_token_from_location());
+    let auth_token = credentials.token();
     let auth_error = RwSignal::new(None::<String>);
     let session_generation = RwSignal::new(0_u64);
     let create = CreateSignals::new();
     let selected_resource = RwSignal::new(None::<String>);
     let upload_status = RwSignal::new(String::new());
-    let upload_base_url = RwSignal::new(web_console_http_base_url());
+    let leader = LeaderWatch::new(web_console_http_base_url());
     let pacing = RwSignal::new(ConsolePacing::default());
     let backups = BackupSignals::new(
         ConsoleHandles {
-            base_url: upload_base_url,
+            leader,
             auth_token,
             terminal_lines,
             transaction_status,
@@ -1881,18 +2020,17 @@ fn App() -> impl IntoView {
         domains,
         resource_details,
         subscription_tabs,
-        subscription_retry_tick: RwSignal::new(RetryTick::default()),
         pacing,
         active_subscription_tab,
         domains_loaded,
-        auth_token,
+        credentials,
         auth_error,
         session_generation,
         create,
         selected_resource,
         upload_status,
         backups,
-        upload_base_url,
+        leader,
     };
     let web_console_session = use_websocket_session(signals);
     // A backup a previous page of this tab sent and did not download goes out again under its
@@ -2388,7 +2526,7 @@ fn App() -> impl IntoView {
             when=move || auth_token.get().is_some()
             fallback=move || {
                 view! {
-                    <AuthPanel auth_token=auth_token auth_error=auth_error />
+                    <AuthPanel credentials=credentials auth_error=auth_error />
                 }
             }
         >
@@ -2530,8 +2668,11 @@ fn send_subscription_start(
         signals,
         tab_id,
         origin,
-        None,
+        RestorationFailure::Unanswered,
         vec![TermLine::error(reason.clone())],
+    )
+    .discarded(
+        "only the session restores a tab, so a start a control sends gives its tab no pause",
     );
     fail_subscription_origin(signals, origin, reason);
 }
@@ -2755,10 +2896,7 @@ fn label_target_choices(
 }
 
 #[component]
-fn AuthPanel(
-    auth_token: RwSignal<Option<String>>,
-    auth_error: RwSignal<Option<String>>,
-) -> impl IntoView {
+fn AuthPanel(credentials: Credentials, auth_error: RwSignal<Option<String>>) -> impl IntoView {
     let username = RwSignal::new("default".to_string());
     let password = RwSignal::new(String::new());
     let submit = move |event: ev::SubmitEvent| {
@@ -2771,7 +2909,7 @@ fn AuthPanel(
         let password_value = password.get_untracked();
         let token = BASE64_STANDARD.encode(format!("{username_value}:{password_value}"));
         auth_error.set(None);
-        auth_token.set(Some(token));
+        credentials.sign_in(token);
     };
 
     view! {
@@ -2810,13 +2948,12 @@ fn AuthPanel(
 
 fn use_websocket_session(signals: WebConsoleSignals) -> WebConsoleSession {
     let state = RwSignal::new(ConsoleConnectionState::Connecting);
-    let upload_base_url = signals.upload_base_url;
     let (sender, receiver) = request_handoff();
     let request_tx = RwSignal::new(Some(sender));
     let (abort, registration) = AbortHandle::new_pair();
     spawn_local(async move {
         Abortable::new(
-            run_websocket_session(signals, state, upload_base_url, receiver),
+            run_websocket_session(signals, state, receiver),
             registration,
         )
         .await
@@ -2829,8 +2966,8 @@ fn use_websocket_session(signals: WebConsoleSignals) -> WebConsoleSession {
     WebConsoleSession {
         state,
         request_tx,
-        upload_base_url,
-        auth_token: signals.auth_token,
+        leader: signals.leader,
+        auth_token: signals.credentials.token(),
         pacing: signals.pacing,
     }
 }
@@ -2840,21 +2977,25 @@ fn use_websocket_session(signals: WebConsoleSignals) -> WebConsoleSession {
 async fn run_websocket_session(
     signals: WebConsoleSignals,
     state: RwSignal<ConsoleConnectionState>,
-    upload_base_url: RwSignal<Option<String>>,
     mut queued: RequestReceiver,
 ) {
     let WebConsoleSignals {
         domains_loaded,
-        auth_token,
         auth_error,
+        leader,
         ..
     } = signals;
+    // Followed before the credentials are first read, so no sign-in is missed between a read and a
+    // wait.
+    let mut credentials = signals.credentials.follow();
+    // The consoles the session was sent to since a leader last served it or it last paused.
+    let mut consoles = RedirectChain::starting_at(leader.console().as_deref());
     let mut reconnect_delay = signals.pacing.get_untracked().retry().first();
     let mut requests = SessionRequests::new(None);
     let mut redirected_url = None::<String>;
-    let mut session_auth_token = auth_token.get_untracked();
+    let mut session_auth_token = credentials.current();
     loop {
-        let next_auth_token = auth_token.get_untracked();
+        let next_auth_token = credentials.current();
         if next_auth_token != session_auth_token {
             let previous_was_authenticated = session_auth_token.is_some();
             session_auth_token = next_auth_token.clone();
@@ -2862,22 +3003,19 @@ async fn run_websocket_session(
             if previous_was_authenticated {
                 requests = SessionRequests::new(None);
                 queued.discard_waiting();
-                upload_base_url.set(web_console_http_base_url());
+                let own_console = web_console_http_base_url();
+                consoles = RedirectChain::starting_at(own_console.as_deref());
+                leader.start_over(own_console);
                 signals.clear_authenticated_view();
                 signals.backups.forget_recorded_backup();
             }
         }
-        let Some(current_auth_token) = auth_token.get_untracked() else {
+        let Some(current_auth_token) = credentials.current() else {
             state.set(ConsoleConnectionState::Waiting);
             domains_loaded.set(false);
             requests.clear_held();
             redirected_url = None;
-            nervix_primitives::expect_lint!(
-                nervix::undeclared_timer,
-                "Checks again for the browser sign-in token. https://app.clickup.com/t/86bd9gtxu",
-                wait_for_browser_delay(signals.pacing.get_untracked().retry().first())
-            )
-            .await;
+            credentials.signed_in().await;
             continue;
         };
         let url = match &redirected_url {
@@ -2899,8 +3037,11 @@ async fn run_websocket_session(
         let mut opened_this_attempt = false;
         match WebSocket::open(&url) {
             Ok(mut socket) => {
-                wait_for_websocket_open(&mut socket).await;
-                if auth_token.get_untracked().as_deref() != Some(current_auth_token.as_str()) {
+                nervix_primitives::unmodeled::futures::select! {
+                    () = wait_for_websocket_open(&mut socket).fuse() => {}
+                    () = credentials.replaced(&current_auth_token).fuse() => {}
+                }
+                if !credentials.use_token(&current_auth_token) {
                     requests.end_connection();
                     signals.create.connection_lost();
                     interrupt_subscription_tabs(signals);
@@ -2918,6 +3059,7 @@ async fn run_websocket_session(
                         socket,
                         &mut requests,
                         &mut queued,
+                        &mut credentials,
                         &current_auth_token,
                     )
                     .await;
@@ -2933,12 +3075,13 @@ async fn run_websocket_session(
                         state,
                         socket,
                         &mut requests,
+                        &mut credentials,
                         &current_auth_token,
                     )
                     .await
                 };
                 if let Some(ended) = ended {
-                    if auth_token.get_untracked().as_deref() != Some(current_auth_token.as_str()) {
+                    if !credentials.use_token(&current_auth_token) {
                         requests.end_connection();
                         signals.create.connection_lost();
                         interrupt_subscription_tabs(signals);
@@ -2948,20 +3091,31 @@ async fn run_websocket_session(
                     // The connection adopted the pacing its node announced.
                     reconnect_delay = signals.pacing.get_untracked().retry().first();
                     auth_error.set(None);
+                    if state.get_untracked().was_served() {
+                        // The session arrived at a leader, so the redirect that follows starts a
+                        // chain of its own, also when that leader lost the lead before it could
+                        // name the next one.
+                        consoles.paused_at(leader.console().as_deref());
+                    }
                     requests.end_connection();
                     signals.create.connection_lost();
                     if !matches!(&ended, ConnectionEnd::ConsoleClosed) {
                         interrupt_subscription_tabs(signals);
                     }
                     match ended {
-                        ConnectionEnd::Dropped => {}
-                        ConnectionEnd::Redirected(leader) => {
-                            upload_base_url.set(Some(leader.to_string()));
+                        ConnectionEnd::Dropped => leader.connection_ended(),
+                        ConnectionEnd::Redirected(console) => {
                             redirected_url = web_console_websocket_url_from_base(
-                                &leader,
+                                &console,
                                 CONSOLE_SESSION_PATH,
                                 &current_auth_token,
                             );
+                            let console = console.to_string();
+                            let next = consoles.follow(&console);
+                            leader.leader_at(console);
+                            if let NextAttempt::AtOnce = next {
+                                continue;
+                            }
                         }
                         ConnectionEnd::ConsoleClosed => {
                             state.set(ConsoleConnectionState::Waiting);
@@ -2975,7 +3129,7 @@ async fn run_websocket_session(
             }
         }
         if !opened_this_attempt
-            && auth_token.get_untracked().as_deref() == Some(current_auth_token.as_str())
+            && credentials.use_token(&current_auth_token)
             && credentials_invalid(
                 &current_auth_token,
                 signals
@@ -2985,16 +3139,26 @@ async fn run_websocket_session(
                     .connect_timeout(),
             )
             .await
-            && auth_token.get_untracked().as_deref() == Some(current_auth_token.as_str())
+            && credentials.use_token(&current_auth_token)
         {
             auth_error.set(Some("Authentication failed".to_string()));
-            auth_token.set(None);
+            signals.credentials.sign_out();
             requests.clear_held();
             redirected_url = None;
             continue;
         }
         state.set(ConsoleConnectionState::Waiting);
-        nervix_primitives::expect_lint!(nervix::undeclared_timer, "Pauses after the old session disconnects, including a redirect to a new leader. https://app.clickup.com/t/86bd9gtxu", wait_for_browser_delay(reconnect_delay)).await;
+        let pause = nervix_primitives::declare_timer!(
+            retry,
+            "Connects again to a node that did not answer, ended the session, or sent it back to a \
+             console it just came from; a page without a connection is told of no recovery",
+            setting = "--web-console-retry-backoff" => wait_for_browser_delay(reconnect_delay)
+        );
+        nervix_primitives::unmodeled::futures::select! {
+            () = pause.fuse() => {}
+            () = credentials.replaced(&current_auth_token).fuse() => continue,
+        }
+        consoles.paused_at(leader.console().as_deref());
         reconnect_delay = signals
             .pacing
             .get_untracked()
@@ -3035,29 +3199,20 @@ async fn credentials_invalid(auth_token: &str, timeout: Duration) -> bool {
     }
 }
 
-/// Reads this socket's opening, adopts the pacing it announces, and returns its bounds, which the
-/// connection installs before any ordinary request or observation.
+/// Reads this connection's opening, adopts the pacing it announces, and returns its bounds, which
+/// the connection installs before any ordinary request or observation. `None` ends the connection:
+/// its first message is no opening, or the page signs in with other credentials now.
 async fn read_session_opening(
-    socket: &mut WebSocket,
+    messages: &mut (impl Stream<Item = Result<WebSocketMessage, WebSocketError>> + Unpin),
     signals: WebConsoleSignals,
+    credentials: &mut CredentialsFollower,
     current_auth_token: &str,
 ) -> Option<SessionLimits> {
-    // Keep the existing session tick's authentication responsiveness while the first frame waits:
-    // the tick of the pacing the console follows until this opening announces its own.
-    let session_tick = signals.pacing.get_untracked().restoration().first();
-    let message = loop {
-        if signals.auth_token.get_untracked().as_deref() != Some(current_auth_token) {
-            return None;
-        }
-        let received = socket.next().fuse();
-        let check_auth = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Checks whether the sign-in token changed during session opening. https://app.clickup.com/t/86bd9gtxu", wait_for_browser_delay(session_tick)).fuse();
-        futures_util::pin_mut!(received, check_auth);
-        nervix_primitives::unmodeled::futures::select! {
-            message = received => break message,
-            () = check_auth => {}
-        }
+    let message = nervix_primitives::unmodeled::futures::select! {
+        message = messages.next().fuse() => message,
+        () = credentials.replaced(current_auth_token).fuse() => return None,
     };
-    if signals.auth_token.get_untracked().as_deref() != Some(current_auth_token) {
+    if !credentials.use_token(current_auth_token) {
         return None;
     }
     let Some(Ok(WebSocketMessage::Bytes(payload))) = message else {
@@ -3084,13 +3239,15 @@ async fn drain_closed_connection(
     state: RwSignal<ConsoleConnectionState>,
     mut socket: WebSocket,
     requests: &mut SessionRequests,
+    credentials: &mut CredentialsFollower,
     current_auth_token: &str,
 ) -> Option<ConnectionEnd> {
-    let limits = read_session_opening(&mut socket, signals, current_auth_token).await?;
+    let limits =
+        read_session_opening(&mut socket, signals, credentials, current_auth_token).await?;
     requests.install_limits(limits);
     let codec = ClientWebSocketCodec::new(limits);
     while let Some(Ok(message)) = socket.next().await {
-        if signals.auth_token.get_untracked().as_deref() != Some(current_auth_token) {
+        if !credentials.use_token(current_auth_token) {
             return Some(ConnectionEnd::Dropped);
         }
         let WebSocketMessage::Bytes(payload) = message else {
@@ -3105,6 +3262,7 @@ async fn drain_closed_connection(
             SessionStep::Abandon => return Some(ConnectionEnd::Dropped),
             SessionStep::Continue
             | SessionStep::RetryCommand(_)
+            | SessionStep::LeaderConfirmed
             | SessionStep::Reattach { .. }
             | SessionStep::Reconnect => {}
         }
@@ -3125,9 +3283,11 @@ async fn serve_connection(
     mut socket: WebSocket,
     requests: &mut SessionRequests,
     queued: &mut RequestReceiver,
+    credentials: &mut CredentialsFollower,
     current_auth_token: &str,
 ) -> ConnectionEnd {
-    let Some(limits) = read_session_opening(&mut socket, signals, current_auth_token).await else {
+    let opening = read_session_opening(&mut socket, signals, credentials, current_auth_token);
+    let Some(limits) = opening.await else {
         return ConnectionEnd::Dropped;
     };
     requests.install_limits(limits);
@@ -3135,7 +3295,7 @@ async fn serve_connection(
     let codec = ClientWebSocketCodec::new(limits);
     let opening = signals.connection_opening(signals.session_generation.get_untracked());
     for request in opening {
-        if signals.auth_token.get_untracked().as_deref() != Some(current_auth_token) {
+        if !credentials.use_token(current_auth_token) {
             return ConnectionEnd::Dropped;
         }
         let issued = requests.issue(request);
@@ -3144,18 +3304,33 @@ async fn serve_connection(
             return ConnectionEnd::Dropped;
         }
     }
-    // The session's retry timer ticks at the restoration backoff this connection's node announced.
-    let session_tick = signals.pacing.get_untracked().restoration().first();
-    let mut retry_delay = Box::pin(nervix_primitives::expect_lint!(nervix::undeclared_timer, "Starts the timer that checks which tabs can be restored. https://app.clickup.com/t/86bd9gtxu", wait_for_browser_delay(session_tick)).fuse());
+    // Each set holds one timer for each wait that nothing announces the end of, and none otherwise.
     let mut command_waits: FuturesUnordered<LocalBoxFuture<'static, IssueOrder>> =
         FuturesUnordered::new();
+    let mut tab_pauses: FuturesUnordered<LocalBoxFuture<'static, TabPause>> =
+        FuturesUnordered::new();
     loop {
-        if signals.auth_token.get_untracked().as_deref() != Some(current_auth_token) {
+        for refused in std::mem::take(&mut requests.tab_pauses) {
+            tab_pauses.push(
+                async move {
+                    nervix_primitives::declare_timer!(
+                        retry,
+                        "Restores a tab whose refusal nothing announces the end of",
+                        setting = "--web-console-restoration-backoff" =>
+                            wait_for_browser_delay(refused.pause.delay)
+                    )
+                    .await;
+                    refused
+                }
+                .boxed_local(),
+            );
+        }
+        if !credentials.use_token(current_auth_token) {
             return ConnectionEnd::Dropped;
         }
         let step = nervix_primitives::unmodeled::futures::select! {
             request = queued.next().fuse() => {
-                if signals.auth_token.get_untracked().as_deref() != Some(current_auth_token) {
+                if !credentials.use_token(current_auth_token) {
                     return ConnectionEnd::Dropped;
                 }
                 let Some(request) = request else {
@@ -3172,10 +3347,13 @@ async fn serve_connection(
                 if !send_admission(&mut socket, &codec, signals, requests, admission).await {
                     return ConnectionEnd::Dropped;
                 }
+                if requests.holds_leader_work() {
+                    report_missing_leader(signals, requests);
+                }
                 SessionStep::Continue
             }
             message = socket.next().fuse() => {
-                if signals.auth_token.get_untracked().as_deref() != Some(current_auth_token) {
+                if !credentials.use_token(current_auth_token) {
                     return ConnectionEnd::Dropped;
                 }
                 let Some(message) = message else {
@@ -3205,36 +3383,35 @@ async fn serve_connection(
                     }
                 }
             }
-            order = next_command_retry(&mut command_waits).fuse() => {
+            order = next_wait(&mut command_waits).fuse() => {
                 requests.command_retries.ready(order);
                 SessionStep::Continue
             }
-            () = retry_delay.as_mut() => {
-                retry_delay = Box::pin(nervix_primitives::expect_lint!(nervix::undeclared_timer, "Re-arms the tab restoration check after one pass. https://app.clickup.com/t/86bd9gtxu", wait_for_browser_delay(session_tick)).fuse());
-                signals.subscription_retry_tick.update(RetryTick::advance);
-                // A tab whose restoration was refused is tried again while the session is ready,
-                // has room for it in flight, and holds no transaction, which would refuse it again.
-                let transaction_active = signals
-                    .transaction_status
-                    .with_untracked(|status| transaction_is_active(status.as_ref()));
-                if requests.can_send_ordered() && !transaction_active {
-                    for request in signals.begin_restorations() {
-                        let issued = requests.issue(request);
-                        let admission = requests.accept_connection(issued);
-                        if !send_admission(&mut socket, &codec, signals, requests, admission).await {
-                            return ConnectionEnd::Dropped;
-                        }
-                    }
-                }
+            ended = next_wait(&mut tab_pauses).fuse() => {
+                signals.end_restoration_waits(|tab_id, wait| {
+                    tab_id == ended.tab_id && wait == RestorationWait::Pause(ended.pause)
+                });
                 SessionStep::Continue
+            }
+            () = credentials.replaced(current_auth_token).fuse() => {
+                return ConnectionEnd::Dropped;
             }
         };
         match step {
             SessionStep::Continue => {}
+            // Confirming the leader ended these waits, so their timers have nothing left to end.
+            SessionStep::LeaderConfirmed => command_waits.clear(),
             SessionStep::RetryCommand(wait) => {
                 command_waits.push(
                     async move {
-                        nervix_primitives::expect_lint!(nervix::undeclared_timer, "Retries a command whose outcome is unknown. https://app.clickup.com/t/86bd9gtxu", wait_for_browser_delay(wait.delay)).await;
+                        nervix_primitives::declare_timer!(
+                            retry,
+                            "Repeats a request whose outcome is unknown, or whose leader may not \
+                             have confirmed its lease; nothing announces the end of either",
+                            setting = "--web-console-retry-backoff" =>
+                                wait_for_browser_delay(wait.delay)
+                        )
+                        .await;
                         wait.order
                     }
                     .boxed_local(),
@@ -3255,6 +3432,24 @@ async fn serve_connection(
             SessionStep::Redirect(leader) => return ConnectionEnd::Redirected(leader),
             SessionStep::Reconnect | SessionStep::Abandon => return ConnectionEnd::Dropped,
         }
+        if let Some(attach) = requests.take_owed_attach() {
+            let admission = requests.accept_connection(attach);
+            if !send_admission(&mut socket, &codec, signals, requests, admission).await {
+                return ConnectionEnd::Dropped;
+            }
+        }
+        // Whatever let the session restore a tab happened in this pass: its refusal ended, or the
+        // transaction that held it back did.
+        if signals.has_interrupted_tab() && !requests.is_attaching() && !signals.holds_transaction()
+        {
+            for request in signals.begin_restorations() {
+                let issued = requests.issue(request);
+                let admission = requests.accept_connection(issued);
+                if !send_admission(&mut socket, &codec, signals, requests, admission).await {
+                    return ConnectionEnd::Dropped;
+                }
+            }
+        }
         for message in requests.release_held() {
             if !send_message(&mut socket, &codec, signals, requests, message).await {
                 return ConnectionEnd::Dropped;
@@ -3263,10 +3458,9 @@ async fn serve_connection(
     }
 }
 
-/// An empty timer set must remain pending, so an idle connection never spins on an ended stream.
-async fn next_command_retry(
-    waits: &mut FuturesUnordered<LocalBoxFuture<'static, IssueOrder>>,
-) -> IssueOrder {
+/// The next of `waits` to end. An empty timer set must remain pending, so an idle connection never
+/// spins on an ended stream.
+async fn next_wait<Ended>(waits: &mut FuturesUnordered<LocalBoxFuture<'static, Ended>>) -> Ended {
     if waits.is_empty() {
         return std::future::pending().await;
     }
@@ -3293,7 +3487,7 @@ fn interrupt_subscription_tabs(signals: WebConsoleSignals) {
                     ));
                 }
                 SubscriptionTabState::Restoring(restoration)
-                | SubscriptionTabState::RetryWaiting { restoration, .. } => {
+                | SubscriptionTabState::Refused { restoration, .. } => {
                     let mut restoration = restoration.clone();
                     restoration.reconnect();
                     tab.state = SubscriptionTabState::Interrupted(restoration);
@@ -3332,7 +3526,8 @@ async fn send_admission(
         Admission::Held => true,
         Admission::Refused(refused) => {
             let RefusedRequest { request, refusal } = *refused;
-            fail_request(signals, request, refusal.to_string());
+            let pause = fail_request(signals, request, refusal.to_string());
+            requests.tab_pauses.extend(pause);
             true
         }
     }
@@ -3358,7 +3553,8 @@ async fn send_message(
                     EncodingRefusal::Unsent(unsent) => {
                         requests.command_retries.finished(unsent.order);
                         let reason = format!("the request cannot be sent: {error:#}");
-                        fail_request(signals, unsent.request, reason);
+                        let pause = fail_request(signals, unsent.request, reason);
+                        requests.tab_pauses.extend(pause);
                     }
                     EncodingRefusal::ReplayRetained { reference, create } => {
                         let reason = format!(
@@ -3458,22 +3654,35 @@ async fn wait_for_websocket_open(socket: &mut WebSocket) {
 )]
 const LONGEST_BROWSER_TIMER_MILLIS: i32 = i32::MAX;
 
+/// A timer the browser runs for one wait. The browser calls it off when the wait is dropped, so a
+/// wait that another event ended never wakes the page again.
+struct ScheduledTimer {
+    window: web_sys::Window,
+    id: i32,
+}
+
+impl Drop for ScheduledTimer {
+    fn drop(&mut self) {
+        self.window.clear_timeout_with_handle(self.id);
+    }
+}
+
 #[cfg_attr(
     nervix_lint,
     nervix::timer(caller, reason = "Callers decide why a browser delay is needed")
 )]
 async fn wait_for_browser_delay(delay: Duration) {
+    let mut scheduled = None;
     let promise = js_sys::Promise::new(&mut |resolve, _reject| {
         if let Some(window) = web_sys::window() {
-            window
-                .set_timeout_with_callback_and_timeout_and_arguments_0(
-                    &resolve,
-                    i32::try_from(delay.as_millis()).unwrap_or(i32::MAX),
-                )
-                .discarded(
-                    "a timer the browser refuses to schedule leaves the promise pending until the \
-                     caller is dropped",
-                );
+            // A timer the browser refuses to schedule leaves the promise pending until the caller
+            // is dropped.
+            if let Ok(id) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                &resolve,
+                i32::try_from(delay.as_millis()).unwrap_or(i32::MAX),
+            ) {
+                scheduled = Some(ScheduledTimer { window, id });
+            }
         } else {
             resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).discarded(
                 "a resolve callback that throws leaves the promise pending until the caller is \
@@ -3607,6 +3816,41 @@ fn waiting_line(waiting: &WaitingOperation, id: &CommandExecutionReference) -> S
     )
 }
 
+/// Applies what the serving node says about the leader: that it leads itself, so it runs what the
+/// session sends, or which other node leads, or that it knows none.
+fn apply_leadership(
+    signals: WebConsoleSignals,
+    state: RwSignal<ConsoleConnectionState>,
+    requests: &mut SessionRequests,
+    leadership: Leadership,
+) -> SessionStep {
+    let node = match leadership {
+        Leadership::ServingNode(node) => node,
+        Leadership::Remote(leader) => {
+            let redirect = LeaderRedirect {
+                leader: Some(leader),
+            };
+            return follow_or_miss_leader(signals, state, requests, redirect);
+        }
+        Leadership::Unknown => {
+            let redirect = LeaderRedirect { leader: None };
+            return follow_or_miss_leader(signals, state, requests, redirect);
+        }
+    };
+    let already_served = state.get_untracked().was_served();
+    // A node that leads again tells a session it already served. The terminal says so only when it
+    // had said that no leader is known.
+    if !already_served || requests.last_unresolved_redirect.is_some() {
+        signals.terminal_lines.update(|lines| {
+            lines.push(TermLine::info(format!("connected to leader '{node}'")));
+        });
+    }
+    state.set(ConsoleConnectionState::Connected);
+    requests.confirm_leader();
+    signals.leader.leader_named();
+    SessionStep::LeaderConfirmed
+}
+
 /// Applies a message the server sent without a request.
 fn apply_event(
     signals: WebConsoleSignals,
@@ -3616,26 +3860,9 @@ fn apply_event(
 ) -> SessionStep {
     match event {
         ServerEvent::SessionOpened(_) => SessionStep::Abandon,
-        ServerEvent::Leadership(observed) => match observed.leadership {
-            Leadership::ServingNode(node) => {
-                signals.terminal_lines.update(|lines| {
-                    lines.push(TermLine::info(format!("connected to leader '{node}'")));
-                });
-                state.set(ConsoleConnectionState::Connected);
-                requests.confirm_leader();
-                SessionStep::Continue
-            }
-            Leadership::Remote(leader) => redirect_step(
-                signals,
-                requests,
-                &LeaderRedirect {
-                    leader: Some(leader),
-                },
-            ),
-            Leadership::Unknown => {
-                redirect_step(signals, requests, &LeaderRedirect { leader: None })
-            }
-        },
+        ServerEvent::Leadership(observed) => {
+            apply_leadership(signals, state, requests, observed.leadership)
+        }
         ServerEvent::Notice(notice) => {
             match notice.kind {
                 NoticeKind::Membership | NoticeKind::Leadership => {
@@ -3749,10 +3976,14 @@ fn apply_event(
             signals.terminal_lines.update(|lines| lines.push(line));
             SessionStep::Continue
         }
-        // The console sends a refused subscription again on its own schedule, so the server's
-        // announcement that it can be sent again changes nothing yet; Event Waits 28 moves the
-        // console onto it.
-        ServerEvent::RefusedOpenAvailable(_) => SessionStep::Continue,
+        ServerEvent::RefusedOpenAvailable(available) => {
+            // The console opens no producers and no consumers, so only a tab can wait for this.
+            if available.kind == RefusedOpenKind::Subscription {
+                let released = RestorationWait::Announcement(available.request_id);
+                signals.end_restoration_waits(|_, wait| wait == released);
+            }
+            SessionStep::Continue
+        }
         ServerEvent::SessionEnding(ending) => match ending.reason {
             SessionEndReason::ServerShuttingDown => {
                 signals.terminal_lines.update(|lines| {
@@ -3781,17 +4012,23 @@ fn apply_reply(
     requests: &mut SessionRequests,
     answered: AnsweredRequest,
 ) -> SessionStep {
-    let AnsweredRequest { request, body } = answered;
+    let AnsweredRequest {
+        request_id,
+        request,
+        body,
+    } = answered;
     let IssuedRequest { order, request } = request;
     match (request, body) {
         (request, ReplyBody::Rejected(rejected)) => {
             requests.command_retries.finished(order);
-            fail_request(signals, request, rejected.message);
+            let pause = fail_request(signals, request, rejected.message);
+            requests.tab_pauses.extend(pause);
             SessionStep::Continue
         }
         (request, ReplyBody::Cancelled(cancelled)) => {
             requests.command_retries.finished(order);
-            fail_request(signals, request, cancellation_reason(cancelled));
+            let pause = fail_request(signals, request, cancellation_reason(cancelled));
+            requests.tab_pauses.extend(pause);
             SessionStep::Continue
         }
         (ConsoleRequest::Command { request, purpose }, ReplyBody::Command(outcome)) => {
@@ -3868,12 +4105,13 @@ fn apply_reply(
             );
             SessionStep::Continue
         }
-        (ConsoleRequest::AttachTransaction(_), ReplyBody::Attach(outcome)) => {
-            apply_attach_outcome(signals, requests, outcome)
+        (ConsoleRequest::AttachTransaction(request), ReplyBody::Attach(outcome)) => {
+            apply_attach_outcome(signals, requests, order, request, outcome)
         }
         (ConsoleRequest::InspectTransaction(request), ReplyBody::Inspection(outcome)) => {
             match outcome {
                 InspectionOutcome::Inspected(inspection) => {
+                    requests.command_retries.finished(order);
                     signals.inspector.accept(
                         *inspection,
                         order.0,
@@ -3883,15 +4121,16 @@ fn apply_reply(
                     SessionStep::Continue
                 }
                 InspectionOutcome::Rejected { message, .. } => {
+                    requests.command_retries.finished(order);
                     signals.inspector.error.set(Some(message));
                     SessionStep::Continue
                 }
                 InspectionOutcome::NotLeader(redirect) => {
-                    requests.hold_again(IssuedRequest {
+                    let issued = IssuedRequest {
                         order,
                         request: ConsoleRequest::InspectTransaction(request),
-                    });
-                    redirect_step(signals, requests, &redirect)
+                    };
+                    repeat_at_leader(signals, requests, issued, &redirect)
                 }
             }
         }
@@ -3904,6 +4143,7 @@ fn apply_reply(
             ReplyBody::Subscribe(outcome),
         ) => {
             let started = SubscriptionStarted {
+                request_id,
                 tab_id,
                 statement: &request.statement,
                 origin,
@@ -3950,23 +4190,26 @@ fn apply_command_outcome(
             outcome.execution_reference,
         );
     }
-    if let Some(redirect) = command_redirect(&outcome.disposition) {
-        if let CommandPurpose::Create(context) = &purpose {
+    if let CommandDisposition::NotLeader(redirect) = &outcome.disposition {
+        if let CommandPurpose::Create(context) = &purpose
+            && redirect_console(redirect).is_some()
+        {
             signals
                 .create
                 .queued_reconnect(context.attempt, context.draft_revision);
         }
-        let step = redirect_step(signals, requests, redirect);
-        requests.hold_again(IssuedRequest {
+        let issued = IssuedRequest {
             order,
             request: ConsoleRequest::Command { request, purpose },
-        });
-        return step;
+        };
+        return repeat_at_leader(signals, requests, issued, redirect);
     }
     if matches!(outcome.disposition, CommandDisposition::OutcomeUnknown(_)) {
-        let wait = requests
-            .command_retries
-            .wait(order, signals.pacing.get_untracked().retry());
+        let wait = requests.command_retries.wait(
+            order,
+            RetryCause::OutcomeUnknown,
+            signals.pacing.get_untracked().retry(),
+        );
         requests.hold_again(IssuedRequest {
             order,
             request: ConsoleRequest::Command { request, purpose },
@@ -3986,6 +4229,8 @@ fn apply_command_outcome(
         return SessionStep::Reattach { transaction_id };
     }
     requests.command_retries.finished(order);
+    // The leader answered, so the next refusal without one is worth a line of its own.
+    requests.last_unresolved_redirect = None;
     match purpose {
         CommandPurpose::Repl => show_command_outcome(signals, order, &request.query, outcome),
         CommandPurpose::Create(context) => {
@@ -4198,6 +4443,8 @@ fn show_command_outcome(
 fn apply_attach_outcome(
     signals: WebConsoleSignals,
     requests: &mut SessionRequests,
+    order: IssueOrder,
+    request: AttachTransactionRequest,
     outcome: AttachOutcome,
 ) -> SessionStep {
     let AttachOutcome {
@@ -4205,6 +4452,9 @@ fn apply_attach_outcome(
         message,
         diagnostics,
     } = outcome;
+    if !matches!(&disposition, AttachDisposition::NotLeader(_)) {
+        requests.command_retries.finished(order);
+    }
     // An attach carries no source text, so no diagnostic of it points into one.
     let query = "";
     match disposition {
@@ -4235,13 +4485,20 @@ fn apply_attach_outcome(
                 .update(|terminal| terminal.extend(lines));
             SessionStep::Continue
         }
-        AttachDisposition::NotLeader(redirect) => redirect_step(signals, requests, &redirect),
+        AttachDisposition::NotLeader(redirect) => {
+            let issued = IssuedRequest {
+                order,
+                request: ConsoleRequest::AttachTransaction(request),
+            };
+            repeat_at_leader(signals, requests, issued, &redirect)
+        }
     }
 }
 
 /// A subscription start whose outcome arrived: the tab it opens, the statement it sent, and who
 /// asked for it.
 struct SubscriptionStarted<'a> {
+    request_id: RequestId,
     tab_id: u64,
     statement: &'a str,
     origin: SubscriptionOrigin,
@@ -4257,6 +4514,7 @@ fn apply_subscribe_outcome(
     outcome: SubscribeOutcome,
 ) {
     let SubscriptionStarted {
+        request_id,
         tab_id,
         statement,
         origin,
@@ -4296,7 +4554,7 @@ fn apply_subscribe_outcome(
                     }
                     SubscriptionTabState::Open(_)
                     | SubscriptionTabState::Interrupted(_)
-                    | SubscriptionTabState::RetryWaiting { .. }
+                    | SubscriptionTabState::Refused { .. }
                     | SubscriptionTabState::Ended
                     | SubscriptionTabState::Closing(Some(_)) => {}
                 }
@@ -4320,10 +4578,16 @@ fn apply_subscribe_outcome(
                 signals.create.completed(attempt, draft_revision);
             }
         }
-        SubscribeDisposition::Refused { refusal, .. } => {
+        SubscribeDisposition::Refused { refusal, recovery } => {
             let reason = message.clone();
             let lines = failed_lines(message, diagnostics, statement);
-            fail_subscription_start(signals, tab_id, origin, Some(refusal), lines);
+            let failure = RestorationFailure::Refused {
+                request: request_id,
+                refusal,
+                recovery,
+            };
+            let pause = fail_subscription_start(signals, tab_id, origin, failure, lines);
+            requests.tab_pauses.extend(pause);
             fail_subscription_origin(signals, origin, reason);
         }
     }
@@ -4389,8 +4653,14 @@ fn apply_unsubscribe_outcome(
 }
 
 /// Ends a request that gets no usable reply, showing `reason` where its reply would have been
-/// shown.
-fn fail_request(signals: WebConsoleSignals, request: ConsoleRequest, reason: String) {
+/// shown. A tab that was being restored takes the returned pause before it is restored again, which
+/// the session loop times.
+#[must_use = "the session loop times the pause of a tab that could not be restored"]
+fn fail_request(
+    signals: WebConsoleSignals,
+    request: ConsoleRequest,
+    reason: String,
+) -> Option<TabPause> {
     match request {
         ConsoleRequest::Command {
             purpose: CommandPurpose::Repl,
@@ -4451,14 +4721,15 @@ fn fail_request(signals: WebConsoleSignals, request: ConsoleRequest, reason: Str
             signals.backups.backup_refused(&command, reason);
         }
         ConsoleRequest::SubscriptionStart { tab_id, origin, .. } => {
-            fail_subscription_start(
+            let pause = fail_subscription_start(
                 signals,
                 tab_id,
                 origin,
-                None,
+                RestorationFailure::Unanswered,
                 vec![TermLine::error(reason.clone())],
             );
             fail_subscription_origin(signals, origin, reason);
+            return pause;
         }
         ConsoleRequest::SubscriptionStop { tab_id, .. } => {
             restore_failed_unsubscribe(signals.subscription_tabs, tab_id, reason.clone());
@@ -4511,6 +4782,7 @@ fn fail_request(signals: WebConsoleSignals, request: ConsoleRequest, reason: Str
                 .update(|lines| lines.push(TermLine::error(reason)));
         }
     }
+    None
 }
 
 /// Takes the session's transaction as the server reports it, and makes its domain the active one.
@@ -4588,13 +4860,76 @@ fn redirect_step(
     SessionStep::Reconnect
 }
 
-/// The leader's web console a command has to be sent to, when the serving node does not lead and
-/// knows where the leader's console is.
-fn command_redirect(disposition: &CommandDisposition) -> Option<&LeaderRedirect> {
-    let CommandDisposition::NotLeader(redirect) = disposition else {
-        return None;
+/// Continues at the leader's console when the node can name it, and otherwise keeps the connection,
+/// on which the node names it as soon as it can.
+///
+/// The terminal says that no leader is known when something waits for one: the session that opened
+/// without it, or what the session holds. An election that passes while nothing waits leaves no
+/// line.
+fn follow_or_miss_leader(
+    signals: WebConsoleSignals,
+    state: RwSignal<ConsoleConnectionState>,
+    requests: &mut SessionRequests,
+    redirect: LeaderRedirect,
+) -> SessionStep {
+    if let Some(leader) = redirect_console(&redirect) {
+        return SessionStep::Redirect(leader.clone());
+    }
+    requests.miss_leader(redirect);
+    signals.leader.no_leader_known();
+    let already_served = state.get_untracked().was_served();
+    if !already_served {
+        state.set(ConsoleConnectionState::Waiting);
+    }
+    if !already_served || requests.holds_leader_work() {
+        report_missing_leader(signals, requests);
+    }
+    SessionStep::Continue
+}
+
+/// Says in the terminal why the session waits for a leader, once for each reason.
+fn report_missing_leader(signals: WebConsoleSignals, requests: &mut SessionRequests) {
+    let LeaderStanding::Missing(redirect) = &requests.leader else {
+        return;
     };
-    Some(redirect)
+    let redirect = redirect.clone();
+    if requests.record_unresolved_redirect(&redirect) {
+        let line = leader_redirect_line(&redirect);
+        signals.terminal_lines.update(|lines| lines.push(line));
+    }
+}
+
+/// Repeats a request the node did not run because it could not act as the leader, in its place: at
+/// the leader's console when the answer names it, and otherwise on this connection once the node
+/// says that it leads.
+///
+/// A node that said last that it leads may have refused the request because it could not confirm
+/// its lease. Nothing announces when it can, so the request also takes a pause of its own then.
+fn repeat_at_leader(
+    signals: WebConsoleSignals,
+    requests: &mut SessionRequests,
+    issued: IssuedRequest,
+    redirect: &LeaderRedirect,
+) -> SessionStep {
+    let order = issued.order;
+    requests.hold_for_leader(issued);
+    if let Some(leader) = redirect_console(redirect) {
+        return SessionStep::Redirect(leader.clone());
+    }
+    if !requests.is_served_by_leader() {
+        report_missing_leader(signals, requests);
+        return SessionStep::Continue;
+    }
+    if requests.record_unresolved_redirect(redirect) {
+        let line = leader_redirect_line(redirect);
+        signals.terminal_lines.update(|lines| lines.push(line));
+    }
+    let wait = requests.command_retries.wait(
+        order,
+        RetryCause::LeaderUnconfirmed,
+        signals.pacing.get_untracked().retry(),
+    );
+    SessionStep::RetryCommand(wait)
 }
 
 /// The web console a redirect names, when the leader is known and advertises one.
@@ -4737,18 +5072,21 @@ fn cancellation_reason(cancelled: RequestCancelled) -> String {
     }
 }
 
-/// A failed restoration reports inside its tab, preserving the REPL's operator history. A
-/// terminal refusal ends it; every other failed attempt waits before the same contract is retried.
+/// A failed restoration reports inside its tab, preserving the REPL's operator history. The tab
+/// ends or waits as [`TabRestoration::failed`] decides, and the pause it may take is returned for
+/// the session loop to time.
+#[must_use = "the session loop times the pause of a tab that could not be restored"]
 fn fail_subscription_start(
     signals: WebConsoleSignals,
     tab_id: u64,
     origin: SubscriptionOrigin,
-    refusal: Option<SubscriptionRefusal>,
+    failure: RestorationFailure,
     lines: Vec<TermLine>,
-) {
+) -> Option<TabPause> {
     let mut remove = false;
     let mut report_in_repl = origin != SubscriptionOrigin::Restoration;
-    let now = signals.subscription_retry_tick.get_untracked();
+    let mut taken = None;
+    let holds_transaction = signals.holds_transaction();
     let restoration_backoff = signals.pacing.get_untracked().restoration();
     signals.subscription_tabs.update(|tabs| {
         // The operator explicitly controls the number of tabs in this console.
@@ -4759,30 +5097,29 @@ fn fail_subscription_start(
             SubscriptionTabState::Pending | SubscriptionTabState::Closing(None) => remove = true,
             SubscriptionTabState::Restoring(mut restoration) => {
                 report_in_repl = false;
-                let cause = match refusal {
-                    Some(refusal) => format!("{refusal:?}"),
-                    None => "request failed".to_string(),
+                let cause = match failure {
+                    RestorationFailure::Refused { refusal, .. } => format!("{refusal:?}"),
+                    RestorationFailure::Unanswered => "request failed".to_string(),
                 };
-                let terminal = matches!(
-                    refusal,
-                    Some(
-                        SubscriptionRefusal::DomainNotFound
-                            | SubscriptionRefusal::RelayNotFound
-                            | SubscriptionRefusal::RelayChanged
-                    )
-                );
-                if terminal {
-                    tab.state = SubscriptionTabState::Ended;
-                    tab.lines
-                        .push(TermLine::error(format!("restoration ended ({cause})")));
-                } else {
-                    let wait = restoration.refused(now, restoration_backoff);
-                    tab.lines.push(TermLine::error(format!(
-                        "restoration refused ({cause}); retry in {}",
-                        nervix_models::timing_text(wait.delay)
-                    )));
-                    tab.state = SubscriptionTabState::RetryWaiting { restoration, wait };
-                }
+                let after = restoration.failed(failure, holds_transaction, restoration_backoff);
+                let line = match after {
+                    AfterFailure::Ended => format!("restoration ended ({cause})"),
+                    AfterFailure::TransactionEnd | AfterFailure::Waiting(_) => {
+                        format!("restoration refused ({cause}); {after}")
+                    }
+                };
+                tab.lines.push(TermLine::error(line));
+                tab.state = match after {
+                    AfterFailure::Ended => SubscriptionTabState::Ended,
+                    // The session restores an interrupted tab once it holds no transaction.
+                    AfterFailure::TransactionEnd => SubscriptionTabState::Interrupted(restoration),
+                    AfterFailure::Waiting(wait) => {
+                        if let RestorationWait::Pause(pause) = wait {
+                            taken = Some(TabPause { tab_id, pause });
+                        }
+                        SubscriptionTabState::Refused { restoration, wait }
+                    }
+                };
                 tab.lines.extend(lines.clone());
             }
             SubscriptionTabState::Resubscribing => {
@@ -4791,7 +5128,7 @@ fn fail_subscription_start(
             }
             SubscriptionTabState::Open(_)
             | SubscriptionTabState::Interrupted(_)
-            | SubscriptionTabState::RetryWaiting { .. }
+            | SubscriptionTabState::Refused { .. }
             | SubscriptionTabState::Ended
             | SubscriptionTabState::Closing(Some(_)) => {}
         }
@@ -4808,6 +5145,7 @@ fn fail_subscription_start(
             .terminal_lines
             .update(|terminal| terminal.extend(lines));
     }
+    taken
 }
 
 fn restore_failed_unsubscribe(
@@ -5641,7 +5979,7 @@ fn Sidebar(
                     resource=move || selected_resource.get().unwrap_or_default()
                     details=resource_details
                     upload_status=upload_status
-                    upload_base_url=web_console_session.upload_base_url
+                    leader=web_console_session.leader
                     auth_token=web_console_session.auth_token
                     pacing=web_console_session.pacing
                     request_tx=web_console_session.request_tx
@@ -5904,8 +6242,8 @@ fn ResourceDialog(
     resource: impl Fn() -> String + Copy + Send + Sync + 'static,
     details: RwSignal<BTreeMap<String, ResourceDetailView>>,
     upload_status: RwSignal<String>,
-    upload_base_url: RwSignal<Option<String>>,
-    auth_token: RwSignal<Option<String>>,
+    leader: LeaderWatch,
+    auth_token: ReadSignal<Option<String>>,
     pacing: RwSignal<ConsolePacing>,
     request_tx: RwSignal<Option<RequestSender>>,
     active_domain: RwSignal<Option<DomainName>>,
@@ -5941,7 +6279,7 @@ fn ResourceDialog(
                     resource_name.clone(),
                     upload_domain,
                     input,
-                    upload_base_url,
+                    leader,
                     attempt_auth.clone(),
                     pacing,
                 ),
@@ -6120,16 +6458,18 @@ fn event_target_input(event: &ev::Event) -> web_sys::HtmlInputElement {
 /// Uploads the files selected in `input` as a new version of `resource`, and returns what the
 /// dialog shows of the outcome.
 ///
-/// Every attempt posts the same files under one upload identity to the leader the console knows
-/// at that moment. An answer that decided nothing, from a node that could not act as the leader,
-/// is sent again after the wait the console's reconnects use, doubling up to their longest, for as
-/// long as the dialog keeps the upload; every other answer ends it. The waits follow the pacing
-/// the session announced last.
+/// Every attempt posts the same files under one upload identity to the leader the console knows at
+/// that moment. After an answer that decided nothing, from a node that could not act as the leader,
+/// the files are sent again as soon as the session names a leader, for as long as the dialog keeps
+/// the upload; every other answer ends it. The answer does not say whether the leader is gone or
+/// only could not confirm its lease, so while the session knows of a leader the upload also takes
+/// the pause the console's reconnects take, doubling up to their longest. The pauses follow the
+/// pacing the session announced last.
 async fn upload_resource_files(
     resource: String,
     domain: DomainName,
     input: web_sys::HtmlInputElement,
-    upload_base_url: RwSignal<Option<String>>,
+    leader: LeaderWatch,
     auth_token: Option<String>,
     pacing: RwSignal<ConsolePacing>,
 ) -> String {
@@ -6168,9 +6508,11 @@ async fn upload_resource_files(
         return "failed to access browser upload identity source".to_string();
     };
     let upload_identity = crypto.random_uuid();
+    let mut leader = leader.follow();
     let mut retry_delay = pacing.get_untracked().retry().first();
     loop {
-        let base_url = upload_base_url.get_untracked();
+        leader.begin_attempt();
+        let base_url = leader.console();
         let url = web_console_resource_upload_url(
             base_url.as_deref(),
             &resource,
@@ -6183,8 +6525,19 @@ async fn upload_resource_files(
             UploadAnswer::Installed(text) | UploadAnswer::Failed(text) => return text,
             UploadAnswer::NotDecided(_) => {}
         }
-        nervix_primitives::expect_lint!(nervix::undeclared_timer, "Tries a resource upload again after the server refused it for lack of a leader. https://app.clickup.com/t/86bd9gtxu", wait_for_browser_delay(retry_delay)).await;
-        retry_delay = pacing.get_untracked().retry().after(retry_delay);
+        let pause = || {
+            nervix_primitives::declare_timer!(
+                retry,
+                "Sends an upload again whose leader may not have confirmed its lease, which \
+                 nothing announces",
+                setting = "--web-console-retry-backoff" => wait_for_browser_delay(retry_delay)
+            )
+        };
+        let backoff = pacing.get_untracked().retry();
+        retry_delay = match leader.leader(pause).await {
+            LeaderWait::Named => backoff.first(),
+            LeaderWait::Paused => backoff.after(retry_delay),
+        };
     }
 }
 
@@ -9514,6 +9867,7 @@ impl TermLineKind {
 )]
 mod tests {
     mod foreign_execution;
+    mod leader_waits;
     mod reply_kind;
     mod subscription_restoration;
     mod unreadable_reply;
@@ -9613,6 +9967,7 @@ mod tests {
                 signals,
                 &mut requests,
                 AnsweredRequest {
+                    request_id: request_id(1),
                     request: first,
                     body: ReplyBody::Suggest(nervix_client_wire::SuggestOutcome {
                         status: SuggestionStatus::Ready,
@@ -9645,6 +10000,7 @@ mod tests {
                 signals,
                 &mut requests,
                 AnsweredRequest {
+                    request_id: request_id(1),
                     request: next,
                     body: ReplyBody::Suggest(nervix_client_wire::SuggestOutcome {
                         status: SuggestionStatus::Ready,
@@ -9669,6 +10025,7 @@ mod tests {
                 signals,
                 &mut requests,
                 AnsweredRequest {
+                    request_id: request_id(1),
                     request: stale,
                     body: ReplyBody::Suggest(nervix_client_wire::SuggestOutcome {
                         status: SuggestionStatus::LookupFailed,
@@ -9690,6 +10047,7 @@ mod tests {
                 signals,
                 &mut requests,
                 AnsweredRequest {
+                    request_id: request_id(1),
                     request: failed,
                     body: ReplyBody::Suggest(nervix_client_wire::SuggestOutcome {
                         status: SuggestionStatus::LookupFailed,
@@ -9709,6 +10067,7 @@ mod tests {
     /// A subscription start typed in the REPL for the tab `tab_id`.
     fn console_start(tab_id: u64) -> SubscriptionStarted<'static> {
         SubscriptionStarted {
+            request_id: request_id(1),
             tab_id,
             statement: "CREATE SUBSCRIPTION live TO orders;",
             origin: SubscriptionOrigin::Console,
@@ -9720,13 +10079,13 @@ mod tests {
         let domain = DomainName::parse("tenant").assured("the test domain name is valid");
         let terminal_lines = RwSignal::new(TermLineHistory::default());
         let transaction_status = RwSignal::new(None);
-        let auth_token = RwSignal::new(None);
-        let upload_base_url = RwSignal::new(None);
+        let credentials = Credentials::new(None);
+        let leader = LeaderWatch::new(None);
         let pacing = RwSignal::new(ConsolePacing::default());
         let backups = BackupSignals::new(
             ConsoleHandles {
-                base_url: upload_base_url,
-                auth_token,
+                leader,
+                auth_token: credentials.token(),
                 terminal_lines,
                 transaction_status,
                 pacing,
@@ -9758,18 +10117,17 @@ mod tests {
                 subscribe_command: "CREATE SUBSCRIPTION live TO orders;".to_string(),
                 lines: TermLineHistory::default(),
             }]),
-            subscription_retry_tick: RwSignal::new(RetryTick::default()),
             pacing,
             active_subscription_tab: RwSignal::new(Some(1)),
             domains_loaded: RwSignal::new(true),
-            auth_token,
+            credentials,
             auth_error: RwSignal::new(None),
             session_generation: RwSignal::new(0),
             create: CreateSignals::new(),
             selected_resource: RwSignal::new(None),
             upload_status: RwSignal::new(String::new()),
             backups,
-            upload_base_url,
+            leader,
         }
     }
 
@@ -9844,6 +10202,7 @@ mod tests {
                 signals,
                 &mut requests,
                 AnsweredRequest {
+                    request_id: request_id(1),
                     request: issued,
                     body: ReplyBody::Inspection(InspectionOutcome::Inspected(Box::new(
                         inspection.clone(),
@@ -9868,6 +10227,7 @@ mod tests {
                 signals,
                 &mut requests,
                 AnsweredRequest {
+                    request_id: request_id(1),
                     request: rejected,
                     body: ReplyBody::Inspection(InspectionOutcome::Rejected {
                         rejection: TransactionInspectionRejection::ReportUnavailable,
@@ -9891,6 +10251,7 @@ mod tests {
                 signals,
                 &mut requests,
                 AnsweredRequest {
+                    request_id: request_id(1),
                     request: invalid,
                     body: ReplyBody::Rejected(nervix_client_wire::RequestRejected {
                         rejection: nervix_client_wire::RequestRejection::InvalidRequest,
@@ -10407,6 +10768,7 @@ mod tests {
                 signals,
                 &mut requests,
                 AnsweredRequest {
+                    request_id: request_id(1),
                     request: issued,
                     body: ReplyBody::Rejected(nervix_client_wire::RequestRejected {
                         rejection: nervix_client_wire::RequestRejection::InvalidRequest,
@@ -10577,6 +10939,7 @@ mod tests {
                 signals,
                 &mut requests,
                 AnsweredRequest {
+                    request_id: request_id(1),
                     request: attach,
                     body: ReplyBody::DomainClockAttach(DomainClockAttachOutcome {
                         disposition: DomainClockAttachDisposition::Attached {
@@ -10607,6 +10970,7 @@ mod tests {
                 signals,
                 &mut requests,
                 AnsweredRequest {
+                    request_id: request_id(1),
                     request: detach,
                     body: ReplyBody::DomainClockDetach(DomainClockDetachOutcome {
                         disposition: DomainClockDetachDisposition::Detached(domain.clone()),
@@ -10642,6 +11006,7 @@ mod tests {
                 signals,
                 &mut requests,
                 AnsweredRequest {
+                    request_id: request_id(1),
                     request: attach,
                     body: ReplyBody::Rejected(nervix_client_wire::RequestRejected {
                         rejection: nervix_client_wire::RequestRejection::InvalidRequest,
@@ -10668,6 +11033,7 @@ mod tests {
                 signals,
                 &mut requests,
                 AnsweredRequest {
+                    request_id: request_id(1),
                     request: detach,
                     body: ReplyBody::Rejected(nervix_client_wire::RequestRejected {
                         rejection: nervix_client_wire::RequestRejection::InvalidRequest,
@@ -10773,8 +11139,8 @@ mod tests {
             let session = WebConsoleSession {
                 state,
                 request_tx,
-                upload_base_url: RwSignal::new(None),
-                auth_token: RwSignal::new(None),
+                leader: LeaderWatch::new(None),
+                auth_token: Credentials::new(None).token(),
                 pacing: RwSignal::new(ConsolePacing::default()),
             };
             assert!(matches!(
@@ -10920,6 +11286,7 @@ mod tests {
                     signals,
                     &mut requests,
                     SubscriptionStarted {
+                        request_id: request_id(1),
                         tab_id: 1,
                         statement: "CREATE SUBSCRIPTION live TO orders;",
                         origin: SubscriptionOrigin::Restoration,
@@ -10999,7 +11366,7 @@ mod tests {
             signals.subscription_tabs.with_untracked(|tabs| {
                 assert!(matches!(
                     &tabs[0].state,
-                    SubscriptionTabState::RetryWaiting { .. }
+                    SubscriptionTabState::Refused { .. }
                 ));
                 assert!(
                     tabs[0].lines.clone().into_lines()[1]
@@ -11092,6 +11459,7 @@ mod tests {
                 signals,
                 &mut requests,
                 AnsweredRequest {
+                    request_id: request_id(1),
                     request: start,
                     body: ReplyBody::Subscribe(opened),
                 },
@@ -11115,6 +11483,7 @@ mod tests {
                 signals,
                 &mut requests,
                 AnsweredRequest {
+                    request_id: request_id(1),
                     request: stop,
                     body: ReplyBody::Unsubscribe(deleted),
                 },
@@ -11185,6 +11554,7 @@ mod tests {
                     signals,
                     &mut requests,
                     AnsweredRequest {
+                        request_id: request_id(1),
                         request: issued,
                         body: ReplyBody::Rejected(nervix_client_wire::RequestRejected {
                             rejection: nervix_client_wire::RequestRejection::InvalidRequest,
@@ -11198,7 +11568,7 @@ mod tests {
                     signals.subscription_tabs.with_untracked(|tabs| {
                         assert!(matches!(
                             &tabs[0].state,
-                            SubscriptionTabState::RetryWaiting { .. }
+                            SubscriptionTabState::Refused { .. }
                         ));
                         assert!(
                             tabs[0].lines.clone().into_lines()[1]
@@ -11713,6 +12083,25 @@ mod tests {
         .assured("no operation of the reverted test transaction applied")
     }
 
+    /// Answers the session's transaction attach, the first request of its connection, with
+    /// `disposition`.
+    fn answer_attach(
+        signals: WebConsoleSignals,
+        requests: &mut SessionRequests,
+        disposition: AttachDisposition,
+    ) -> SessionStep {
+        let order = IssueOrder(1);
+        let request = AttachTransactionRequest {
+            transaction_id: "transaction".to_string(),
+        };
+        let outcome = AttachOutcome {
+            disposition,
+            message: "the attach's message".to_string(),
+            diagnostics: Vec::new(),
+        };
+        apply_attach_outcome(signals, requests, order, request, outcome)
+    }
+
     #[test]
     fn a_finished_or_failed_attach_releases_commands_under_their_original_references() {
         let attach_endings: [fn(WebConsoleSignals, &mut SessionRequests); 4] = [
@@ -11724,6 +12113,7 @@ mod tests {
                     signals,
                     requests,
                     AnsweredRequest {
+                        request_id: request_id(1),
                         request: attach,
                         body: ReplyBody::Attach(AttachOutcome {
                             disposition: AttachDisposition::AlreadyFinished(reverted_transaction()),
@@ -11735,32 +12125,21 @@ mod tests {
                 assert!(matches!(step, SessionStep::Continue));
             },
             |signals, requests| {
-                apply_attach_outcome(
+                answer_attach(
                     signals,
                     requests,
-                    AttachOutcome {
-                        disposition: AttachDisposition::Attached(reverted_transaction()),
-                        message: "transaction reverted".to_string(),
-                        diagnostics: Vec::new(),
-                    },
+                    AttachDisposition::Attached(reverted_transaction()),
                 );
             },
             |signals, requests| {
-                apply_attach_outcome(
-                    signals,
-                    requests,
-                    AttachOutcome {
-                        disposition: AttachDisposition::Failed,
-                        message: "transaction is not retained".to_string(),
-                        diagnostics: Vec::new(),
-                    },
-                );
+                answer_attach(signals, requests, AttachDisposition::Failed);
             },
             |signals, _requests| {
                 let attach = ConsoleRequest::AttachTransaction(AttachTransactionRequest {
                     transaction_id: "transaction".to_string(),
                 });
-                fail_request(signals, attach, "the attach was rejected".to_string());
+                let pause = fail_request(signals, attach, "the attach was rejected".to_string());
+                assert_eq!(pause, None, "only a tab's restoration takes a pause");
             },
         ];
         for end_attach in attach_endings {
@@ -11848,7 +12227,7 @@ mod tests {
                 }
             );
             let RefusedRequest { request, refusal } = *refused;
-            fail_request(signals, request, refusal.to_string());
+            assert_eq!(fail_request(signals, request, refusal.to_string()), None);
             assert_eq!(
                 signals.terminal_lines.get_untracked().into_lines()[0]
                     .line
@@ -11862,7 +12241,7 @@ mod tests {
                 panic!("a completion request past the outstanding bound is refused");
             };
             let RefusedRequest { request, refusal } = *refused;
-            fail_request(signals, request, refusal.to_string());
+            assert_eq!(fail_request(signals, request, refusal.to_string()), None);
             assert!(signals.suggestions.get_untracked().is_empty());
             assert_eq!(
                 signals.suggestion_status.get_untracked(),
@@ -12309,9 +12688,11 @@ mod tests {
         let mut requests = SessionRequests::new(Some(SESSION_LIMITS));
         let issued = requests.issue(repl_command("SHOW DOMAINS;"));
         let order = issued.order;
-        let _ = requests
-            .command_retries
-            .wait(order, ConsolePacing::default().retry());
+        let _ = requests.command_retries.wait(
+            order,
+            RetryCause::OutcomeUnknown,
+            ConsolePacing::default().retry(),
+        );
         requests.command_retries.ready(order);
         assert!(matches!(
             requests.encoding_refused(issued),
@@ -12649,84 +13030,6 @@ mod tests {
             answered.request.request,
             ConsoleRequest::AttachTransaction(_)
         ));
-    }
-
-    #[test]
-    fn command_with_temporarily_unknown_leader_keeps_its_redirect() {
-        let disposition = CommandDisposition::NotLeader(LeaderRedirect { leader: None });
-        assert!(
-            command_redirect(&disposition).is_some(),
-            "a leaderless redirect must keep the command pending for another connection"
-        );
-    }
-
-    #[test]
-    fn an_unresolved_leader_notice_is_reported_once_until_it_changes_or_connects() {
-        Owner::new().with(|| {
-            let signals = subscription_signals(SubscriptionTabState::Pending);
-            let state = RwSignal::new(ConsoleConnectionState::Connecting);
-            let mut requests = SessionRequests::new(Some(SESSION_LIMITS));
-            let no_leader = ServerEvent::SessionEnding(nervix_client_wire::SessionEnding {
-                reason: SessionEndReason::LeaderRedirect(LeaderRedirect { leader: None }),
-            });
-            assert!(matches!(
-                apply_event(signals, state, &mut requests, no_leader.clone()),
-                SessionStep::Reconnect
-            ));
-            requests.end_connection();
-            signals
-                .terminal_lines
-                .update(|lines| lines.push(TermLine::info("a separate notice")));
-            assert!(matches!(
-                apply_event(signals, state, &mut requests, no_leader.clone()),
-                SessionStep::Reconnect
-            ));
-
-            let node = ClusterNodeName::parse("node-2").assured("a literal node name");
-            let no_console = ServerEvent::SessionEnding(nervix_client_wire::SessionEnding {
-                reason: SessionEndReason::LeaderRedirect(LeaderRedirect {
-                    leader: Some(nervix_client_wire::NodeEndpoints {
-                        node: node.clone(),
-                        grpc_uri: None,
-                        web_console_uri: None,
-                    }),
-                }),
-            });
-            assert!(matches!(
-                apply_event(signals, state, &mut requests, no_console.clone()),
-                SessionStep::Reconnect
-            ));
-            requests.end_connection();
-            let connected = ServerEvent::Leadership(nervix_client_wire::LeadershipObserved {
-                leadership: Leadership::ServingNode(node),
-            });
-            assert!(matches!(
-                apply_event(signals, state, &mut requests, connected),
-                SessionStep::Continue
-            ));
-            assert!(matches!(
-                apply_event(signals, state, &mut requests, no_console),
-                SessionStep::Reconnect
-            ));
-
-            let lines: Vec<_> = signals
-                .terminal_lines
-                .get_untracked()
-                .into_lines()
-                .into_iter()
-                .map(|entry| entry.line.text)
-                .collect();
-            assert_eq!(
-                lines,
-                [
-                    "topology: not-a-leader",
-                    "a separate notice",
-                    "topology: not-a-leader, retry on leader 'node-2'",
-                    "connected to leader 'node-2'",
-                    "topology: not-a-leader, retry on leader 'node-2'",
-                ]
-            );
-        });
     }
 
     #[test]
@@ -14666,6 +14969,7 @@ mod tests {
                 signals,
                 &mut requests,
                 AnsweredRequest {
+                    request_id: request_id(1),
                     request: create,
                     body: ReplyBody::Cancelled(RequestCancelled {
                         stage: CancellationStage::BeforeAdmission,
@@ -14687,6 +14991,7 @@ mod tests {
                 signals,
                 &mut requests,
                 AnsweredRequest {
+                    request_id: request_id(1),
                     request: command,
                     body: ReplyBody::Suggest(nervix_client_wire::SuggestOutcome {
                         status: SuggestionStatus::Ready,
