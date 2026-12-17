@@ -445,12 +445,8 @@ fn an_opening_installs_the_bounds_and_the_pacing_its_node_announced() {
             (WebSocketMessage::Text("no frame".to_string()), None),
         ] {
             let mut messages = futures_util::stream::iter([Ok(message)]);
-            let read = read_session_opening(
-                &mut messages,
-                session.signals,
-                &mut credentials,
-                "operator",
-            );
+            let read =
+                read_session_opening(&mut messages, session.signals, &mut credentials, "operator");
             assert_eq!(read.now_or_never(), Some(limits));
         }
     });

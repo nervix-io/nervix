@@ -12,7 +12,10 @@ use futures_util::future::{Either, select};
 use nervix_models::Timestamp;
 
 use super::browser::Browser;
-use crate::leader_watch::{LeaderFollower, LeaderWait};
+use crate::{
+    leader_watch::{LeaderFollower, LeaderWait},
+    redirect_chain::NextAttempt,
+};
 
 /// Why a transfer has to make another attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +25,18 @@ pub(crate) enum AttemptCause {
     /// Nothing announces that the last attempt's cause has passed: its connection failed, the node it
     /// was sent to has no known console, or the outcome is not known yet.
     Unannounced,
+}
+
+impl AttemptCause {
+    /// Why an attempt that follows a redirect has to wait, or `None` when it goes out at once.
+    pub(crate) fn of_redirect(next: NextAttempt) -> Option<Self> {
+        match next {
+            NextAttempt::AtOnce => None,
+            // The nodes disagree about where the transfer goes, and nothing announces that they
+            // came to agree.
+            NextAttempt::AfterPause => Some(Self::Unannounced),
+        }
+    }
 }
 
 /// How a transfer's wait for its next attempt ended.

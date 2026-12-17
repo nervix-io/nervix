@@ -9,9 +9,9 @@
 //!
 //! A download that fails in transport, stalls or ends early starts again from the first byte after a
 //! pause, and one that is answered without a leader once the console's session names one, for as long
-//! as the server retains the archive: until the instant the backup's summary names, which
-//! the browser's clock measures because the console issued the backup's execution reference on it.
-//! Each frame must arrive within the request timeout of the node the attempt reached; the download
+//! as the server retains the archive: until the instant the backup's summary names, which the
+//! browser's clock measures because the console issued the backup's execution reference on it. Each
+//! frame must arrive within the request timeout of the node the attempt reached; the download
 //! as a whole is not bounded, because an archive may be far larger than any reply. A frame that
 //! arrives as its timeout ends still counts.
 
@@ -33,9 +33,7 @@ use super::{
     browser::{Browser, CallSocket as _, DownloadedArchive, Received},
 };
 use crate::{
-    leader_watch::LeaderFollower,
-    pacing::ConsolePacing,
-    redirect_chain::{NextAttempt, RedirectChain},
+    leader_watch::LeaderFollower, pacing::ConsolePacing, redirect_chain::RedirectChain,
     web_console_websocket_url_from_base,
 };
 
@@ -274,7 +272,7 @@ impl ArchiveDownload {
                         self.base_url = Some(leader);
                         at_holder = false;
                         last_failure = Report::new(DownloadError::RedirectLoop);
-                        cause_of(next)
+                        AttemptCause::of_redirect(next)
                     }
                     // No leader is known yet: wait until the session names one, then ask again.
                     None => {
@@ -289,7 +287,7 @@ impl ArchiveDownload {
                         self.base_url = Some(console);
                         at_holder = true;
                         last_failure = Report::new(DownloadError::RedirectLoop);
-                        cause_of(next)
+                        AttemptCause::of_redirect(next)
                     }
                     // The holder advertises no console yet, and no message tells the console when
                     // discovery established it: ask again after a pause.
@@ -409,14 +407,6 @@ impl ArchiveDownload {
             Ok(()) => Ok(()),
             Err(failure) => Err(Report::new(failure).change_context(DownloadError::Save)),
         }
-    }
-}
-
-/// Why an attempt that follows a redirect has to wait, or `None` when it goes out at once.
-fn cause_of(next: NextAttempt) -> Option<AttemptCause> {
-    match next {
-        NextAttempt::AtOnce => None,
-        NextAttempt::AfterPause => Some(AttemptCause::Unannounced),
     }
 }
 

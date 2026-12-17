@@ -65,8 +65,8 @@ use self::{
 use crate::{
     CommandPurpose, ConsoleRequest, SESSION_UNAVAILABLE, TermLine, TermLineHistory,
     command_execution_reference, command_outcome_lines, leader_watch::LeaderWatch,
-    pacing::ConsolePacing, request_handoff::RequestSender,
-    transaction_inspector::ImpactReportView, transaction_is_active,
+    pacing::ConsolePacing, request_handoff::RequestSender, transaction_inspector::ImpactReportView,
+    transaction_is_active,
 };
 
 /// The two forms of the dialog.

@@ -251,7 +251,11 @@ mod tests {
             let pauses = Pauses::default();
             let mut waiting = Box::pin(follower.leader(|| pauses.arm()));
             assert!(waiting.as_mut().now_or_never().is_none());
-            assert_eq!(pauses.armed.get(), 1, "the answer may mean an unconfirmed lease");
+            assert_eq!(
+                pauses.armed.get(),
+                1,
+                "the answer may mean an unconfirmed lease"
+            );
             watch.leader_named();
             assert_eq!(waiting.as_mut().now_or_never(), Some(LeaderWait::Named));
         });
@@ -299,7 +303,11 @@ mod tests {
             assert!(waiting.as_mut().now_or_never().is_none());
             watch.no_leader_known();
             assert!(waiting.as_mut().now_or_never().is_none());
-            assert_eq!(pauses.armed.get(), 1, "the first pause was dropped, and none replaced it");
+            assert_eq!(
+                pauses.armed.get(),
+                1,
+                "the first pause was dropped, and none replaced it"
+            );
         });
     }
 

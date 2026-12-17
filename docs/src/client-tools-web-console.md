@@ -81,7 +81,7 @@ own remains only where nothing can:
 | What waits | What ends the wait |
 | --- | --- |
 | The session, while no credentials are accepted | You sign in. |
-| A session whose connection was lost | A pause of the retry backoff: a node that does not answer announces nothing. |
+| A session whose connection was lost, or whose page cannot read its own address yet | A pause of the retry backoff: neither a node that does not answer nor the browser announces anything. |
 | A command, an inspection or the session's transaction, while no leader is known | The node says that it leads now, or redirects the console to the leader. |
 | A command whose outcome is unknown, or whose leader may not have confirmed its lease | The same events, the end of the connection, or a pause of the retry backoff: nothing announces that the outcome was recorded or the lease confirmed. |
 | A resource upload the server could not decide as the leader | The session names a leader, or, while it knows of one, a pause of the retry backoff. |

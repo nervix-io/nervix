@@ -747,6 +747,17 @@ impl ConsoleConnectionRecord {
             .count()
     }
 
+    /// How many restore connections the page constructed and let go of again: the attempts of its
+    /// restores that ended, whatever they were answered.
+    pub(crate) fn ended_restore_attempts(&self) -> usize {
+        self.connections
+            .iter()
+            .filter(|connection| {
+                connection.purpose == ConnectionPurpose::Restore && connection.released.is_some()
+            })
+            .count()
+    }
+
     pub(crate) fn one_session_connection_at_a_time(&self) -> Result<(), ConnectionRecordViolation> {
         let mut held: Option<(usize, &RecordedConnection)> = None;
         for (number, connection) in self.numbered() {

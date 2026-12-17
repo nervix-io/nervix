@@ -141,7 +141,10 @@ fn a_terminal_restoration_refusal_keeps_the_tabs_rows_and_ends_its_attempts() {
                 );
                 assert!(tabs[0].state.can_resubscribe());
             });
-            assert!(requests.tab_pauses.is_empty(), "an ended tab takes no pause");
+            assert!(
+                requests.tab_pauses.is_empty(),
+                "an ended tab takes no pause"
+            );
             interrupt_subscription_tabs(signals);
             assert!(!signals.has_interrupted_tab());
             assert!(signals.begin_restorations().is_empty());
@@ -222,7 +225,10 @@ fn a_tab_the_consoles_transaction_holds_back_waits_for_that_transaction_alone() 
         let mut requests = SessionRequests::new(Some(SESSION_LIMITS));
         let outcome = refused(SubscriptionRefusal::InTransaction, RefusalRecovery::Retry);
         answer_restoration(signals, &mut requests, request_id(1), outcome);
-        assert!(requests.tab_pauses.is_empty(), "the transaction's end is no timer's business");
+        assert!(
+            requests.tab_pauses.is_empty(),
+            "the transaction's end is no timer's business"
+        );
         assert!(signals.has_interrupted_tab());
         assert!(signals.holds_transaction());
         signals.subscription_tabs.with_untracked(|tabs| {
@@ -272,7 +278,8 @@ fn a_refusal_nothing_announces_pauses_the_tab_for_a_growing_time_of_its_own() {
                     signals.begin_restorations().is_empty(),
                     "nothing restores a tab that still pauses"
                 );
-                signals.end_restoration_waits(|_, wait| wait == RestorationWait::Pause(pause.pause));
+                signals
+                    .end_restoration_waits(|_, wait| wait == RestorationWait::Pause(pause.pause));
                 assert_eq!(signals.begin_restorations().len(), 1);
                 assert!(
                     signals.begin_restorations().is_empty(),

@@ -156,7 +156,11 @@ impl fmt::Display for AfterFailure {
                 formatter.write_str("restoring once the server announces that it can be opened")
             }
             Self::Waiting(RestorationWait::Pause(pause)) => {
-                write!(formatter, "retry in {}", nervix_models::timing_text(pause.delay))
+                write!(
+                    formatter,
+                    "retry in {}",
+                    nervix_models::timing_text(pause.delay)
+                )
             }
         }
     }
@@ -236,11 +240,8 @@ mod tests {
             SubscriptionRefusal::RelayNotFound,
             SubscriptionRefusal::RelayChanged,
         ] {
-            let after = restoration().failed(
-                refused(refusal, RefusalRecovery::Retry),
-                false,
-                backoff(),
-            );
+            let after =
+                restoration().failed(refused(refusal, RefusalRecovery::Retry), false, backoff());
             assert_eq!(after, AfterFailure::Ended);
         }
     }

@@ -109,8 +109,8 @@ pub(super) async fn record_console_connections(
 }
 
 #[when(
-    "the web console is opened on the leader node with a session told three times that no leader is \
-     known"
+    "the web console is opened on the leader node with a session told three times that no leader \
+     is known"
 )]
 async fn open_console_with_leaderless_opening(world: &mut ScenarioWorld) {
     open_console_on_leader(world, InitialSession::Leaderless).await;
@@ -278,14 +278,14 @@ async fn prompt_is_ready_for_input(world: &mut ScenarioWorld) {
         .assured("the visible input becomes enabled within its existing action bound");
 }
 
-fn browser_page(world: &ScenarioWorld) -> &playwright_rs::Page {
+pub(super) fn browser_page(world: &ScenarioWorld) -> &playwright_rs::Page {
     world
         .browser_page
         .as_ref()
         .assured("the scenario opened the console before observing its connections")
 }
 
-async fn read_record(page: &playwright_rs::Page) -> ConsoleConnectionRecord {
+pub(super) async fn read_record(page: &playwright_rs::Page) -> ConsoleConnectionRecord {
     page.evaluate::<(), ConsoleConnectionRecord>(READ_RECORD, None::<&()>)
         .await
         .assured("every console page starts with the connection recorder")

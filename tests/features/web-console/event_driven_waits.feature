@@ -4,7 +4,8 @@ Feature: The web console continues when the event it waits for happens
   wait needs, and require the console to continue well inside the pause.
 
   # The old leader ends the console's session with a redirect that names the new leader, so nothing
-  # is left to wait for: the console goes there at once, and a command it holds goes with it.
+  # is left to wait for: the console goes there at once, its open tab comes back there, and a command
+  # goes with it.
   Scenario: The console continues at the leader a redirect names without pausing
     Given node-1 starts with web-console-retry-max-backoff = 60s
     And node-1 starts with web-console-retry-backoff = 60s
@@ -13,21 +14,35 @@ Feature: The web console continues when the event it waits for happens
     And node-3 starts with web-console-retry-max-backoff = 60s
     And node-3 starts with web-console-retry-backoff = 60s
     And a 3 node nervix cluster is started
-    When the web console is opened on the leader node
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA item ( id I64 );
+      CREATE RELAY items SCHEMA item UNPARAMETRIZED;
+      START;
+      """
+    And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
+    And selector ".domain-menu [data-domain='{{domain}}'].active" exists
     And the first leader connected by the web console is saved as placeholder "old_leader"
     And a node other than placeholder "old_leader" is saved as placeholder "new_leader"
-    When leadership is transferred from node "{{old_leader}}" to node "{{new_leader}}"
+    When selector ".prompt-row input" is filled with "CREATE SUBSCRIPTION watching TO items;"
+    And selector ".prompt-row input" is pressed with "Enter"
+    Then selector ".subscription-tab[data-subscription-name='watching'][data-subscription-state='active']" exists
+    When selector ".repl-toolbar button:has-text('Plexus REPL')" is clicked
+    And leadership is transferred from node "{{old_leader}}" to node "{{new_leader}}"
     And the current time is saved as timestamp placeholder "leadership moved"
     And selector ".prompt-row input" is filled with "CREATE DOMAIN created_after_move;"
     And selector ".prompt-row input" is pressed with "Enter"
     Then within "20s" of timestamp placeholder "leadership moved" selector ".terminal" contains "connected to leader '{{new_leader}}'"
+    And within "20s" of timestamp placeholder "leadership moved" selector ".subscription-tab[data-subscription-name='watching'][data-subscription-state='active']" contains "ITEMS"
     And within "20s" of timestamp placeholder "leadership moved" selector ".terminal" contains "created domain 'created_after_move'"
 
-  # The page's node is cut off from the cluster's consensus and knows no leader, so the console stays
-  # connected to it and holds what needs one. Learning who leads is the event both waits need,
-  # whichever node that is.
-  Scenario: A command and a restore left waiting on a node without a leader continue once it knows one
+  # Without its peers the leader cannot confirm its lease, so it answers that it cannot act as one, and
+  # nothing would tell the console when it can. The operator leaves a command, an upload and a restore
+  # waiting, and cancels an earlier upload. The leader the session names next is the event they need.
+  Scenario: A command, an upload and a restore left without a leader continue at the next one
     Given node-1 starts with web-console-retry-max-backoff = 60s
     And node-1 starts with web-console-retry-backoff = 60s
     And node-1 starts with web-console-restoration-backoff = 60s
@@ -37,47 +52,6 @@ Feature: The web console continues when the event it waits for happens
     And node-3 starts with web-console-retry-max-backoff = 60s
     And node-3 starts with web-console-retry-backoff = 60s
     And node-3 starts with web-console-restoration-backoff = 60s
-    And a 3 node nervix cluster is started
-    And the active domain is "{{domain}}"
-    When these Plexus commands are executed on the leader node
-      """
-      CREATE UNPACED DOMAIN {{domain}};
-      CREATE SCHEMA item ( id I64 );
-      CREATE RELAY items SCHEMA item UNPARAMETRIZED;
-      """
-    Then the current leader node is saved as placeholder "leader"
-    And a node other than placeholder "leader" is saved as placeholder "cut_off"
-    When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "waiting.nvxb" reporting JSON
-    Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
-    When consensus connectivity for node "{{cut_off}}" is blocked
-    Then node "{{cut_off}}" eventually reports status containing "raft.current_leader: (none)"
-    When the web console is opened on node "{{cut_off}}"
-    Then selector ".terminal" contains "topology: not-a-leader"
-    When selector ".prompt-row input" is filled with "CREATE DOMAIN created_after_election;"
-    And selector ".prompt-row input" is pressed with "Enter"
-    And selector ".backup-menu-button" is clicked
-    And selector ".backup-tab[data-tab='restore']" is clicked
-    And selector ".restore-file" is given backup archive "waiting.nvxb"
-    And selector ".restore-domain" is filled with "{{domain}}"
-    And selector ".restore-target" is filled with "{{domain}}_copy"
-    And selector ".restore-dry-run" is clicked
-    Then selector ".restore-progress-text" reports backup archive "waiting.nvxb" sent in full
-    When consensus connectivity for node "{{cut_off}}" is restored
-    Then node "{{cut_off}}" eventually observes a stable leader
-    When the current time is saved as timestamp placeholder "leader known"
-    Then within "30s" of timestamp placeholder "leader known" selector ".terminal" contains "created domain 'created_after_election'"
-    And within "30s" of timestamp placeholder "leader known" selector ".restore-status" contains "dry run planned"
-
-  # The leader answers both uploads that it could not act as the leader, which the console cannot tell
-  # from a lease it has yet to confirm. The operator cancels the first one; the second goes on at the
-  # leader the session names next, and the cancelled one does not.
-  Scenario: An upload its leader refused continues at the next leader and a cancelled one does not
-    Given node-1 starts with web-console-retry-max-backoff = 60s
-    And node-1 starts with web-console-retry-backoff = 60s
-    And node-2 starts with web-console-retry-max-backoff = 60s
-    And node-2 starts with web-console-retry-backoff = 60s
-    And node-3 starts with web-console-retry-max-backoff = 60s
-    And node-3 starts with web-console-retry-backoff = 60s
     And a 3 node nervix cluster is started
     And the active domain is "{{domain}}"
     And node "node-1" has resource directory "cancelled_upload" containing
@@ -95,26 +69,44 @@ Feature: The web console continues when the event it waits for happens
     When these Plexus commands are executed on the leader node
       """
       CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA item ( id I64 );
+      CREATE RELAY items SCHEMA item UNPARAMETRIZED;
       CREATE RESOURCE waiting_bundle;
       """
     Then the current leader node is saved as placeholder "old_leader"
     And a node other than placeholder "old_leader" is saved as placeholder "new_leader"
+    And a node other than placeholders "old_leader" and "new_leader" is saved as placeholder "bystander"
+    When the CLI backs up "domain {{domain}}" from node "{{old_leader}}" into "waiting.nvxb" reporting JSON
+    Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
     When the web console is opened on node "{{old_leader}}"
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
     And selector ".nav-item.resources" contains "waiting_bundle"
-    Given node "{{old_leader}}" refuses its next resource upload start as a leader that could not confirm its lease
-    When selector ".nav-item.resources:has-text('waiting_bundle')" is clicked
+    When node "{{new_leader}}" is stopped
+    And node "{{bystander}}" is stopped
+    And selector ".nav-item.resources:has-text('waiting_bundle')" is clicked
     And selector ".resource-dialog .file-upload-input" uploads resource directory "cancelled_upload"
-    Then within "20s" node "{{old_leader}}" has refused its resource upload start
+    Then within "30s" 1 upload answer without a leader reached the web console
     When selector ".resource-dialog .dialog-close" is clicked
     Then selector ".resource-dialog" does not exist
-    Given node "{{old_leader}}" refuses its next resource upload start as a leader that could not confirm its lease
     When selector ".nav-item.resources:has-text('waiting_bundle')" is clicked
     And selector ".resource-dialog .file-upload-input" uploads resource directory "kept_upload"
-    Then within "20s" node "{{old_leader}}" has refused its resource upload start
-    When leadership is transferred from node "{{old_leader}}" to node "{{new_leader}}"
+    Then within "30s" 2 upload answers without a leader reached the web console
+    When selector ".backup-menu-button" is clicked by script
+    And selector ".backup-tab[data-tab='restore']" is clicked by script
+    And selector ".restore-file" is given backup archive "waiting.nvxb"
+    And selector ".restore-domain" is filled with "{{domain}}"
+    And selector ".restore-target" is filled with "{{domain}}_copy"
+    And selector ".restore-dry-run" is clicked by script
+    Then within "30s" an attempt of the web console's restore has ended
+    When selector ".prompt-row input" is filled with "CREATE DOMAIN created_after_election;"
+    And selector ".prompt-row input" is pressed with "Enter"
+    Then selector ".terminal" contains "topology: not-a-leader"
+    When node "{{new_leader}}" is started until public observation is available
+    And leadership is transferred from node "{{old_leader}}" to node "{{new_leader}}"
     And the current time is saved as timestamp placeholder "leadership moved"
-    Then within "20s" of timestamp placeholder "leadership moved" selector ".resource-upload-status" contains "uploaded resource version 1"
+    Then within "20s" of timestamp placeholder "leadership moved" selector ".terminal" contains "created domain 'created_after_election'"
+    And within "20s" of timestamp placeholder "leadership moved" selector ".resource-upload-status" contains "uploaded resource version 1"
+    And within "20s" of timestamp placeholder "leadership moved" selector ".restore-status" contains "dry run planned"
     And selector ".resource-version-row[data-version='1'] .resource-file-list" contains "kept.txt"
     And selector ".resource-version-row[data-version='2']" does not exist
 
@@ -154,10 +146,16 @@ Feature: The web console continues when the event it waits for happens
     And backup archive "continued.nvxb" has the size and digest selector ".backup-status" shows
     When the backup archive download pause is released on every node
 
-  # The node that serves the page restarts alone. It cannot catch up with the committed state without a
-  # second node, so it refuses to open the tab's subscription again and announces when it can.
-  Scenario: A tab its node refused until it caught up comes back when the node announces it
-    Given a 3 node nervix cluster is started
+  # The node cannot open the tab's subscription yet and says that it will announce when it can. That
+  # announcement is the event the tab waits for.
+  Scenario Outline: A refused tab comes back when the server announces that it can be opened on <cluster_size> nodes
+    Given node-1 starts with web-console-retry-max-backoff = 20s
+    And node-1 starts with web-console-restoration-backoff = 20s
+    And node-2 starts with web-console-retry-max-backoff = 20s
+    And node-2 starts with web-console-restoration-backoff = 20s
+    And node-3 starts with web-console-retry-max-backoff = 20s
+    And node-3 starts with web-console-restoration-backoff = 20s
+    And a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
     When these Plexus commands are executed on the leader node
       """
@@ -166,27 +164,27 @@ Feature: The web console continues when the event it waits for happens
       CREATE RELAY items SCHEMA item UNPARAMETRIZED;
       START;
       """
-    Then the current leader node is saved as placeholder "leader"
-    And a node other than placeholder "leader" is saved as placeholder "first_peer"
-    And a node other than placeholders "leader" and "first_peer" is saved as placeholder "second_peer"
-    When the web console is opened on node "{{leader}}"
+    And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
     And selector ".domain-menu [data-domain='{{domain}}'].active" exists
     When selector ".prompt-row input" is filled with "CREATE SUBSCRIPTION watching TO items;"
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".subscription-tab[data-subscription-name='watching'][data-subscription-state='active']" exists
-    When node "{{first_peer}}" is stopped
-    And node "{{second_peer}}" is stopped
-    And node "{{leader}}" is stopped
-    Given {{leader}} starts with web-console-retry-max-backoff = 60s
-    And {{leader}} starts with web-console-restoration-backoff = 60s
-    When node "{{leader}}" is started until public observation is available
-    And selector ".subscription-tab[data-subscription-name='watching'] .tab-main" is clicked
-    Then selector ".terminal" contains "restoration refused (Unavailable)"
-    When node "{{first_peer}}" is started until public observation is available
-    Then node "{{first_peer}}" eventually observes a stable leader
-    When the current time is saved as timestamp placeholder "quorum restored"
-    Then within "30s" of timestamp placeholder "quorum restored" selector ".subscription-tab[data-subscription-name='watching'][data-subscription-state='active']" contains "ITEMS"
+    When the next web console session requests are held
+    And the web console loses its session connection
+    Then the replacement web console session requests are held
+    When the held restoration is refused until the server announces that it can be opened
+    Then selector ".subscription-tab[data-subscription-name='watching'][data-subscription-state='interrupted']" exists
+    And selector ".terminal" contains "restoration refused (Unavailable)"
+    When the server announces to the web console that the refused restoration can be opened
+    And the current time is saved as timestamp placeholder "announced"
+    Then within "10s" of timestamp placeholder "announced" selector ".subscription-tab[data-subscription-name='watching'][data-subscription-state='active']" contains "ITEMS"
+    And selector ".terminal" contains "restoring once the server announces that it can be opened"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
 
   # The first restoration is refused for a cause nothing announces, so the tab takes one pause. The
   # transaction the console attached again holds the tab back after that, and ending the transaction

@@ -3,24 +3,31 @@
 //! Layer: test harness.
 //! - **Owns.** The time from an event a scenario saved to the moment the page shows what that event
 //!   should have caused, and the bound it must keep; the timers a page arms and the browser runs for
-//!   it while it waits for nothing; the moment an upload begins to wait; and a page whose own
-//!   credentials its nodes refuse from now on.
-//! - **Depends on.** The scenario's browser page, its placeholders and the instants it saved.
+//!   it while it waits for nothing; the moment an upload or a restore begins to wait; a tab whose
+//!   restoration is refused until it is announced; and a page whose own credentials its nodes refuse
+//!   from now on.
+//! - **Depends on.** The scenario's browser page, its gate for session requests and its connection
+//!   record, the client wire contract, the scenario's placeholders and the instants it saved.
 //! - **Must not know.** How the console waits, or how a node serves it.
 
 use std::time::Duration;
 
 use cucumber::{then, when};
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_client_wire::{
+    ClientMessage, ClientRequest, RefusalRecovery, RefusedOpenAvailable, RefusedOpenKind, Reply,
+    ReplyBody, ReplyDelivery, RequestId, SessionLimits, SubscribeDisposition, SubscribeOutcome,
+    SubscriptionRefusal,
+    websocket::{ServerWebSocketCodec, WebSocketData},
+};
 use nervix_models::parse_duration_text;
 use nervix_primitives::time::{Instant, sleep};
 
 use super::{
     ScenarioWorld, append_cucumber_log_line,
     backup::branch_state::elapsed_since_saved_instant,
-    common::cluster::node_name,
     expand_placeholders,
-    web_console_connections::{InitialSession, open_console_on_leader},
+    web_console_connections::{InitialSession, browser_page, open_console_on_leader, read_record},
 };
 
 /// How long a step looks at the page, however short its bound is. It outlasts every pause these
@@ -53,10 +60,7 @@ struct TimerCounts {
 
 impl TimerCounts {
     async fn read(world: &ScenarioWorld) -> Self {
-        let counts = world
-            .browser_page
-            .as_ref()
-            .assured("the scenario opened the console before reading its timers")
+        let counts = browser_page(world)
             .evaluate::<(), Vec<u64>>(READ_TIMERS, None::<&()>)
             .await
             .assured("the scenario opened the console with its timers counted");
@@ -70,25 +74,143 @@ impl TimerCounts {
     }
 }
 
-/// Waits until the node refused the upload start a scenario armed, so what the page does next finds
-/// its upload waiting.
-#[then(expr = "within {string} node {string} has refused its resource upload start")]
-async fn resource_upload_start_is_refused_within(
+/// Counts the page's uploads a node answered because it could not act as the leader, by what the
+/// browser recorded of their answers.
+const READ_UNDECIDED_UPLOADS: &str = "() => performance.getEntriesByType('resource')
+    .filter((entry) => entry.name.includes('/console/resources/upload')
+        && entry.responseStatus === 409)
+    .length";
+
+/// Waits until `count` of the page's uploads were answered that nothing was decided, so each of them
+/// waits when the scenario goes on.
+#[then(expr = "within {string} {int} upload answer(s) without a leader reached the web console")]
+async fn uploads_are_answered_without_a_leader(
     world: &mut ScenarioWorld,
     bound: String,
-    node: String,
+    count: usize,
 ) {
-    let bound = parse_duration_text(&bound).assured("a valid refusal bound");
-    let node = node_name(&expand_placeholders(world, &node));
+    let page = browser_page(world);
+    watch_page(
+        &bound,
+        &format!("{count} uploads answered without a leader"),
+        async || {
+            let undecided = page
+                .evaluate::<(), usize>(READ_UNDECIDED_UPLOADS, None::<&()>)
+                .await
+                .assured("the browser lists the page's requests");
+            undecided >= count
+        },
+    )
+    .await;
+}
+
+/// Waits until an attempt of the page's restore ended, so the restore waits for its next one when the
+/// scenario goes on.
+#[then(expr = "within {string} an attempt of the web console's restore has ended")]
+async fn restore_attempt_has_ended(world: &mut ScenarioWorld, bound: String) {
+    let page = browser_page(world);
+    watch_page(&bound, "an ended restore attempt", async || {
+        read_record(page).await.ended_restore_attempts() > 0
+    })
+    .await;
+}
+
+/// Looks at the page until `holds`, and fails naming `what` once `bound` passed.
+async fn watch_page(bound: &str, what: &str, mut holds: impl AsyncFnMut() -> bool) {
+    let bound = parse_duration_text(bound).assured("a valid observation bound");
     let deadline = Instant::now() + bound;
-    while world.fault_injection.refused_resource_upload_start(&node) != Some(true) {
+    while !holds().await {
         nervix_primitives::task::consume_budget().await;
         assert!(
             Instant::now() < deadline,
-            "node '{node}' did not refuse the resource upload start armed for it within {bound:?}"
+            "the web console showed no {what} within {bound:?}"
         );
         sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Reads the requests the page's gate holds, in the order the console sent them.
+const READ_HELD_REQUESTS: &str = "() => window.__nervixSessionRequests.read()";
+
+/// Refuses one held request in the page and sends the others.
+const REFUSE_HELD_REQUEST: &str = "(refused) => window.__nervixSessionRequests.refuse(refused)";
+
+/// Announces that the refused request can be sent again.
+const ANNOUNCE_REFUSED_REQUEST: &str = "() => window.__nervixSessionRequests.announce()";
+
+/// The place and the identity of the one subscription the held requests open.
+fn held_restoration(requests: &[Vec<u8>], codec: &ServerWebSocketCodec) -> (usize, RequestId) {
+    let mut restorations = Vec::new();
+    for (place, request) in requests.iter().enumerate() {
+        let frame = codec
+            .decode(WebSocketData::Binary(request.clone().into()))
+            .assured("the console sends only session frames");
+        let message =
+            ClientMessage::decode(&frame).assured("the console sends only requests a node reads");
+        if let ClientRequest::Subscribe(_) = message.request {
+            restorations.push((place, message.request_id));
+        }
+    }
+    let [restoration] = restorations.as_slice() else {
+        panic!("the replacement session restores one tab, not {restorations:?}");
+    };
+    *restoration
+}
+
+/// Answers the tab's restoration in the page, as a node answers one it cannot open yet and announces
+/// once it can. No node receives that request, and every other held one goes out.
+#[when("the held restoration is refused until the server announces that it can be opened")]
+async fn held_restoration_is_refused(world: &mut ScenarioWorld) {
+    let page = browser_page(world);
+    let limits = SessionLimits::DEFAULT;
+    let codec = ServerWebSocketCodec::new(limits);
+    let requests = page
+        .evaluate::<(), Vec<Vec<u8>>>(READ_HELD_REQUESTS, None::<&()>)
+        .await
+        .assured("the gate holds the replacement session's requests");
+    let (place, request_id) = held_restoration(&requests, &codec);
+    let refusal = Reply {
+        request_id,
+        body: ReplyBody::Subscribe(SubscribeOutcome {
+            disposition: SubscribeDisposition::Refused {
+                refusal: SubscriptionRefusal::Unavailable,
+                recovery: RefusalRecovery::Announced,
+            },
+            message: "the serving node cannot open the subscription yet".to_string(),
+            diagnostics: Vec::new(),
+        }),
+    };
+    let ReplyDelivery::Frame(refusal) = refusal
+        .encode(&limits)
+        .assured("a refusal without diagnostics fits the session's bounds")
+    else {
+        panic!("a refusal without diagnostics fits one frame");
+    };
+    let available = RefusedOpenAvailable {
+        kind: RefusedOpenKind::Subscription,
+        request_id,
+    }
+    .encode(&limits)
+    .assured("an announcement fits one frame");
+    let refused = serde_json::json!({
+        "request": place,
+        "refusal": Vec::from(codec.encode(refusal)),
+        "available": Vec::from(codec.encode(available)),
+    });
+    let answered = page
+        .evaluate::<_, bool>(REFUSE_HELD_REQUEST, Some(&refused))
+        .await
+        .assured("the gate answers the restoration it holds");
+    assert!(answered, "the gate reports the refusal it delivered");
+}
+
+#[when("the server announces to the web console that the refused restoration can be opened")]
+async fn refused_restoration_is_announced(world: &mut ScenarioWorld) {
+    let announced = browser_page(world)
+        .evaluate::<(), bool>(ANNOUNCE_REFUSED_REQUEST, None::<&()>)
+        .await
+        .assured("the session whose restoration was refused is still open");
+    assert!(announced, "the gate reports the announcement it delivered");
 }
 
 #[when("the web console is opened on the leader node with its timers counted")]
@@ -120,10 +242,7 @@ async fn console_arms_no_timer_of_its_own(world: &mut ScenarioWorld, watched: St
 
 #[when("the credentials the web console was opened with stop being accepted")]
 async fn opened_credentials_stop_being_accepted(world: &mut ScenarioWorld) {
-    world
-        .browser_page
-        .as_ref()
-        .assured("the scenario opened the console before closing its account")
+    browser_page(world)
         .evaluate::<(), ()>(REFUSE_OPENED_CREDENTIALS, None::<&()>)
         .await
         .assured("the page replaces the credentials of its later requests");
@@ -144,11 +263,7 @@ async fn selector_contains_within(
     let bound = parse_duration_text(&bound).assured("a valid delay bound");
     let selector = expand_placeholders(world, &selector);
     let expected = expand_placeholders(world, &expected);
-    let page = world
-        .browser_page
-        .as_ref()
-        .assured("the scenario opened the console before measuring it");
-    let locator = page.locator(&selector);
+    let locator = browser_page(world).locator(&selector);
     let deadline = Instant::now() + MEASUREMENT_WAIT;
     loop {
         nervix_primitives::task::consume_budget().await;

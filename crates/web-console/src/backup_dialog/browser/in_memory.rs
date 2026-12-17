@@ -4,8 +4,8 @@
 //! Test harness outside the product layer order.
 //! - **Owns.** Connections that answer from a script after an opening that announces the pacing
 //!   the test chose and record what was sent, timers that elapse at once, are recorded and move the
-//!   browser's clock on, or that never run out, archives kept and saved in memory, archive files held as bytes that may
-//!   stop being readable after a number of reads, and a storage map.
+//!   browser's clock on, or that never run out, archives kept and saved in memory, archive files
+//!   held as bytes that may stop being readable after a number of reads, and a storage map.
 //! - **Depends on.** The browser traits the dialog's drivers and its pending backup record speak
 //!   to.
 //! - **Must not know.** What a download, a restore or a record decides.

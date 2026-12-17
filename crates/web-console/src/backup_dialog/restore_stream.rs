@@ -14,13 +14,13 @@
 //!
 //! Every attempt sends the same reference, statement and archive, so a restore the leader already
 //! admitted is joined or its outcome recovered, never applied twice. A redirect streams the restore
-//! again to the leader, an answer without a leader once the console's session names one, an unknown
-//! outcome or a failure in transport after a pause, each from its first byte, until the reference's
-//! retry validity ends: its
-//! UUIDv7 issue time on the browser's clock plus the validity the cluster committed, after which
-//! the leader holds no restore under it. No attempt is bounded as a whole: the connection must take
-//! each chunk within the request timeout of the node the attempt reached, and the reply must arrive
-//! within it once the last chunk was sent. A reply that arrives as that timeout ends still counts.
+//! again to the leader, an answer without a leader once the console's session names one, and an
+//! unknown outcome or a failure in transport after a pause. Each starts from the first byte, until
+//! the reference's retry validity ends: its UUIDv7 issue time on the browser's clock plus the
+//! validity the cluster committed, after which the leader holds no restore under it. No attempt is
+//! bounded as a whole: the connection must take each chunk within the request timeout of the node
+//! the attempt reached, and the reply must arrive within it once the last chunk was sent. A reply
+//! that arrives as that timeout ends still counts.
 //!
 //! The leader admits a restore only once it holds the whole archive. An attempt that handed its
 //! connection the archive's last byte and learned no outcome, or a reply that leaves the outcome
@@ -51,9 +51,7 @@ use super::{
     browser::{ArchiveFile, Browser, CallSocket as _, Received},
 };
 use crate::{
-    leader_watch::LeaderFollower,
-    pacing::ConsolePacing,
-    redirect_chain::{NextAttempt, RedirectChain},
+    leader_watch::LeaderFollower, pacing::ConsolePacing, redirect_chain::RedirectChain,
     web_console_websocket_url_from_base,
 };
 
@@ -509,10 +507,7 @@ impl<F: ArchiveFile> RestoreUpload<F> {
                     let console = console.to_string();
                     let next = consoles.follow(&console);
                     self.base_url = Some(console);
-                    match next {
-                        NextAttempt::AtOnce => None,
-                        NextAttempt::AfterPause => Some(AttemptCause::Unannounced),
-                    }
+                    AttemptCause::of_redirect(next)
                 }
                 ReplyStep::AwaitElection => {
                     admission = admission.after(attempt.streamed);

@@ -40,14 +40,13 @@ use nervix_client_wire::{
     DomainSelection, DomainSnapshotObserved, InspectTransactionRequest, InspectionOutcome,
     LeaderRedirect, Leadership, MAX_IN_FLIGHT_REQUESTS, NoticeKind, NoticeLevel, RefusedOpenKind,
     ReplyBody, RequestCancelled, RequestId, RowBatchView, RowSchema, SelectDomainRequest,
-    ServerEvent,
-    ServerFrame, ServerMessage, ServerNotice, SessionEndReason, SessionLimits,
+    ServerEvent, ServerFrame, ServerMessage, ServerNotice, SessionEndReason, SessionLimits,
     StatementDisposition, StatementOutcome, SubscribeDisposition, SubscribeOutcome,
-    SubscribeRequest, SubscriptionEnded, SubscriptionHandle, SubscriptionOpened,
-    SubscriptionRows, SubscriptionType, SuggestRequest,
-    Suggestion as WireSuggestion, SuggestionKind, SuggestionStatus, TextEdit, TransferAssembly,
-    TransferError, TransferPart, UnsubscribeDisposition, UnsubscribeOutcome, UnsubscribeRequest,
-    VerifiedFrame, WaitingOperation, WasmStateReadSequence, WasmStateRecord, WireDecodeError,
+    SubscribeRequest, SubscriptionEnded, SubscriptionHandle, SubscriptionOpened, SubscriptionRows,
+    SubscriptionType, SuggestRequest, Suggestion as WireSuggestion, SuggestionKind,
+    SuggestionStatus, TextEdit, TransferAssembly, TransferError, TransferPart,
+    UnsubscribeDisposition, UnsubscribeOutcome, UnsubscribeRequest, VerifiedFrame,
+    WaitingOperation, WasmStateReadSequence, WasmStateRecord, WireDecodeError,
     websocket::{CONSOLE_SESSION_PATH, ClientWebSocketCodec, WebSocketData},
 };
 use nervix_dataflow_graph::{
@@ -2666,7 +2665,9 @@ fn send_subscription_start(
         RestorationFailure::Unanswered,
         vec![TermLine::error(reason.clone())],
     )
-    .discarded("only the session restores a tab, so a start a control sends gives its tab no pause");
+    .discarded(
+        "only the session restores a tab, so a start a control sends gives its tab no pause",
+    );
     fail_subscription_origin(signals, origin, reason);
 }
 
@@ -2889,10 +2890,7 @@ fn label_target_choices(
 }
 
 #[component]
-fn AuthPanel(
-    credentials: Credentials,
-    auth_error: RwSignal<Option<String>>,
-) -> impl IntoView {
+fn AuthPanel(credentials: Credentials, auth_error: RwSignal<Option<String>>) -> impl IntoView {
     let username = RwSignal::new("default".to_string());
     let password = RwSignal::new(String::new());
     let submit = move |event: ev::SubmitEvent| {
@@ -3454,9 +3452,7 @@ async fn serve_connection(
 
 /// The next of `waits` to end. An empty timer set must remain pending, so an idle connection never
 /// spins on an ended stream.
-async fn next_wait<Ended>(
-    waits: &mut FuturesUnordered<LocalBoxFuture<'static, Ended>>,
-) -> Ended {
+async fn next_wait<Ended>(waits: &mut FuturesUnordered<LocalBoxFuture<'static, Ended>>) -> Ended {
     if waits.is_empty() {
         return std::future::pending().await;
     }
@@ -12671,13 +12667,11 @@ mod tests {
         let mut requests = SessionRequests::new(Some(SESSION_LIMITS));
         let issued = requests.issue(repl_command("SHOW DOMAINS;"));
         let order = issued.order;
-        let _ = requests
-            .command_retries
-            .wait(
-                order,
-                RetryCause::OutcomeUnknown,
-                ConsolePacing::default().retry(),
-            );
+        let _ = requests.command_retries.wait(
+            order,
+            RetryCause::OutcomeUnknown,
+            ConsolePacing::default().retry(),
+        );
         requests.command_retries.ready(order);
         assert!(matches!(
             requests.encoding_refused(issued),

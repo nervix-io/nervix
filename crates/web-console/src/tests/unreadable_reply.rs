@@ -154,10 +154,10 @@ fn preserves_the_whole_command_and_issue_order(violation: Violation) {
             requests
                 .command_retries
                 .wait(
-                first_order,
-                RetryCause::OutcomeUnknown,
-                ConsolePacing::default().retry(),
-            )
+                    first_order,
+                    RetryCause::OutcomeUnknown,
+                    ConsolePacing::default().retry(),
+                )
                 .delay,
             previous
                 .checked_mul(2)

@@ -396,8 +396,10 @@ fn a_restore_without_a_leader_ends_with_its_retry_validity_and_arms_no_pause() {
         Some(Setting::new(validity, &()).assured("five seconds is a valid retry validity")),
         WebConsoleCapabilities::default(),
     );
-    let refused_early =
-        answering_after(1, answered(CommandDisposition::NotLeader(redirect_to(None))));
+    let refused_early = answering_after(
+        1,
+        answered(CommandDisposition::NotLeader(redirect_to(None))),
+    );
     let browser = InMemoryBrowser::with_scripts([refused_early]).announcing(pacing);
     let session = LeaderWatch::new(Some(CONSOLE.to_string()));
     session.no_leader_known();
