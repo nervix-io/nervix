@@ -44,7 +44,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tracing::debug;
 use uuid::Uuid;
 
-use super::client_link_bounds::ClientLinkBounds;
+use super::{client_endpoint_availability::LinkSince, client_link_bounds::ClientLinkBounds};
 use crate::runtime::{
     ClientEmitterAnswer, ClientEmitterAttempts, ClientEmitterDelivery, ClientEmitterDescription,
     ClientEmitterRefusal, ClientEmitterResponder, Runtime,
@@ -337,8 +337,14 @@ async fn route_local(mut attempts: ClientEmitterAttempts, handoff: DeliveryHando
 
 /// Why [`ClientConsumerRouter::open`] attached no consumer.
 pub(in crate::application) enum ConsumerOpenFailure {
-    /// The consumer was refused, for the reason its client receives.
+    /// The node that executes the emitter refused the consumer, for the reason its client
+    /// receives; this node's own runtime when it is that node.
     Refused(EmitterOpenRefusal),
+    /// The consumer's stream to the node that executes the emitter could not open, or ended
+    /// before that node answered.
+    LinkEnded(LinkSince),
+    /// The node that executes the emitter did not answer within the open's deadline.
+    Unanswered,
     /// The session that asked ended while the open waited for the node that executes the emitter
     /// to open the consumer's stream or answer it. The open was put down there, holding nothing,
     /// and no one is left to answer it.
@@ -502,7 +508,7 @@ impl ClientConsumerRouter {
             receiver,
             description,
             peer_heartbeat,
-        } = attached.map_err(ConsumerOpenFailure::Refused)?;
+        } = attached?;
         let (commands, incoming) = mpsc::unbounded_channel();
         // The client reads nothing more once the stream ends, which the relay announces.
         let (handoff, deliveries) = delivery_queue(CancellationToken::new());
@@ -539,7 +545,10 @@ impl ClientConsumerRouter {
         &self,
         owner: &ClusterNodeName,
         opening: OpenConsumerStream,
-    ) -> Result<AttachedStream, EmitterOpenRefusal> {
+    ) -> Result<AttachedStream, ConsumerOpenFailure> {
+        // The link is read before the stream opens, so a connection established after a failure
+        // ends the wait of the refusal that failure causes.
+        let link = LinkSince::subscribe(&self.interconnect, owner, PoolClass::Relay);
         let started = Instant::now();
         let deadline = started + self.settings.consumer_open_timeout();
         let stream = nervix_primitives::declare_timer!(
@@ -560,11 +569,11 @@ impl ClientConsumerRouter {
                     error = %format_args!("{error:#}"),
                     "a forwarded consumer stream did not open"
                 );
-                return Err(EmitterOpenRefusal::EndpointUnavailable);
+                return Err(ConsumerOpenFailure::LinkEnded(link));
             }
             Err(_) => {
                 debug!(%owner, "opening a forwarded consumer stream outlived its deadline");
-                return Err(EmitterOpenRefusal::EndpointUnavailable);
+                return Err(ConsumerOpenFailure::Unanswered);
             }
         };
         let (sender, mut receiver) = stream;
@@ -578,7 +587,7 @@ impl ClientConsumerRouter {
             Ok(Ok(Some(first))) => first,
             Ok(Ok(None)) => {
                 debug!(%owner, "a forwarded consumer stream ended before its open was answered");
-                return Err(EmitterOpenRefusal::EndpointUnavailable);
+                return Err(ConsumerOpenFailure::LinkEnded(link));
             }
             Ok(Err(error)) => {
                 debug!(
@@ -586,11 +595,11 @@ impl ClientConsumerRouter {
                     error = %format_args!("{error:#}"),
                     "a forwarded consumer stream failed before its open was answered"
                 );
-                return Err(EmitterOpenRefusal::EndpointUnavailable);
+                return Err(ConsumerOpenFailure::LinkEnded(link));
             }
             Err(_) => {
                 debug!(%owner, "a forwarded consumer open outlived its deadline");
-                return Err(EmitterOpenRefusal::EndpointUnavailable);
+                return Err(ConsumerOpenFailure::Unanswered);
             }
         };
         let (description, peer_heartbeat) = match first {
@@ -605,9 +614,13 @@ impl ClientConsumerRouter {
                     elapsed = ?started.elapsed(),
                     "the executing node refused a forwarded consumer"
                 );
-                return Err(refusal_for(refusal));
+                return Err(ConsumerOpenFailure::Refused(refusal_for(refusal)));
             }
-            _ => return Err(EmitterOpenRefusal::EndpointUnavailable),
+            _ => {
+                return Err(ConsumerOpenFailure::Refused(
+                    EmitterOpenRefusal::EndpointUnavailable,
+                ));
+            }
         };
         debug!(
             %owner,

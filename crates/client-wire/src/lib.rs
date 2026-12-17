@@ -53,6 +53,7 @@ mod limits;
 mod operation;
 mod producer;
 mod progress;
+mod refused_open;
 mod reply;
 mod request;
 mod resource;
@@ -120,6 +121,7 @@ pub use producer::{
     ProducerEnded, ProducerId, ProducerOpened, SubmissionOutcome, SubmitBatchRequest,
 };
 pub use progress::{ProgressInterval, RequestProgress};
+pub use refused_open::{RefusalRecovery, RefusedOpenAvailable, RefusedOpenKind};
 pub use reply::{
     CancelOutcome, CancelState, CancellationStage, InspectionOutcome, RequestCancelled,
     RequestRejected, RequestRejection, SubscribeDisposition, SubscribeOutcome, SubscriptionOpened,

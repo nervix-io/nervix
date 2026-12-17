@@ -405,6 +405,16 @@ const char *restoration_cause_name(nx_restoration_cause cause) {
     throw std::runtime_error("the binding reported an unknown restoration cause");
 }
 
+const char *restoration_wait_name(nx_restoration_wait wait) {
+    switch (wait) {
+    case NX_RESTORATION_WAIT_ANNOUNCEMENT: return "announcement";
+    case NX_RESTORATION_WAIT_TRANSACTION_END: return "transaction_end";
+    case NX_RESTORATION_WAIT_REQUEST_ANSWERED: return "request_answered";
+    case NX_RESTORATION_WAIT_RETRY: return "retry";
+    }
+    throw std::runtime_error("the binding reported an unknown restoration wait");
+}
+
 const char *end_reason_name(nx_end_reason reason) {
     switch (reason) {
     case NX_END_RELAY_REMOVED: return "relay_removed";
@@ -443,17 +453,24 @@ void run_restoration(const Session &session) {
         std::cout << "ENDED reason=" << end_reason_name(reason) << std::endl;
     } else if (kind == NX_EVENT_RESTORATION_FAILED) {
         nx_restoration_cause cause{};
+        nx_restoration_wait wait{};
         const uint8_t *message = nullptr;
         size_t message_len = 0;
-        uint64_t wait_nanos = 0;
         check(nx_event_restoration_cause(answer.get(), &cause));
         check(nx_event_restoration_message(answer.get(), &message, &message_len));
-        check(nx_event_restoration_retry_after(answer.get(), &wait_nanos));
-        if (wait_nanos == 0) {
-            throw std::runtime_error("the restoration retry wait was zero");
-        }
+        check(nx_event_restoration_wait(answer.get(), &wait));
         std::cout << "RESTORATION cause=" << restoration_cause_name(cause)
-                  << " message=" << borrowed(message, message_len) << " wait=positive" << std::endl;
+                  << " message=" << borrowed(message, message_len)
+                  << " wait=" << restoration_wait_name(wait);
+        if (wait == NX_RESTORATION_WAIT_RETRY) {
+            uint64_t wait_nanos = 0;
+            check(nx_event_restoration_retry_after(answer.get(), &wait_nanos));
+            if (wait_nanos == 0) {
+                throw std::runtime_error("the restoration retry wait was zero");
+            }
+            std::cout << " after=positive";
+        }
+        std::cout << std::endl;
     } else {
         throw std::runtime_error("the reopening was neither refused nor ended");
     }

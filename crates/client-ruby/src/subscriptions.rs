@@ -5,14 +5,12 @@
 //! - **Depends on.** The shared host event, schema vocabulary and Ruby value projection.
 //! - **Must not know.** Subscription routing, event queues, restoration or the server.
 
-use std::time::Duration;
-
 use magnus::{
     DataTypeFunctions, Error, RArray, RModule, RString, Ruby, TypedData, Value, method, prelude::*,
     scan_args::scan_args, typed_data::Obj,
 };
 use meticulous::ResultExt as _;
-use nervix_client_core::{SubscriptionEvent, SubscriptionHandle};
+use nervix_client_core::{RestorationWait, SubscriptionEvent, SubscriptionHandle};
 use nervix_client_host as host;
 
 use crate::{enums, errors, schema::Schema, values};
@@ -44,15 +42,15 @@ impl Subscription {
 pub(crate) struct RestorationFailure {
     cause: host::RestorationCause,
     message: String,
-    retry_after: Duration,
+    wait: RestorationWait,
 }
 
 impl RestorationFailure {
-    pub(crate) fn new(cause: host::RestorationCause, message: &str, retry_after: Duration) -> Self {
+    pub(crate) fn new(cause: host::RestorationCause, message: &str, wait: RestorationWait) -> Self {
         Self {
             cause,
             message: message.to_owned(),
-            retry_after,
+            wait,
         }
     }
     fn cause(&self) -> i32 {
@@ -61,8 +59,15 @@ impl RestorationFailure {
     fn message(&self) -> &str {
         &self.message
     }
-    fn retry_after_nanos(&self) -> u64 {
-        host::nanos(self.retry_after)
+    fn wait(&self) -> i32 {
+        enums::RestorationWait::code(host::RestorationWaitKind::from(self.wait))
+    }
+    /// The declared retry's length in nanoseconds, or `nil` when the session waits for an event.
+    fn retry_after_nanos(&self) -> Option<u64> {
+        match host::declared_retry(self.wait) {
+            Ok(after) => Some(host::nanos(after)),
+            Err(_) => None,
+        }
     }
 }
 
@@ -96,7 +101,7 @@ impl Event {
         Some(RestorationFailure::new(
             failure.cause.into(),
             &failure.message,
-            failure.retry_after,
+            failure.wait,
         ))
     }
     fn schema(&self) -> Result<Schema, Error> {
@@ -171,6 +176,7 @@ pub(crate) fn register(ruby: &Ruby, module: RModule) -> Result<(), Error> {
     let failure = crate::class(ruby, module, "RestorationFailure")?;
     failure.define_method("cause", method!(RestorationFailure::cause, 0))?;
     failure.define_method("message", method!(RestorationFailure::message, 0))?;
+    failure.define_method("wait", method!(RestorationFailure::wait, 0))?;
     failure.define_method(
         "retry_after_nanos",
         method!(RestorationFailure::retry_after_nanos, 0),

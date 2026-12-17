@@ -196,6 +196,18 @@ host_enum! {
 }
 
 host_enum! {
+    /// What a restoration the session refused for now waits for before the session sends it
+    /// again. Only `RETRY` has a length; every other wait ends at its event. A clock's
+    /// restoration never waits for `ANNOUNCEMENT`.
+    RestorationWait from RestorationWaitKind {
+        Announcement = 1 as "ANNOUNCEMENT",
+        TransactionEnd = 2 as "TRANSACTION_END",
+        RequestAnswered = 3 as "REQUEST_ANSWERED",
+        Retry = 4 as "RETRY",
+    }
+}
+
+host_enum! {
     /// What a cell holds: a value, a null, or a value the server withheld.
     CellState from CellState {
         Value = 1 as "VALUE",
@@ -483,6 +495,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<EventKind>()?;
     module.add_class::<EndReason>()?;
     module.add_class::<RestorationCause>()?;
+    module.add_class::<RestorationWait>()?;
     module.add_class::<CellState>()?;
     module.add_class::<FieldType>()?;
     module.add_class::<Part>()?;

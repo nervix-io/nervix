@@ -102,6 +102,14 @@ fn saved_instant(world: &ScenarioWorld, placeholder: &str) -> DateTime<Utc> {
         .with_timezone(&Utc)
 }
 
+/// How long before now the instant a timestamp placeholder holds was, so a step can measure a
+/// delay from the event the placeholder was saved at. An instant saved after now measures zero.
+pub(crate) fn elapsed_since_saved_instant(world: &ScenarioWorld, placeholder: &str) -> Duration {
+    (Utc::now() - saved_instant(world, placeholder))
+        .to_std()
+        .unwrap_or(Duration::ZERO)
+}
+
 /// The step's duration text as the signed interval a wall-clock instant is moved by.
 fn wall_interval(duration: &str) -> chrono::Duration {
     let duration = parse_duration_text(duration).expect("step duration must be a valid duration");

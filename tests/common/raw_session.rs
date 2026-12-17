@@ -1140,8 +1140,11 @@ impl TestSession {
                     leadership: observed.leadership,
                 });
             }
-            // Producers are driven through the producer session, never through this one.
+            // Producers are driven through the producer session, never through this one, and this
+            // session restores nothing, so an announcement that a refused open may open again
+            // finds no restoration to wake.
             ServerEvent::ProducerAdmissionChanged(_)
+            | ServerEvent::RefusedOpenAvailable(_)
             | ServerEvent::ProducerEnded(_)
             | ServerEvent::Domains(_)
             | ServerEvent::DomainSnapshot(_)
