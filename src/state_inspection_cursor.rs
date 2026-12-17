@@ -301,6 +301,14 @@ impl ContinuationSeal {
     }
 
     /// `cursor` sealed for `scope` under `secret`, as a token within `limit` bytes.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            observer,
+            reason = "an operator's state inspection seals the continuation it returns, once per \
+                      page or per returned guest-state entry, outside graph execution"
+        )
+    )]
     pub(crate) async fn seal(
         &self,
         secret: &ContinuationSecret,
