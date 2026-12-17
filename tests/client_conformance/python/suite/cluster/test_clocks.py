@@ -172,8 +172,11 @@ def test_a_refused_clock_restoration_reports_its_cause_and_recovers(
         assert failure is not None
         assert failure.cause == nx.RestorationCause.IN_TRANSACTION
         assert failure.message
-        assert failure.retry_after_nanos > 0
-        # A refused attempt keeps the attachment desired; the library retries it.
+        # A transaction's refusal waits for the transaction to end, which no timer measures.
+        assert failure.wait == nx.RestorationWait.TRANSACTION_END
+        assert failure.retry_after_nanos is None
+        # A refused attempt keeps the attachment desired; the library attaches it again once the
+        # session holds no transaction, which this session never opened.
         while True:
             restored = following.next_clock_event(cancel=cancel)
             assert restored.domain == cluster.domain
@@ -182,6 +185,7 @@ def test_a_refused_clock_restoration_reports_its_cause_and_recovers(
             assert restored.kind == nx.ClockEventKind.RESTORATION_FAILED
             retry = restored.restoration_failure
             assert retry is not None and retry.cause == nx.RestorationCause.IN_TRANSACTION
+            assert retry.wait == nx.RestorationWait.TRANSACTION_END
         assert restored.state == nx.ClockState.UNPACED
         assert restored.generation == initial.generation
         # ANCHOR_END: clock_restoration_failed

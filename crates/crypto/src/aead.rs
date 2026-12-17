@@ -1,7 +1,8 @@
 //! AES-256-GCM authenticated encryption obtained from AWS-LC.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Sealing with nonces that never repeat under one key, opening, and the invocation and size limits of NIST SP 800-38D.
+//! - **Owns.** Sealing with nonces that never repeat under one key or that the module generates,
+//!   opening, and the invocation and size limits of NIST SP 800-38D.
 //! - **Depends on.** AWS-LC's AES-256-GCM and the boundary's fixed-width secrets.
 //! - **Must not know.** Object identities, headers, stored layouts, key names or runtime policy.
 //!
@@ -10,8 +11,16 @@
 //! one sealer owns its key. A key is sealed by at most one sealer: a caller that seals under the
 //! same secret on several nodes or after a restart derives a fresh key per object (for example
 //! from a new object identity) instead of sharing one key's nonce space.
+//!
+//! A [`RandomNonceSealer`] owns one key too, but takes each 96-bit nonce from AWS-LC's internal IV
+//! generation, the AES-GCM encryption its security policy approves outside TLS, and returns the
+//! nonce to keep beside the sealed value. It counts its invocations against the 2^32 that SP
+//! 800-38D section 8.3 allows random nonces under one key, so a caller that seals more derives a
+//! key of its own for the rest. A [`Key`] opens what either sealer sealed.
 
-use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce as AwsNonce, UnboundKey};
+use aws_lc_rs::aead::{
+    AES_256_GCM, Aad, LessSafeKey, Nonce as AwsNonce, RandomizedNonceKey, UnboundKey,
+};
 use error_stack::{Report, Result};
 use meticulous::{OptionExt as _, ResultExt as _};
 use thiserror::Error;
@@ -209,6 +218,70 @@ impl Sealer {
         Self {
             key,
             next_invocation,
+        }
+    }
+}
+
+/// The one owner that seals under a key with nonces AWS-LC generates, counting its invocations so
+/// the key never seals more than SP 800-38D allows random nonces.
+pub struct RandomNonceSealer {
+    key: RandomizedNonceKey,
+    sealed: u64,
+}
+
+impl RandomNonceSealer {
+    #[must_use]
+    pub fn new(secret: &SecretBytes<KEY_LEN>) -> Self {
+        Self {
+            key: RandomizedNonceKey::new(&AES_256_GCM, secret.expose())
+                .assured("AES-256-GCM with module-generated nonces accepts every 32-byte key"),
+            sealed: 0,
+        }
+    }
+
+    /// Encrypt `buffer` in place under a nonce the module generates and append its tag, returning
+    /// the nonce to store beside the sealed value.
+    pub fn seal_in_place_append_tag(
+        &mut self,
+        associated_data: &[u8],
+        buffer: &mut Vec<u8>,
+    ) -> Result<Nonce, AeadError> {
+        let length = u64::try_from(buffer.len())
+            .assured("a 64-bit address space bounds every buffer length");
+        if length > MAX_PLAINTEXT_LEN {
+            return Err(Report::new(AeadError::PlaintextTooLong { length }));
+        }
+        if self.sealed >= MAX_INVOCATIONS {
+            return Err(Report::new(AeadError::InvocationLimitReached));
+        }
+        let nonce = self
+            .key
+            .seal_in_place_append_tag(Aad::from(associated_data), buffer)
+            .assured(
+                "AES-256-GCM seals every plaintext within the SP 800-38D length, checked above, \
+                 and AWS-LC aborts rather than return without a nonce from its generator",
+            );
+        self.sealed = self
+            .sealed
+            .checked_add(1)
+            .assured("the invocation count stays below MAX_INVOCATIONS, checked above");
+        Ok(Nonce(*nonce.as_ref()))
+    }
+
+    /// Invocations sealed so far.
+    #[must_use]
+    pub fn invocations(&self) -> u64 {
+        self.sealed
+    }
+
+    /// A sealer that has already sealed `sealed` invocations, so a test reaches the limit without
+    /// sealing 2^32 values.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn at_invocation(secret: &SecretBytes<KEY_LEN>, sealed: u64) -> Self {
+        Self {
+            sealed,
+            ..Self::new(secret)
         }
     }
 }

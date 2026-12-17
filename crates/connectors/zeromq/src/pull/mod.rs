@@ -3,8 +3,10 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** Binding the PULL socket on resume for at most the client's `max_connections` peers,
-//!   or connecting it, with the client's `max_message_size` on every frame its peers send, reading
-//!   the first frame as the payload, and dropping the socket after a receive failure.
+//!   each with the client's `handshake_timeout_ms` to complete its handshake and the node's accept
+//!   retry delay after a failed accept, or connecting it, with the client's `max_message_size` on
+//!   every frame its peers send, reading the first frame as the payload, and dropping the socket
+//!   after a receive failure.
 //! - **Depends on.** The connector contract, typed client configuration, `error-stack`,
 //!   `nervix-primitives` for cooperative scheduling, and the ZeroMQ driver.
 //! - **Must not know.** Host retry cadence, runtime collectors, relays, branches, schedules,
@@ -21,6 +23,8 @@
         reason = "owns the engines and infrastructure boundary declared above"
     )
 )]
+
+use std::time::Duration;
 
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
@@ -67,28 +71,39 @@ pub enum ZeroMqPullIngestorError {
 
 type ZeroMqPullIngestorResult<T> = Result<T, Report<ZeroMqPullIngestorError>>;
 
-/// The client entries one ZeroMQ ingestor opens its PULL socket from.
+/// The client entries one ZeroMQ ingestor opens its PULL socket from, and the node's accept retry
+/// delay.
 #[derive(Clone)]
 pub struct ZeroMqPullIngestorPlan {
     config: Vec<ClientConfigEntry>,
+    /// How long a listening socket waits after an accept failed for a reason of its own, the
+    /// node's `listener-accept-retry-delay`.
+    accept_retry_delay: Duration,
 }
 
 impl ZeroMqPullIngestorPlan {
-    pub fn new(config: Vec<ClientConfigEntry>) -> Self {
-        Self { config }
+    pub fn new(config: Vec<ClientConfigEntry>, accept_retry_delay: Duration) -> Self {
+        Self {
+            config,
+            accept_retry_delay,
+        }
     }
 
     /// Opens the PULL socket. A peer that announces a frame taking its message past the client's
     /// `max_message_size` loses its connection before anything is reserved for the frame, and the
     /// socket keeps reading its other peers. A listening socket holds at most the client's
-    /// `max_connections` connections and closes one beyond them at once.
+    /// `max_connections` connections and closes one beyond them at once, closes a peer that has
+    /// not completed its handshake within the client's `handshake_timeout_ms`, and waits the
+    /// node's accept retry delay after an accept fails for a reason of its own.
     async fn pull_socket(&self) -> ZeroMqPullIngestorResult<PullSocket> {
         let addr = Self::addr_from_config(&self.config)?;
         let attachment = ZeroMqAttachment::from_config(&self.config)
             .change_context(ZeroMqPullIngestorError::ClientConfig)?;
         let message_size = ZeroMqMessageSize::from_config(&self.config)
             .change_context(ZeroMqPullIngestorError::ClientConfig)?;
-        let mut socket = PullSocket::with_options(attachment.socket_options(message_size));
+        let mut socket = PullSocket::with_options(
+            attachment.socket_options(message_size, self.accept_retry_delay),
+        );
         match attachment {
             ZeroMqAttachment::Listen { .. } => {
                 socket.bind(&addr).await.map_err(|source| {
@@ -296,7 +311,11 @@ mod tests {
 
     use meticulous::ResultExt as _;
     use nervix_connector_fake::FakeIngestorHost;
-    use nervix_primitives::{net::TcpListener, select, time::timeout};
+    use nervix_primitives::{
+        net::TcpListener,
+        select,
+        time::{Instant, timeout},
+    };
     use zeromq::{PushSocket, SocketSend as _};
 
     use super::*;
@@ -305,6 +324,13 @@ mod tests {
     /// How long a test waits for the socket to close a peer's connection, or for a message to
     /// arrive. Generous, because each wait ends as soon as it is met.
     const PEER_BOUND: Duration = Duration::from_secs(60);
+
+    /// How long a listening socket of these tests waits after an accept fails for a reason of its
+    /// own, the node's default. No accept of theirs fails that way.
+    const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+    /// A `handshake_timeout_ms` no peer of these tests reaches unless it means to.
+    const PEERS_GREET_WITHIN: &str = "60000";
 
     /// A client's `max_message_size` with room for 8,192 empty frames, since each frame counts 32
     /// bytes beyond its own: thousands of frames, more than one read of the socket holds.
@@ -352,13 +378,28 @@ mod tests {
         /// Binds a PULL ingestor whose client admits messages of `max_message_size` and holds at
         /// most `max_connections` connections.
         async fn bind_holding(max_message_size: &str, max_connections: &str) -> Self {
+            Self::bind_greeted_within(max_message_size, max_connections, PEERS_GREET_WITHIN).await
+        }
+
+        /// Binds a PULL ingestor whose client admits messages of `max_message_size`, holds at most
+        /// `max_connections` connections and gives each peer `handshake_timeout_ms` to complete
+        /// its handshake.
+        async fn bind_greeted_within(
+            max_message_size: &str,
+            max_connections: &str,
+            handshake_timeout_ms: &str,
+        ) -> Self {
             let address = free_loopback_address().await;
-            let plan = ZeroMqPullIngestorPlan::new(vec![
-                entry("addr", &format!("tcp://{address}")),
-                entry("bind", "true"),
-                entry("max_connections", max_connections),
-                entry("max_message_size", max_message_size),
-            ]);
+            let plan = ZeroMqPullIngestorPlan::new(
+                vec![
+                    entry("addr", &format!("tcp://{address}")),
+                    entry("bind", "true"),
+                    entry("handshake_timeout_ms", handshake_timeout_ms),
+                    entry("max_connections", max_connections),
+                    entry("max_message_size", max_message_size),
+                ],
+                ACCEPT_RETRY_DELAY,
+            );
             let host = FakeIngestorHost::default().host();
             let mut ingestor = timeout(PEER_BOUND, ZeroMqPullIngestor::open(plan, &host, 0))
                 .await
@@ -509,6 +550,37 @@ mod tests {
         assert_eq!(read_one(&mut bound).await, b"kept");
     }
 
+    /// A peer that connects and never sends its greeting is closed once the client's
+    /// `handshake_timeout_ms` has passed since its accept, having taken only the socket's own
+    /// greeting, and its place frees: a well-behaved peer then connects and delivers.
+    #[nervix_primitives::test]
+    async fn a_listening_ingestor_closes_a_peer_that_never_greets_at_its_handshake_timeout() {
+        const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(300);
+        /// The length of the ZMTP 3.0 greeting the socket sends first (RFC 23).
+        const GREETING_BYTES: usize = 64;
+        let mut bound = BoundIngestor::bind_greeted_within("1024", "1", "300").await;
+
+        let connected = Instant::now();
+        let mut silent = ScriptedPeer::connect(bound.address).await;
+        assert_eq!(
+            silent.bytes_until_closed(PEER_BOUND).await,
+            Some(GREETING_BYTES),
+            "the socket keeps the connection of a peer that never greets"
+        );
+        assert!(
+            connected.elapsed() >= HANDSHAKE_TIMEOUT,
+            "the socket closed the connection after {:?}, before its handshake timeout",
+            connected.elapsed()
+        );
+
+        let mut pusher = admitted_pusher(bound.address).await;
+        pusher
+            .send(ZmqMessage::from("after the silent peer"))
+            .await
+            .assured("the admitted peer sends");
+        assert_eq!(read_one(&mut bound).await, b"after the silent peer");
+    }
+
     /// A peer that disconnects gives its place back while the ingestor reads, so the next peer
     /// connects and delivers.
     #[nervix_primitives::test]
@@ -538,10 +610,13 @@ mod tests {
 
     #[nervix_primitives::test]
     async fn invalid_bind_is_a_configuration_refusal_before_the_socket_opens() {
-        let plan = ZeroMqPullIngestorPlan::new(vec![
-            entry("addr", "tcp://127.0.0.1:not-a-port"),
-            entry("bind", "yes"),
-        ]);
+        let plan = ZeroMqPullIngestorPlan::new(
+            vec![
+                entry("addr", "tcp://127.0.0.1:not-a-port"),
+                entry("bind", "yes"),
+            ],
+            ACCEPT_RETRY_DELAY,
+        );
         let error = match plan.pull_socket().await {
             Ok(_) => panic!("an invalid bind value cannot open a socket"),
             Err(error) => error,
@@ -568,12 +643,16 @@ mod tests {
             Err(refusal) => refusal,
         };
         let addr = format!("tcp://{taken}");
-        let plan = ZeroMqPullIngestorPlan::new(vec![
-            entry("addr", &addr),
-            entry("bind", "true"),
-            entry("max_connections", "16"),
-            entry("max_message_size", "1024"),
-        ]);
+        let plan = ZeroMqPullIngestorPlan::new(
+            vec![
+                entry("addr", &addr),
+                entry("bind", "true"),
+                entry("handshake_timeout_ms", PEERS_GREET_WITHIN),
+                entry("max_connections", "16"),
+                entry("max_message_size", "1024"),
+            ],
+            ACCEPT_RETRY_DELAY,
+        );
         let host = FakeIngestorHost::default().host();
         let mut ingestor = timeout(BIND_BOUND, ZeroMqPullIngestor::open(plan, &host, 0))
             .await
@@ -632,10 +711,10 @@ mod tests {
     async fn a_connect_the_driver_refuses_names_the_address_and_keeps_the_cause() {
         // The driver refuses an endpoint whose port it cannot read before it dials anything.
         let addr = "tcp://127.0.0.1:not-a-port".to_string();
-        let plan = ZeroMqPullIngestorPlan::new(vec![
-            entry("addr", &addr),
-            entry("max_message_size", "1024"),
-        ]);
+        let plan = ZeroMqPullIngestorPlan::new(
+            vec![entry("addr", &addr), entry("max_message_size", "1024")],
+            ACCEPT_RETRY_DELAY,
+        );
 
         let error = match plan.pull_socket().await {
             Ok(_) => panic!("the PULL socket connected to {addr}"),
@@ -673,12 +752,16 @@ mod tests {
         let Ok(taken) = holder.local_addr() else {
             panic!("a bound listener has no address");
         };
-        let plan = ZeroMqPullIngestorPlan::new(vec![
-            entry("addr", &format!("tcp://{taken}")),
-            entry("bind", "true"),
-            entry("max_connections", "16"),
-            entry("max_message_size", "1024"),
-        ]);
+        let plan = ZeroMqPullIngestorPlan::new(
+            vec![
+                entry("addr", &format!("tcp://{taken}")),
+                entry("bind", "true"),
+                entry("handshake_timeout_ms", PEERS_GREET_WITHIN),
+                entry("max_connections", "16"),
+                entry("max_message_size", "1024"),
+            ],
+            ACCEPT_RETRY_DELAY,
+        );
         let host = FakeIngestorHost::default().host();
         let mut ingestor = timeout(BIND_BOUND, ZeroMqPullIngestor::open(plan, &host, 0))
             .await

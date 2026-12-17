@@ -40,9 +40,9 @@ Current session behavior:
   as sensitive relay fields
 - subscriptions are read-only views; only an optional `WHERE` predicate is supported, and a
   selected record is delivered without construction or transformation
-- the predicate is an ordinary `BOOL` expression, including membership, range, and null-safe
-  equality tests such as `input.status IN ('open', 'held')`; it selects a record only where it is
-  true, so a null predicate, such as `IN` over a null field, does not select it
+- the predicate is an ordinary `BOOL` expression and selects a record where it is true.
+  `input.region = input.home_region` selects a record with both regions missing.
+  `input.status IN ('open', 'held', NULL)` includes records with a missing status
 - bare fields, `message.<field>`, and `input.<field>` all read the subscribed relay record; the
   compiler rejects `output`, `branch`, and `relay_state` scopes when the subscription is created
 - subscription syntax does not accept `INHERIT`, `SET`, `VALUES`, `INVOKE`, or other side effects

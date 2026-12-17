@@ -1389,7 +1389,7 @@ mod tests {
             0,
             Vec::new(),
             None,
-            RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+            RelayPartitioning::Whole,
             tracker.clone(),
         ));
         let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);

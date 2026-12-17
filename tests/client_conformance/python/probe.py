@@ -377,8 +377,13 @@ class FollowedClock:
             raise RuntimeError("the server ended the attachment")
         elif kind == nx.ClockEventKind.RESTORATION_FAILED:
             failure = event.restoration_failure
-            if failure is None or failure.retry_after_nanos <= 0:
-                raise RuntimeError("a refused restoration carries no message and wait")
+            if failure is None or not failure.message:
+                raise RuntimeError("a refused restoration carries no message")
+            if failure.wait == nx.RestorationWait.RETRY:
+                if failure.retry_after_nanos is None or failure.retry_after_nanos <= 0:
+                    raise RuntimeError("a declared retry carries no positive wait")
+            elif failure.retry_after_nanos is not None:
+                raise RuntimeError("a wait for an event carries a retry length")
         return event
 
     def observe(self, event):

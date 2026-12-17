@@ -670,7 +670,6 @@ pub enum CompileErrorCode {
     MissingSet,
     NonConstantSetElement,
     NullForRequiredField,
-    NullSetElement,
     NullableHeaderArgument,
     SensitiveLeak,
     TypeMismatch,

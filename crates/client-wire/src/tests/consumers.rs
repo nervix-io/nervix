@@ -18,7 +18,7 @@ use crate::{
     EmitterBatchDecision, EmitterBatchReceived, EmitterCloseDisposition, EmitterOpenRefusal,
     EmitterOpened, EmitterSettlement, OpenEmitterDisposition, OpenEmitterOutcome,
     OpenEmitterRequest, ReadEmitterBatchOutcome, ReadEmitterBatchRequest, ReadEmitterDisposition,
-    Reply, ReplyBody, SettleEmitterBatchOutcome, SettleEmitterBatchRequest,
+    RefusalRecovery, Reply, ReplyBody, SettleEmitterBatchOutcome, SettleEmitterBatchRequest,
 };
 
 fn consumer() -> ConsumerId {
@@ -95,7 +95,10 @@ fn consumer_replies_round_trip_with_retained_arrow_body() {
             message: "attached".to_string(),
         }),
         ReplyBody::OpenEmitter(OpenEmitterOutcome {
-            disposition: OpenEmitterDisposition::Refused(EmitterOpenRefusal::SchemaMismatch),
+            disposition: OpenEmitterDisposition::Refused {
+                refusal: EmitterOpenRefusal::SchemaMismatch,
+                recovery: RefusalRecovery::Retry,
+            },
             message: "fields differ".to_string(),
         }),
         ReplyBody::ReadEmitterBatch(ReadEmitterBatchOutcome {
@@ -228,10 +231,12 @@ fn bolero_native_emitter_frames_round_trip() {
                 }));
             }
             for &refusal in crate::consumer::ALL_EMITTER_OPEN_REFUSALS {
-                replies.push(ReplyBody::OpenEmitter(OpenEmitterOutcome {
-                    disposition: OpenEmitterDisposition::Refused(refusal),
-                    message: reason.clone(),
-                }));
+                for &recovery in crate::refused_open::ALL_REFUSAL_RECOVERIES {
+                    replies.push(ReplyBody::OpenEmitter(OpenEmitterOutcome {
+                        disposition: OpenEmitterDisposition::Refused { refusal, recovery },
+                        message: reason.clone(),
+                    }));
+                }
             }
             for branch_fingerprint in [None, Some([byte(14); 32])] {
                 replies.push(ReplyBody::ReadEmitterBatch(ReadEmitterBatchOutcome {

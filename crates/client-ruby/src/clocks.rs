@@ -125,7 +125,7 @@ impl ClockEvent {
         Some(RestorationFailure::new(
             failure.cause.into(),
             &failure.message,
-            failure.retry_after,
+            failure.wait,
         ))
     }
 }

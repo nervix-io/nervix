@@ -1,7 +1,8 @@
 //! ZeroMQ push emitter composition from its typed start plan.
 //!
 //! Layer: data plane.
-//! - **Owns.** Converting the decided ZeroMQ push plan to its connector's plan.
+//! - **Owns.** Converting the decided ZeroMQ push plan to its connector's plan, with the node's
+//!   listener accept retry delay.
 //! - **Depends on.** The composition path, the connector and the decided start plan.
 //! - **Must not know.** Models, placement, buffering, flush cadence or retry scheduling.
 
@@ -29,18 +30,20 @@ impl EmitterComposition for ZeroMqPushEmitterPlan {
 
     fn connector_plan(
         &self,
-        _unit: &EmitterUnit<'_>,
+        unit: &EmitterUnit<'_>,
         _input: &EncodedRecords,
     ) -> EmitterStartResult<ZeroMqPushEmitterConfig> {
-        Ok(self.connector_config())
+        Ok(self.connector_config(unit.context.runtime.listener_accept_retry_delay()))
     }
 }
 
 impl ZeroMqPushEmitterPlan {
-    /// The resolved socket settings its connector opens with.
-    fn connector_config(&self) -> ZeroMqPushEmitterConfig {
+    /// The resolved socket settings its connector opens with, and how long its listening socket
+    /// waits after an accept failed for a reason of its own, the node's.
+    fn connector_config(&self, accept_retry_delay: std::time::Duration) -> ZeroMqPushEmitterConfig {
         ZeroMqPushEmitterConfig {
             config: self.client.config.entries.clone(),
+            accept_retry_delay,
         }
     }
 }

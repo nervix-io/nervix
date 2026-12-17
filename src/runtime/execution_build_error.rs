@@ -134,8 +134,6 @@ pub(crate) enum ExecutionBuildError {
     DrainRelay { relay: RelayName },
     #[error("failed to stop the state task of relay '{relay}'")]
     StopRelayStateTask { relay: RelayName },
-    #[error("failed to share the branch presence of relay '{relay}'")]
-    RelayBranchPresence { relay: RelayName },
     #[error("failed to bind the domain clock")]
     BindDomainClock,
     #[error("failed to compile domain UDFs")]

@@ -12,7 +12,8 @@ usage:
   verify-recovery-evidence.sh snapshot-catch-up --evidence FILE --output FILE
   verify-recovery-evidence.sh pre-admission --samples FILE --address ADDRESS --isolated-at-ms MS
       --min-window-ms N --max-gap-ms N --output FILE
-  verify-recovery-evidence.sh admission --log FILE --not-before-ns NS --output FILE
+  verify-recovery-evidence.sh admission --log FILE --not-before-ns NS [--pre-admission FILE]
+      --output FILE
   verify-recovery-evidence.sh ownership --before FILE --after FILE --samples FILE --output FILE
 
 snapshot-catch-up requires every survivor to have purged its log past the stopped follower's
@@ -26,8 +27,11 @@ its metrics, no applied entry past its first sample, and no runtime admission in
 samples must run from --isolated-at-ms, when the isolation was verified, until at least
 --min-window-ms later, with no gap longer than --max-gap-ms.
 
-admission requires the node log to report that runtime execution waited for linearizable
-consensus catch-up and was admitted no earlier than --not-before-ns.
+admission requires the node log to report runtime admission no earlier than --not-before-ns, and
+evidence that the node waited for linearizable consensus catch-up before it: the log's waiting
+warning before the admission, or a passing pre-admission verdict, --pre-admission, from the samples
+that saw the node inert for the whole isolation. The node logs the warning only when an admission
+read fails; a read that stays pending until the link returns fails nothing and logs none.
 
 ownership compares the owners before and after a whole-cluster restart with the verdicts the nodes
 reported: an owner may lose its work only if a status sample reports its run recorded lost.
@@ -190,14 +194,15 @@ first_log_ns() {
 }
 
 admission() {
-    local log="" not_before_ns="" output=""
+    local log="" not_before_ns="" pre_admission="" output=""
     while [[ "$#" -gt 0 ]]; do
         case "$1" in
-            --log | --not-before-ns | --output)
+            --log | --not-before-ns | --pre-admission | --output)
                 [[ "$#" -ge 2 ]] || fail_usage "$1 requires a value"
                 case "$1" in
                     --log) log="$2" ;;
                     --not-before-ns) not_before_ns="$2" ;;
+                    --pre-admission) pre_admission="$2" ;;
                     --output) output="$2" ;;
                 esac
                 shift 2
@@ -208,6 +213,15 @@ admission() {
     [[ -n "${output}" ]] || fail_usage '--output is required'
     [[ "${not_before_ns}" =~ ^[0-9]+$ ]] || fail_usage '--not-before-ns must be a nanosecond Unix time'
     [[ -f "${log}" ]] || fail_usage "node log is missing: ${log}"
+    # The pre-admission verdict, when given, is the samples' finding that the node stayed inert for
+    # the whole isolation, which shows the wait as directly as the warning does.
+    local pre_admission_verdict=null
+    if [[ -n "${pre_admission}" ]]; then
+        require_file "${pre_admission}"
+        jq -e '(.verdict | type == "string") and (.checks | type == "object")' "${pre_admission}" \
+            >/dev/null 2>&1 || fail_usage "the pre-admission verdict does not match its contract: ${pre_admission}"
+        pre_admission_verdict="$(jq -c '.verdict' "${pre_admission}")"
+    fi
     local waiting_ns admitted_ns committed_index
     waiting_ns="$(first_log_ns "${log}" 'runtime execution is waiting for linearizable consensus catch-up')"
     admitted_ns="$(first_log_ns "${log}" 'runtime execution admitted after linearizable consensus catch-up')"
@@ -217,16 +231,23 @@ admission() {
         --argjson not_before "${not_before_ns}" \
         --argjson waiting "${waiting_ns:-null}" \
         --argjson admitted "${admitted_ns:-null}" \
-        --argjson committed "${committed_index:-null}" '
-        {
-          waited_for_catch_up: ($waiting != null and ($admitted == null or $waiting <= $admitted)),
-          admitted: ($admitted != null),
-          admitted_after_boundary: ($admitted != null and $admitted >= $not_before)
-        } as $checks
+        --argjson committed "${committed_index:-null}" \
+        --argjson pre_admission "${pre_admission_verdict}" '
+        ($waiting != null and ($admitted == null or $waiting <= $admitted)) as $warned
+        | ($pre_admission == "pass") as $observed_inert
+        | {
+            waited_for_catch_up: ($warned or $observed_inert),
+            admitted: ($admitted != null),
+            admitted_after_boundary: ($admitted != null and $admitted >= $not_before)
+          } as $checks
         | {
             verdict: (if all($checks[]; .) then "pass" else "fail" end),
             not_before_ns: $not_before,
             waiting_logged_ns: $waiting,
+            waiting_evidence: (if $warned then "warning"
+                               elif $observed_inert then "inert through the isolation"
+                               else null end),
+            pre_admission_verdict: $pre_admission,
             admitted_logged_ns: $admitted,
             admitted_after_boundary_ms: (if $admitted == null then null
                                          else (($admitted - $not_before) / 1000000 | floor) end),

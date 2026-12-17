@@ -67,6 +67,9 @@ pub(super) enum CommandPausePoint {
     ApplicationProgressReport(ClusterNodeName),
     ReferenceLookup(ClusterNodeName),
     DurableAdmission(ClusterNodeName),
+    /// A wait for a committed change on this node between two rounds: after a round whose barriers
+    /// waited out their whole budget, before the next round begins.
+    CompletionRound(ClusterNodeName),
     Reconciliation {
         node: ClusterNodeName,
         reference: CommandExecutionReference,

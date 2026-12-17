@@ -630,8 +630,10 @@ its package's directory, so `main` moves to the workspace root first, and every 
 `--input` accepts a feature file, directory or quoted glob, either relative to the workspace root
 or absolute. A literal file is parsed directly; a directory discovers its feature files; a glob
 walks only below its literal directory prefix. Relative focused inputs therefore do not traverse
-generated build trees. Directory discovery keeps case-insensitive feature extensions, while
-explicit globs keep their case-sensitive matching.
+generated build trees. The option is given once: several files are one glob, such as
+`tests/features/runtime/{first.feature,second.feature}`, and a second `--input` is refused.
+Directory discovery keeps case-insensitive feature extensions, while explicit globs keep their
+case-sensitive matching.
 Matching, Gherkin parsing and outline expansion remain owned by globwalk,
 Gherkin and Cucumber, and discovery keeps deterministic path order before sharding and feature
 prioritization.
@@ -2917,7 +2919,15 @@ visible while it waits. Its entry holds:
   example rows of an outline that share one name;
 - its attempt, counted from one, which is exact because Cucumber takes up a retry only after the run
   before it has ended;
-- its phase, when it entered that phase, and when it started.
+- its phase, when it entered that phase, and when it started;
+- the step its body is running, the line of the feature file the step is written on, and when the
+  step started.
+
+The writers that print the run hold a scenario's events back until the scenario has ended, so that
+scenarios print whole and in order. They never print a step that does not return. Every Cucumber
+event therefore passes one harness writer first, `tests/common/scenario_steps.rs`, which publishes a
+step to the registry when it starts, withdraws it when it ends, and hands the event on unchanged. A
+scenario between two steps, in a hook or past its body publishes no step.
 
 The entry is keyed by a registration the scenario's world owns rather than by anything the feature
 file supplies, and it leaves the registry when that world is dropped, whether the scenario passed,
@@ -3972,14 +3982,15 @@ opening as unavailable, since a restored session can reach any seed.
 `refuse-next-clock-attachment` similarly refuses each node's next clock attachment with the typed
 `InTransaction` attach refusal. The client ordinarily defers restoration while it holds a
 transaction, so this testing-build fault makes the refusal observable on demand without changing
-that client policy. `clear-subscription-opening-refusals` and `clear-clock-attachment-refusals`
+that client policy; the refused attach waits for the session's transaction to end, and the session
+holds none, so the client attaches it again at once. `clear-subscription-opening-refusals` and `clear-clock-attachment-refusals`
 clear the respective unused refusals on every node. Each fault fixture requests its clearing
 action in teardown even when the test failed, so a refusal cannot reach a later test. The clock
 test reads the initial unpaced clock from the attach reply's cached snapshot, cuts its relay,
 arms the refusal before restoring the relay, and asserts `INTERRUPTED`, `RESTORATION_FAILED`
-with cause/message/positive wait, then the
-restored `STATE` of the same domain and generation. Extra refused attempts may precede that state
-when reconnection visits another armed node.
+with cause, message and its transaction-end wait, then the restored `STATE` of the same domain and
+generation. Extra refused attempts may precede that state when reconnection visits another armed
+node.
 An unknown action, malformed or repeated sequence, failed action or undelivered confirmation fails
 the scenario. The host
 adapter waits at most 120 seconds for its exact confirmation; the scenario's whole-run deadline
@@ -4069,10 +4080,16 @@ When the budget expires:
 
 ```text
 suite timeout: the <budget> suite budget expired with <n> scenario(s) active
-  suite timeout active: <identity> attempt=<n> phase=<phase> phase_age=<age> age=<age> nodes=[<nodes>]
+  suite timeout active: <identity> attempt=<n> phase=<phase> phase_age=<age> age=<age> step="<step>" step_line=<line> step_age=<age> nodes=[<nodes>]
   suite timeout unclaimed cluster: <identity> nodes=[<nodes>]; its scenario had already left the registry
 suite timeout cleanup: asked <n> node(s) to stop and waited <elapsed> of a 60s window; every node ended itself
 ```
+
+The step fields name the step a scenario's body is sitting on. They are absent while no step runs. A
+step that executes commands has no deadline of its own, so a command a node never answers holds its
+scenario until this budget ends the run, and these fields are what names that command: its text is
+the doc string at `step_line` of the feature file. A runner stall and an unfinished cleanup list the
+scenarios running beside them in the same form.
 
 The active lines name every scenario still queued for its permits or running. An attempt that has
 finished is not active, even while its registration remains: Cucumber keeps the world of a failed

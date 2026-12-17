@@ -41,6 +41,7 @@ Feature: ZeroMQ client declarations
       CREATE ZEROMQ CLIENT checked CONFIG {
         'addr' = 'tcp://127.0.0.1:5555',
         'bind' = 'true',
+        'handshake_timeout_ms' = '5000',
         'max_connections' = '16'
       };
       """
@@ -75,6 +76,7 @@ Feature: ZeroMQ client declarations
       CREATE ZEROMQ CLIENT checked CONFIG {
         'addr' = 'tcp://127.0.0.1:5555',
         'bind' = 'TRUE',
+        'handshake_timeout_ms' = '5000',
         'max_message_size' = '16777216'
       };
       """
@@ -100,7 +102,59 @@ Feature: ZeroMQ client declarations
       CREATE ZEROMQ CLIENT checked CONFIG {
         'addr' = 'tcp://127.0.0.1:5555',
         'bind' = 'true',
+        'handshake_timeout_ms' = '5000',
         'max_connections' = '0',
+        'max_message_size' = '16777216'
+      };
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # Each peer that connects to a listening client's socket has handshake_timeout_ms from its accept
+  # to complete its ZMTP handshake, so a listening client states it, with no default. A connecting
+  # client accepts no peer, so it refuses the key. The key is a client deadline.
+  Scenario Outline: ZeroMQ clients require handshake_timeout_ms exactly when they listen
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands fail with "missing required client config key 'handshake_timeout_ms'"
+      """
+      CREATE ZEROMQ CLIENT checked CONFIG {
+        'addr' = 'tcp://127.0.0.1:5555',
+        'bind' = 'TRUE',
+        'max_connections' = '16',
+        'max_message_size' = '16777216'
+      };
+      """
+    And these Plexus commands fail with "client config key 'handshake_timeout_ms' requires 'bind' to be true"
+      """
+      CREATE ZEROMQ CLIENT checked CONFIG {
+        'addr' = 'tcp://127.0.0.1:5555',
+        'bind' = 'false',
+        'handshake_timeout_ms' = '5000',
+        'max_message_size' = '16777216'
+      };
+      """
+    And these Plexus commands fail with "client config key 'handshake_timeout_ms' requires 'bind' to be true"
+      """
+      CREATE ZEROMQ CLIENT checked CONFIG {
+        'addr' = 'tcp://127.0.0.1:5555',
+        'handshake_timeout_ms' = '5000',
+        'max_message_size' = '16777216'
+      };
+      """
+    And these Plexus commands fail with "invalid client config key 'handshake_timeout_ms': expected positive, schedulable whole milliseconds"
+      """
+      CREATE ZEROMQ CLIENT checked CONFIG {
+        'addr' = 'tcp://127.0.0.1:5555',
+        'bind' = 'true',
+        'handshake_timeout_ms' = '0',
+        'max_connections' = '16',
         'max_message_size' = '16777216'
       };
       """
@@ -126,6 +180,7 @@ Feature: ZeroMQ client declarations
       CREATE ZEROMQ CLIENT listening CONFIG {
         'addr' = '<address>',
         'bind' = 'true',
+        'handshake_timeout_ms' = '7500',
         'max_connections' = '64',
         'max_message_size' = '16777216'
       };
@@ -153,6 +208,10 @@ Feature: ZeroMQ client declarations
       """
     And the last command output contains
       """
+      'handshake_timeout_ms' = '7500'
+      """
+    And the last command output contains
+      """
       'max_connections' = '64'
       """
 
@@ -177,6 +236,7 @@ Feature: ZeroMQ client declarations
       CREATE ZEROMQ CLIENT incoming CONFIG {
         'addr' = '{{zeromq_ingest_addr}}',
         'bind' = 'true',
+        'handshake_timeout_ms' = '30000',
         'max_connections' = '16',
         'max_message_size' = '16777216'
       };

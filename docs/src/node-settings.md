@@ -81,7 +81,7 @@ that HTTP connectors may use.
 | `--public-listener-http1-request-head-timeout` | 30 s | Complete HTTP/1 request head |
 | `--public-listener-tls-handshake-timeout` | 10 s | HTTPS, console TLS and gRPC TLS handshake |
 | `--public-listener-io-idle-timeout` | 60 s | Accepted public I/O without read or write byte progress, except while an HTTP endpoint prepares a request's answer |
-| `--listener-accept-retry-delay` | 100 ms | Public and interconnect accepts after a node-local failure |
+| `--listener-accept-retry-delay` | 100 ms | Public, interconnect and ZeroMQ listening socket accepts after a node-local failure |
 | `--public-listener-http1-keepalive` | true | HTTP/1 connection reuse |
 | `--endpoint-http-max-request-body-bytes` | 32 MiB | Complete HTTP endpoint payload, including chunked input |
 | `--endpoint-http-request-body-copy-unit-bytes` | 64 KiB | Body bytes one cooperative unit of a body move copies before it yields, at most 64 KiB |
@@ -539,10 +539,9 @@ not published, every replica keeps its state, and the next scheduling pass prepa
 again. The initial membership and scheduling pass delays derive from the gossip round. Failure
 detection starts its first health round immediately. Derived values have no independent flag.
 
-Local transaction-application and gate release/engagement retries, a receiver's clock attachment,
-and restore conversion admission have their own
-`--control-plane-*` capabilities. Their defaults are 100ms for transaction application and for
-gate release and engagement, 200ms for a receiver's clock attachment
+Gate release and engagement retries, a receiver's clock attachment and restore conversion admission
+have their own `--control-plane-*` capabilities. Their defaults are 100ms for gate release and
+engagement, 200ms for a receiver's clock attachment
 (`--control-plane-domain-clock-progress-retry-interval`), and a 30s restore
 conversion wait retried every 50ms. A change to the Raft heartbeat changes none of them.
 Backups wait for the domain's lease and local alteration guard to become available within each
@@ -623,9 +622,9 @@ node's capability line, and changing one requires restarting that node.
 | --- | --- | --- |
 | `--web-console-request-timeout` | 2m | how long a backup download waits for its opening and for each next frame, and a restore for its connection to take a chunk and for its reply once the last chunk was sent |
 | `--web-console-connect-timeout` | 3s | how long the console waits for the answer to its credential check after a connection failed, before it keeps the credentials for the next attempt |
-| `--web-console-retry-backoff` | 250ms | the first wait before the console connects again, and before it repeats a command whose outcome is unknown; each further wait doubles |
+| `--web-console-retry-backoff` | 250ms | the first wait before the console connects again to a node that did not answer, and before it repeats a command whose outcome is unknown, or a command or an upload whose leader may not have confirmed its lease; each further wait doubles |
 | `--web-console-retry-max-backoff` | 5s, at least each first wait | the longest wait those doubling backoffs and the subscription restoration backoff reach |
-| `--web-console-restoration-backoff` | 1s | the first wait before an interrupted subscription tab is restored again, which doubles; the period of the session's retry timer; and the pause before a download or a restore is streamed again |
+| `--web-console-restoration-backoff` | 1s | the first wait before a subscription tab is restored again after a refusal nothing announces the end of, which doubles; and the pause before a download or a restore is streamed again for a cause nothing announces the end of |
 | `--web-console-restore-frame-capacity` | 4 frames | restore frames the browser keeps queued on its connection: 1 MiB at the default 4 MiB session frame |
 
 Every wait is a whole number of milliseconds from 1ms through 24 hours, because browser timers
@@ -682,8 +681,12 @@ not copy them.
 The node detects its properties once, in the [startup preflight](#the-startup-preflight), after
 every check that can refuse it: the CPU model, the GPUs and the ONNX Runtime each in their own
 probe, side by side, each a plain blocking call that holds no CPU permit, because a probe uses
-little CPU and may never return. `--node-property-detection-timeout` (`NERVIX_NODE_PROPERTY_DETECTION_TIMEOUT`,
-a node capability, `30s` by default) bounds how long the preflight waits for them. A probe that
+little CPU and may never return. The three probes are admitted together and handed each to a
+thread of its own before any of them begins: a probe stuck inside the dynamic loader holds the
+loader's locks, which starting a thread waits for, so a probe that began while another still
+waited for its thread could keep the preflight from ever reaching its refusal.
+`--node-property-detection-timeout` (`NERVIX_NODE_PROPERTY_DETECTION_TIMEOUT`, a node capability,
+`30s` by default) bounds how long the preflight waits for them. A probe that
 fails, such as one whose library is not installed, records its property as `undetected` with the
 reason, and the node starts. A probe that has not answered by the timeout refuses the start: a probe
 that never returns is stuck in the operating system, typically opening a library on storage that
@@ -1871,7 +1874,8 @@ A control that several services read stays one setting, named for the scope it a
 its help names every service it reaches. The `--public-listener-*` controls are read by the graph
 endpoints, the web console and the observability listener, and the TCP, idle and TLS handshake ones
 also by the session server; `--listener-accept-retry-delay` is read by the public and interconnect
-listeners ([Listener Bounds](#listener-bounds) lists each scope). A shared control is not split into
+listeners and by the listening sockets of ZeroMQ clients ([Listener Bounds](#listener-bounds) lists
+each scope). A shared control is not split into
 one option per consumer, and an option named for one consumer never governs another.
 
 A node that serves native client sessions and graph endpoints over HTTPS shows the rule:

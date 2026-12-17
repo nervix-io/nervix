@@ -30,6 +30,7 @@ pub(in crate::application) fn requires_request_domain(statement: &Statement) -> 
             | Statement::RefreshLicense(_)
             | Statement::ReleaseLicense(_)
             | Statement::RotateLicenseClusterKey(_)
+            | Statement::RotateContinuationSecret(_)
             | Statement::CreateDomain(_)
             | Statement::CreateUser(_)
             | Statement::Backup(_)
@@ -63,6 +64,7 @@ pub(in crate::application) fn requires_existing_domain(statement: &Statement) ->
             | Statement::RefreshLicense(_)
             | Statement::ReleaseLicense(_)
             | Statement::RotateLicenseClusterKey(_)
+            | Statement::RotateContinuationSecret(_)
             | Statement::CreateDomain(_)
             | Statement::CreateUser(_)
             | Statement::Backup(_)
@@ -133,6 +135,7 @@ pub(in crate::application) fn is_persistent_statement(statement: &Statement) -> 
                 | Statement::ActivateLicense(_)
                 | Statement::ReleaseLicense(_)
                 | Statement::RotateLicenseClusterKey(_)
+                | Statement::RotateContinuationSecret(_)
                 | Statement::CreateDomain(_)
                 | Statement::CreateUser(_)
                 | Statement::CreateResource(_)
@@ -230,5 +233,15 @@ mod tests {
             assert!(requires_leader(&statement));
             assert_eq!(is_persistent_statement(&statement), persistent);
         }
+    }
+
+    #[test]
+    fn a_continuation_secret_rotation_is_a_durable_cluster_command_on_the_leader() {
+        let statement =
+            Statement::RotateContinuationSecret(nervix_models::RotateContinuationSecret);
+        assert!(!requires_request_domain(&statement));
+        assert!(!requires_existing_domain(&statement));
+        assert!(requires_leader(&statement));
+        assert!(is_persistent_statement(&statement));
     }
 }

@@ -123,7 +123,11 @@ fn preserves_the_whole_command_and_issue_order(violation: Violation) {
         let first_order = first.order;
         let previous = requests
             .command_retries
-            .wait(first_order, ConsolePacing::default().retry())
+            .wait(
+                first_order,
+                RetryCause::OutcomeUnknown,
+                ConsolePacing::default().retry(),
+            )
             .delay;
         requests.command_retries.ready(first_order);
         let second = requests.issue(repl_command("CREATE SCHEMA second ( value I64 );"));
@@ -149,7 +153,11 @@ fn preserves_the_whole_command_and_issue_order(violation: Violation) {
         assert_eq!(
             requests
                 .command_retries
-                .wait(first_order, ConsolePacing::default().retry())
+                .wait(
+                    first_order,
+                    RetryCause::OutcomeUnknown,
+                    ConsolePacing::default().retry(),
+                )
                 .delay,
             previous
                 .checked_mul(2)
