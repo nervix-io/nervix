@@ -905,8 +905,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   system resolver. Read [Ingestors](../../../docs/src/ingestors.md#zeromq) and
   [Emitters](../../../docs/src/emitters.md#zeromq) before setting bind direction and deadlines.
 - Set the required `max_message_size` in every `NATS CLIENT` before creating its ingestors or
-  emitters. Read [NATS client configuration](../../../docs/src/ingestors.md#nats) for what counts
-  towards this limit and how to recover a client that stops.
+  emitters, to at least the `max_payload` of every server it reaches, 1048576 for the NATS
+  default: a server announcing more stops the ingestor or emitter using the client. Read [NATS
+  client configuration](../../../docs/src/ingestors.md#nats) for what counts towards this limit
+  and how to recover a client that stops.
 - Set the required `max_message_size` in every `PULSAR CLIENT` to at least the `maxMessageSize`
   of every broker it reaches, 5242880 for Pulsar's default: a broker announcing more stops the
   ingestor or emitter using the client. Read [Pulsar client
