@@ -56,7 +56,7 @@ UPLOAD_POLL_SECONDS = 2.0
 
 # A daemon that has just started may not answer at once, and on a loaded runner it can take a while:
 # it gets a minute to answer, polled every two seconds. A daemon that never answers is started once
-# more, after its log is shown, before the job fails: on 2026-10-30 one Boat runner, slow enough that
+# more, after its log is shown, before the job fails: on 2026-10-30 one CI runner, slow enough that
 # `kache doctor` took 47 seconds, never reached a daemon its first start reported as started.
 VERIFY_SECONDS = 60.0
 VERIFY_RETRY_SECONDS = 2.0
@@ -86,7 +86,7 @@ REGION_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
 JOB_STATUSES = ("success", "failure", "cancelled")
 
 # The share of its volume a job's local store may hold, and the least it may hold. Kache's own
-# default is 5% of the volume, capped at 100 GiB: 15 GiB on a Boat runner, below the 33 GiB the
+# default is 5% of the volume, capped at 100 GiB: 15 GiB on an earlier runner, below the 33 GiB the
 # `checks` job's store reached, so the store ran over its budget, where kache's sweeps evict from it
 # while the job still builds. A quarter of the volume holds that with room to spare, and still
 # scales with a runner's disk. The floor is kache's own.
@@ -261,7 +261,7 @@ class LocalStore:
 
 
 # A single-use runner's store needs no crash consistency: the machine and everything on it end with
-# the job. On Boat, kache's downloads spent most of their time waiting for the lock of its SQLite
+# the job. Earlier kache downloads spent most of their time waiting for the lock of its SQLite
 # index, whose holders wait on the disk, so the index never synchronizes with the disk, which kache
 # selects only when told, and the other writes on the store's volume skip the disk's write barrier.
 # A killed process loses nothing either way; after a kernel crash or power loss kache quarantines
