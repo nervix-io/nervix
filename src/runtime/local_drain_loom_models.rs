@@ -164,11 +164,13 @@ fn loom_an_ownership_handoff_drain_sees_work_resumed_before_flush_completion() {
 }
 
 /// A batch a route takes into its flush buffer while a drain registers, after the drain's flush
-/// ran. One that precedes the registration in the work-count word is in the work the drain's armed
-/// reading holds, and the drain's first reading flushes it. One that sees the registration counts
-/// its arrival before it publishes the arrival in that word and wakes the drain: a synchronized
-/// reading that holds it reads its arrival or was armed before its wake, so the drain flushes
-/// again either way.
+/// ran. The drain registers as the domain drain does: with every count it reads, the node's
+/// admitted work and then the relay's transit, before it arms any wake, and it synchronizes each
+/// count before it reads. An arrival that precedes the registration in the work-count word is in
+/// the work the drain's reading holds, and the drain's first reading flushes it. One that sees the
+/// registration counts its arrival before it publishes the arrival in that word and wakes the
+/// drain: a synchronized reading that holds it reads its arrival, or was armed before its wake, so
+/// the drain flushes again either way.
 #[test]
 fn loom_an_arrival_in_a_flushed_buffer_is_counted_by_a_drain_or_wakes_it() {
     explore(BUFFERED_ARRIVAL, || {
@@ -178,10 +180,13 @@ fn loom_an_arrival_in_a_flushed_buffer_is_counted_by_a_drain_or_wakes_it() {
             output.add_batch();
             output
         });
-        let observation = sources.counters.admitted_count().observe();
-        let woken = observation.signal().notified();
+        let admitted = sources.counters.admitted_count().observe();
+        let transit = sources.fanout.transit.drain_count().observe();
+        let woken = admitted.signal().notified();
         let mut woken = std::pin::pin!(woken);
-        observation.synchronize();
+        let transit_woken = transit.signal().notified();
+        admitted.synchronize();
+        transit.synchronize();
         let held = sources.counters.admitted_work() != 0;
         let counted = sources.counters.buffered_admissions() != 0;
         let mut output = arriving
@@ -201,6 +206,7 @@ fn loom_an_arrival_in_a_flushed_buffer_is_counted_by_a_drain_or_wakes_it() {
             !held || !observed_arrival || counted || announced,
             "a drain read an arrival that saw it registered without its count, and was not woken"
         );
+        drop(transit_woken);
         output.remove_batches(1);
     });
 }
