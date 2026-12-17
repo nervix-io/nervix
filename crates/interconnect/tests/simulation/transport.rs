@@ -22,11 +22,12 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{Executor, MemoryClass};
 use nervix_interconnect::{
     BootstrapExpectation, ConnectionFailureReason, ControlEnvelope, Envelope, InterconnectRequest,
-    JoinTerms, PeerResolver, PeerTarget, PoolClass, ReceivedEnvelope, RelayDelivery, RelayPayload,
-    RemoteOperationFailure, RemoteOperationSubject, RequestError, RequestSubquota, RuntimeState,
-    StateCheckpointAvailable, StatePlacementEnvelope, StateReplicationAck, StateSnapshotEnvelope,
-    StateSyncRequest, StateSyncResponse, TlsConfigBundle, Transport, TransportClock,
-    TransportEntropy, TransportError, TransportIdentity, TransportOptions,
+    JoinTerms, OfferedCheckpoint, PeerResolver, PeerTarget, PoolClass, ReceivedEnvelope,
+    RelayDelivery, RelayPayload, RemoteOperationFailure, RemoteOperationSubject, RequestError,
+    RequestSubquota, RuntimeState, StateCheckpointAvailable, StatePlacementEnvelope,
+    StateReplicationAck, StateSnapshotEnvelope, StateSyncRequest, StateSyncResponse,
+    TlsConfigBundle, Transport, TransportClock, TransportEntropy, TransportError,
+    TransportIdentity, TransportOptions,
 };
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, DomainName, ModelKind, ModelName,
@@ -504,7 +505,7 @@ fn exchange_typed_arrow_batch(run: ScenarioRun) -> Result<(), SimulationError> {
                             }
                             Envelope::Control(ControlEnvelope::StateCheckpointAvailable(
                                 checkpoint,
-                            )) => (checkpoint.placement, true, checkpoint.lsm),
+                            )) => (checkpoint.placement, true, checkpoint.checkpoint.lsm()),
                             other => {
                                 panic!("expected a state-replication frame, received {other:?}")
                             }
@@ -629,7 +630,10 @@ fn exchange_typed_arrow_batch(run: ScenarioRun) -> Result<(), SimulationError> {
                             .send(
                                 &server,
                                 Envelope::Control(ControlEnvelope::StateCheckpointAvailable(
-                                    StateCheckpointAvailable { placement, lsm: 1 },
+                                    StateCheckpointAvailable {
+                                        placement,
+                                        checkpoint: OfferedCheckpoint::Revision(1),
+                                    },
                                 )),
                             )
                             .await

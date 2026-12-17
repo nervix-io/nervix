@@ -2227,6 +2227,14 @@ impl Runtime {
     /// the owner exists, with no timer while none does, and after the interconnect's shared back-off
     /// while the connection that carried the failure stays. The owner leaving or its run ending,
     /// and a failure no later send avoids, such as a damaged transfer, end the retries.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "runs the caller's one request to the state owner, which the interconnect \
+                      sends again until the owner answers; each caller's request body is analysed \
+                      where it is written"
+        )
+    )]
     pub(super) async fn until_owner_answers<M, T, C, F, Fut>(
         &self,
         owner: &ClusterNodeName,

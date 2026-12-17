@@ -15,34 +15,68 @@ use nervix_primitives::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 
-/// The owners this replica told it cannot take the offers of a placement, by the placement whose
-/// offers it declined, and the numbers this run gives its switches between taking offers and not.
+/// What a replica says it is ready or not for: one replicated state of one unit, never a branch.
 ///
-/// A placement is the one a replica says it is ready or not for: the branch lifecycle of a
-/// branch-keyed entity for all its branch states, so no branch is ever a key here. An entry lives
-/// from the first offer the replica declines until it tells that owner it is ready again, or the
-/// owner changes, which starts every replica ready.
+/// A branch-keyed entity's replica answers for the entity's branch lifecycle, which covers every
+/// branch's state, and a materialized relay's replica answers for the relay unit as a whole. The
+/// type has no branch, so no branch can become a key of the ledger.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(in crate::runtime) struct ReadinessScope {
+    unit: DomainNodeUnitRef,
+    state: RuntimeState,
+}
+
+impl ReadinessScope {
+    /// The scope a replica answers for when it takes or declines an offer of `placement`.
+    fn of(placement: &RuntimeStatePlacement) -> Self {
+        let answered = placement.readiness_placement();
+        Self {
+            unit: answered.unit_ref(),
+            state: answered.state,
+        }
+    }
+
+    /// The unit-level placement this scope names, which the owner resolves.
+    fn placement(&self) -> RuntimeStatePlacement {
+        RuntimeStatePlacement {
+            domain: self.unit.entity.domain.clone(),
+            state: self.state,
+            kind: self.unit.entity.node.kind,
+            identifier: self.unit.entity.node.identifier.clone(),
+            unit: self.unit.unit,
+            branch_key: None,
+        }
+    }
+}
+
+/// One owner this replica told it cannot take the offers of a scope.
+struct DeclinedOffers {
+    scope: ReadinessScope,
+    owner: ClusterNodeName,
+}
+
+/// The owners this replica told it cannot take their offers, by the scope it declined, and the
+/// numbers this run gives its switches between taking offers and not.
+///
+/// An entry lives from the first offer the replica declines until it tells that owner it is ready
+/// again, or the owner changes, which starts every replica ready.
 #[derive(Default)]
 #[cfg_attr(
     nervix_lint,
     nervix::context(
-        lifecycle,
-        reason = "a replica records the owners it declined while it cannot take a placement's \
-                  offers, which ends when the cause clears; offers it takes never reach it"
+        bounded,
+        reason = "a replica records the owner of each replicated unit state it cannot take offers \
+                  of, and clears it when it says it is ready again; offers it takes never reach \
+                  the ledger",
+        key = "one replicated state of one unit this replica holds",
+        bound = "one shard operation per decline or readiness switch; no guard is held across an \
+                 await"
     )
 )]
 pub(in crate::runtime) struct ReplicaReadinessLedger {
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "one entry per entity-level placement a replica declined offers of, written \
-                      when it declines and removed when it is ready again"
-        )
-    )]
-    declined: DashMap<RuntimeStatePlacement, ClusterNodeName, RandomState>,
-    /// The number of the last switch this run made, for any placement. Numbers only rise, so the
-    /// owner tells a newer switch of this run from an older one that arrives late.
+    declined: DashMap<ReadinessScope, ClusterNodeName, RandomState>,
+    /// The number of the last switch this run made, for any scope. Numbers only rise, so the owner
+    /// tells a newer switch of this run from an older one that arrives late.
     switches: AtomicU64,
 }
 
@@ -54,16 +88,55 @@ impl ReplicaReadinessLedger {
             .checked_add(1)
             .assured("a run makes fewer than 2^64 readiness switches")
     }
+
+    /// Record that this replica declines `owner`'s offers of `scope`. Whether it had not told
+    /// `owner` so already.
+    fn decline(&self, scope: &ReadinessScope, owner: &ClusterNodeName) -> bool {
+        let previous = self.declined.insert(scope.clone(), owner.clone());
+        previous.as_ref() != Some(owner)
+    }
+
+    /// The owner this replica declined the offers of `scope` from, if any.
+    fn declined_owner(&self, scope: &ReadinessScope) -> Option<ClusterNodeName> {
+        self.declined.get(scope).map(|owner| owner.value().clone())
+    }
+
+    /// Forget a decline whose owner the schedule no longer names.
+    fn forget(&self, scope: &ReadinessScope) {
+        drop(self.declined.remove(scope));
+    }
+
+    /// Clear the decline of `owner`'s offers of `scope`. Whether this call cleared it, so exactly
+    /// one caller tells `owner` the replica is ready.
+    fn clear(&self, scope: &ReadinessScope, owner: &ClusterNodeName) -> bool {
+        self.declined
+            .remove_if(scope, |_, declined| declined == owner)
+            .is_some()
+    }
+
+    /// Every decline this replica holds.
+    fn declined(&self) -> Vec<DeclinedOffers> {
+        self.declined
+            .iter()
+            .map(|entry| DeclinedOffers {
+                scope: entry.key().clone(),
+                owner: entry.value().clone(),
+            })
+            .collect()
+    }
 }
 
 impl RuntimeStatePlacement {
     /// The placement a replica says it is ready or not for when it takes or declines an offer of
     /// this placement: the entity's branch lifecycle for the state of one of its branches, and
-    /// this placement otherwise.
+    /// the unit's placement, without a branch, otherwise.
     pub(in crate::runtime) fn readiness_placement(&self) -> RuntimeStatePlacement {
         match self.branch_lifecycle() {
             Some(lifecycle) => lifecycle,
-            None => self.clone(),
+            None => RuntimeStatePlacement {
+                branch_key: None,
+                ..self.clone()
+            },
         }
     }
 }
@@ -90,12 +163,11 @@ impl Runtime {
         owner: &ClusterNodeName,
         placement: &RuntimeStatePlacement,
     ) {
-        let placement = placement.readiness_placement();
-        let ledger = &self.inner.replica_readiness;
-        let previous = ledger.declined.insert(placement.clone(), owner.clone());
-        if previous.as_ref() == Some(owner) {
+        let scope = ReadinessScope::of(placement);
+        if !self.inner.replica_readiness.decline(&scope, owner) {
             return;
         }
+        let placement = scope.placement();
         self.send_readiness(
             owner,
             &placement,
@@ -126,25 +198,20 @@ impl Runtime {
         owner: &ClusterNodeName,
         placement: &RuntimeStatePlacement,
     ) {
-        let placement = placement.readiness_placement();
+        let scope = ReadinessScope::of(placement);
         let ledger = &self.inner.replica_readiness;
-        let Some(declined) = ledger.declined.get(&placement) else {
+        let Some(declined) = ledger.declined_owner(&scope) else {
             return;
         };
-        let same_owner = *declined == *owner;
-        drop(declined);
-        if !same_owner {
-            ledger.declined.remove(&placement);
+        if declined != *owner {
+            ledger.forget(&scope);
             return;
         }
+        let placement = scope.placement();
         if !self.takes_offers_of(&placement, owner) || !self.keeps_replica_copy(&placement) {
             return;
         }
-        if ledger
-            .declined
-            .remove_if(&placement, |_, declined| declined == owner)
-            .is_none()
-        {
+        if !ledger.clear(&scope, owner) {
             return;
         }
         self.send_readiness(
@@ -157,20 +224,21 @@ impl Runtime {
     /// Tell every owner this node declined that it is ready again, when it can take that owner's
     /// offers now: once the installed schedule changed, or a scenario stops having it decline.
     pub(in crate::runtime) fn say_ready_where_declined(&self) {
-        let declined: Vec<(RuntimeStatePlacement, ClusterNodeName)> = self
-            .inner
-            .replica_readiness
-            .declined
-            .iter()
-            .map(|entry| (entry.key().clone(), entry.value().clone()))
-            .collect();
-        for (placement, owner) in declined {
-            self.say_ready_if_declined(&owner, &placement);
+        for declined in self.inner.replica_readiness.declined() {
+            self.say_ready_if_declined(&declined.owner, &declined.scope.placement());
         }
     }
 
-    /// Whether this node keeps a copy of the state `placement` places to take offers into.
+    /// Whether this node keeps a copy of the state `placement` places to take offers into. A
+    /// materialized relay unit keeps one once a copy of any of its branches is installed.
     fn keeps_replica_copy(&self, placement: &RuntimeStatePlacement) -> bool {
+        if placement.state.kind() == RuntimeStateKind::MaterializedRelay {
+            return self
+                .inner
+                .state_replication_routing
+                .materialized_unit(&placement.unit_ref())
+                .is_some_and(|published| published.holds_current_state());
+        }
         match self.inner.state_replication_routing.resolve(placement) {
             Some(route) => route.state().is_some(),
             None => false,
@@ -211,5 +279,91 @@ impl Runtime {
                 );
             }
         }));
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(
+        harness,
+        reason = "tests what a replica answers for and its record of declines"
+    )
+)]
+mod tests {
+    use nervix_models::{ModelKind, SchemaFingerprint, UnitKind};
+
+    use super::*;
+    use crate::runtime::test_fixtures::{domain, named, string_branch_key};
+
+    fn placement(
+        kind: ModelKind,
+        state: RuntimeState,
+        branch_key: Option<BranchKey>,
+    ) -> RuntimeStatePlacement {
+        RuntimeStatePlacement {
+            domain: domain("shop"),
+            state,
+            kind,
+            identifier: named("entity"),
+            unit: Unit::try_from(UnitKind::Instance(1)).expect("instance 1 is representable"),
+            branch_key,
+        }
+    }
+
+    fn schema() -> SchemaFingerprint {
+        SchemaFingerprint::from_digest([1; 32])
+    }
+
+    /// A replica answers for a materialized relay unit as a whole, so two branches of one relay
+    /// share one scope, and the placement it names carries no branch.
+    #[test]
+    fn a_relay_replica_answers_for_the_unit_not_the_branch() {
+        let relay = RuntimeState::MaterializedRelay { schema: schema() };
+        let acme = placement(ModelKind::Relay, relay, string_branch_key("tenant", "acme"));
+        let beta = placement(ModelKind::Relay, relay, string_branch_key("tenant", "beta"));
+
+        let scope = ReadinessScope::of(&acme);
+        assert!(scope == ReadinessScope::of(&beta));
+        assert_eq!(scope.placement(), placement(ModelKind::Relay, relay, None),);
+    }
+
+    /// A branch-keyed processor's replica answers for the entity's branch lifecycle.
+    #[test]
+    fn a_processor_replica_answers_for_the_branch_lifecycle() {
+        let branch = placement(
+            ModelKind::Deduplicator,
+            RuntimeState::Deduplicator { schema: schema() },
+            string_branch_key("tenant", "acme"),
+        );
+        let lifecycle = branch
+            .branch_lifecycle()
+            .assured("a deduplicator's branch state belongs to a branch lifecycle");
+
+        assert_eq!(ReadinessScope::of(&branch).placement(), lifecycle);
+    }
+
+    /// The ledger tells an owner once that the replica declines, and exactly one clear of that
+    /// owner's decline succeeds; a decline of another owner replaces it.
+    #[test]
+    fn the_ledger_declines_each_owner_once_and_clears_once() {
+        let ledger = ReplicaReadinessLedger::default();
+        let scope = ReadinessScope::of(&placement(
+            ModelKind::Ingestor,
+            RuntimeState::KafkaOffset,
+            None,
+        ));
+        let owner = named("node-1");
+        let next_owner = named("node-2");
+
+        assert!(ledger.decline(&scope, &owner));
+        assert!(!ledger.decline(&scope, &owner));
+        assert_eq!(ledger.declined_owner(&scope), Some(owner.clone()));
+        assert!(ledger.decline(&scope, &next_owner));
+        assert!(!ledger.clear(&scope, &owner));
+        assert!(ledger.clear(&scope, &next_owner));
+        assert!(!ledger.clear(&scope, &next_owner));
+        assert!(ledger.declined().is_empty());
+        assert!(ledger.next_switch() < ledger.next_switch());
     }
 }
