@@ -173,6 +173,10 @@ pub(in crate::runtime) struct RuntimeInner {
     /// Volatile consumers and assignments for each client emitter executing on this node.
     pub(in crate::runtime) client_emitters:
         DashMap<DomainNodeRef, Arc<client_emitter::ClientEmitterEndpoint>, RandomState>,
+    /// Changes each time a client ingestor or a client emitter starts executing on this node, so
+    /// that an open refused because this node did not execute its endpoint learns when it might.
+    /// It carries no value: a waiter subscribes, then reads the registries above.
+    pub(in crate::runtime) client_endpoint_starts: watch::Sender<()>,
     /// Endpoint definitions and bound source lifetimes share one immutable publication.
     pub(in crate::runtime) endpoint_intake_routes: EndpointIntakeRoutes<EndpointIngestBinding>,
     pub(in crate::runtime) relay_boundary_fanouts: RelayBoundaryFanoutMap,
@@ -344,6 +348,10 @@ pub(in crate::runtime) struct RuntimeInner {
         DashMap<RuntimeStatePlacement, Arc<ReplicatedBranchAggregatedState>, RandomState>,
     pub(in crate::runtime) wasm_runtime: WasmRuntime,
     pub(in crate::runtime) connector_host: super::ConnectorHostSettings,
+    /// The pause a listener of this node takes after an accept failed for a reason of its own,
+    /// which a connector's listening socket takes too.
+    pub(in crate::runtime) listener_accept_retry_delay:
+        nervix_models::Setting<nervix_interconnect::AcceptRetryDelay>,
     pub(in crate::runtime) vm_settings: nervix_vm::VmSettings,
     /// The UDF settings every domain's compiled UDFs keep on this node.
     pub(in crate::runtime) udf_settings: nervix_roto::UdfSettings,

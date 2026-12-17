@@ -17,6 +17,7 @@ use std::mem::ManuallyDrop;
 
 use nervix_client_host::{
     ClockEndReason, ClockEvent, ClockEventKind, ClockState, Failure, RestorationCause,
+    RestorationWaitKind,
 };
 use nervix_primitives::sync::Arc;
 
@@ -64,6 +65,33 @@ pub unsafe extern "C" fn nx_clock_event_restoration_message(
         abi::write_bytes(message, message_len, value.as_bytes());
         Ok(())
     })())
+}
+
+/// # Safety
+///
+/// `event` is a live event; a non-null `wait` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nx_clock_event_restoration_wait(
+    event: *const ClockEvent,
+    wait: *mut RestorationWaitKind,
+) -> *mut Failure {
+    // SAFETY: the header's contract is this function's.
+    abi::outcome(unsafe { write_restoration_wait(event, wait) })
+}
+
+/// # Safety
+///
+/// As [`nx_clock_event_restoration_wait`].
+unsafe fn write_restoration_wait(
+    event: *const ClockEvent,
+    wait: *mut RestorationWaitKind,
+) -> Result<(), Failure> {
+    abi::require_out(wait, "wait")?;
+    // SAFETY: the caller guarantees a live event.
+    let value = unsafe { abi::handle(event, "event") }?.restoration_wait()?;
+    // SAFETY: `wait` is non-null, and the caller guarantees it is writable.
+    unsafe { abi::write(wait, value) };
+    Ok(())
 }
 
 /// # Safety

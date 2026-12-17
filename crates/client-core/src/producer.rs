@@ -1065,7 +1065,7 @@ impl ProducerAttachment {
         };
         let opened = match outcome.disposition {
             OpenIngestorDisposition::Opened(opened) => opened,
-            OpenIngestorDisposition::Refused(refusal) => {
+            OpenIngestorDisposition::Refused { refusal, .. } => {
                 return Err(Report::new(ClientError::ProducerRefused {
                     refusal,
                     message: outcome.message,

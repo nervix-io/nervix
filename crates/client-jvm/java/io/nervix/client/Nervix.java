@@ -180,6 +180,14 @@ public final class Nervix {
         public int code() { return code; }
         static RestorationCause of(int code) { return decode(values(), code); }
     }
+    /** What a restoration the session refused for now waits for before the session sends it again. Only RETRY has a length; a clock's restoration never waits for ANNOUNCEMENT. */
+    public enum RestorationWait implements Coded {
+        ANNOUNCEMENT(1), TRANSACTION_END(2), REQUEST_ANSWERED(3), RETRY(4);
+        private final int code;
+        RestorationWait(int code) { this.code = code; }
+        public int code() { return code; }
+        static RestorationWait of(int code) { return decode(values(), code); }
+    }
     public enum ClockEndReason implements Coded {
         DOMAIN_REMOVED(1);
         private final int code;
@@ -496,8 +504,9 @@ public final class Nervix {
 
     public record Varlen(long[] offsets, byte[] data) {}
     public record Subscription(String name, long generation) {}
-    public record RestorationFailure(RestorationCause cause, String message, long waitNanos) {
-        RestorationFailure(int cause, String message, long waitNanos) { this(RestorationCause.of(cause), message, waitNanos); }
+    /** A restoration the session refused for now: why, and what the session waits for before its next attempt. {@code retryAfterNanos} is the declared retry's length when {@code restorationWait} is RETRY, and null for a wait that ends at its event. */
+    public record RestorationFailure(RestorationCause cause, String message, RestorationWait restorationWait, Long retryAfterNanos) {
+        RestorationFailure(int cause, String message, int restorationWait, Long retryAfterNanos) { this(RestorationCause.of(cause), message, RestorationWait.of(restorationWait), retryAfterNanos); }
     }
     public record Diagnostic(String message, long[] span) {}
     public record Backup(long bytes, byte[] digest) {}

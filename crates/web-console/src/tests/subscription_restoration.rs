@@ -1,6 +1,6 @@
 //! Relay-tab restoration through the production tab and reply owners.
 
-use nervix_client_wire::RowParametrization;
+use nervix_client_wire::{RefusalRecovery, RowParametrization};
 use nervix_models::{FieldName, ParametrizerName, ParseAsType, SchemaField};
 
 use super::*;
@@ -77,7 +77,10 @@ fn a_terminal_restoration_refusal_keeps_the_tabs_rows_and_ends_its_attempts() {
                     origin: SubscriptionOrigin::Restoration,
                 },
                 SubscribeOutcome {
-                    disposition: SubscribeDisposition::Refused(refusal),
+                    disposition: SubscribeDisposition::Refused {
+                        refusal,
+                        recovery: RefusalRecovery::Retry,
+                    },
                     message: "the relay contract cannot be restored".to_string(),
                     diagnostics: Vec::new(),
                 },
@@ -116,7 +119,10 @@ fn a_restoration_refusal_preserves_the_operators_repl_history() {
                 origin: SubscriptionOrigin::Restoration,
             },
             SubscribeOutcome {
-                disposition: SubscribeDisposition::Refused(SubscriptionRefusal::Unavailable),
+                disposition: SubscribeDisposition::Refused {
+                    refusal: SubscriptionRefusal::Unavailable,
+                    recovery: RefusalRecovery::Retry,
+                },
                 message: "the serving node could not open the subscription now".to_string(),
                 diagnostics: Vec::new(),
             },
@@ -143,7 +149,10 @@ fn a_refused_restoration_waits_before_another_attempt_can_be_issued() {
                 origin: SubscriptionOrigin::Restoration,
             },
             SubscribeOutcome {
-                disposition: SubscribeDisposition::Refused(SubscriptionRefusal::Unavailable),
+                disposition: SubscribeDisposition::Refused {
+                    refusal: SubscriptionRefusal::Unavailable,
+                    recovery: RefusalRecovery::Retry,
+                },
                 message: "the serving node could not open the subscription now".to_string(),
                 diagnostics: Vec::new(),
             },
@@ -178,7 +187,10 @@ fn transient_refusals_back_off_to_the_ceiling_without_issuing_early_or_in_flight
                         origin: SubscriptionOrigin::Restoration,
                     },
                     SubscribeOutcome {
-                        disposition: SubscribeDisposition::Refused(refusal),
+                        disposition: SubscribeDisposition::Refused {
+                            refusal,
+                            recovery: RefusalRecovery::Retry,
+                        },
                         message: "not available on this attempt".to_string(),
                         diagnostics: Vec::new(),
                     },

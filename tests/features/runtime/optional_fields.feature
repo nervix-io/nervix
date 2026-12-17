@@ -224,6 +224,7 @@ Feature: Optional fields
         CONFIG {
           'addr' = '{{zeromq_ingest_addr}}',
           'bind' = 'true',
+          'handshake_timeout_ms' = '30000',
           'max_connections' = '16',
           'max_message_size' = '16777216'
         };

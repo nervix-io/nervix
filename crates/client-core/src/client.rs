@@ -383,7 +383,6 @@ pub(crate) struct ClientInner {
     pub(crate) exchange: Mutex<Exchange>,
     pub(crate) reconnect_lock: Mutex<()>,
     pub(crate) command_lock: Mutex<()>,
-    pub(crate) transaction: Mutex<Option<TransactionStatus>>,
     /// Identified previews keyed by target transaction and accepted-operation position. A newer
     /// position replaces an older one; a stale refusal never updates this cache.
     pub(crate) previews: Mutex<BTreeMap<(String, TransactionPosition), TransactionPreviewIdentity>>,
@@ -496,7 +495,6 @@ impl Client {
                 exchange: Mutex::new(exchange),
                 reconnect_lock: Mutex::new(()),
                 command_lock: Mutex::new(()),
-                transaction: Mutex::new(None),
                 previews: Mutex::new(BTreeMap::new()),
                 events,
             }),
@@ -512,7 +510,7 @@ impl Client {
     }
 
     pub async fn transaction_status(&self) -> Option<TransactionStatus> {
-        self.inner.transaction.lock().await.clone()
+        self.inner.events.emitters.transaction.borrow().clone()
     }
 
     /// The leadership the serving node last observed, when it has reported any.
@@ -526,14 +524,15 @@ impl Client {
     /// while a transaction is active and every queued statement must select that domain.
     pub(crate) async fn adopt_transaction_status(&self, status: TransactionStatus) {
         self.set_domain(Some(status.domain().clone())).await;
-        *self.inner.transaction.lock().await = Some(status);
+        self.inner.events.emitters.publish_transaction(Some(status));
     }
 
     pub(crate) async fn active_transaction_status(&self) -> Option<TransactionStatus> {
         self.inner
+            .events
+            .emitters
             .transaction
-            .lock()
-            .await
+            .borrow()
             .clone()
             .filter(|status| status.lifecycle().is_active())
     }
@@ -1311,7 +1310,7 @@ impl Client {
         };
         let opened = match &outcome.disposition {
             nervix_client_wire::SubscribeDisposition::Opened(opened) => Some(&**opened),
-            nervix_client_wire::SubscribeDisposition::Refused(_) => None,
+            nervix_client_wire::SubscribeDisposition::Refused { .. } => None,
         };
         self.inner.events.emitters.desired.created(&attempt, opened);
         let mut outcome = CommandOutcome::from(outcome);
@@ -1444,7 +1443,7 @@ impl Client {
                 Ok(())
             }
             AttachDisposition::Failed | AttachDisposition::NotLeader(_) => {
-                *self.inner.transaction.lock().await = None;
+                self.inner.events.emitters.publish_transaction(None);
                 Err(Report::new(ClientError::AttachTransaction(outcome.message)))
             }
         }

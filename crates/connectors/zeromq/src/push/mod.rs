@@ -3,9 +3,11 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** Binding the PUSH socket on resume for at most the client's `max_connections` peers,
-//!   or connecting it, with the client's `max_message_size` on every handshake frame its peers
-//!   send, the client's `connect_timeout_ms` and `timeout_ms` deadlines, per-record publication of
-//!   one message at a time, and dropping the socket after a failed send.
+//!   each with the client's `handshake_timeout_ms` to complete its handshake and the node's accept
+//!   retry delay after a failed accept, or connecting it, with the client's `max_message_size` on
+//!   every handshake frame its peers send, the client's `connect_timeout_ms` and `timeout_ms`
+//!   deadlines, per-record publication of one message at a time, and dropping the socket after a
+//!   failed send.
 //! - **Depends on.** The connector contract, typed client configuration, `error-stack`,
 //!   `nervix-primitives` for deadlines and cooperative scheduling, and the ZeroMQ driver.
 //! - **Must not know.** Host retry cadence, runtime batches, relays, branches, schedules, registry
@@ -38,6 +40,8 @@ impl nervix_connector::EmitterConnector for ZeroMqPushEmitter {
 )]
 mod emitter_tests;
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use nervix_connector::{
@@ -54,9 +58,13 @@ use crate::{attachment::ZeroMqAttachment, message_size::ZeroMqMessageSize};
 
 const ZEROMQ: ConnectorKind = ConnectorKind::ZeroMq;
 
-/// What one ZeroMQ emitter publishes through: the entries its client configures its socket with.
+/// What one ZeroMQ emitter publishes through: the entries its client configures its socket with,
+/// and the node's accept retry delay.
 pub struct ZeroMqPushEmitterConfig {
     pub config: Vec<ClientConfigEntry>,
+    /// How long a listening socket waits after an accept failed for a reason of its own, the
+    /// node's `listener-accept-retry-delay`.
+    pub accept_retry_delay: Duration,
 }
 
 /// Why a ZeroMQ emitter could not take up its PUSH socket or send a message on it.
@@ -88,6 +96,8 @@ pub struct ZeroMqPushEmitter {
     send_timeout: Option<ConfiguredDeadline>,
     /// The client's `max_message_size`, which holds every frame a peer sends in the handshake.
     message_size: ZeroMqMessageSize,
+    /// How long a listening socket waits after an accept failed for a reason of its own.
+    accept_retry_delay: Duration,
 }
 
 impl ZeroMqPushEmitter {
@@ -107,6 +117,7 @@ impl ZeroMqPushEmitter {
             connect_timeout,
             send_timeout,
             message_size,
+            accept_retry_delay: config.accept_retry_delay,
         })
     }
 
@@ -322,8 +333,10 @@ impl EmitterLifecycle for ZeroMqPushEmitter {
         }
         nervix_connector::EmitterLifecycleStep::run(async move {
             if self.socket.is_none() {
-                let mut socket =
-                    PushSocket::with_options(self.attachment.socket_options(self.message_size));
+                let mut socket = PushSocket::with_options(
+                    self.attachment
+                        .socket_options(self.message_size, self.accept_retry_delay),
+                );
                 let opened = match self.attachment {
                     ZeroMqAttachment::Listen { .. } => Self::bind(&mut socket, &self.addr).await,
                     ZeroMqAttachment::Connect => {

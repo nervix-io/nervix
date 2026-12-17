@@ -8,15 +8,16 @@ use std::time::Duration;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
-    ClientRequest, ReplyBody, SubscribeDisposition, SubscribeOutcome, SubscriptionEndReason,
-    SubscriptionRefusal, UnsubscribeDisposition, UnsubscribeOutcome,
+    ClientRequest, RefusalRecovery, RefusedOpenKind, ReplyBody, SubscribeDisposition,
+    SubscribeOutcome, SubscriptionEndReason, SubscriptionRefusal, UnsubscribeDisposition,
+    UnsubscribeOutcome,
 };
 use nervix_models::SubscriptionName;
 use nervix_primitives::time::Instant;
 
 use super::{DEADLINE, Loopback, domain, opened_reply, orders_schema, subscription};
 use crate::{
-    ConnectOptions, SubscriptionEvent, SubscriptionLifecycle, SubscriptionRequest,
+    ConnectOptions, RestorationWait, SubscriptionEvent, SubscriptionLifecycle, SubscriptionRequest,
     SubscriptionRestorationCause, connection::ServerDirectory,
 };
 
@@ -24,10 +25,21 @@ fn name(value: &str) -> SubscriptionName {
     SubscriptionName::parse(value).assured("the test subscription name is valid")
 }
 
-/// The reply of a session that refuses to open a subscription.
+/// The reply of a session that refuses to open a subscription, with nothing to announce when it
+/// can be opened again.
 fn refused(refusal: SubscriptionRefusal, message: &str) -> ReplyBody {
+    refused_until(refusal, RefusalRecovery::Retry, message)
+}
+
+/// The reply of a session that refuses to open a subscription, whose `recovery` says what the
+/// client waits for.
+fn refused_until(
+    refusal: SubscriptionRefusal,
+    recovery: RefusalRecovery,
+    message: &str,
+) -> ReplyBody {
     ReplyBody::Subscribe(SubscribeOutcome {
-        disposition: SubscribeDisposition::Refused(refusal),
+        disposition: SubscribeDisposition::Refused { refusal, recovery },
         message: message.to_string(),
         diagnostics: Vec::new(),
     })
@@ -283,7 +295,7 @@ async fn a_refused_restoration_is_repeated_after_a_growing_delay() {
         assert_eq!(failure.subscription, subscription("live", 1));
         assert_eq!(failure.cause, SubscriptionRestorationCause::Unavailable);
         assert_eq!(failure.message, "relay 'orders' is starting");
-        reported_waits.push(failure.retry_after);
+        reported_waits.push(failure.wait);
         assert_eq!(
             loopback.client.subscription_lifecycle(&name("live")),
             Some(SubscriptionLifecycle::Interrupted(subscription("live", 1)))
@@ -301,11 +313,17 @@ async fn a_refused_restoration_is_repeated_after_a_growing_delay() {
     assert_eq!(
         reported_waits,
         [
-            Duration::from_secs(1),
-            Duration::from_secs(2),
-            Duration::from_secs(4)
+            RestorationWait::Retry {
+                after: Duration::from_secs(1)
+            },
+            RestorationWait::Retry {
+                after: Duration::from_secs(2)
+            },
+            RestorationWait::Retry {
+                after: Duration::from_secs(4)
+            },
         ],
-        "each report names the wait before the next attempt"
+        "each report names the declared retry before the next attempt"
     );
 
     let restore = loopback.next_request().await;
@@ -361,7 +379,7 @@ async fn a_refused_restoration_waits_from_the_configured_backoff_up_to_its_ceili
         let SubscriptionEvent::RestorationFailed(failure) = reported else {
             panic!("a refused restoration is reported as such: {reported:?}");
         };
-        reported_waits.push(failure.retry_after);
+        reported_waits.push(failure.wait);
     }
     let mut intervals = Vec::new();
     for pair in sent_at.windows(2) {
@@ -375,9 +393,15 @@ async fn a_refused_restoration_waits_from_the_configured_backoff_up_to_its_ceili
     assert_eq!(
         reported_waits,
         [
-            Duration::from_millis(250),
-            Duration::from_millis(400),
-            Duration::from_millis(400)
+            RestorationWait::Retry {
+                after: Duration::from_millis(250)
+            },
+            RestorationWait::Retry {
+                after: Duration::from_millis(400)
+            },
+            RestorationWait::Retry {
+                after: Duration::from_millis(400)
+            },
         ],
         "each report names the configured wait before the next attempt"
     );
@@ -576,7 +600,7 @@ async fn an_unanswered_subscription_restoration_wakes_the_waiting_reader() {
 }
 
 #[nervix_primitives::test(start_paused = true)]
-async fn a_rejected_restoration_is_reported_and_sent_again() {
+async fn a_restoration_rejected_for_too_many_requests_is_sent_again_once_one_is_answered() {
     let mut loopback = Loopback::new(Some(domain("tenant")));
     loopback.open("live", 1).await;
     loopback.replace_exchange().await;
@@ -615,8 +639,14 @@ async fn a_rejected_restoration_is_reported_and_sent_again() {
         failure.message,
         "the session already has 64 requests in flight"
     );
-    assert_eq!(failure.retry_after, Duration::from_secs(1));
+    assert_eq!(failure.wait, RestorationWait::RequestAnswered);
+    nervix_primitives::time::sleep(Duration::from_secs(3600)).await;
+    assert!(
+        loopback.requests.try_recv().is_err(),
+        "a full set of requests in flight is not retried on a timer"
+    );
 
+    loopback.answer_another_request();
     let restore = loopback.next_request().await;
     assert!(matches!(restore.request, ClientRequest::Subscribe(_)));
     loopback
@@ -671,5 +701,292 @@ async fn a_deletion_waiting_on_a_creation_completes_when_its_session_ends() {
     assert!(
         creating.await.assured("the create task completes").is_err(),
         "a client with no server to reconnect to reports the lost session"
+    );
+}
+
+/// Reads the failed restoration the client reports next.
+async fn reported_failure(loopback: &Loopback) -> crate::SubscriptionRestorationFailure {
+    let reported = loopback
+        .client
+        .next_subscription()
+        .await
+        .assured("the refused restoration is reported");
+    let SubscriptionEvent::RestorationFailed(failure) = reported else {
+        panic!("a refused restoration is reported as such: {reported:?}");
+    };
+    failure
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn an_announced_refusal_is_sent_again_only_when_the_server_announces_it() {
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let restore = interrupted_restoration(&mut loopback).await;
+    loopback
+        .answer(
+            restore.request_id,
+            refused_until(
+                SubscriptionRefusal::Unavailable,
+                RefusalRecovery::Announced,
+                "relay 'orders' is not running",
+            ),
+        )
+        .await;
+    let failure = reported_failure(&loopback).await;
+    assert_eq!(failure.cause, SubscriptionRestorationCause::Unavailable);
+    assert_eq!(failure.wait, RestorationWait::Announcement);
+    nervix_primitives::time::sleep(Duration::from_secs(3600)).await;
+    assert!(
+        loopback.requests.try_recv().is_err(),
+        "an announced refusal is not sent again on a timer"
+    );
+
+    loopback.announce(RefusedOpenKind::Subscription, restore.request_id);
+    let again = loopback.next_request().await;
+    assert!(matches!(again.request, ClientRequest::Subscribe(_)));
+    loopback
+        .answer(again.request_id, opened_reply(subscription("live", 2)))
+        .await;
+    loopback
+        .wait_for_lifecycle(
+            "live",
+            Some(SubscriptionLifecycle::Active(subscription("live", 2))),
+        )
+        .await;
+    assert_eq!(loopback.refused_opens_waiting(), 0);
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn announcements_between_the_refusal_and_the_wait_cost_one_more_attempt() {
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let restore = interrupted_restoration(&mut loopback).await;
+    let waiter = loopback
+        .pending
+        .lock()
+        .answer(restore.request_id)
+        .assured("the restoration waits for its reply");
+    // A burst of announcements of the refused open, all before the restoration reads its refusal.
+    for _ in 0..3 {
+        loopback.announce(RefusedOpenKind::Subscription, restore.request_id);
+    }
+    waiter
+        .send(refused_until(
+            SubscriptionRefusal::Unavailable,
+            RefusalRecovery::Announced,
+            "relay 'orders' is not running",
+        ))
+        .assured("the restoration waits for its reply");
+    let again = loopback.next_request().await;
+    assert!(matches!(again.request, ClientRequest::Subscribe(_)));
+    nervix_primitives::time::sleep(Duration::from_secs(3600)).await;
+    assert!(
+        loopback.requests.try_recv().is_err(),
+        "the burst sent the restoration again exactly once"
+    );
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_restoration_refused_in_a_transaction_is_sent_again_when_the_transaction_ends() {
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let restore = interrupted_restoration(&mut loopback).await;
+    // The client learned of its session's transaction before the refusal arrived.
+    let emitters = loopback.client.inner.events.emitters.clone();
+    emitters.publish_transaction(Some(super::open_transaction("tx-1", 0)));
+    loopback
+        .answer(
+            restore.request_id,
+            refused(
+                SubscriptionRefusal::InTransaction,
+                "the session holds a transaction",
+            ),
+        )
+        .await;
+    let failure = reported_failure(&loopback).await;
+    assert_eq!(failure.cause, SubscriptionRestorationCause::InTransaction);
+    assert_eq!(failure.wait, RestorationWait::TransactionEnd);
+
+    emitters.publish_transaction(Some(super::open_transaction("tx-1", 1)));
+    nervix_primitives::time::sleep(Duration::from_secs(3600)).await;
+    assert!(
+        loopback.requests.try_recv().is_err(),
+        "nothing is sent while the transaction stays active"
+    );
+    emitters.publish_transaction(None);
+    let again = loopback.next_request().await;
+    assert!(
+        matches!(again.request, ClientRequest::Subscribe(_)),
+        "the end of the transaction sends the restoration again"
+    );
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_restoration_refused_in_a_transaction_the_session_no_longer_holds_is_sent_again_at_once()
+{
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let restore = interrupted_restoration(&mut loopback).await;
+    loopback
+        .answer(
+            restore.request_id,
+            refused(
+                SubscriptionRefusal::InTransaction,
+                "the session holds a transaction",
+            ),
+        )
+        .await;
+    assert_eq!(
+        reported_failure(&loopback).await.wait,
+        RestorationWait::TransactionEnd
+    );
+    let again = loopback.next_request().await;
+    assert!(
+        matches!(again.request, ClientRequest::Subscribe(_)),
+        "no transaction is open, so the wait is already over"
+    );
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_restoration_waiting_for_its_transaction_stops_when_its_exchange_ends() {
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let restore = interrupted_restoration(&mut loopback).await;
+    let emitters = loopback.client.inner.events.emitters.clone();
+    emitters.publish_transaction(Some(super::open_transaction("tx-1", 0)));
+    loopback
+        .answer(
+            restore.request_id,
+            refused(
+                SubscriptionRefusal::InTransaction,
+                "the session holds a transaction",
+            ),
+        )
+        .await;
+    assert_eq!(
+        reported_failure(&loopback).await.wait,
+        RestorationWait::TransactionEnd
+    );
+    assert!(!loopback.restorations_stopped());
+    loopback.end_exchange().await;
+    loopback
+        .eventually(
+            "the restoration stops with its exchange while the transaction stays open",
+            Loopback::restorations_stopped,
+        )
+        .await;
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn deleting_a_subscription_whose_restoration_waits_for_an_announcement_leaves_no_waiter() {
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let restore = interrupted_restoration(&mut loopback).await;
+    loopback
+        .answer(
+            restore.request_id,
+            refused_until(
+                SubscriptionRefusal::Unavailable,
+                RefusalRecovery::Announced,
+                "relay 'orders' is not running",
+            ),
+        )
+        .await;
+    assert_eq!(
+        reported_failure(&loopback).await.wait,
+        RestorationWait::Announcement
+    );
+    assert_eq!(loopback.refused_opens_waiting(), 1);
+
+    let client = loopback.client.clone();
+    let deleting = nervix_primitives::task::spawn(async move { client.unsubscribe("live").await });
+    let deleted = loopback
+        .serve_until(deleting)
+        .await
+        .assured("a subscription no session holds is deleted without the server");
+    assert!(deleted.succeeded(), "{}", deleted.message);
+    loopback
+        .eventually(
+            "the deleted subscription's restoration withdraws its waiter",
+            |loopback| loopback.refused_opens_waiting() == 0,
+        )
+        .await;
+    loopback.announce(RefusedOpenKind::Subscription, restore.request_id);
+    nervix_primitives::time::sleep(Duration::from_secs(3600)).await;
+    assert!(
+        loopback.requests.try_recv().is_err(),
+        "a deleted subscription is not opened again"
+    );
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_declared_retry_ends_at_once_when_the_subscription_is_deleted() {
+    let options = ConnectOptions {
+        restoration_backoff: Duration::from_secs(3600),
+        restoration_max_backoff: Duration::from_secs(3600),
+        ..ConnectOptions::default()
+    };
+    let mut loopback =
+        Loopback::configured(Some(domain("tenant")), ServerDirectory::default(), options);
+    let restore = interrupted_restoration(&mut loopback).await;
+    loopback
+        .answer(
+            restore.request_id,
+            refused(
+                SubscriptionRefusal::InvalidFilter,
+                "the filter does not compile",
+            ),
+        )
+        .await;
+    assert_eq!(
+        reported_failure(&loopback).await.wait,
+        RestorationWait::Retry {
+            after: Duration::from_secs(3600)
+        }
+    );
+    assert!(!loopback.restorations_stopped());
+    let client = loopback.client.clone();
+    let deleting = nervix_primitives::task::spawn(async move { client.unsubscribe("live").await });
+    let deleted = loopback
+        .serve_until(deleting)
+        .await
+        .assured("a subscription no session holds is deleted without the server");
+    assert!(deleted.succeeded(), "{}", deleted.message);
+    loopback
+        .eventually(
+            "the deleted subscription's restoration stops long before its declared retry",
+            Loopback::restorations_stopped,
+        )
+        .await;
+    assert!(
+        loopback.requests.try_recv().is_err(),
+        "a deleted subscription's declared retry sends nothing"
+    );
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_restoration_waiting_for_an_announcement_stops_when_its_exchange_ends() {
+    let mut loopback = Loopback::new(Some(domain("tenant")));
+    let restore = interrupted_restoration(&mut loopback).await;
+    loopback
+        .answer(
+            restore.request_id,
+            refused_until(
+                SubscriptionRefusal::Unavailable,
+                RefusalRecovery::Announced,
+                "relay 'orders' is not running",
+            ),
+        )
+        .await;
+    assert_eq!(
+        reported_failure(&loopback).await.wait,
+        RestorationWait::Announcement
+    );
+    loopback.end_exchange().await;
+    loopback
+        .eventually(
+            "the restoration stops with its exchange",
+            Loopback::restorations_stopped,
+        )
+        .await;
+    loopback.replace_exchange().await;
+    let reopened = loopback.next_request().await;
+    assert!(
+        matches!(reopened.request, ClientRequest::Subscribe(_)),
+        "the next exchange opens the subscription again"
     );
 }
