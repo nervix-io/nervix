@@ -267,7 +267,6 @@ impl Runtime {
                 rejected_forced_recovery_round: watch::channel((0, 0)).0,
                 prepared_runtime_state_snapshots: DashMap::default(),
                 projected_ingestor_unit_copies: DashMap::default(),
-                relay_branch_presences: DashMap::default(),
                 partition_holdings: Default::default(),
                 replicated_deduplicator_states: DashMap::default(),
                 replicated_kafka_offset_states: DashMap::default(),
@@ -1315,7 +1314,6 @@ impl Runtime {
         self.publish_stop_step(RuntimeStopStep::CheckpointAnnouncements);
         self.inner.state_replication_tasks.close();
         self.inner.state_replication_tasks.wait().await;
-        self.inner.relay_branch_presences.clear();
         self.inner.state_replication_routing.clear();
         self.inner.replicated_deduplicator_states.clear();
         self.inner.replicated_kafka_offset_states.clear();
