@@ -556,6 +556,14 @@ control revision, schema, all captured source lifetimes/origins and the last bra
 cut is refused as `stale_continuation`; obtain a fresh first page. Inspection retains no historical
 cursor cache and does not provide a snapshot spanning independent requests.
 
+A token is sealed with a secret only the cluster keeps: a client passes it back verbatim and can
+neither read the position inside it nor change it. It continues the read through any node and after
+restarts, and only the read it was issued for, with the same statement, relay and selector. A token
+changed in any character, shortened or used with another read is refused as `stale_continuation`.
+`ROTATE CONTINUATION SECRET;` replaces the secret, so every token issued before it is refused as
+`stale_continuation` and a new read starts from its first page; see
+[Continuations](state-inspection.md#continuations).
+
 A non-owner requests a bounded native Arrow page from each unit owner through the interconnect's
 snapshot subquota. Selection and row/byte bounds apply before transport. Session reply encoding
 checks the complete envelope and rendering against the actual reply bound; a page that cannot fit

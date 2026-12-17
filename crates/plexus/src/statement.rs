@@ -122,6 +122,8 @@ pub fn statement_parser<'src>()
         crate::licensing::release_license_parser().map(Statement::ReleaseLicense),
         crate::licensing::rotate_license_cluster_key_parser()
             .map(Statement::RotateLicenseClusterKey),
+        crate::continuation_secret::rotate_continuation_secret_parser()
+            .map(Statement::RotateContinuationSecret),
         crate::cluster_parameters::alter_cluster_parser().map(Statement::AlterCluster),
         crate::placement::alter_placement_parser().map(Statement::AlterPlacement),
         crate::schema::alter_schema_parser().map(Statement::AlterSchema),
