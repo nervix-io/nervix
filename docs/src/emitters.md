@@ -1774,10 +1774,12 @@ CREATE IF NOT EXISTS KAFKA CLIENT kafka_tls
 
 ## Client Deadlines
 
-A client's `timeout_ms` and `connect_timeout_ms` mean the same thing for every connector that reads
-them. `timeout_ms` bounds the whole of one request or operation: name resolution, connection setup,
-TLS and the answer. `connect_timeout_ms` bounds establishing a connection: name resolution, the
-address attempts, TLS and the protocol's own handshake. Each value is a positive whole number of
+A client's `timeout_ms`, `connect_timeout_ms` and `handshake_timeout_ms` mean the same thing for
+every connector that reads them. `timeout_ms` bounds the whole of one request or operation: name
+resolution, connection setup, TLS and the answer. `connect_timeout_ms` bounds establishing a
+connection the emitter opens itself: name resolution, the address attempts, TLS and the protocol's
+own handshake. `handshake_timeout_ms` bounds the handshake of a connection a listening emitter
+accepted, after which that connection is closed. Each value is a positive whole number of
 milliseconds.
 
 `HTTP`, `SENTRY`, `OTEL`, `SQS`, `CLICKHOUSE`, `NATS`, `ZEROMQ`, `SYSLOG` and the Iceberg
@@ -1790,7 +1792,9 @@ when it is left out; a `REDIS` command pool also waits no longer than that to ch
 connection. A `RABBITMQ` client's `connect_timeout_ms` covers resolving the broker, the address
 attempts, TLS, the AMQP handshake, opening the emitter's channel, selecting publisher confirms under
 `ACK` and checking its queue. A `ZEROMQ` client's `connect_timeout_ms` covers a connect-mode
-socket's connection and its ZMTP handshake, and its `timeout_ms` bounds each send. A request, send,
+socket's connection and its ZMTP handshake, a listening `ZEROMQ` client requires
+`handshake_timeout_ms` for the ZMTP handshake of each peer that connects to it, and its
+`timeout_ms` bounds each send. A request, send,
 write, connection or round trip that runs out of its deadline becomes the emitter's transient
 status, and the emitter retries on its policy; a deadline that runs out is reported naming the key
 and its bound. [Connector Capabilities](connector-capabilities.md) lists each entity's network waits
@@ -3043,10 +3047,10 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | Not offered: A PUSH socket hands frames to its peer without any answer, so nothing refuses a record with a code. |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
-| Buffers | the message being sent to a peer: the record's own payload, which the driver writes without copying, and its frame headers; each send waits until the driver has written it: at most 1 message; when full, holds back what fills it<br>connections a listening socket holds from the peers that connect to it, each counted from its accept, handshake included, until it closes; one beyond the ceiling is accepted and closed at once: set by max_connections; when full, immediately refuses the request for its sender to retry<br>the READY command a peer sends in its handshake, per connection, across at most max_connections connections of a listening socket or the one connection of a connecting socket: set by max_message_size; when exceeded, closes only that peer's session<br>a PING command a peer sends for its heartbeats once its handshake is done, per connection, which the driver skips without answering; a frame that cannot be a PING closes that peer's connection from its first bytes: at most 32 bytes; when exceeded, closes only that peer's session |
-| Network waits | connecting and the ZMTP handshake: `connect_timeout_ms`; 30s when omitted<br>a send: `timeout_ms`; unbounded when omitted |
+| Buffers | the message being sent to a peer: the record's own payload, which the driver writes without copying, and its frame headers; each send waits until the driver has written it: at most 1 message; when full, holds back what fills it<br>connections a listening socket holds from the peers that connect to it, each counted from its accept, handshake included, until it closes; one beyond the ceiling is accepted and closed at once, and one that has not completed its handshake within handshake_timeout_ms is closed then: set by max_connections; when full, immediately refuses the request for its sender to retry<br>the READY command a peer sends in its handshake, per connection, across at most max_connections connections of a listening socket or the one connection of a connecting socket: set by max_message_size; when exceeded, closes only that peer's session<br>a PING command a peer sends for its heartbeats once its handshake is done, per connection, which the driver skips without answering; a frame that cannot be a PING closes that peer's connection from its first bytes: at most 32 bytes; when exceeded, closes only that peer's session |
+| Network waits | connecting and the ZMTP handshake of a connecting socket: `connect_timeout_ms`; 30s when omitted<br>the ZMTP handshake of a peer a listening socket accepted: `handshake_timeout_ms`; required<br>accepting again after an accept failed for a reason of the listening socket's own, such as running out of file descriptors: node setting `--listener-accept-retry-delay`; at the bound, accepts again<br>a send: `timeout_ms`; unbounded when omitted |
 | Driver limits | The driver sends no heartbeat and answers none: it skips the PING commands a peer sends, so a peer with heartbeats on closes its connection when no record reaches it within its heartbeat timeout after a PING.<br>Within `connect_timeout_ms` the driver retries a refused connection by itself, with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
-| Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |
+| Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms`<br>`STALLED PEER handshake_timeout_ms` |
 
 See the [ZEROMQ PUSH capability and mirror reference](connector-capabilities.md#zeromq-push-emit).
 <!-- connector-matrix:emit-zeromq-push:end -->
@@ -3088,6 +3092,19 @@ limit at debug level; the peers already connected keep receiving. A ZeroMQ peer 
 itself, libzmq every 100 ms by default, so a refused peer gets in once a place frees. The socket
 watches each connection for its end, so a peer that closes its connection gives its place back at
 once and is no longer sent to.
+
+A listening client also sets `handshake_timeout_ms`, the time each peer has, from the moment the
+socket accepts its connection, to complete its ZMTP handshake: its greeting and its `READY`
+command. The key has no default: `CREATE CLIENT` refuses a listening client without it or with a
+value that is not a positive whole number of milliseconds, and refuses the key on a connecting
+client, which accepts no peer. A peer that has not completed its handshake by then, such as a port
+scanner, a health check that only opens the port or a hung process, has its connection closed,
+which gives its place back, and the driver logs the peer's address and the timeout at debug level.
+The emitter keeps sending to its other peers meanwhile; a peer is sent to only once its handshake
+is done. When an accept fails for a reason of the listening socket's own, such as the process
+running out of file descriptors, the socket waits the node's `--listener-accept-retry-delay` before
+it accepts again, and it retries at once an accept that failed because of the arriving connection
+alone.
 
 After a peer's ZMTP handshake, a PUSH socket reads from it only the PING commands of ZMTP 3.1
 heartbeats, which a libzmq peer sends at every `ZMQ_HEARTBEAT_IVL` once that option is set. The

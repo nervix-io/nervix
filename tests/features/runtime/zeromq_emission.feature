@@ -236,6 +236,7 @@ Feature: ZeroMQ emission
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'true',
+        'handshake_timeout_ms' = '30000',
         'max_connections' = '16',
         'max_message_size' = '16777216'
       };
@@ -279,6 +280,7 @@ Feature: ZeroMQ emission
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
         'addr' = 'ipc:///nonexistent-{{test_id}}/push.sock',
         'bind' = 'true',
+        'handshake_timeout_ms' = '30000',
         'max_connections' = '16',
         'max_message_size' = '16777216'
       };
@@ -434,6 +436,7 @@ Feature: ZeroMQ emission
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'true',
+        'handshake_timeout_ms' = '30000',
         'max_connections' = '1',
         'max_message_size' = '16777216'
       };
@@ -481,6 +484,7 @@ Feature: ZeroMQ emission
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'true',
+        'handshake_timeout_ms' = '30000',
         'max_connections' = '1',
         'max_message_size' = '16777216'
       };
@@ -554,6 +558,57 @@ Feature: ZeroMQ emission
       """
     Then the scripted ZeroMQ PULL peer receives a payload containing '"user_id":42' within "30s"
     And the node still holds the scripted ZeroMQ PULL peer's first connection
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # A listening ZeroMQ emitter gives each peer that connects to it the client's handshake_timeout_ms,
+  # from its accept, to complete its ZMTP handshake. A peer that connects and never sends its
+  # greeting is closed no sooner than that, while the emitter keeps sending to its other peers, and
+  # its place under max_connections frees for the next peer, which receives the node's greeting.
+  Scenario Outline: A listening ZeroMQ emitter closes a peer that never completes its handshake at handshake_timeout_ms and keeps sending to its other peers
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE VHOST edge zeromq-handshake-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
+      CREATE HTTP ENDPOINT INGESTOR http_notifications
+        FROM notifications_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE ZEROMQ CLIENT zeromq_main CONFIG {
+        'addr' = '{{zeromq_emit_addr}}',
+        'bind' = 'true',
+        'handshake_timeout_ms' = '2000',
+        'max_connections' = '2',
+        'max_message_size' = '16777216'
+      };
+      CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
+        TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 1s MAX 2s
+        ENCODE USING notification_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And a ZeroMQ PULL peer connects to the emission endpoint
+    And a silent ZeroMQ peer connects to the emission endpoint
+    And http payload is posted to host "zeromq-handshake-{{test_id}}.example.com" path "/notifications"
+      """
+      {"user_id":42}
+      """
+    Then the ZeroMQ PULL peer on the emission endpoint receives a payload containing '"user_id":42' within "30s"
+    And the silent ZeroMQ peer's connection ends after the node's greeting, no sooner than "2s" after it connected, within "30s"
+    And a ZeroMQ peer connecting to the emission endpoint receives the node's greeting within "30s"
 
     Examples:
       | cluster_size |

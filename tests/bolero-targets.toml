@@ -4588,10 +4588,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__zeromq__properties__bolero_zeromq_push_plan_keeps_socket_settings_in_order/corpus"
-domain_version = 5
+domain_version = 6
 features = []
 id = "zeromq-emitter-plan"
-invariant = "The PUSH connector receives every resolved client entry, including the exact endpoint, bind value, connection limit, message size and deadlines, in its original order, and the host's start plan carries the declared batching policy."
+invariant = "The PUSH connector receives every resolved client entry, including the exact endpoint, bind value, connection limit, handshake deadline, message size and deadlines, in its original order, with the node's listener accept retry delay, and the host's start plan carries the declared batching policy."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-server"
@@ -5608,7 +5608,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/src/connector/__fuzz__/connector__config_schema__tests__bolero_schema_checked_client_entries_round_trip/corpus"
-domain_version = 34
+domain_version = 35
 features = []
 id = "client-config-schema"
 invariant = "Bounded client settings in their declared blocks, choosing zero or one key of a declared exclusion group, preserve complete values and accepted use projections through JSON and archive round trips. Per-block defaults preserve authored entries and are idempotent, as is public inspection."

@@ -335,6 +335,10 @@ pub(in crate::runtime) struct RuntimeInner {
         DashMap<RuntimeStatePlacement, Arc<ReplicatedBranchAggregatedState>, RandomState>,
     pub(in crate::runtime) wasm_runtime: WasmRuntime,
     pub(in crate::runtime) connector_host: super::ConnectorHostSettings,
+    /// The pause a listener of this node takes after an accept failed for a reason of its own,
+    /// which a connector's listening socket takes too.
+    pub(in crate::runtime) listener_accept_retry_delay:
+        nervix_models::Setting<nervix_interconnect::AcceptRetryDelay>,
     pub(in crate::runtime) vm_settings: nervix_vm::VmSettings,
     /// The UDF settings every domain's compiled UDFs keep on this node.
     pub(in crate::runtime) udf_settings: nervix_roto::UdfSettings,
