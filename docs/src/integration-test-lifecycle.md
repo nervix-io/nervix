@@ -2919,7 +2919,15 @@ visible while it waits. Its entry holds:
   example rows of an outline that share one name;
 - its attempt, counted from one, which is exact because Cucumber takes up a retry only after the run
   before it has ended;
-- its phase, when it entered that phase, and when it started.
+- its phase, when it entered that phase, and when it started;
+- the step its body is running, the line of the feature file the step is written on, and when the
+  step started.
+
+The writers that print the run hold a scenario's events back until the scenario has ended, so that
+scenarios print whole and in order. They never print a step that does not return. Every Cucumber
+event therefore passes one harness writer first, `tests/common/scenario_steps.rs`, which publishes a
+step to the registry when it starts, withdraws it when it ends, and hands the event on unchanged. A
+scenario between two steps, in a hook or past its body publishes no step.
 
 The entry is keyed by a registration the scenario's world owns rather than by anything the feature
 file supplies, and it leaves the registry when that world is dropped, whether the scenario passed,
@@ -4072,10 +4080,16 @@ When the budget expires:
 
 ```text
 suite timeout: the <budget> suite budget expired with <n> scenario(s) active
-  suite timeout active: <identity> attempt=<n> phase=<phase> phase_age=<age> age=<age> nodes=[<nodes>]
+  suite timeout active: <identity> attempt=<n> phase=<phase> phase_age=<age> age=<age> step="<step>" step_line=<line> step_age=<age> nodes=[<nodes>]
   suite timeout unclaimed cluster: <identity> nodes=[<nodes>]; its scenario had already left the registry
 suite timeout cleanup: asked <n> node(s) to stop and waited <elapsed> of a 60s window; every node ended itself
 ```
+
+The step fields name the step a scenario's body is sitting on. They are absent while no step runs. A
+step that executes commands has no deadline of its own, so a command a node never answers holds its
+scenario until this budget ends the run, and these fields are what names that command: its text is
+the doc string at `step_line` of the feature file. A runner stall and an unfinished cleanup list the
+scenarios running beside them in the same form.
 
 The active lines name every scenario still queued for its permits or running. An attempt that has
 finished is not active, even while its registration remains: Cucumber keeps the world of a failed

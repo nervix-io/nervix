@@ -1275,7 +1275,8 @@ membership the node gave the transport lists the member. `Transport::subscribe_p
 each republication of those runs: a connection binding a run, a newer one included, and each live
 membership the transport is given. A waiter marks it seen with `PeerRunChanges::mark_seen` before it
 reads them, so a change after the read wakes it. [Domain clock delivery](#domain-clock-progress)
-ends an attachment and resumes a delivery on these runs, never on gossip.
+ends an attachment on these runs and Raft membership, and resumes a delivery when the live
+membership lists its receiver again, never on gossip.
 
 ### Sending A Request Again
 

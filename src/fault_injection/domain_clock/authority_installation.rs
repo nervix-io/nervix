@@ -16,7 +16,7 @@ use nervix_primitives::{
     sync::{Arc, CancellationToken},
 };
 
-use super::{FaultInjection, TestPause};
+use crate::fault_injection::{FaultInjection, TestPause};
 
 /// One-shot, domain-scoped holds of the clock controller about to install a domain's clock as its
 /// authority, and the node whose controller reached each.
@@ -33,11 +33,13 @@ impl FaultInjection {
     pub fn hold_domain_clock_authority_installation(&self, domain: impl Into<String>) {
         let domain = domain.into().to_ascii_lowercase();
         self.inner
-            .clock_authority_installations
+            .domain_clock_hooks
+            .authority_installations
             .holders
             .remove(&domain);
         self.inner
-            .clock_authority_installations
+            .domain_clock_hooks
+            .authority_installations
             .holds
             .insert(domain, Arc::new(TestPause::default()));
     }
@@ -51,14 +53,16 @@ impl FaultInjection {
         let domain = domain.to_ascii_lowercase();
         let pause = self
             .inner
-            .clock_authority_installations
+            .domain_clock_hooks
+            .authority_installations
             .holds
             .get(&domain)
             .map(|pause| pause.value().clone())
             .unwrap_or_else(|| panic!("no installation hold is armed for domain '{domain}'"));
         pause.wait_until_reached().await;
         self.inner
-            .clock_authority_installations
+            .domain_clock_hooks
+            .authority_installations
             .holders
             .get(&domain)
             .map(|holder| holder.value().clone())
@@ -71,7 +75,8 @@ impl FaultInjection {
         let domain = domain.to_ascii_lowercase();
         if let Some((_, pause)) = self
             .inner
-            .clock_authority_installations
+            .domain_clock_hooks
+            .authority_installations
             .holds
             .remove(&domain)
         {
@@ -92,7 +97,8 @@ impl FaultInjection {
             let key = domain.as_str().to_ascii_lowercase();
             let Some(pause) = self
                 .inner
-                .clock_authority_installations
+                .domain_clock_hooks
+                .authority_installations
                 .holds
                 .get(&key)
                 .map(|pause| pause.value().clone())
@@ -100,7 +106,8 @@ impl FaultInjection {
                 continue;
             };
             self.inner
-                .clock_authority_installations
+                .domain_clock_hooks
+                .authority_installations
                 .holders
                 .insert(key, node.clone());
             pause.reach();

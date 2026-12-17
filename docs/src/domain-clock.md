@@ -280,12 +280,16 @@ existing value guard; it adds no receiver allocation or lock acquisition.
 
 Every accepted attachment has one delivery task. Only the interconnect and membership end an
 attachment, never gossip: another run of the receiver's node connecting replaces it, and so does
-membership no longer listing the node while no run of it is connected. While the connection to
-the receiver is down or membership does not list it live, its delivery waits for that run to be
-connected and listed again, then sends the newest frontier. Metadata is bounded by current members
-and connected joiners, with one incarnation per node name, and kept requests by the same bound for
-each domain; a replacement incarnation must attach for itself. Removing a domain or changing its
-authority fence ends every attachment for the preceding fence.
+membership no longer listing the node while no run of it is connected. The transport can also take
+a receiver out of its live membership while its clock attachment still exists. If a send ends for
+that reason, the producer waits for the receiver to return and sends its newest pending tick as
+soon as it can reach that process, under the same process fence, even if the clock has not
+published again. A send that ends because another run of the node connected ends the delivery, and
+the producer's next observation ends the attachment. Replacing the attachment or shutting down
+cancels each wait. Metadata is bounded by current members and connected joiners, with one
+incarnation per node name, and kept requests by the same bound for each domain; a replacement
+incarnation must attach for itself. Removing a domain or changing its authority fence ends every
+attachment for the preceding fence.
 
 Neither an attachment nor a progress request has a deadline of its own: each waits for its answer
 for as long as its peer and the connection to it live. One that fails on the way is sent again when

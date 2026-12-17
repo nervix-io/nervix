@@ -367,6 +367,34 @@ async fn then_tick_follows_state(world: &mut ScenarioWorld, duration: String, ge
     }
 }
 
+#[then(expr = "within {string} the clock session receives a fresh tick for generation {int}")]
+async fn then_clock_session_receives_a_fresh_tick(
+    world: &mut ScenarioWorld,
+    duration: String,
+    generation: u64,
+) {
+    let domain = scenario_domain(world, &world.domain);
+    let resumed_at = Timestamp::now();
+    let bound = parse_duration_text(&duration).assured("the step has a valid duration");
+    let tick = nervix_primitives::time::timeout(bound, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            match next_clock_frame(world, &duration, &domain).await {
+                TestClockFrame::Ticked(ticked) if ticked.tick.authority_utc >= resumed_at => {
+                    return ticked.tick;
+                }
+                TestClockFrame::Ticked(_) | TestClockFrame::Observed(_) => {}
+                TestClockFrame::Ended(ended) => {
+                    panic!("the clock session's attachment ended: {ended:?}")
+                }
+            }
+        }
+    })
+    .await
+    .assured("the existing clock session receives a tick produced after recovery");
+    assert_eq!(tick.generation, generation);
+}
+
 #[then(
     expr = "within {string} the clock session observes domain {string} stopped at generation {int}"
 )]

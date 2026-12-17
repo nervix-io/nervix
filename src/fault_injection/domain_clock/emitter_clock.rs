@@ -10,8 +10,10 @@
 
 use nervix_models::EmitterName;
 
-use super::FaultInjection;
-use crate::runtime::{DomainClock, WithdrawnDomainClock};
+use crate::{
+    fault_injection::FaultInjection,
+    runtime::{DomainClock, WithdrawnDomainClock},
+};
 
 /// The clock one running emitter reads, and the installation a withdrawal replaced.
 #[derive(Debug)]
@@ -24,7 +26,7 @@ impl FaultInjection {
     /// Records the clock the emitter task of `emitter` bound, replacing the clock an earlier task
     /// of the emitter registered.
     pub(crate) fn register_emitter_clock(&self, emitter: &EmitterName, clock: &DomainClock) {
-        self.inner.emitter_clocks.insert(
+        self.inner.domain_clock_hooks.emitter_clocks.insert(
             emitter.as_str().to_ascii_lowercase(),
             EmitterClock {
                 clock: clock.clone(),
@@ -38,6 +40,7 @@ impl FaultInjection {
     pub fn withdraw_emitter_clock(&self, emitter: &str) {
         let mut registered = self
             .inner
+            .domain_clock_hooks
             .emitter_clocks
             .get_mut(&emitter.to_ascii_lowercase())
             .unwrap_or_else(|| panic!("emitter '{emitter}' registered no domain clock"));
@@ -53,6 +56,7 @@ impl FaultInjection {
     pub fn install_emitter_clock_again(&self, emitter: &str) {
         let withdrawn = self
             .inner
+            .domain_clock_hooks
             .emitter_clocks
             .get_mut(&emitter.to_ascii_lowercase())
             .and_then(|mut registered| registered.withdrawn.take())
