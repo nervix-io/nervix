@@ -40,10 +40,10 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::registry::{
-    domain_state::{DomainState, RegistryState},
+    domain_state::{DomainState, RegistryState, in_node_order},
     error::RegistryError,
     graph::ActiveGraph,
-    model_run::PartialModelRun,
+    model_run::AppliedModelRun,
     mutation::{
         PlannedMutations, RegistryMutation, RegistryPersistMutation, TransactionMutationPreflight,
         classify_quiesce,
@@ -443,25 +443,14 @@ impl Registry {
         );
 
         let current_state = DomainState::build(domain, &current_models)?;
-        let mut run = PartialModelRun::starting_from(current_models.clone());
-        for (mutation_index, mutation) in mutations.iter().enumerate() {
-            run.apply(
-                domain,
-                mutation,
-                &mutations[mutation_index + 1..],
-                allow_incomplete_candidate,
-            )?;
-        }
-        let candidate = run.into_models();
-
-        let drops_in_batch = current_models
-            .nodes()
-            .filter(|key| !candidate.contains(key))
-            .cloned()
-            .collect::<HashSet<_>>();
-
-        super::validate_model_parameters(domain, candidate.models(), parameters)?;
-        let domain_state = match DomainState::build(domain, &candidate) {
+        let run = AppliedModelRun::apply(domain, current_models, mutations)?;
+        let ordered = in_node_order(run.result());
+        super::validate_model_parameters(
+            domain,
+            ordered.iter().map(|(_, model)| *model),
+            parameters,
+        )?;
+        let domain_state = match Self::build_run_result(domain, &run) {
             Ok(state) => state,
             // A caller that allows an incomplete candidate is queuing a step of a transaction that
             // later steps complete, so a candidate that does not yet build has no plan to offer
@@ -470,7 +459,7 @@ impl Registry {
             Err(error) if allow_incomplete_candidate => {
                 return Ok(TransactionMutationPreflight {
                     planned: None,
-                    candidate_models: candidate,
+                    candidate_models: run.into_result(),
                     incomplete_reason: Some(error.to_string()),
                 });
             }
@@ -487,98 +476,43 @@ impl Registry {
                 return Err(err);
             }
         };
-        let models_to_persist = candidate
-            .iter()
-            .filter_map(|(key, model)| match current_models.get(key) {
-                None => Some((key.clone(), RegistryPersistMutation::Create(model.clone()))),
-                Some(current) if current != model => {
-                    Some((key.clone(), RegistryPersistMutation::Replace(model.clone())))
-                }
-                Some(_) => None,
-            })
-            .collect::<HashMap<_, _>>();
-        let quiesce = classify_quiesce(
-            &current_models,
-            &candidate,
-            &current_state.graph,
-            &domain_state.graph,
-        );
-        let is_noop = models_to_persist.is_empty() && drops_in_batch.is_empty();
-        let graph = if is_noop || domain_state.graph.node_count() == 0 {
-            None
-        } else {
-            Some(domain_state.graph.clone())
-        };
-        let runtime_changes = RuntimeChanges { graph };
-
         let candidate_models = domain_state.models.clone();
         Ok(TransactionMutationPreflight {
-            planned: Some(PlannedMutations {
-                domain: domain.clone(),
+            planned: Some(Self::planned_run(
+                domain,
+                run,
                 batch_size,
-                operation_name: operation_name.to_string(),
-                base_models: current_models,
-                base_graph: current_state.graph.clone(),
+                operation_name,
+                current_state,
                 domain_state,
-                models_to_persist,
-                drops_in_batch,
-                runtime_changes,
-                quiesce,
-            }),
+            )),
             candidate_models,
             incomplete_reason: None,
         })
     }
 
-    /// Restores the exact Model decision stored at commit admission against its captured base.
-    pub(crate) fn restore_transaction_model_plan(
+    /// Builds the one graph a model run is judged by, from the Models the whole run leaves. A run
+    /// that drops an entity its result still uses is refused first, naming every user, since the
+    /// build would stop at the first reference it cannot resolve.
+    fn build_run_result(
         domain: &DomainName,
-        current_models: ModelIndex,
-        transitions: &[TransactionModelTransition],
-        operation_count: usize,
-    ) -> Result<PlannedMutations, Report<RegistryError>> {
-        let current_state = DomainState::build(domain, &current_models)?;
-        let mut candidate = current_models.clone();
-        for transition in transitions {
-            match transition {
-                TransactionModelTransition::Create { model } => {
-                    let key = model.node_ref();
-                    if candidate.contains(&key) {
-                        return Err(Report::new(RegistryError::ConcurrentMutation {
-                            domain: domain.as_str().to_string(),
-                        }));
-                    }
-                    candidate.insert(model.as_ref().clone());
-                }
-                TransactionModelTransition::Replace { before, after } => {
-                    let key = before.node_ref();
-                    if after.node_ref() != key {
-                        return Err(Report::new(RegistryError::InvalidTransactionPlan {
-                            domain: domain.as_str().to_string(),
-                        }));
-                    }
-                    if candidate.get(&key) != Some(before.as_ref()) {
-                        return Err(Report::new(RegistryError::ConcurrentMutation {
-                            domain: domain.as_str().to_string(),
-                        }));
-                    }
-                    candidate.insert(after.as_ref().clone());
-                }
-                TransactionModelTransition::Drop { model } => {
-                    let key = model.node_ref();
-                    if candidate.get(&key) != Some(model.as_ref()) {
-                        return Err(Report::new(RegistryError::ConcurrentMutation {
-                            domain: domain.as_str().to_string(),
-                        }));
-                    }
-                    candidate.remove(&key).verified(
-                        "the admitted drop matched the Model in this same candidate index",
-                    );
-                }
-            }
-        }
+        run: &AppliedModelRun,
+    ) -> Result<DomainState, Report<RegistryError>> {
+        run.ensure_dropped_entities_are_unused(domain)?;
+        DomainState::build(domain, run.result())
+    }
 
-        let domain_state = DomainState::build(domain, &candidate)?;
+    /// The plan that takes the domain from the Models `run` started from to the ones it leaves.
+    fn planned_run(
+        domain: &DomainName,
+        run: AppliedModelRun,
+        batch_size: usize,
+        operation_name: &str,
+        current_state: DomainState,
+        domain_state: DomainState,
+    ) -> PlannedMutations {
+        let current_models = run.base();
+        let candidate = run.result();
         let drops_in_batch = current_models
             .nodes()
             .filter(|key| !candidate.contains(key))
@@ -595,8 +529,8 @@ impl Registry {
             })
             .collect::<HashMap<_, _>>();
         let quiesce = classify_quiesce(
-            &current_models,
-            &candidate,
+            current_models,
+            candidate,
             &current_state.graph,
             &domain_state.graph,
         );
@@ -606,19 +540,38 @@ impl Registry {
         } else {
             Some(domain_state.graph.clone())
         };
-        let runtime_changes = RuntimeChanges { graph };
-        Ok(PlannedMutations {
+        PlannedMutations {
             domain: domain.clone(),
-            batch_size: operation_count,
-            operation_name: "admitted transaction model step".to_string(),
-            base_models: current_models,
-            base_graph: current_state.graph.clone(),
+            batch_size,
+            operation_name: operation_name.to_string(),
+            base_models: run.into_base(),
+            base_graph: current_state.graph,
             domain_state,
             models_to_persist,
             drops_in_batch,
-            runtime_changes,
+            runtime_changes: RuntimeChanges { graph },
             quiesce,
-        })
+        }
+    }
+
+    /// Restores the exact Model decision stored at commit admission against its captured base.
+    pub(crate) fn restore_transaction_model_plan(
+        domain: &DomainName,
+        current_models: ModelIndex,
+        transitions: &[TransactionModelTransition],
+        operation_count: usize,
+    ) -> Result<PlannedMutations, Report<RegistryError>> {
+        let current_state = DomainState::build(domain, &current_models)?;
+        let run = AppliedModelRun::restore(domain, current_models, transitions)?;
+        let domain_state = DomainState::build(domain, run.result())?;
+        Ok(Self::planned_run(
+            domain,
+            run,
+            operation_count,
+            "admitted transaction model step",
+            current_state,
+            domain_state,
+        ))
     }
 
     pub(crate) fn commit_planned(

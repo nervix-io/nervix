@@ -2,34 +2,42 @@
 //!
 //! Layer: decisions.
 //!
-//! - **Owns.** The Models a run of mutations reaches statement by statement, and the checks that
-//!   concern only the Models a statement addresses.
-//! - **Depends on.** The vocabulary and the mutations of a run.
-//! - **Must not know.** How a run is stored, scheduled or applied.
+//! - **Owns.** The Models a run of mutations reaches statement by statement, the checks that concern
+//!   only the Models a statement addresses, and the rule that a run drops nothing its result still
+//!   uses.
+//! - **Depends on.** The vocabulary, the mutations of a run and the references a Model's
+//!   configuration names.
+//! - **Must not know.** The graph. A run that is still being applied is a [`PartialModelRun`] and
+//!   never the [`ModelIndex`] a graph is built from, so no in-between state can be built or checked
+//!   as one.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(decisions, reason = "owns the decisions boundary declared above")
 )]
 
-use ahash::HashSet;
+use std::collections::{BTreeMap, BTreeSet};
+
 use error_stack::Report;
 use meticulous::OptionExt as _;
 use nervix_models::{
     CreateAvroWireSchema, CreateCorrelator, CreateDeduplicator, CreateEmitter, CreateGenerator,
     CreateInferencer, CreateIngestor, CreateJunction, CreateParametrizer, CreatePlacement,
     CreateReingestor, CreateRelay, CreateReorderer, CreateSchema, CreateWasmProcessor,
-    CreateWindowProcessor, DomainName, Model, ModelIndex, ModelKind, NodeRef,
+    CreateWindowProcessor, DomainName, Model, ModelIndex, ModelKind, ModelName, NodeRef,
+    ResourceName, TransactionModelTransition,
 };
-use nervix_recovery::Discarded as _;
 use tracing::{info, warn};
 
 use crate::registry::{
-    domain_state::DomainState, error::RegistryError, graph::ensure_drop_targets_are_not_in_use,
-    mutation::RegistryMutation,
+    error::RegistryError, mutation::RegistryMutation, placement::is_placement_runtime_model,
+    references::ConfigurationReferences,
 };
 
 /// The Models a run has reached while some of its statements are still to come.
+///
+/// Nothing turns it into the [`ModelIndex`] a graph is built from. Only [`AppliedModelRun`] holds
+/// the Models of a run that way, and it is produced from every statement of the run at once.
 #[derive(Debug, Clone)]
 pub(in crate::registry) struct PartialModelRun {
     models: ModelIndex,
@@ -40,18 +48,47 @@ impl PartialModelRun {
         Self { models: base }
     }
 
-    pub(in crate::registry) fn into_models(self) -> ModelIndex {
-        self.models
+    pub(in crate::registry) fn contains(&self, node: &NodeRef) -> bool {
+        self.models.contains(node)
     }
 
-    /// Applies one mutation of the run, `later` being the mutations written after it.
-    pub(in crate::registry) fn apply(
+    pub(in crate::registry) fn get(&self, node: &NodeRef) -> Option<&Model> {
+        self.models.get(node)
+    }
+
+    pub(in crate::registry) fn nodes(&self) -> impl Iterator<Item = &NodeRef> {
+        self.models.nodes()
+    }
+
+    /// The nodes whose Model binds a version of `resource`.
+    pub(in crate::registry) fn nodes_binding(&self, resource: &ResourceName) -> BTreeSet<NodeRef> {
+        let mut binding = BTreeSet::new();
+        for (node, model) in &self.models {
+            if model.resource_version(resource).is_some() {
+                binding.insert(node.clone());
+            }
+        }
+        binding
+    }
+
+    /// Puts `model` in the place of the Model its node already has.
+    pub(in crate::registry) fn replace(&mut self, model: Model) {
+        self.models.insert(model);
+    }
+
+    /// Applies one mutation without judging it, as [`RegistryMutation::fold_into_models`] describes
+    /// queued configuration.
+    pub(in crate::registry) fn fold(&mut self, mutation: &RegistryMutation) {
+        mutation.fold_into_models(&mut self.models);
+    }
+
+    /// Applies one mutation, refusing one the Models it addresses cannot take, and returns the
+    /// Model a `DROP` removed.
+    fn apply(
         &mut self,
         domain: &DomainName,
         mutation: &RegistryMutation,
-        later: &[RegistryMutation],
-        allow_incomplete_candidate: bool,
-    ) -> Result<(), Report<RegistryError>> {
+    ) -> Result<Option<Model>, Report<RegistryError>> {
         let candidate = &mut self.models;
         match mutation {
             RegistryMutation::Create(model) => {
@@ -488,32 +525,186 @@ impl PartialModelRun {
                     "staging model drop from batch"
                 );
 
-                if !candidate.contains(&key) {
+                let Some(dropped) = candidate.remove(&key) else {
                     return Err(Report::new(RegistryError::NotFound {
                         domain: domain.as_str().to_string(),
                         identifier: drop.name.as_str().to_string(),
                     }));
-                }
-                let recreated_later = later.iter().any(|mutation| {
-                    let RegistryMutation::Create(model) = mutation else {
-                        return false;
-                    };
-                    model.node_ref() == key
-                });
-                if !allow_incomplete_candidate && !recreated_later {
-                    let candidate_state = DomainState::build(domain, candidate)?;
-                    ensure_drop_targets_are_not_in_use(
-                        domain,
-                        &candidate_state.graph,
-                        &HashSet::from_iter([key.clone()]),
-                    )?;
-                }
-                candidate.remove(&key).discarded(
-                    "a candidate that never held the dropped entity is already in the state this \
-                     removal wants",
-                );
+                };
+                return Ok(Some(dropped));
             }
         }
-        Ok(())
+        Ok(None)
+    }
+}
+
+/// The Models one complete model run leaves, beside the Models it started from.
+///
+/// This is the only form in which the Models of a run reach the graph. Both constructors take the
+/// whole run, so a graph is built from what a run leaves and never from part of it.
+#[derive(Debug, Clone)]
+pub(in crate::registry) struct AppliedModelRun {
+    base: ModelIndex,
+    result: ModelIndex,
+    /// Each entity a statement of the run dropped and the result does not hold, as it was when it
+    /// was dropped.
+    dropped: BTreeMap<NodeRef, Model>,
+}
+
+impl AppliedModelRun {
+    /// Applies `mutations` to `base` in written order. Only the checks that concern the Models a
+    /// statement addresses run here: a name already taken, a missing target, or an alteration its
+    /// Model cannot take.
+    pub(in crate::registry) fn apply(
+        domain: &DomainName,
+        base: ModelIndex,
+        mutations: &[RegistryMutation],
+    ) -> Result<Self, Report<RegistryError>> {
+        let mut run = PartialModelRun::starting_from(base.clone());
+        let mut dropped = BTreeMap::new();
+        for mutation in mutations {
+            if let Some(model) = run.apply(domain, mutation)? {
+                dropped.insert(model.node_ref(), model);
+            }
+        }
+        Ok(Self::complete(base, run, dropped))
+    }
+
+    /// Applies the transitions an admitted run froze to the Models it was planned against.
+    pub(in crate::registry) fn restore(
+        domain: &DomainName,
+        base: ModelIndex,
+        transitions: &[TransactionModelTransition],
+    ) -> Result<Self, Report<RegistryError>> {
+        let mut run = PartialModelRun::starting_from(base.clone());
+        let candidate = &mut run.models;
+        let mut dropped = BTreeMap::new();
+        for transition in transitions {
+            match transition {
+                TransactionModelTransition::Create { model } => {
+                    let key = model.node_ref();
+                    if candidate.contains(&key) {
+                        return Err(Report::new(RegistryError::ConcurrentMutation {
+                            domain: domain.as_str().to_string(),
+                        }));
+                    }
+                    candidate.insert(model.as_ref().clone());
+                }
+                TransactionModelTransition::Replace { before, after } => {
+                    let key = before.node_ref();
+                    if after.node_ref() != key {
+                        return Err(Report::new(RegistryError::InvalidTransactionPlan {
+                            domain: domain.as_str().to_string(),
+                        }));
+                    }
+                    if candidate.get(&key) != Some(before.as_ref()) {
+                        return Err(Report::new(RegistryError::ConcurrentMutation {
+                            domain: domain.as_str().to_string(),
+                        }));
+                    }
+                    candidate.insert(after.as_ref().clone());
+                }
+                TransactionModelTransition::Drop { model } => {
+                    let key = model.node_ref();
+                    if candidate.get(&key) != Some(model.as_ref()) {
+                        return Err(Report::new(RegistryError::ConcurrentMutation {
+                            domain: domain.as_str().to_string(),
+                        }));
+                    }
+                    let removed = candidate.remove(&key).verified(
+                        "the admitted drop matched the Model in this same candidate index",
+                    );
+                    dropped.insert(key, removed);
+                }
+            }
+        }
+        Ok(Self::complete(base, run, dropped))
+    }
+
+    /// Ends a run whose every statement was applied.
+    fn complete(
+        base: ModelIndex,
+        run: PartialModelRun,
+        mut dropped: BTreeMap<NodeRef, Model>,
+    ) -> Self {
+        let result = run.models;
+        dropped.retain(|node, _| !result.contains(node));
+        Self {
+            base,
+            result,
+            dropped,
+        }
+    }
+
+    pub(in crate::registry) fn base(&self) -> &ModelIndex {
+        &self.base
+    }
+
+    pub(in crate::registry) fn result(&self) -> &ModelIndex {
+        &self.result
+    }
+
+    pub(in crate::registry) fn into_base(self) -> ModelIndex {
+        self.base
+    }
+
+    pub(in crate::registry) fn into_result(self) -> ModelIndex {
+        self.result
+    }
+
+    /// Refuses the run when a Model it leaves still names an entity it drops, naming every such
+    /// Model. The answer reads the result alone, so the order of the statements cannot change it.
+    /// When several dropped entities are still used, the first in kind and name order is reported.
+    pub(in crate::registry) fn ensure_dropped_entities_are_unused(
+        &self,
+        domain: &DomainName,
+    ) -> Result<(), Report<RegistryError>> {
+        if self.dropped.is_empty() {
+            return Ok(());
+        }
+        let dropped_members = self.dropped_placement_members();
+        let mut users = BTreeMap::<&NodeRef, BTreeSet<ModelName>>::new();
+        for model in self.result.models() {
+            let references = ConfigurationReferences::of(model);
+            for node in references.nodes() {
+                if let Some((dropped, _)) = self.dropped.get_key_value(node) {
+                    users.entry(dropped).or_default().insert(model.name());
+                }
+            }
+            for member in references.placement_members() {
+                if let Some(dropped) = dropped_members.get(member) {
+                    users.entry(*dropped).or_default().insert(model.name());
+                }
+            }
+        }
+        let Some((dropped, users)) = users.first_key_value() else {
+            return Ok(());
+        };
+        let blockers = users.iter().map(ModelName::as_str).collect::<Vec<_>>();
+        Err(Report::new(RegistryError::DeleteInUse {
+            domain: domain.as_str().to_string(),
+            identifier: dropped.identifier.as_str().to_string(),
+            blockers: blockers.join(", "),
+        }))
+    }
+
+    /// The dropped runtime nodes a placement can still mean, by the name it writes. A name that an
+    /// eligible Model of the result carries means that Model, whatever the run dropped.
+    fn dropped_placement_members(&self) -> BTreeMap<ModelName, &NodeRef> {
+        let mut members = BTreeMap::new();
+        for (node, model) in &self.dropped {
+            if is_placement_runtime_model(model) {
+                members.insert(node.identifier.clone(), node);
+            }
+        }
+        if members.is_empty() {
+            return members;
+        }
+        for model in self.result.models() {
+            if is_placement_runtime_model(model) {
+                members.remove(&model.name());
+            }
+        }
+        members
     }
 }
