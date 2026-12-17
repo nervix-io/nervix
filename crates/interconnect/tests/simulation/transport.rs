@@ -60,6 +60,8 @@ mod relay;
 
 #[path = "capabilities.rs"]
 mod capabilities;
+#[path = "client_endpoints.rs"]
+mod client_endpoints;
 #[path = "connection_replacement.rs"]
 mod connection_replacement;
 #[path = "entity_drop.rs"]

@@ -28,8 +28,11 @@ module RubySuite
         assert_instance_of NX::RestorationFailure, failure
         assert_equal NX::RestorationCause::IN_TRANSACTION, failure.cause
         refute_empty failure.message
-        assert_operator failure.retry_after_nanos, :>, 0
-        # The attachment stays desired; a later attempt restores its state.
+        # A transaction's refusal waits for the transaction to end, which no timer measures.
+        assert_equal NX::RestorationWait::TRANSACTION_END, failure.wait
+        assert_nil failure.retry_after_nanos
+        # The attachment stays desired; it is attached again once the session holds no
+        # transaction, which this session never opened.
         loop do
           restored = following.next_clock_event(cancel: token)
           assert_equal cluster.domain, restored.domain
@@ -40,6 +43,7 @@ module RubySuite
           end
           assert_equal NX::ClockEventKind::RESTORATION_FAILED, restored.kind
           assert_equal NX::RestorationCause::IN_TRANSACTION, restored.restoration_failure.cause
+          assert_equal NX::RestorationWait::TRANSACTION_END, restored.restoration_failure.wait
         end
         # ANCHOR_END: clock_restoration_failed
         completed('DETACH DOMAIN CLOCK;', following)

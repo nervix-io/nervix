@@ -404,7 +404,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::runtime::resources::RuntimeResourceError;
+    use crate::{registry::EntrypointPlans, runtime::resources::RuntimeResourceError};
 
     fn named<T>(value: &str) -> T
     where

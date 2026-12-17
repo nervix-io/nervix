@@ -48,6 +48,7 @@ pub(in crate::application) mod outbound;
 mod outcome;
 mod producers;
 mod progress;
+pub(in crate::application) mod refused_opens;
 mod restore;
 mod upload;
 pub(in crate::application) mod websocket;
@@ -71,12 +72,13 @@ use nervix_client_wire::{
     DomainClockAttachDisposition, DomainClockAttachOutcome, DomainClockAttachRefusal,
     DomainClockDetachDisposition, DomainClockDetachOutcome, DomainList, DomainSelection,
     EncodedFrame, InspectTransactionRequest, InspectionOutcome, MAX_IN_FLIGHT_REQUESTS,
-    OpenEmitterRequest, OpenIngestorRequest, ProgressInterval, ReadEmitterBatchRequest, Reply,
-    ReplyBody, ReplyDelivery, RequestCancelled, RequestId, RequestRejected, RequestRejection,
-    SelectDomainRequest, ServerFrame, SessionEndReason, SessionEnding, SessionLimits,
-    SettleEmitterBatchRequest, SubscribeDisposition, SubscribeOutcome, SubscribeRequest,
-    SubscriptionRefusal, SubscriptionType, SuggestRequest, UnsubscribeDisposition,
-    UnsubscribeOutcome, UnsubscribeRequest, VerifiedFrame, WireDecodeError, WireEncodeError,
+    OpenEmitterRequest, OpenIngestorRequest, ProgressInterval, ReadEmitterBatchRequest,
+    RefusalRecovery, RefusedOpenAvailable, RefusedOpenKind, Reply, ReplyBody, ReplyDelivery,
+    RequestCancelled, RequestId, RequestRejected, RequestRejection, SelectDomainRequest,
+    ServerFrame, SessionEndReason, SessionEnding, SessionLimits, SettleEmitterBatchRequest,
+    SubscribeDisposition, SubscribeOutcome, SubscribeRequest, SubscriptionRefusal,
+    SubscriptionType, SuggestRequest, UnsubscribeDisposition, UnsubscribeOutcome,
+    UnsubscribeRequest, VerifiedFrame, WireDecodeError, WireEncodeError,
 };
 use nervix_execution::{CpuForm, CpuSemaphore, ExecutionError, MemoryClass};
 use nervix_models::{
@@ -105,6 +107,7 @@ use self::{
     outbound::{LaneClosed, SessionOutbound},
     outcome::{attach_outcome, command_outcome, leader_redirect, wire_diagnostics},
     producers::SessionProducers,
+    refused_opens::{RefusalWatch, RefusedOpens, RegisteredOpen, SubscriptionRefusalPassing},
 };
 use super::{
     client_traffic::{ClientTraffic, ReplyEnding},
@@ -337,6 +340,8 @@ pub(super) struct SessionShared {
     selection: watch::Sender<Option<DomainName>>,
     producers: SessionProducers,
     consumers: SessionConsumers,
+    /// The refused opens the session announces once their cause has passed.
+    refused_opens: RefusedOpens,
 }
 
 impl SessionShared {
@@ -895,6 +900,7 @@ impl SessionServiceImpl {
             selection,
             producers: SessionProducers::default(),
             consumers: SessionConsumers::default(),
+            refused_opens: RefusedOpens::default(),
         });
         // Every queued request is registered in flight first, so the queue holds at most
         // `MAX_IN_FLIGHT_REQUESTS` requests even though the channel itself is unbounded.
@@ -1476,11 +1482,13 @@ async fn serve_command(
 }
 
 async fn serve_subscribe(
-    shared: &SessionShared,
+    shared: &Arc<SessionShared>,
     request_id: RequestId,
     subscribe: SubscribeRequest,
     subscriptions: &mut SessionSubscriptions,
 ) {
+    // Every input a refusal's cause can read is subscribed to before the open is judged.
+    let inputs = shared.subscription_refusal_inputs();
     #[cfg(feature = "testing")]
     if shared
         .service
@@ -1494,7 +1502,10 @@ async fn serve_subscribe(
             "the serving node could not open the subscription now".to_string(),
         );
         shared
-            .finish_with(request_id, ReplyBody::Subscribe(refused_outcome(*refused)))
+            .finish_with(
+                request_id,
+                ReplyBody::Subscribe(refused_outcome(*refused, RefusalRecovery::Retry)),
+            )
             .await;
         return;
     }
@@ -1505,13 +1516,37 @@ async fn serve_subscribe(
         pending,
     } = match opened {
         Ok(opened) => opened,
-        Err(refused) => {
-            shared
-                .finish_with(request_id, ReplyBody::Subscribe(refused_outcome(*refused)))
-                .await;
+        Err(mut refused) => {
+            let watch = match refused.passing.take() {
+                Some(SubscriptionRefusalPassing { name, cause }) => {
+                    let passed = Box::pin(inputs.passed(cause, shared.service.clone()));
+                    let available = RefusedOpenAvailable {
+                        kind: RefusedOpenKind::Subscription,
+                        request_id,
+                    };
+                    shared.refused_opens.register(
+                        RegisteredOpen::Subscription(name),
+                        available,
+                        passed,
+                    )
+                }
+                None => None,
+            };
+            let recovery = RefusalWatch::recovery(watch.as_ref());
+            SessionShared::finish_refused(
+                shared,
+                request_id,
+                ReplyBody::Subscribe(refused_outcome(*refused, recovery)),
+                watch,
+            )
+            .await;
             return;
         }
     };
+    // An opened subscription ends the registration a refused open of its name holds.
+    shared
+        .refused_opens
+        .end_subscription(&opened.subscription.name);
     let outcome = SubscribeOutcome {
         disposition: SubscribeDisposition::Opened(Box::new(opened)),
         message,
@@ -1539,10 +1574,14 @@ async fn serve_subscribe(
     }
 }
 
-/// The reply to a subscribe request the session refused.
-fn refused_outcome(refused: RefusedSubscription) -> SubscribeOutcome {
+/// The reply to a subscribe request the session refused, telling the client what it waits for
+/// before it opens it again.
+fn refused_outcome(refused: RefusedSubscription, recovery: RefusalRecovery) -> SubscribeOutcome {
     SubscribeOutcome {
-        disposition: SubscribeDisposition::Refused(refused.refusal),
+        disposition: SubscribeDisposition::Refused {
+            refusal: refused.refusal,
+            recovery,
+        },
         message: refused.message,
         diagnostics: wire_diagnostics(refused.diagnostics),
     }
@@ -1588,6 +1627,7 @@ async fn open_subscription(
     let existing = shared.service.inner.consensus.current_domain(&domain).await;
     if existing.is_none() {
         return Err(shared.service.committed_state_refusal(
+            &subscription.name,
             SubscriptionRefusal::DomainNotFound,
             format!("domain '{}' does not exist", domain.as_str()),
         ));

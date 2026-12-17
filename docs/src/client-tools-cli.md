@@ -78,8 +78,8 @@ name with underscores. The typed native client definitions supply both help and 
 | `--backup-wait-timeout` | 10 min | how long a backup may go, including recovery, without its answer or a server progress report |
 | `--retry-backoff` | 100 ms | initial reconnect/recovery delay |
 | `--retry-max-backoff` | 1 s | ceiling for doubled retry delays |
-| `--restoration-backoff` | 1 s | first wait before a subscription, clock, producer or consumer restoration the new session refused is sent again on it |
-| `--restoration-max-backoff` | 30 s | ceiling for doubled restoration waits |
+| `--restoration-backoff` | 1 s | first declared retry before a subscription, clock, producer or consumer restoration the new session refused, with nothing to announce its end, is sent again on it |
+| `--restoration-max-backoff` | 30 s | ceiling for doubled declared restoration retries |
 | `--subscription-record-capacity` | 32 | events retained per subscription |
 | `--subscription-retained-frames` | 1 | frame-limit units of bytes retained per subscription, including each event's header |
 | `--subscriptions-retained-in-full` | 4 | multiplier for the aggregate subscription record and byte bounds |

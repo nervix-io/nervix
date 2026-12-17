@@ -173,6 +173,10 @@ pub(in crate::runtime) struct RuntimeInner {
     /// Volatile consumers and assignments for each client emitter executing on this node.
     pub(in crate::runtime) client_emitters:
         DashMap<DomainNodeRef, Arc<client_emitter::ClientEmitterEndpoint>, RandomState>,
+    /// Changes each time a client ingestor or a client emitter starts executing on this node, so
+    /// that an open refused because this node did not execute its endpoint learns when it might.
+    /// It carries no value: a waiter subscribes, then reads the registries above.
+    pub(in crate::runtime) client_endpoint_starts: watch::Sender<()>,
     /// Endpoint definitions and bound source lifetimes share one immutable publication.
     pub(in crate::runtime) endpoint_intake_routes: EndpointIntakeRoutes<EndpointIngestBinding>,
     pub(in crate::runtime) relay_boundary_fanouts: RelayBoundaryFanoutMap,
@@ -253,15 +257,6 @@ pub(in crate::runtime) struct RuntimeInner {
     )]
     pub(in crate::runtime) prepared_runtime_state_snapshots:
         DashMap<RuntimeStatePlacement, PreparedRuntimeStateSnapshot, RandomState>,
-    #[cfg_attr(
-        nervix_lint,
-        expect(
-            nervix::branch_inversion,
-            reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
-        )
-    )]
-    pub(in crate::runtime) relay_branch_presences:
-        DashMap<RuntimeStatePlacement, RelayBranchPresence, RandomState>,
     /// The holdings every unit of a branch-keyed entity this node owns publishes while its
     /// parametrizer's partition count changes. Each unit's owner registers its publication when it
     /// starts and withdraws it when it ends; claimants and observers read it. No record path

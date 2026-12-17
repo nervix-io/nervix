@@ -78,12 +78,16 @@ import tomllib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import IO
 
 from scripts import libtest_accounting
 
 INVENTORY = Path("tests/deloxide-inventory.toml")
+# The characters that start a glob in the scenario runner's `--input`, and the ones that delimit its
+# brace alternation (`tests/common/scenario_input.rs`).
+RUNNER_GLOB = frozenset("*?[{")
+RUNNER_ALTERNATION = frozenset("{},")
 # The invocation of disposable-process probes, which the supervision qualification starts its cases
 # from.
 PROBES = "probes"
@@ -415,6 +419,10 @@ def parse_inventory(text: str) -> Inventory:
             concurrency = _positive(table, "concurrency", where)
             if not inputs or not tags:
                 raise LaneError(f"{where}: a scenario invocation needs `inputs` and `tags`")
+            try:
+                runner_input(inputs)
+            except LaneError as error:
+                raise LaneError(f"{where}: {error}") from None
             if any(not tag.startswith("@") for tag in tags):
                 raise LaneError(f"{where}: a tag does not start with `@`")
             if ignored or marker is not None:
@@ -800,16 +808,50 @@ def scenario_chunks(
     return chunks
 
 
+def runner_input(inputs: Sequence[str]) -> str:
+    """The one input that selects every feature file of a scenario run, relative to the checkout.
+
+    The scenario runner (`tests/common/scenario_input.rs`) takes `--input` once: a file, a directory
+    or a glob, which it walks from the deepest directory before its first glob component. One glob
+    passes as it is, and one file as the glob `{name,name}` in its directory. Several inputs must
+    name files in one directory below the checkout, and pass as one alternation of their names
+    there, `{first,second}`, so the runner walks that directory alone, never the checkout's
+    generated trees.
+    """
+
+    if len(inputs) == 1:
+        pattern = inputs[0]
+        if not RUNNER_GLOB.isdisjoint(pattern):
+            return pattern
+        path = PurePosixPath(pattern)
+        return str(path.with_name(f"{{{path.name},{path.name}}}"))
+    paths = [PurePosixPath(pattern) for pattern in inputs]
+    directories = sorted({str(path.parent) for path in paths})
+    if len(directories) != 1:
+        raise LaneError(
+            "the scenario runner takes one `--input`, so several inputs must name files in one "
+            f"directory; these lie in {', '.join(directories)}"
+        )
+    directory = directories[0]
+    if directory == "." or not RUNNER_GLOB.isdisjoint(directory):
+        raise LaneError(
+            "several inputs must name files in one directory below the checkout, written without "
+            f"glob characters, so the scenario runner walks that directory alone; not `{directory}`"
+        )
+    names = [path.name for path in paths]
+    for name in names:
+        if not RUNNER_ALTERNATION.isdisjoint(name):
+            raise LaneError(
+                f"`{name}` cannot join the scenario runner's alternation of several inputs, which "
+                "a `{`, `}` or `,` in a name would break"
+            )
+    return f"{directory}/{{{','.join(names)}}}"
+
+
 def scenario_arguments(root: Path, chunk: ScenarioChunk, concurrency: int | None) -> list[str]:
-    """Select a chunk with one Cucumber filter; its CLI excludes combining tags and names."""
-    arguments: list[str] = []
-    for pattern in chunk.inputs:
-        path = root / pattern
-        # Relative globs make Cucumber walk the entire working directory, including build
-        # artifacts. Its absolute-path walker needs a glob component even for one exact file.
-        if not any(character in pattern for character in "*{}"):
-            path = path.with_name(f"{{{path.name},{path.name}}}")
-        arguments.extend(["--input", str(path)])
+    """Select a chunk with one absolute input and one Cucumber filter; the runner takes one input,
+    and its CLI excludes combining tags and names."""
+    arguments = ["--input", str(root / runner_input(chunk.inputs))]
     if chunk.name_filter is not None:
         arguments.extend(["--name", f"^{re.escape(chunk.name_filter)}$"])
     else:

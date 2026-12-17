@@ -72,7 +72,9 @@ def published_until_seen(
             failure = event.restoration_failure
             assert failure is not None
             assert failure.cause == nx.RestorationCause.UNAVAILABLE
-            assert failure.message and failure.retry_after_nanos > 0
+            assert failure.message
+            assert failure.wait == nx.RestorationWait.RETRY
+            assert failure.retry_after_nanos is not None and failure.retry_after_nanos > 0
             continue
         assert event.kind == nx.EventKind.ROWS, event.kind
         return event
@@ -208,7 +210,10 @@ def test_a_refused_subscription_restoration_reports_its_cause_and_recovers(
         assert failure is not None
         assert failure.cause == nx.RestorationCause.UNAVAILABLE
         assert failure.message
-        assert failure.retry_after_nanos > 0
+        # Nothing announces the end of this refusal, so the session opens the subscription again
+        # after a declared retry; a wait for an event has no length.
+        assert failure.wait == nx.RestorationWait.RETRY
+        assert failure.retry_after_nanos is not None and failure.retry_after_nanos > 0
         # The subscription stays alive and a later attempt opens it again.
         after = published_until_seen(session, watching, cluster.domain, Row(8, "refused"))
         assert after.kind == nx.EventKind.ROWS
@@ -231,7 +236,9 @@ def handled(event: nx.Event, log: list[str]) -> bool:
         # The new session refused for now to open the subscription again; it tries again later.
         failure = event.restoration_failure
         assert failure is not None
-        log.append(f"refused: {failure.cause!r} {failure.message} {failure.retry_after_nanos}")
+        # It sends the opening again once what `wait` names happens; only a declared retry has a
+        # length.
+        log.append(f"refused: {failure.cause!r} {failure.message} {failure.wait!r}")
     elif event.kind == nx.EventKind.ENDED:
         # The generation ended for good: subscribe again to read the relay as it is now.
         log.append(f"ended: {event.end_reason!r}")

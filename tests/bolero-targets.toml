@@ -613,10 +613,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/__fuzz__/tests__consumers__bolero_native_emitter_frames_round_trip/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "client-emitter-wire"
-invariant = "Every valid native emitter request and reply variant decodes from its frame to the complete original value."
+invariant = "Every valid native emitter request and reply variant decodes from its frame to the complete original value, every open refusal with each refusal recovery included."
 manifest = "Cargo.toml"
 max_input_bytes = 128
 package = "nervix-client-wire"
@@ -908,21 +908,6 @@ package = "nervix-client-python"
 random_iterations = 32
 source = "crates/client-python/src/inspection_tests.rs"
 test = "tests::inspection::bolero_inspection_enum_round_trips"
-test_target = "lib"
-
-[[target]]
-case_timeout_seconds = 10
-corpus = "crates/branches/src/__fuzz__/membership__tests__bolero_owned_branches_publish_exactly_the_current_owners_membership/corpus"
-domain_version = 1
-features = []
-id = "branch-membership"
-invariant = "Every owner step publishes exactly the current owner lifetime's branch membership, and a step that changes none publishes nothing."
-manifest = "Cargo.toml"
-max_input_bytes = 256
-package = "nervix-branches"
-random_iterations = 256
-source = "crates/branches/src/membership_tests.rs"
-test = "membership::tests::bolero_owned_branches_publish_exactly_the_current_owners_membership"
 test_target = "lib"
 
 [[target]]
@@ -1767,6 +1752,20 @@ test = "held_memory::tests::bolero_held_memory_messages_round_trip"
 test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/interconnect/src/__fuzz__/client_endpoints__tests__bolero_client_endpoints_awaited_messages_round_trip/corpus"
+domain_version = 1
+features = []
+id = "client-endpoints-awaited-wire"
+invariant = "A serving node's request naming the client endpoints its refused opens await on another node, and every answer naming those that node executes, keep every endpoint's domain, its ingestor or emitter entity and their order through the production typed-request payload encoder and decoder."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-interconnect"
+random_iterations = 128
+source = "crates/interconnect/src/client_endpoints.rs"
+test = "client_endpoints::tests::bolero_client_endpoints_awaited_messages_round_trip"
+test_target = "lib"
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/runtime_state__wire_properties__bolero_checkpoint_descriptions_round_trip_through_the_replication_wire/corpus"
 domain_version = 3
 features = []
@@ -2323,10 +2322,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__replies__bolero_replies_keep_complete_values/corpus"
-domain_version = 53
+domain_version = 54
 features = []
 id = "client-replies"
-invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, diagnostics, metadata, typed label owners, drop and stop reports of every kind, every DESCRIBE record with each unit result and its optional resident memory, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O, a producer's credit granted or not granted with its typed refusal included."
+invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, every producer, consumer and subscription open refusal with each refusal recovery, diagnostics, metadata, typed label owners, drop and stop reports of every kind, every DESCRIBE record with each unit result and its optional resident memory, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O, a producer's credit granted or not granted with its typed refusal included."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-client-wire"
@@ -2338,10 +2337,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__events__bolero_events_keep_complete_values_and_owned_views/corpus"
-domain_version = 38
+domain_version = 39
 features = ["grpc"]
 id = "client-events"
-invariant = "Every unsolicited event preserves complete values, including every notice's typed error class and node, all five checked opening bounds and the complete pacing, with and without a retry validity, through fixed frames, gRPC metadata and pre-admission offer refusals; borrowed graph views retain exact bytes after their original frame is dropped."
+invariant = "Every unsolicited event preserves complete values, including every notice's typed error class and node, a refused open's availability of every kind with its request identity, all five checked opening bounds and the complete pacing, with and without a retry validity, through fixed frames, gRPC metadata and pre-admission offer refusals; borrowed graph views retain exact bytes after their original frame is dropped."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-client-wire"

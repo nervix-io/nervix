@@ -389,3 +389,70 @@ async fn waiting_reader_recovers_before_one_post(
     );
     world.last_subscription_payload = Some(lines.remove(0));
 }
+
+/// Measures how long after the event saved in a timestamp placeholder the client reports the
+/// subscription active again, and requires it within the step's bound. A reader drives the
+/// restoration meanwhile, as an application reading its subscriptions does, and records every
+/// refused attempt it sees in the scenario log. The wait outlasts the bound, so a restoration
+/// that only comes back after the client's own backoff fails with its measured delay.
+#[then(
+    expr = "client {string} subscription {string} is active again within {string} of timestamp \
+            placeholder {string}"
+)]
+async fn subscription_is_active_again_within(
+    world: &mut ScenarioWorld,
+    client_name: String,
+    subscription: String,
+    bound: String,
+    anchor: String,
+) {
+    let bound = parse_duration_text(&bound).assured("a valid delay bound");
+    let client_name = expand_placeholders(world, &client_name);
+    let name = SubscriptionName::parse(&subscription).assured("a valid subscription name");
+    let client = world
+        .transaction_clients
+        .get(&client_name)
+        .assured("the preceding step connected this client")
+        .clone();
+    let reading = client.clone();
+    let logged_client = client_name.clone();
+    let reader = AbortOnDropHandle::new(nervix_primitives::task::spawn(async move {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            match reading.next_subscription().await {
+                Ok(SubscriptionEvent::RestorationFailed(failure)) => {
+                    append_cucumber_log_line(&format!(
+                        "refused subscription restoration: client={logged_client} {failure:?}"
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    append_cucumber_log_line(&format!(
+                        "subscription reader of client {logged_client} ended: {error:?}"
+                    ));
+                    return;
+                }
+            }
+        }
+    }));
+    let what = format!("subscription '{subscription}' of client '{client_name}'");
+    let delay = measured_restoration_delay(
+        world,
+        &anchor,
+        &what,
+        || {
+            matches!(
+                client.subscription_lifecycle(&name),
+                Some(SubscriptionLifecycle::Active(_))
+            )
+        },
+        || format!("{:?}", client.subscription_lifecycle(&name)),
+    )
+    .await;
+    drop(reader);
+    assert!(
+        delay < bound,
+        "{what} was active again {delay:?} after timestamp placeholder '{anchor}', not within \
+         {bound:?}"
+    );
+}

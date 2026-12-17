@@ -9,10 +9,11 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::{
     ArchiveDigest, BackupArchiveSummary, BackupDownloadError, BackupResources, ClientError,
     CommandDisposition, CommandExecutionReference, CommandOutcome, Diagnostic, LeaderRedirect,
-    OutcomeOrigin, RestoreArchive, RestoreMode, RestoreReport, RestoreStep, RestoreStepOutcome,
-    RestoreStepReport, RestoredDomain, RowSchema, SourceSpan, SubscriptionEvent,
-    SubscriptionHandle, SubscriptionInterruption, SubscriptionOpened, SubscriptionRestorationCause,
-    SubscriptionRestorationFailure, SubscriptionRowsEvent, UnknownOutcomeCause,
+    OutcomeOrigin, RestorationWait, RestoreArchive, RestoreMode, RestoreReport, RestoreStep,
+    RestoreStepOutcome, RestoreStepReport, RestoredDomain, RowSchema, SourceSpan,
+    SubscriptionEvent, SubscriptionHandle, SubscriptionInterruption, SubscriptionOpened,
+    SubscriptionRestorationCause, SubscriptionRestorationFailure, SubscriptionRowsEvent,
+    UnknownOutcomeCause,
     wire::{
         CellWriter, RequestRejection, RowParametrization, RowsSkippedCause, ServerEvent,
         ServerMessage, SessionLimits, SubscriptionDeliveryLost, SubscriptionEndReason,
@@ -25,18 +26,18 @@ use nervix_primitives::{sync::Arc, time::Instant};
 
 use crate::{
     CellState, Disposition, EndReason, Event, EventKind, FailureKind, FieldType, Outcome,
-    RestorationCause, Schema, nx_cancel_free, nx_cancel_new, nx_cancel_trigger,
-    nx_cancel_with_deadline, nx_connect_options_basic_auth, nx_connect_options_free,
-    nx_connect_options_new, nx_error_execution_reference, nx_error_free, nx_error_kind_of,
-    nx_error_message, nx_event_cell_varlen, nx_event_column_fixed, nx_event_column_states,
-    nx_event_column_varlen, nx_event_end_reason, nx_event_frame, nx_event_kind_of,
-    nx_event_release, nx_event_restoration_cause, nx_event_restoration_message,
-    nx_event_restoration_retry_after, nx_event_retain, nx_event_row_count, nx_event_schema,
-    nx_event_subscription, nx_execution_free, nx_outcome_backup, nx_outcome_diagnostic,
-    nx_outcome_diagnostic_count, nx_outcome_disposition, nx_outcome_execution_reference,
-    nx_outcome_free, nx_outcome_message, nx_outcome_restore, nx_outcome_schema,
-    nx_outcome_subscription, nx_schema_field, nx_schema_field_count, nx_schema_free,
-    nx_schema_parametrizer, nx_session_connect, nx_session_free,
+    RestorationCause, RestorationWaitKind, Schema, nx_cancel_free, nx_cancel_new,
+    nx_cancel_trigger, nx_cancel_with_deadline, nx_connect_options_basic_auth,
+    nx_connect_options_free, nx_connect_options_new, nx_error_execution_reference, nx_error_free,
+    nx_error_kind_of, nx_error_message, nx_event_cell_varlen, nx_event_column_fixed,
+    nx_event_column_states, nx_event_column_varlen, nx_event_end_reason, nx_event_frame,
+    nx_event_kind_of, nx_event_release, nx_event_restoration_cause, nx_event_restoration_message,
+    nx_event_restoration_retry_after, nx_event_restoration_wait, nx_event_retain,
+    nx_event_row_count, nx_event_schema, nx_event_subscription, nx_execution_free,
+    nx_outcome_backup, nx_outcome_diagnostic, nx_outcome_diagnostic_count, nx_outcome_disposition,
+    nx_outcome_execution_reference, nx_outcome_free, nx_outcome_message, nx_outcome_restore,
+    nx_outcome_schema, nx_outcome_subscription, nx_schema_field, nx_schema_field_count,
+    nx_schema_free, nx_schema_parametrizer, nx_session_connect, nx_session_free,
 };
 
 mod batches;
@@ -766,7 +767,7 @@ fn every_event_kind_reports_its_subscription_and_count() {
                 subscription: handle(),
                 cause: SubscriptionRestorationCause::Unavailable,
                 message: "the serving node is catching up with committed domain state".to_string(),
-                retry_after: Duration::from_secs(2),
+                wait: RestorationWait::Announcement,
             }),
             EventKind::RestorationFailed,
             0,
@@ -902,9 +903,19 @@ fn a_subscription_restoration_failure_exposes_its_message_and_retry_wait() {
     let failed = Shared::new(SubscriptionEvent::RestorationFailed(
         SubscriptionRestorationFailure {
             subscription: handle(),
+            cause: SubscriptionRestorationCause::Unavailable,
+            message: "the serving node could not open it now".to_string(),
+            wait: RestorationWait::Retry {
+                after: Duration::from_millis(250),
+            },
+        },
+    ));
+    let announced = Shared::new(SubscriptionEvent::RestorationFailed(
+        SubscriptionRestorationFailure {
+            subscription: handle(),
             cause: SubscriptionRestorationCause::InTransaction,
             message: "session holds a transaction".to_string(),
-            retry_after: Duration::from_millis(250),
+            wait: RestorationWait::TransactionEnd,
         },
     ));
     let other = Shared::new(SubscriptionEvent::Interrupted(SubscriptionInterruption {
@@ -913,10 +924,11 @@ fn a_subscription_restoration_failure_exposes_its_message_and_retry_wait() {
     let mut message = ptr::null();
     let mut len = 0;
     let mut nanos = 0;
-    // SAFETY: both events are live and every non-null out-parameter is writable.
+    let mut wait = RestorationWaitKind::Announcement;
+    // SAFETY: every event is live and every non-null out-parameter is writable.
     unsafe {
         succeeded(nx_event_restoration_message(
-            failed.0,
+            announced.0,
             &mut message,
             &mut len,
         ));
@@ -924,14 +936,27 @@ fn a_subscription_restoration_failure_exposes_its_message_and_retry_wait() {
             slice::from_raw_parts(message, len),
             b"session holds a transaction"
         );
+        succeeded(nx_event_restoration_wait(failed.0, &mut wait));
+        assert_eq!(wait, RestorationWaitKind::Retry);
         succeeded(nx_event_restoration_retry_after(failed.0, &mut nanos));
         assert_eq!(nanos, 250_000_000);
+        succeeded(nx_event_restoration_wait(announced.0, &mut wait));
+        assert_eq!(wait, RestorationWaitKind::TransactionEnd);
+        assert_eq!(
+            failure_kind(nx_event_restoration_retry_after(announced.0, &mut nanos)),
+            FailureKind::Type,
+            "a wait for an event has no declared retry to read"
+        );
         assert_eq!(
             failure_kind(nx_event_restoration_message(
                 other.0,
                 &mut message,
                 &mut len
             )),
+            FailureKind::Type,
+        );
+        assert_eq!(
+            failure_kind(nx_event_restoration_wait(other.0, &mut wait)),
             FailureKind::Type,
         );
         assert_eq!(
@@ -952,6 +977,10 @@ fn a_subscription_restoration_failure_exposes_its_message_and_retry_wait() {
                 &mut message,
                 ptr::null_mut()
             )),
+            FailureKind::InvalidArgument,
+        );
+        assert_eq!(
+            failure_kind(nx_event_restoration_wait(failed.0, ptr::null_mut())),
             FailureKind::InvalidArgument,
         );
         assert_eq!(

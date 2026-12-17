@@ -3749,6 +3749,10 @@ fn apply_event(
             signals.terminal_lines.update(|lines| lines.push(line));
             SessionStep::Continue
         }
+        // The console sends a refused subscription again on its own schedule, so the server's
+        // announcement that it can be sent again changes nothing yet; Event Waits 28 moves the
+        // console onto it.
+        ServerEvent::RefusedOpenAvailable(_) => SessionStep::Continue,
         ServerEvent::SessionEnding(ending) => match ending.reason {
             SessionEndReason::ServerShuttingDown => {
                 signals.terminal_lines.update(|lines| {
@@ -4316,7 +4320,7 @@ fn apply_subscribe_outcome(
                 signals.create.completed(attempt, draft_revision);
             }
         }
-        SubscribeDisposition::Refused(refusal) => {
+        SubscribeDisposition::Refused { refusal, .. } => {
             let reason = message.clone();
             let lines = failed_lines(message, diagnostics, statement);
             fail_subscription_start(signals, tab_id, origin, Some(refusal), lines);
@@ -10955,7 +10959,10 @@ mod tests {
                 &mut requests,
                 console_start(1),
                 SubscribeOutcome {
-                    disposition: SubscribeDisposition::Refused(SubscriptionRefusal::Unavailable),
+                    disposition: SubscribeDisposition::Refused {
+                        refusal: SubscriptionRefusal::Unavailable,
+                        recovery: nervix_client_wire::RefusalRecovery::Retry,
+                    },
                     message: "relay is unavailable".to_string(),
                     diagnostics: Vec::new(),
                 },
@@ -10981,7 +10988,10 @@ mod tests {
                 &mut requests,
                 console_start(1),
                 SubscribeOutcome {
-                    disposition: SubscribeDisposition::Refused(SubscriptionRefusal::Unavailable),
+                    disposition: SubscribeDisposition::Refused {
+                        refusal: SubscriptionRefusal::Unavailable,
+                        recovery: nervix_client_wire::RefusalRecovery::Retry,
+                    },
                     message: "leader is changing".to_string(),
                     diagnostics: Vec::new(),
                 },
@@ -11446,7 +11456,10 @@ mod tests {
                 &mut requests,
                 console_start(1),
                 SubscribeOutcome {
-                    disposition: SubscribeDisposition::Refused(SubscriptionRefusal::RelayNotFound),
+                    disposition: SubscribeDisposition::Refused {
+                        refusal: SubscriptionRefusal::RelayNotFound,
+                        recovery: nervix_client_wire::RefusalRecovery::Retry,
+                    },
                     message: "stream 'orders' does not exist in domain 'tenant'".to_string(),
                     diagnostics: Vec::new(),
                 },

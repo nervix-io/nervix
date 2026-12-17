@@ -301,10 +301,12 @@ opening it.
 
 `RESTORATION_FAILED` says the new session refused for now to open the subscription again, for
 example because the node it reached has not caught up with the cluster yet. Its
-`restoration_failure` carries the `RestorationCause`, the server's message and how long the session
-waits before it tries again; the subscription stays and the session keeps trying. The suite asks
-its scenario to refuse one restoration, checks those details, then reads rows after a later attempt
-succeeds:
+`restoration_failure` carries the `RestorationCause`, the server's message and the
+`RestorationWait` the session waits for before it tries again: `ANNOUNCEMENT` from the server,
+`TRANSACTION_END` of the session's transaction, `REQUEST_ANSWERED` for another of its requests, or a
+declared `RETRY`, the only wait whose `retry_after_nanos` is not `None`. The subscription stays and
+the session keeps trying. The suite asks its scenario to refuse one restoration with nothing to
+announce its end, checks those details, then reads rows after a later attempt succeeds:
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_subscriptions.py:restoration_failed}}
@@ -367,9 +369,11 @@ attaches again on its next session, and reports the clock again with a `STATE` e
 
 When the new session refuses for now to attach the clock again, a `RESTORATION_FAILED` event carries
 the same `RestorationFailure` a subscription's does, with `IN_TRANSACTION`, `REJECTED` or `FAILED` as
-its cause, the refusal message and a positive retry wait in nanoseconds. Keep following the clock:
-the library retries and reports `STATE` when the attachment is restored. The suite provokes an
-`IN_TRANSACTION` refusal before these checks:
+its cause, the refusal message and its wait, never `ANNOUNCEMENT`. A transaction's refusal waits
+for `TRANSACTION_END` and has no retry length; a session that holds no transaction sends it again at
+once. Keep following the clock: the library attaches it again once the wait ends and reports `STATE`
+when the attachment is restored. The suite provokes an `IN_TRANSACTION` refusal of a session that
+holds no transaction before these checks:
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_clocks.py:clock_restoration_failed}}

@@ -166,6 +166,14 @@ public final class VocabularyTests {
         assertEquals(6, Nervix.RestorationCause.REJECTED.code());
         assertEquals(7, Nervix.RestorationCause.FAILED.code());
 
+        assertArrayEquals(new Nervix.RestorationWait[] {
+            Nervix.RestorationWait.ANNOUNCEMENT, Nervix.RestorationWait.TRANSACTION_END, Nervix.RestorationWait.REQUEST_ANSWERED, Nervix.RestorationWait.RETRY
+        }, Nervix.RestorationWait.values());
+        assertEquals(1, Nervix.RestorationWait.ANNOUNCEMENT.code());
+        assertEquals(2, Nervix.RestorationWait.TRANSACTION_END.code());
+        assertEquals(3, Nervix.RestorationWait.REQUEST_ANSWERED.code());
+        assertEquals(4, Nervix.RestorationWait.RETRY.code());
+
         assertArrayEquals(new Nervix.ClockEndReason[] {
             Nervix.ClockEndReason.DOMAIN_REMOVED
         }, Nervix.ClockEndReason.values());
@@ -339,10 +347,13 @@ public final class VocabularyTests {
         var level = new Nervix.FieldLevel(Nervix.FieldType.FIXED_LIST, 2);
         assertEquals(Nervix.FieldType.FIXED_LIST, level.type());
         assertEquals(2, level.length());
-        var failure = new Nervix.RestorationFailure(Nervix.RestorationCause.UNAVAILABLE, "unavailable", 10);
+        var failure = new Nervix.RestorationFailure(Nervix.RestorationCause.UNAVAILABLE, "unavailable", Nervix.RestorationWait.RETRY, 10L);
         assertEquals(Nervix.RestorationCause.UNAVAILABLE, failure.cause());
         assertEquals("unavailable", failure.message());
-        assertEquals(10, failure.waitNanos());
+        assertEquals(Nervix.RestorationWait.RETRY, failure.restorationWait());
+        assertEquals(10L, failure.retryAfterNanos());
+        var announced = new Nervix.RestorationFailure(Nervix.RestorationCause.UNAVAILABLE, "unavailable", Nervix.RestorationWait.ANNOUNCEMENT, null);
+        assertNull(announced.retryAfterNanos());
         var diagnostic = new Nervix.Diagnostic("expected a statement", new long[] {0, 1});
         assertEquals("expected a statement", diagnostic.message());
         assertArrayEquals(new long[] {0, 1}, diagnostic.span());

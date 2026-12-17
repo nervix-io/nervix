@@ -448,13 +448,6 @@ reason = "A benchmark participant measures concurrent synchronous capture outsid
 [[permission]]
 bound = "Each test or model creates its fixed finite participants for one case and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."
 items = ["thread::spawn"]
-owner = "Relay branch-presence publication Shuttle checks."
-path = "src/runtime/relay_branch_presence_shuttle_tests.rs"
-reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
-
-[[permission]]
-bound = "Each test or model creates its fixed finite participants for one case and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."
-items = ["thread::spawn"]
 owner = "Remote-dispatch assignment and delivery Shuttle checks."
 path = "src/runtime/remote_dispatch_shuttle_tests.rs"
 reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."

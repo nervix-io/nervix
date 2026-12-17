@@ -46,20 +46,20 @@ use crate::{
     DomainClockAttachDisposition, DomainClockAttachOutcome, DomainClockAttachRefusal,
     DomainClockAttachmentEndReason, DomainClockAttachmentEnded, DomainClockDetachDisposition,
     DomainClockDetachOutcome, DomainClockObserved, DomainClockTicked, DomainPaceChoice,
-    EmitterBatchReceived, EmitterCloseDisposition, EmitterOpened, EmitterSettlement,
-    LeaderRedirect, NodeEndpoints, NoticeKind, NoticeLevel, OpenEmitterDisposition,
-    OpenEmitterOutcome, OpenIngestorDisposition, OpenIngestorOutcome, OutcomeOrigin,
-    ProducerAdmissionChanged, ProducerCreditDisposition, ProducerCreditOutcome,
+    EmitterBatchReceived, EmitterCloseDisposition, EmitterOpenRefusal, EmitterOpened,
+    EmitterSettlement, LeaderRedirect, NodeEndpoints, NoticeKind, NoticeLevel,
+    OpenEmitterDisposition, OpenEmitterOutcome, OpenIngestorDisposition, OpenIngestorOutcome,
+    OutcomeOrigin, ProducerAdmissionChanged, ProducerCreditDisposition, ProducerCreditOutcome,
     ProducerCreditRefusal, ProducerEnded, ProducerOpened, ReadEmitterBatchOutcome,
-    ReadEmitterDisposition, Reply, ReplyBody, ReplyDelivery, RequestRejected, RequestRejection,
-    RestoreDisposition, RestoreFrame, RestoreMessage, RestoreReply, RestoreReplyFrame,
-    RestoreStart, RestoreUploadFailure, RowSchema, ServerEvent, ServerFrame, ServerMessage,
-    ServerNotice, SettleEmitterBatchOutcome, SubmissionOutcome, SubscribeDisposition,
-    SubscribeOutcome, SubscriptionEndReason, SubscriptionEnded, SubscriptionOpened,
-    SubscriptionRefusal, SubscriptionType, SuggestOutcome, Suggestion, SuggestionKind,
-    SuggestionStatus, TextEdit, UnknownOutcomeCause, UploadChunk, UploadDisposition, UploadFailure,
-    UploadFrame, UploadMessage, UploadReply, UploadReplyFrame, UploadStart, VerifiedFrame,
-    producer::wire_refusal, restore::RestoreChunk, wire,
+    ReadEmitterDisposition, RefusalRecovery, RefusedOpenAvailable, RefusedOpenKind, Reply,
+    ReplyBody, ReplyDelivery, RequestRejected, RequestRejection, RestoreDisposition, RestoreFrame,
+    RestoreMessage, RestoreReply, RestoreReplyFrame, RestoreStart, RestoreUploadFailure, RowSchema,
+    ServerEvent, ServerFrame, ServerMessage, ServerNotice, SettleEmitterBatchOutcome,
+    SubmissionOutcome, SubscribeDisposition, SubscribeOutcome, SubscriptionEndReason,
+    SubscriptionEnded, SubscriptionOpened, SubscriptionRefusal, SubscriptionType, SuggestOutcome,
+    Suggestion, SuggestionKind, SuggestionStatus, TextEdit, UnknownOutcomeCause, UploadChunk,
+    UploadDisposition, UploadFailure, UploadFrame, UploadMessage, UploadReply, UploadReplyFrame,
+    UploadStart, VerifiedFrame, producer::wire_refusal, restore::RestoreChunk, wire,
 };
 
 /// The corpus opening's pacing: values distinct from every default and from each other, and a
@@ -191,6 +191,12 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
     }
     .encode(&limits())
     .assured("a corpus producer frame fits the default limits");
+    let refused_open_available = RefusedOpenAvailable {
+        kind: RefusedOpenKind::Consumer,
+        request_id: request(22),
+    }
+    .encode(&limits())
+    .assured("a corpus refused-open frame fits the default limits");
     let producer_ended = ProducerEnded {
         producer: producer(),
         reason: ClientProducerEndReason::Relocated,
@@ -933,6 +939,19 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             ),
         ),
         (
+            "server_emitter_refused.nxsm",
+            reply(
+                22,
+                ReplyBody::OpenEmitter(OpenEmitterOutcome {
+                    disposition: OpenEmitterDisposition::Refused {
+                        refusal: EmitterOpenRefusal::EndpointUnavailable,
+                        recovery: RefusalRecovery::Announced,
+                    },
+                    message: "emitter 'app_output' is not running on node-2".to_string(),
+                }),
+            ),
+        ),
+        (
             "server_emitter_settled.nxsm",
             reply(
                 24,
@@ -967,9 +986,10 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             reply(
                 19,
                 ReplyBody::OpenIngestor(OpenIngestorOutcome {
-                    disposition: OpenIngestorDisposition::Refused(
-                        ClientProducerRefusal::SchemaMismatch,
-                    ),
+                    disposition: OpenIngestorDisposition::Refused {
+                        refusal: ClientProducerRefusal::SchemaMismatch,
+                        recovery: RefusalRecovery::Retry,
+                    },
                     message: "field 'card' differs in sensitivity".to_string(),
                 }),
             ),
@@ -1055,6 +1075,10 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             ),
         ),
         ("server_producer_ended.nxsm", producer_ended.into_bytes()),
+        (
+            "server_refused_open_available.nxsm",
+            refused_open_available.into_bytes(),
+        ),
         (
             "server_rejected.nxsm",
             reply(
@@ -1161,7 +1185,10 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             reply(
                 26,
                 ReplyBody::Subscribe(SubscribeOutcome {
-                    disposition: SubscribeDisposition::Refused(SubscriptionRefusal::RelayNotFound),
+                    disposition: SubscribeDisposition::Refused {
+                        refusal: SubscriptionRefusal::RelayNotFound,
+                        recovery: RefusalRecovery::Retry,
+                    },
                     message: "stream 'orders' does not exist in domain 'tenant'".to_string(),
                     diagnostics: vec![Diagnostic {
                         message: "stream 'orders' not found".to_string(),
@@ -1688,12 +1715,13 @@ fn render_server(message: &ServerMessage, lines: &mut Vec<String>) {
                     schema_lines(&opened.schema, lines);
                 }
                 ReplyBody::Subscribe(SubscribeOutcome {
-                    disposition: SubscribeDisposition::Refused(refusal),
+                    disposition: SubscribeDisposition::Refused { refusal, recovery },
                     message,
                     diagnostics,
                 }) => {
                     lines.push(format!(
-                        "REPLY {id} SUBSCRIBE_REFUSED refusal={refusal:?} message={}",
+                        "REPLY {id} SUBSCRIBE_REFUSED refusal={refusal:?} recovery={} message={}",
+                        schema_name(wire::RefusalRecovery::from(*recovery).variant_name()),
                         text(message)
                     ));
                     for diagnostic in diagnostics {
@@ -1751,11 +1779,14 @@ fn render_server(message: &ServerMessage, lines: &mut Vec<String>) {
                     OpenIngestorDisposition::Opened(opened) => {
                         producer_lines(id.get(), opened, &outcome.message, lines);
                     }
-                    OpenIngestorDisposition::Refused(refusal) => lines.push(format!(
-                        "REPLY {id} INGESTOR_REFUSED refusal={} message={}",
-                        schema_name(wire::ProducerRefusal::from(*refusal).variant_name()),
-                        text(&outcome.message)
-                    )),
+                    OpenIngestorDisposition::Refused { refusal, recovery } => {
+                        lines.push(format!(
+                            "REPLY {id} INGESTOR_REFUSED refusal={} recovery={} message={}",
+                            schema_name(wire::ProducerRefusal::from(*refusal).variant_name()),
+                            schema_name(wire::RefusalRecovery::from(*recovery).variant_name()),
+                            text(&outcome.message)
+                        ));
+                    }
                 },
                 ReplyBody::ProducerCredit(outcome) => match outcome.disposition {
                     ProducerCreditDisposition::Granted => lines.push(format!(
@@ -1806,11 +1837,14 @@ fn render_server(message: &ServerMessage, lines: &mut Vec<String>) {
                             lines.push(field_line("FIELD", field));
                         }
                     }
-                    OpenEmitterDisposition::Refused(refusal) => lines.push(format!(
-                        "REPLY {id} EMITTER_REFUSED refusal={} message={}",
-                        schema_name(wire::EmitterOpenRefusal::from(*refusal).variant_name()),
-                        text(&outcome.message)
-                    )),
+                    OpenEmitterDisposition::Refused { refusal, recovery } => {
+                        lines.push(format!(
+                            "REPLY {id} EMITTER_REFUSED refusal={} recovery={} message={}",
+                            schema_name(wire::EmitterOpenRefusal::from(*refusal).variant_name()),
+                            schema_name(wire::RefusalRecovery::from(*recovery).variant_name()),
+                            text(&outcome.message)
+                        ));
+                    }
                 },
                 ReplyBody::ReadEmitterBatch(outcome) => match &outcome.disposition {
                     ReadEmitterDisposition::Batch(batch) => lines.push(format!(
@@ -1930,6 +1964,13 @@ fn render_server(message: &ServerMessage, lines: &mut Vec<String>) {
                 "EVENT DOMAIN_CLOCK_ENDED domain={} reason={:?}",
                 ended.domain.as_str(),
                 ended.reason
+            ));
+        }
+        ServerMessage::Event(ServerEvent::RefusedOpenAvailable(available)) => {
+            lines.push(format!(
+                "EVENT REFUSED_OPEN_AVAILABLE kind={} request={}",
+                schema_name(wire::RefusedOpenKind::from(available.kind).variant_name()),
+                available.request_id
             ));
         }
         ServerMessage::Event(ServerEvent::ProducerAdmissionChanged(changed)) => {

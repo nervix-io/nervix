@@ -218,7 +218,7 @@ impl Client {
                             };
                             let description = match outcome.disposition {
                                 OpenEmitterDisposition::Opened(opened) => *opened,
-                                OpenEmitterDisposition::Refused(refusal) => {
+                                OpenEmitterDisposition::Refused { refusal, .. } => {
                                     return Err(Report::new(ClientError::ConsumerRefused {
                                         refusal,
                                         message: outcome.message,
