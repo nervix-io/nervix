@@ -3278,9 +3278,10 @@ async fn deleting_an_unknown_subscription_on_a_closed_session_asks_a_new_session
         .reply(
             request.request_id,
             ReplyBody::Subscribe(SubscribeOutcome {
-                disposition: SubscribeDisposition::Refused(
-                    crate::SubscriptionRefusal::RelayNotFound,
-                ),
+                disposition: SubscribeDisposition::Refused {
+                    refusal: crate::SubscriptionRefusal::RelayNotFound,
+                    recovery: nervix_client_wire::RefusalRecovery::Retry,
+                },
                 message: "relay 'orders' does not exist".to_string(),
                 diagnostics: Vec::new(),
             }),
@@ -3574,13 +3575,14 @@ async fn a_refused_clock_restoration_is_repeated_on_the_same_session() {
             domain: domain("tenant"),
             cause: crate::DomainClockRestorationCause::InTransaction,
             message: "the session holds a transaction".to_string(),
-            retry_after: Duration::from_secs(1),
+            wait: crate::RestorationWait::TransactionEnd,
         })
     );
+    // The client holds no transaction, so the wait for its end is already over.
     let request = restored.next_request().await;
     assert!(
         matches!(request.request, ClientRequest::AttachDomainClock(_)),
-        "a refused restoration is sent again on the same session"
+        "a refused restoration is sent again on the same session once no transaction is open"
     );
     restored
         .reply(
@@ -3599,7 +3601,7 @@ async fn a_refused_clock_restoration_is_repeated_on_the_same_session() {
     let crate::DomainClockEvent::RestorationFailed(rejected) = rejected else {
         panic!("a rejected restoration is reported as a failed restoration: {rejected:?}");
     };
-    assert_eq!(rejected.retry_after, Duration::from_secs(2));
+    assert_eq!(rejected.wait, crate::RestorationWait::RequestAnswered);
     assert_eq!(
         rejected.cause,
         crate::DomainClockRestorationCause::Rejected(
@@ -3610,10 +3612,22 @@ async fn a_refused_clock_restoration_is_repeated_on_the_same_session() {
         rejected.message,
         "the session already has 64 requests in flight"
     );
+    // Another request of the client is answered, which frees a place among those in flight.
+    let listing = client.clone();
+    let listed = nervix_primitives::task::spawn(async move { listing.list_domains().await });
+    let request = restored.next_request().await;
+    assert!(matches!(request.request, ClientRequest::ListDomains));
+    restored
+        .reply(request.request_id, super::domain_list_reply(), &limits())
+        .await;
+    within_deadline(listed)
+        .await
+        .assured("the listing task completes")
+        .assured("the listing is answered");
     let request = restored.next_request().await;
     assert!(
         matches!(request.request, ClientRequest::AttachDomainClock(_)),
-        "a rejected restoration is sent again on the same session"
+        "a rejected restoration is sent again on the same session once a request is answered"
     );
     let stopped = clock_in(2, crate::DomainClockObservedState::Stopped);
     restored

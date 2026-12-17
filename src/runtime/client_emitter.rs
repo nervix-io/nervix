@@ -350,6 +350,11 @@ impl ClientEmitterEndpoint {
         }
     }
 
+    /// Whether the endpoint's delivery owner still takes consumers.
+    pub(crate) fn takes_consumers(&self) -> bool {
+        !self.commands.is_closed()
+    }
+
     pub(crate) fn description(&self) -> ClientEmitterDescription {
         self.description.clone()
     }
@@ -468,6 +473,20 @@ impl ClientEmitterEndpoint {
 }
 
 impl Runtime {
+    /// Whether this node executes `emitter` of `domain` as a client emitter that takes consumers
+    /// now.
+    pub(crate) fn executes_client_emitter(
+        &self,
+        domain: &DomainName,
+        emitter: &EmitterName,
+    ) -> bool {
+        let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Emitter, emitter.clone());
+        let Some(endpoint) = self.inner.client_emitters.get(&key) else {
+            return false;
+        };
+        endpoint.takes_consumers()
+    }
+
     pub(crate) async fn open_client_consumer(
         &self,
         domain: &DomainName,

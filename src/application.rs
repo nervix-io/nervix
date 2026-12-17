@@ -60,6 +60,7 @@ pub use cli_values::{HumanBytes, HumanDuration, InternalTransportMode, RefusedCl
 #[cfg(test)]
 use cli_values::{parse_human_bytes, parse_human_duration, parse_trace_sample_ratio};
 use client_consumers::ClientConsumerRouter;
+use client_endpoint_availability::ClientEndpointAvailability;
 use client_producers::ClientProducerRouter;
 use domain_clock::{
     DomainClockAttachmentSenders, DomainClockRetirements, DomainClockTask,
@@ -146,6 +147,7 @@ mod cli_completions;
 mod cli_values;
 mod client_consumers;
 mod client_description;
+mod client_endpoint_availability;
 mod client_link_bounds;
 mod client_producers;
 mod client_traffic;
@@ -1095,6 +1097,11 @@ impl Application {
                     settings.operational.links,
                     client_links,
                 ),
+                client_endpoint_availability: ClientEndpointAvailability::new(
+                    runtime.clone(),
+                    interconnect.clone(),
+                    consensus.proposer().local_node_id().clone(),
+                ),
                 service_tasks: ServiceTasks::default(),
                 authentication_pacing: SessionServiceImpl::new_authentication_pacing(
                     &settings.operational.control_plane,
@@ -1887,6 +1894,11 @@ impl Application {
             .inner
             .client_consumers
             .serve_links(&interconnect)
+            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+        service
+            .inner
+            .client_endpoint_availability
+            .serve(&interconnect)
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
         let describe_ingestor_service = service.clone();
         interconnect

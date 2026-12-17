@@ -877,7 +877,10 @@ fn a_refused_open_names_its_refusal_and_a_host_argument_is_checked_first() {
         &server,
         request_id,
         ReplyBody::OpenIngestor(OpenIngestorOutcome {
-            disposition: OpenIngestorDisposition::Refused(ClientProducerRefusal::SchemaMismatch),
+            disposition: OpenIngestorDisposition::Refused {
+                refusal: ClientProducerRefusal::SchemaMismatch,
+                recovery: nervix_client_core::wire::RefusalRecovery::Retry,
+            },
             message: "the fields differ".to_string(),
         }),
     );
@@ -899,7 +902,10 @@ fn a_refused_open_names_its_refusal_and_a_host_argument_is_checked_first() {
         &server,
         request_id,
         ReplyBody::OpenEmitter(OpenEmitterOutcome {
-            disposition: OpenEmitterDisposition::Refused(EmitterOpenRefusal::TooManyConsumers),
+            disposition: OpenEmitterDisposition::Refused {
+                refusal: EmitterOpenRefusal::TooManyConsumers,
+                recovery: nervix_client_core::wire::RefusalRecovery::Announced,
+            },
             message: String::new(),
         }),
     );

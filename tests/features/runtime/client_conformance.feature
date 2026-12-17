@@ -342,7 +342,7 @@ Feature: Cross-language client conformance
       | c++     | 1            |
       | c++     | 3            |
 
-  Scenario Outline: A <runtime> client reads the cause, message and retry wait of a restoration refused for now
+  Scenario Outline: A <runtime> client reads the cause, message and typed wait of a restoration refused for now
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -362,7 +362,7 @@ Feature: Cross-language client conformance
       """
       SUBSCRIBED
       INTERRUPTED
-      RESTORATION cause=unavailable message=the serving node could not open the subscription now wait=positive
+      RESTORATION cause=unavailable message=the serving node could not open the subscription now wait=retry after=positive
       CHECKS ok
       PASS
       """

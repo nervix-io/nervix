@@ -241,11 +241,13 @@ impl WireValues<'_> {
             }));
         }
         for &refusal in crate::reply::ALL_SUBSCRIPTION_REFUSALS {
-            bodies.push(ReplyBody::Subscribe(SubscribeOutcome {
-                disposition: SubscribeDisposition::Refused(refusal),
-                message: self.arbitrary.string(),
-                diagnostics: self.diagnostics(),
-            }));
+            for &recovery in crate::refused_open::ALL_REFUSAL_RECOVERIES {
+                bodies.push(ReplyBody::Subscribe(SubscribeOutcome {
+                    disposition: SubscribeDisposition::Refused { refusal, recovery },
+                    message: self.arbitrary.string(),
+                    diagnostics: self.diagnostics(),
+                }));
+            }
         }
         for disposition in [
             UnsubscribeDisposition::Deleted(self.subscription()),

@@ -325,6 +325,21 @@ typedef enum nx_restoration_cause {
     NX_RESTORATION_FAILED = 7
 } nx_restoration_cause;
 
+/* What a restoration the session refused for now waits for before the library sends it again. Only
+   RETRY has a length, which the restoration's retry_after accessor reads; every other wait ends at
+   its event. A clock's restoration never waits for ANNOUNCEMENT. */
+typedef enum nx_restoration_wait {
+    /* The server announces when the cause of the refusal has passed. */
+    NX_RESTORATION_WAIT_ANNOUNCEMENT = 1,
+    /* The session's transaction ends. */
+    NX_RESTORATION_WAIT_TRANSACTION_END = 2,
+    /* One of the session's requests in flight has its terminal reply. */
+    NX_RESTORATION_WAIT_REQUEST_ANSWERED = 3,
+    /* Nothing announces the cause's end: the library sends the restoration again after a declared
+       retry, which starts at the restoration backoff and doubles up to its maximum. */
+    NX_RESTORATION_WAIT_RETRY = 4
+} nx_restoration_wait;
+
 /* What a domain clock event reports. */
 typedef enum nx_clock_event_kind {
     /* The serving node's installation of the clock changed, or an attachment the library restored
@@ -865,11 +880,14 @@ nx_error *nx_event_end_reason(const nx_event *event, nx_end_reason *reason);
 /* Why the attempt a RESTORATION_FAILED event reports opened nothing. Fails with NX_ERROR_TYPE for
    an event of another kind, and with NX_ERROR_INVALID_ARGUMENT for a NULL `cause`. */
 nx_error *nx_event_restoration_cause(const nx_event *event, nx_restoration_cause *cause);
-/* Only RESTORATION_FAILED carries these fields. The message is borrowed until the event is
-   released; the wait is nanoseconds. Another kind returns NX_ERROR_TYPE. A missing out-parameter
+/* Only RESTORATION_FAILED carries these fields: the message, borrowed until the event is released,
+   and what the next attempt waits for. Another kind returns NX_ERROR_TYPE. A missing out-parameter
    returns NX_ERROR_INVALID_ARGUMENT. */
 nx_error *nx_event_restoration_message(const nx_event *event, const uint8_t **message,
                                        size_t *message_len);
+nx_error *nx_event_restoration_wait(const nx_event *event, nx_restoration_wait *wait);
+/* The length of a declared retry in nanoseconds. Only a NX_RESTORATION_WAIT_RETRY wait has one;
+   any other wait returns NX_ERROR_TYPE. */
 nx_error *nx_event_restoration_retry_after(const nx_event *event, uint64_t *retry_after_nanos);
 /* Adds a reference. Every reference, including the one `nx_session_next_event` returned, is
    released once with `nx_event_release`; the event and its frame are freed with the last one. */
@@ -932,11 +950,14 @@ nx_clock_event_kind nx_clock_event_kind_of(const nx_clock_event *event);
 /* The domain whose clock the event concerns. */
 void nx_clock_event_domain(const nx_clock_event *event, const uint8_t **domain,
                            size_t *domain_len);
-/* Only RESTORATION_FAILED carries these fields. The message is borrowed until the event is
-   released; the wait is nanoseconds. Another kind returns NX_ERROR_TYPE. A missing out-parameter
+/* Only RESTORATION_FAILED carries these fields: the message, borrowed until the event is released,
+   and what the next attempt waits for. Another kind returns NX_ERROR_TYPE. A missing out-parameter
    returns NX_ERROR_INVALID_ARGUMENT. */
 nx_error *nx_clock_event_restoration_message(const nx_clock_event *event, const uint8_t **message,
                                              size_t *message_len);
+nx_error *nx_clock_event_restoration_wait(const nx_clock_event *event, nx_restoration_wait *wait);
+/* The length of a declared retry in nanoseconds. Only a NX_RESTORATION_WAIT_RETRY wait has one;
+   any other wait returns NX_ERROR_TYPE. */
 nx_error *nx_clock_event_restoration_retry_after(const nx_clock_event *event,
                                                 uint64_t *retry_after_nanos);
 /* The START generation of a STATE or TICK event: the number of STARTs the domain has committed,
