@@ -64,7 +64,7 @@ use super::{
 pub(super) type ProcessorBranches = BranchRegistry<Option<BranchKey>, ProcessorBranchSlot>;
 
 /// What one key's entry in a processor unit's branch registry holds.
-pub(super) enum ProcessorBranchSlot {
+pub(in crate::runtime) enum ProcessorBranchSlot {
     /// The key's branch runs here.
     Live(ProcessorBranchTask),
     /// The key's branch stopped and its state was released to the unit the current partition count
@@ -103,6 +103,15 @@ impl ProcessorBranchSlot {
             Self::Released(released) => Some(released.incarnation),
         }
     }
+}
+
+/// A processor's part of one branch on this node, held by the branch's parts container: the
+/// slot the processor's unit changes, the key as the branch's latest batch here carried it, with
+/// its current inherited origin, and when this processor last accepted input for the branch.
+pub(in crate::runtime) struct ProcessorBranchPart {
+    pub(in crate::runtime) slot: ProcessorBranchSlot,
+    pub(in crate::runtime) key: BranchKey,
+    pub(in crate::runtime) last_activity: Timestamp,
 }
 
 /// The state a holding unit released for one key, as the claimant received it.

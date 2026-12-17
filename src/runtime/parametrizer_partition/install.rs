@@ -78,6 +78,9 @@ impl Runtime {
             .collect::<Vec<_>>();
         for key in stale {
             if let Some((_, service)) = self.inner.parametrizer_partitions.remove(&key) {
+                // Its followers end with this schedule; waking them lets each notice that its
+                // partition unit no longer runs here.
+                service.supersede();
                 self.inner
                     .previous_parametrizer_partitions
                     .insert((key, service.subject.epoch), service);
@@ -307,16 +310,23 @@ impl Runtime {
                 } else {
                     None
                 };
+                // The branches' parts on this node stay with the branches: the new service's view
+                // holds the containers the replaced one held.
+                let inherited = existing.as_ref().map(|existing| existing.view.load_full());
                 let service = ParametrizerPartitionService::new(
                     subject.clone(),
                     owner,
                     scheduled_owner,
                     partitioning,
                     self.next_branch_place_request(),
+                    inherited.as_deref(),
                 );
                 self.inner
                     .parametrizer_partitions
                     .insert(service_key, service.clone());
+                if let Some(existing) = &existing {
+                    existing.supersede();
+                }
                 if node.unit_executes_on(unit, local_node_id) {
                     self.start_parametrizer_partition_maintenance(&service);
                 }

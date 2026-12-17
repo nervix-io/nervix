@@ -371,10 +371,18 @@ impl Runtime {
         }
         let start = usize::try_from(offset)
             .map_err(|_| RemoteOperationFailure::rejected(subject_failure(subject)))?;
-        if start > view.branches.len() {
+        // The view also holds removed branches whose parts are still stopping on this node. A
+        // page lists only the owner's decisions, which a version fixes; those entries can leave
+        // without a new version, so they are skipped rather than counted.
+        let decided = view
+            .branches
+            .values()
+            .filter(|entry| entry.decision().is_some())
+            .count();
+        if start > decided {
             return Err(RemoteOperationFailure::rejected(subject_failure(subject)));
         }
-        let total = u64::try_from(view.branches.len())
+        let total = u64::try_from(decided)
             .map_err(|_| RemoteOperationFailure::rejected(subject_failure(subject)))?;
         // Derive the page budget from the configured command limit. The other half leaves room
         // for the enclosing interconnect response and its accounting. Encoded keys vary in
@@ -382,15 +390,16 @@ impl Runtime {
         let limit = PoolClass::Commands.payload_limit(&dispatcher.executor) / 2;
         let max_entries = usize::try_from(limit).unwrap_or(usize::MAX)
             / std::mem::size_of::<BranchTableEntryWire>();
-        let mut count = (view.branches.len() - start).min(max_entries.max(1));
+        let mut count = (decided - start).min(max_entries.max(1));
         loop {
             let entries = view
                 .branches
                 .iter()
+                .filter_map(|(key, entry)| Some((key, entry.decision()?)))
                 .skip(start)
                 .take(count)
                 .map(|(key, entry)| BranchTableEntryWire {
-                    key: BranchKey::to_remote_key(&Some(key.clone())),
+                    key: BranchKey::to_remote_key(&Some(key.key().clone())),
                     incarnation: entry.incarnation,
                     draining: entry.draining,
                 })

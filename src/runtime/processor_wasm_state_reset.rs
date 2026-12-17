@@ -86,8 +86,11 @@ pub(super) fn processor_reset_target_keys(
             Some(view) => view
                 .branches
                 .iter()
-                .filter(|(key, entry)| key.fingerprint() == selected && !entry.draining)
-                .map(|(key, _)| Some(key.clone()))
+                .filter(|(key, entry)| {
+                    key.key().fingerprint() == selected
+                        && entry.decision().is_some_and(|decision| !decision.draining)
+                })
+                .map(|(key, _)| Some(key.key().clone()))
                 .collect(),
             None => instances
                 .snapshot_entries()
@@ -103,8 +106,8 @@ pub(super) fn processor_reset_target_keys(
             Some(view) => view
                 .branches
                 .iter()
-                .filter(|(_, entry)| !entry.draining)
-                .map(|(key, _)| Some(key.clone()))
+                .filter(|(_, entry)| entry.decision().is_some_and(|decision| !decision.draining))
+                .map(|(key, _)| Some(key.key().clone()))
                 .collect(),
             None => instances
                 .snapshot_entries()

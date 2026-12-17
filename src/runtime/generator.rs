@@ -361,12 +361,12 @@ impl GeneratorSourceGates {
 }
 
 #[derive(Default)]
-pub(super) struct GeneratorBranchTaskState {
+pub(in crate::runtime) struct GeneratorBranchTaskState {
     pub(super) routes: Vec<GeneratorRouteBranchTaskState>,
 }
 
 #[derive(Default)]
-pub(super) struct GeneratorRouteBranchTaskState {
+pub(in crate::runtime) struct GeneratorRouteBranchTaskState {
     pub(super) flush_timer: BranchBufferTimer,
     pub(super) pending: Vec<RelayMessage>,
     pending_bytes: u64,
