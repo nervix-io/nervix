@@ -217,6 +217,23 @@ fn whole_nodes_replicate_a_resource_after_source_loss_leader_change_and_rejoin()
 }
 
 #[test]
+fn whole_nodes_deliver_a_checkpoint_offer_across_a_broken_link() {
+    Scenario {
+        name: "a replica catches up with the checkpoint it missed while its link was down",
+        fault_plan: "partition the deduplicator's replica, publish a second key and let a save \
+                     offer it, stop every later save, repair the link, wait until the node is the \
+                     replica again, then crash the owner and read both keys from the promoted \
+                     replica",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::ReplicaFreshness)
+    });
+}
+
+#[test]
 fn whole_nodes_forward_consumers_both_ways_between_two_full_nodes() {
     Scenario {
         name: "consumers forwarded both ways between two full nodes",
@@ -328,6 +345,7 @@ enum Check {
     Placement,
     BackupOwnerDeparture,
     Barrier(BarrierFault),
+    ReplicaFreshness,
 }
 
 /// What a barrier waits through while a relay creation applies on every node.
@@ -506,6 +524,7 @@ impl Fixture {
             | Check::ResourceJoin
             | Check::BackupOwnerDeparture
             | Check::Placement
+            | Check::ReplicaFreshness
             | Check::Barrier(_) => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                     fault.apply(simulation, &controls);
@@ -567,6 +586,24 @@ impl Fixture {
         }
         if check == Check::ForwardedConsumers {
             settings.execution.bulk_memory_bytes = Some(ByteUnit::Mebibyte(FORWARDED_BULK_MIB));
+        }
+        if check == Check::ReplicaFreshness {
+            // Checkpoints are saved every second until the scenario stops them, and no replica
+            // asks its owner within the scenario, so a replica holds only what its owner offers.
+            settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(1))
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            settings.runtime = nervix_server::runtime::RuntimeSettings::resolve(
+                Some(Duration::from_secs(1)),
+                None,
+            )
+            .map_err(|report| io::Error::other(report.into_error()))?;
+            settings.runtime.data_plane = nervix_models::DataPlaneSettings::resolve(
+                nervix_models::DataPlaneSettingOverrides {
+                    replication_poll: Some(Duration::from_secs(3600)),
+                    ..Default::default()
+                },
+            )
+            .map_err(|report| io::Error::other(report.into_error()))?;
         }
         if let Check::Barrier(_) = check {
             // Both are longer than a barrier's whole deadline, so a barrier that waited on either
@@ -672,6 +709,9 @@ async fn exercise(
             return forwarded_consumers_plan(trace, &first, &second).await;
         }
         Check::Placement => return placement_fault_plan(trace, faults, pauses, leader).await,
+        Check::ReplicaFreshness => {
+            return replica_freshness_plan(trace, [&first, &second, &third], faults, leader).await;
+        }
         Check::Barrier(fault) => {
             return barrier_fault_plan(
                 trace,
@@ -1938,6 +1978,147 @@ async fn fault_plan(
     trace.record(
         "observer",
         format!("deduplicator on {destination} kept its key after the move"),
+    );
+    Ok(())
+}
+
+/// The deduplicator's owner saves a second key while its replica is cut off from every peer, and
+/// offers the checkpoint, which never arrives. Every later save stops before the link returns, and
+/// the replica never asks within the scenario, so it holds the key only because its owner offers
+/// it again when the link returns, or when the replica, back in the schedule, says it takes
+/// offers again: nothing offers on a timer. After the owner crashes, the promoted replica serves
+/// both keys.
+async fn replica_freshness_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; NODES.len()],
+    faults: mpsc::Sender<FaultRequest>,
+    leader: ClusterNodeName,
+) -> io::Result<()> {
+    let [first, ..] = sessions;
+    let coordinator = host_name(&leader)?;
+    // The leader takes no unit, so neither the owner nor the replica is the node that decides the
+    // failover.
+    command(first, &format!("CORDON NODE {coordinator};")).await?;
+    command(first, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    first.set_domain(Some(domain())).await;
+    command(first, "BEGIN;").await?;
+    command(first, GRAPH).await?;
+    command(first, "COMMIT;").await?;
+    command(first, "START;").await?;
+    publish(first, EVENT_KEY).await?;
+    let page = wait_for_state(first, None).await?;
+    let owner = page
+        .units
+        .first()
+        .assured("the running deduplicator reports a unit")
+        .owner
+        .clone();
+    let described = command(first, "DESCRIBE DEDUPLICATOR dedupe;").await?;
+    let replica = described
+        .message
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("replicas: "))
+        .and_then(|replicas| replicas.split(',').map(str::trim).find(|name| *name != "-"))
+        .ok_or_else(|| io::Error::other("the deduplicator has no replica"))?
+        .to_owned();
+    let replica_host = NODES
+        .into_iter()
+        .find(|name| *name == replica)
+        .ok_or_else(|| io::Error::other(format!("the replica {replica} is no fixture node")))?;
+    let owner_host = host_name(&owner)?;
+    trace.record(
+        "observer",
+        format!("deduplicator owned by {owner_host} with replica {replica_host}"),
+    );
+    // The ingestor and both relays run beside the owner, so cutting the replica off leaves the
+    // owner its input and its output.
+    for relocation in [
+        format!("RELOCATE INGESTOR ingest ONTO NODE {owner_host} IGNORE PREFERENCES;"),
+        format!("RELOCATE RELAY inbound ONTO NODE {owner_host} IGNORE PREFERENCES;"),
+        format!("RELOCATE RELAY deduped ONTO NODE {owner_host} IGNORE PREFERENCES;"),
+    ] {
+        consume_budget().await;
+        command(first, &relocation).await?;
+    }
+    request(&faults, Fault::Partition(replica_host)).await?;
+    publish(first, EVENT_KEY + 1).await?;
+    // A one-second save takes the key and offers it to the replica, whose link is down.
+    sleep(Duration::from_secs(3)).await;
+    command(
+        first,
+        "ALTER CLUSTER SET RUNTIME_STATE_SNAPSHOT_INTERVAL = 1h;",
+    )
+    .await?;
+    trace.record(
+        "observer",
+        format!("saved a second key while {replica_host} was cut off, then stopped saving"),
+    );
+    request(&faults, Fault::Repair(replica_host)).await?;
+    // While cut off, the replica left the schedule. Once it is the replica again it says it takes
+    // offers, and the owner offers it the checkpoint it missed.
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            if let Ok(described) = command(first, "DESCRIBE DEDUPLICATOR dedupe;").await
+                && described.message.lines().any(|line| {
+                    line.trim()
+                        .strip_prefix("replicas: ")
+                        .is_some_and(|replicas| {
+                            replicas.split(',').any(|name| name.trim() == replica)
+                        })
+                })
+            {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("{replica_host} never became the replica again")))?;
+    trace.record("observer", format!("{replica_host} is the replica again"));
+    // Delivering the offer and one catch-up round take well under this.
+    sleep(Duration::from_secs(5)).await;
+    let (_, survivor) = NODES
+        .into_iter()
+        .zip(sessions)
+        .find(|(name, _)| *name != owner_host)
+        .assured("two of the three nodes survive the owner");
+    survivor.set_domain(Some(domain())).await;
+    request(&faults, Fault::Crash(owner_host)).await?;
+    trace.record("observer", format!("crashed owner {owner_host}"));
+    let promoted: ClusterNodeName = replica.parse().assured("the replica is a valid node name");
+    let last_seen = StdArc::new(nervix_primitives::sync::blocking::Mutex::new(String::new()));
+    let seen = last_seen.clone();
+    timeout(READY, async move {
+        loop {
+            consume_budget().await;
+            match command(survivor, "SHOW DEDUPLICATOR dedupe STATE;").await {
+                Ok(outcome) => {
+                    if let Some(state) = outcome.state
+                        && let StateInspectionResult::Page(page) = state.result
+                    {
+                        let owner = page.units.first().map(|unit| unit.owner.clone());
+                        *seen.lock() = format!("rows {} owner {owner:?}", page.counts.rows);
+                        if page.counts.rows == 2 && owner.as_ref() == Some(&promoted) {
+                            return;
+                        }
+                    }
+                }
+                Err(error) => *seen.lock() = error.to_string(),
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other(format!(
+            "the promoted replica never served both keys its owner published; last seen: {}",
+            last_seen.lock()
+        ))
+    })?;
+    trace.record(
+        "observer",
+        format!("{replica_host} took over with both keys"),
     );
     Ok(())
 }

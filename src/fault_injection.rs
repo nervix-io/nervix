@@ -132,6 +132,7 @@ mod shutdown_handoff;
 mod standalone_transaction;
 mod start_placement;
 mod state_count_answer;
+mod state_replica_offers;
 mod stop_delays;
 mod storage_keys;
 mod subscription_opening;
@@ -2113,26 +2114,6 @@ impl FaultInjection {
         }
     }
 
-    /// Make every replica task that starts wait for its owner's first offer instead of
-    /// synchronizing at once.
-    pub fn skip_state_replica_first_synchronization(&self) {
-        self.inner
-            .state_replicas_skip_first_synchronization
-            .store(true, Ordering::Release);
-    }
-
-    /// Make every node answer every runtime-state checkpoint offer it receives that it is not
-    /// ready for it, until [`Self::accept_state_replica_offers`].
-    pub fn decline_state_replica_offers(&self) {
-        self.inner.state_replicas_declining.send_replace(true);
-    }
-
-    /// Let every node take runtime-state checkpoint offers again: each tells every owner it
-    /// declined that it is ready again.
-    pub fn accept_state_replica_offers(&self) {
-        self.inner.state_replicas_declining.send_replace(false);
-    }
-
     /// Make every node's WASM guest-state checkpoint fail to reach its stable storage, as a failing
     /// disk would, until [`Self::restore_wasm_checkpoint_storage`].
     pub fn fail_wasm_checkpoint_storage(&self) {
@@ -2798,30 +2779,6 @@ impl FaultInjection {
         };
         configured.set_ip(host);
         configured
-    }
-
-    pub(crate) fn state_replicas_skip_first_synchronization(&self) -> bool {
-        self.inner
-            .state_replicas_skip_first_synchronization
-            .load(Ordering::Acquire)
-    }
-
-    pub(crate) fn state_replicas_decline_offers(&self) -> bool {
-        *self.inner.state_replicas_declining.borrow()
-    }
-
-    /// Returns once nodes take runtime-state checkpoint offers again.
-    pub(crate) async fn state_replica_offer_declines_ended(&self) {
-        let mut declining = self.inner.state_replicas_declining.subscribe();
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            if !*declining.borrow_and_update() {
-                return;
-            }
-            if declining.changed().await.is_err() {
-                return;
-            }
-        }
     }
 
     pub(crate) fn wasm_checkpoint_storage_fails(&self) -> bool {
