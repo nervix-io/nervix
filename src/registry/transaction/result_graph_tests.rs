@@ -1,6 +1,17 @@
 //! A model run is judged by the graph it leaves, whatever order its statements were written in.
 //!
-//! Test harness outside the product layer order.
+//! Layer: test harness.
+//!
+//! - **Owns.** Runs written as Plexus statements, planned in every order through the production
+//!   transaction planner, and the independent model of their results the property checks against.
+//! - **Depends on.** The transaction planner, the Plexus statement parser and the registry test
+//!   fixtures.
+//! - **Must not know.** Consensus, sessions or the runtime that executes a committed plan.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "owns the test harness boundary declared above")
+)]
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -336,6 +347,67 @@ fn a_placement_member_means_the_runtime_node_the_result_gives_that_name() {
         plan(&base, &create_first).assured("the placement names the deduplicator the run leaves");
     let drop_first = plan(&base, &drop_first).assured("the same graph in the other order");
     assert_same_outcome(&create_first, &drop_first);
+}
+
+/// COMMIT replays the plan admission froze against the Models it was planned from: it leaves the
+/// same Models, drops and quiesce level, and a base another change altered since is refused.
+#[test]
+fn a_frozen_commit_plan_restores_the_run_it_was_made_from() {
+    let base = models(LINKED_RELAYS);
+    let run = statements(
+        "CREATE JUNCTION backward FROM b UNPARAMETRIZED TO a INHERIT ALL FLUSH IMMEDIATE;
+         ALTER PLACEMENT pin SET FROM backward TO onward;
+         DROP JUNCTION forward;",
+    );
+    let planned = plan(&base, &run).assured("the run leaves no loop");
+    let (step, original) = only_model_step(&planned);
+    let PlannedTransactionStepKind::Models { plan: frozen } = &step.kind else {
+        panic!("the run changes Models");
+    };
+    let commit = planned.commit_plan("tx".to_string(), &BTreeMap::new());
+    let [commit_step] = commit.steps.as_slice() else {
+        panic!("one model run forms one commit step");
+    };
+    let domain = named("default");
+    let base = base.into_iter().collect::<ModelIndex>();
+
+    let restored = Registry::restore_transaction_commit_step(
+        &domain,
+        base.clone(),
+        frozen.expected_schedule.clone(),
+        commit_step.clone(),
+    )
+    .assured("the base is the one the plan was made from");
+    let PlannedTransactionStepKind::Models { plan: restored } = &restored.kind else {
+        panic!("a model step restores as a model step");
+    };
+    let restored = restored
+        .planned
+        .as_ref()
+        .assured("a restored step carries its complete plan");
+    assert_eq!(restored.domain_state.models, original.domain_state.models);
+    assert_eq!(restored.drops_in_batch, original.drops_in_batch);
+    assert_eq!(restored.quiesce.level(), original.quiesce.level());
+
+    let changed = models(&LINKED_RELAYS.replace(
+        "TO b INHERIT ALL FLUSH IMMEDIATE",
+        "TO b INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1MiB",
+    ))
+    .into_iter()
+    .collect::<ModelIndex>();
+    let forward = NodeRef::new(ModelKind::Junction, named::<ModelName>("forward"));
+    assert_ne!(changed.get(&forward), base.get(&forward));
+    let error = Registry::restore_transaction_commit_step(
+        &domain,
+        changed,
+        frozen.expected_schedule.clone(),
+        commit_step.clone(),
+    )
+    .expect_err("another change altered the junction the plan drops");
+    assert!(matches!(
+        refusal(&error),
+        RegistryError::ConcurrentMutation { .. }
+    ));
 }
 
 #[test]

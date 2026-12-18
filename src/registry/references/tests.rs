@@ -1,6 +1,15 @@
 //! The entities a Model names are exactly the dependencies the graph gives its node.
 //!
-//! Test harness outside the product layer order.
+//! Layer: test harness.
+//!
+//! - **Owns.** The comparison of each Model's named entities with its graph dependency edges.
+//! - **Depends on.** The reference reader, the domain graph and the registry test fixtures.
+//! - **Must not know.** Transactions, consensus or the runtime.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "owns the test harness boundary declared above")
+)]
 
 use std::collections::BTreeSet;
 
@@ -49,6 +58,11 @@ const EVERY_REFERENCE: &str = "
     CREATE RELAY by_tenant SCHEMA rec PARAMETRIZED BY tenants;
     CREATE VHOST edge references.example.com;
     CREATE HTTP ENDPOINT ingress ON edge PATH '/records';
+    CREATE SIGNALING PROTOCOL handshake FORMAT JSON
+      ON CONNECT SEND JAQ '{id: 1}' WAIT JAQ '.id == 1' TIMEOUT 5s;
+    CREATE WEBSOCKETS ENDPOINT stream ON edge PATH '/stream' WITH SIGNALING PROTOCOL handshake;
+    CREATE WEBSOCKETS CLIENT socket WITH SIGNALING PROTOCOL handshake
+      CONFIG { 'endpoint' = 'ws://127.0.0.1:9/stream' };
     CREATE HTTP ENDPOINT INGESTOR from_endpoint FROM ingress MODE NO ACK
       ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rec_codec
       TO incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
@@ -77,6 +91,8 @@ const EVERY_REFERENCE: &str = "
       INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;
     CREATE PLACEMENT together FROM check TO pair PREFER COLOCATION;
     CREATE PLACEMENT pinned FOR split PREFER NODES WHERE node.name = 'node-1';
+    CREATE PLACEMENT everywhere DOMAIN WIDE PREFER COLOCATION;
+    CREATE PLACEMENT anywhere DOMAIN WIDE PREFER NODES WHERE node.name = 'node-1';
 ";
 
 /// What the graph says the node of `model` depends on.
@@ -169,6 +185,8 @@ fn a_model_names_exactly_what_the_graph_makes_it_depend_on() {
         (ModelKind::Codec, ModelKind::Schema),
         (ModelKind::Codec, ModelKind::WireJsonSchema),
         (ModelKind::Endpoint, ModelKind::Vhost),
+        (ModelKind::Endpoint, ModelKind::SignalingProtocol),
+        (ModelKind::Client, ModelKind::SignalingProtocol),
         (ModelKind::Ingestor, ModelKind::Codec),
         (ModelKind::Ingestor, ModelKind::Client),
         (ModelKind::Ingestor, ModelKind::Endpoint),
