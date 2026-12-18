@@ -143,6 +143,21 @@ impl ConditionDefinition {
 pub const LICENSING_DUMMY: &str = nervix_licensing_vocabulary::CapabilityName::Dummy.as_str();
 pub const STORAGE_ENCRYPTION: &str =
     nervix_licensing_vocabulary::CapabilityName::StorageEncryption.as_str();
+pub const STORAGE_ENCRYPTION_VAULT: &str = nervix_licensing_vocabulary::ExternalKeyProvider::Vault
+    .capability()
+    .as_str();
+pub const STORAGE_ENCRYPTION_AWS_KMS: &str =
+    nervix_licensing_vocabulary::ExternalKeyProvider::AwsKms
+        .capability()
+        .as_str();
+pub const STORAGE_ENCRYPTION_GOOGLE_KMS: &str =
+    nervix_licensing_vocabulary::ExternalKeyProvider::GoogleKms
+        .capability()
+        .as_str();
+pub const STORAGE_ENCRYPTION_AZURE_KEY_VAULT: &str =
+    nervix_licensing_vocabulary::ExternalKeyProvider::AzureKeyVault
+        .capability()
+        .as_str();
 pub const PERSISTENT_ACTIVATIONS: &str = "license.activations.persistent";
 pub const EPHEMERAL_ACTIVATIONS: &str = "license.activations.ephemeral";
 pub const ACTIVATION_KINDS: &str = "activation.kinds";
@@ -172,6 +187,42 @@ pub const CATALOG: &[ConditionDefinition] = &[
         },
         owner: "storage encryption, through the published licensing policy's verdict; no state \
                 owner reads it yet, and DESCRIBE LICENSE shows its state",
+    },
+    ConditionDefinition {
+        name: STORAGE_ENCRYPTION_VAULT,
+        shape: ConditionShape::Capability {
+            affects_existing: true,
+        },
+        owner: "storage encryption with HashiCorp Vault keys, through the published licensing \
+                policy's storage encryption verdict beside storage.encryption; no state owner \
+                reads it yet, and DESCRIBE LICENSE shows its state",
+    },
+    ConditionDefinition {
+        name: STORAGE_ENCRYPTION_AWS_KMS,
+        shape: ConditionShape::Capability {
+            affects_existing: true,
+        },
+        owner: "storage encryption with AWS KMS keys, through the published licensing policy's \
+                storage encryption verdict beside storage.encryption; no state owner reads it \
+                yet, and DESCRIBE LICENSE shows its state",
+    },
+    ConditionDefinition {
+        name: STORAGE_ENCRYPTION_GOOGLE_KMS,
+        shape: ConditionShape::Capability {
+            affects_existing: true,
+        },
+        owner: "storage encryption with Google Cloud KMS keys, through the published licensing \
+                policy's storage encryption verdict beside storage.encryption; no state owner \
+                reads it yet, and DESCRIBE LICENSE shows its state",
+    },
+    ConditionDefinition {
+        name: STORAGE_ENCRYPTION_AZURE_KEY_VAULT,
+        shape: ConditionShape::Capability {
+            affects_existing: true,
+        },
+        owner: "storage encryption with Azure Key Vault keys, through the published licensing \
+                policy's storage encryption verdict beside storage.encryption; no state owner \
+                reads it yet, and DESCRIBE LICENSE shows its state",
     },
     ConditionDefinition {
         name: PERSISTENT_ACTIVATIONS,
@@ -261,7 +312,7 @@ pub struct Catalog;
 
 impl Catalog {
     pub fn definition(name: &str) -> Option<ConditionDefinition> {
-        // Exactly twelve fixed protocol declarations, independent of graph/organization size.
+        // Exactly sixteen fixed protocol declarations, independent of graph/organization size.
         CATALOG.iter().find(|entry| entry.name == name).copied()
     }
 

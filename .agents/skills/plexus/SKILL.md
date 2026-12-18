@@ -196,6 +196,9 @@ For grace periods, also read
 [Licensing Transition Warnings](../../../docs/src/errors-and-diagnostics.md#licensing-transition-warnings).
 A removed capability such as `storage.encryption` stays permitted until its removal grace ends,
 which `DESCRIBE LICENSE` shows on every node; a lost connection to the service never removes one.
+The external key providers `storage.encryption.vault`, `storage.encryption.aws_kms`,
+`storage.encryption.google_kms` and `storage.encryption.azure_key_vault` are separate add-ons to
+`storage.encryption`, each with its own row, grant and grace.
 For notification freshness, reconnects and polling fallback, use that chapter’s event-stream contract.
 Treat notification hints as requests to obtain a verified decision, never as permissions.
 Keep licensing commands cluster-scoped and obtain credentials and trust provisioning externally;
@@ -1113,6 +1116,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `HTTP ENDPOINT And WEBSOCKETS ENDPOINT` for the declarations and optional signaling clause.
   Write every ingestor's `MODE`, using `MODE NO ACK` where nothing waits on an
   acknowledgement and only the modes `Ingestors` → `Delivery Modes` lists for that entity.
+  For a sender deciding whether to retry an interrupted HTTP request, read the endpoint response
+  contract in the same `Ingestors` chapter. An unknown outcome can include records that reached
+  the graph.
 - Write external names as string literals spelled exactly as the external system names them:
   topics, consumer groups, subscriptions, queues, channels, subjects, queue groups, and MQTT topic
   filters, within the rules in `Ingestors` → `External Names`. Keep Nervix references such as

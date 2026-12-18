@@ -591,6 +591,8 @@ struct ConsensusProbeState {
     probe: Option<ConsensusProbe>,
     test_probe: nervix_consensus::ConsensusTestProbe,
     cluster_identity_proposals: Option<BootstrapProposals>,
+    fail_first_key_import: bool,
+    admission_gossip: Option<crate::cluster::AdmissionGossipObservation>,
 }
 
 impl std::fmt::Debug for ConsensusProbe {
@@ -1087,15 +1089,6 @@ impl FaultInjection {
         receiver.await.map_err(|_| {
             Report::new(WasmStateResetRequestError::ResponseDropped { node: node.clone() })
         })?
-    }
-
-    /// Gives back the observer `node` registered when it opened its consensus. A node gives its own
-    /// back once its consensus has stopped. The scenario harness gives back the one a node left
-    /// when its task panicked or was cancelled before that point.
-    pub fn unregister_consensus(&self, node: &ClusterNodeName) {
-        if let Some(mut state) = self.inner.consensus_probes.get_mut(node) {
-            state.probe = None;
-        }
     }
 
     pub(crate) fn register_consensus(
