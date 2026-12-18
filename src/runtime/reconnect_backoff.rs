@@ -301,37 +301,12 @@ impl RuntimeReconnectBackoff {
         nervix_primitives::declare_timer!(
             retry,
             "Waits to retry publishing or committing emitter work after failure",
-            setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => Self::wait_reporting_alive(Instant::now() + delay, None, timing, shutdown_rx, acks)
+            setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => Self::wait_reporting_alive(Instant::now() + delay, timing, shutdown_rx, acks)
         ).await
     }
 
-    /// Waits one committed alive interval of `timing`, reporting `acks` alive as the wait starts
-    /// and as it ends, unless shutdown ends it first.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::timer(
-            caller,
-            reason = "The caller decides why it revisits work on the next acknowledgement beat"
-        )
-    )]
-    pub(in crate::runtime) async fn wait_ack_alive_interval(
-        timing: &SharedRemoteAckTiming,
-        shutdown_rx: &mut watch::Receiver<bool>,
-        acks: &(impl AcknowledgementKeepalive + ?Sized),
-    ) -> bool {
-        let interval = timing.ack_alive_interval();
-        Self::wait_reporting_alive(
-            Instant::now() + interval,
-            Some(interval),
-            timing,
-            shutdown_rx,
-            acks,
-        )
-        .await
-    }
-
     /// Waits until `deadline`, reporting `acks` alive as the wait starts, every alive interval and
-    /// as it ends. `interval` is the alive interval the wait already read, if any.
+    /// as it ends. It reads the alive interval once, when it first has time left to wait.
     #[cfg_attr(
         nervix_lint,
         nervix::timer(
@@ -342,11 +317,11 @@ impl RuntimeReconnectBackoff {
     )]
     async fn wait_reporting_alive(
         deadline: Instant,
-        mut interval: Option<Duration>,
         timing: &SharedRemoteAckTiming,
         shutdown_rx: &mut watch::Receiver<bool>,
         acks: &(impl AcknowledgementKeepalive + ?Sized),
     ) -> bool {
+        let mut interval = None;
         loop {
             nervix_primitives::task::consume_budget().await;
             acks.keep_alive();
@@ -461,28 +436,5 @@ mod tests {
             futures_util::FutureExt::now_or_never(completion.wait_for_progress()).is_none(),
             "a scope whose work completed at its first poll reports nothing"
         );
-    }
-
-    /// A wait of one alive interval lasts the committed interval and reports its acknowledgements
-    /// alive as it starts and as it ends.
-    #[nervix_primitives::test(start_paused = true)]
-    async fn a_wait_of_one_alive_interval_lasts_the_committed_interval() {
-        let committed = Duration::from_millis(300);
-        let timing = installed(committed);
-        let (_shutdown, mut shutdown_rx) = watch::channel(false);
-        let (acks, mut completion) = AckSet::root();
-
-        let started = Instant::now();
-        assert!(
-            RuntimeReconnectBackoff::wait_ack_alive_interval(&timing, &mut shutdown_rx, &acks)
-                .await
-        );
-
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed >= committed && elapsed < committed * 2,
-            "the wait lasted {elapsed:?}"
-        );
-        assert_eq!(completion.wait_for_progress().await, AckProgress::Alive);
     }
 }

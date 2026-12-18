@@ -3,7 +3,7 @@ Feature: A change stops the parts it replaces without cutting what they hold
   A change replaces the parts it alters: it stops the previous ones and starts new ones. A part
   that holds rows when it stops delivers them before it ends, however long that takes, and a change
   stops the parts it replaces upstream first, so a part whose reader the same change replaces still
-  delivers what it holds before that reader's input is held. Each scenario makes rows rest in a
+  delivers what it holds before that reader's input is held. The swap scenarios make rows rest in a
   part that a retried swap stops: a fault fails the change's swap on the part's node after it
   stopped the part, so the node keeps applying the change again on its own and putting the part
   back, with no drain before any of those swaps, and rows of two branches rest in the part's
@@ -83,18 +83,74 @@ Feature: A change stops the parts it replaces without cutting what they hold
       """
       {"event_id":"i-4","tenant":"beta","content":"c-i-4"}
       """
-    # The node retries the committed change on its own, and once its swap can succeed it replaces
-    # the ingestor and its reader together. Every retry, the failing ones too, stops the ingestor
-    # before it holds the reader's input, and no drain flushes the route before the swap.
+    # Let one request borrow the running ingestor before the next retry can stop it. Keep the
+    # replacement paused at the reader once it gets there, so it cannot take over the held request.
+    When runtime installation on node "{{reader_owner}}" is paused
+    Then node "{{reader_owner}}" reaches its runtime installation pause
+    Given ingestor "swap_in" pauses inside dispatch
+    When endpoint request "in flight" is posted on node "{{reader_owner}}" host "http-{{test_id}}-swap-stops.example.com" path "/events"
+      """
+      {"event_id":"i-5","tenant":"acme","content":"c-i-5"}
+      """
+    Then ingestor "swap_in" reaches the dispatch pause
+    Given the entity swap in domain "{{domain}}" on node "{{reader_owner}}" pauses while replacing junction "swap_reader"
+    When runtime installation on node "{{reader_owner}}" is released
+    Then within "10s" node "{{reader_owner}}" eventually reports describe ingestor "swap_in" as "status: stopped"
+    And the entity swap in domain "{{domain}}" on node "{{reader_owner}}" stays before its replacement pause for "1s"
+    When ingestor "swap_in" leaves the dispatch pause
+    Then endpoint request "in flight" answers HTTP 202
+    And the entity swap in domain "{{domain}}" on node "{{reader_owner}}" reaches its replacement pause
     When entity swaps in domain "{{domain}}" on node "{{reader_owner}}" stop failing
+    And the entity swap in domain "{{domain}}" on node "{{reader_owner}}" is released from its replacement pause
     Then within "60s" the relay subscription receives payloads
       """
       "event_id":"i-1"
       "event_id":"i-2"
       "event_id":"i-3"
       "event_id":"i-4"
+      "event_id":"i-5"
       """
     And the relay subscription does not receive a payload within "2s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @endpoint_interrupted_delivery
+  Scenario Outline: An enforced stop reports an interrupted HTTP handoff as uncertain
+    Given a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( branch STRING, value I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( branch string, value integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA branch_key ( branch STRING );
+      CREATE PARAMETRIZER by_branch SCHEMA branch_key TTL 1h MAX BRANCHES 16 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_branch;
+      CREATE VHOST edge interrupted-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT intake ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR source
+        FROM intake MODE NO ACK
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_branch
+        SET branch = message.branch FLUSH IMMEDIATE;
+      START;
+      """
+    Given ingestor "source" pauses inside dispatch
+    When endpoint request "cut request" is posted on node "node-1" host "interrupted-{{test_id}}.example.com" path "/events"
+      """
+      {"branch":"acme","value":42}
+      """
+    Then ingestor "source" reaches the dispatch pause
+    And within "30s" these Plexus commands complete on the leader node
+      """
+      STOP ENFORCE AFTER 2s;
+      """
+    When ingestor "source" leaves the dispatch pause
+    Then endpoint request "cut request" answers HTTP 503 with "outcome_unknown" cause "interrupted"
 
     Examples:
       | cluster_size |

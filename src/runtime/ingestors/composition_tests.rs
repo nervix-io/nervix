@@ -342,7 +342,7 @@ async fn the_first_poll_is_due_when_the_entity_declares_it() {
                 .send(message(7))
                 .await
                 .expect("the unit's connector keeps its transport");
-            let running = nervix_primitives::task::spawn(instance.start(host, shutdown_rx));
+            let running = nervix_primitives::task::spawn(instance.start(host, shutdown_rx).run);
             // The loop waits for a beat the held clock has not reached: the one after its first
             // poll when that poll was due at once, and its first one otherwise.
             node.clock_waiter().await;

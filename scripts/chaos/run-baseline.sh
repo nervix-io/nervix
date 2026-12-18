@@ -72,6 +72,10 @@ Options:
                          Kafka sources of inherited partitions from 12 to 16, read with OFFSET BY
                          DOMAIN INSTANCES PER TRANSPORT PARTITION or by one consumer-group reader
                          (default: declared).
+  --replaces KIND        What the alteration-handover alteration replaces: a deduplicator holding
+                         thousands of branches (deduplicator), or a junction together with the
+                         reader of the relay its own error arm sends to (error-arm)
+                         (default: deduplicator).
   --growth KIND          How an inherited repartition grows its two Kafka sources: together, in
                          one administration request, or sequential, one after the other, with the
                          fault and its restart while their partition counts disagree (default:
@@ -135,6 +139,7 @@ declare -A scenario_verdict_symptoms=(
         negative-acknowledgements emitter-failures error-events stop-not-acknowledged
         stop-reported-cut silent-cut'
     [alteration-handover]='duplicate-records missing-records changed-records unexpected-records
+        failed-records-delivered unreported-failures unexpected-message-errors
         negative-acknowledgements emitter-failures error-events alteration-refused domain-rebuilt'
     [key-failures]='duplicate-records missing-records changed-records unexpected-records
         failed-records-delivered unreported-failures unexpected-message-errors
@@ -192,6 +197,8 @@ repartition_growth=together
 repartition_growth_set=false
 repartition_state_replicas=1
 repartition_state_replicas_set=false
+alteration_replaces=deduplicator
+alteration_replaces_set=false
 inspect_state=false
 fault_option_set=false
 degradation_profile=all
@@ -395,6 +402,12 @@ while [[ "$#" -gt 0 ]]; do
             [[ "$#" -ge 2 ]] || setup_error '--state-replicas requires a count'
             repartition_state_replicas="$2"
             repartition_state_replicas_set=true
+            shift 2
+            ;;
+        --replaces)
+            [[ "$#" -ge 2 ]] || setup_error '--replaces requires a kind'
+            alteration_replaces="$2"
+            alteration_replaces_set=true
             shift 2
             ;;
         --growth)
@@ -625,6 +638,13 @@ esac
 if [[ "${repartition_state_replicas_set}" == true && "${scenario}" != repartition ]]; then
     setup_error '--state-replicas applies only to repartition'
 fi
+if [[ "${alteration_replaces_set}" == true && "${scenario}" != alteration-handover ]]; then
+    setup_error '--replaces applies only to alteration-handover'
+fi
+case "${alteration_replaces}" in
+    deduplicator | error-arm) ;;
+    *) setup_error '--replaces must be deduplicator or error-arm' ;;
+esac
 if [[ "${repartition_growth_set}" == true && "${scenario}" != repartition ]]; then
     setup_error '--growth applies only to repartition'
 fi
@@ -1877,10 +1897,14 @@ finish() {
             fi
         elif [[ "${scenario}" == alteration-handover || "${scenario}" == correlator-comparison \
             || "${scenario}" == window-result || "${scenario}" == window-terminal || "${scenario}" == inferencer-errors ]]; then
-            # These runs take no option beyond their records; window-terminal's restart is part of
-            # the scenario. An expected failure is part of their reproduction.
+            # These runs take no option beyond their records and what an alteration replaces;
+            # window-terminal's restart is part of the scenario. An expected failure is part of their
+            # reproduction.
             reproducer="$(printf 'just chaos run %q --image %q --nodes %q --records %q' \
                 "${scenario}" "${reproducer_image}" "${node_count}" "${record_count}")"
+            if [[ "${alteration_replaces_set}" == true ]]; then
+                reproducer+="$(printf ' --replaces %q' "${alteration_replaces}")"
+            fi
             if ((${#expected_failure_symptoms[@]} > 0)); then
                 reproducer+="$(printf ' --expect-failure %q' "$(IFS=,; printf '%s' "${expected_failure_symptoms[*]}")")"
             fi
@@ -2857,6 +2881,9 @@ elif [[ "${scenario}" == graceful-stop ]]; then
     scenario_topics=(chaos_stop_acked_input chaos_stop_unacked_input chaos_stop_output)
 elif [[ "${scenario}" == alteration-handover ]]; then
     scenario_topics=(chaos_alter_acked_input chaos_alter_unacked_input chaos_alter_output)
+    if [[ "${alteration_replaces}" == error-arm ]]; then
+        scenario_topics+=(chaos_alter_failures)
+    fi
 elif [[ "${scenario}" == key-failures ]]; then
     scenario_topics=(chaos_keys_acked_input chaos_keys_unacked_input chaos_keys_output)
 elif [[ "${scenario}" == correlator-comparison ]]; then

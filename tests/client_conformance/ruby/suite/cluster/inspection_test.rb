@@ -42,7 +42,7 @@ module RubySuite
         assert_nil license_inspection.entity_name
         assert_equal 'LICENSE', license_inspection.entity_kind
         assert_nil license_inspection.rejection
-        assert_equal 3, license_inspection.counts.rows
+        assert_equal 7, license_inspection.counts.rows
         assert_nil license_inspection.counts.private_state_bytes
         assert_nil license_inspection.counts.shared_state_input_bytes
         summary, _, transitions = license_inspection.units.fetch(0).sections

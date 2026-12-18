@@ -176,7 +176,7 @@ impl IngestorSpec {
 
 /// One opened ingestor instance, which the host starts under the loop of its ingestor family.
 pub(super) trait IngestorInstance: Send + 'static {
-    /// Attaches the instance to its host and returns the loop that runs it until shutdown.
+    /// Attaches the instance to its host and returns its loop and any bound request intake.
     ///
     /// The host calls this before the ingestor's start returns, so whatever the instance attaches
     /// here is in place by the time the ingestor counts as started.
@@ -184,7 +184,12 @@ pub(super) trait IngestorInstance: Send + 'static {
         self: Box<Self>,
         host: RuntimeIngestorHost,
         shutdown: watch::Receiver<bool>,
-    ) -> BoxFuture<'static, ()>;
+    ) -> StartedIngestor;
+}
+
+pub(super) struct StartedIngestor {
+    pub(super) run: BoxFuture<'static, ()>,
+    pub(super) endpoint_intake: Option<EndpointBinding<EndpointIngestBinding>>,
 }
 
 /// How the host takes in what one ingestor unit reads, as the entity it reads declares it.
@@ -290,16 +295,19 @@ where
         self: Box<Self>,
         host: RuntimeIngestorHost,
         shutdown: watch::Receiver<bool>,
-    ) -> BoxFuture<'static, ()> {
+    ) -> StartedIngestor {
         let Self { connector, policy } = *self;
         let retry_settings = host.runtime.inner.connector_host.retry;
-        Box::pin(run_ingestor_instance_with_retry(
-            connector,
-            IngestorLoopHost::new(host),
-            policy,
-            shutdown,
-            retry_settings,
-        ))
+        StartedIngestor {
+            run: Box::pin(run_ingestor_instance_with_retry(
+                connector,
+                IngestorLoopHost::new(host),
+                policy,
+                shutdown,
+                retry_settings,
+            )),
+            endpoint_intake: None,
+        }
     }
 }
 
@@ -320,21 +328,24 @@ where
         self: Box<Self>,
         host: RuntimeIngestorHost,
         shutdown: watch::Receiver<bool>,
-    ) -> BoxFuture<'static, ()> {
+    ) -> StartedIngestor {
         let Self {
             connector,
             cadence,
             intake_batch,
         } = *self;
         let retry = host.retry.clone();
-        Box::pin(run_paced_ingestor(
-            connector,
-            host,
-            cadence,
-            intake_batch,
-            shutdown,
-            retry,
-        ))
+        StartedIngestor {
+            run: Box::pin(run_paced_ingestor(
+                connector,
+                host,
+                cadence,
+                intake_batch,
+                shutdown,
+                retry,
+            )),
+            endpoint_intake: None,
+        }
     }
 }
 
@@ -407,7 +418,10 @@ impl Runtime {
         let connector_host = host.connector_host.handle().clone();
         let client_stop = connector_host.client_receive_stop();
         let shutdown = StdArc::downgrade(&shutdown_tx);
-        let mut run = instance.start(host, shutdown_tx.subscribe());
+        let StartedIngestor {
+            mut run,
+            endpoint_intake,
+        } = instance.start(host, shutdown_tx.subscribe());
         let task_domain = domain.clone();
         let task_ingestor = ingestor.name.clone();
         let connector = kind.connector();
@@ -448,6 +462,7 @@ impl Runtime {
                 shutdown: shutdown_tx,
                 parametrized: parametrized_runtime.runtimes,
                 tasks,
+                endpoint_intake,
                 domain_offsets,
             },
         );

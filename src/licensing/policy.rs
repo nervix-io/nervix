@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use meticulous::ResultExt as _;
 use nervix_consensus::LicensingSnapshot;
 use nervix_licensing_protocol::conditions::{Capability, FREE_POLICY, UsageConditions};
-use nervix_licensing_vocabulary::CapabilityName;
+use nervix_licensing_vocabulary::{CapabilityName, ExternalKeyProvider};
 use nervix_models::{LicensingStopReason, Timestamp};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,8 +241,8 @@ impl LicensingPolicy {
 }
 
 /// A capability's state for its owner. A capability whose removal affects existing use, such as
-/// `storage.encryption`, stays permitted until its removal grace ends; `licensing.dummy`, whose
-/// removal affects nothing, is only ever enabled or disabled.
+/// `storage.encryption` or one of its external key providers, stays permitted until its removal
+/// grace ends; `licensing.dummy`, whose removal affects nothing, is only ever enabled or disabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapabilityVerdict {
     Enabled,
@@ -264,6 +264,104 @@ impl CapabilityVerdict {
         match self {
             Self::PermittedUntil { deadline } => Some(deadline),
             Self::Enabled | Self::Disabled => None,
+        }
+    }
+
+    /// The verdict of a use that needs both this capability and `other`: disabled when either is,
+    /// permitted until the earlier deadline when either is permitted only under a removal grace,
+    /// and enabled when both are.
+    pub fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Disabled, _) | (_, Self::Disabled) => Self::Disabled,
+            (
+                Self::PermittedUntil { deadline: first },
+                Self::PermittedUntil { deadline: second },
+            ) => Self::PermittedUntil {
+                deadline: first.min(second),
+            },
+            (Self::PermittedUntil { deadline }, Self::Enabled)
+            | (Self::Enabled, Self::PermittedUntil { deadline }) => {
+                Self::PermittedUntil { deadline }
+            }
+            (Self::Enabled, Self::Enabled) => Self::Enabled,
+        }
+    }
+}
+
+/// The kind of provider that holds a wrapping key a storage encryption use needs: the node's own
+/// local keys, which need only `storage.encryption`, or an external provider, which also needs its
+/// own add-on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyProviderKind {
+    Local,
+    External(ExternalKeyProvider),
+}
+
+/// One use of storage encryption, by the kinds of key provider it needs. A read needs the provider
+/// that protected the state it opens, which may be a historical one no longer selected; a write
+/// needs the provider the selection names now; and every use needs the provider of the metadata
+/// secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageEncryptionUse {
+    /// Opens protected state.
+    Read {
+        /// The provider whose key protected the state.
+        protected_by: KeyProviderKind,
+        /// The provider of the metadata secret.
+        metadata: KeyProviderKind,
+    },
+    /// Protects new state.
+    Write {
+        /// The provider the selection names for new state.
+        selected: KeyProviderKind,
+        /// The provider of the metadata secret.
+        metadata: KeyProviderKind,
+    },
+    /// Replaces protected state: it reads the previous value and protects the new one.
+    Update {
+        /// The provider whose key protected the previous value.
+        protected_by: KeyProviderKind,
+        /// The provider the selection names for the new value.
+        selected: KeyProviderKind,
+        /// The provider of the metadata secret.
+        metadata: KeyProviderKind,
+    },
+}
+
+impl LicensingPolicy {
+    /// The verdict of one storage encryption use, judged with this one cut: `storage.encryption`
+    /// together with the add-on of each external provider the use needs keys from. The use is
+    /// disabled when one of them is disabled, permitted until the earliest deadline among those a
+    /// removal grace keeps, and enabled otherwise. A provider the use needs twice counts once, the
+    /// node's local keys need no add-on, and a grant supplies no key.
+    pub fn storage_encryption(&self, used: StorageEncryptionUse) -> CapabilityVerdict {
+        let base = self.capability(CapabilityName::StorageEncryption);
+        match used {
+            StorageEncryptionUse::Read {
+                protected_by,
+                metadata,
+            } => base
+                .and(self.key_provider(protected_by))
+                .and(self.key_provider(metadata)),
+            StorageEncryptionUse::Write { selected, metadata } => base
+                .and(self.key_provider(selected))
+                .and(self.key_provider(metadata)),
+            StorageEncryptionUse::Update {
+                protected_by,
+                selected,
+                metadata,
+            } => base
+                .and(self.key_provider(protected_by))
+                .and(self.key_provider(selected))
+                .and(self.key_provider(metadata)),
+        }
+    }
+
+    /// The verdict of the add-on keys from `kind` need: the node's local keys need none.
+    fn key_provider(&self, kind: KeyProviderKind) -> CapabilityVerdict {
+        match kind {
+            KeyProviderKind::Local => CapabilityVerdict::Enabled,
+            KeyProviderKind::External(provider) => self.capability(provider.capability()),
         }
     }
 }
@@ -331,6 +429,11 @@ impl LicensingPolicy {
 #[cfg(test)]
 mod tests {
 
+    use std::{collections::BTreeSet, time::Duration};
+
+    use meticulous::OptionExt as _;
+    use nervix_licensing_protocol::conditions::ConditionValue;
+
     use super::*;
 
     fn free_policy() -> LicensingPolicy {
@@ -338,6 +441,482 @@ mod tests {
             initialized: None,
             revision: None,
         })
+    }
+
+    /// `storage.encryption` and its four external key providers, in catalog order.
+    const STORAGE: [CapabilityName; 5] = [
+        CapabilityName::StorageEncryption,
+        CapabilityName::ExternalKeyProvider(ExternalKeyProvider::Vault),
+        CapabilityName::ExternalKeyProvider(ExternalKeyProvider::AwsKms),
+        CapabilityName::ExternalKeyProvider(ExternalKeyProvider::GoogleKms),
+        CapabilityName::ExternalKeyProvider(ExternalKeyProvider::AzureKeyVault),
+    ];
+
+    /// Every kind of key provider: the node's local keys and each external provider.
+    const KINDS: [KeyProviderKind; 5] = [
+        KeyProviderKind::Local,
+        KeyProviderKind::External(ExternalKeyProvider::Vault),
+        KeyProviderKind::External(ExternalKeyProvider::AwsKms),
+        KeyProviderKind::External(ExternalKeyProvider::GoogleKms),
+        KeyProviderKind::External(ExternalKeyProvider::AzureKeyVault),
+    ];
+
+    /// A free policy whose applied conditions enable exactly `enabled`, with no grace.
+    fn granting<'a>(enabled: impl IntoIterator<Item = &'a CapabilityName>) -> LicensingPolicy {
+        let mut policy = free_policy();
+        for name in enabled {
+            policy.conditions.capabilities.insert(
+                name.as_str().to_owned(),
+                ConditionValue::Known(Capability::Enabled),
+            );
+        }
+        policy
+    }
+
+    /// Every read, write and update over every kind of key provider.
+    fn every_use() -> Vec<StorageEncryptionUse> {
+        let mut uses = Vec::new();
+        for first in KINDS {
+            for second in KINDS {
+                uses.push(StorageEncryptionUse::Read {
+                    protected_by: first,
+                    metadata: second,
+                });
+                uses.push(StorageEncryptionUse::Write {
+                    selected: first,
+                    metadata: second,
+                });
+                for third in KINDS {
+                    uses.push(StorageEncryptionUse::Update {
+                        protected_by: first,
+                        selected: second,
+                        metadata: third,
+                    });
+                }
+            }
+        }
+        uses
+    }
+
+    /// What `used` needs, worked out apart from the policy: `storage.encryption` and the add-on of
+    /// each distinct external provider it names.
+    fn needed(used: StorageEncryptionUse) -> BTreeSet<CapabilityName> {
+        let kinds = match used {
+            StorageEncryptionUse::Read {
+                protected_by,
+                metadata,
+            } => vec![protected_by, metadata],
+            StorageEncryptionUse::Write { selected, metadata } => vec![selected, metadata],
+            StorageEncryptionUse::Update {
+                protected_by,
+                selected,
+                metadata,
+            } => vec![protected_by, selected, metadata],
+        };
+        let mut needed = BTreeSet::from([CapabilityName::StorageEncryption]);
+        for kind in kinds {
+            if let KeyProviderKind::External(provider) = kind {
+                needed.insert(provider.capability());
+            }
+        }
+        needed
+    }
+
+    /// The verdict a use that needs `needed` gets when each capability is in the state `states`
+    /// gives it: disabled when one is disabled, permitted until the earliest deadline when one is
+    /// permitted under a grace, enabled otherwise.
+    fn oracle(
+        states: &BTreeMap<CapabilityName, CapabilityVerdict>,
+        needed: &BTreeSet<CapabilityName>,
+    ) -> CapabilityVerdict {
+        let mut earliest: Option<Timestamp> = None;
+        for name in needed {
+            let state = states
+                .get(name)
+                .copied()
+                .verified("the property gives every storage capability a state");
+            match state {
+                CapabilityVerdict::Disabled => return CapabilityVerdict::Disabled,
+                CapabilityVerdict::PermittedUntil { deadline } => {
+                    earliest = Some(match earliest {
+                        Some(earlier) => earlier.min(deadline),
+                        None => deadline,
+                    });
+                }
+                CapabilityVerdict::Enabled => {}
+            }
+        }
+        match earliest {
+            Some(deadline) => CapabilityVerdict::PermittedUntil { deadline },
+            None => CapabilityVerdict::Enabled,
+        }
+    }
+
+    /// A deadline `seconds` after a fixed instant.
+    fn deadline(seconds: u64) -> Timestamp {
+        Timestamp::from_unix_nanos(1_700_000_000_000_000_000)
+            .checked_add(Duration::from_secs(seconds))
+            .assured("a fixture deadline fits the timestamp coordinate")
+    }
+
+    #[test]
+    fn every_storage_encryption_use_needs_storage_encryption_and_each_distinct_provider_it_names() {
+        let uses = every_use();
+        assert_eq!(uses.len(), 175, "25 reads, 25 writes and 125 updates");
+        for mask in 0..32_usize {
+            let mut enabled = BTreeSet::new();
+            for (index, name) in STORAGE.into_iter().enumerate() {
+                if (mask >> index) & 1 == 1 {
+                    enabled.insert(name);
+                }
+            }
+            let policy = granting(&enabled);
+            for used in &uses {
+                let expected = if needed(*used).is_subset(&enabled) {
+                    CapabilityVerdict::Enabled
+                } else {
+                    CapabilityVerdict::Disabled
+                };
+                assert_eq!(
+                    policy.storage_encryption(*used),
+                    expected,
+                    "{used:?} with {enabled:?} enabled"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_needs_the_provider_that_protected_the_state_and_a_write_the_selected_one() {
+        use KeyProviderKind::{External, Local};
+        let vault = External(ExternalKeyProvider::Vault);
+        let aws = External(ExternalKeyProvider::AwsKms);
+        let azure = External(ExternalKeyProvider::AzureKeyVault);
+        let base = CapabilityName::StorageEncryption;
+
+        let local = granting(&[base]);
+        assert_eq!(
+            local.storage_encryption(StorageEncryptionUse::Write {
+                selected: Local,
+                metadata: Local
+            }),
+            CapabilityVerdict::Enabled,
+            "the node's local keys need only storage.encryption"
+        );
+        assert_eq!(
+            free_policy().storage_encryption(StorageEncryptionUse::Read {
+                protected_by: Local,
+                metadata: Local
+            }),
+            CapabilityVerdict::Disabled,
+            "without storage.encryption no use is permitted"
+        );
+        let provider_alone = granting(&[ExternalKeyProvider::Vault.capability()]);
+        assert_eq!(
+            provider_alone.storage_encryption(StorageEncryptionUse::Write {
+                selected: vault,
+                metadata: Local
+            }),
+            CapabilityVerdict::Disabled,
+            "a provider is an add-on: alone it permits nothing"
+        );
+
+        let with_vault = granting(&[base, ExternalKeyProvider::Vault.capability()]);
+        assert_eq!(
+            with_vault.storage_encryption(StorageEncryptionUse::Write {
+                selected: vault,
+                metadata: vault
+            }),
+            CapabilityVerdict::Enabled,
+            "a provider used for the data and the metadata secret needs one add-on"
+        );
+        assert_eq!(
+            with_vault.storage_encryption(StorageEncryptionUse::Write {
+                selected: vault,
+                metadata: azure
+            }),
+            CapabilityVerdict::Disabled,
+            "a metadata secret in another provider needs that provider too"
+        );
+        let mixed = granting(&[
+            base,
+            ExternalKeyProvider::Vault.capability(),
+            ExternalKeyProvider::AzureKeyVault.capability(),
+        ]);
+        assert_eq!(
+            mixed.storage_encryption(StorageEncryptionUse::Write {
+                selected: vault,
+                metadata: azure
+            }),
+            CapabilityVerdict::Enabled
+        );
+
+        // New writes moved to AWS KMS, and the license no longer grants Vault, which protected the
+        // older state.
+        let moved = granting(&[base, ExternalKeyProvider::AwsKms.capability()]);
+        assert_eq!(
+            moved.storage_encryption(StorageEncryptionUse::Write {
+                selected: aws,
+                metadata: Local
+            }),
+            CapabilityVerdict::Enabled
+        );
+        assert_eq!(
+            moved.storage_encryption(StorageEncryptionUse::Read {
+                protected_by: vault,
+                metadata: Local
+            }),
+            CapabilityVerdict::Disabled,
+            "a read needs the provider that protected the state, not the selected one"
+        );
+        assert_eq!(
+            moved.storage_encryption(StorageEncryptionUse::Update {
+                protected_by: vault,
+                selected: aws,
+                metadata: Local
+            }),
+            CapabilityVerdict::Disabled,
+            "an update reads the previous value"
+        );
+        let both = granting(&[
+            base,
+            ExternalKeyProvider::Vault.capability(),
+            ExternalKeyProvider::AwsKms.capability(),
+        ]);
+        assert_eq!(
+            both.storage_encryption(StorageEncryptionUse::Update {
+                protected_by: vault,
+                selected: aws,
+                metadata: Local
+            }),
+            CapabilityVerdict::Enabled
+        );
+    }
+
+    #[test]
+    fn a_storage_encryption_use_is_permitted_until_the_earliest_grace_among_what_it_needs() {
+        use KeyProviderKind::{External, Local};
+        let vault = External(ExternalKeyProvider::Vault);
+        let aws = External(ExternalKeyProvider::AwsKms);
+        let azure = External(ExternalKeyProvider::AzureKeyVault);
+        let earlier = deadline(60);
+        let later = deadline(120);
+        let mut policy = granting(&[ExternalKeyProvider::AwsKms.capability()]);
+        policy
+            .capability_grants
+            .insert(CapabilityName::StorageEncryption, later);
+        policy
+            .capability_grants
+            .insert(ExternalKeyProvider::Vault.capability(), earlier);
+
+        assert_eq!(
+            policy.storage_encryption(StorageEncryptionUse::Read {
+                protected_by: Local,
+                metadata: Local
+            }),
+            CapabilityVerdict::PermittedUntil { deadline: later },
+            "local keys follow storage.encryption's grace"
+        );
+        assert_eq!(
+            policy.storage_encryption(StorageEncryptionUse::Write {
+                selected: aws,
+                metadata: Local
+            }),
+            CapabilityVerdict::PermittedUntil { deadline: later },
+            "an enabled provider keeps storage.encryption's deadline"
+        );
+        assert_eq!(
+            policy.storage_encryption(StorageEncryptionUse::Read {
+                protected_by: vault,
+                metadata: aws
+            }),
+            CapabilityVerdict::PermittedUntil { deadline: earlier },
+            "the earliest grace among what the use needs ends it"
+        );
+        assert_eq!(
+            policy.storage_encryption(StorageEncryptionUse::Update {
+                protected_by: vault,
+                selected: azure,
+                metadata: Local
+            }),
+            CapabilityVerdict::Disabled,
+            "a disabled provider disables the use whatever the others' graces"
+        );
+
+        policy.conditions.capabilities.insert(
+            CapabilityName::StorageEncryption.as_str().to_owned(),
+            ConditionValue::Known(Capability::Enabled),
+        );
+        assert_eq!(
+            policy.storage_encryption(StorageEncryptionUse::Write {
+                selected: vault,
+                metadata: vault
+            }),
+            CapabilityVerdict::PermittedUntil { deadline: earlier }
+        );
+        assert_eq!(
+            policy.storage_encryption(StorageEncryptionUse::Write {
+                selected: aws,
+                metadata: Local
+            }),
+            CapabilityVerdict::Enabled,
+            "enabling storage.encryption again ends the grace a use followed"
+        );
+    }
+
+    #[test]
+    fn verdicts_combine_to_the_weakest_state_and_the_earliest_deadline() {
+        let earlier = CapabilityVerdict::PermittedUntil {
+            deadline: deadline(60),
+        };
+        let later = CapabilityVerdict::PermittedUntil {
+            deadline: deadline(120),
+        };
+        let verdicts = [
+            CapabilityVerdict::Enabled,
+            CapabilityVerdict::Disabled,
+            earlier,
+            later,
+        ];
+        for first in verdicts {
+            assert_eq!(first.and(first), first, "needing one capability twice");
+            assert_eq!(first.and(CapabilityVerdict::Enabled), first);
+            assert_eq!(
+                first.and(CapabilityVerdict::Disabled),
+                CapabilityVerdict::Disabled
+            );
+            for second in verdicts {
+                assert_eq!(
+                    first.and(second),
+                    second.and(first),
+                    "order changes nothing"
+                );
+                for third in verdicts {
+                    assert_eq!(
+                        first.and(second).and(third),
+                        first.and(second.and(third)),
+                        "grouping changes nothing"
+                    );
+                }
+            }
+        }
+        assert_eq!(later.and(earlier), earlier);
+        assert_eq!(CapabilityVerdict::Enabled.and(later), later);
+    }
+
+    #[test]
+    fn bolero_storage_encryption_verdict() {
+        bolero::check!()
+            .with_iterations(128)
+            .with_max_len(64)
+            .for_each(|input: &[u8]| {
+                let byte = |index: usize| input.get(index).copied().unwrap_or(0);
+                let mut policy = free_policy();
+                let mut states = BTreeMap::new();
+                for (index, name) in STORAGE.into_iter().enumerate() {
+                    // Deadlines a whole number of seconds apart, so ties are reached.
+                    let deadline_byte = index
+                        .checked_add(STORAGE.len())
+                        .assured("five storage capabilities index ten bytes");
+                    let grace_end = deadline(u64::from(byte(deadline_byte)));
+                    let state = match byte(index) % 3 {
+                        0 => {
+                            policy.conditions.capabilities.insert(
+                                name.as_str().to_owned(),
+                                ConditionValue::Known(Capability::Enabled),
+                            );
+                            CapabilityVerdict::Enabled
+                        }
+                        1 => CapabilityVerdict::Disabled,
+                        _ => {
+                            policy.capability_grants.insert(name, grace_end);
+                            CapabilityVerdict::PermittedUntil {
+                                deadline: grace_end,
+                            }
+                        }
+                    };
+                    states.insert(name, state);
+                }
+                let kind = |index: usize| {
+                    KINDS
+                        .get(usize::from(byte(index) % 5))
+                        .copied()
+                        .assured("a remainder of five indexes the five kinds")
+                };
+                let first = kind(11);
+                let second = kind(12);
+                let third = kind(13);
+                let used = match byte(10) % 3 {
+                    0 => StorageEncryptionUse::Read {
+                        protected_by: first,
+                        metadata: second,
+                    },
+                    1 => StorageEncryptionUse::Write {
+                        selected: first,
+                        metadata: second,
+                    },
+                    _ => StorageEncryptionUse::Update {
+                        protected_by: first,
+                        selected: second,
+                        metadata: third,
+                    },
+                };
+                let verdict = policy.storage_encryption(used);
+                assert_eq!(verdict, oracle(&states, &needed(used)), "{used:?}");
+                for name in STORAGE {
+                    let state = states
+                        .get(&name)
+                        .copied()
+                        .verified("every storage capability was given a state");
+                    assert_eq!(
+                        policy.capability(name),
+                        state,
+                        "{name:?} keeps its own state"
+                    );
+                }
+                let reordered = match used {
+                    StorageEncryptionUse::Read {
+                        protected_by,
+                        metadata,
+                    } => StorageEncryptionUse::Read {
+                        protected_by: metadata,
+                        metadata: protected_by,
+                    },
+                    StorageEncryptionUse::Write { selected, metadata } => {
+                        StorageEncryptionUse::Write {
+                            selected: metadata,
+                            metadata: selected,
+                        }
+                    }
+                    StorageEncryptionUse::Update {
+                        protected_by,
+                        selected,
+                        metadata,
+                    } => StorageEncryptionUse::Update {
+                        protected_by: metadata,
+                        selected: protected_by,
+                        metadata: selected,
+                    },
+                };
+                assert_eq!(
+                    policy.storage_encryption(reordered),
+                    verdict,
+                    "the order of a use's providers changes nothing"
+                );
+                let repeated = StorageEncryptionUse::Update {
+                    protected_by: first,
+                    selected: first,
+                    metadata: first,
+                };
+                assert_eq!(
+                    policy.storage_encryption(repeated),
+                    policy.storage_encryption(StorageEncryptionUse::Write {
+                        selected: first,
+                        metadata: KeyProviderKind::Local,
+                    }),
+                    "a provider named three times needs its add-on once"
+                );
+            });
     }
 
     #[test]

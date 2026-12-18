@@ -13,7 +13,7 @@
 use meticulous::ResultExt as _;
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{IngestorName, ModelKind};
-use nervix_primitives::thread;
+use nervix_primitives::{sync::oneshot, task::spawn, thread};
 
 use super::*;
 
@@ -115,10 +115,10 @@ fn unbind_fences_retained_requests_and_preserves_a_concurrent_replacement() {
     let observing = thread::spawn(move || {
         // A request admitted before unbind may finish with the intake it borrowed. Its route
         // keeps that allocation alive; later admission always reads the source lifetime again.
-        let admitted = retained.bindings()[0].intake();
+        let admitted = retained.bindings()[0].borrow_for_handoff();
         thread::yield_now();
-        if let Some(value) = admitted.as_deref() {
-            assert_eq!(*value, 1);
+        if let Some((intake, _handoff)) = admitted {
+            assert_eq!(intake.as_deref(), Some(&1));
         }
         retained
     });
@@ -144,6 +144,60 @@ fn unbind_fences_retained_requests_and_preserves_a_concurrent_replacement() {
         vec![2],
         "unbind removes only the source lifetime it ended"
     );
+}
+
+fn graceful_unbind_waits_for_the_handoff_of_its_own_intake() {
+    shuttle::future::block_on(async {
+        let routes = EndpointIntakeRoutes::default();
+        let keys = [key("/events")];
+        routes.replace_domain(
+            &domain(),
+            vec![(keys[0].clone(), endpoint(EndpointType::Http))],
+        );
+        let intake = routes.bind(identity(), 1, &keys);
+        let retained = routes
+            .resolve("edge.example.com", "/events")
+            .into_route()
+            .assured("the initial route is installed");
+        let (admitted, is_admitted) = oneshot::channel();
+        let (finish, can_finish) = oneshot::channel();
+        let request = spawn(async move {
+            let (intake, handoff) = retained.bindings()[0]
+                .borrow_for_handoff()
+                .assured("the source admits this request before it closes");
+            admitted
+                .send(())
+                .assured("the stop observes this admission");
+            can_finish
+                .await
+                .assured("the observer lets the handoff finish");
+            assert_eq!(intake.as_deref(), Some(&1));
+            drop(handoff);
+        });
+        is_admitted
+            .await
+            .assured("the request already borrows the intake");
+        routes.unbind(&intake, &keys);
+        let mut drained = std::pin::pin!(intake.wait_for_handoffs());
+        assert!(
+            futures_util::poll!(drained.as_mut()).is_pending(),
+            "the retiring source's routes are still needed by its admitted request"
+        );
+        assert!(intake.borrow_for_handoff().is_none());
+
+        let replacement = routes.bind(identity(), 2, &keys);
+        let (_replacement_intake, _replacement_handoff) = replacement
+            .borrow_for_handoff()
+            .assured("the replacement admits its own request");
+        finish.send(()).assured("the retiring request can finish");
+        drained.await;
+        request.await.assured(JOINS);
+    });
+}
+
+#[test]
+fn shuttle_endpoint_graceful_unbind_waits_for_the_handoff_of_its_own_intake() {
+    check_interleavings(graceful_unbind_waits_for_the_handoff_of_its_own_intake);
 }
 
 #[test]
