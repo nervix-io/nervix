@@ -1246,15 +1246,15 @@ mod tests {
         }
 
         // A fresh process prevents another parallel test's runtime or database threads from
-        // changing this count. Create the process's ONNX environment before the observation; no
-        // session has been loaded and no ONNX operator pool has been created yet.
+        // changing this count. Load ONNX Runtime as a node's startup does before the observation:
+        // the load creates the process's environment and its first session, and no model session
+        // has been loaded and no ONNX operator pool has been created yet.
         tracing_subscriber::fmt()
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(std::io::sink)
             .try_init()
             .assured("the isolated owner regression has installed no other tracing subscriber");
-        crate::runtime::onnx_environment()
-            .assured("ONNX Runtime creates the process's environment");
+        crate::runtime::loaded_onnx_environment();
         let before = std::fs::read_dir("/proc/self/task")
             .assured("Linux exposes the current process's tasks")
             .count();
@@ -1370,6 +1370,7 @@ mod tests {
 
     #[test]
     fn unusable_onnx_content_preserves_the_inspection_cause() {
+        crate::runtime::loaded_onnx_environment();
         let directory = tempfile::tempdir().expect("the fixture directory is created");
         let path = directory.path().join("model.onnx");
         std::fs::write(&path, b"not an ONNX model").expect("the fixture is written");
