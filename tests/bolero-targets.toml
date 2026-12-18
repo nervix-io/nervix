@@ -1602,6 +1602,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/registry/transaction/__fuzz__/registry__transaction__result_graph_tests__bolero_a_model_run_is_judged_by_its_result_in_every_order/corpus"
+domain_version = 1
+features = []
+id = "registry-model-run-order"
+invariant = "Every order of a model run that keeps each name's own statements in theirs gets the verdict an independent model of the result calls for, naming every remaining user of a dropped entity, and accepted orders leave the same Models, drops, quiesce level and planned impact apart from statement attribution."
+manifest = "Cargo.toml"
+max_input_bytes = 128
+package = "nervix-server"
+random_iterations = 256
+source = "src/registry/transaction/result_graph_tests.rs"
+test = "registry::transaction::result_graph_tests::bolero_a_model_run_is_judged_by_its_result_in_every_order"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/registry/__fuzz__/registry__unit_placement__tests__bolero_branch_hops_keep_the_partition_of_the_same_parametrization/corpus"
 domain_version = 2
 features = []

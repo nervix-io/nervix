@@ -1298,49 +1298,6 @@ pub(in crate::registry) fn has_required_by_cycle(graph: &DiGraph<ActiveNode, Edg
     is_cyclic_directed(&required_by_graph)
 }
 
-pub(in crate::registry) fn ensure_drop_targets_are_not_in_use(
-    domain: &DomainName,
-    graph: &ActiveGraph,
-    drops_in_batch: &HashSet<NodeRef>,
-) -> Result<(), Report<RegistryError>> {
-    for key in drops_in_batch {
-        let Some(index) = graph.indices.get(key).copied() else {
-            continue;
-        };
-
-        let mut blockers = Vec::new();
-        for blocker_index in graph.graph.edges_directed(index, Direction::Outgoing) {
-            if !blocker_index.weight().is_configuration_dependency() {
-                continue;
-            }
-            let blocker = graph
-                .graph
-                .node_weight(blocker_index.target())
-                .verified("this endpoint comes from an edge of the same graph")
-                .clone();
-            if !drops_in_batch.contains(&blocker.node_ref()) {
-                blockers.push(blocker.identifier);
-            }
-        }
-        blockers.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        blockers.dedup_by(|a, b| a.as_str() == b.as_str());
-
-        if !blockers.is_empty() {
-            return Err(Report::new(RegistryError::DeleteInUse {
-                domain: domain.as_str().to_string(),
-                identifier: key.identifier.as_str().to_string(),
-                blockers: blockers
-                    .iter()
-                    .map(|name| name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            }));
-        }
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 #[cfg_attr(
     nervix_lint,
