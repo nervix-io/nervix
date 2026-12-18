@@ -638,6 +638,7 @@ domains and bounds.
 | `console-codec-drafts` | Codec drafts rebuild every complete codec under its family head |
 | `console-endpoint-drafts` | Endpoint drafts rebuild the complete Model, and its canonical text reads back |
 | `console-placement-drafts` | Placement drafts rebuild every complete rule, and its canonical text reads back |
+| `console-parametrizer-drafts` | Parametrizer drafts rebuild every partition declaration, and its canonical text reads back; a declared count above `MAX BRANCHES` is refused |
 | `console-ingestor-source-drafts` | The ingestor source draft rebuilds every declared entity's configuration |
 | `console-emitter-drafts` | Emitter drafts rebuild every complete entity |
 | `console-processor-drafts` | Processor drafts rebuild every complete Model of the nine processor families |

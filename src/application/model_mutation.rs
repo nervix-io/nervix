@@ -1460,7 +1460,7 @@ impl SessionServiceImpl {
                         .as_ref()
                         .map(|expected| &expected.schedule),
                 );
-                let gate = match Box::pin(self.engage_cluster_alteration_gates(
+                let gate = match Box::pin(self.engage_cluster_entity_gates_in_order(
                     ClusterEntityGateScope {
                         domain: &domain,
                         relays,

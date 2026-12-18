@@ -1179,7 +1179,7 @@ impl Arbitrary<'_> {
     }
 
     /// One component an ownership move reset, and why.
-    fn ownership_state_reset(&mut self) -> OwnershipStateReset {
+    pub fn ownership_state_reset(&mut self) -> OwnershipStateReset {
         let component = self.entropy.pick([
             OwnershipStateComponent::BranchAggregated,
             OwnershipStateComponent::BranchLifecycle,
@@ -1189,12 +1189,19 @@ impl Arbitrary<'_> {
             OwnershipStateComponent::WasmProcessor,
             OwnershipStateComponent::WindowProcessor,
             OwnershipStateComponent::Inferencer,
+            OwnershipStateComponent::ReordererRows,
+            OwnershipStateComponent::CorrelatorRecords,
+            OwnershipStateComponent::RequiredWaitMessages,
+            OwnershipStateComponent::EmitterUncommittedRecords,
+            OwnershipStateComponent::IcebergStagedRows,
+            OwnershipStateComponent::RateLimitAllowances,
         ]);
         let cause = self.entropy.pick([
             OwnershipStateResetCause::MissingCheckpoint,
             OwnershipStateResetCause::InvalidCheckpoint,
             OwnershipStateResetCause::ConflictingCheckpoint,
             OwnershipStateResetCause::ExpiredBranchMetadata,
+            OwnershipStateResetCause::NoReplica,
         ]);
         OwnershipStateReset { component, cause }
     }

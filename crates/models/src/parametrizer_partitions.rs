@@ -1,8 +1,9 @@
 //! Parametrizer partition declarations and the concrete layouts resolved before execution.
 //!
 //! Layer: vocabulary.
-//! - **Owns.** Direct and inherited declarations, resolved nonzero layouts, and the division of
-//!   a parametrizer's `MAX BRANCHES` into the shares of a layout's partitions.
+//! - **Owns.** Direct and inherited declarations, their kinds and what each kind writes, resolved
+//!   nonzero layouts, and the division of a parametrizer's `MAX BRANCHES` into the shares of a
+//!   layout's partitions.
 //! - **Depends on.** Execution unit identities, scalar counts and archive/serialization traits.
 //! - **Must not know.** Grammar, external brokers, registry decisions or runtime records.
 
@@ -20,7 +21,8 @@ use serde::{Deserialize, Serialize};
 use crate::{PartitionSeed, Unit, UnitKind};
 
 /// The partitioning a parametrizer declaration requests. Inherited counts and their external
-/// grouping are resolved from a committed topology before execution units are started.
+/// grouping are resolved from a committed topology before execution units are started. Its
+/// [`ParametrizerPartitionsKind`] names the declaration without the count it writes.
 #[derive(
     Debug,
     Clone,
@@ -32,7 +34,9 @@ use crate::{PartitionSeed, Unit, UnitKind};
     Archive,
     RkyvSerialize,
     RkyvDeserialize,
+    strum::EnumDiscriminants,
 )]
+#[strum_discriminants(name(ParametrizerPartitionsKind), derive(strum::EnumIter))]
 pub enum ParametrizerPartitions {
     Direct(NonZeroU16),
     Inherited,
@@ -68,6 +72,40 @@ impl std::fmt::Display for ParametrizerPartitions {
             Self::Direct(count) => write!(formatter, "{count}"),
             Self::Inherited => formatter.write_str("INHERITED"),
             Self::InheritedGrouped(count) => write!(formatter, "{count} INHERITED"),
+        }
+    }
+}
+
+/// What a declaration of each kind writes, so that a reader offering the kinds before a count is
+/// chosen, such as the web console's parametrizer form, keeps no table of its own.
+impl ParametrizerPartitionsKind {
+    /// Whether a declaration of this kind writes its partition count: `PARTITIONS <count>` and
+    /// `PARTITIONS <count> INHERITED` do, while `PARTITIONS INHERITED` counts the transport
+    /// partitions observed after the commit.
+    pub const fn writes_count(self) -> bool {
+        matches!(self, Self::Direct | Self::InheritedGrouped)
+    }
+
+    /// The declaration of this kind as a statement writes it after `PARTITIONS`, with `<count>`
+    /// standing for the count it writes.
+    pub const fn choice(self) -> &'static str {
+        match self {
+            Self::Direct => "<count>",
+            Self::Inherited => "INHERITED",
+            Self::InheritedGrouped => "<count> INHERITED",
+        }
+    }
+
+    /// The declaration of this kind. A kind that writes a count takes it from `count`, which the
+    /// inherited kind never calls, so a count it would refuse cannot refuse that declaration.
+    pub fn declare<C>(
+        self,
+        count: impl FnOnce() -> error_stack::Result<NonZeroU16, C>,
+    ) -> error_stack::Result<ParametrizerPartitions, C> {
+        match self {
+            Self::Direct => Ok(ParametrizerPartitions::Direct(count()?)),
+            Self::Inherited => Ok(ParametrizerPartitions::Inherited),
+            Self::InheritedGrouped => Ok(ParametrizerPartitions::InheritedGrouped(count()?)),
         }
     }
 }

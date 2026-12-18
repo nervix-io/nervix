@@ -718,22 +718,12 @@ impl Runtime {
         node: &ExecutionNode,
         unit: Unit,
     ) -> error_stack::Result<Option<JoinHandle<()>>, StateIdentityError> {
-        let branch_states = match node.kind() {
-            ModelKind::Deduplicator => Some(RuntimeStateKind::Deduplicator),
-            ModelKind::WasmProcessor => Some(RuntimeStateKind::WasmProcessor),
-            ModelKind::WindowProcessor => Some(RuntimeStateKind::WindowProcessor),
-            ModelKind::Inferencer if node.inferencer_model.is_some() => {
-                Some(RuntimeStateKind::Inferencer)
-            }
-            ModelKind::Ingestor
-            | ModelKind::Reingestor
-            | ModelKind::Parametrizer
-            | ModelKind::Inferencer
-            | ModelKind::Junction
-            | ModelKind::Correlator
-            | ModelKind::Reorderer => None,
-            _ => return Ok(None),
-        };
+        // A replica follows the branch lifecycle of a node that keeps one, and the state that node
+        // keeps per branch, if a replica keeps it.
+        if !node.keeps(OwnershipStateComponent::BranchLifecycle) {
+            return Ok(None);
+        }
+        let branch_states = Self::replicated_branch_state(node).map(|(_, state)| state);
         let Some(primary_node) = node.unit_execution_node(unit).cloned() else {
             return Ok(None);
         };
