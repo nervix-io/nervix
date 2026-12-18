@@ -22,6 +22,7 @@ use strum::{AsRefStr, EnumIter};
 use crate::{
     EmitterEntity, IngestorEntity, IngestorInput, KafkaIngestor, KafkaOffsetMode,
     MaterializedStatePolicy, Model, ModelKind, OwnershipStateReset, OwnershipStateResetCause,
+    RelayStateReadWay,
 };
 
 /// One state a graph node keeps, as a recovery reports it and a backup archives it.
@@ -254,10 +255,9 @@ impl OwnershipStateComponent {
             }
             // Messages wait only for a `REQUIRED WAIT` among the materialized state a graph node
             // reads.
-            Self::RequiredWaitMessages => model
-                .materialized_state_dependencies()
-                .iter()
-                .any(|dependency| dependency.policy == MaterializedStatePolicy::RequiredWait),
+            Self::RequiredWaitMessages => model.relay_access().state_reads.iter().any(|read| {
+                read.way == RelayStateReadWay::Dependency(&MaterializedStatePolicy::RequiredWait)
+            }),
             // Rows wait for a commit only on their way to an Iceberg table.
             Self::IcebergStagedRows => matches!(
                 model,

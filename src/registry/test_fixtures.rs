@@ -22,16 +22,17 @@ use nervix_models::{
     CreateDeduplicator, CreateEmitter, CreateIngestor, CreateJunction, CreateParametrizer,
     CreatePlacement, CreateReingestor, CreateRelay, CreateSchema, CreateSignalingProtocol,
     CreateVhost, CreateWasmProcessor, CreateWindowProcessor, CreateWireSchema, DeduplicatorName,
-    DomainName, EmitterEntity, EmitterName, EndpointName, ErrorArms, Expression, FieldName,
-    FieldReference, FieldScope, FlushPolicy, IngestorEntity, Inheritance, JsonType, JunctionName,
-    KafkaConfigEntry, KafkaConsumerGroupName, KafkaEmitter, KafkaIngestMode, KafkaIngestor,
-    KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor, KafkaTopicName, MaterializedRelayState,
-    Model, ModelIndex, ModelKind, ModelName, NodeParametrization, NodePlacement, NodeRef,
-    NodeSchedule, ParametrizerName, ParseAsType, PlacementPolicy, ProcessorInputs,
-    ProcessorOutputs, ReingestorName, RelayName, RelayParametrization, ResolvedParametrization,
-    RetryPolicy, RouteParametrization, ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName,
-    SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep, SignalingWireFormat, VhostName,
-    WindowBound, WindowProcessorName, WireSchemaField, WireSchemaName,
+    DomainName, EmitterEntity, EmitterName, EndpointName, ErrorArm, ErrorArmAction, ErrorArmBody,
+    ErrorArms, ErrorClassSelector, Expression, FieldName, FieldReference, FieldScope, FlushPolicy,
+    IngestorEntity, Inheritance, JsonType, JunctionName, KafkaConfigEntry, KafkaConsumerGroupName,
+    KafkaEmitter, KafkaIngestMode, KafkaIngestor, KafkaOffsetMode, KafkaTopicEmitter,
+    KafkaTopicIngestor, KafkaTopicName, MaterializedRelayState, Model, ModelIndex, ModelKind,
+    ModelName, NodeParametrization, NodePlacement, NodeRef, NodeSchedule, ParametrizerName,
+    ParseAsType, PlacementPolicy, ProcessorInputs, ProcessorOutputs, ReingestorName, RelayName,
+    RelayParametrization, ResolvedParametrization, RetryPolicy, RouteParametrization,
+    ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName, SignalingProtocolOnConnect,
+    SignalingStep, SignalingWaitStep, SignalingWireFormat, VhostName, WindowBound,
+    WindowProcessorName, WireSchemaField, WireSchemaName,
 };
 use nonzero_ext::nonzero;
 
@@ -589,6 +590,21 @@ pub(in crate::registry) fn relay(name: &str, schema: &str) -> Model {
         parametrization: RelayParametrization::unparametrized(),
         materialized_state: None,
     })
+}
+
+/// Error arms that send every error to `relay`.
+pub(in crate::registry) fn arms_sending_to(relay: &str) -> ErrorArms {
+    ErrorArms::new(vec![ErrorArm {
+        class: ErrorClassSelector::Any,
+        where_clause: None,
+        body: ErrorArmBody::Handle(
+            ErrorArmAction::SendTo {
+                relay: named(relay),
+                assignments: Vec::new(),
+            }
+            .into(),
+        ),
+    }])
 }
 
 pub(in crate::registry) fn relay_parametrized_by(

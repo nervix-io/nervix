@@ -1542,31 +1542,11 @@ impl Model {
     /// The relays this model reads as materialized state. State is resolved by key rather than
     /// delivered as records, so these are dependencies and not record inputs.
     pub fn materialized_state_relays(&self) -> Vec<&RelayName> {
-        if let Self::Generator(generator) = self {
-            return vec![&generator.materialized_relay];
+        let mut relays = Vec::new();
+        for read in self.relay_access().state_reads {
+            relays.push(read.relay);
         }
-        self.materialized_state_dependencies()
-            .iter()
-            .map(|dependency| &dependency.relay)
-            .collect()
-    }
-
-    /// The materialized state this model reads through `USING MATERIALIZED STATE`, each relay with
-    /// what a key absent from it does, in written order. A generator reads its one relay without
-    /// such a clause.
-    pub fn materialized_state_dependencies(&self) -> &[crate::MaterializedStateDependency] {
-        match self {
-            Self::Emitter(model) => &model.materialized_state,
-            Self::Reingestor(model) => &model.materialized_state,
-            Self::Inferencer(model) => &model.materialized_state,
-            Self::WasmProcessor(model) => &model.materialized_state,
-            Self::Junction(model) => &model.materialized_state,
-            Self::Deduplicator(model) => &model.materialized_state,
-            Self::Correlator(model) => &model.materialized_state,
-            Self::Reorderer(model) => &model.materialized_state,
-            Self::WindowProcessor(model) => &model.materialized_state,
-            _ => &[],
-        }
+        relays
     }
 
     /// The declared output routes of a producing model, in written order.

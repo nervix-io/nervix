@@ -2857,24 +2857,25 @@ fn with_unsupported_kafka_state(source: &Path, target: &Path) {
 
 #[given(
     expr = "backup archive {string} is copied to {string} with the archived branch incarnations \
-            of window processor {string} advanced"
+            of {word} {string} advanced"
 )]
-async fn given_archive_with_advanced_window_incarnations(
+async fn given_archive_with_advanced_incarnations(
     world: &mut ScenarioWorld,
     source: String,
     target: String,
+    kind: String,
     processor: String,
 ) {
     let source = archive_path(world, &source);
     let target = archive_path(world, &target);
-    off_the_runner(move || with_advanced_window_incarnations(&source, &target, &processor)).await;
+    off_the_runner(move || with_advanced_incarnations(&source, &target, &kind, &processor)).await;
 }
 
-/// Copies the archive at `source` to `target` with each archived branch incarnation of window
-/// processor `processor` advanced by one.
-fn with_advanced_window_incarnations(source: &Path, target: &Path, processor: &str) {
+/// Copies the archive at `source` to `target` with each branch incarnation in the archived
+/// lifecycle of `processor`, a processor of `kind` as the archive spells it, advanced by one.
+fn with_advanced_incarnations(source: &Path, target: &Path, kind: &str, processor: &str) {
     let copy = copy_of_archive(source);
-    let prefix = format!("/state/branch_lifecycle/window_processor/{processor}/");
+    let prefix = format!("/state/branch_lifecycle/{kind}/{processor}/");
     let mut replaced = BTreeMap::new();
     for (path, bytes) in &copy.sections {
         if !path.contains(&prefix) || !path.ends_with("/branches.rkyv") {
@@ -2895,7 +2896,7 @@ fn with_advanced_window_incarnations(source: &Path, target: &Path, processor: &s
     }
     assert!(
         !replaced.is_empty(),
-        "the archive holds the branch lifecycle of window processor '{processor}'"
+        "the archive holds the branch lifecycle of {kind} '{processor}'"
     );
     write_archive(&copy, &replaced, target);
 }
