@@ -29,7 +29,7 @@ use crate::{
     EntityDrainStatusEnvelope, EntityGatePurpose, EntityGateReleaseRequest, EntityGateRequest,
     OwnershipHandoffFailure, OwnershipHandoffResponse, PartitionTransitionDrainRequest,
     PartitionTransitionDrainStatus, PausedDomainDrainRequest, PrepareOwnershipHandoffStateRequest,
-    RemoteOperationSubject, TransportError,
+    RemoteOperationSubject, TransportError, UnitPartitionHoldings,
     backup::{BackupCutDrainRequest, BackupCutDrainStep, BackupDrainStatus},
     entity_drop::{DropReportAnswer, DropReportRequest},
     request::RkyvMessage,
@@ -1083,7 +1083,7 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                     nervix_models::NodeUnitRef::new(
                         NodeRef::new(
                             messages.arbitrary.model_kind(),
-                            messages.arbitrary.rule_name(),
+                            messages.arbitrary.rule_name::<ModelName>(),
                         ),
                         nervix_models::Unit::partition(u32::from(
                             messages.arbitrary.entropy().byte(),

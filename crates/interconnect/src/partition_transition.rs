@@ -229,7 +229,7 @@ impl InterconnectRequest for PartitionTransitionRequest {
 
 #[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
 mod properties {
-    use meticulous::{OptionExt as _, ResultExt as _};
+    use meticulous::ResultExt as _;
     use nervix_execution::Executor;
     use nervix_models::{
         ModelKind, ModelName, RemoteRuntimeField, RemoteRuntimeValue, SchemaFingerprint,
