@@ -5,10 +5,13 @@
 //! - **Depends on.** Decision-layer plans, vocabulary and node-local execution engines.
 //! - **Must not know.** Semantic Models, Plexus parsing or placement policy.
 
+use std::cell::Cell;
+
 use error_stack::ResultExt as _;
 use nervix_models::{ModelName, parse_duration_text};
 #[cfg(test)]
 use nervix_models::{ProcessorInputWhere, ProcessorInputs};
+use nervix_vm::{AssignmentTypes, FrontendError, FrontendErrorKind, FrontendResult, program::Span};
 
 use super::{branch_key::RelayPartitioning, *};
 
@@ -259,6 +262,59 @@ fn parse_max_time(
     })
 }
 
+/// The route keeps its schema for compilation and resolves it during lowering only when an
+/// assignment takes its conversion type from that schema.
+struct WindowOutputTypes<'a> {
+    relay: &'a RelayName,
+    schemas: &'a HashMap<RelayName, Arc<CompiledSchema>>,
+    resolved: Cell<Option<&'a CompiledSchema>>,
+}
+
+impl<'a> WindowOutputTypes<'a> {
+    fn resolve(&self) -> error_stack::Result<&'a CompiledSchema, ProcessorCompileError> {
+        if let Some(schema) = self.resolved.get() {
+            return Ok(schema);
+        }
+        let schema = CompiledWindowAggregateProgram::output_schema(self.relay, self.schemas)?;
+        self.resolved.set(Some(schema));
+        Ok(schema)
+    }
+
+    fn lower(
+        &self,
+        node: &ModelName,
+        construction: &RouteConstruction,
+    ) -> error_stack::Result<WindowAggregateProgram, PlanningError> {
+        match lower_window_assignments(construction, self) {
+            Ok(program) => Ok(program.inner),
+            Err(error) => {
+                let node = node.clone();
+                let route = self.relay.clone();
+                let context = if let Some(ProcessorCompileError::WindowOutputSchema { .. }) =
+                    error.downcast_ref::<ProcessorCompileError>()
+                {
+                    PlanningError::WindowOutputCompilation { node, route }
+                } else {
+                    PlanningError::InvalidWindowConstruction { node, route }
+                };
+                Err(error.change_context(context))
+            }
+        }
+    }
+}
+
+impl AssignmentTypes for WindowOutputTypes<'_> {
+    fn field_type(&self, field: &FieldName, span: Span) -> FrontendResult<arrow_schema::DataType> {
+        let schema = self.resolve().change_context_lazy(|| FrontendError {
+            span,
+            kind: FrontendErrorKind::DeclaredTypeUnavailable {
+                field: field.clone(),
+            },
+        })?;
+        schema.field_type(field, span)
+    }
+}
+
 fn materialize_nodes(
     nodes: &[ParametrizedProcessorSpec],
     relay_schemas: &HashMap<RelayName, Arc<CompiledSchema>>,
@@ -314,36 +370,20 @@ fn materialize_nodes(
                     // Lower each written route's construction into its own aggregate program.
                     // Written route order is the order every later step counts in.
                     struct LoweredWindowRoute<'a> {
-                        relay: &'a RelayName,
-                        schema: &'a CompiledSchema,
+                        output: WindowOutputTypes<'a>,
                         aggregate: WindowAggregateProgram,
                     }
                     let mut route_aggregates = Vec::with_capacity(output_routes.routes.len());
                     for output in output_routes.outputs() {
-                        let output_schema = CompiledWindowAggregateProgram::output_schema(
-                            &output.relay,
-                            relay_schemas,
-                        )
-                        .change_context_lazy(|| {
-                            PlanningError::WindowOutputCompilation {
-                                node: node.processor.clone(),
-                                route: output.relay.clone(),
-                            }
-                        })?;
-                        let lowered = lower_window_assignments(
-                            &output.construction,
-                            output_schema.arrow_schema().as_ref(),
-                        )
-                        .change_context_lazy(|| {
-                            PlanningError::InvalidWindowConstruction {
-                                node: node.processor.clone(),
-                                route: output.relay.clone(),
-                            }
-                        })?;
-                        route_aggregates.push(LoweredWindowRoute {
+                        let types = WindowOutputTypes {
                             relay: &output.relay,
-                            schema: output_schema,
-                            aggregate: lowered.inner,
+                            schemas: relay_schemas,
+                            resolved: Cell::new(None),
+                        };
+                        let aggregate = types.lower(&node.processor, &output.construction)?;
+                        route_aggregates.push(LoweredWindowRoute {
+                            output: types,
+                            aggregate,
                         });
                     }
 
@@ -353,11 +393,19 @@ fn materialize_nodes(
                     let mut compiled_aggregates = Vec::with_capacity(route_aggregates.len());
                     let mut demand_offset = 0;
                     for route in &route_aggregates {
+                        let compilation_failure = || PlanningError::WindowOutputCompilation {
+                            node: node.processor.clone(),
+                            route: route.output.relay.clone(),
+                        };
+                        let output_schema = route
+                            .output
+                            .resolve()
+                            .change_context_lazy(compilation_failure)?;
                         let compiled = CompiledWindowAggregateProgram::compile_for_output(
                             &route.aggregate,
                             &node.input_relays,
-                            route.relay,
-                            route.schema,
+                            route.output.relay,
+                            output_schema,
                             relay_schemas,
                             udfs,
                             nervix_vm::CompileOptions {
@@ -366,12 +414,7 @@ fn materialize_nodes(
                                 ..nervix_vm::CompileOptions::default()
                             },
                         )
-                        .change_context_lazy(|| {
-                            PlanningError::WindowOutputCompilation {
-                                node: node.processor.clone(),
-                                route: route.relay.clone(),
-                            }
-                        })?;
+                        .change_context_lazy(compilation_failure)?;
                         compiled_aggregates.push(compiled.with_demand_offset(demand_offset));
                         demand_offset += route.aggregate.demands().len();
                     }
@@ -957,9 +1000,8 @@ fn bind_processor_template_programs(
                 *compiled_key_program = Some(
                     compile_deduplicator_key_program(
                         &processor.processor,
-                        &processor.input_relays,
                         deduplicate_on,
-                        primary_schema.arrow_schema(),
+                        primary_schema,
                         udfs,
                         vm_settings,
                     )

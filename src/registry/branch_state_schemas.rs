@@ -16,27 +16,26 @@
 
 use std::{collections::BTreeMap, num::NonZeroUsize};
 
-use arrow_schema::{DataType, Field, Schema as ArrowSchema, TimeUnit};
+use arrow_schema::Schema as ArrowSchema;
 use error_stack::{Report, ResultExt as _};
-use meticulous::OptionExt as _;
 use nervix_backup::{
     BranchLifecycleRecord, DeduplicatorStateDescriptor, StateField, WindowStateDescriptor,
 };
 use nervix_models::{
     BranchKeyFields, CreateDeduplicator, CreateWindowProcessor, DomainName, Model, ModelIndex,
-    ModelKind, ModelName, Unit, WindowModelDigest,
+    ModelKind, ModelName, ParseAsType, Unit, WindowModelDigest, processor_key_metadata_field,
 };
 use nervix_primitives::sync::StdArc;
 use nervix_vm::window::{
     CompiledWindowDemand, WindowAggregateStorageKind, argument_snapshot_schema,
-    lower_window_assignments,
 };
 
 use crate::registry::{
     error::RegistryError,
     validation::{
         parametrization::relay_branch_schema,
-        processor::{ModelValidationContext, deduplicator_key_types},
+        processor::ModelValidationContext,
+        schema::{arrow_field_for_schema_field, expect_schema_model},
         window_route::{WindowOutputSchema, compile_window_route},
         wire::schema_for_ack_model,
     },
@@ -210,47 +209,29 @@ impl BranchStateSchemas {
     }
 }
 
-/// The Arrow type every archived `seen_at` value takes: Nervix's datetime in UTC nanoseconds.
-fn seen_at_data_type() -> DataType {
-    DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into()))
-}
-
 fn deduplicator_key_schema(
     domain: &DomainName,
     identifier: &ModelName,
     models: &ModelIndex,
     deduplicator: &CreateDeduplicator,
 ) -> Result<StdArc<ArrowSchema>, Report<RegistryError>> {
-    let Some(input) = deduplicator.from.relays().first() else {
-        return Err(Report::new(RegistryError::InvalidModel {
-            domain: domain.as_str().to_string(),
-            identifier: identifier.as_str().to_string(),
-            reason: "deduplicator input requires at least one input relay".to_string(),
-        }));
-    };
-    let input_schema = schema_for_ack_model(domain, identifier, models, input)?;
-    let key_types = deduplicator_key_types(domain, identifier, models, deduplicator, input_schema)?;
-    // The columns after the key columns: when each key was first seen.
-    let trailing_columns = [Field::new(
+    let schema = expect_schema_model(
+        domain,
+        identifier,
+        models,
+        &deduplicator.deduplicate_on.schema,
+    )?;
+    let timestamp = processor_key_metadata_field(
+        &schema.fields,
         nervix_backup::DEDUPLICATOR_SEEN_AT_COLUMN,
-        seen_at_data_type(),
-        false,
-    )];
-    let columns = key_types
-        .len()
-        .checked_add(trailing_columns.len())
-        .assured("a vector holds at most isize::MAX key types, so its trailing columns fit usize");
-    let mut fields = Vec::with_capacity(columns);
-    for (index, key) in key_types.into_iter().enumerate() {
-        // A key part records a null for any value its type does not normalize, so every key
-        // column admits nulls whatever its expression's nullability.
-        fields.push(Field::new(
-            nervix_backup::deduplicator_key_column(index),
-            key.data_type,
-            true,
-        ));
-    }
-    fields.extend(trailing_columns);
+        ParseAsType::Datetime,
+    );
+    let fields = schema
+        .fields
+        .iter()
+        .chain(std::iter::once(&timestamp))
+        .map(arrow_field_for_schema_field)
+        .collect::<Vec<_>>();
     Ok(StdArc::new(ArrowSchema::new(fields)))
 }
 
@@ -275,22 +256,17 @@ fn window_state_schemas(
     let input_schema = schema_for_ack_model(domain, identifier, models, input_relay)?;
     let branch_schema = relay_branch_schema(domain, identifier, models, input_relay)?;
     let mut demands: Vec<CompiledWindowDemand> = Vec::new();
+    let context = ModelValidationContext {
+        domain,
+        identifier,
+        models,
+    };
     for output in window.output_routes.outputs() {
         let output_schema = schema_for_ack_model(domain, identifier, models, &output.relay)?;
         let output_schema = WindowOutputSchema::new(output_schema);
-        let aggregate =
-            lower_window_assignments(&output.construction, output_schema.arrow().as_ref())
-                .change_context_lazy(|| RegistryError::WindowRouteLower {
-                    domain: domain.clone(),
-                    processor: identifier.clone(),
-                    route: output.relay.clone(),
-                })?;
+        let aggregate = output_schema.lower(context, output)?;
         let compiled = compile_window_route(
-            ModelValidationContext {
-                domain,
-                identifier,
-                models,
-            },
+            context,
             output,
             &aggregate.inner,
             window,

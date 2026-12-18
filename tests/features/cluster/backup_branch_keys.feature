@@ -22,8 +22,9 @@ Feature: Archived branch keys checked against the restored parametrizations
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
         TO orders INHERIT ALL PARAMETRIZED BY by_tenant_shard SET tenant = message.tenant, shard = message.shard
           FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA unique_order_filter_key (order_id STRING);
       CREATE DEDUPLICATOR unique_order_filter FROM orders
-        DEDUPLICATE ON input.order_id
+        DEDUPLICATE ON SCHEMA unique_order_filter_key INHERIT order_id
         MAX TIME 30m
         PARAMETRIZED BY by_tenant_shard
         TO unique_orders INHERIT ALL FLUSH IMMEDIATE;
@@ -98,7 +99,7 @@ Feature: Archived branch keys checked against the restored parametrizations
       {{domain}}
       """
     When the CLI restores "domain {{domain}} --resume" from "orders.nvxb" on node "{{leader}}" reporting JSON
-    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 11 models
+    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 12 models
     And the CLI restore reports domain "{{domain}}" as "RUNNING" at start version 1
     And the CLI restore reports no warnings
     And within "60s" node "restored-1" accepts http payload for host "backup-branch-keys-{{test_id}}.example.com" path "/orders"

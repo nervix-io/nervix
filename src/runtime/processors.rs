@@ -270,7 +270,7 @@ pub(super) struct RelayProcessorTemplate {
 pub(super) enum RelayProcessorOperationTemplate {
     Deduplicator {
         output_routes: RelayProcessorOutputsTemplate,
-        deduplicate_on: Vec<nervix_models::Expression>,
+        deduplicate_on: crate::registry::ProcessorKeyPlan,
         max_time: Duration,
         compiled_key_program: Option<CompiledDeduplicatorKeyProgram>,
     },
@@ -378,7 +378,7 @@ pub(super) struct RelayProcessorNode {
 pub(super) enum RelayProcessorOperationNode {
     Deduplicator {
         output_routes: RelayProcessorOutputsNode,
-        deduplicate_on: Vec<nervix_models::Expression>,
+        deduplicate_on: crate::registry::ProcessorKeyPlan,
         max_time: Duration,
         compiled_key_program: Option<Box<CompiledDeduplicatorKeyProgram>>,
         keyspace: DeduplicatorKeyspace,
@@ -477,7 +477,7 @@ pub(super) enum ProcessorCompileError {
     #[error("window aggregate route to '{}' failed to compile", .relay.as_str())]
     WindowRoute { relay: RelayName },
     #[error(
-        "deduplicator '{}' requires at least one DEDUPLICATE ON expression",
+        "deduplicator '{}' requires at least one field in its key schema",
         .processor.as_str()
     )]
     DeduplicatorWithoutKeys { processor: ModelName },
@@ -1256,12 +1256,14 @@ pub(super) enum ReorderKeyPart {
     Boolean(bool),
     Int64(i64),
     UInt64(u64),
+    Float32(OrderedFloat<f32>),
     Float64(OrderedFloat<f64>),
     Utf8(String),
     Bytes(Vec<u8>),
     Datetime(i64),
     /// A `DURATION`, as its signed count of nanoseconds.
     Duration(i64),
+    List(Vec<ReorderKeyPart>),
     /// A `DECIMAL`, as its unscaled integer, boxed so every other part keeps its size. A key column
     /// has one decimal type, so its scale is the column's, and equal numbers are equal integers
     /// that order as the numbers do.
@@ -1269,13 +1271,20 @@ pub(super) enum ReorderKeyPart {
 }
 
 impl ReorderKeyPart {
-    /// The bytes of the text, byte value or boxed decimal this part owns on the heap, and nothing
-    /// for a part held inline.
+    /// Bytes of the value and descendants this part owns on the heap.
     pub(super) fn private_heap_bytes(&self) -> u64 {
         let capacity = match self {
             Self::Utf8(value) => value.capacity(),
             Self::Bytes(value) => value.capacity(),
             Self::Decimal(_) => return super::state_memory::slots::<i256>(1),
+            Self::List(values) => {
+                let slots = super::state_memory::slots::<Self>(values.capacity());
+                return values
+                    .iter()
+                    .map(Self::private_heap_bytes)
+                    .try_fold(slots, u64::checked_add)
+                    .assured("every part owns only addressable allocations");
+            }
             _ => 0,
         };
         super::state_memory::slots::<u8>(capacity)
@@ -1288,14 +1297,46 @@ impl ReorderKeyPart {
             }
             Self::Bytes(value) => u64::try_from(value.len())
                 .assured("an addressable byte string's length fits 64 bits"),
+            Self::List(values) => values
+                .iter()
+                .map(Self::value_bytes)
+                .try_fold(0, u64::checked_add)
+                .assured("the parts' strings and bytes reside in addressable memory"),
             Self::Null
             | Self::Boolean(_)
             | Self::Int64(_)
             | Self::UInt64(_)
+            | Self::Float32(_)
             | Self::Float64(_)
             | Self::Datetime(_)
             | Self::Duration(_)
             | Self::Decimal(_) => 0,
+        }
+    }
+
+    pub(super) fn part_count(&self) -> usize {
+        match self {
+            Self::List(values) => values
+                .iter()
+                .map(Self::part_count)
+                .try_fold(1, usize::checked_add)
+                .assured("the parts belong to an addressable list"),
+            _ => 1,
+        }
+    }
+
+    /// A field's contribution to the estimated Arrow payload when grouping archived keys: a
+    /// decimal's column holds 16 bytes a value up to 38 digits and 32 above, which the wider bounds.
+    pub(super) fn projected_bytes(&self) -> u64 {
+        match self {
+            Self::Utf8(_) | Self::Bytes(_) => self.value_bytes(),
+            Self::Decimal(_) => 32,
+            Self::List(values) => values
+                .iter()
+                .map(Self::projected_bytes)
+                .try_fold(8, u64::checked_add)
+                .assured("the key's list values fit the projected group size"),
+            _ => 8,
         }
     }
 }

@@ -127,6 +127,8 @@ For deduplicator keys and retained window state, read [Runtime Nodes → Inspect
 and [Inspect Retained Window State](../../../docs/src/processors.md#inspect-retained-window-state).
 Follow those sections for sensitive argument projection, branch selectors, paging and the distinction
 between retained rows and window metadata; use each processor's `DESCRIBE` for a count summary.
+Deduplicator state shows the fields of the named key schema in schema order. The last column is the
+first-seen time, named `seen_at` or its first free numbered suffix when a key field already uses it.
 For inspections while partitions change, also read [Relay → Changing the partition count](../../../docs/src/relay.md#changing-the-partition-count)
 before interpreting a key's partition or retrying a raced inspection.
 For carried inference tensors, read [Runtime Nodes → Inspect Carried Inference State](../../../docs/src/processors.md#inspect-carried-inference-state)
@@ -152,6 +154,9 @@ follow the CLI's [Asynchronous Output](../../../docs/src/client-tools-cli.md#asy
 section.
 For native client deadlines, reconnect pacing and retention, read the CLI's
 [Connection Capabilities](../../../docs/src/client-tools-cli.md#connection-capabilities).
+For a command waiting on an election or on the serving leader's write lease, read
+[Leader Discovery, Redirect, And Reconnect](../../../docs/src/client-session-protocol.md#leader-discovery-redirect-and-reconnect)
+before tuning retry delays.
 For VM admission/cache limits, WASM engine resources and connector-host cadences, read
 [Engine And Connector Host Capabilities](../../../docs/src/node-settings.md#engine-and-connector-host-capabilities).
 Keep external-system timing and pool choices in the connector's declared client configuration.
@@ -196,6 +201,9 @@ For grace periods, also read
 [Licensing Transition Warnings](../../../docs/src/errors-and-diagnostics.md#licensing-transition-warnings).
 A removed capability such as `storage.encryption` stays permitted until its removal grace ends,
 which `DESCRIBE LICENSE` shows on every node; a lost connection to the service never removes one.
+The external key providers `storage.encryption.vault`, `storage.encryption.aws_kms`,
+`storage.encryption.google_kms` and `storage.encryption.azure_key_vault` are separate add-ons to
+`storage.encryption`, each with its own row, grant and grace.
 For notification freshness, reconnects and polling fallback, use that chapter’s event-stream contract.
 Treat notification hints as requests to obtain a verified decision, never as permissions.
 Keep licensing commands cluster-scoped and obtain credentials and trust provisioning externally;
@@ -778,7 +786,15 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - Preserve written operation order in schema, relay, junction, deduplicator, reorderer, emitter,
   ingestor, reingestor, generator, and placement ALTER statements.
   Include every dependent wire, internal, codec, and node mutation required for the candidate graph
-  to validate in the same transaction.
+  to validate in the same transaction. Statement order between different entities does not decide
+  whether that graph is accepted; read `Transaction Quiescence And Impact Inspection` → `From
+  Accepted Operations To Execution Steps`.
+- Declare a deduplicator key with `DEDUPLICATE ON SCHEMA <schema>` followed by `INHERIT`, ordered
+  `SET` assignments, or both. Use the schema's field names and exact types. Use a field list or
+  `INHERIT ALL EXCEPT` when the key includes only part of the input. Bare right-hand names and
+  `input.field` read the original record. `output.field` reads a key field initialized earlier.
+  A change to the key definition, including a field rename, clears its history after the pause.
+  Use `SET LABELS` for changes to the schema's descriptive labels.
 - Treat JSON, CBOR, and AVRO wire schemas as distinct entity kinds. Their names may coincide, so
   creation, alteration and addressing must select the exact format. For codec reference syntax,
   follow `Schemas And Codecs` → `Codecs`; its head supplies the wire format.
@@ -1111,6 +1127,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `HTTP ENDPOINT And WEBSOCKETS ENDPOINT` for the declarations and optional signaling clause.
   Write every ingestor's `MODE`, using `MODE NO ACK` where nothing waits on an
   acknowledgement and only the modes `Ingestors` → `Delivery Modes` lists for that entity.
+  For a sender deciding whether to retry an interrupted HTTP request, read the endpoint response
+  contract in the same `Ingestors` chapter. An unknown outcome can include records that reached
+  the graph.
 - Write external names as string literals spelled exactly as the external system names them:
   topics, consumer groups, subscriptions, queues, channels, subjects, queue groups, and MQTT topic
   filters, within the rules in `Ingestors` → `External Names`. Keep Nervix references such as

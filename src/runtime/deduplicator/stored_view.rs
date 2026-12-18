@@ -15,10 +15,14 @@
     nervix::context(lifecycle, reason = "a backup converts one selected stored keyspace")
 )]
 
-use std::{hash::Hasher, ops::Range};
+use std::{
+    hash::{Hash as _, Hasher},
+    mem::size_of,
+    ops::Range,
+};
 
 use error_stack::{Report, ResultExt as _};
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::OptionExt as _;
 use nervix_execution::{Executor, MemoryClass, Reservation};
 use nervix_primitives::sync::Arc;
 use ordered_float::OrderedFloat;
@@ -26,7 +30,7 @@ use ordered_float::OrderedFloat;
 use super::{
     ArchivedDeduplicatorKeyPartSnapshot as Part, ArchivedDeduplicatorKeySnapshot,
     ArchivedDeduplicatorSnapshot, DeduplicatorEntrySnapshot, DeduplicatorKey,
-    PublishedDeduplicatorKey, SNAPSHOT_HEADER,
+    DeduplicatorKeyPartSnapshot, PublishedDeduplicatorKey, ReorderKeyPart, validated_key_archive,
 };
 use crate::runtime::{
     deduplicator_archive::DeduplicatorArchiveError, snapshot_staging::MappedArtifact,
@@ -43,14 +47,30 @@ pub(in crate::runtime) struct StoredKeyspaceView {
 struct KeyspaceIndex {
     /// The branch lifetime the stored keys belong to.
     incarnation: Option<u64>,
-    prefixes: Vec<u64>,
+    prefixes: Vec<KeyspaceSize>,
     _memory: Reservation,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct KeyspaceSize {
+    projected: u64,
+    decoding: u64,
+}
+
+impl KeyspaceSize {
+    fn checked_add(self, size: Self) -> Option<Self> {
+        Some(Self {
+            projected: self.projected.checked_add(size.projected)?,
+            decoding: self.decoding.checked_add(size.decoding)?,
+        })
+    }
 }
 
 impl StoredKeyspaceView {
     pub(in crate::runtime) async fn open(
         executor: &Executor,
         view: MappedArtifact,
+        masked_widths: Vec<u64>,
     ) -> error_stack::Result<Self, DeduplicatorArchiveError> {
         let working = executor.charge_nothing(MemoryClass::RestoreMetadata);
         let inspecting = executor.clone();
@@ -79,7 +99,9 @@ impl StoredKeyspaceView {
                 let mut unique =
                     ahash::HashSet::with_capacity_and_hasher(count, ahash::RandomState::default());
                 let mut prefixes = Vec::with_capacity(prefix_count);
-                prefixes.push(0_u64);
+                let mut total = KeyspaceSize::default();
+                prefixes.push(total);
+                let admission_error = || Report::new(DeduplicatorArchiveError::Admission);
                 for entry in root.entries.iter() {
                     cancellation
                         .check()
@@ -87,29 +109,23 @@ impl StoredKeyspaceView {
                     if !unique.insert(BorrowedKey { key: &entry.key }) {
                         return Err(Report::new(DeduplicatorArchiveError::DuplicateKey));
                     }
-                    let mut size = 8_u64;
-                    for part in entry.key.0.iter() {
-                        let bytes = match part {
-                            Part::Utf8(value) => {
-                                u64::try_from(value.len()).verified("mapped text length fits")
-                            }
-                            Part::Bytes(value) => {
-                                u64::try_from(value.len()).verified("mapped byte length fits")
-                            }
-                            _ => 8,
-                        };
-                        size = size
-                            .checked_add(bytes)
-                            .ok_or_else(|| Report::new(DeduplicatorArchiveError::Admission))?;
+                    if entry.key.0.len() != masked_widths.len() {
+                        return Err(Report::new(DeduplicatorArchiveError::KeyArity {
+                            expected: masked_widths.len(),
+                            found: entry.key.0.len(),
+                        }));
                     }
-                    let previous = *prefixes
-                        .last()
-                        .assured("the index starts with its zero prefix");
-                    prefixes.push(
-                        previous
-                            .checked_add(size)
-                            .ok_or_else(|| Report::new(DeduplicatorArchiveError::Admission))?,
-                    );
+                    let mut size = KeyspaceSize {
+                        projected: 8,
+                        decoding: 0,
+                    };
+                    for (part, &masked) in entry.key.0.iter().zip(&masked_widths) {
+                        size = size
+                            .checked_add(key_part_size(part, masked).ok_or_else(admission_error)?)
+                            .ok_or_else(admission_error)?;
+                    }
+                    total = total.checked_add(size).ok_or_else(admission_error)?;
+                    prefixes.push(total);
                 }
                 Ok::<_, Report<DeduplicatorArchiveError>>(KeyspaceIndex {
                     incarnation: root
@@ -142,7 +158,7 @@ impl StoredKeyspaceView {
             .assured("an opened index has its zero prefix")
     }
 
-    pub(in crate::runtime) fn group_bytes(
+    fn group_decoding_bytes(
         &self,
         range: &Range<usize>,
     ) -> error_stack::Result<u64, DeduplicatorArchiveError> {
@@ -156,7 +172,8 @@ impl StoredKeyspaceView {
             .prefixes
             .get(range.end)
             .ok_or_else(|| Report::new(DeduplicatorArchiveError::Columns))?;
-        end.checked_sub(*start)
+        end.decoding
+            .checked_sub(start.decoding)
             .ok_or_else(|| Report::new(DeduplicatorArchiveError::Columns))
     }
 
@@ -164,8 +181,11 @@ impl StoredKeyspaceView {
         let mut groups = Vec::new();
         let mut start = 0;
         let mut bytes = 0_u64;
-        for index in 0..self.count() {
-            let size = self.index.prefixes[index + 1] - self.index.prefixes[index];
+        for (index, pair) in self.index.prefixes.windows(2).enumerate() {
+            let size = pair[1]
+                .projected
+                .checked_sub(pair[0].projected)
+                .assured("successive prefixes accumulate key sizes");
             let next = bytes.checked_add(size);
             let overruns = match next {
                 Some(next) => next > limit,
@@ -192,14 +212,11 @@ impl StoredKeyspaceView {
         executor: &Executor,
         range: Range<usize>,
     ) -> error_stack::Result<StoredKeyGroup, DeduplicatorArchiveError> {
-        let payload = self.group_bytes(&range)?;
+        let key_bytes = self.group_decoding_bytes(&range)?;
         let rows = range
             .end
             .checked_sub(range.start)
             .ok_or_else(|| Report::new(DeduplicatorArchiveError::Columns))?;
-        let key_bytes = payload
-            .checked_mul(4)
-            .ok_or_else(|| Report::new(DeduplicatorArchiveError::Admission))?;
         let row_count =
             u64::try_from(rows).map_err(|_| Report::new(DeduplicatorArchiveError::Admission))?;
         let row_bytes = row_count
@@ -250,65 +267,110 @@ pub(in crate::runtime) struct StoredKeyGroup {
 fn validated_root(
     bytes: &[u8],
 ) -> error_stack::Result<&ArchivedDeduplicatorSnapshot, DeduplicatorArchiveError> {
-    let archive = bytes
-        .strip_prefix(SNAPSHOT_HEADER)
-        .ok_or_else(|| Report::new(DeduplicatorArchiveError::Decode))?;
-    rkyv::access::<ArchivedDeduplicatorSnapshot, rkyv::rancor::Error>(archive)
-        .change_context(DeduplicatorArchiveError::Decode)
+    validated_key_archive(bytes).change_context(DeduplicatorArchiveError::Decode)
 }
 
 struct BorrowedKey<'a> {
     key: &'a ArchivedDeduplicatorKeySnapshot,
 }
 
-impl PartialEq for BorrowedKey<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        if self.key.0.len() != other.key.0.len() {
-            return false;
+fn key_part_size(part: &Part, masked_width: u64) -> Option<KeyspaceSize> {
+    // The decoded snapshot and running vectors can both hold a slot during conversion. Text and
+    // bytes move into the running slot with their owned buffer.
+    let decoding = u64::try_from(
+        size_of::<DeduplicatorKeyPartSnapshot>().checked_add(size_of::<ReorderKeyPart>())?,
+    )
+    .ok()?;
+    let projected = match part {
+        Part::Null => {
+            return Some(KeyspaceSize {
+                projected: masked_width,
+                decoding,
+            });
         }
-        for (left, right) in self.key.0.iter().zip(other.key.0.iter()) {
-            let equal = match (left, right) {
+        Part::Utf8(value) => u64::try_from(value.len()).ok()?,
+        Part::Bytes(value) => u64::try_from(value.len()).ok()?,
+        Part::List(values) => {
+            return values.iter().try_fold(
+                KeyspaceSize {
+                    projected: 8,
+                    decoding,
+                },
+                |size, value| size.checked_add(key_part_size(value, 8)?),
+            );
+        }
+        _ => {
+            return Some(KeyspaceSize {
+                projected: 8,
+                decoding,
+            });
+        }
+    };
+    Some(KeyspaceSize {
+        projected,
+        decoding: decoding.checked_add(projected)?,
+    })
+}
+
+fn parts_equal(left: &[Part], right: &[Part]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| match (left, right) {
                 (Part::Null, Part::Null) => true,
                 (Part::Boolean(a), Part::Boolean(b)) => a == b,
                 (Part::Int64(a), Part::Int64(b)) => a == b,
                 (Part::UInt64(a), Part::UInt64(b)) => a == b,
                 (Part::Datetime(a), Part::Datetime(b)) => a == b,
                 (Part::Duration(a), Part::Duration(b)) => a == b,
-                (Part::Decimal(a), Part::Decimal(b)) => a.as_ref() == b.as_ref(),
+                (Part::Float32(a), Part::Float32(b)) => {
+                    OrderedFloat(f32::from_bits(a.to_native()))
+                        == OrderedFloat(f32::from_bits(b.to_native()))
+                }
                 (Part::Float64(a), Part::Float64(b)) => {
                     OrderedFloat(f64::from_bits(a.to_native()))
                         == OrderedFloat(f64::from_bits(b.to_native()))
                 }
                 (Part::Utf8(a), Part::Utf8(b)) => a.as_str() == b.as_str(),
                 (Part::Bytes(a), Part::Bytes(b)) => a.as_slice() == b.as_slice(),
+                (Part::List(a), Part::List(b)) => parts_equal(a.as_slice(), b.as_slice()),
+                (Part::Decimal(a), Part::Decimal(b)) => a.as_ref() == b.as_ref(),
                 _ => false,
-            };
-            if !equal {
-                return false;
-            }
-        }
-        true
+            })
+}
+
+impl PartialEq for BorrowedKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        parts_equal(self.key.0.as_slice(), other.key.0.as_slice())
     }
 }
 impl Eq for BorrowedKey<'_> {}
+
+fn hash_parts<H: Hasher>(parts: &[Part], state: &mut H) {
+    parts.len().hash(state);
+    for part in parts {
+        std::mem::discriminant(part).hash(state);
+        match part {
+            Part::Null => {}
+            Part::Boolean(value) => value.hash(state),
+            Part::Int64(value) | Part::Datetime(value) | Part::Duration(value) => {
+                value.to_native().hash(state)
+            }
+            Part::UInt64(value) => value.to_native().hash(state),
+            Part::Float32(value) => OrderedFloat(f32::from_bits(value.to_native())).hash(state),
+            Part::Float64(value) => OrderedFloat(f64::from_bits(value.to_native())).hash(state),
+            Part::Utf8(value) => value.as_str().hash(state),
+            Part::Bytes(value) => value.as_slice().hash(state),
+            Part::List(values) => hash_parts(values.as_slice(), state),
+            Part::Decimal(value) => value.as_ref().hash(state),
+        }
+    }
+}
+
 impl std::hash::Hash for BorrowedKey<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.key.0.len().hash(state);
-        for part in self.key.0.iter() {
-            std::mem::discriminant(part).hash(state);
-            match part {
-                Part::Null => {}
-                Part::Boolean(value) => value.hash(state),
-                Part::Int64(value) | Part::Datetime(value) | Part::Duration(value) => {
-                    value.to_native().hash(state)
-                }
-                Part::UInt64(value) => value.to_native().hash(state),
-                Part::Float64(value) => OrderedFloat(f64::from_bits(value.to_native())).hash(state),
-                Part::Utf8(value) => value.as_str().hash(state),
-                Part::Bytes(value) => value.as_slice().hash(state),
-                Part::Decimal(value) => value.as_ref().hash(state),
-            }
-        }
+        hash_parts(self.key.0.as_slice(), state);
     }
 }
 
@@ -318,8 +380,13 @@ impl std::hash::Hash for BorrowedKey<'_> {
     nervix::layer(harness, reason = "tests remain outside product execution")
 )]
 mod tests {
+    use meticulous::ResultExt as _;
+
     use super::{
-        super::{DeduplicatorKeyPartSnapshot, DeduplicatorKeySnapshot, DeduplicatorSnapshot},
+        super::{
+            DeduplicatorKeyPartSnapshot, DeduplicatorKeySnapshot, DeduplicatorSnapshot,
+            SNAPSHOT_HEADER,
+        },
         *,
     };
     use crate::runtime::snapshot_staging::{SnapshotStaging, SnapshotStagingLimits};
@@ -376,7 +443,7 @@ mod tests {
                 .into_mapped()
                 .await
                 .assured("the fixture view is admitted");
-            let error = StoredKeyspaceView::open(&executor, view)
+            let error = StoredKeyspaceView::open(&executor, view, vec![8])
                 .await
                 .expect_err("equivalent native keys are duplicate keys");
             assert_eq!(

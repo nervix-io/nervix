@@ -54,8 +54,9 @@ Feature: Composed sequence values
               sample_id = relay_state.readings.sample_id,
               value = relay_state.readings.value
           FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA sample_once_key (sample_id I64);
       CREATE DEDUPLICATOR sample_once FROM samples
-        DEDUPLICATE ON input.sample_id MAX TIME 5m
+        DEDUPLICATE ON SCHEMA sample_once_key INHERIT sample_id MAX TIME 5m
         PARAMETRIZED BY by_tenant TO unique_samples INHERIT ALL
           FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR collect_samples FROM unique_samples

@@ -735,6 +735,14 @@ pub(crate) enum RegistryError {
         route: RelayName,
     },
     #[error(
+        "model '{processor}' in domain '{domain}' is invalid: window output '{route}' is invalid"
+    )]
+    WindowRouteLower {
+        domain: DomainName,
+        processor: ModelName,
+        route: RelayName,
+    },
+    #[error(
         "window processor '{processor}' in domain '{domain}' route '{route}' failed to compile \
          its aggregate output"
     )]
@@ -926,6 +934,15 @@ pub(crate) enum RegistryError {
         domain: String,
         identifier: String,
         reason: String,
+    },
+    #[error(
+        "deduplicator '{node}' in domain '{domain}' DEDUPLICATE ON compile failed for schema \
+         '{schema}'"
+    )]
+    DeduplicatorKey {
+        domain: DomainName,
+        node: ModelName,
+        schema: nervix_models::SchemaName,
     },
     #[error("{kind} emitter '{identifier}' in domain '{domain}' has an invalid LOCATION")]
     EmitterLocation {

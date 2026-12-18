@@ -166,7 +166,7 @@ Feature: Relay metrics
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE DEDUPLICATOR relay_buffer_forwarder FROM notifications
-        DEDUPLICATE ON input.user_id
+        DEDUPLICATE ON SCHEMA notification INHERIT ALL
         MAX TIME 10m
         PARAMETRIZED BY by_relay_buffer_source
         TO forwarded_notifications

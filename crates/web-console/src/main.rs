@@ -3984,6 +3984,7 @@ fn apply_event(
             }
             SessionStep::Continue
         }
+        ServerEvent::LeaderWriteReady => SessionStep::Continue,
         ServerEvent::SessionEnding(ending) => match ending.reason {
             SessionEndReason::ServerShuttingDown => {
                 signals.terminal_lines.update(|lines| {
@@ -14490,7 +14491,8 @@ mod tests {
             }
             ChoiceControl::BranchSchema
             | ChoiceControl::RelaySchema
-            | ChoiceControl::CodecSchema => nervix_client_wire::ChoiceTarget::Schema,
+            | ChoiceControl::CodecSchema
+            | ChoiceControl::DeduplicatorKeySchema => nervix_client_wire::ChoiceTarget::Schema,
             ChoiceControl::RelayParametrizer => nervix_client_wire::ChoiceTarget::Parametrizer,
             ChoiceControl::SubscriptionRelay => nervix_client_wire::ChoiceTarget::Relay,
             ChoiceControl::SubscriptionField => nervix_client_wire::ChoiceTarget::RelayField,

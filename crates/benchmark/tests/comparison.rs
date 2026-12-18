@@ -36,6 +36,11 @@ fn write_run(root: &Path, fixture: Fixture<'_>) -> std::path::PathBuf {
         .join("kafka-filter-map")
         .join(fixture.implementation)
         .join(format!("run-{}", fixture.implementation));
+    let subject = if fixture.implementation == "nervix" {
+        "nervix-image"
+    } else {
+        "container"
+    };
     write(
         &directory.join("run.toml"),
         &format!(
@@ -51,7 +56,7 @@ input_topic = "benchmark-input"
 max_backlog_messages = 4096
 output_topic = "benchmark-output"
 partitions = 16
-subject = "container"
+subject = "{subject}"
 subject_nodes = 1
 value_bytes = 128
 wait_timeout_seconds = 120
@@ -383,6 +388,48 @@ fn rejects_a_successful_nervix_run_without_observed_metrics() {
 
     let error = BenchmarkComparison::from_run_directories(&[nervix])
         .expect_err("a successful Nervix run must include scraped metrics");
+    assert!(matches!(
+        error.current_context(),
+        ComparisonError::MissingMetricsReport { .. }
+    ));
+}
+
+#[test]
+fn a_named_nervix_variant_keeps_its_runtime_metrics_in_the_comparison() {
+    let artifacts = tempfile::tempdir().expect("temporary artifacts should be created");
+    let run = write_run(
+        artifacts.path(),
+        Fixture {
+            implementation: "nervix",
+            image: "nervix:test",
+            input_messages: 36_000,
+            expected_output_records: 36_000,
+            output_records: 36_000,
+            end_to_end_rate: 1_200.0,
+            payload_rate: 0.16,
+            completion_seconds: 4.5,
+            peak_backlog: 512,
+        },
+    );
+    let path = run.join("run.toml");
+    let manifest = fs::read_to_string(&path).expect("fixture manifest should be readable");
+    write(
+        &path,
+        &manifest
+            .replace(
+                "implementation = \"nervix\"",
+                "implementation = \"three-nodes-remote\"",
+            )
+            .replace("subject_nodes = 1", "subject_nodes = 3"),
+    );
+    let markdown = BenchmarkComparison::from_run_directories(std::slice::from_ref(&run))
+        .expect("the named Nervix run should compare")
+        .render_markdown();
+    assert!(markdown.contains("Nervix runtime observations for Three Nodes Remote"));
+
+    fs::remove_file(run.join("nervix-metrics.toml")).expect("metrics fixture should be removable");
+    let error = BenchmarkComparison::from_run_directories(&[run])
+        .expect_err("a named Nervix run still requires observed runtime metrics");
     assert!(matches!(
         error.current_context(),
         ComparisonError::MissingMetricsReport { .. }

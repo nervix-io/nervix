@@ -56,6 +56,7 @@ use crate::{
     domain_clock::DomainClockAttachments,
     error::{ClientError, RequestKind},
     events::{ServerEvent, SubscriptionEvent, SubscriptionRowsEvent},
+    leader_retry::{LeaderRetry, LeadershipAnnouncements},
     producer::ProducerRegistry,
     refused_opens::RefusedOpenWaiters,
     subscriptions::DesiredSubscriptions,
@@ -570,6 +571,9 @@ pub(crate) struct Exchange {
     pub(crate) generation: Arc<()>,
     /// The channel the exchange runs on, which resource uploads share.
     pub(crate) channel: Channel,
+    pub(crate) leadership_announcements: LeadershipAnnouncements,
+    /// The registry drops this watch's only sender when the exchange ends.
+    pub(crate) ending: watch::Receiver<()>,
 }
 
 /// What a request needs of the exchange it is sent on.
@@ -811,7 +815,11 @@ impl Exchange {
         .await
         .map_err(|_| Report::new(ClientError::SessionOpenDeadline))??;
         let limits = opened.limits;
-        let pending = Arc::new(SyncMutex::new(PendingReplies::new()));
+        let pending = PendingReplies::new();
+        let ending = pending
+            .observe_end()
+            .assured("a new exchange's registry is open");
+        let pending = Arc::new(SyncMutex::new(pending));
         let generation = emitters.begin_generation(&limits)?;
         let reader = ExchangeReader::new(
             pending.clone(),
@@ -819,6 +827,7 @@ impl Exchange {
             generation.clone(),
             limits,
         );
+        let leadership_announcements = reader.leadership_announcements.clone();
         let reader = nervix_primitives::task::spawn(reader.run(opened.frames));
         Ok(Self {
             requests: Arc::new(ExchangeRequests {
@@ -830,7 +839,13 @@ impl Exchange {
             emitters,
             generation,
             channel,
+            leadership_announcements,
+            ending,
         })
+    }
+
+    pub(crate) fn observe_leader_retry(&self) -> LeaderRetry {
+        self.leadership_announcements.observe(&self.ending)
     }
 
     /// The request side of the exchange, for one request to be sent on.
@@ -1319,6 +1334,7 @@ pub(crate) struct ExchangeReader {
     limits: SessionLimits,
     pending: Arc<SyncMutex<PendingReplies>>,
     emitters: EventTargets,
+    pub(crate) leadership_announcements: LeadershipAnnouncements,
     generation: Arc<()>,
     subscriptions: SubscriptionRegistry,
     transfers: HashMap<RequestId, TransferAssembly>,
@@ -1345,6 +1361,7 @@ impl ExchangeReader {
             limits,
             pending,
             emitters,
+            leadership_announcements: LeadershipAnnouncements::new(),
             generation,
             subscriptions: SubscriptionRegistry::default(),
             transfers: HashMap::default(),
@@ -1622,9 +1639,15 @@ impl ExchangeReader {
             ),
             wire::ServerEvent::Notice(notice) => self.notify(ServerEvent::from(notice)),
             wire::ServerEvent::Leadership(observed) => {
+                self.leadership_announcements
+                    .publish_leadership(observed.leadership.clone());
                 self.emitters
                     .leadership
                     .send_replace(Some(observed.leadership));
+                ReaderFlow::Continue
+            }
+            wire::ServerEvent::LeaderWriteReady => {
+                self.leadership_announcements.publish_write_readiness();
                 ReaderFlow::Continue
             }
             wire::ServerEvent::Domains(observed) => {

@@ -98,7 +98,7 @@ pub use mqtt_session_retirement::OwedSessionRetirements;
 mod schema;
 mod schema_definition;
 mod schema_fingerprint;
-pub use schema_definition::{SchemaDefinition, SchemaRef};
+pub use schema_definition::{SchemaDefinition, SchemaRef, processor_key_metadata_field};
 mod settings;
 mod shutdown_settings;
 pub use shutdown_settings::*;
@@ -441,8 +441,8 @@ pub use processor::{
     InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
     InferencerTensorRepresentation, InferencerTensorSchema, InferencerTensorSchemaError,
     InferencerWorkingMemory, InputCollectPolicy, ProcessorInputWhere, ProcessorInputs,
-    ProcessorOutput, ProcessorOutputs, WasmProcessorLimits, WasmRejectedStatePolicy, WindowBound,
-    WindowStateLimit,
+    ProcessorKey, ProcessorOutput, ProcessorOutputs, WasmProcessorLimits, WasmRejectedStatePolicy,
+    WindowBound, WindowStateLimit,
 };
 pub use quiesce::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,

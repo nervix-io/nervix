@@ -3194,6 +3194,9 @@ table SessionEnding {
   reason: SessionEndReason (required);
 }
 
+/// The serving leader can accept writes again after a refusal caused by its unconfirmed lease.
+table LeaderWriteReady {}
+
 union ServerBody {
   Reply,
   ServerNotice,
@@ -3212,7 +3215,8 @@ union ServerBody {
   ProducerAdmissionChanged,
   ProducerEnded,
   SessionOpened,
-  RefusedOpenAvailable
+  RefusedOpenAvailable,
+  LeaderWriteReady
 }
 
 // ---------------------------------------------------------------------------------------------

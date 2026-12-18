@@ -2430,6 +2430,14 @@ impl CreateJunction {
     }
 }
 
+impl crate::ProcessorKey {
+    pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
+        let name = NamePosition::Bare.spell(self.schema.as_str());
+        let construction = route_construction_to_plexus(&self.construction())?;
+        Ok(format!("SCHEMA {name} {construction}"))
+    }
+}
+
 impl CreateDeduplicator {
     pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
         Ok(entity_labels::append_labels(
@@ -2444,13 +2452,12 @@ impl CreateDeduplicator {
         let mut clauses = processor_input_clauses(&self.from, self.mode)?;
         clauses.extend(filter_where_clause(&self.filter_where)?);
         clauses.push(Clause::line(format!(
-            "DEDUPLICATE ON {}",
-            self.deduplicate_on
-                .iter()
-                .map(expression_to_plexus)
-                .collect::<Result<Vec<_>, _>>()?
-                .join(", ")
+            "DEDUPLICATE ON SCHEMA {}",
+            NamePosition::Bare.spell(self.deduplicate_on.schema.as_str())
         )));
+        clauses.extend(route_construction_clauses(
+            &self.deduplicate_on.construction(),
+        )?);
         clauses.push(Clause::line(format!("MAX TIME {}", self.max_time)));
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
@@ -3003,14 +3010,9 @@ fn alter_deduplicator_operation_to_plexus(
         AlterDeduplicatorOperation::Processor(operation) => {
             alter_processor_operation_to_plexus(operation)
         }
-        AlterDeduplicatorOperation::SetDeduplicateOn { expressions } => Ok(format!(
-            "SET DEDUPLICATE ON {}",
-            expressions
-                .iter()
-                .map(expression_to_plexus)
-                .collect::<Result<Vec<_>, _>>()?
-                .join(", ")
-        )),
+        AlterDeduplicatorOperation::SetDeduplicateOn { key } => {
+            Ok(format!("SET DEDUPLICATE ON {}", key.to_canonical_plexus()?))
+        }
         AlterDeduplicatorOperation::SetMaxTime { max_time } => {
             Ok(format!("SET MAX TIME {max_time}"))
         }
@@ -4973,7 +4975,14 @@ mod tests {
             from: ProcessorInputs::single(named("orders_in")),
             output_routes: flushed_outputs("orders_out"),
             parametrized_by: processor_parametrized_by("tenant_branch"),
-            deduplicate_on: vec![scoped_field(FieldScope::Input, "transaction_id")],
+            deduplicate_on: crate::ProcessorKey {
+                schema: named("order_key"),
+                inherit: None,
+                assignments: vec![crate::Assignment {
+                    target: crate::AssignmentTarget::bare(named("transaction_id")),
+                    value: scoped_field(FieldScope::Input, "transaction_id"),
+                }],
+            },
             max_time: "10m".to_string(),
             mode: AckMode::Detached,
             filter_where: None,
@@ -4983,8 +4992,9 @@ mod tests {
         assert_eq!(
             deduplicator.to_canonical_plexus().expect("must render"),
             "CREATE DEDUPLICATOR orders_dedup\n  FROM orders_in\n  DETACHED\n  DEDUPLICATE ON \
-             input.transaction_id\n  MAX TIME 10m\n  PARAMETRIZED BY by_tenant_branch\n  TO \
-             orders_out\n    FLUSH EACH 100ms MAX BATCH SIZE 1MiB;"
+             SCHEMA order_key\n  SET transaction_id = input.transaction_id\n  MAX TIME 10m\n  \
+             PARAMETRIZED BY by_tenant_branch\n  TO orders_out\n    FLUSH EACH 100ms MAX BATCH \
+             SIZE 1MiB;"
         );
 
         let correlator = CreateCorrelator {

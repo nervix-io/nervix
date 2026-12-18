@@ -3,7 +3,7 @@
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** Browser drafts for processor key expressions, node parametrizations, state
+//! - **Owns.** Browser drafts for processor keys, node parametrizations, state
 //!   dependencies, routes, and parametrization choices, composed with their ordered input lists and
 //!   family stages, the scoped references their pickers insert, and their conversion to current
 //!   semantic Models.
@@ -25,10 +25,11 @@ use nervix_models::{
     CreateWindowProcessor, DeduplicatorName, ErrorArms, Expression, FieldName, FieldReference,
     FieldScope, GeneratorName, InferencerName, JunctionName, MaterializedStateDependency,
     MaterializedStatePolicy, Model, ModelKind, NodeParametrization, NodeRef, ParametrizerName,
-    ProcessorInputs, ProcessorOutputs, ReingestorName, RelayName, ReordererName,
-    RequestedResourceVersion, WasmProcessorName, WindowProcessorName,
+    ProcessorInputs, ProcessorKey, ProcessorOutputs, ReingestorName, RelayName, ReordererName,
+    RequestedResourceVersion, RouteConstruction, SchemaName, WasmProcessorName,
+    WindowProcessorName,
 };
-use nervix_plexus::parse_expression;
+use nervix_plexus::{parse_expression, parse_route_construction};
 use strum::Display;
 use thiserror::Error;
 
@@ -282,6 +283,8 @@ pub(super) enum KeyClause {
 /// kept exactly as typed until the draft builds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct KeyedDraft {
+    pub(super) schema: Option<SelectedReference<SchemaName>>,
+    pub(super) inherit: String,
     pub(super) expressions: Vec<String>,
     pub(super) active: usize,
     pub(super) max_time: String,
@@ -291,6 +294,8 @@ impl Default for KeyedDraft {
     /// One empty expression to type into, as a keyed processor needs at least one.
     fn default() -> Self {
         Self {
+            schema: None,
+            inherit: String::new(),
             expressions: vec![String::new()],
             active: 0,
             max_time: String::new(),
@@ -299,6 +304,14 @@ impl Default for KeyedDraft {
 }
 
 impl KeyedDraft {
+    pub(super) fn select_schema(&mut self, node: &NodeRef) {
+        if node.kind == ModelKind::Schema {
+            self.schema = Some(SelectedReference::chosen(SchemaName::from(
+                &node.identifier,
+            )));
+        }
+    }
+
     pub(super) fn active_expression(&self) -> Option<&String> {
         self.expressions.get(self.active)
     }
@@ -348,13 +361,74 @@ impl KeyedDraft {
             )?;
             expressions.push(expression);
         }
+        Ok(KeyedParts {
+            expressions,
+            max_time: self.build_max_time()?,
+        })
+    }
+
+    fn build_max_time(&self) -> error_stack::Result<String, ProcessorDraftError> {
         let max_time = self.max_time.trim();
         if max_time.is_empty() {
             return Err(Report::new(ProcessorDraftError::MaxTime));
         }
-        Ok(KeyedParts {
-            expressions,
-            max_time: max_time.to_string(),
+        Ok(max_time.to_string())
+    }
+
+    fn build_named_key(&self) -> error_stack::Result<ProcessorKey, ProcessorDraftError> {
+        let selected = self
+            .schema
+            .as_ref()
+            .ok_or_else(|| Report::new(ProcessorDraftError::KeySchema))?;
+        let schema = selected
+            .current_name()
+            .ok_or_else(|| Report::new(ProcessorDraftError::KeySchema))?;
+        let inherit_text = self.inherit.trim();
+        let inherit = if inherit_text.is_empty() {
+            None
+        } else {
+            let parsed = parse_route_construction(&format!("INHERIT {inherit_text}"))
+                .change_context(ProcessorDraftError::KeyInheritance)?;
+            let RouteConstruction {
+                inherit: Some(inherit),
+                assignments,
+                where_clause: None,
+                invocations,
+            } = parsed
+            else {
+                return Err(Report::new(ProcessorDraftError::KeyInheritance));
+            };
+            if !assignments.is_empty() || !invocations.is_empty() {
+                return Err(Report::new(ProcessorDraftError::KeyInheritance));
+            }
+            Some(inherit)
+        };
+        let mut assignments = Vec::new();
+        for (index, text) in self.expressions.iter().enumerate() {
+            if text.trim().is_empty() && self.expressions.len() == 1 && inherit.is_some() {
+                continue;
+            }
+            let error = ProcessorDraftError::KeyAssignment { index: index + 1 };
+            let mut parsed = parse_route_construction(&format!("SET {}", text.trim()))
+                .change_context(error.clone())?;
+            if parsed.inherit.is_some()
+                || parsed.where_clause.is_some()
+                || !parsed.invocations.is_empty()
+                || parsed.assignments.len() != 1
+            {
+                return Err(Report::new(error));
+            }
+            if let Some(assignment) = parsed.assignments.pop() {
+                assignments.push(assignment);
+            }
+        }
+        if inherit.is_none() && assignments.is_empty() {
+            return Err(Report::new(ProcessorDraftError::KeyConstruction));
+        }
+        Ok(ProcessorKey {
+            schema: schema.clone(),
+            inherit,
+            assignments,
         })
     }
 }
@@ -941,6 +1015,9 @@ impl ProcessorDraft {
     pub(super) fn invalidate_references(&mut self) {
         self.parametrization.invalidate();
         self.invalidate_relays();
+        if let Some(schema) = self.keyed_mut().and_then(|keyed| keyed.schema.as_mut()) {
+            schema.invalidate();
+        }
         if let Some(binding) = self.binding_mut() {
             binding.invalidate();
         }
@@ -1101,7 +1178,8 @@ impl ProcessorDraft {
             .map_err(|cause| cause.change_context(ProcessorDraftError::DeduplicatorName))?;
         let parametrization = self.parametrization.build(self.family())?;
         let input = self.build_input()?;
-        let keys = keyed.build(KeyClause::DeduplicateOn)?;
+        let key = keyed.build_named_key()?;
+        let max_time = keyed.build_max_time()?;
         let output = self.build_output()?;
         Ok(CreateDeduplicator {
             labels: Default::default(),
@@ -1109,8 +1187,8 @@ impl ProcessorDraft {
             from: input.inputs,
             output_routes: output.routes,
             parametrized_by: parametrization,
-            deduplicate_on: keys.expressions,
-            max_time: keys.max_time,
+            deduplicate_on: key,
+            max_time,
             mode: self.mode,
             filter_where: input.filter,
             materialized_state: output.state,
@@ -1446,6 +1524,14 @@ pub(super) enum ProcessorDraftError {
     Keys { clause: KeyClause },
     #[error("{clause} expression {index}: enter a valid expression")]
     KeyExpression { clause: KeyClause, index: usize },
+    #[error("Choose a key schema")]
+    KeySchema,
+    #[error("Enter ALL, ALL EXCEPT followed by field names, or a list of fields to inherit")]
+    KeyInheritance,
+    #[error("DEDUPLICATE ON assignment {index}: enter a field name and its value")]
+    KeyAssignment { index: usize },
+    #[error("Choose fields to inherit or add a SET assignment")]
+    KeyConstruction,
     #[error("Enter the MAX TIME duration")]
     MaxTime,
     #[error("Enter {clause} as a message count, a duration, or both")]
@@ -1575,7 +1661,12 @@ mod tests {
             draft.routes[0].parametrization.choose_unparametrized();
         }
         if let Some(keyed) = draft.keyed_mut() {
-            keyed.expressions = vec!["input.message".into()];
+            if family == ProcessorFamily::Deduplicator {
+                keyed.select_schema(&node(ModelKind::Schema, "event_key"));
+                keyed.expressions = vec!["message = input.message".into()];
+            } else {
+                keyed.expressions = vec!["input.message".into()];
+            }
             keyed.max_time = "10m".into();
         }
         draft
@@ -2034,20 +2125,25 @@ mod tests {
     #[test]
     fn keyed_processors_keep_expression_order_and_holding_time() {
         for family in [ProcessorFamily::Deduplicator, ProcessorFamily::Reorderer] {
-            let clause = family
-                .key_clause()
-                .assured("deduplicators and reorderers write a key clause");
+            let named = family == ProcessorFamily::Deduplicator;
             let mut draft = complete(family);
             let keyed = draft.keyed_mut().assured("a keyed family holds its keys");
-            keyed.expressions = vec!["input.tenant".into()];
-            keyed.add();
-            *keyed
-                .active_expression_mut()
-                .assured("the added expression is active") = " lower(input.message) ".into();
-            keyed.add();
-            *keyed
-                .active_expression_mut()
-                .assured("the added expression is active") = "input.sequence".into();
+            let values = if named {
+                [
+                    "tenant = input.tenant",
+                    "message = lower(input.message)",
+                    "sequence = input.sequence",
+                ]
+            } else {
+                ["input.tenant", "lower(input.message)", "input.sequence"]
+            };
+            keyed.expressions = vec![values[0].to_string()];
+            for text in &values[1..] {
+                keyed.add();
+                *keyed
+                    .active_expression_mut()
+                    .assured("the added entry is active") = text.to_string();
+            }
             keyed.move_active(true);
             keyed.max_time = " 30s ".into();
             assert_eq!(keyed.active, 1);
@@ -2056,11 +2152,14 @@ mod tests {
             let canonical = statement
                 .to_canonical_plexus()
                 .assured("keyed processors render");
-            let keys = format!(
-                "\n  {clause} input.tenant, input.sequence, lower(input.message)\n  MAX TIME \
-                 30s\n  UNPARAMETRIZED\n"
-            );
-            assert!(canonical.contains(&keys), "{canonical}");
+            let keys = if named {
+                "DEDUPLICATE ON SCHEMA event_key\n  SET tenant = input.tenant,\n      sequence = \
+                 input.sequence,\n      message = lower(input.message)"
+            } else {
+                "BY input.tenant, input.sequence, lower(input.message)"
+            };
+            assert!(canonical.contains(keys), "{canonical}");
+            assert!(canonical.contains("MAX TIME 30s"));
             assert_eq!(
                 parse_statement(&canonical).assured("the preview is executable Plexus"),
                 statement
@@ -2069,11 +2168,31 @@ mod tests {
     }
 
     #[test]
+    fn deduplicator_can_build_its_key_using_inheritance_alone() {
+        let mut draft = complete(ProcessorFamily::Deduplicator);
+        let keyed = draft
+            .keyed_mut()
+            .assured("the deduplicator has a key draft");
+        keyed.expressions[0].clear();
+        keyed.inherit = "ALL EXCEPT meta".to_string();
+        let statement = statement(&draft);
+        let canonical = statement
+            .to_canonical_plexus()
+            .assured("the statement renders");
+        assert!(canonical.contains("DEDUPLICATE ON SCHEMA event_key\n  INHERIT ALL EXCEPT meta"));
+        assert_eq!(
+            parse_statement(&canonical).assured("the preview parses"),
+            statement
+        );
+    }
+
+    #[test]
     fn keyed_processors_require_valid_expressions_and_a_holding_time() {
         for family in [ProcessorFamily::Deduplicator, ProcessorFamily::Reorderer] {
             let clause = family
                 .key_clause()
-                .assured("deduplicators and reorderers write a key clause");
+                .assured("the processor writes a key clause");
+            let named = family == ProcessorFamily::Deduplicator;
             let mut draft = complete(family);
             let refusal = |draft: &ProcessorDraft| {
                 draft
@@ -2083,26 +2202,29 @@ mod tests {
                     .current_context()
                     .clone()
             };
-
-            let keyed = draft.keyed_mut().assured("a keyed family holds its keys");
-            keyed.expressions = vec!["input.tenant".into(), "  ".into()];
-            assert_eq!(
-                refusal(&draft),
+            let entry_error = if named {
+                ProcessorDraftError::KeyAssignment { index: 2 }
+            } else {
                 ProcessorDraftError::KeyExpression { clause, index: 2 }
-            );
+            };
+            let keyed = draft.keyed_mut().assured("a keyed family holds its keys");
+            keyed.expressions.push(" ".into());
+            assert_eq!(refusal(&draft), entry_error);
             let keyed = draft.keyed_mut().assured("a keyed family holds its keys");
             keyed.expressions[1] = "input.tenant +".into();
-            assert_eq!(
-                refusal(&draft),
-                ProcessorDraftError::KeyExpression { clause, index: 2 }
-            );
+            assert_eq!(refusal(&draft), entry_error);
             let keyed = draft.keyed_mut().assured("a keyed family holds its keys");
-            keyed.expressions[1] = "input.sequence".into();
-            keyed.max_time = "  ".into();
+            keyed.expressions.pop();
+            keyed.max_time = " ".into();
             assert_eq!(refusal(&draft), ProcessorDraftError::MaxTime);
             let keyed = draft.keyed_mut().assured("a keyed family holds its keys");
             keyed.expressions.clear();
-            assert_eq!(refusal(&draft), ProcessorDraftError::Keys { clause });
+            let required = if named {
+                ProcessorDraftError::KeyConstruction
+            } else {
+                ProcessorDraftError::Keys { clause }
+            };
+            assert_eq!(refusal(&draft), required);
         }
     }
 
@@ -2137,7 +2259,10 @@ mod tests {
         let mut draft = complete(ProcessorFamily::Deduplicator);
         draft.invalidate_references();
         let keyed = draft.keyed().assured("a deduplicator holds its keys");
-        assert_eq!(keyed.expressions, vec!["input.message".to_string()]);
+        assert_eq!(
+            keyed.expressions,
+            vec!["message = input.message".to_string()]
+        );
         assert_eq!(keyed.max_time, "10m");
         assert_eq!(
             draft
@@ -2547,12 +2672,8 @@ mod tests {
             "Choose the reorderer's parametrizer"
         );
         assert_eq!(
-            ProcessorDraftError::KeyExpression {
-                clause: KeyClause::DeduplicateOn,
-                index: 1
-            }
-            .to_string(),
-            "DEDUPLICATE ON expression 1: enter a valid expression"
+            ProcessorDraftError::KeyAssignment { index: 1 }.to_string(),
+            "DEDUPLICATE ON assignment 1: enter a field name and its value"
         );
         assert_eq!(
             ProcessorDraftError::Keys {

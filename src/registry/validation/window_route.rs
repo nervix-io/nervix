@@ -12,17 +12,19 @@
     nervix::layer(decisions, reason = "owns the decisions boundary declared above")
 )]
 
+use std::cell::OnceCell;
+
 use ahash::HashSet;
 use arrow_schema::{DataType, Schema};
 use error_stack::{Report, ResultExt as _};
-use nervix_models::{CreateSchema, CreateWindowProcessor, ProcessorOutput};
+use nervix_models::{CreateSchema, CreateWindowProcessor, FieldName, ProcessorOutput};
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
-    CompileOptions,
-    program::{FieldRef, Program, SpannedNode},
+    AssignmentTypes, CompileOptions, FrontendResult,
+    program::{FieldRef, Program, Span, SpannedNode},
     window::{
         CompiledWindowRoute, WindowAggregateExpr, WindowAggregateProgram, WindowCollectionBound,
-        WindowRouteSchemas,
+        WindowRouteSchemas, lower_window_assignments,
     },
 };
 
@@ -42,19 +44,40 @@ use crate::registry::{
 /// The output declaration and its Arrow projection, shared by route lowering and compilation.
 pub(in crate::registry) struct WindowOutputSchema<'a> {
     model: &'a CreateSchema,
-    arrow: StdArc<Schema>,
+    arrow: OnceCell<StdArc<Schema>>,
 }
 
 impl<'a> WindowOutputSchema<'a> {
     pub(in crate::registry) fn new(model: &'a CreateSchema) -> Self {
         Self {
             model,
-            arrow: arrow_schema_for_internal_schema(model),
+            arrow: OnceCell::new(),
         }
     }
 
-    pub(in crate::registry) fn arrow(&self) -> &StdArc<Schema> {
-        &self.arrow
+    fn arrow(&self) -> &StdArc<Schema> {
+        self.arrow
+            .get_or_init(|| arrow_schema_for_internal_schema(self.model))
+    }
+
+    pub(in crate::registry) fn lower(
+        &self,
+        context: ModelValidationContext<'_, '_>,
+        output: &ProcessorOutput,
+    ) -> error_stack::Result<SpannedNode<WindowAggregateProgram>, RegistryError> {
+        lower_window_assignments(&output.construction, self).change_context_lazy(|| {
+            RegistryError::WindowRouteLower {
+                domain: context.domain.clone(),
+                processor: context.identifier.clone(),
+                route: output.relay.clone(),
+            }
+        })
+    }
+}
+
+impl AssignmentTypes for WindowOutputSchema<'_> {
+    fn field_type(&self, field: &FieldName, span: Span) -> FrontendResult<DataType> {
+        self.arrow().as_ref().field_type(field, span)
     }
 }
 

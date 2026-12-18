@@ -391,7 +391,8 @@ fn emitter_context_suggestions_do_not_leak_schema_keywords() {
 
 #[test]
 fn deduplicator_context_suggestions_do_not_leak_schema_keywords() {
-    let input = "CREATE DEDUPLICATOR dedup FROM ss1 DEDUPLICATE ON input.transaction_id MAX ";
+    let input = "CREATE DEDUPLICATOR dedup FROM ss1 DEDUPLICATE ON SCHEMA remembered INHERIT \
+                 transaction_id MAX ";
     let suggestions = suggest_statement(input, input.len());
     assert!(suggestions.contains(&"TIME".to_string()));
     assert!(!suggestions.contains(&"JSON".to_string()));
@@ -403,7 +404,7 @@ fn from_relay_context_suggests_where_without_schema_keyword_leakage() {
     let input = "CREATE DEDUPLICATOR dedup FROM ss1 ";
     let suggestions = suggest_statement(input, input.len());
     assert!(suggestions.contains(&"WHERE".to_string()));
-    assert!(suggestions.contains(&"DEDUPLICATE ON".to_string()));
+    assert!(suggestions.contains(&"DEDUPLICATE ON SCHEMA".to_string()));
     assert!(!suggestions.contains(&"JSON".to_string()));
     assert!(!suggestions.contains(&"AVRO".to_string()));
 }
@@ -425,8 +426,10 @@ fn calls_and_scopes_named_like_clause_keywords_keep_the_following_clauses_offere
             "FILTER",
         ),
         (
-            "CREATE DEDUPLICATOR distinct_peaks FROM sensors DEDUPLICATE ON input.id ",
-            "CREATE DEDUPLICATOR distinct_peaks FROM sensors DEDUPLICATE ON max(input.readings) ",
+            "CREATE DEDUPLICATOR distinct_peaks FROM sensors DEDUPLICATE ON SCHEMA remembered SET \
+             id = input.id ",
+            "CREATE DEDUPLICATOR distinct_peaks FROM sensors DEDUPLICATE ON SCHEMA remembered SET \
+             id = max(input.readings) ",
             "MAX",
         ),
         (
@@ -1147,8 +1150,9 @@ fn parses_junction_statement_with_implicit_attached_mode() {
 #[test]
 fn parses_deduplicator_statement_with_implicit_attached_mode() {
     let parsed = parse_statement(
-        "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON input.transaction_id MAX TIME 10m \
-         PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
+        "CREATE DEDUPLICATOR dedup_txns FROM ss1 DEDUPLICATE ON SCHEMA remembered INHERIT \
+         transaction_id MAX TIME 10m PARAMETRIZED BY tenant TO ss2 INHERIT ALL FLUSH EACH 100ms \
+         MAX BATCH SIZE 1MiB;",
     )
     .expect("parse should succeed");
 
@@ -1344,8 +1348,8 @@ fn every_node_with_routes_takes_its_own_error_arms_before_its_first_route() {
         ),
         (
             "deduplicator",
-            "CREATE DEDUPLICATOR dedup_txns FROM inbound DEDUPLICATE ON input.transaction_id MAX \
-             TIME 10m PARAMETRIZED BY tenant_branch",
+            "CREATE DEDUPLICATOR dedup_txns FROM inbound DEDUPLICATE ON SCHEMA remembered INHERIT \
+             transaction_id MAX TIME 10m PARAMETRIZED BY tenant_branch",
             "TO deduped INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB",
         ),
         (
@@ -1394,8 +1398,8 @@ fn a_generator_takes_no_error_arms_of_its_own() {
 fn parametrization_clauses_parse_and_complete_across_runtime_definitions() {
     for statement in [
         "CREATE RELAY raw SCHEMA metric UNPARAMETRIZED;",
-        "CREATE DEDUPLICATOR dedup FROM raw DEDUPLICATE ON input.value MAX TIME 10m \
-         UNPARAMETRIZED TO projected INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
+        "CREATE DEDUPLICATOR dedup FROM raw DEDUPLICATE ON SCHEMA remembered INHERIT value MAX \
+         TIME 10m UNPARAMETRIZED TO projected INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
         "CREATE REORDERER reorder FROM raw BY input.value MAX TIME 10s UNPARAMETRIZED TO \
          projected INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
         "CREATE JUNCTION join_streams FROM left, right UNPARAMETRIZED TO joined INHERIT ALL FLUSH \
@@ -1542,7 +1546,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
     )]
 #[case::alter_deduplicator(
         "ALTER DEDUPLICATOR dedup_events ADD FROM incoming_b WHERE input.active, SET \
-             DEDUPLICATE ON concat(input.tenant, ','), input.id, SET MAX TIME 20m, ADD ROUTE TO \
+             DEDUPLICATE ON SCHEMA remembered SET tenant = concat(input.tenant, ','), id = input.id, SET MAX TIME 20m, ADD ROUTE TO \
              audit INHERIT ALL FLUSH IMMEDIATE, SET DETACHED;",
         None,
         &[]
@@ -1870,7 +1874,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         r#"
             CREATE DEDUPLICATOR dedup_txns
                 FROM ss1
-                DEDUPLICATE ON input.transaction_id
+                DEDUPLICATE ON SCHEMA remembered INHERIT transaction_id
                 MAX TIME 10m
                 PARAMETRIZED BY tenant
                 TO ss2 INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -1882,7 +1886,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         "
             CREATE DEDUPLICATOR dedup_txns
                 FROM ss1
-                DEDUPLICATE ON input.transaction_id
+                DEDUPLICATE ON SCHEMA remembered INHERIT transaction_id
                 MAX TIME 10m
                 PARAMETRIZED BY tenant
                 TO ss2 INHERIT ALL WHERE note = $s$line\nbreak$s$
@@ -1907,7 +1911,7 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         r#"
             CREATE DEDUPLICATOR dedup_txns
                 FROM ss1
-                DEDUPLICATE ON input.transaction_id
+                DEDUPLICATE ON SCHEMA remembered INHERIT transaction_id
                 MAX TIME 10m
                 PARAMETRIZED BY tenant
                 TO ss2 INHERIT ALL WHERE battery_pct < 15.0 AND score >= 80.0

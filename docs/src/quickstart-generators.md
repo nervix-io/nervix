@@ -177,8 +177,10 @@ CREATE GENERATOR sample_readings USING MATERIALIZED STATE readings EACH 100ms
         sample_id = relay_state.readings.sample_id,
         value = relay_state.readings.value
     FLUSH IMMEDIATE;
+CREATE SCHEMA sample_key (sample_id I64);
+
 CREATE DEDUPLICATOR sample_once FROM samples
-  DEDUPLICATE ON input.sample_id MAX TIME 5m
+  DEDUPLICATE ON SCHEMA sample_key INHERIT sample_id MAX TIME 5m
   PARAMETRIZED BY by_tenant TO unique_samples INHERIT ALL
     FLUSH IMMEDIATE;
 ```

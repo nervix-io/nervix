@@ -360,7 +360,7 @@ transport offset conversion. The SDK's indexed authoring and typed-inspection vi
 empty JSON value arrays. These driver representations never enter semantic Models or plans.
 
 A NATS ingestor or emitter Model distinguishes `NATS SUBJECT` and `NATS STREAM` entities in its archived union.
-The registry's `NERVIX CONVERTED` archive signature identifies the current Model layout.
+The registry's `NERVIX  DECIMALS` archive signature identifies the current Model layout.
 Expressions carry the conversion function and its optional written type, including in statements
 preserved by transactions. The layout also carries
 the shared and per-use client settings blocks and the order of entries in each block,
@@ -380,7 +380,8 @@ mappings, a `REDIS PUBSUB` ingestor's subscription, which is either a `CHANNEL` 
 that header state, inferencer state bindings with their initial expressions, an inferencer's
 required working memory, the typed `payload` expression scope, an emitter's `INSTANCES`
 declaration, the `DURATION` type with the duration literals expressions, subscription
-bindings and branch selections hold, a WASM processor's required `MAX TABLE ELEMENTS`, an
+bindings and branch selections hold, the `DECIMAL` type with its checked precision and scale, a WASM
+processor's required `MAX TABLE ELEMENTS`, an
 emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action, and the
 error arms each route, each node with routes but a generator, and each emitter writes.
 Placement coverage is one semantic choice: a corridor with named endpoints or a domain-wide
@@ -393,8 +394,8 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_9075df3e976747f7_` keyspaces and `ClusterState`
-metadata encoding 96 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+Consensus's `raft_26aeec949cfb53f2_` keyspaces and `ClusterState`
+metadata encoding 98 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,

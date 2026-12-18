@@ -114,6 +114,17 @@ impl RegistryState {
     }
 }
 
+/// `models` in node order, the one order every check of a domain reads them in.
+///
+/// A check reports the first problem it finds. Reading the Models in this order makes that problem a
+/// function of the Models alone, so planning one transaction prefix again reports what it reported
+/// before, however their index is laid out.
+pub(in crate::registry) fn in_node_order(models: &ModelIndex) -> Vec<(&NodeRef, &Model)> {
+    let mut ordered = models.iter().collect::<Vec<_>>();
+    ordered.sort_unstable_by_key(|(node, _)| *node);
+    ordered
+}
+
 #[derive(Debug, Clone)]
 pub(in crate::registry) struct DomainState {
     pub(in crate::registry) models: ModelIndex,
@@ -128,8 +139,9 @@ impl DomainState {
         let mut graph = DiGraph::<ActiveNode, EdgeKind>::new();
         let mut indices = HashMap::new();
         let mut has_inherited_partitions = false;
+        let ordered = in_node_order(models);
 
-        for (key, model) in models {
+        for &(key, model) in &ordered {
             has_inherited_partitions |= matches!(model, Model::Parametrizer(parametrizer) if parametrizer.partitions.is_inherited());
             let resolved_parametrization = match model {
                 Model::Parametrizer(parametrizer) => Some(resolve_parametrization(
@@ -172,7 +184,7 @@ impl DomainState {
             indices.insert(key.clone(), index);
         }
 
-        for (key, model) in models {
+        for &(key, model) in &ordered {
             let identifier = &key.identifier;
             if let Some(client) = model.configured_client() {
                 let declaration = client
@@ -969,6 +981,15 @@ impl DomainState {
                         &deduplicator.from,
                         "deduplicator input",
                     )?;
+                    let key_schema = expect_kind(
+                        domain,
+                        identifier,
+                        models,
+                        &indices,
+                        &deduplicator.deduplicate_on.schema,
+                        ModelKind::Schema,
+                    )?;
+                    graph.add_edge(key_schema, source, EdgeKind::RequiredBy);
                     ensure_deduplicator_key_compiles(
                         domain,
                         identifier,

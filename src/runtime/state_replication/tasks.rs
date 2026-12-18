@@ -1024,6 +1024,26 @@ impl Runtime {
         }
     }
 
+    /// Installs the identity of one unit without changing the other units of its node.
+    pub(in crate::runtime) fn install_state_identity_for_unit(
+        &self,
+        revision: &ExecutionRevision,
+        owner: &NodeRef,
+        unit: Unit,
+    ) {
+        if let Some(node) = revision.nodes.get(owner)
+            && let Some(execution) = node.units.get(&unit)
+        {
+            self.publish_scheduled_unit_identity(
+                &revision.domain,
+                self.identity_start_version(&revision.domain),
+                node,
+                unit,
+                execution,
+            );
+        }
+    }
+
     fn install_state_identities_from_nodes<'a>(
         &self,
         domain: &DomainName,

@@ -13,8 +13,8 @@ use super::{
 };
 use crate::{
     ClusterObserved, DomainEntity, DomainInfo, DomainSnapshotObserved, DomainsObserved,
-    LeaderRedirect, Leadership, LeadershipObserved, NoticeKind, NoticeLevel, RowsSkippedCause,
-    ServerEvent, ServerMessage, ServerNotice, SessionEndReason, SessionEnding,
+    LeaderRedirect, LeaderWriteReady, Leadership, LeadershipObserved, NoticeKind, NoticeLevel,
+    RowsSkippedCause, ServerEvent, ServerMessage, ServerNotice, SessionEndReason, SessionEnding,
     SubscriptionDeliveryLost, SubscriptionEndReason, SubscriptionEnded, SubscriptionRowsSkipped,
     WireDecodeError, wire,
 };
@@ -85,6 +85,14 @@ fn every_leadership_observation_round_trips() {
         };
         assert_eq!(decoded, observed);
     }
+}
+
+#[test]
+fn a_leader_write_readiness_notice_round_trips() {
+    let frame = LeaderWriteReady
+        .encode(&limits())
+        .assured("a readiness notice fits the frame limit");
+    assert!(matches!(decode_event(frame), ServerEvent::LeaderWriteReady));
 }
 
 #[test]
