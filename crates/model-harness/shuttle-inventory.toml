@@ -360,6 +360,7 @@ checks = [
   "runtime::ingestors::composition_shuttle_tests::shuttle_a_pause_dispatches_what_a_composed_unit_of_a_suspending_entity_read",
   "runtime::ingestors::composition_shuttle_tests::shuttle_a_composed_unit_commits_its_domain_offsets_through_every_rebind",
   "runtime::ingestors::composition_shuttle_tests::shuttle_a_unit_waiting_for_its_partitions_is_told_of_the_installation_that_commits_them",
+  "runtime::ingestors::composition_shuttle_tests::shuttle_each_request_gets_its_own_acknowledgement_through_the_shared_intake",
   "runtime::ingestors::connector::shuttle_tests::shuttle_a_connectors_instance_ends_for_it_only_after_its_host_loop_closed_it",
   "runtime::ingestors::connector::shuttle_tests::shuttle_a_drain_waits_for_the_transport_to_confirm_a_batch_with_a_refused_payload",
   "runtime::ingestors::connector::shuttle_tests::shuttle_a_drain_waits_for_the_transport_to_confirm_a_resolved_batch",

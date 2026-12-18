@@ -140,11 +140,12 @@ listener: accepting an inbound request is a host intake boundary, not a third en
 connector crate. The [HTTP emitter architecture](./http-emitter-architecture.md) traces these
 layers for an outbound request.
 
-The WebSockets connection ingestor lives in its connector crate. Its endpoint entity and the HTTP
-endpoint entity are concrete host-owned ingestors over a shared private intake binding mechanism.
-The binding ends its exact intake lifetime before withdrawal, including when an ingestor drops.
-Native client producer and consumer entities also remain host-owned. Shared implementation
-mechanisms preserve these distinct entity types and declarations.
+The WebSockets connection ingestor lives in its connector crate. HTTP endpoints, WebSocket endpoints
+and native client producers open as host-owned request connectors. A listener routes each HTTP
+request or WebSocket frame to its bound intake. A session gives each client batch a turn in the
+producer acknowledgement window. Both use the host's request intake to run the ingestor's filter
+and routes. The sender receives the outcome for its own request or batch. Native client consumers
+open through the emitter composer.
 
 ### Public names and adding an entity
 
@@ -237,7 +238,7 @@ interface: intake, quiesce, readiness and acknowledgement records stay with `Ing
 which no connector sees. An emitter is opened with its handle and keeps it.
 
 A partition inspector runs outside every ingestor instance. The leader opens one for each Kafka or
-Pulsar source whose partitions it observes, as [Inherited Partitions](./partitioning.md) describes,
+Pulsar source whose partitions it observes, as [Inherited Partitions](./partitioned-branches.md#inherited-partitions) describes,
 keeps it while it watches the source, and opens a new one after an observation fails. The host
 builds the inspector's `PartitionInspectorHost` from the node's bounded executor and committed
 outward TLS policy and hands it to the inspector's constructor: Kafka's
@@ -2143,7 +2144,8 @@ entity whose transport keeps partitions that Nervix observes, KAFKA TOPIC and PU
 `PerTransportPartition`. Grammar, validation, console drafts, inspection and capability exports
 consume that declaration. Transport-partition ingestors bind instance `p` to each constructing
 destination's partition `p` and are dealt transport partition `k` by `k mod n`; Kafka requires
-domain offsets.
+domain offsets. [Instances](./partitioned-branches.md#instances) places both declarations, and the
+emitter's below, in the partition model.
 Before placement materializes fixed instances, the registry refuses a count whose execution-unit
 entry layout is unaddressable on the target. The connector receives only its validated unit plan.
 All constructing routes agree on key fields and partition count. A count change freezes the
@@ -2365,14 +2367,14 @@ Every host retains one scalar readiness handle and one intake buffer. Whole-enti
 select every current unit; ownership handoffs select only the units they transfer. Retiring a
 handle or buffer cannot modify a successor's lifetime.
 
-The host runs four ingestor loop families, with a listener using the broker loop:
+The host runs three ingestor loop families, with an external transport listener using the broker
+loop:
 
 | Family | Host behavior | Ingestor behavior |
 | --- | --- | --- |
 | Broker and listener | Open instances, manage readiness and quiesce, request batches and await each read to completion, cancelling a read that a quiesce change or a stop meets, decode and dispatch, wait for ACK roots when configured, then acknowledge or reject positions and pace retry. | Subscribe, receive and end a cancelled read with what it already took, expose transport positions and metadata, and perform transport ACK or rejection. Syslog is a listener with no broker ACK. |
 | Paced | Bind and wait on the domain cadence, hand the scheduled instant to one poll, admit its returned messages without broker ACKs in intake batches no larger than the bound its entity declares, each executed as its own ingest group, and report poll failures. | HTTP and Prometheus perform one transport poll; they do not bind a domain clock or choose the cadence. An HTTP poll answers one message; Prometheus declares 1024 samples per intake batch. |
-| Request scoped | Bind endpoint routes to request intake, admit and dispatch each request there, replay retained quiesce work, then unbind on close. | The endpoint ingestor has no polling transport or broker position. |
-| Client batches | Keep the producers of one client ingestor, admit their batches one at a time through one admission worker per execution, give each admitted batch one ACK root, and answer each batch with its outcome. | There is no ingestor connector: producers submit Arrow IPC batches through the session protocol. |
+| Request scoped | Bind the endpoint routes or the client producer execution to the host's intake. Dispatch the rows of each request through the bound filter and routes, and return its outcome to the sender. Replay any retained endpoint requests when the hold ends. | Endpoints supply HTTP bodies or WebSocket frames. Client producers submit Arrow batches, one at a time through the execution's intake, with one ACK root for each admitted batch. |
 
 The composition path opens every unit through `IngestorConnector::open`, handing over the plan it
 converted for that unit alone. A connector can move the parts it keeps for the life of its instance
