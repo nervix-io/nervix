@@ -2293,7 +2293,7 @@ impl SessionServiceImpl {
         let stateful_units = current_nodes
             .iter()
             .zip(&current_units)
-            .filter(|(node, _)| !node.ownership_state_components().is_empty())
+            .filter(|(node, _)| node.keeps_replicated_state())
             .map(|(_, unit)| *unit)
             .collect::<Vec<_>>();
         let replicated = if stateful_units.is_empty() {

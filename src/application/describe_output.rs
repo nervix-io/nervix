@@ -31,10 +31,11 @@ use nervix_models::{
     CreateReorderer, CreateWindowProcessor, EmitterBody, EmitterPayloadPresentation, ErrorArms,
     FieldPath, HeaderModel, HttpBodyReading, IcebergTableEmitter, IngestTimestampSource,
     IngestorEntity, IngestorInput, KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model,
-    ModelKind, ModelName, NodeParametrization, NodeRef, NodeSchedule, NodeUnitRef, PlacementName,
-    PlacementPolicy, ProcessorInputs, ProcessorOutputs, RequestedResourceVersion,
-    ResourceDescription, ResourceEntryContent, ResourceManifestEntry, ResourceUsage,
-    ResourceVersionEntries, Unit, UnitKind, WasmUnitStateInspection, expression_to_plexus,
+    ModelKind, ModelName, NodeParametrization, NodeRef, NodeSchedule, NodeUnitRef,
+    OwnershipStateComponent, PlacementName, PlacementPolicy, ProcessorInputs, ProcessorOutputs,
+    RequestedResourceVersion, ResourceDescription, ResourceEntryContent, ResourceManifestEntry,
+    ResourceUsage, ResourceVersionEntries, Unit, UnitKind, WasmUnitStateInspection,
+    expression_to_plexus,
 };
 use nervix_vm::window::{WindowAggregateDemand, WindowAggregateProgram, WindowArguments};
 use sorted_vec::SortedSet;
@@ -925,6 +926,17 @@ fn format_expression_list(expressions: &[nervix_models::Expression]) -> String {
         .join(", ")
 }
 
+/// The `persistent state:` and `replicated state:` lines a processor's `DESCRIBE` writes for
+/// `state`, the state its branches keep: whether the owner saves it and its replicas copy it, as
+/// the declaration of each kind's state says.
+fn format_state_replication_lines(state: OwnershipStateComponent) -> [String; 2] {
+    let replicated = state.replication().is_replicated();
+    [
+        format!("persistent state: {replicated}"),
+        format!("replicated state: {replicated}"),
+    ]
+}
+
 pub(in crate::application) fn format_deduplicator_describe_output(
     name: impl Into<ModelName>,
     deduplicator: &CreateDeduplicator,
@@ -951,8 +963,11 @@ pub(in crate::application) fn format_deduplicator_describe_output(
             }
         ),
         "branch-local: true".to_string(),
-        "persistent state: true".to_string(),
-        "replicated state: true".to_string(),
+    ]);
+    lines.extend(format_state_replication_lines(
+        OwnershipStateComponent::Deduplicator,
+    ));
+    lines.extend([
         "state structures: 1".to_string(),
         "structure 0:".to_string(),
         "  function: DEDUPLICATE_ON".to_string(),
@@ -1071,11 +1086,10 @@ pub(in crate::application) fn format_correlator_describe_output(
             format_correlation_timeout_action(&correlator.timeout_policy.right)
         ),
         "branch-local: true".to_string(),
-        // The records a correlator holds live only in its running branch tasks: no snapshot
-        // persists them and no replica copies them.
-        "persistent state: false".to_string(),
-        "replicated state: false".to_string(),
     ]);
+    lines.extend(format_state_replication_lines(
+        OwnershipStateComponent::CorrelatorRecords,
+    ));
     lines.extend(format_error_arm_lines("", &correlator.error_arms)?);
     lines.extend(format_processor_output_lines(&correlator.output_routes)?);
     append_entity_label_lines(&mut lines, &correlator.labels);
@@ -1116,11 +1130,10 @@ pub(in crate::application) fn format_reorderer_describe_output(
             }
         ),
         "branch-local: true".to_string(),
-        // The rows a reorderer holds live only in its running branch tasks: no snapshot persists
-        // them and no replica copies them.
-        "persistent state: false".to_string(),
-        "replicated state: false".to_string(),
     ]);
+    lines.extend(format_state_replication_lines(
+        OwnershipStateComponent::ReordererRows,
+    ));
     lines.extend(format_error_arm_lines("", &reorderer.error_arms)?);
     lines.extend(format_processor_output_lines(&reorderer.output_routes)?);
     append_entity_label_lines(&mut lines, &reorderer.labels);
@@ -1390,9 +1403,10 @@ pub(in crate::application) fn format_wasm_processor_describe_output(
         ),
         "flush: guest-controlled".to_string(),
         "branch-local: true".to_string(),
-        "persistent state: true".to_string(),
-        "replicated state: true".to_string(),
     ]);
+    lines.extend(format_state_replication_lines(
+        OwnershipStateComponent::WasmProcessor,
+    ));
     lines.extend(format_error_arm_lines("", &processor.error_arms)?);
     lines.extend(format_processor_output_lines(&processor.output_routes)?);
     // The summary of each unit's lifetimes and counts; `SHOW WASM PROCESSOR ... STATE` pages the

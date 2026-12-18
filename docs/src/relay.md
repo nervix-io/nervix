@@ -27,9 +27,11 @@ left their branch, so a branch's removal never discards them (see [Emitters](emi
 
 The web console's **Create** menu also has a parametrizer form. Its schema picker searches internal
 schemas in the captured domain, including schemas staged earlier in the attached transaction; the
-form requires a TTL and a positive branch maximum for the whole parametrizer, at least its
-partition count, and starts its partition count at 1. Registry validation checks whether the
-selected schema can serve as a branch key. `SHOW CREATE PARAMETRIZER <name>` returns the canonical
+form requires a TTL and a positive branch maximum for the whole parametrizer, at least any
+partition count the declaration writes. It offers every partition declaration, a count, inherited
+partitions and inherited partitions grouped into a count (see [Declaring
+Partitions](partitioned-branches.md#declaring-partitions)), and starts with a count of 1. Registry
+validation checks whether the selected schema can serve as a branch key. `SHOW CREATE PARAMETRIZER <name>` returns the canonical
 declaration and `DESCRIBE PARAMETRIZER <name>` reports its configured maximum and each partition's
 share of it. The [branch lifecycle metrics](metrics-and-observability.md#branch-lifecycle-signals)
 report how many branches are live.
@@ -51,7 +53,10 @@ CREATE RELAY global_notifications SCHEMA notification UNPARAMETRIZED;
 
 ## Relay Partitions
 
-A parametrizer declares how its keys are divided into partitions.
+A parametrizer declares how its keys are divided into partitions. [Partitioned
+Branches](partitioned-branches.md) owns the partition model: the declarations, the execution units,
+instances, placement across units and repartitioning. This section covers what a partition means
+for a relay.
 
 ```plexus
 CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 100 EVICT LRU;
@@ -68,22 +73,25 @@ That index stays fixed while the partition count stays the same.
 A parametrizer with inherited partitions takes its external coordinate from a Kafka or Pulsar record's native position.
 It follows the observed count or folds coordinates into a declared number of groups. Discovery,
 co-producing topics, idle groups and reader placement are described in
-[Inherited Partitions](partitioning.md).
+[Inherited Partitions](partitioned-branches.md#inherited-partitions).
 
 Every relay whose parametrizer declares several partitions is scheduled as one unit per partition,
 partition `0` through `n - 1`. Each partition has its own owner, its own state replicas and its own
 failover. The scheduler spreads a relay's partitions over the eligible nodes, least loaded first and
-then round-robin, so four partitions on three nodes span at least two of them. Placement rules move a
-partitioned relay as a whole only through `REQUIRE COLOCATION`, which keeps every partition with its
-placement group; preferences and soft separation leave its partitions where the scheduler spread
-them. See [Placement](placement.md).
+then round-robin, so four partitions on three nodes span at least two of them. Of the placement
+policies, only `REQUIRE COLOCATION` moves a partition the scheduler placed, and on the hops it
+covers it keeps each partition with the units that hop corresponds to: partition `p` with partition
+`p` of the parametrizer's other graph nodes, and every partition with a single emitter it feeds.
+Preferences and soft separation leave the partitions where the scheduler spread them. See
+[Placement Across Units](partitioned-branches.md#placement-across-units).
 
 The parametrizer has a separate scheduled unit for each partition. It keeps that partition's
 branch identities, activity order, TTL and limit in one registry and publishes the branch table
 that entry points, processors, generators, relay owners and materialized relays follow. A new
 key's first record waits at the ingestor or reingestor entry point until this owner answers; the
-owner holds no message. A generator's own output does not refresh the branch's TTL. At this
-revision `MAX BRANCHES` is the numeric maximum within each partition.
+owner holds no message. A generator's own output does not refresh the branch's TTL. The partition's
+share of `MAX BRANCHES` bounds its live branches, as [The Branch Maximum](#the-branch-maximum)
+describes.
 
 Each partition owner holds:
 
@@ -141,7 +149,7 @@ applies to it. `PARTITIONS INHERITED` takes its count from the transport after t
 transport has more partitions than `MAX BRANCHES`, every partition still holds one branch, so the
 parametrizer can hold one branch per partition, more than its `MAX BRANCHES`. `DESCRIBE PARAMETRIZER`
 then reports that effective maximum (see
-[Inherited Partitions](partitioning.md#the-branch-maximum-of-an-observed-count)).
+[Inherited Partitions](partitioned-branches.md#the-branch-maximum-of-an-observed-count)).
 
 `DESCRIBE PARAMETRIZER` shows the maximum and each partition's share, grouping the partitions that
 hold the same share:
@@ -183,12 +191,14 @@ domain:
 ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
 ```
 
-The change begins the parametrizer's next partition epoch. On a running domain it activates entity by
-entity, without pausing the domain: Nervix gates, drains and force-flushes the relays of the parametrizer,
-the processors and generators it divides into partitions, and every producer into and consumer of
-those relays, and from then on producers place each key by the new count. Every other entity of
-the domain keeps running, and session subscriptions of the relays keep receiving rows. On a stopped
-domain the epoch begins at the commit, and the next `START` builds the new set of partitions.
+The change begins the parametrizer's next partition epoch. On a running domain it activates entity
+by entity, without pausing the domain: Nervix gates, drains and force-flushes the relays of the
+parametrizer, the processors and generators it divides into partitions, and every entity that reads
+rows or materialized state from those relays or writes rows into them, through a route, an error arm
+or a correlation timeout alike, and from then on producers place each key by the new count. Every
+other entity of the domain keeps running, and session subscriptions of the relays keep receiving
+rows. On a stopped domain the epoch begins at the commit, and the next `START` builds the new set of
+partitions.
 
 A key whose partition changes keeps its state. The partition the new count places a key in claims
 it the first time it receives one of the key's records: that record and the key's later records
@@ -508,8 +518,8 @@ Materialized state is also the readable snapshot surface for `GENERATOR` nodes. 
 
 A partitioned materialized relay keeps each key's row with the owner of the key's partition and
 replicates each partition to its own state replicas. A materialized dependency reads one key's row
-from the owner of that key's partition, and a generator reads every partition's rows from their
-owners.
+from the owner of that key's partition, and each generator unit reads the rows of its own partition
+from that partition's owner.
 
 ### Inspect Materialized State
 

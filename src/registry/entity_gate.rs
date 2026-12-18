@@ -2,9 +2,10 @@
 //!
 //! Layer: decisions.
 //!
-//! - **Owns.** Pure derivation of the relay gates required by a scheduled entity scope.
-//! - **Depends on.** Scheduled Models, the vocabulary's one answer to which relays a Model writes
-//!   rows into, and their typed node identities.
+//! - **Owns.** Pure derivation of the relay gates required by a scheduled entity scope, and of the
+//!   cluster nodes a planned move's gate engages.
+//! - **Depends on.** Scheduled Models, the vocabulary's one answer to which relays a Model reads
+//!   rows from and writes rows into, and their typed node identities.
 //! - **Must not know.** Runtime tasks, gate leases, cluster coordination or persistence.
 
 #![cfg_attr(
@@ -138,13 +139,19 @@ impl EntityGatePlan {
         &self.relays
     }
 
-    /// The order in which an alteration of the domain that runs `running` closes this plan's relays.
+    /// The order in which this plan's hold closes its relays in the domain that runs `running`: an
+    /// alteration's, which holds whole nodes, or a planned move's, which holds the units it moves.
     pub(crate) fn hold_order(&self, running: Option<&DomainSchedule>) -> EntityHoldOrder {
-        match running {
-            Some(schedule) => {
-                EntityHoldOrder::plan(schedule, &self.affected_entities(), &self.relays)
+        let Some(schedule) = running else {
+            return EntityHoldOrder::default();
+        };
+        match &self.targets {
+            EntityGateTargets::Entities(affected) => {
+                EntityHoldOrder::plan(schedule, affected, &self.relays)
             }
-            None => EntityHoldOrder::default(),
+            EntityGateTargets::Units(moved) => {
+                EntityHoldOrder::plan_move(schedule, moved, &self.relays)
+            }
         }
     }
 
@@ -208,46 +215,35 @@ pub(crate) fn entity_pause_relays_for_schedule(
         let Some(node) = schedule.nodes.get(entity) else {
             continue;
         };
-        relays.extend(entity_input_relays(node.config.as_ref()));
+        relays.extend(node.config.relay_access().intake().cloned());
     }
     relays.sort_by(|left, right| left.as_str().cmp(right.as_str()));
     relays.dedup();
     relays
 }
 
+/// The relays a planned move of the nodes `affected_entities` names holds: every relay those nodes
+/// take their work from, and every moved relay, except a relay only moved nodes write into,
+/// whichever way they write it. They stop writing once they have drained, and what they still hold,
+/// a record their own error arm sends included, has to reach that relay first. A relay nothing
+/// writes into is held, since nothing waits for it.
 pub(crate) fn ownership_handoff_relays_for_schedule(
     schedule: &DomainSchedule,
     affected_entities: &[NodeRef],
 ) -> Vec<RelayName> {
     let mut relays = entity_pause_relays_for_schedule(schedule, affected_entities);
-    let affected = affected_entities.iter().cloned().collect::<HashSet<_>>();
-    relays.retain(|relay| {
-        let mut has_producer = false;
-        let mut has_unaffected_producer = false;
-        for node in schedule.nodes.values() {
-            let produces_relay = node
-                .config
-                .output_routes()
-                .is_some_and(|outputs| outputs.relays().any(|output| output == relay));
-            if !produces_relay {
-                continue;
-            }
-
-            has_producer = true;
-            if !has_unaffected_producer {
-                has_unaffected_producer = !affected.contains(&node.identity());
-            }
-        }
-
-        !has_producer || has_unaffected_producer
+    let producers = relay_producers(schedule, affected_entities);
+    relays.retain(|relay| match producers.get(relay) {
+        Some(RelayProducers::OnlyAffected) => false,
+        Some(RelayProducers::External) | None => true,
     });
     relays
 }
 
 /// The nodes an ownership-handoff gate holds: every node on which the base or the target schedule
-/// runs an affected entity, one of the gated relays, or an entity that writes to one of them. Only
-/// those nodes can admit work into the moved scope, hold work it must drain, or run it once the
-/// handoff activates, so no other node has anything for the gate to hold.
+/// runs an affected entity, one of the gated relays, or an entity that writes rows into one of them
+/// in whichever way. Only those nodes can admit work into the moved scope, hold work it must drain,
+/// or run it once the handoff activates, so no other node has anything for the gate to hold.
 pub(crate) fn ownership_handoff_gate_participants(
     base: &ScheduledDomain,
     target: &ScheduledDomain,
@@ -263,10 +259,12 @@ pub(crate) fn ownership_handoff_gate_participants(
             let is_affected = affected.contains(&identity);
             let is_gated_relay = identity.kind == ModelKind::Relay
                 && gated_relays.contains(&RelayName::from(&identity.identifier));
-            let writes_gated_relay = match placed.node.config.output_routes() {
-                Some(outputs) => outputs.relays().any(|output| gated_relays.contains(output)),
-                None => false,
-            };
+            let mut writes_gated_relay = false;
+            for write in placed.node.config.relay_access().writes {
+                if gated_relays.contains(write.relay) {
+                    writes_gated_relay = true;
+                }
+            }
             if is_affected || is_gated_relay || writes_gated_relay {
                 participants.extend(placed.execution_nodes());
             }
@@ -291,7 +289,7 @@ fn model_change_relays_for_schedule(
         let Some(node) = schedule.nodes.get(entity) else {
             continue;
         };
-        relays.extend(entity_input_relays(node.config.as_ref()));
+        relays.extend(node.config.relay_access().intake().cloned());
     }
     relays.sort_by(|left, right| left.as_str().cmp(right.as_str()));
     relays.dedup();
@@ -346,28 +344,6 @@ fn relay_producers<'schedule>(
         }
     }
     producers
-}
-
-pub(in crate::registry) fn entity_input_relays(model: &Model) -> Vec<RelayName> {
-    match model {
-        Model::Emitter(emitter) => emitter.from.relays().to_vec(),
-        Model::Reingestor(reingestor) => reingestor.from.relays().to_vec(),
-        Model::Generator(generator) => vec![generator.materialized_relay.clone()],
-        Model::Inferencer(inferencer) => inferencer.from.relays().to_vec(),
-        Model::WasmProcessor(processor) => processor.from.relays().to_vec(),
-        Model::Junction(junction) => junction.from.relays().to_vec(),
-        Model::Deduplicator(deduplicator) => deduplicator.from.relays().to_vec(),
-        Model::Correlator(correlator) => correlator
-            .left
-            .relays()
-            .iter()
-            .chain(correlator.right.relays())
-            .cloned()
-            .collect(),
-        Model::Reorderer(reorderer) => reorderer.from.relays().to_vec(),
-        Model::WindowProcessor(processor) => processor.from.relays().to_vec(),
-        _ => Vec::new(),
-    }
 }
 
 #[cfg(test)]
@@ -696,6 +672,170 @@ mod tests {
             held_by_changing_both("a correlation timeout", ModelKind::Correlator, correlator),
             [input, named("second_input")],
         );
+    }
+
+    /// One way a node writes into `aside`.
+    struct WriteIntoAside {
+        way: &'static str,
+        kind: ModelKind,
+        /// The node, named `{name}`, which takes its rows from `{from}`.
+        node: &'static str,
+        /// Besides `{from}`, the relays the node takes its rows from.
+        also_reads: &'static [&'static str],
+    }
+
+    impl WriteIntoAside {
+        fn named(&self, name: &str, from: &str) -> String {
+            self.node.replace("{name}", name).replace("{from}", from)
+        }
+    }
+
+    /// Every way a node writes into `aside` in the tests below.
+    const WRITES_INTO_ASIDE: [WriteIntoAside; 5] = [
+        WriteIntoAside {
+            way: "a route",
+            kind: ModelKind::Junction,
+            node: "CREATE JUNCTION {name} FROM {from} UNPARAMETRIZED
+                     TO aside INHERIT ALL FLUSH IMMEDIATE;",
+            also_reads: &[],
+        },
+        WriteIntoAside {
+            way: "a route's error arm",
+            kind: ModelKind::Junction,
+            node: "CREATE JUNCTION {name} FROM {from} UNPARAMETRIZED
+                     TO other INHERIT ALL FLUSH IMMEDIATE
+                     ON ANY ERROR SEND TO aside SET k = input.k, v = input.v;",
+            also_reads: &[],
+        },
+        WriteIntoAside {
+            way: "the node's own error arm",
+            kind: ModelKind::Junction,
+            node: "CREATE JUNCTION {name} FROM {from} FILTER WHERE 10 / input.v > 0 UNPARAMETRIZED
+                     ON EVALUATION ERROR SEND TO aside SET k = input.k, v = input.v
+                     TO other INHERIT ALL FLUSH IMMEDIATE;",
+            also_reads: &[],
+        },
+        WriteIntoAside {
+            way: "an emitter's error arm",
+            kind: ModelKind::Emitter,
+            node: "CREATE CLIENT CONSUMER EMITTER {name} FROM {from} TO SCHEMA rec
+                     MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+                     INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
+                     ON REJECTED ERROR SEND TO aside SET k = input.k, v = input.v;",
+            also_reads: &[],
+        },
+        WriteIntoAside {
+            way: "a correlation timeout",
+            kind: ModelKind::Correlator,
+            node: "CREATE CORRELATOR {name} LEFT FROM {from} RIGHT FROM second_input
+                     CORRELATE WHERE left.k = right.k MATCH EARLIEST MAX TIME 30s
+                     ON CORRELATION TIMEOUT SEND TO aside, DROP UNPARAMETRIZED
+                     TO other SET k = left.k, v = right.v FLUSH IMMEDIATE;",
+            also_reads: &["second_input"],
+        },
+    ];
+
+    /// A domain that runs `GATED_GRAPH` and `nodes`, every node of it on node-1 but those
+    /// `elsewhere` names, which run on node-2, and the same domain once a planned move has taken the
+    /// single units of `moved` to node-4, with the gate of that move.
+    fn move_onto_node_4(
+        case: &str,
+        nodes: &str,
+        elsewhere: &[&str],
+        moved: &[NodeRef],
+    ) -> (ScheduledDomain, ScheduledDomain, EntityGatePlan) {
+        let (domain, models) = example_graph_models(case, &format!("{GATED_GRAPH}{nodes}"));
+        let elsewhere = elsewhere.iter().copied().collect::<BTreeSet<_>>();
+        let mut scheduled = Vec::new();
+        for model in models {
+            let name = model.node_ref().identifier;
+            let node = if elsewhere.contains(name.as_str()) {
+                "node-2"
+            } else {
+                "node-1"
+            };
+            scheduled.push(placed_on(model, &[node]));
+        }
+        let base = ScheduledDomain::new(domain, scheduled, Vec::new());
+        let mut target = base.clone();
+        let mut units = Vec::new();
+        for entity in moved {
+            target
+                .placement
+                .of_mut(entity)
+                .assured("the base schedule runs every moved node")
+                .place_every_unit(Some(named("node-4")), vec![named("node-4")]);
+            units.push(NodeUnitRef::new(
+                entity.clone(),
+                nervix_models::Unit::SINGLE,
+            ));
+        }
+        let gate = EntityGatePlan::for_ownership_handoff(Some(&base), Some(&target), units);
+        (base, target, gate)
+    }
+
+    #[test]
+    fn a_move_leaves_open_a_relay_only_moved_nodes_write_into_however_they_write_it() {
+        for write in WRITES_INTO_ASIDE {
+            let moved = [
+                NodeRef::new(write.kind, named::<ModelName>("changed")),
+                NodeRef::new(ModelKind::Junction, named::<ModelName>("reader")),
+            ];
+            let mut held = vec![named::<RelayName>("input")];
+            held.extend(
+                write
+                    .also_reads
+                    .iter()
+                    .map(|relay| named::<RelayName>(relay)),
+            );
+
+            let (_, _, gate) =
+                move_onto_node_4(write.way, &write.named("changed", "input"), &[], &moved);
+
+            assert_eq!(
+                gate.relays(),
+                held,
+                "{}: what the moved node still holds reaches `aside` before the move",
+                write.way
+            );
+        }
+    }
+
+    #[test]
+    fn a_move_holds_a_relay_a_node_it_leaves_alone_writes_into_however_it_writes_it() {
+        for write in WRITES_INTO_ASIDE {
+            let nodes = format!(
+                "CREATE JUNCTION changed FROM input UNPARAMETRIZED
+                   TO aside INHERIT ALL FLUSH IMMEDIATE;
+                 {}",
+                write.named("kept", "elsewhere")
+            );
+            let moved = [
+                NodeRef::new(ModelKind::Junction, named::<ModelName>("changed")),
+                NodeRef::new(ModelKind::Junction, named::<ModelName>("reader")),
+            ];
+
+            let (base, target, gate) = move_onto_node_4(write.way, &nodes, &["kept"], &moved);
+
+            assert_eq!(
+                gate.relays(),
+                ["aside", "input"].map(named::<RelayName>),
+                "{}: the move holds back the rows the node it leaves alone sends to `aside`",
+                write.way
+            );
+            let participants = ownership_handoff_gate_participants(
+                &base,
+                &target,
+                &gate.affected_entities(),
+                gate.relays(),
+            );
+            assert_eq!(
+                participants,
+                BTreeSet::from(["node-1", "node-2", "node-4"].map(named::<ClusterNodeName>)),
+                "{}: node-2 runs `kept`, which writes into the held `aside`",
+                write.way
+            );
+        }
     }
 
     #[test]

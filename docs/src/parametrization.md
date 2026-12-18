@@ -41,9 +41,11 @@ CREATE RELAY orders_by_tenant SCHEMA order_record PARAMETRIZED BY by_tenant;
   fingerprint as a little-endian integer and take its remainder modulo `n`. The fingerprint
   comes from the key fields. All relays using the same parametrizer therefore place that key
   in the same partition index. With inherited partitions, the source's Kafka or Pulsar partition
-  supplies the coordinate. The parametrizer can follow the observed count or group the external
-  partitions into a declared count. [Inherited Partitions](partitioning.md) describes discovery,
-  the eligible sources and the grouping rules.
+  supplies the coordinate. The parametrizer can follow the observed count or group the transport
+  partitions into a declared count. [Partitioned Branches](partitioned-branches.md) describes the
+  three declarations, the execution units each partition runs as and, under
+  [Inherited Partitions](partitioned-branches.md#inherited-partitions), discovery, the eligible
+  sources and the grouping rules.
 - `MAX BRANCHES n EVICT LRU` is required, and `n` must be at least the declared partition count.
   It is the parametrizer's total across all its partitions, and each partition holds its share of
   it: partition `i` of `P` holds `floor(n / P)` branches, plus one when `i < n mod P`. A count of

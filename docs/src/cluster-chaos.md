@@ -2508,8 +2508,9 @@ then waits up to 180 seconds for the transition to retire, and judges:
   reports `reset`, with `branch_lifecycle:missing_checkpoint` among its resets, although it lost
   nothing; the verdict lists those apart. Without a replica, each unit holding a moving key's state
   must report `reset` and name that state's component among its resets; a unit that keeps no
-  state, such as a relay that is not materialized or an emitter, reports `unverified`, which is
-  not judged. The branches those resets name are the resets the processor verdicts read.
+  state, such as a relay that is not materialized, reports `unverified`, and an emitter reports
+  `reset` naming only the state no replica keeps, `emitter_uncommitted_records:no_replica`; neither
+  is judged. The branches those resets name are the resets the processor verdicts read.
 - **The transition.** `verify-repartition-evidence.sh transition` requires the change to have begun
   the epoch with both counts, every holding unit to still hold its moving key when the fault began
   (a [sequential growth](#sequential-growth) judges its window instead), and then the retirement:
@@ -2528,6 +2529,7 @@ records the partitioning, the roles, the boundaries, the resets, the timings and
 ```bash
 just chaos run repartition --image nervix:al2023 --partitioning inherited --growth sequential --fault holder-crash
 just chaos run repartition --image nervix:al2023 --partitioning inherited --growth sequential --fault leader-crash
+just chaos run repartition --image nervix:al2023 --partitioning inherited-group --growth sequential --fault holder-crash
 ```
 
 An operator grows co-producing topics one after the other, and between the two requests Nervix
@@ -2582,11 +2584,14 @@ The verdicts differ in two places:
 `results/repartition-progress.json` also records the growth, how long the sources disagreed, the
 records offered meanwhile and the window's reads.
 
-The soak suite runs the holder crash. The leader crash is the chaos reproduction of [Partition
-moves: Keep a moving branch's open window when the leader crashes and returns while co-partitioned
-Kafka sources disagree](https://app.clickup.com/t/1k5v1m78pez): on revision `e1a5018cf` the branch
-that moves loses the open window of its window processor, nothing reports a reset, and the window
-verdict fails. It joins the soak suite with that fix.
+The soak suite runs all three placements above. The leader crash and grouped-reader holder crash
+reproduce [Partition moves: Keep a moving branch's open window when a node crashes and returns
+while co-partitioned Kafka sources disagree](https://app.clickup.com/t/1k5v1m78pez). On revision
+`e1a5018cf`, both lost the moving branch's open window without reporting a reset; the ordinary
+per-partition holder crash kept it. A window that began on partition 7 must still emit every row
+after its branch moves to partition 3. The window verdict checks its retained rows, and the
+three-node Cucumber regression checks the result's destination partition. These two chaos
+placements run on both the release and diagnostic images.
 
 ### Endpoints
 
@@ -4183,9 +4188,9 @@ shards:
 | 11 | `backup-under-leader-crash` 14; `backup-under-partition` 15; `rolling-restart-during-backup-stream` 20; `restore-under-leader-partition` 20; `restore-reclamation-under-owner-crash` 19 |
 | 12 | `endpoints-1` 10; `endpoints-1-cluster-restart` 12; `endpoints-3` 10; `endpoints-3-owner-crash`, `endpoints-3-owner-partition`, `endpoints-3-cluster-restart` 12 each; `repartition-group-claimant-crash` (`--partitioning inherited-group --fault claimant-crash`) 21 |
 | 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22; `repartition-inherited-holder-crash` (`--partitioning inherited --fault holder-crash`) 20 |
-| 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each |
+| 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each; `repartition-sequential-group-holder-crash` (`--partitioning inherited-group --growth sequential --fault holder-crash`) 23 |
 | 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20 |
-| 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 21 |
+| 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 21; `repartition-sequential-leader-crash` (`--partitioning inherited --growth sequential --fault leader-crash`) 20 |
 | 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `alteration-handover-error-arm` (`--replaces error-arm`) 12; `inspection-3-owner-crash` 30; `repartition-sequential-holder-crash` (`--partitioning inherited --growth sequential --fault holder-crash`) 22 |
 | 18 | `capability-roll` 10; `parameter-return` 9; `parameter-live` 7; `prerequisite-refusal` 10; `acknowledgements` 15; `inferencer-errors` 8; `repartition-holder-loss` (`--fault holder-crash --state-replicas 0`) 24 |
 
@@ -4223,7 +4228,10 @@ A few soak entries need explanation:
   whose holders come back without a replica, took 9 minutes 19 seconds and has 24.
   `repartition-sequential-holder-crash`, the [sequential growth](#sequential-growth), took up to
   8 minutes 43 seconds on a developer worker, on the release and diagnostic images, and joins the
-  lightest shard, 17, with 22. The first soak runs on the CI worker measure them again.
+  lightest shard, 17, with 22. The leader crash took about 7 minutes 36 seconds and the
+  grouped-reader holder crash about 9 minutes 2 seconds in their retained reproductions. Their
+  budgets of 20 and 23 minutes are about two and a half times those durations. They join shards
+  16 and 14, respectively; the first soak runs on the CI worker measure them again.
 - **Shard 18.** The [node-settings](#node-setting-changes) entries of smoke shard 7, with the same
   estimated budgets, so the soak still runs every delivered scenario.
 

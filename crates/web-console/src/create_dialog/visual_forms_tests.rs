@@ -2100,3 +2100,178 @@ fn the_graph_place_action_replaces_the_draft_with_a_corridor_in_its_domain() {
         assert_eq!(signals.captured_domain.get_untracked(), Some(scope));
     });
 }
+
+#[test]
+fn the_parametrizer_form_offers_every_partition_declaration() {
+    super::super::initialize_test_executor();
+    Owner::new().with(|| {
+        let domain = DomainName::parse("orders").assured("valid domain");
+        let signals = CreateSignals::new();
+        let active_domain = RwSignal::new(Some(domain.clone()));
+        let connection_state = RwSignal::new(super::super::ConsoleConnectionState::Waiting);
+        let generation = RwSignal::new(1);
+        let request_tx = RwSignal::new(None);
+        let render = || {
+            let dialog = CreateDialog(
+                CreateDialogProps::builder()
+                    .signals(signals)
+                    .active_domain(active_domain)
+                    .connection_state(connection_state)
+                    .session_generation(generation)
+                    .request_tx(request_tx)
+                    .submit(super::ignore_test_submission)
+                    .read_labels(super::ignore_test_label_read())
+                    .known_label_targets(leptos::prelude::Signal::derive(Vec::new))
+                    .build(),
+            );
+            any_spawner::Executor::poll_local();
+            dialog.to_html()
+        };
+
+        signals.open(
+            CreateKind::Model(ModelKind::Parametrizer),
+            Some(domain),
+            "global-create-button",
+        );
+        signals.structured.update(|drafts| {
+            drafts.parametrizer.name = "by_tenant".to_string();
+            drafts
+                .parametrizer
+                .select_schema(&node(ModelKind::Schema, "tenant_key"));
+            drafts.parametrizer.ttl = "5m".to_string();
+            drafts.parametrizer.max_branches = "8".to_string();
+        });
+        let form = render();
+        assert!(
+            form.contains("create-partitions-options"),
+            "the partition declarations are offered as one choice"
+        );
+        for choice in [
+            "data-value=\"&lt;count&gt;\"",
+            "data-value=\"INHERITED\"",
+            "data-value=\"&lt;count&gt; INHERITED\"",
+        ] {
+            assert!(form.contains(choice), "{choice} must be offered");
+        }
+        assert!(
+            form.contains("create-partitions\""),
+            "a new draft writes its partition count"
+        );
+        assert!(
+            form.contains(
+                "CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 8 EVICT LRU;"
+            ),
+            "the single partition a new draft declares is left out of the preview"
+        );
+    });
+}
+
+#[test]
+fn the_parametrizer_form_checks_only_a_count_its_declaration_writes() {
+    use nervix_models::ParametrizerPartitionsKind;
+
+    super::super::initialize_test_executor();
+    Owner::new().with(|| {
+        let domain = DomainName::parse("orders").assured("valid domain");
+        let signals = CreateSignals::new();
+        let active_domain = RwSignal::new(Some(domain.clone()));
+        let connection_state = RwSignal::new(super::super::ConsoleConnectionState::Waiting);
+        let generation = RwSignal::new(1);
+        let request_tx = RwSignal::new(None);
+        let render = || {
+            let dialog = CreateDialog(
+                CreateDialogProps::builder()
+                    .signals(signals)
+                    .active_domain(active_domain)
+                    .connection_state(connection_state)
+                    .session_generation(generation)
+                    .request_tx(request_tx)
+                    .submit(super::ignore_test_submission)
+                    .read_labels(super::ignore_test_label_read())
+                    .known_label_targets(leptos::prelude::Signal::derive(Vec::new))
+                    .build(),
+            );
+            any_spawner::Executor::poll_local();
+            dialog.to_html()
+        };
+        let refusal = || {
+            signals
+                .submission()
+                .err()
+                .verified("each draft checked for a refusal declares more partitions than branches")
+                .current_context()
+                .to_string()
+        };
+
+        signals.open(
+            CreateKind::Model(ModelKind::Parametrizer),
+            Some(domain),
+            "global-create-button",
+        );
+        signals.structured.update(|drafts| {
+            drafts.parametrizer.name = "by_tenant".to_string();
+            drafts
+                .parametrizer
+                .select_schema(&node(ModelKind::Schema, "tenant_key"));
+            drafts.parametrizer.ttl = "5m".to_string();
+            drafts.parametrizer.partitions = "8".to_string();
+            drafts.parametrizer.max_branches = "4".to_string();
+        });
+        assert_eq!(
+            refusal(),
+            "Maximum branches must be at least the partition count, 8"
+        );
+
+        signals.structured.update(|drafts| {
+            drafts.parametrizer.partitions_kind = ParametrizerPartitionsKind::Inherited;
+        });
+        let inherited = render();
+        assert!(
+            !inherited.contains("create-partitions\""),
+            "an inherited count is observed after the commit, never typed"
+        );
+        assert!(
+            inherited.contains(
+                "CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX \
+                 BRANCHES 4 EVICT LRU;"
+            ),
+            "the observed count is checked against the maximum only once it is known"
+        );
+        signals
+            .structured
+            .update(|drafts| drafts.parametrizer.partitions = "four".to_string());
+        assert!(
+            signals.submission().is_ok(),
+            "a count the inherited declaration does not write cannot refuse it"
+        );
+
+        signals.structured.update(|drafts| {
+            drafts.parametrizer.partitions = "8".to_string();
+            drafts.parametrizer.partitions_kind = ParametrizerPartitionsKind::InheritedGrouped;
+        });
+        let grouped = render();
+        assert!(
+            grouped.contains("create-partitions\""),
+            "a grouped declaration writes its count"
+        );
+        assert_eq!(
+            refusal(),
+            "Maximum branches must be at least the partition count, 8"
+        );
+        signals
+            .structured
+            .update(|drafts| drafts.parametrizer.partitions = "4".to_string());
+        assert!(render().contains(
+            "CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 INHERITED MAX \
+             BRANCHES 4 EVICT LRU;"
+        ));
+
+        signals.structured.update(|drafts| {
+            drafts.parametrizer.partitions_kind = ParametrizerPartitionsKind::Direct;
+        });
+        assert!(render().contains(
+            "CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 4 \
+             EVICT LRU;"
+        ));
+    });
+}
