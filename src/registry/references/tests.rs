@@ -196,6 +196,7 @@ fn a_model_names_exactly_what_the_graph_makes_it_depend_on() {
         (ModelKind::Reingestor, ModelKind::Relay),
         (ModelKind::Junction, ModelKind::Relay),
         (ModelKind::Junction, ModelKind::Udf),
+        (ModelKind::Deduplicator, ModelKind::Schema),
         (ModelKind::Lookup, ModelKind::Codec),
         (ModelKind::Correlator, ModelKind::Relay),
         (ModelKind::Generator, ModelKind::Relay),

@@ -55,6 +55,8 @@ pub enum SemanticReference {
     SchemaField(SchemaName),
     WireSchemaField(ModelKind, WireSchemaName),
     RelayField(RelayName),
+    /// Fields of the first (schema-equivalent) input of an existing deduplicator.
+    DeduplicatorInputField(crate::DeduplicatorName),
     BuiltinFunction(BuiltinFunctionScope),
     Resource,
     ResourceVersion,

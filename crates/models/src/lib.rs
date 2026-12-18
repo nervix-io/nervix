@@ -97,7 +97,7 @@ pub use mqtt_session_retirement::OwedSessionRetirements;
 mod schema;
 mod schema_definition;
 mod schema_fingerprint;
-pub use schema_definition::{SchemaDefinition, SchemaRef};
+pub use schema_definition::{SchemaDefinition, SchemaRef, processor_key_metadata_field};
 mod settings;
 mod shutdown_settings;
 pub use shutdown_settings::*;
@@ -351,10 +351,11 @@ pub use error_arm::{
 };
 pub use execution_unit::{Unit, UnitIndexError, UnitKind};
 pub use expression::{
-    Assignment, AssignmentTarget, AssignmentTargetScope, BinaryOperator, CaseBranch, Expression,
-    ExternalValue, FieldReference, FieldScope, Float64Literal, Inheritance, InheritedField,
-    Invocation, Literal, MaterializedStateDependency, MaterializedStatePolicy, MembershipOperator,
-    RangeOperator, RouteConstruction, RouteParametrization, UnaryOperator,
+    Assignment, AssignmentTarget, AssignmentTargetScope, BinaryOperator, CaseBranch,
+    ConversionFunction, Expression, ExternalValue, FieldReference, FieldScope, Float64Literal,
+    Inheritance, InheritedField, Invocation, Literal, MaterializedStateDependency,
+    MaterializedStatePolicy, MembershipOperator, RangeOperator, RouteConstruction,
+    RouteParametrization, UnaryOperator,
 };
 pub use held_memory::{HeldMemoryHolder, HeldMemoryLine, HeldMemoryReport, NodeHeldMemory};
 pub use http_request::{
@@ -434,8 +435,8 @@ pub use processor::{
     InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
     InferencerTensorRepresentation, InferencerTensorSchema, InferencerTensorSchemaError,
     InferencerWorkingMemory, InputCollectPolicy, ProcessorInputWhere, ProcessorInputs,
-    ProcessorOutput, ProcessorOutputs, WasmProcessorLimits, WasmRejectedStatePolicy, WindowBound,
-    WindowStateLimit,
+    ProcessorKey, ProcessorOutput, ProcessorOutputs, WasmProcessorLimits, WasmRejectedStatePolicy,
+    WindowBound, WindowStateLimit,
 };
 pub use quiesce::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,

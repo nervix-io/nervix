@@ -518,24 +518,20 @@ impl ClientCapabilities {
         }
     }
 
-    /// How many times a call other than a `BACKUP` command is sent while it is redirected or
-    /// waits for an election: the attempts the retry timeout holds, 1,200 by default. A restore
-    /// stream and a backup download, which bound each frame rather than the whole call, make at
-    /// most this many attempts too.
+    /// How many ordinary routing attempts fit in the retry timeout, 1,200 by default. A retry
+    /// triggered by an exchange announcement uses the deadline instead of this count.
     pub(crate) fn routing_attempts(self) -> NonZeroU32 {
         self.attempts_within(self.retry_timeout())
     }
 
-    /// How many times a `BACKUP` command, which its backup wait bounds instead of the retry
-    /// timeout, is sent while it is redirected or waits for an election: the attempts the backup
-    /// wait holds.
+    /// Ordinary routing attempts for a `BACKUP` command use its longer backup wait.
     pub(crate) fn backup_routing_attempts(self) -> NonZeroU32 {
         self.attempts_within(self.backup_wait_timeout())
     }
 
-    /// As many election waits of the first retry backoff as `deadline` holds, and at least one.
+    /// As many waits of the first retry backoff as `deadline` holds, and at least one.
     ///
-    /// Every election wait lasts at least that backoff, so the waits of these attempts alone fill
+    /// Every timed retry waits for at least that backoff, so these waits alone fill
     /// the deadline to within two backoffs: a call the deadline bounds ends at its deadline rather
     /// than on this count, whatever the doubling between the backoff and its ceiling. `deadline`
     /// is one of the validated deadlines, at most one day, and the backoff is at least one
@@ -880,7 +876,7 @@ mod tests {
 
     #[test]
     fn a_call_makes_as_many_routing_attempts_as_its_deadline_holds_waits_of_the_first_backoff() {
-        /// The routing attempts of a call under `retry_timeout` whose every election wait is
+        /// The routing attempts of a call under `retry_timeout` whose every timed delay is
         /// `retry_backoff`.
         fn attempts(retry_timeout: Duration, retry_backoff: Duration) -> u32 {
             let options = ConnectOptions {

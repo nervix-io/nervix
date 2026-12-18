@@ -599,7 +599,7 @@ impl BenchmarkRuns {
         }
         for run in &self.runs {
             if let Some(metrics) = &run.metrics {
-                markdown.push_str(&metrics.render_markdown());
+                markdown.push_str(&metrics.render_markdown(&run.manifest.implementation));
             }
         }
         markdown.push_str(
@@ -681,7 +681,7 @@ impl RunArtifact {
             }
         })?;
         let metrics_path = directory.join(NERVIX_METRICS_REPORT_FILE);
-        let metrics = if manifest.implementation == "nervix" {
+        let metrics = if matches!(manifest.subject.as_str(), "nervix-local" | "nervix-image") {
             if !metrics_path.is_file() {
                 return Err(Report::new(ComparisonError::MissingMetricsReport {
                     path: directory.to_path_buf(),
@@ -713,13 +713,20 @@ impl RunArtifact {
 }
 
 impl NervixMetricsReport {
-    fn render_markdown(&self) -> String {
-        let mut markdown = String::from(
-            "\n<details>\n<summary>Nervix runtime observations</summary>\n\nMeans use \
-             `messages_total / batches_total`; percentiles are upper bounds from the scraped \
-             Prometheus histogram buckets.\n\n#### Messages per batch\n\n| Target | Direction | \
-             Relay | Mean | p50 | p90 | p99 | Messages / batches \
-             |\n|:--|:--|:--|--:|--:|--:|--:|--:|\n",
+    fn render_markdown(&self, implementation: &str) -> String {
+        let summary = if implementation == "nervix" {
+            "Nervix runtime observations".to_owned()
+        } else {
+            format!(
+                "Nervix runtime observations for {}",
+                display_name(implementation)
+            )
+        };
+        let mut markdown = format!(
+            "\n<details>\n<summary>{summary}</summary>\n\nMeans use `messages_total / \
+             batches_total`; percentiles are upper bounds from the scraped Prometheus histogram \
+             buckets.\n\n#### Messages per batch\n\n| Target | Direction | Relay | Mean | p50 | \
+             p90 | p99 | Messages / batches |\n|:--|:--|:--|--:|--:|--:|--:|--:|\n",
         );
         for target in &self.batch_targets {
             markdown.push_str(&format!(

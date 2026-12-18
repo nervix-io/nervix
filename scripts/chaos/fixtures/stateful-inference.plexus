@@ -23,7 +23,7 @@ CREATE INFERENCER chaos_running
   FILE 'models/running_sum.onnx'
   WORKING MEMORY RELEASED
   INPUTS {
-    'features' DENSE TENSOR<F32>[2] = [1 AS F32, 0 AS F32]
+    'features' DENSE TENSOR<F32>[2] = [CAST::<F32>(1), CAST::<F32>(0)]
   }
   STATE {
     'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS

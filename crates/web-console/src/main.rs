@@ -3984,6 +3984,7 @@ fn apply_event(
             }
             SessionStep::Continue
         }
+        ServerEvent::LeaderWriteReady => SessionStep::Continue,
         ServerEvent::SessionEnding(ending) => match ending.reason {
             SessionEndReason::ServerShuttingDown => {
                 signals.terminal_lines.update(|lines| {
@@ -13393,7 +13394,7 @@ mod tests {
 
     #[test]
     fn a_node_selector_preview_prints_its_row_diagnostics() {
-        let query = "SHOW NODES WHERE (tag('zone') AS I64) = 1;";
+        let query = "SHOW NODES WHERE (PARSE::<I64>(tag('zone'))) = 1;";
         let warning = "node selector failed on 'node-1': invalid cast";
         let mut outcome = completed_outcome("no matching nodes");
         outcome.node_inspection = Some(Box::new(nervix_models::NodeInspection {
@@ -14490,7 +14491,8 @@ mod tests {
             }
             ChoiceControl::BranchSchema
             | ChoiceControl::RelaySchema
-            | ChoiceControl::CodecSchema => nervix_client_wire::ChoiceTarget::Schema,
+            | ChoiceControl::CodecSchema
+            | ChoiceControl::DeduplicatorKeySchema => nervix_client_wire::ChoiceTarget::Schema,
             ChoiceControl::RelayParametrizer => nervix_client_wire::ChoiceTarget::Parametrizer,
             ChoiceControl::SubscriptionRelay => nervix_client_wire::ChoiceTarget::Relay,
             ChoiceControl::SubscriptionField => nervix_client_wire::ChoiceTarget::RelayField,

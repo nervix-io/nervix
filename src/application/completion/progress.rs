@@ -39,7 +39,7 @@ use nervix_primitives::{
 use tracing::{debug, warn};
 
 use super::{
-    exchanges::ExchangeEnd,
+    exchanges::{ExchangeEnd, request_completion_peer},
     observation::{AddressedTerm, LeadershipWatch as _, ObservedLeadership},
 };
 use crate::cluster::ClusterHandle;
@@ -385,9 +385,10 @@ impl ReportRoute for TransportReportRoute {
         records: &watch::Receiver<ApplicationProgress>,
     ) -> Result<AnsweredReport, ExchangeEnd> {
         let leader = tenure.leader_id();
-        self.interconnect
-            .retry::<ApplicationProgressReport>(leader)
-            .until_answered(|| async {
+        request_completion_peer::<ApplicationProgressReport, _, _, _>(
+            &self.interconnect,
+            leader,
+            || async {
                 self.fault_injection
                     .pause_application_progress_report_if_armed(&self.node)
                     .await;
@@ -412,9 +413,10 @@ impl ReportRoute for TransportReportRoute {
                 }
                 let receipt = self.interconnect.request(leader, report).await?;
                 Ok(AnsweredReport { sent, receipt })
-            })
-            .await
-            .map_err(|error| ExchangeEnd::after(&error, "progress report"))
+            },
+        )
+        .await
+        .map_err(|error| ExchangeEnd::after(&error, "progress report"))
     }
 }
 

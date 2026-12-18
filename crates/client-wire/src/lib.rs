@@ -104,8 +104,8 @@ pub use domain_clock::{
     DomainClockDetachOutcome, DomainClockObserved, DomainClockTicked,
 };
 pub use event::{
-    Leadership, LeadershipObserved, NoticeKind, NoticeLevel, ServerNotice, SessionEndReason,
-    SessionEnding,
+    LeaderWriteReady, Leadership, LeadershipObserved, NoticeKind, NoticeLevel, ServerNotice,
+    SessionEndReason, SessionEnding,
 };
 pub use frame::{
     BackupDownloadFrame, BackupDownloadRequestFrame, ClientFrame, EncodedFrame, FrameError,

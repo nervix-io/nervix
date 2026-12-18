@@ -65,10 +65,10 @@ impl SessionServiceImpl {
         describe: DescribeWindowProcessor,
         output: &mut CommandRecordOutput<'_>,
     ) -> CommandResult {
-        let processor = match self
+        let configuration = match self
             .inner
             .registry
-            .get::<CreateWindowProcessor>(domain, &describe.name)
+            .window_configuration(domain, &ModelName::from(&describe.name))
         {
             Ok(Some(processor)) => processor,
             Ok(None) => {
@@ -80,34 +80,19 @@ impl SessionServiceImpl {
             }
             Err(error) => {
                 return command_error(format!(
-                    "failed to read window processor '{}' in domain '{}': {error:?}",
+                    "failed to read window processor '{}' in domain '{}': {error:#}",
                     describe.name.as_str(),
                     domain.as_str()
                 ));
             }
         };
-        let aggregate = match processor
-            .output_routes
-            .routes
-            .iter()
-            .map(|output| {
-                lower_window_assignments(&output.construction).map(|program| program.inner)
-            })
-            .collect::<Result<Vec<_>, _>>()
-        {
-            Ok(programs) if !programs.is_empty() => {
-                WindowAggregateProgram::combine_route_programs(&programs)
-            }
-            Ok(_) => {
-                return command_error("window processor has no output routes".to_string());
-            }
-            Err(error) => {
-                return command_error(format!(
-                    "failed to lower aggregate outputs for window processor '{}': {error}",
-                    describe.name.as_str()
-                ));
-            }
-        };
+        let crate::registry::WindowConfiguration {
+            processor,
+            aggregate,
+        } = configuration;
+        if processor.output_routes.routes.is_empty() {
+            return command_error("window processor has no output routes".to_string());
+        }
 
         let scheduled_node = self
             .scheduled_model_node(domain, ModelKind::WindowProcessor, &describe.name)

@@ -26,7 +26,7 @@ Feature: ClickHouse answers and table verification
       };
       CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'unprovisioned_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
-        VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = input.action }
+        VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = CAST::< STRING >(NOW()), "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
       START;
@@ -74,7 +74,7 @@ Feature: ClickHouse answers and table verification
       };
       CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'dropped_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
-        VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = input.action }
+        VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = CAST::< STRING >(NOW()), "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
       START;
@@ -130,7 +130,7 @@ Feature: ClickHouse answers and table verification
       };
       CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'unmapped_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
-        VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = input.action }
+        VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = CAST::< STRING >(NOW()), "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
       START;
@@ -179,7 +179,7 @@ Feature: ClickHouse answers and table verification
       };
       CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'privileged_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
-        VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = input.action }
+        VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = CAST::< STRING >(NOW()), "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
       START;
@@ -227,7 +227,7 @@ Feature: ClickHouse answers and table verification
       };
       CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'login_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
-        VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = input.action }
+        VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = CAST::< STRING >(NOW()), "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
       START;
@@ -272,7 +272,7 @@ Feature: ClickHouse answers and table verification
       };
       CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'password_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
-        VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = input.action }
+        VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = CAST::< STRING >(NOW()), "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
       START;
@@ -354,7 +354,7 @@ Feature: ClickHouse answers and table verification
       };
       CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'checked_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
-        VALUES { "clickhouse_user_id" = input.code, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = input.action }
+        VALUES { "clickhouse_user_id" = input.code, "clickhouse_now" = CAST::< STRING >(NOW()), "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_events
