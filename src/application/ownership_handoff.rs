@@ -1644,12 +1644,15 @@ impl SessionServiceImpl {
                     .to_string(),
             })
         })?;
+        // A moved node that delivers into a relay the hold fences, because a node the move leaves
+        // alone writes into it too, drains before that relay closes.
+        let hold_order = gate_plan.hold_order(Some(&current.schedule));
         let gate = nervix_primitives::declare_timer!(
             deadline,
             "Bounds the wait by the operation's deadline",
             nervix_primitives::time::timeout_at(
                 preparation_deadline,
-                self.engage_cluster_entity_gates(
+                self.engage_cluster_entity_gates_in_order(
                     ClusterEntityGateScope {
                         domain,
                         relays,
@@ -1657,6 +1660,7 @@ impl SessionServiceImpl {
                         purpose: EntityGatePurpose::OwnershipHandoff,
                         participants: EntityGateParticipants::AvailableAmong(&participants),
                     },
+                    &hold_order,
                     preparation_deadline,
                     impact.clone(),
                 ),
