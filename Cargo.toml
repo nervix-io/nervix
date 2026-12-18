@@ -558,6 +558,12 @@ aws-sdk-sqs = { version = "1.76", default-features = false, features = [
   "default-https-client",
   "rt-tokio",
 ] }
+# The KMS client of the storage keys' `aws_kms` wrapping authority. Like SQS, it disables the SDK's TLS
+# defaults so the Smithy client the authority builds owns AWS-LC selection.
+aws-sdk-kms = { version = "1.120", default-features = false, features = [
+  "default-https-client",
+  "rt-tokio",
+] }
 aws-smithy-http-client = "1.1.12"
 # The DNS hook trait a Smithy HTTP client resolves hosts through, implemented by nervix-dns.
 aws-smithy-runtime-api = { version = "1.18", features = ["client"] }

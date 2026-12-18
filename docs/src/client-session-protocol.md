@@ -3008,7 +3008,7 @@ backup download report the unavailable installation, staging or read through the
 failure outcomes. No transfer starts before this admission check and no wire shape changes.
 
 Producer and consumer session-byte admission uses the committed cluster limits. A producer's
-existing grant carries its exact row bound, which the admission worker enforces for that
+existing grant carries its exact row bound, which the producer's request intake enforces for that
 attachment. The compiled defaults are request preferences, not server admission ceilings.
 
 Placement-policy choices use `ChoiceTarget::PlacementPolicy` with no dependencies. They offer

@@ -68,6 +68,7 @@ mod node_loss;
 mod node_operations;
 mod node_record;
 mod node_selector;
+mod node_state;
 mod parametrizer_partitions;
 pub use node_selector::{NODE_SCOPE, NODE_TAG_FUNCTION, NodeSelectorField};
 mod node_ref;
@@ -78,6 +79,7 @@ mod password_credential;
 mod placement;
 mod prerequisites;
 pub use node_operations::*;
+pub use node_state::{OwnershipStateComponent, StateReplication};
 pub use password_credential::{
     PasswordCost, PasswordCredential, PasswordProfileError, UserPassword,
 };
@@ -410,7 +412,8 @@ pub use operation::{
     OperationResolution, ResolveOperation, ShowOperations, WaitingOperation, WaitingOperationKind,
 };
 pub use parametrizer_partitions::{
-    BranchShareGroup, BranchShares, ParametrizerPartitions, ResolvedParametrizerPartitions,
+    BranchShareGroup, BranchShares, ParametrizerPartitions, ParametrizerPartitionsKind,
+    ResolvedParametrizerPartitions,
 };
 pub use partition_epoch::{ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition};
 pub use partition_topology::{
@@ -554,9 +557,8 @@ pub use statement::{
 pub use timestamp::{AtomicTimestamp, Timestamp, TimestampError};
 pub use udf::{CreateUdf, UdfArgument, UdfLanguage, UdfReturn};
 pub use unit_placement::{
-    DomainPlacement, NodePlacement, OwnershipStateComponent, OwnershipStateRecoveryOutcome,
-    OwnershipStateReset, OwnershipStateResetCause, OwnershipTransition, RecordGeneration,
-    ScheduledUnit, UnitRecord,
+    DomainPlacement, NodePlacement, OwnershipStateRecoveryOutcome, OwnershipStateReset,
+    OwnershipStateResetCause, OwnershipTransition, RecordGeneration, ScheduledUnit, UnitRecord,
 };
 pub use wasm_state_generation::{
     InvalidWasmStateGeneration, WasmSavedStateRejection, WasmStateGeneration, WasmStateGenerations,
