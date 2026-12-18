@@ -953,8 +953,8 @@ Common expression patterns include:
 - nested conditions such as `(active AND amount > 5) OR NOT flagged`
 - chained calls such as `lower(trim(raw))`
 - arithmetic expressions such as `(amount + fee) / divisor`
-- explicit casts such as `raw AS INT64`, and tolerant conversions such as
-  `TRY_CAST(raw AS INT64)`, which yield a typed null instead of failing the message
+- explicit conversions such as `PARSE(raw)` in an assignment to an `I64` field.
+  `TRY_PARSE(raw)` yields a typed null when the text cannot be read as an integer.
 - typed reads of JSON text held in a `STRING` field, such as
   `JSON_VALUE(raw, '$.order.id' AS INT64)`; see
   [JSON Documents](filter-map-functions.md#json-documents)
@@ -994,7 +994,7 @@ fact columns a program reads, shares them across selected views and routes, and 
 body to measure it. For example:
 
 ```plexus,ignore
-FILTER WHERE payload.bytes > (1024 AS U64)
+FILTER WHERE payload.bytes > CAST::<U64>(1024)
 TO measured INHERIT ALL SET size = payload.bytes
   UNPARAMETRIZED FLUSH IMMEDIATE
 ```
@@ -3726,7 +3726,7 @@ metadata fields:
 A field the service omits is null. Invalid numeric system attributes fail the read with a typed
 error naming the attribute; they never become zero or null. Timestamps must fit Nervix's signed
 Unix-nanosecond range. `TIMESTAMP AT metadata.sent_at` selects the service's send time for event
-admission and downstream windows. A route may use `WHERE metadata.receive_count >= (2 AS U32)`
+admission and downstream windows. A route may use `WHERE metadata.receive_count >= CAST::<U32>(2)`
 to direct redeliveries to a retry relay. The values remain attached to their exact message through
 ingest grouping and an in-flight receive completed during quiesce.
 
@@ -4275,8 +4275,16 @@ input memory and WebSocket message and frame sizes follow the node's separately 
 [Listener Bounds](node-settings.md#listener-bounds).
 
 In `MODE NO ACK`, admission still answers HTTP 202 without waiting for downstream acknowledgement.
-A codec refusal becomes a decode rejection offered to the ingestor's own error arms; it also
-answers 202.
+A codec refusal becomes a decode rejection offered to the ingestor's own error arms and also
+answers 202. During a planned stop or replacement, an intake closes to new requests first. A
+request it already admitted can finish handing its records to the graph before the ingestor's
+routes stop. The same order applies when a node retries a change.
+
+If Nervix cuts a request during that handoff, for example when an enforced stop ends its wait,
+HTTP answers 503 with `{"outcome":"outcome_unknown","cause":"interrupted"}` while the connection can
+still carry a reply. Some records might already have reached the graph. Retrying the whole request
+can repeat those records.
+
 WebSocket data frames receive no per-frame graph-completion reply in this mode; signaling replies
 still follow their protocol. Under `RESPOND AFTER RESUME`, an unacknowledged HTTP request waits
 until resume, it disconnects, or the intake ends. A request still waiting when the domain stops
@@ -4289,9 +4297,11 @@ permit becomes available. See
 
 Quiesce is enforced independently on every serving node. `REJECT` refuses new requests and
 WebSocket upgrades with 503. A stopped or absent intake refuses new requests too. A route shared
-by unacknowledged ingestors accepts when at least one accepts; it includes `Retry-After` only when
-all refusals supply a delay. When an acknowledged binding participates, success waits for its root;
-a failure after any binding admitted the input is not reported as `not_admitted`.
+by unacknowledged ingestors accepts when at least one accepts and each admitted handoff finishes
+without interruption. A cut handoff makes the HTTP outcome uncertain even when another ingestor
+received its copy. When all bindings refuse admission, the reply includes `Retry-After` only when
+all refusals supply a delay. When an acknowledged binding participates, success waits for its root.
+After any binding admits input, the reply describes the resulting delivery or processing outcome.
 
 Each acknowledged WebSocket connection can hold one frame during a pause, including during
 `ACCEPT DATA`. If it sends another data frame while its first is still buffered, Nervix closes that

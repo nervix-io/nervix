@@ -41,6 +41,7 @@ pub(crate) use inferencer_archive_plan::InferencerArchivePlan;
 pub(crate) use ingestor_delivery::BrokerAcknowledgement;
 mod ingestor_units;
 mod message_error_plan;
+mod model_run;
 mod mutation;
 mod node_capacity;
 mod node_rules;
@@ -51,6 +52,7 @@ mod partition_topology;
 mod placement;
 mod processor_plan;
 mod rate_limit_plan;
+mod references;
 mod reingestor_plan;
 mod relay_edges;
 mod relocation;
@@ -136,7 +138,7 @@ pub(crate) use placement::{
 pub(crate) use processor_plan::{
     InferencerStatePlan, InferencerStatePortPlan, ParametrizedProcessorNodeSpec,
     ParametrizedProcessorOperationSpec, ParametrizedProcessorOutputSpec,
-    ParametrizedProcessorOutputsSpec, ParametrizedProcessorSpec,
+    ParametrizedProcessorOutputsSpec, ParametrizedProcessorSpec, ProcessorKeyPlan,
 };
 #[cfg(any(test, feature = "benchmarks"))]
 pub(crate) use processor_plan::{PlannedModel, parametrized_node_specs_from_models};
@@ -154,7 +156,7 @@ pub(crate) use restore_plan::{ArchiveToRestore, ExistingState, PlannedDomain, Re
 pub(crate) use schedule_delta::ScheduleDelta;
 #[cfg(feature = "testing")]
 pub use scheduler::SchedulerMode;
-pub(crate) use storage::Registry;
+pub(crate) use storage::{Registry, WindowConfiguration};
 pub(crate) use swap_stop_order::SwapStopOrder;
 pub(crate) use transaction::{
     PlannedTransaction, PlannedTransactionStep, PlannedTransactionStepKind,

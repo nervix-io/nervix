@@ -20,9 +20,10 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     Assignment, AssignmentTarget, AssignmentTargetScope, BinaryOperator as ModelBinaryOperator,
-    CaseBranch as ModelCaseBranch, DurationValue, Expression as ModelExpression, FieldName,
-    FieldReference, FieldScope, Inheritance, JsonPath, Literal as ModelLiteral, MembershipOperator,
-    ParseAsType, RangeOperator, RouteConstruction, UnaryOperator as ModelUnaryOperator,
+    CaseBranch as ModelCaseBranch, ConversionFunction, DurationValue,
+    Expression as ModelExpression, FieldName, FieldReference, FieldScope, Inheritance, JsonPath,
+    Literal as ModelLiteral, MembershipOperator, ParseAsType, RangeOperator, RouteConstruction,
+    UnaryOperator as ModelUnaryOperator,
 };
 use strum::VariantNames as _;
 use thiserror::Error;
@@ -39,7 +40,12 @@ use crate::{
     },
 };
 
+mod conversion;
 mod list_statistics;
+mod processor_key;
+
+pub use conversion::{AssignmentTypes, DeclaredResult, lower_assignment_value};
+pub use processor_key::lower_processor_key;
 
 /// A compile-time frontend failure together with the semantic operation it belongs to.
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -73,6 +79,10 @@ pub enum FrontendErrorKind {
         expected: AssignmentTargetSet,
         found: AssignmentTargetScope,
     },
+    #[error("processor key SET targets must name a key field, found {found:?}")]
+    InvalidProcessorKeyTarget { found: AssignmentTargetScope },
+    #[error("{found:?} is unavailable in a processor key. Use input or output")]
+    ScopeUnavailableInProcessorKey { found: FieldScope },
     #[error("parametrization SET targets unknown branch field '{field}'")]
     UnknownParametrizationTarget { field: FieldName },
     #[error("parametrization reads unknown branch field '{field}'")]
@@ -167,6 +177,12 @@ pub enum FrontendErrorKind {
     },
     #[error("INHERIT must be expanded against the input and output schemas")]
     UnexpandedInheritance,
+    #[error(
+        "{function} needs a result type here. Write {function}::<I64>(...) with the intended type"
+    )]
+    MissingConversionTarget { function: ConversionFunction },
+    #[error("could not read the declared type of '{field}'")]
+    DeclaredTypeUnavailable { field: FieldName },
     #[error("{operation} cannot read {defect}")]
     UnreadableJsonTarget {
         operation: JsonOperation,
@@ -524,9 +540,10 @@ pub fn lower_transforming_route(
             })
         })
         .collect::<FrontendResult<Vec<_>>>()?;
-    lower_route_construction(
+    lower_declared_route_construction(
         &normalized,
         SemanticScopePolicy::read_write("output", "output"),
+        output_schema,
     )
 }
 
@@ -645,9 +662,10 @@ pub fn lower_parametrization(
         RequiredFieldTarget::Branch,
         operations_span(assignments.len(), false, 0),
     )?;
-    lower_route_construction(
+    lower_declared_route_construction(
         &normalized,
         SemanticScopePolicy::read_write("branch", "branch"),
+        branch_schema,
     )
 }
 
@@ -739,7 +757,11 @@ pub fn lower_set_only_route(
         })
         .transpose()?;
 
-    lower_route_construction(&normalized, SemanticScopePolicy::write_only("output"))
+    lower_declared_route_construction(
+        &normalized,
+        SemanticScopePolicy::write_only("output"),
+        output_schema,
+    )
 }
 
 /// Lowers a route predicate that runs after a set-only output has been finalized.
@@ -854,9 +876,10 @@ pub fn lower_generated_route(
         })
         .transpose()?;
 
-    lower_route_construction(
+    lower_declared_route_construction(
         &normalized,
         SemanticScopePolicy::read_write("generated", "output"),
+        output_schema,
     )
 }
 
@@ -1217,12 +1240,13 @@ fn resolve_expression(
             left: Box::new(resolve_expression(left, resolve_field)?),
             right: Box::new(resolve_expression(right, resolve_field)?),
         },
-        ModelExpression::Cast { expression, target } => ModelExpression::Cast {
+        ModelExpression::Conversion {
+            expression,
+            function,
+            target,
+        } => ModelExpression::Conversion {
             expression: Box::new(resolve_expression(expression, resolve_field)?),
-            target: target.clone(),
-        },
-        ModelExpression::TryCast { expression, target } => ModelExpression::TryCast {
-            expression: Box::new(resolve_expression(expression, resolve_field)?),
+            function: *function,
             target: target.clone(),
         },
         ModelExpression::JsonValue {
@@ -1335,6 +1359,23 @@ pub fn lower_route_construction(
     construction: &RouteConstruction,
     scope_policy: SemanticScopePolicy<'_>,
 ) -> FrontendResult<SpannedNode<Program>> {
+    lower_construction(construction, scope_policy, None)
+}
+
+/// Lowers assignments against fields whose types exist independently of the expressions.
+pub fn lower_declared_route_construction(
+    construction: &RouteConstruction,
+    scope_policy: SemanticScopePolicy<'_>,
+    schema: &Schema,
+) -> FrontendResult<SpannedNode<Program>> {
+    lower_construction(construction, scope_policy, Some(schema))
+}
+
+fn lower_construction(
+    construction: &RouteConstruction,
+    scope_policy: SemanticScopePolicy<'_>,
+    schema: Option<&Schema>,
+) -> FrontendResult<SpannedNode<Program>> {
     if construction.inherit.is_some() {
         return Err(FrontendError::report(
             operation_span(0),
@@ -1354,12 +1395,22 @@ pub fn lower_route_construction(
                 AssignmentTargetScope::Output => "output",
                 AssignmentTargetScope::Branch => "branch",
             };
+            let declared_result = schema.map(|schema| DeclaredResult::Field {
+                schema,
+                field: &assignment.target.field,
+            });
+            let value = lower_result(
+                &assignment.value,
+                scope_policy,
+                operation_span,
+                declared_result,
+            )?;
             Ok((
                 FieldRef {
                     relay: relay.to_string(),
                     field: assignment.target.field.as_str().to_string(),
                 },
-                lower_expression_with_span(&assignment.value, scope_policy, operation_span)?,
+                value,
             ))
         })
         .collect::<FrontendResult<Vec<_>>>()?;
@@ -1425,6 +1476,15 @@ fn lower_expression_with_span(
     expression: &ModelExpression,
     scope_policy: SemanticScopePolicy<'_>,
     span: Span,
+) -> FrontendResult<SpannedExpr> {
+    lower_result(expression, scope_policy, span, None)
+}
+
+pub(crate) fn lower_result(
+    expression: &ModelExpression,
+    scope_policy: SemanticScopePolicy<'_>,
+    span: Span,
+    declared_result: Option<DeclaredResult<'_>>,
 ) -> FrontendResult<SpannedExpr> {
     let expression = match expression {
         ModelExpression::Literal(literal) => Expr::Literal(match literal {
@@ -1511,16 +1571,18 @@ fn lower_expression_with_span(
             left: Box::new(lower_expression_with_span(left, scope_policy, span)?),
             right: Box::new(lower_expression_with_span(right, scope_policy, span)?),
         },
-        ModelExpression::Cast { expression, target } => Expr::Cast {
-            expr: Box::new(lower_expression_with_span(expression, scope_policy, span)?),
-            data_type: target.arrow_data_type(),
-            on_failure: CastFailure::Error,
-        },
-        ModelExpression::TryCast { expression, target } => Expr::Cast {
-            expr: Box::new(lower_expression_with_span(expression, scope_policy, span)?),
-            data_type: target.arrow_data_type(),
-            on_failure: CastFailure::Null,
-        },
+        ModelExpression::Conversion {
+            expression,
+            function,
+            target,
+        } => conversion::lower_conversion(
+            expression,
+            *function,
+            target.as_ref(),
+            scope_policy,
+            span,
+            declared_result,
+        )?,
         ModelExpression::JsonValue {
             document,
             path,
@@ -1593,12 +1655,13 @@ fn lower_expression_with_span(
             operand: None,
             branches: vec![CaseArm {
                 when: lower_expression_with_span(condition, scope_policy, span)?,
-                result: lower_expression_with_span(then_result, scope_policy, span)?,
+                result: lower_result(then_result, scope_policy, span, declared_result)?,
             }],
-            else_result: Some(Box::new(lower_expression_with_span(
+            else_result: Some(Box::new(lower_result(
                 else_result,
                 scope_policy,
                 span,
+                declared_result,
             )?)),
         },
         ModelExpression::Case {
@@ -1617,13 +1680,15 @@ fn lower_expression_with_span(
                 .map(|branch| {
                     Ok(CaseArm {
                         when: lower_expression_with_span(&branch.when, scope_policy, span)?,
-                        result: lower_expression_with_span(&branch.result, scope_policy, span)?,
+                        result: lower_result(&branch.result, scope_policy, span, declared_result)?,
                     })
                 })
                 .collect::<FrontendResult<Vec<_>>>()?,
             else_result: else_result
                 .as_ref()
-                .map(|result| lower_expression_with_span(result, scope_policy, span).map(Box::new))
+                .map(|result| {
+                    lower_result(result, scope_policy, span, declared_result).map(Box::new)
+                })
                 .transpose()?,
         },
         // `NOT IN` is the negation of `IN`, so a null membership stays null under it.
@@ -2110,21 +2175,22 @@ mod tests {
     use nervix_models::InheritedField;
 
     use super::*;
+    use crate::cast::ConversionKind;
 
     fn field(name: &str) -> FieldName {
         FieldName::parse(name).assured("test field names use the language name alphabet")
     }
 
-    fn expression(source: &str) -> ModelExpression {
+    pub(super) fn expression(source: &str) -> ModelExpression {
         nervix_plexus::parse_expression(source).assured("test expressions are valid Plexus")
     }
 
-    fn construction(source: &str) -> RouteConstruction {
+    pub(super) fn construction(source: &str) -> RouteConstruction {
         nervix_plexus::parse_route_construction(source)
             .assured("test route constructions are valid Plexus")
     }
 
-    fn nullable_schema(fields: &[(&str, DataType)]) -> Schema {
+    pub(super) fn nullable_schema(fields: &[(&str, DataType)]) -> Schema {
         Schema::new(
             fields
                 .iter()
@@ -2143,7 +2209,7 @@ mod tests {
         }
     }
 
-    fn assert_frontend_error<T: std::fmt::Debug>(
+    pub(super) fn assert_frontend_error<T: std::fmt::Debug>(
         result: FrontendResult<T>,
         expected: FrontendErrorKind,
     ) {
@@ -2650,17 +2716,21 @@ mod tests {
     #[test]
     fn lowers_a_conversion_to_a_list_type_to_the_list_type_a_schema_field_declares() {
         for (source, on_failure) in [
-            ("input.readings AS ARRAY<F32, 64, 2>", CastFailure::Error),
             (
-                "TRY_CAST(input.readings AS VEC<VEC<I32>>)",
+                "CAST::<ARRAY<F32, 64, 2>>(input.readings)",
+                CastFailure::Error,
+            ),
+            (
+                "TRY_CAST::<VEC<VEC<I32>>>(input.readings)",
                 CastFailure::Null,
             ),
         ] {
             let parsed = expression(source);
             let target = match &parsed {
-                ModelExpression::Cast { target, .. } | ModelExpression::TryCast { target, .. } => {
-                    target.clone()
-                }
+                ModelExpression::Conversion {
+                    target: Some(target),
+                    ..
+                } => target,
                 other => panic!("`{source}` parses to a conversion, found {other:?}"),
             };
             let lowered = lower_expression(&parsed, SemanticScopePolicy::read_only("input"))
@@ -2668,6 +2738,7 @@ mod tests {
             let Expr::Cast {
                 expr: operand,
                 data_type,
+                kind: ConversionKind::Cast,
                 on_failure: lowered_failure,
             } = &lowered.inner
             else {
@@ -2682,57 +2753,28 @@ mod tests {
     #[test]
     fn lowers_a_tolerant_conversion_to_a_cast_that_yields_null_for_a_failure() {
         let lowered = lower_expression(
-            &expression("TRY_CAST(input.raw AS I64) AS U8"),
+            &expression("CAST::<U8>(TRY_PARSE::<I64>(input.raw))"),
             SemanticScopePolicy::read_only("input"),
         )
         .assured("the conversion reads an input field");
         let Expr::Cast {
             expr: operand,
             data_type: DataType::UInt8,
+            kind: ConversionKind::Cast,
             on_failure: CastFailure::Error,
         } = &lowered.inner
         else {
-            panic!("AS lowers to a cast that reports its failures, found {lowered:?}");
+            panic!("CAST reports its failures, found {lowered:?}");
         };
         let Expr::Cast {
             data_type: DataType::Int64,
+            kind: ConversionKind::Parse,
             on_failure: CastFailure::Null,
             ..
         } = &operand.inner
         else {
-            panic!("TRY_CAST lowers to a cast that yields null, found {operand:?}");
+            panic!("TRY_PARSE yields null on a failed read, found {operand:?}");
         };
-
-        let input = nullable_schema(&[("raw", DataType::Utf8)]);
-        let output = nullable_schema(&[("raw", DataType::Utf8), ("amount", DataType::Int64)]);
-        let route = lower_transforming_route(
-            &construction("SET amount = TRY_CAST(message.raw AS I64)"),
-            &input,
-            &output,
-        )
-        .assured("the working message holds the uninitialized input field");
-        let [(_, value)] = route.inner.set.as_slice() else {
-            panic!(
-                "the route lowers one assignment, found {:?}",
-                route.inner.set
-            );
-        };
-        let Expr::Cast {
-            expr: operand,
-            on_failure: CastFailure::Null,
-            ..
-        } = &value.inner
-        else {
-            panic!("TRY_CAST lowers to a cast that yields null, found {value:?}");
-        };
-        assert_eq!(
-            operand.inner,
-            Expr::FieldRef(FieldRef {
-                relay: "input".to_string(),
-                field: "raw".to_string(),
-            }),
-            "the operand reads the working message field from the input"
-        );
     }
 
     fn lowered_call(source: &str) -> (FunctionName, Vec<SpannedExpr>) {

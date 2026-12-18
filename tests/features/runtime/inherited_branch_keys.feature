@@ -37,8 +37,9 @@ Feature: Parametrized branch inheritance
         PARAMETRIZED BY by_mqtt_notifications
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+        CREATE IF NOT EXISTS SCHEMA passthrough_key (user_id I64);
         CREATE DEDUPLICATOR passthrough FROM notifications
-        DEDUPLICATE ON input.user_id
+        DEDUPLICATE ON SCHEMA passthrough_key INHERIT user_id
         MAX TIME 10m
         PARAMETRIZED BY by_mqtt_notifications
         TO projected_notifications

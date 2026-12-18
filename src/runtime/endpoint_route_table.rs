@@ -21,6 +21,7 @@ use nervix_primitives::{
         Arc, CancellationToken, StdArc,
         atomic::{AtomicU64, Ordering},
     },
+    task::{TaskTracker, TaskTrackerToken},
 };
 use sorted_vec::SortedVec;
 
@@ -46,7 +47,8 @@ struct EndpointBindingLifetime<T> {
     /// earliest binding.
     sequence: u64,
     intake: ArcSwapOption<T>,
-    ending: CancellationToken,
+    handoffs: TaskTracker,
+    interrupted: CancellationToken,
 }
 
 impl<T> Clone for EndpointBinding<T> {
@@ -84,14 +86,41 @@ impl<T> EndpointBinding<T> {
         &self.inner.identity
     }
 
-    /// A present lease may finish after source ending; later loads observe absence.
+    /// Looks at the published intake for readiness and request metadata.
     pub(super) fn intake(&self) -> Guard<Option<StdArc<T>>> {
         self.inner.intake.load()
     }
 
-    fn end(&self) {
-        self.inner.ending.cancel();
+    /// Borrows the intake until this request finishes its handoff. The tracker counts the token
+    /// before checking its closed bit, so a close either counts this handoff or refuses it.
+    pub(super) fn borrow_for_handoff(
+        &self,
+    ) -> Option<(Guard<Option<StdArc<T>>>, TaskTrackerToken)> {
+        let intake = self.intake();
+        if intake.is_none() {
+            return None;
+        }
+        let handoff = self.inner.handoffs.token();
+        if self.inner.handoffs.is_closed() {
+            return None;
+        }
+        Some((intake, handoff))
+    }
+
+    fn close_admission(&self) {
+        self.inner.handoffs.close();
         self.inner.intake.store(None);
+    }
+
+    /// The source closed admission. Wait for the requests that already borrowed its intake.
+    pub(super) async fn wait_for_handoffs(&self) {
+        self.inner.handoffs.wait().await;
+    }
+
+    /// Ends admission and interrupts requests that still depend on this exact lifetime.
+    pub(super) fn interrupt(&self) {
+        self.close_admission();
+        self.inner.interrupted.cancel();
     }
 
     /// Whether this source lifetime ended, after which no route publishes it again.
@@ -99,9 +128,9 @@ impl<T> EndpointBinding<T> {
         self.inner.intake.load().is_none()
     }
 
-    /// Resolves when this exact source lifetime ends, including through a retained route.
-    pub(super) async fn ended(&self) {
-        self.inner.ending.cancelled().await;
+    /// Resolves if an enforced end interrupts this exact lifetime.
+    pub(super) async fn interrupted(&self) {
+        self.inner.interrupted.cancelled().await;
     }
 }
 
@@ -361,7 +390,7 @@ impl<T> EndpointRouteTable<T> {
         // A domain whose stop withdrew its routes ends them with every lifetime bound to them.
         if let Some(withdrawn) = self.withdrawn.remove(domain) {
             for withdrawn_binding in &withdrawn.bindings {
-                withdrawn_binding.binding.end();
+                withdrawn_binding.binding.interrupt();
             }
         }
         self.hosts.retain(|_, paths| {
@@ -373,7 +402,7 @@ impl<T> EndpointRouteTable<T> {
                 route.definitions.remove(domain);
                 route.bindings.retain(|binding| {
                     if &binding.identity().domain == domain {
-                        binding.end();
+                        binding.interrupt();
                         return false;
                     }
                     true
@@ -499,7 +528,8 @@ impl<T> EndpointIntakeRoutes<T> {
                 identity,
                 sequence: self.next_binding.fetch_add(1, Ordering::Relaxed),
                 intake: ArcSwapOption::from(Some(StdArc::new(intake))),
-                ending: CancellationToken::new(),
+                handoffs: TaskTracker::new(),
+                interrupted: CancellationToken::new(),
             }),
         };
         self.current.rcu(|current| {
@@ -535,7 +565,7 @@ impl<T> EndpointIntakeRoutes<T> {
 
     pub(super) fn unbind(&self, binding: &EndpointBinding<T>, keys: &[HttpRouteKey]) {
         // End admission first, including through route allocations retained by connections.
-        binding.end();
+        binding.close_admission();
         self.current.rcu(|current| {
             let mut next = current.as_ref().clone();
             for key in keys {
@@ -564,13 +594,13 @@ impl<T> EndpointIntakeRoutes<T> {
             for paths in current.hosts.values() {
                 for route in paths.values() {
                     for binding in route.bindings() {
-                        binding.end();
+                        binding.interrupt();
                     }
                 }
             }
             for withdrawn in current.withdrawn.values() {
                 for withdrawn_binding in &withdrawn.bindings {
-                    withdrawn_binding.binding.end();
+                    withdrawn_binding.binding.interrupt();
                 }
             }
             EndpointRouteTable::default()

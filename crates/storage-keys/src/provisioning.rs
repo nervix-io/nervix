@@ -8,8 +8,8 @@
 //!   open and rewrap operations, publishing a document safely and the conformance suite every
 //!   authority runs.
 //! - **Depends on.** The crypto boundary's randomness, key wrapping, derivation and fixed-width
-//!   secrets, validated names, secret sources and their bounded reads, serde_json and the
-//!   maintained base64 implementation.
+//!   secrets, validated names, bounded reads, serde_json, base64 and the Nervix outbound network
+//!   policy the remote authorities use.
 //! - **Must not know.** Nodes, sessions, licensing, saved state, command lines or runtime policy.
 //!
 //! Nothing here needs a node, a cluster session, an activation or a license. An authority sees the
@@ -18,12 +18,14 @@
 //! derived from it.
 
 pub mod authority;
+pub mod azure;
 pub mod config;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
 pub mod local;
 pub mod operation;
 pub mod output;
+mod outward;
 pub mod wrapped;
 
 pub use authority::{Authority, AuthorityError, GeneratedSecret, WrappingAuthority};
@@ -33,6 +35,7 @@ pub use config::{
 pub use local::LocalAuthority;
 pub use operation::{Provisioner, ProvisioningError, read_secret_file};
 pub use output::{Existing, Output, OutputError};
+pub use outward::Outward;
 pub use wrapped::{
     Association, AuthorityKind, AuthorityRecord, Binding, LocalAlgorithm, WrappedMetadata,
     WrappedMetadataError, WrappedSecret, WrappedSecretError,

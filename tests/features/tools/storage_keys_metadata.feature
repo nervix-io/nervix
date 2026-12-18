@@ -25,11 +25,12 @@ Feature: Preparing and moving the metadata secret offline
     And wrapped document "second.json" opens under key "primary" of provider "site"
     And wrapped documents "metadata.json" and "second.json" hold different secrets
     And no metadata secret appears in the CLI's output or in a wrapped document
-    And the provisioning directory holds exactly "metadata.json, providers.json, second.json, site-primary.key"
+    And the provisioning directory holds exactly "<files>"
 
     Examples:
-      | kind  |
-      | local |
+      | kind            | files                                                        |
+      | local           | metadata.json, providers.json, second.json, site-primary.key |
+      | azure_key_vault | metadata.json, providers.json, second.json                   |
 
   Scenario Outline: An existing metadata secret is wrapped under a <kind> wrapping key and keeps its lookup tokens
     Given a <kind> wrapping key "primary" in provider "site"
@@ -43,8 +44,9 @@ Feature: Preparing and moving the metadata secret offline
     And no metadata secret appears in the CLI's output or in a wrapped document
 
     Examples:
-      | kind  |
-      | local |
+      | kind            |
+      | local           |
+      | azure_key_vault |
 
   Scenario Outline: A metadata secret moves from a <from> to a <to> wrapping key unchanged
     Given a <from> wrapping key "old" in provider "before"
@@ -61,8 +63,11 @@ Feature: Preparing and moving the metadata secret offline
     And no metadata secret appears in the CLI's output or in a wrapped document
 
     Examples:
-      | from  | to    |
-      | local | local |
+      | from            | to              |
+      | local           | local           |
+      | local           | azure_key_vault |
+      | azure_key_vault | local           |
+      | azure_key_vault | azure_key_vault |
 
   Scenario Outline: A wrapped document does not open under another <kind> key that took its key's name
     Given a <kind> wrapping key "primary" in provider "site"
@@ -71,12 +76,13 @@ Feature: Preparing and moving the metadata secret offline
     Then the CLI metadata command succeeds
     When <kind> wrapping key "primary" of provider "site" is replaced by a different key
     And the CLI rewraps "metadata.json" under key "secondary" of provider "site" into "next.json"
-    Then the CLI metadata command fails with 'the wrapped metadata secret did not open through key "primary" of'
+    Then the CLI metadata command fails with '<refusal>'
     And file "next.json" does not exist
 
     Examples:
-      | kind  |
-      | local |
+      | kind            | refusal                                                           |
+      | local           | the wrapped metadata secret did not open through key "primary" of |
+      | azure_key_vault | wrapping authority does not match the configured provider and key |
 
   Scenario Outline: A wrapped document changed to name another scope is refused when its <kind> key opens it
     Given a <kind> wrapping key "primary" in provider "site"
@@ -90,8 +96,34 @@ Feature: Preparing and moving the metadata secret offline
     And file "next.json" does not exist
 
     Examples:
-      | kind  |
-      | local |
+      | kind            |
+      | local           |
+      | azure_key_vault |
+
+  Scenario: Azure rotation keeps historical secrets accessible to a caller with only unwrap access
+    Given a azure_key_vault wrapping key "remote" in provider "site"
+    And a local wrapping key "local" in provider "recovery"
+    And a metadata secret file "metadata.secret"
+    When the CLI wraps metadata secret file "metadata.secret" under key "remote" of provider "site" into "first.json"
+    Then the CLI metadata command succeeds
+    When Azure Key Vault rotates key "remote" of provider "site"
+    And the CLI wraps metadata secret file "metadata.secret" under key "remote" of provider "site" into "second.json"
+    Then the CLI metadata command succeeds
+    And Azure documents "first.json" and "second.json" use different key versions
+    Given the Azure identity can only unwrap keys
+    When the CLI rewraps "first.json" under key "local" of provider "recovery" into "recovered.json"
+    Then the CLI metadata command succeeds
+    And wrapped document "recovered.json" opens under key "local" of provider "recovery" to the secret of "metadata.secret"
+    And wrapped document "recovered.json" derives the same lookup tokens as metadata secret file "metadata.secret"
+    And no metadata secret appears in the CLI's output or in a wrapped document
+
+  Scenario: A permission to open Azure keys does not let a caller discover a version for writing
+    Given a azure_key_vault wrapping key "primary" in provider "site"
+    And file "metadata.json" holds "an earlier document"
+    And the Azure identity can only unwrap keys
+    When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json", replacing it
+    Then the CLI metadata command fails with 'access denied'
+    And file "metadata.json" still holds "an earlier document"
 
   Scenario: A wrapped document of another deployment is refused
     Given a local wrapping key "primary" in provider "site"
@@ -159,11 +191,12 @@ Feature: Preparing and moving the metadata secret offline
     Then the CLI metadata command succeeds
     And wrapped document "metadata.json" opens under key "primary" of provider "site"
     And wrapped document "metadata.json" is readable only by its owner
-    And the provisioning directory holds exactly "metadata.json, providers.json, site-primary.key"
+    And the provisioning directory holds exactly "<files>"
 
     Examples:
-      | kind  |
-      | local |
+      | kind            | files                                           |
+      | local           | metadata.json, providers.json, site-primary.key |
+      | azure_key_vault | metadata.json, providers.json                   |
 
   Scenario: An output whose directory does not exist is refused before any key is read
     Given a local wrapping key "primary" in provider "site"
@@ -172,21 +205,31 @@ Feature: Preparing and moving the metadata secret offline
     Then the CLI metadata command fails with 'does not exist'
     And the provisioning directory holds exactly "providers.json, site-primary.key"
 
-  Scenario: An output the CLI cannot write leaves the earlier file and no staged copy
-    Given a local wrapping key "primary" in provider "site"
+  Scenario Outline: A write failure using a <kind> wrapping key leaves the earlier file and no staged copy
+    Given a <kind> wrapping key "primary" in provider "site"
     And file "metadata.json" holds "an earlier document"
     And the provisioning directory may not be written
     When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json", replacing it
     Then the CLI metadata command fails with 'could not be staged'
     And file "metadata.json" still holds "an earlier document"
-    And the provisioning directory holds exactly "metadata.json, providers.json, site-primary.key"
+    And the provisioning directory holds exactly "<files>"
 
-  Scenario: Ctrl-C while the CLI waits for its input cancels it, and nothing is written
-    Given a local wrapping key "primary" in provider "site"
+    Examples:
+      | kind            | files                                           |
+      | local           | metadata.json, providers.json, site-primary.key |
+      | azure_key_vault | metadata.json, providers.json                   |
+
+  Scenario Outline: Ctrl-C while waiting for an input to wrap with <kind> preserves the earlier file
+    Given a <kind> wrapping key "primary" in provider "site"
     And file "metadata.json" holds "an earlier document"
     And a metadata secret file "metadata.secret" that the CLI waits on
     When the CLI starts wrapping metadata secret file "metadata.secret" under key "primary" of provider "site" into "metadata.json", replacing it
     And the CLI is interrupted while it waits for metadata secret file "metadata.secret"
     Then the CLI metadata command is cancelled
     And file "metadata.json" still holds "an earlier document"
-    And the provisioning directory holds exactly "metadata.json, metadata.secret, providers.json, site-primary.key"
+    And the provisioning directory holds exactly "<files>"
+
+    Examples:
+      | kind            | files                                                            |
+      | local           | metadata.json, metadata.secret, providers.json, site-primary.key |
+      | azure_key_vault | metadata.json, metadata.secret, providers.json                   |

@@ -1121,6 +1121,74 @@ impl JoinedRelayOwner {
     }
 }
 
+/// The forwarder can install a failover before its destination does. An ingress delivery
+/// arriving in that gap waits for the destination's owner to start, then reaches it once.
+#[nervix_primitives::test]
+async fn a_remote_ingress_waits_for_its_failover_owner_to_install() {
+    let owner = JoinedRelayOwner::start().await;
+    let local = named::<ClusterNodeName>("node-1");
+    let former = named::<ClusterNodeName>("node-2");
+    owner
+        .services
+        .replace_owner_routes(RelayOwnerRoutes::single(former));
+    owner
+        .runtime
+        .inner
+        .remote_dispatcher
+        .load_full()
+        .expect("the fixture has a transport")
+        .interconnect
+        .replace_live_nodes(&[local.clone()].into_iter().collect());
+
+    let key = u32_branch_key("user_id", 42);
+    let delivery = owner.delivery(&key, 1).await;
+    let mut fanned_out = owner.services.subscription_receiver();
+    let handling = owner
+        .runtime
+        .handle_remote_stream_payload_with_owner_ingress(delivery, true);
+    let mut handling = std::pin::pin!(handling);
+    assert!(
+        timeout(Duration::from_millis(200), handling.as_mut())
+            .await
+            .is_err(),
+        "ingress stays pending while the former owner has left and the new owner is installing"
+    );
+    assert!(matches!(fanned_out.try_recv(), RelayTryRecv::Empty));
+
+    let owner_task = owner
+        .runtime
+        .spawn_relay_owner_task(
+            &owner.domain,
+            &owner.relay,
+            Unit::SINGLE,
+            owner.services.clone(),
+            None,
+        )
+        .expect("a whole relay schedules its single unit");
+    owner
+        .services
+        .replace_owner_routes(RelayOwnerRoutes::single(local));
+
+    timeout(Duration::from_secs(10), handling)
+        .await
+        .expect("ingress wakes after owner installation")
+        .expect("the new owner admits the delivery");
+    let delivered = timeout(Duration::from_secs(10), fanned_out.recv())
+        .await
+        .expect("the installed owner forwards the delivery")
+        .expect("the subscription stays open");
+    assert_eq!(delivered.key, key);
+    assert_eq!(delivered.batch.batch().num_rows(), 1);
+    assert!(matches!(fanned_out.try_recv(), RelayTryRecv::Empty));
+    owner_task
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
+        })
+        .await
+        .expect("the owner drains its admitted delivery");
+    owner.runtime.shutdown().await;
+}
+
 /// A delivery whose acknowledgement watches the relay budget cannot hold yet is held back before
 /// admission rather than refused, and reaches its relay once the memory that filled the budget
 /// returns.

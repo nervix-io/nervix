@@ -834,11 +834,12 @@ impl RelayProcessorNode {
                             operator = "deduplicator",
                             "parametrized relay operator received message"
                         );
-                        match row_key(
+                        match super::reorderer::row_key_with(
                             &key_result.batch,
                             key_program.key_column_offset,
                             key_program.key_count,
                             row,
+                            super::processor_key_columns::named_key_part,
                         ) {
                             RowKey::Parts(parts) => {
                                 keys.push(AdmittedKey::Computed(DeduplicatorKey::new(parts)));

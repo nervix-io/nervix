@@ -390,7 +390,7 @@ run_former_owner_restart() {
     "${script_dir}/verify-recovery-evidence.sh" admission --log "${case_dir}/node-since-restart.log" \
         --not-before-ns "${heal_started_ns}" --pre-admission "${case_dir}/pre-admission.json" \
         --output "${case_dir}/admission.json" \
-        || recovery_finding "${case_dir}" "${owner_host} was admitted before its isolation healed, or neither its log nor the isolation samples show that it waited for catch-up"
+        || recovery_finding "${case_dir}" "${owner_host} did not prove runtime admission after its isolation healed"
     mkdir -p "${case_dir}/recovered"
     wait_for 'every node rejoined, caught up and connected' "${former_owner_convergence_bound}" \
         cluster_settled_and_connected "${case_dir}/recovered" \

@@ -37,10 +37,10 @@ Feature: DURATION values in user code
         TO timed_metrics
         INHERIT ALL
         SET wait = CASE message.value
-            WHEN 1 AS I32 THEN 1s
-            WHEN 2 AS I32 THEN 2s
-            WHEN 11 AS I32 THEN 250ms
-            WHEN 12 AS I32 THEN 500ms
+            WHEN CAST::< I32 >(1) THEN 1s
+            WHEN CAST::< I32 >(2) THEN 2s
+            WHEN CAST::< I32 >(11) THEN 250ms
+            WHEN CAST::< I32 >(12) THEN 500ms
             ELSE 0s
           END
         PARAMETRIZED BY by_tenant

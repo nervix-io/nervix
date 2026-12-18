@@ -15,19 +15,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use error_stack::Report;
 use nervix_models::{
-    CanonicalImpactSet, DomainName, DropModel, EntityLabels, ImpactAttribution, ModelIndex,
-    NodeRef, OperationImpactReason, RebindResource, RebindResourceSelection, ResourceBindingImpact,
+    CanonicalImpactSet, DomainName, DropModel, EntityLabels, ImpactAttribution, NodeRef,
+    OperationImpactReason, RebindResource, RebindResourceSelection, ResourceBindingImpact,
     ResourceName, ResourceUploads, TransactionOperation, TransactionOperationNumber,
 };
 
 use super::{PlannedResourceRebind, TransactionPlanningError, model_contribution};
-use crate::registry::RegistryMutation;
+use crate::registry::{RegistryMutation, model_run::PartialModelRun};
 
 pub(super) fn plan_resource_rebind(
     domain: &DomainName,
     resources: &BTreeMap<ResourceName, EntityLabels>,
     resource_uploads: &ResourceUploads,
-    prefix_models: &mut ModelIndex,
+    prefix_models: &mut PartialModelRun,
     rebind: &RebindResource,
     operation: TransactionOperationNumber,
 ) -> Result<PlannedResourceRebind, Report<TransactionPlanningError>> {
@@ -52,14 +52,7 @@ pub(super) fn plan_resource_rebind(
     }?;
     let selected: BTreeSet<NodeRef> = match &rebind.selection {
         RebindResourceSelection::Members(members) => members.iter().cloned().collect(),
-        RebindResourceSelection::All => prefix_models
-            .iter()
-            .filter_map(|(node, model)| {
-                model
-                    .resource_version(&rebind.resource)
-                    .map(|_| node.clone())
-            })
-            .collect(),
+        RebindResourceSelection::All => prefix_models.nodes_binding(&rebind.resource),
     };
     let before = prefix_models.clone();
     let mut reasons = Vec::with_capacity(selected.len());
@@ -102,7 +95,7 @@ pub(super) fn plan_resource_rebind(
             name: node.identifier.clone(),
         }));
         mutations.push(RegistryMutation::Create(Box::new(rebound.model.clone())));
-        prefix_models.insert(rebound.model);
+        prefix_models.replace(rebound.model);
     }
 
     let mut contribution = model_contribution(&before, prefix_models, operation);

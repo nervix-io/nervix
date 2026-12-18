@@ -55,7 +55,7 @@ Feature: Previewing node selectors
     And the typed node inspection lists ""
     When these Plexus commands are executed through the client on node "node-<cluster_size>"
       """
-      SHOW NODES WHERE (tag('zone') AS I64) = 1 OR node.name = 'node-3';
+      SHOW NODES WHERE PARSE::< I64 >(tag('zone')) = 1 OR node.name = 'node-3';
       """
     Then the typed node inspection lists "<matches_with_error>"
     And the last client request diagnostic message contains "node selector failed on 'node-1'"
