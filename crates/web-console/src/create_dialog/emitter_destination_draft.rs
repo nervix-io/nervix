@@ -25,7 +25,7 @@ use super::{
     emitter_envelope_draft::ValueDraft,
     emitter_publication_draft::PublicationDraft,
     ingestor_source_draft::RequestHeaderDraft,
-    response_arms_draft::ResponseArmsDraft,
+    response_arms::ResponseArmsDraft,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

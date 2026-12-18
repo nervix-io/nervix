@@ -25,7 +25,7 @@ use super::{
     },
     event_target_checked, event_target_value,
     ingestor_source_draft::RequestHeaderDraft,
-    response_arms_editor::{ResponseArmsEditor, ResponseArmsOwner},
+    response_arms::{ResponseArmsEditor, ResponseArmsOwner},
 };
 
 #[component]

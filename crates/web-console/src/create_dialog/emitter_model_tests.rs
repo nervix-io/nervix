@@ -27,7 +27,7 @@ use super::{
     processor_draft::{StateDependencyDraft, StatePolicyDraft},
     processor_input_draft::InputDraft,
     processor_model_tests::error_arms,
-    response_arms_draft::ResponseArmsDraft,
+    response_arms::ResponseArmsDraft,
 };
 
 fn expression(value: &Expression) -> String {

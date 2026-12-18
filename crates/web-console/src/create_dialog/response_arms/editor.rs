@@ -15,11 +15,12 @@
 use leptos::prelude::*;
 use nervix_models::{HTTP_RESPONSE_ARM_CLAUSE, HttpResponseOutcome};
 
-use super::{CreateSignals, event_target_value, response_arms_draft::ResponseArmsDraft};
+use super::draft::ResponseArmsDraft;
+use crate::create_dialog::{CreateSignals, event_target_value};
 
 /// The form whose `ON RESPONSE` arms are edited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ResponseArmsOwner {
+pub(in crate::create_dialog) enum ResponseArmsOwner {
     Ingestor,
     Emitter,
 }
@@ -57,7 +58,7 @@ impl ResponseArmsOwner {
 
 /// One row per arm that names statuses, in the order they are tried, then the fixed `ANY` row.
 #[component]
-pub(super) fn ResponseArmsEditor(
+pub(in crate::create_dialog) fn ResponseArmsEditor(
     signals: CreateSignals,
     owner: ResponseArmsOwner,
 ) -> impl IntoView {

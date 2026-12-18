@@ -24,9 +24,9 @@ use thiserror::Error;
 /// One `ON RESPONSE <statuses> <outcome>` arm as a form edits it: its statuses as the author types
 /// them, separated by commas, and the outcome once chosen.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(super) struct ResponseArmDraft {
-    pub(super) statuses: String,
-    pub(super) outcome: Option<HttpResponseOutcome>,
+pub(in crate::create_dialog) struct ResponseArmDraft {
+    pub(in crate::create_dialog) statuses: String,
+    pub(in crate::create_dialog) outcome: Option<HttpResponseOutcome>,
 }
 
 impl ResponseArmDraft {
@@ -77,9 +77,9 @@ impl From<&HttpResponseArm> for ResponseArmDraft {
 /// Every `ON RESPONSE` arm a form edits: the arms that name statuses, in written order, and the
 /// outcome of the final `ON RESPONSE ANY` arm, which the form always shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ResponseArmsDraft {
-    pub(super) arms: Vec<ResponseArmDraft>,
-    pub(super) any: HttpResponseOutcome,
+pub(in crate::create_dialog) struct ResponseArmsDraft {
+    pub(in crate::create_dialog) arms: Vec<ResponseArmDraft>,
+    pub(in crate::create_dialog) any: HttpResponseOutcome,
 }
 
 impl Default for ResponseArmsDraft {
@@ -98,7 +98,7 @@ impl Default for ResponseArmsDraft {
 
 impl ResponseArmsDraft {
     /// The statuses text of the arm at `index`, empty for a row the list no longer holds.
-    pub(super) fn statuses_of(&self, index: usize) -> String {
+    pub(in crate::create_dialog) fn statuses_of(&self, index: usize) -> String {
         match self.arms.get(index) {
             Some(arm) => arm.statuses.clone(),
             None => String::new(),
@@ -106,39 +106,43 @@ impl ResponseArmsDraft {
     }
 
     /// The outcome chosen for the arm at `index`, if one is.
-    pub(super) fn outcome_of(&self, index: usize) -> Option<HttpResponseOutcome> {
+    pub(in crate::create_dialog) fn outcome_of(&self, index: usize) -> Option<HttpResponseOutcome> {
         match self.arms.get(index) {
             Some(arm) => arm.outcome,
             None => None,
         }
     }
 
-    pub(super) fn set_statuses(&mut self, index: usize, statuses: String) {
+    pub(in crate::create_dialog) fn set_statuses(&mut self, index: usize, statuses: String) {
         if let Some(arm) = self.arms.get_mut(index) {
             arm.statuses = statuses;
         }
     }
 
-    pub(super) fn choose_outcome(&mut self, index: usize, outcome: HttpResponseOutcome) {
+    pub(in crate::create_dialog) fn choose_outcome(
+        &mut self,
+        index: usize,
+        outcome: HttpResponseOutcome,
+    ) {
         if let Some(arm) = self.arms.get_mut(index) {
             arm.outcome = Some(outcome);
         }
     }
 
-    pub(super) fn remove(&mut self, index: usize) {
+    pub(in crate::create_dialog) fn remove(&mut self, index: usize) {
         if index < self.arms.len() {
             self.arms.remove(index);
         }
     }
 
     /// Adds an empty arm before the `ANY` arm, for the author to fill.
-    pub(super) fn add(&mut self) {
+    pub(in crate::create_dialog) fn add(&mut self) {
         self.arms.push(ResponseArmDraft::default());
     }
 
     /// The arms, each parsed and the whole list held to the vocabulary's rules. A wrong arm is
     /// reported in the context `refusal` makes of it, so the form names the arm and what is wrong.
-    pub(super) fn build<C: Context>(
+    pub(in crate::create_dialog) fn build<C: Context>(
         &self,
         refusal: impl Fn(ResponseArmsDraftError) -> C,
     ) -> error_stack::Result<HttpResponseRules, C> {
@@ -172,7 +176,7 @@ impl From<&HttpResponseRules> for ResponseArmsDraft {
 
 /// What is wrong with one arm of the form, named by the arm's position counted from 1.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub(super) enum ResponseArmsDraftError {
+pub(in crate::create_dialog) enum ResponseArmsDraftError {
     #[error("ON RESPONSE arm {arm}: choose what the answer means")]
     Outcome { arm: usize },
     #[error(

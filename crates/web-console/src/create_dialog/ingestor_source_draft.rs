@@ -46,7 +46,7 @@ use thiserror::Error;
 
 use super::{
     SelectedReference,
-    response_arms_draft::{ResponseArmsDraft, ResponseArmsDraftError},
+    response_arms::{ResponseArmsDraft, ResponseArmsDraftError},
 };
 
 /// The `INSTANCES` choice of an entity whose transport keeps partitions, spelled as the vocabulary
@@ -1107,7 +1107,7 @@ mod tests {
         SelectedReference,
         ingestor_draft::{IngestorDraft, TimestampDraft},
         ingestor_route_draft::{FlushDraft, InheritDraft},
-        response_arms_draft::ResponseArmsDraft,
+        response_arms::ResponseArmsDraft,
     };
 
     #[test]

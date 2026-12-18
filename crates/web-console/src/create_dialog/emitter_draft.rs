@@ -30,7 +30,7 @@ use super::{
     ingestor_route_draft::{AssignmentDraft, FlushDraft, InheritDraft, InvocationDraft},
     processor_draft::StateDependencyDraft,
     processor_input_draft::InputDraft,
-    response_arms_draft::ResponseArmsDraftError,
+    response_arms::ResponseArmsDraftError,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

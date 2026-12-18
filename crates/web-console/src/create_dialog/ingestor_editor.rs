@@ -26,7 +26,7 @@ use super::{
     ingestor_source_draft::{
         IngestorEntityDraft, RateLimitDraft, RequestHeaderDraft, TRANSPORT_PARTITION_INSTANCES,
     },
-    response_arms_editor::{ResponseArmsEditor, ResponseArmsOwner},
+    response_arms::{ResponseArmsEditor, ResponseArmsOwner},
 };
 
 #[derive(Clone, Copy)]
