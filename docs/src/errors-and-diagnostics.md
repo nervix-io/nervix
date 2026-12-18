@@ -142,6 +142,10 @@ Transaction model preflight adds its operation identity with `change_context` ab
 report. It does not nest that report in a context field: the ordinary typed report chain remains
 inspectable, so command projection can retain the schema's invalid-key diagnosis.
 
+A model run that drops an entity its result still uses is refused with `RegistryError::DeleteInUse`,
+which names every remaining user. The decision reads the Models the complete run leaves, before
+their graph is built, because the build would stop at the first reference it cannot resolve.
+
 Reingestor preflight reports `RegistryError::ReingestorParametrizationConflict` when a named
 output matches an input relay's parametrization. The command error identifies the reingestor,
 the parametrization, and both relay names.

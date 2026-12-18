@@ -808,6 +808,7 @@ impl Runtime {
                 shutdown: StdArc::new(shutdown_tx),
                 parametrized: parametrized_runtime.runtimes,
                 tasks: vec![worker, watcher],
+                endpoint_intake: None,
                 domain_offsets: None,
             },
         );
