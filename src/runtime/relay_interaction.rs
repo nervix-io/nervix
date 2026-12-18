@@ -53,6 +53,9 @@ use super::{
 };
 use crate::runtime_ack::AckSet;
 
+mod intake;
+use intake::RelayIntake;
+
 /// Why a relay interaction could not be built from its declared inputs, or could not go on
 /// delivering the input it already accepted. The consumer that owns the interaction names itself
 /// when it reports the failure.
@@ -867,15 +870,25 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
 
     /// Lets a consumer keep a command's finite cut queued while it cannot handle that input.
     /// The consumer can resume it on a later call. Dropping this wait keeps the original cut.
+    pub(super) async fn next_with_command_drain(
+        &mut self,
+        wake: RuntimeWake,
+        receive_input: bool,
+        command_drain: impl Fn(&C) -> RelayCommandDrain,
+    ) -> Result<RelayInteractionWork<C>, RelayInteractionFailure> {
+        self.next_with_intake(wake, RelayIntake::of(receive_input), command_drain)
+            .await
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the relay interaction calls its consumer's policy for the \
                                    ready command; local callback bodies remain checked")
     )]
-    pub(super) async fn next_with_command_drain(
+    async fn next_with_intake(
         &mut self,
         wake: RuntimeWake,
-        receive_input: bool,
+        intake: RelayIntake,
         command_drain: impl Fn(&C) -> RelayCommandDrain,
     ) -> Result<RelayInteractionWork<C>, RelayInteractionFailure> {
         if self.drain.is_none() {
@@ -922,7 +935,7 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
             }
 
             if let Some(completion) = self.force_flush_changed() {
-                self.begin_drain(DrainFinish::ForceFlush(completion), receive_input);
+                self.begin_drain(DrainFinish::ForceFlush(completion), intake.receives());
                 continue;
             }
             if self.drain.is_some() {
@@ -936,16 +949,22 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
                 Ok(false) => {}
                 Err(error) => return self.wake_work(Err(error)),
             }
-            let work = self.begin_work();
-            if let Some((relay, batch)) = self
-                .inputs
-                .take_collection(RelayInputCollection::take_due)?
-            {
-                return Ok(self.work_with(RelayInteractionEvent::Batch { relay, batch }, work));
+            if intake.releases_collections() {
+                let work = self.begin_work();
+                if let Some((relay, batch)) = self
+                    .inputs
+                    .take_collection(RelayInputCollection::take_due)?
+                {
+                    return Ok(self.work_with(RelayInteractionEvent::Batch { relay, batch }, work));
+                }
+                drop(work);
             }
-            drop(work);
 
-            let collection_deadlines = self.inputs.collection_deadlines();
+            let collection_deadlines = if intake.releases_collections() {
+                self.inputs.collection_deadlines()
+            } else {
+                Vec::new()
+            };
             let selected = nervix_primitives::select! {
                 biased;
                 command = recv_optional_command(&mut self.commands) => Selected::Command(command),
@@ -960,7 +979,7 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
                 result = wait_for_collection_deadlines(collection_deadlines) => {
                     Selected::CollectionDue(result)
                 }
-                input = std::future::poll_fn(|cx| self.inputs.poll_recv(cx)), if receive_input => {
+                input = std::future::poll_fn(|cx| self.inputs.poll_recv(cx)), if intake.receives() => {
                     Selected::Input(input)
                 }
             };
@@ -985,7 +1004,7 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
                     self.begin_drain(DrainFinish::Stop(RelayInteractionStop::TaskStopped), true);
                 }
                 Selected::ForceFlush(Ok(completion)) => {
-                    self.begin_drain(DrainFinish::ForceFlush(completion), receive_input);
+                    self.begin_drain(DrainFinish::ForceFlush(completion), intake.receives());
                 }
                 Selected::ForceFlush(Err(())) => self.begin_drain(
                     DrainFinish::Stop(RelayInteractionStop::ForceFlushClosed),

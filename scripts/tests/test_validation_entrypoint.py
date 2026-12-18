@@ -230,6 +230,14 @@ class ValidationEntrypointTests(unittest.TestCase):
         # Without a shard, `just validate-ci` runs both parts.
         self.assertEqual(self.work(everything), self.work(*shards))
 
+    def test_parallelism_source_gate_runs_locally_and_in_one_shard(self) -> None:
+        gate = "validate-parallelism"
+        local = self.nested_recipe("validate")
+        self.assertIn(gate, dependencies(self.recipes, local))
+        gated = [shard for shard in self.shard_recipes().values()
+                 if gate in dependencies(self.recipes, shard)]
+        self.assertEqual(len(gated), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
