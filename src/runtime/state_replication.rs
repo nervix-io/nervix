@@ -92,6 +92,7 @@ mod handoff_capture;
 mod ingestor_unit_layout;
 mod preparation;
 mod published_branch_state;
+mod replicated_states;
 
 pub(in crate::runtime) use checkpoint_announcement::CheckpointAnnouncementTasks;
 pub(in crate::runtime) use checkpoint_listing::OwnerCheckpointListing;
@@ -1013,34 +1014,6 @@ impl Runtime {
             )));
         }
         Ok(())
-    }
-
-    /// The states `node` keeps that a replica keeps a copy of, each with the runtime state kind
-    /// it is stored as, in component order.
-    pub(super) fn replicated_states(
-        node: &ExecutionNode,
-    ) -> Vec<(OwnershipStateComponent, RuntimeStateKind)> {
-        let mut replicated = Vec::new();
-        for component in node.ownership_state_components() {
-            if let Some(state) = RuntimeStateKind::of_component(component) {
-                replicated.push((component, state));
-            }
-        }
-        replicated
-    }
-
-    /// The state `node` keeps per branch that a replica keeps a copy of, with the runtime state
-    /// kind it is stored as: none for a node that keeps no such state. A kind declares at most one,
-    /// and its branch lifecycle names the branches it is kept for.
-    pub(super) fn replicated_branch_state(
-        node: &ExecutionNode,
-    ) -> Option<(OwnershipStateComponent, RuntimeStateKind)> {
-        for (component, state) in Self::replicated_states(node) {
-            if state.is_branch_local() {
-                return Some((component, state));
-            }
-        }
-        None
     }
 
     fn expected_ownership_handoff_placements(
