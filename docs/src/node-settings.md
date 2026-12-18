@@ -538,17 +538,15 @@ not published, every replica keeps its state, and the next scheduling pass prepa
 again. The initial membership and scheduling pass delays derive from the gossip round. Failure
 detection starts its first health round immediately. Derived values have no independent flag.
 
-Gate release and engagement retries, a receiver's clock attachment and restore conversion admission
-have their own `--control-plane-*` capabilities. Their defaults are 100ms for gate release and
-engagement, 200ms for a receiver's clock attachment
-(`--control-plane-domain-clock-progress-retry-interval`), and a 30s restore
-conversion wait retried every 50ms. A change to the Raft heartbeat changes none of them.
+Gate release and engagement retries and restore conversion admission have their own
+`--control-plane-*` capabilities. Their defaults are 100ms for gate release and engagement, and a
+30s restore conversion wait retried every 50ms. A change to the Raft heartbeat changes none of them.
 Backups wait for the domain's lease and local alteration guard to become available within each
 cut's budget. After the cut, a section waits for a stream while its owner is live.
 [The Quiesced Cut](backup-and-restore-architecture.md#the-quiesced-cut)
-A clock-progress delivery, a subscription's interest check and a joining node's clock probe that
-fail on the way are sent again on the interconnect's retry back-off instead, as soon as a connection
-can carry them ([Sending A Request Again](./interconnect.md#sending-a-request-again)):
+A clock-progress delivery, a receiver's clock attachment, a subscription's interest check and a
+joining node's clock probe that fail on the way are sent again on the interconnect's retry back-off
+instead, as soon as a connection can carry them ([Sending A Request Again](./interconnect.md#sending-a-request-again)):
 `--control-plane-membership-interval` paces only the membership pass, and `--gossip-interval` only
 gossip and the delays derived from the gossip round.
 Clock authority reassignment wakes on changes in consensus, membership and committed domain
