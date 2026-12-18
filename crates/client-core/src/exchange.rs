@@ -56,7 +56,7 @@ use crate::{
     domain_clock::DomainClockAttachments,
     error::{ClientError, RequestKind},
     events::{ServerEvent, SubscriptionEvent, SubscriptionRowsEvent},
-    leader_retry::LeaderRetry,
+    leader_retry::{LeaderRetry, LeadershipAnnouncements},
     producer::ProducerRegistry,
     refused_opens::RefusedOpenWaiters,
     subscriptions::DesiredSubscriptions,
@@ -571,6 +571,9 @@ pub(crate) struct Exchange {
     pub(crate) generation: Arc<()>,
     /// The channel the exchange runs on, which resource uploads share.
     pub(crate) channel: Channel,
+    pub(crate) leadership_announcements: LeadershipAnnouncements,
+    /// The registry drops this watch's only sender when the exchange ends.
+    pub(crate) ending: watch::Receiver<()>,
 }
 
 /// What a request needs of the exchange it is sent on.
@@ -812,7 +815,11 @@ impl Exchange {
         .await
         .map_err(|_| Report::new(ClientError::SessionOpenDeadline))??;
         let limits = opened.limits;
-        let pending = Arc::new(SyncMutex::new(PendingReplies::new()));
+        let pending = PendingReplies::new();
+        let ending = pending
+            .observe_end()
+            .assured("a new exchange's registry is open");
+        let pending = Arc::new(SyncMutex::new(pending));
         let generation = emitters.begin_generation(&limits)?;
         let reader = ExchangeReader::new(
             pending.clone(),
@@ -820,6 +827,7 @@ impl Exchange {
             generation.clone(),
             limits,
         );
+        let leadership_announcements = reader.leadership_announcements.clone();
         let reader = nervix_primitives::task::spawn(reader.run(opened.frames));
         Ok(Self {
             requests: Arc::new(ExchangeRequests {
@@ -831,7 +839,13 @@ impl Exchange {
             emitters,
             generation,
             channel,
+            leadership_announcements,
+            ending,
         })
+    }
+
+    pub(crate) fn observe_leader_retry(&self) -> LeaderRetry {
+        self.leadership_announcements.observe(&self.ending)
     }
 
     /// The request side of the exchange, for one request to be sent on.
@@ -886,9 +900,6 @@ pub(crate) enum PendingReplies {
         /// The open state alone keeps the frame reader waiting. Dropping it ends that wait even
         /// when the transport never sends another frame.
         reader_ending: watch::Sender<()>,
-        /// Routing observations belong to the exchange that received them.
-        leadership: watch::Sender<Option<Leadership>>,
-        write_ready: watch::Sender<()>,
         /// How many terminal replies the exchange received while someone watched, wrapping. Each
         /// frees the place its request held among the session's requests in flight. Dropping it
         /// with the open state tells every subscriber that the exchange ended.
@@ -1096,8 +1107,6 @@ impl PendingReplies {
             next_request_id: Some(RequestId::new(NonZeroU64::MIN)),
             waiters: HashMap::default(),
             reader_ending: watch::channel(()).0,
-            leadership: watch::channel(None).0,
-            write_ready: watch::channel(()).0,
             answered: watch::channel(0).0,
             refused: RefusedOpenWaiters::default(),
         }
@@ -1109,34 +1118,6 @@ impl PendingReplies {
         match self {
             Self::Open { reader_ending, .. } => Some(reader_ending.subscribe()),
             Self::Closed(_) => None,
-        }
-    }
-
-    pub(crate) fn observe_leader_retry(&self) -> LeaderRetry {
-        match self {
-            Self::Open {
-                leadership,
-                write_ready,
-                reader_ending,
-                ..
-            } => LeaderRetry::Observing {
-                leadership: leadership.subscribe(),
-                write_ready: write_ready.subscribe(),
-                ending: reader_ending.subscribe(),
-            },
-            Self::Closed(_) => LeaderRetry::ExchangeEnded,
-        }
-    }
-
-    pub(crate) fn announce_leadership(&self, observed: Leadership) {
-        if let Self::Open { leadership, .. } = self {
-            leadership.send_replace(Some(observed));
-        }
-    }
-
-    pub(crate) fn announce_leader_write_ready(&self) {
-        if let Self::Open { write_ready, .. } = self {
-            write_ready.send_replace(());
         }
     }
 
@@ -1353,6 +1334,7 @@ pub(crate) struct ExchangeReader {
     limits: SessionLimits,
     pending: Arc<SyncMutex<PendingReplies>>,
     emitters: EventTargets,
+    pub(crate) leadership_announcements: LeadershipAnnouncements,
     generation: Arc<()>,
     subscriptions: SubscriptionRegistry,
     transfers: HashMap<RequestId, TransferAssembly>,
@@ -1379,6 +1361,7 @@ impl ExchangeReader {
             limits,
             pending,
             emitters,
+            leadership_announcements: LeadershipAnnouncements::new(),
             generation,
             subscriptions: SubscriptionRegistry::default(),
             transfers: HashMap::default(),
@@ -1656,16 +1639,15 @@ impl ExchangeReader {
             ),
             wire::ServerEvent::Notice(notice) => self.notify(ServerEvent::from(notice)),
             wire::ServerEvent::Leadership(observed) => {
-                self.pending
-                    .lock()
-                    .announce_leadership(observed.leadership.clone());
+                self.leadership_announcements
+                    .publish_leadership(observed.leadership.clone());
                 self.emitters
                     .leadership
                     .send_replace(Some(observed.leadership));
                 ReaderFlow::Continue
             }
             wire::ServerEvent::LeaderWriteReady => {
-                self.pending.lock().announce_leader_write_ready();
+                self.leadership_announcements.publish_write_readiness();
                 ReaderFlow::Continue
             }
             wire::ServerEvent::Domains(observed) => {

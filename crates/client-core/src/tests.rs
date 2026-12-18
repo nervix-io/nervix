@@ -300,9 +300,13 @@ fn ended_frame(handle: SubscriptionHandle) -> VerifiedFrame<ServerFrame> {
 /// An exchange served by hand, whose production reader waits until the exchange ends.
 fn detached_exchange(
     frames: mpsc::Sender<EncodedFrame<ClientFrame>>,
-    pending: Arc<Mutex<PendingReplies>>,
     emitters: EventTargets,
 ) -> Exchange {
+    let pending = PendingReplies::new();
+    let ending = pending
+        .observe_end()
+        .assured("a new exchange's registry is open");
+    let pending = Arc::new(Mutex::new(pending));
     let generation = emitters
         .begin_generation(&nervix_client_wire::SessionLimits::DEFAULT)
         .assured("default client retention fits the fixture session");
@@ -312,6 +316,7 @@ fn detached_exchange(
         generation.clone(),
         nervix_client_wire::SessionLimits::DEFAULT,
     );
+    let leadership_announcements = reader.leadership_announcements.clone();
     Exchange {
         requests: Arc::new(ExchangeRequests {
             limits: nervix_client_wire::SessionLimits::DEFAULT,
@@ -324,6 +329,8 @@ fn detached_exchange(
         emitters,
         generation,
         channel: Channel::from_static("http://127.0.0.1:9").connect_lazy(),
+        leadership_announcements,
+        ending,
     }
 }
 
@@ -363,11 +370,9 @@ fn client_configured(
 pub(crate) fn test_client(domain_name: &str) -> Client {
     let (frames, outbound) = mpsc::channel(1);
     drop(outbound);
-    let pending = Arc::new(Mutex::new(PendingReplies::new()));
     client_on(
         detached_exchange(
             frames,
-            pending,
             SessionEvents::new(crate::ClientCapabilities::default()).emitters,
         ),
         Some(domain(domain_name)),
@@ -407,17 +412,9 @@ impl Loopback {
         let capabilities = crate::ClientCapabilities::from_options(&options)
             .assured("the test's connection capabilities validate");
         let (frames, requests) = mpsc::channel(8);
-        let pending = Arc::new(Mutex::new(PendingReplies::new()));
-        let client = client_configured(
-            detached_exchange(
-                frames,
-                pending.clone(),
-                SessionEvents::new(capabilities).emitters,
-            ),
-            session_domain,
-            servers,
-            options,
-        );
+        let exchange = detached_exchange(frames, SessionEvents::new(capabilities).emitters);
+        let pending = exchange.requests.pending.clone();
+        let client = client_configured(exchange, session_domain, servers, options);
         Self {
             client,
             requests,
@@ -514,11 +511,10 @@ impl Loopback {
     /// client holds.
     async fn replace_exchange(&mut self) {
         let (frames, requests) = mpsc::channel(8);
-        let pending = Arc::new(Mutex::new(PendingReplies::new()));
         let emitters = self.client.inner.events.emitters.clone();
-        let replacement = detached_exchange(frames, pending.clone(), emitters);
+        let replacement = detached_exchange(frames, emitters);
         self.requests = requests;
-        self.pending = pending;
+        self.pending = replacement.requests.pending.clone();
         self.client.install(replacement).await;
     }
 }
@@ -1870,11 +1866,9 @@ async fn use_domain_is_served_by_the_client() {
 async fn a_subscription_needs_a_selected_domain() {
     let (frames, outbound) = mpsc::channel(1);
     drop(outbound);
-    let pending = Arc::new(Mutex::new(PendingReplies::new()));
     let client = client_on(
         detached_exchange(
             frames,
-            pending,
             SessionEvents::new(crate::ClientCapabilities::default()).emitters,
         ),
         None,

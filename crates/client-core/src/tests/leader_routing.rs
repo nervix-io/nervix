@@ -17,7 +17,21 @@ use nervix_models::{ClusterNodeName, TransactionInspectionRejection, Transaction
 use nervix_primitives::time::Instant;
 
 use super::{Loopback, command_reply, completed, open_transaction, reference};
-use crate::{ClientError, ConnectOptions, connection::ServerDirectory};
+use crate::{
+    ClientError, ConnectOptions, connection::ServerDirectory, leader_retry::LeadershipAnnouncements,
+};
+
+impl Loopback {
+    async fn leadership_announcements(&self) -> LeadershipAnnouncements {
+        self.client
+            .inner
+            .exchange
+            .lock()
+            .await
+            .leadership_announcements
+            .clone()
+    }
+}
 
 #[nervix_primitives::test(start_paused = true)]
 async fn transaction_inspection_and_attach_resume_when_the_session_announces_a_leader() {
@@ -48,9 +62,9 @@ async fn transaction_inspection_and_attach_resume_when_the_session_announces_a_l
         )
         .await;
     loopback
-        .pending
-        .lock()
-        .announce_leadership(Leadership::ServingNode(leader.clone()));
+        .leadership_announcements()
+        .await
+        .publish_leadership(Leadership::ServingNode(leader.clone()));
     let retried = loopback.next_request().await;
     assert_eq!(retried.request, first.request);
     let rejected = InspectionOutcome::Rejected {
@@ -83,9 +97,9 @@ async fn transaction_inspection_and_attach_resume_when_the_session_announces_a_l
         )
         .await;
     loopback
-        .pending
-        .lock()
-        .announce_leadership(Leadership::ServingNode(leader));
+        .leadership_announcements()
+        .await
+        .publish_leadership(Leadership::ServingNode(leader));
     let retried = loopback.next_request().await;
     assert_eq!(retried.request, first.request);
     loopback
@@ -118,9 +132,9 @@ async fn a_leader_announcement_between_the_request_and_refusal_wakes_its_retry()
     let mut loopback = Loopback::configured(None, ServerDirectory::default(), options);
     let client = loopback.client.clone();
     loopback
-        .pending
-        .lock()
-        .announce_leadership(Leadership::Unknown);
+        .leadership_announcements()
+        .await
+        .publish_leadership(Leadership::Unknown);
     let execution = client
         .prepare_execution("CREATE DOMAIN orders;")
         .await
@@ -132,9 +146,9 @@ async fn a_leader_announcement_between_the_request_and_refusal_wakes_its_retry()
     let announced_at = Instant::now();
     let leader = ClusterNodeName::parse("node-1").assured("the test node name is valid");
     loopback
-        .pending
-        .lock()
-        .announce_leadership(Leadership::ServingNode(leader));
+        .leadership_announcements()
+        .await
+        .publish_leadership(Leadership::ServingNode(leader));
     loopback
         .answer(
             first.request_id,
@@ -230,9 +244,9 @@ async fn a_same_leader_write_readiness_notice_recovers_the_original_command() {
     let client = loopback.client.clone();
     let leader = ClusterNodeName::parse("node-1").assured("the test node name is valid");
     loopback
-        .pending
-        .lock()
-        .announce_leadership(Leadership::ServingNode(leader));
+        .leadership_announcements()
+        .await
+        .publish_leadership(Leadership::ServingNode(leader));
     let execution = client
         .prepare_execution("CREATE DOMAIN orders;")
         .await
@@ -251,7 +265,10 @@ async fn a_same_leader_write_readiness_notice_recovers_the_original_command() {
         )
         .await;
     let announced_at = Instant::now();
-    loopback.pending.lock().announce_leader_write_ready();
+    loopback
+        .leadership_announcements()
+        .await
+        .publish_write_readiness();
 
     let retried = loopback.next_request().await;
     assert!(announced_at.elapsed() < retry_backoff);
@@ -313,9 +330,9 @@ async fn a_command_sends_one_request_during_a_fixed_election() {
     let announced_at = Instant::now();
     let leader = ClusterNodeName::parse("node-1").assured("the test node name is valid");
     loopback
-        .pending
-        .lock()
-        .announce_leadership(Leadership::ServingNode(leader));
+        .leadership_announcements()
+        .await
+        .publish_leadership(Leadership::ServingNode(leader));
     let request = loopback.next_request().await;
     let resend_delay = announced_at.elapsed();
     let ClientRequest::Command(request_body) = request.request else {

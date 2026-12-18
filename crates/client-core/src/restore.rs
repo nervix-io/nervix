@@ -303,7 +303,7 @@ impl Client {
             };
             let (channel, generation, session_limits, mut leadership) = {
                 let exchange = self.inner.exchange.lock().await;
-                let leadership = exchange.requests.pending.lock().observe_leader_retry();
+                let leadership = exchange.observe_leader_retry();
                 (
                     exchange.channel.clone(),
                     exchange.generation.clone(),

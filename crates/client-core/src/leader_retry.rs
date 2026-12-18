@@ -23,15 +23,45 @@ use crate::{
     outcome::LeaderRetryCause,
 };
 
+/// The announcements received on one exchange. Each attempt subscribes without taking the
+/// exchange's request registry lock.
+#[derive(Clone)]
+pub(crate) struct LeadershipAnnouncements {
+    leadership: watch::Sender<Option<Leadership>>,
+    write_ready: watch::Sender<()>,
+}
+
+impl LeadershipAnnouncements {
+    pub(crate) fn new() -> Self {
+        Self {
+            leadership: watch::channel(None).0,
+            write_ready: watch::channel(()).0,
+        }
+    }
+
+    pub(crate) fn observe(&self, ending: &watch::Receiver<()>) -> LeaderRetry {
+        LeaderRetry {
+            leadership: self.leadership.subscribe(),
+            write_ready: self.write_ready.subscribe(),
+            ending: ending.clone(),
+        }
+    }
+
+    pub(crate) fn publish_leadership(&self, observed: Leadership) {
+        self.leadership.send_replace(Some(observed));
+    }
+
+    pub(crate) fn publish_write_readiness(&self) {
+        self.write_ready.send_replace(());
+    }
+}
+
 /// Subscribed before sending a request. A new announcement is retained even while the request
 /// waits for its refusal, and the exchange ending is retained even if a replacement opens.
-pub(crate) enum LeaderRetry {
-    Observing {
-        leadership: watch::Receiver<Option<Leadership>>,
-        write_ready: watch::Receiver<()>,
-        ending: watch::Receiver<()>,
-    },
-    ExchangeEnded,
+pub(crate) struct LeaderRetry {
+    leadership: watch::Receiver<Option<Leadership>>,
+    write_ready: watch::Receiver<()>,
+    ending: watch::Receiver<()>,
 }
 
 #[derive(Debug)]
@@ -43,14 +73,11 @@ enum RetryRoute {
 
 impl LeaderRetry {
     async fn route(&mut self, cause: LeaderRetryCause) -> RetryRoute {
-        let Self::Observing {
+        let Self {
             leadership,
             write_ready,
             ending,
-        } = self
-        else {
-            return RetryRoute::ExchangeEnded;
-        };
+        } = self;
         if ending.has_changed().is_err() {
             return RetryRoute::ExchangeEnded;
         }
@@ -151,7 +178,7 @@ impl LeaderRetry {
 impl Client {
     pub(crate) async fn observe_leader_retry(&self) -> LeaderRetry {
         let exchange = self.inner.exchange.lock().await;
-        exchange.requests.pending.lock().observe_leader_retry()
+        exchange.observe_leader_retry()
     }
 }
 
