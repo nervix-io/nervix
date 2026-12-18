@@ -995,12 +995,32 @@ impl Runtime {
         Ok(())
     }
 
-    pub(super) fn node_has_branch_lifecycle(kind: ModelKind) -> bool {
-        kind.is_processor()
-            || matches!(
-                kind,
-                ModelKind::Ingestor | ModelKind::Reingestor | ModelKind::Parametrizer
-            )
+    /// The states `node` keeps that a replica keeps a copy of, each with the runtime state kind
+    /// it is stored as, in component order.
+    pub(super) fn replicated_states(
+        node: &ExecutionNode,
+    ) -> Vec<(OwnershipStateComponent, RuntimeStateKind)> {
+        let mut replicated = Vec::new();
+        for component in node.ownership_state_components() {
+            if let Some(state) = RuntimeStateKind::of_component(component) {
+                replicated.push((component, state));
+            }
+        }
+        replicated
+    }
+
+    /// The state `node` keeps per branch that a replica keeps a copy of, with the runtime state
+    /// kind it is stored as: none for a node that keeps no such state. A kind declares at most one,
+    /// and its branch lifecycle names the branches it is kept for.
+    pub(super) fn replicated_branch_state(
+        node: &ExecutionNode,
+    ) -> Option<(OwnershipStateComponent, RuntimeStateKind)> {
+        for (component, state) in Self::replicated_states(node) {
+            if state.is_branch_local() {
+                return Some((component, state));
+            }
+        }
+        None
     }
 
     fn expected_ownership_handoff_placements(
@@ -1035,7 +1055,7 @@ impl Runtime {
                 .change_context_lazy(unplaceable)?;
             expected.insert(placement);
         }
-        if !Self::node_has_branch_lifecycle(node.kind()) {
+        if !node.keeps(OwnershipStateComponent::BranchLifecycle) {
             return Ok(expected);
         }
         let branch_lru = self
@@ -1056,16 +1076,7 @@ impl Runtime {
             ))
         })?;
         expected.insert(branch_lru);
-        let state_kind = match node.kind() {
-            ModelKind::Inferencer if node.inferencer_model.is_some() => {
-                Some(RuntimeStateKind::Inferencer)
-            }
-            ModelKind::Deduplicator => Some(RuntimeStateKind::Deduplicator),
-            ModelKind::WasmProcessor => Some(RuntimeStateKind::WasmProcessor),
-            ModelKind::WindowProcessor => Some(RuntimeStateKind::WindowProcessor),
-            _ => None,
-        };
-        if let Some(state_kind) = state_kind {
+        if let Some((_, state_kind)) = Self::replicated_branch_state(node) {
             for entry in decode_branch_lru_snapshot(&snapshot.payload)
                 .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?
             {

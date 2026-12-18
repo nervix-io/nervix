@@ -2500,8 +2500,9 @@ then waits up to 180 seconds for the transition to retire, and judges:
   reports `reset`, with `branch_lifecycle:missing_checkpoint` among its resets, although it lost
   nothing; the verdict lists those apart. Without a replica, each unit holding a moving key's state
   must report `reset` and name that state's component among its resets; a unit that keeps no
-  state, such as a relay that is not materialized or an emitter, reports `unverified`, which is
-  not judged. The branches those resets name are the resets the processor verdicts read.
+  state, such as a relay that is not materialized, reports `unverified`, and an emitter reports
+  `reset` naming only the state no replica keeps, `emitter_uncommitted_records:no_replica`; neither
+  is judged. The branches those resets name are the resets the processor verdicts read.
 - **The transition.** `verify-repartition-evidence.sh transition` requires the change to have begun
   the epoch with both counts, every holding unit to still hold its moving key when the fault began,
   and then the retirement: no `previous partitions`, every node's
