@@ -204,6 +204,43 @@ fn charged_bytes_keep_their_own_size_and_the_room_their_only_holder_keeps() {
 }
 
 #[test]
+fn charged_bytes_hand_back_their_allocation_and_charge_only_to_their_only_whole_holder() {
+    let executor = Executor::default();
+    let charge = executor
+        .try_reserve(MemoryClass::Relay, 100)
+        .expect("an empty relay budget takes a small body");
+    let body = crate::ChargedBytes::from_owned(vec![7; 100], charge);
+
+    let shared = body.clone();
+    let body = body
+        .try_into_parts()
+        .expect_err("an allocation another handle shares stays shared");
+    assert!(body.shares_allocation_with(&shared));
+    drop(shared);
+
+    let part = body.slice(10, 20).expect("the window lies inside the body");
+    let part = part
+        .try_into_parts()
+        .expect_err("a window onto part of an allocation does not own it");
+    assert_eq!(&*part, &[7; 10][..]);
+    drop(part);
+
+    let (bytes, charge) = body
+        .try_into_parts()
+        .expect("the only handle spanning its whole allocation owns it");
+    assert_eq!(bytes, vec![7; 100]);
+    assert_eq!(charge.bytes(), 100);
+    assert_eq!(
+        executor.memory(MemoryClass::Relay).reserved_bytes,
+        100,
+        "the charge leaves with the allocation"
+    );
+    drop(bytes);
+    drop(charge);
+    assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
+}
+
+#[test]
 fn connector_permits_and_blocking_threads_are_resolved_together() {
     use nervix_models::{NodeCapabilities, SettingClass as _, SettingDefinition};
 
