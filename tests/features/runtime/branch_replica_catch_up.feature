@@ -119,8 +119,9 @@ Feature: Replica catch-up of branch-keyed state
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped
@@ -346,8 +347,9 @@ Feature: Replica catch-up of branch-keyed state
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped
@@ -442,8 +444,9 @@ Feature: Replica catch-up of branch-keyed state
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped

@@ -192,6 +192,7 @@ use runtime_installation::RuntimeInstallationRefusals;
 use session_backpressure::ArmedSessionBackpressure;
 pub use standalone_transaction::StandaloneTransactionBoundary;
 pub use start_placement::StartPlacementBoundary;
+use state_replica_offers::StateReplicaRefusals;
 use wasm_reset_publication::{WasmResetPublicationAuthorityLoss, WasmResetPublicationFailure};
 pub use wasm_state_page_reply::WasmStatePageFault;
 
@@ -527,15 +528,14 @@ struct FaultInjectionState {
     /// While set, every replica task that starts waits for its owner's first offer instead of
     /// synchronizing at once.
     state_replicas_skip_first_synchronization: AtomicBool,
-    /// While set, every node answers every runtime-state checkpoint offer it receives that it is
-    /// not ready for it, and tells each owner it declined that it is ready again once cleared.
-    state_replicas_declining: watch::Sender<bool>,
+    /// The switches that make every node refuse the runtime-state checkpoints it replicates. While
+    /// either is set, every node answers every checkpoint offer it receives that it is not ready
+    /// for it, and once both are cleared it tells each owner it declined that it is ready again.
+    state_replica_refusals: watch::Sender<StateReplicaRefusals>,
     /// While set, every node's WASM guest-state checkpoint fails to reach its stable storage.
     wasm_checkpoint_storage_failing: AtomicBool,
     /// While set, every coordinated WASM reset fails while building its fresh guest instance.
     wasm_state_reset_fresh_initialization_failing: AtomicBool,
-    /// While set, every node refuses to install a runtime-state checkpoint it replicates.
-    state_replica_installation_failing: AtomicBool,
     /// While set, every node that starts skips draining its admitted work when it shuts down.
     shutdown_drain_skipped: AtomicBool,
     listener_bind_ips: DashMap<ClusterNodeName, IpAddr, RandomState>,
@@ -594,6 +594,8 @@ struct ConsensusProbeState {
     probe: Option<ConsensusProbe>,
     test_probe: nervix_consensus::ConsensusTestProbe,
     cluster_identity_proposals: Option<BootstrapProposals>,
+    fail_first_key_import: bool,
+    admission_gossip: Option<crate::cluster::AdmissionGossipObservation>,
 }
 
 impl std::fmt::Debug for ConsensusProbe {
@@ -790,10 +792,9 @@ impl Default for FaultInjection {
                 wasm_checkpoint_pauses: DashMap::default(),
                 domain_clock_initial_elapsed: DashMap::default(),
                 state_replicas_skip_first_synchronization: AtomicBool::new(false),
-                state_replicas_declining: watch::Sender::new(false),
+                state_replica_refusals: watch::Sender::new(StateReplicaRefusals::default()),
                 wasm_checkpoint_storage_failing: AtomicBool::new(false),
                 wasm_state_reset_fresh_initialization_failing: AtomicBool::new(false),
-                state_replica_installation_failing: AtomicBool::new(false),
                 shutdown_drain_skipped: AtomicBool::new(false),
                 listener_bind_ips: DashMap::default(),
                 syslog_listener_faults,
@@ -1090,15 +1091,6 @@ impl FaultInjection {
         receiver.await.map_err(|_| {
             Report::new(WasmStateResetRequestError::ResponseDropped { node: node.clone() })
         })?
-    }
-
-    /// Gives back the observer `node` registered when it opened its consensus. A node gives its own
-    /// back once its consensus has stopped. The scenario harness gives back the one a node left
-    /// when its task panicked or was cancelled before that point.
-    pub fn unregister_consensus(&self, node: &ClusterNodeName) {
-        if let Some(mut state) = self.inner.consensus_probes.get_mut(node) {
-            state.probe = None;
-        }
     }
 
     pub(crate) fn register_consensus(
@@ -2153,17 +2145,20 @@ impl FaultInjection {
     }
 
     /// Make every node refuse to install the runtime-state checkpoints it replicates, until
-    /// [`Self::restore_state_replica_installation`].
+    /// [`Self::restore_state_replica_installation`]. A node that refuses one tells its owner it is
+    /// not ready for the placement's offers, as it does for a store that failed a write.
     pub fn fail_state_replica_installation(&self) {
         self.inner
-            .state_replica_installation_failing
-            .store(true, Ordering::Release);
+            .state_replica_refusals
+            .send_modify(|refusals| refusals.installation_failing = true);
     }
 
+    /// Let every node install the checkpoints it replicates again: each tells every owner it
+    /// declined that it is ready again.
     pub fn restore_state_replica_installation(&self) {
         self.inner
-            .state_replica_installation_failing
-            .store(false, Ordering::Release);
+            .state_replica_refusals
+            .send_modify(|refusals| refusals.installation_failing = false);
     }
 
     pub fn set_listener_bind_ip(&self, node_id: ClusterNodeName, host: IpAddr) {
@@ -2806,8 +2801,9 @@ impl FaultInjection {
 
     pub(crate) fn state_replica_installation_fails(&self) -> bool {
         self.inner
-            .state_replica_installation_failing
-            .load(Ordering::Acquire)
+            .state_replica_refusals
+            .borrow()
+            .installation_failing
     }
 
     pub(crate) fn scheduler_mode(&self) -> SchedulerMode {

@@ -435,7 +435,7 @@ impl ActiveGraph {
     }
 
     /// The fingerprint of every schema model the node at `index` depends on through its
-    /// configuration, together with the window definition when the node is a window processor.
+    /// configuration, together with the definition that gives processor state its meaning.
     /// The runtime keys the node's schema-bound state by this identity.
     /// Non-security BLAKE3: identifies admitted schema/configuration state; validation is separate.
     pub(in crate::registry) fn schema_fingerprint_for_index(
@@ -450,17 +450,23 @@ impl ActiveGraph {
             encoded: Vec<u8>,
         }
 
-        let window_definition = self.graph.node_weight(index).and_then(|node| {
-            if let Model::WindowProcessor(_) = node.config.as_ref() {
-                Some(
-                    serde_json::to_vec(node.config.execution_configuration().as_ref()).assured(
-                        "registry window models are plain serde structures with string keys",
-                    ),
-                )
-            } else {
-                None
-            }
-        });
+        let model = self
+            .graph
+            .node_weight(index)
+            .map(|node| node.config.as_ref());
+        let processor_state = match model {
+            Some(model @ Model::WindowProcessor(_)) => Some((
+                b"nervix/window-state/model".as_slice(),
+                serde_json::to_vec(model.execution_configuration().as_ref())
+                    .assured("registry window models are plain serde structures with string keys"),
+            )),
+            Some(Model::Deduplicator(deduplicator)) => Some((
+                b"nervix/deduplicator-state/key".as_slice(),
+                serde_json::to_vec(&deduplicator.deduplicate_on)
+                    .assured("processor keys are plain serde structures with string keys"),
+            )),
+            _ => None,
+        };
         let mut pending = vec![index];
         let mut visited = HashSet::default();
         let mut schemas = Vec::<FingerprintedSchema>::new();
@@ -514,8 +520,8 @@ impl ActiveGraph {
             hasher.update(&schema.encoded);
             hasher.update(&[0]);
         }
-        if let Some(encoded) = window_definition {
-            hasher.update(b"nervix/window-state/model");
+        if let Some((kind, encoded)) = processor_state {
+            hasher.update(kind);
             hasher.update(&encoded);
         }
         SchemaFingerprint::from_digest(*hasher.finalize().as_bytes())
@@ -1454,7 +1460,7 @@ mod tests {
             .active_graph(&domain)
             .expect("graph should be installed");
         assert_eq!(graph.node_count(), 12);
-        assert_eq!(graph.edge_count(), 21);
+        assert_eq!(graph.edge_count(), 22);
 
         let _ = fs::remove_dir_all(path);
     }

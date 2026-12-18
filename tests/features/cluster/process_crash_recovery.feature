@@ -37,7 +37,7 @@ Feature: Real process crash recovery
         TO crash_postgres TABLE 'process_window_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 5s VALUES {
           "postgres_user_id" = input.samples,
-          "postgres_now" = NOW() AS STRING,
+          "postgres_now" = CAST::< STRING >(NOW()),
           "postgres_action" = input.tenant
         } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
@@ -114,8 +114,9 @@ Feature: Real process crash recovery
           SET tenant = FIRST(input.tenant), samples = COUNT(input.value), total = SUM(input.value);
       CREATE JUNCTION copy_reading FROM readings PARAMETRIZED BY by_reading_tenant
         TO copied_readings INHERIT ALL FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA unique_reading_key (value I64);
       CREATE DEDUPLICATOR unique_reading FROM readings
-        DEDUPLICATE ON input.value
+        DEDUPLICATE ON SCHEMA unique_reading_key INHERIT value
         MAX TIME 10m
         PARAMETRIZED BY by_reading_tenant
         TO unique_readings INHERIT ALL FLUSH IMMEDIATE;
@@ -128,7 +129,7 @@ Feature: Real process crash recovery
         TO reading_postgres TABLE 'process_open_windows_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 5s VALUES {
           "postgres_user_id" = input.value,
-          "postgres_now" = NOW() AS STRING,
+          "postgres_now" = CAST::< STRING >(NOW()),
           "postgres_action" = concat('copied:', input.tenant)
         } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
@@ -136,7 +137,7 @@ Feature: Real process crash recovery
         TO reading_postgres TABLE 'process_open_windows_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 5s VALUES {
           "postgres_user_id" = input.value,
-          "postgres_now" = NOW() AS STRING,
+          "postgres_now" = CAST::< STRING >(NOW()),
           "postgres_action" = concat('unique:', input.tenant)
         } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
@@ -144,7 +145,7 @@ Feature: Real process crash recovery
         TO reading_postgres TABLE 'process_open_windows_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 5s VALUES {
           "postgres_user_id" = input.total,
-          "postgres_now" = NOW() AS STRING,
+          "postgres_now" = CAST::< STRING >(NOW()),
           "postgres_action" = concat('window:', input.tenant)
         } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
@@ -231,8 +232,9 @@ Feature: Real process crash recovery
           PARAMETRIZED BY by_crash_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA crash_deduplicator_key (user_id I64);
       CREATE DEDUPLICATOR crash_deduplicator FROM crash_input
-        DEDUPLICATE ON input.user_id
+        DEDUPLICATE ON SCHEMA crash_deduplicator_key INHERIT user_id
         MAX TIME 10m
         PARAMETRIZED BY by_crash_tenant
         TO crash_unique
@@ -247,7 +249,7 @@ Feature: Real process crash recovery
         TO crash_postgres TABLE 'process_crash_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 5s VALUES {
           "postgres_user_id" = input.user_id,
-          "postgres_now" = NOW() AS STRING,
+          "postgres_now" = CAST::< STRING >(NOW()),
           "postgres_action" = input.tenant
         } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
         FLUSH IMMEDIATE;

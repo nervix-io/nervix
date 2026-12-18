@@ -12,17 +12,22 @@
 
 use nervix_consensus::{ConsensusError, Proposer};
 
-#[cfg(feature = "testing")]
-use crate::fault_injection::FaultInjection;
+use crate::ConfiguredFaultInjection;
 
 pub(super) async fn seed(
     proposer: &Proposer,
-    #[cfg(feature = "testing")] fault: &FaultInjection,
+    fault: &ConfiguredFaultInjection,
 ) -> error_stack::Result<(), ConsensusError> {
     if proposer.cluster_identity().is_some()
         || proposer.current_leader().await.as_ref() != Some(proposer.local_node_id())
     {
         return Ok(());
+    }
+    if fault.take_first_cluster_key_import_failure(proposer.local_node_id()) {
+        return Err(
+            error_stack::Report::new(nervix_consensus::ClusterIdentityError::PrivateKey)
+                .change_context(ConsensusError::ClusterIdentity),
+        );
     }
     let created_at = super::domain_clock::current_timestamp();
     #[cfg(feature = "testing")]

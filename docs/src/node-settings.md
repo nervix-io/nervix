@@ -455,8 +455,8 @@ whole-transfer deadlines and the explicit maintained OpenRaft configuration.
 
 Each incarnation's claim also records its resolved control-plane, session, client-link, trace export
 and web console capabilities. `DESCRIBE CLUSTER` reports those values for live and departed nodes.
-Reconcile cadences are exported locally as `nervix_control_plane_cadence_seconds{operation="..."}`;
-`membership` and `scheduling` identify their respective passes. Resource replication instead wakes
+Reconcile cadences are exported locally as `nervix_control_plane_cadence_seconds{operation="..."}`.
+Membership reconciliation wakes when its inputs change. Resource replication wakes
 when the committed catalog, node availability or leadership changes. Only a copy whose fetch or
 local installation failed waits for `--control-plane-resource-replication-retry-interval`, which
 defaults to one second. A node capability changes when that node restarts. It changes neither the
@@ -479,7 +479,7 @@ Memory 07](https://app.clickup.com/t/86bd821tg) removes the bulk pool and this s
 
 | Capability | Default |
 | --- | --- |
-| Membership, scheduling and application-health rounds | 1s |
+| Scheduling and application-health rounds | 1s |
 | Retry after a resource fetch or local installation failed | 1s |
 | Registry synchronization retry after a leadership change | 250ms |
 | Runtime-state admission, installation and capability-announcement retry | 500ms |
@@ -536,8 +536,9 @@ respectively. First-bootstrap flags seed them; later changes use
 `ALTER CLUSTER SET`. New operations capture the current committed values at their owning
 admission boundary. An expired forced-recovery budget fails that recovery attempt: the schedule is
 not published, every replica keeps its state, and the next scheduling pass prepares the recovery
-again. The initial membership and scheduling pass delays derive from the gossip round. Failure
-detection starts its first health round immediately. Derived values have no independent flag.
+again. The first scheduling pass delay derives from the gossip round. Failure detection starts
+its first health round immediately. Membership starts its first pass as soon as its inputs are
+available. Derived values have no independent flag.
 
 Gate release and engagement retries and restore conversion admission have their own
 `--control-plane-*` capabilities. Their defaults are 100ms for gate release and engagement, and a
@@ -547,9 +548,11 @@ cut's budget. After the cut, a section waits for a stream while its owner is liv
 [The Quiesced Cut](backup-and-restore-architecture.md#the-quiesced-cut)
 A clock-progress delivery, a receiver's clock attachment, a subscription's interest check and a
 joining node's clock probe that fail on the way are sent again on the interconnect's retry back-off
-instead, as soon as a connection can carry them ([Sending A Request Again](./interconnect.md#sending-a-request-again)):
-`--control-plane-membership-interval` paces only the membership pass, and `--gossip-interval` only
-gossip and the delays derived from the gossip round.
+as soon as a connection can carry them. [Sending A Request Again](./interconnect.md#sending-a-request-again)
+
+`--gossip-interval` paces gossip and the delays explicitly derived from the gossip round. A node
+waiting for cluster parameters wakes when gossip publishes them or when its own committed record
+catches up.
 Clock authority reassignment wakes on changes in consensus, membership and committed domain
 state. See [Domain Clock](./domain-clock.md) for clock moves and progress delivery.
 `--control-plane-runtime-state-retry-interval` paces retries of a failed local runtime installation.

@@ -11,6 +11,8 @@ of any branch: the rows it receives have left their branch, so it keeps no branc
 no decision of the parametrizer partition, and a branch's removal never discards rows it holds.
 The registry compares the destination parametrizer with every input relay's parametrizer. The
 scheduler can place the units that serve a partition on different cluster nodes.
+[Partitioned Branches](partitioned-branches.md) describes how keys are divided into partitions and
+how each partition runs.
 
 A replica promoted in place of a partition's owner keeps only the branches its copy of the
 partition's registry names, and the parts of every other branch end with their state. So the owner

@@ -1079,6 +1079,67 @@ mod tests {
         accepted_completion_participants, wait_for_application_revision, wait_for_revision_target,
     };
 
+    #[nervix_primitives::test]
+    async fn a_completion_view_waits_for_the_same_leader_to_return() {
+        use nervix_consensus::LeaderTenure;
+        use nervix_interconnect::ApplicationCompletionPeersRequest;
+
+        use super::{
+            super::test_fixtures::{TestCertificateAuthority, test_teardown_ceiling},
+            exchanges::{CompletionWire, TransportWire},
+        };
+
+        let TestService { service, path, .. } = build_test_service(false).await;
+        let ca = TestCertificateAuthority::generate();
+        let leader = ClusterNodeName::parse("node-2").expect("the leader name is valid");
+        let follower = ClusterNodeName::parse("node-1").expect("the follower name is valid");
+        let leader_id = ClusterNodeIdentity::new(leader.clone(), ClusterNodeIncarnation::new(1));
+        let follower_id =
+            ClusterNodeIdentity::new(follower.clone(), ClusterNodeIncarnation::new(1));
+        let sender = ca.interconnect("completion", &follower).await;
+        let peer = ca.interconnect("completion", &leader).await;
+        let expected_leader = leader_id.clone();
+        peer.register_handler::<ApplicationCompletionPeersRequest, _, _>(move |_, request| {
+            let leader_id = leader_id.clone();
+            async move {
+                Some(ApplicationCompletionPeersResponse {
+                    leader: leader_id,
+                    term: request.term,
+                    peers: Vec::new(),
+                    progress: Vec::new(),
+                })
+            }
+        })
+        .expect("the peer registers its completion view");
+        sender.replace_live_nodes(&BTreeSet::from([follower.clone()]));
+        let wire = TransportWire::new(
+            sender.clone(),
+            service.inner.consensus.observer(),
+            follower_id,
+        );
+        let tenure = LeaderTenure::new(leader.clone(), 2);
+
+        let request = wire.view(&tenure, None);
+        tokio::pin!(request);
+        assert!(
+            futures_util::poll!(request.as_mut()).is_pending(),
+            "the view exchange waits while the observed leader is absent from the transport"
+        );
+        sender.replace_live_nodes(&BTreeSet::from([follower, leader.clone()]));
+        sender.register_outbound_target(leader, peer.local_addr().into());
+        let view = nervix_primitives::time::timeout(Duration::from_secs(30), request)
+            .await
+            .expect("the returning leader answers the waiting request")
+            .expect("the transport exchange succeeds")
+            .expect("the leader answers for the requested tenure");
+        assert_eq!(view.leader, expected_leader);
+        assert_eq!(view.term, tenure.term());
+        sender.shutdown(test_teardown_ceiling()).await;
+        peer.shutdown(test_teardown_ceiling()).await;
+        drop(service);
+        std::fs::remove_dir_all(path).expect("the test database directory is removed");
+    }
+
     /// Only an authoritative revision some live node had not applied by the barrier's deadline is
     /// waited out with another round. A deadline that cannot be represented returns before any
     /// wait, so it ends the change, as an HTTPS listener's failed or pending installation does.

@@ -82,14 +82,14 @@ Feature: Ingestor parametrization
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_batch_codec
         TO readings
           INHERIT ALL
-          PARAMETRIZED BY by_bucket SET bucket = message.amount / message.divisor
+          PARAMETRIZED BY by_bucket SET bucket = CAST(message.amount / message.divisor)
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB
           ON ANY ERROR SEND TO branch_failures
           SET failed_id = input.id,
               error_code = error.class,
               operation = error.operation,
               error_message = error.message,
-              captured_amount = partial_output.amount;
+              captured_amount = CAST(partial_output.amount);
       CREATE SUBSCRIPTION readings_subscription TO readings;
       CREATE SUBSCRIPTION branch_failures_subscription TO branch_failures;
       START;

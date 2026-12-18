@@ -1147,7 +1147,7 @@ mod tests {
                         compiled_program: None,
                     }],
                 },
-                deduplicate_on: vec![expression("input.event_id")],
+                deduplicate_on: test_inherited_key_plan("event_id", ParseAsType::I64),
                 max_time: Duration::from_secs(600),
                 compiled_key_program: None,
             },
@@ -1205,7 +1205,8 @@ mod tests {
         else {
             panic!("test template must remain a deduplicator");
         };
-        *deduplicate_on = vec![expression("input.other_id")];
+        deduplicate_on.declaration =
+            test_key_declaration("test_key", "SET event_id = input.other_id");
         let error = node
             .apply_node_template(incompatible)
             .expect_err("a keyspace change must not hot-refresh");
@@ -1511,7 +1512,7 @@ mod tests {
                         compiled_program: None,
                     }],
                 },
-                deduplicate_on: vec![expression("input.event_id")],
+                deduplicate_on: test_inherited_key_plan("event_id", ParseAsType::I64),
                 max_time: Duration::from_secs(600),
                 compiled_key_program: None,
             },

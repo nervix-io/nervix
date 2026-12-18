@@ -250,23 +250,29 @@ node_fault_stop_restart() {
 }
 
 # Pauses HOST with a finite Pumba pause of SECONDS after the BEFORE hook and verifies that it took
-# effect. The waiting Pumba process is left in node_fault_pause_pid for the resume.
+# effect. A mixed step can supply the policy it observed before any of its faults. The waiting
+# Pumba process is left in node_fault_pause_pid for the resume.
 node_fault_pause_inject() {
     local case_dir="$1"
     local host="$2"
     local seconds="$3"
     local before_hook="$4"
+    local policy_source="${5:-}"
     failure_category=injection
     local container_id container_name
     container_id="$(owned_service_container "${host}")" || return 1
     inspect_target "${container_id}" "${case_dir}/selected.json"
-    # The pause verifier judges the paused node against the cluster policy every node installed
-    # before the fault.
-    capture_cluster_parameters "${case_dir}/pause-cluster-parameters" "${node_names[@]}" \
-        || node_fault_fail product 'the nodes did not publish one installed cluster policy before the pause'
+    local parameters="${case_dir}/pause-cluster-parameters"
+    if [[ -n "${policy_source}" ]]; then
+        cp "${policy_source}.txt" "${parameters}.txt"
+        cp "${policy_source}.json" "${parameters}.json"
+    else
+        capture_cluster_parameters "${parameters}" "${node_names[@]}" \
+            || node_fault_fail product 'the nodes did not publish one installed cluster policy before the pause'
+    fi
     "${script_dir}/verify-pause-evidence.sh" before "${run_id}" "${project_name}" \
         "${host}" "${image_id}" "${case_dir}/selected.json" "${case_dir}/selected.json" \
-        "${case_dir}/pause-cluster-parameters.json"
+        "${parameters}.json"
     container_name="$(jq -r '.[0].Name | ltrimstr("/")' "${case_dir}/selected.json")"
     node_fault_dry_run "${case_dir}/pumba-dry-run.txt" "${container_id}" node 'pausing container' \
         pause --duration 1ms --limit 1 "${container_name}"
@@ -284,7 +290,7 @@ node_fault_pause_inject() {
     if jq -e '.[0].State.Paused' "${case_dir}/paused.json" >/dev/null; then
         "${script_dir}/verify-pause-evidence.sh" paused "${run_id}" "${project_name}" \
             "${host}" "${image_id}" "${case_dir}/selected.json" "${case_dir}/paused.json" \
-            "${case_dir}/pause-cluster-parameters.json"
+            "${parameters}.json"
     else
         # A pause of a second or two can end before its inspection; its recorded pause and unpause
         # events prove it when it resumes.

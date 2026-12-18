@@ -115,7 +115,7 @@ enum FailedRelayAdmissionResolution {
 
 /// The attempt of a delivery whose send or admission wait failed: the node it was sent to, its
 /// position on its channel, and the slot of the route it was sent on, whose withdrawal tells that
-/// failover replaced that node as the route's owner.
+/// failover removed that receiver from the route.
 #[derive(Clone, Copy)]
 struct FailedRelayAttempt<'a> {
     receiver: &'a ClusterNodeName,
@@ -169,10 +169,10 @@ pub(super) enum RemoteDispatchError {
     /// removed by membership, before it admitted the delivery.
     #[error("the run of node '{target}' that granted a relay batch ended before admitting it")]
     ReceiverRunEnded { target: ClusterNodeName },
-    /// Failover replaced the receiver as the owner of the route the delivery was sent on, and this
-    /// node's own probes cannot reach the receiver's run, so the delivery waits for it no more.
-    #[error("failover replaced node '{target}' as the relay owner, and this node cannot reach it")]
-    OwnerReplaced { target: ClusterNodeName },
+    /// Failover withdrew the route from the receiver and this node's probes cannot reach it, so
+    /// the delivery can give its dispatch permits back while cancellation continues.
+    #[error("failover withdrew the relay route to node '{target}', and this node cannot reach it")]
+    ReceiverRouteWithdrawn { target: ClusterNodeName },
     #[error("timed out after {timeout:?} waiting for relay admission from node '{target}'")]
     AdmissionTotalTimeout {
         target: ClusterNodeName,
@@ -388,7 +388,7 @@ pub(super) struct RemoteDispatcher {
     /// The cluster's subscription interest publication, kept from the moment the node attached.
     pub(super) subscription_interest: cluster::SubscriptionInterestWatch,
     /// This node's run probes, kept from the moment the node attached, so a delivery still asking
-    /// an owner that failover replaced ends once this node cannot reach that owner.
+    /// a receiver that failover removed from its route ends once this node cannot reach it.
     pub(super) run_probes: cluster::RunProbesWatch,
 }
 
@@ -935,11 +935,10 @@ impl RemoteDispatcher {
     /// receiver's record of the attempt. The outcome stays indeterminate only when the receiver
     /// leaves the cluster, the run that held the attempt ended, which the run that replaced it
     /// answers for the channels it never opened, the transport refuses the cancellation for good,
-    /// or failover replaced the receiver as the owner of the attempt's route and this node cannot
-    /// reach it; the delivery's cancellation guard then keeps cancelling it in the background. The last
-    /// ends the delivery as the route change that replaced its owner ends every delivery that named
-    /// that owner: a forced swap that waits for the delivery's dispatch gates never waits for an
-    /// owner this node cannot reach and the cluster has replaced.
+    /// or failover withdrew the attempt's route from the receiver and this node cannot reach it.
+    /// The cancellation guard then keeps cancelling it in the background. A forced swap can take
+    /// the dispatch permits of a send to an unreachable former owner or consumer before it
+    /// publishes the successor routes.
     async fn resolve_failed_relay_admission(
         &self,
         attempt: FailedRelayAttempt<'_>,
@@ -970,21 +969,21 @@ impl RemoteDispatcher {
         };
         let target_left = self.interconnect.target_left(node_id);
         tokio::pin!(target_left);
-        let replaced = self.owner_replaced(node_id, route);
-        tokio::pin!(replaced);
-        let replaced_owner = |original_error: Report<RemoteDispatchError>| {
-            indeterminate(
-                original_error.change_context(RemoteDispatchError::OwnerReplaced {
+        let withdrawn = self.receiver_route_withdrawn(node_id, route);
+        tokio::pin!(withdrawn);
+        let withdrawn_receiver = |original_error: Report<RemoteDispatchError>| {
+            indeterminate(original_error.change_context(
+                RemoteDispatchError::ReceiverRouteWithdrawn {
                     target: node_id.clone(),
-                }),
-            )
+                },
+            ))
         };
         let status = loop {
             nervix_primitives::task::consume_budget().await;
             let answer = nervix_primitives::select! {
                 biased;
                 () = &mut target_left => return indeterminate(original_error),
-                () = &mut replaced => return replaced_owner(original_error),
+                () = &mut withdrawn => return withdrawn_receiver(original_error),
                 answer = self.interconnect.cancel_relay(node_id, delivery, timing) => answer,
             };
             match answer {
@@ -1032,7 +1031,7 @@ impl RemoteDispatcher {
             nervix_primitives::select! {
                 biased;
                 () = &mut target_left => return indeterminate(original_error),
-                () = &mut replaced => return replaced_owner(original_error),
+                () = &mut withdrawn => return withdrawn_receiver(original_error),
                 () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Re-ask the status of a cancelled relay delivery. https://app.clickup.com/t/86bd8220c", sleep_until(ask_again)) => {}
             }
         };
@@ -1093,11 +1092,9 @@ impl RemoteDispatcher {
         }
     }
 
-    /// Resolves once failover has replaced `node_id` as the owner `route` delivers to, and this
-    /// node's own probes cannot reach the run `node_id`'s record names. That is the verdict that
-    /// moves a run's work, recorded lost and unreachable, as this node sees it: a forced swap
-    /// withdraws a route only from an owner whose run is recorded lost.
-    async fn owner_replaced(&self, node_id: &ClusterNodeName, route: &RelayOutboundSlot) {
+    /// Resolves once a forced swap withdrew `route` from `node_id` and this node's own probes
+    /// cannot reach the run its record names.
+    async fn receiver_route_withdrawn(&self, node_id: &ClusterNodeName, route: &RelayOutboundSlot) {
         route.route_withdrawn().await;
         self.run_probes.until_unreachable(node_id).await;
     }
@@ -1541,6 +1538,12 @@ pub(in crate::runtime) struct RemoteRelayTarget {
     pub(super) schema: Arc<CompiledSchema>,
 }
 
+enum RelayIngressOwnership {
+    Local,
+    AwaitingFailover,
+    Other,
+}
+
 impl Runtime {
     /// The remote acknowledgement timing this node installed. An owner of held work keeps a clone
     /// from its creation, and reads its committed alive interval only once that work waits.
@@ -1735,18 +1738,43 @@ impl Runtime {
         Ok(RemoteRelayTarget { services, schema })
     }
 
+    fn relay_ingress_ownership(
+        &self,
+        services: &RelayBoundaryServices,
+        unit: Unit,
+    ) -> RelayIngressOwnership {
+        if services.is_dropped() {
+            return RelayIngressOwnership::Local;
+        }
+        let owners = services.owners.load();
+        let dispatcher = self.inner.remote_dispatcher.load();
+        match (owners.owner_of(unit), dispatcher.as_deref()) {
+            (Some(owner), Some(dispatcher)) if owner == dispatcher.local_node_id() => {
+                RelayIngressOwnership::Local
+            }
+            (None, None) => RelayIngressOwnership::Local,
+            (Some(owner), Some(dispatcher)) if !dispatcher.interconnect.target_is_live(owner) => {
+                RelayIngressOwnership::AwaitingFailover
+            }
+            _ => RelayIngressOwnership::Other,
+        }
+    }
+
     /// The relay a delivery's rows enter on this node, once this node instantiates it.
     ///
     /// A delivery can reach this node before the installation that instantiates its relay
     /// publishes it: the delivery is held, with the room its grant reserved, until the relay is
     /// instantiated, and asks again at the delivery's retry cadence. The hold ends with the
     /// delivery: `None` once `cancelled` resolves, when its sender cancelled it or its sender's run
-    /// ended, and the relay's absence once the delivery's own admission bound passes.
+    /// ended, and the relay's absence once the delivery's own admission bound passes. An ingress
+    /// delivery also waits if the installed route still names a member that left. Its forwarder
+    /// can already be on the replacement route while this node is installing that same change.
     pub(in crate::runtime) async fn wait_for_remote_stream_target(
         &self,
         routing: &mut DomainRoutingCache,
         domain: &DomainName,
         relay: &RelayName,
+        ingress_unit: Option<Unit>,
         timing: nervix_models::RemoteAckTiming,
         cancelled: impl std::future::Future<Output = ()>,
     ) -> error_stack::Result<Option<RemoteRelayTarget>, RuntimeError> {
@@ -1763,7 +1791,23 @@ impl Runtime {
         loop {
             nervix_primitives::task::consume_budget().await;
             let error = match self.remote_stream_target(routing.load(), domain, relay) {
-                Ok(target) => return Ok(Some(target)),
+                Ok(target) => {
+                    let ownership = match ingress_unit {
+                        Some(unit) => self.relay_ingress_ownership(&target.services, unit),
+                        None => RelayIngressOwnership::Local,
+                    };
+                    match ownership {
+                        RelayIngressOwnership::Local => return Ok(Some(target)),
+                        RelayIngressOwnership::AwaitingFailover => {
+                            Report::new(RuntimeError::relay_not_instantiated(domain, relay))
+                        }
+                        RelayIngressOwnership::Other => {
+                            return Err(Report::new(RuntimeError::relay_not_instantiated(
+                                domain, relay,
+                            )));
+                        }
+                    }
+                }
                 Err(error) => error,
             };
             let now = Instant::now();
@@ -1894,6 +1938,7 @@ impl Runtime {
                 routing,
                 &remote.domain,
                 &remote.relay,
+                owner_ingress.then_some(remote.unit),
                 remote.ack_timing,
                 admission_cancelled,
             ),
@@ -1902,15 +1947,6 @@ impl Runtime {
         let Some(RemoteRelayTarget { services, schema }) = target else {
             return Ok(());
         };
-        // An owner admits ingress only for a unit it owns; a payload addressed to a unit whose
-        // owner moved meanwhile is refused as one for a relay this node does not instantiate.
-        if owner_ingress && !services.is_dropped() && !self.owns_relay_unit(&services, remote.unit)
-        {
-            return Err(Report::new(RuntimeError::relay_not_instantiated(
-                &remote.domain,
-                &remote.relay,
-            )));
-        }
         // The watches are charged before the rows are decoded, so a delivery held for that charge
         // holds its received body and grant, not a decoded batch beside them.
         let watch_count = remote.acks.iter().flatten().count();

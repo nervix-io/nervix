@@ -47,6 +47,8 @@ const LINKED_RELAYS: &str = "
     CREATE PLACEMENT pin FROM forward TO onward PREFER COLOCATION;
 ";
 
+const DEDUPLICATOR_KEY_SCHEMA: &str = "CREATE SCHEMA key_fields ( k STRING );";
+
 fn models(source: &str) -> Vec<Model> {
     example_graph_models("model run", source).1
 }
@@ -235,7 +237,7 @@ fn a_run_that_leaves_a_loop_is_refused_in_either_order() {
 
 #[test]
 fn a_drop_the_result_still_uses_is_refused_in_either_order_naming_every_user() {
-    let base = models(LINKED_RELAYS);
+    let base = models(&format!("{LINKED_RELAYS}{DEDUPLICATOR_KEY_SCHEMA}"));
     for (run, identifier, users) in [
         // Two users stay, one of them created by the run itself, and a dropped user is not named.
         (
@@ -251,6 +253,14 @@ fn a_drop_the_result_still_uses_is_refused_in_either_order_naming_every_user() {
             "DROP JUNCTION forward; ALTER PLACEMENT pin SET POLICY SUGGEST SEPARATION;",
             "forward",
             "pin",
+        ),
+        (
+            "DROP SCHEMA key_fields;
+             CREATE DEDUPLICATOR keep_distinct FROM a
+               DEDUPLICATE ON SCHEMA key_fields SET k = input.k MAX TIME 1m UNPARAMETRIZED
+               TO c INHERIT ALL FLUSH IMMEDIATE;",
+            "key_fields",
+            "keep_distinct",
         ),
         // An entity the run itself created and dropped is gone as well.
         (
@@ -337,9 +347,10 @@ fn a_dropped_entity_an_expression_calls_is_still_in_use() {
 
 #[test]
 fn a_placement_member_means_the_runtime_node_the_result_gives_that_name() {
-    let base = models(LINKED_RELAYS);
+    let base = models(&format!("{LINKED_RELAYS}{DEDUPLICATOR_KEY_SCHEMA}"));
     let [create_first, drop_first] = both_orders(
-        "CREATE DEDUPLICATOR forward FROM a DEDUPLICATE ON input.k MAX TIME 1m UNPARAMETRIZED
+        "CREATE DEDUPLICATOR forward FROM a
+           DEDUPLICATE ON SCHEMA key_fields SET k = input.k MAX TIME 1m UNPARAMETRIZED
            TO b INHERIT ALL FLUSH IMMEDIATE;
          DROP JUNCTION forward;",
     );

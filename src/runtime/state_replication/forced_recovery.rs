@@ -390,7 +390,7 @@ impl Runtime {
         // received, into this node's store, one chunk at a time.
         let mut candidates = Vec::new();
         let mut reset_cause = OwnershipStateResetCause::MissingCheckpoint;
-        match self.capture_state_checkpoint(placement, None).await {
+        match self.capture_local_recovery_checkpoint(placement).await {
             Ok(Some(source)) => candidates.push(RecoveryCandidate {
                 source: None,
                 descriptor: self.describe_checkpoint_source(&source).await,
@@ -492,6 +492,28 @@ impl Runtime {
             copy: None,
             reset_cause,
         })
+    }
+
+    /// A restarted replica publishes its lifecycle handle before its task loads the durable
+    /// lifecycle. Forced recovery has validated the installed schedule and may use the store's
+    /// selected copy of this exact placement while that handle is still empty.
+    async fn capture_local_recovery_checkpoint(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> error_stack::Result<Option<CheckpointSource>, StateReplicationError> {
+        let published = self.capture_state_checkpoint(placement, None).await?;
+        if published.is_some() || placement.state.kind() != RuntimeStateKind::BranchLru {
+            return Ok(published);
+        }
+        let Some(store) = self.inner.state_store.as_ref() else {
+            return Ok(None);
+        };
+        store
+            .selected_copy(placement)
+            .map(|copy| copy.map(CheckpointSource::stored))
+            .change_context_lazy(|| StateReplicationError::Capture {
+                placement: placement.clone(),
+            })
     }
 
     /// Hold `candidate` for a forced recovery of `placement`: this node's own copy where its store

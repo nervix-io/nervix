@@ -34,7 +34,7 @@ Feature: Row emitters store each value exactly or refuse its row
       CREATE POSTGRES CLIENT postgres_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };
       CREATE POSTGRES TABLE EMITTER to_pg FROM readings TO postgres_client TABLE 'floats_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        VALUES { "tenant" = input.tenant, "id" = input.id, "ratio" = input.ratio AS F64 }
+        VALUES { "tenant" = input.tenant, "id" = input.id, "ratio" = PARSE::< F64 >(input.ratio) }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       """
@@ -98,7 +98,7 @@ Feature: Row emitters store each value exactly or refuse its row
       <client>;
       CREATE <entity> EMITTER to_store FROM readings TO store_client TABLE 'floats_{{test_id}}'
         <mode>
-        VALUES { "tenant" = input.tenant, "id" = input.id, "ratio" = input.ratio AS F64 }
+        VALUES { "tenant" = input.tenant, "id" = input.id, "ratio" = PARSE::< F64 >(input.ratio) }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON VALIDATION ERROR SEND TO refusals
           SET tenant = input.tenant, id = input.id, error_class = error.class,
@@ -170,7 +170,7 @@ Feature: Row emitters store each value exactly or refuse its row
       CREATE MONGODB CLIENT mongodb_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };
       CREATE MONGODB COLLECTION EMITTER to_mongodb FROM readings TO mongodb_client COLLECTION 'instants_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        VALUES { "tenant" = input.tenant, "id" = input.id, "at" = input.at AS DATETIME }
+        VALUES { "tenant" = input.tenant, "id" = input.id, "at" = PARSE::< DATETIME >(input.at) }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON VALIDATION ERROR SEND TO refusals
           SET tenant = input.tenant, id = input.id, error_class = error.class, error_message = error.message;

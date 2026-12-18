@@ -76,6 +76,8 @@ mod membership;
 mod parameters;
 mod peer_health_watcher;
 mod prerequisites;
+#[cfg(feature = "testing")]
+pub(crate) use prerequisites::AdmissionGossipObservation;
 mod run_probes;
 mod settings;
 use membership::LiveMembers;
@@ -177,13 +179,16 @@ const _: () = assert!(
     "a gossip Syn's cluster identifier must fit beside the largest digest"
 );
 
+/// Chitchat and its state lock belong to the same unmodeled gossip service.
+type ChitchatState = nervix_primitives::unmodeled::sync::Mutex<Chitchat>;
+
 #[cfg_attr(
     nervix_lint,
     nervix::value(cluster_access, reason = "gossip membership and cluster observations")
 )]
 pub struct ClusterHandle {
     local_run: ClusterNodeIdentity,
-    chitchat: StdArc<nervix_primitives::unmodeled::sync::Mutex<Chitchat>>,
+    chitchat: StdArc<ChitchatState>,
     /// The membership task owns the other reference and replaces this snapshot whenever the
     /// Chitchat live-node state watcher changes.
     subscription_interest: StdArc<SubscriptionInterestPublication>,
@@ -860,6 +865,11 @@ pub(crate) struct LiveNodeWatcher {
 }
 
 impl LiveNodeWatcher {
+    /// Coalesce updates already published before the next read of the live set.
+    pub(crate) fn mark_seen(&mut self) {
+        self.states.mark_unchanged();
+    }
+
     /// Waits for the next change after the subscription or after the previous wait returned.
     /// `false` once gossip stopped publishing the live set.
     pub(crate) async fn changed(&mut self) -> bool {

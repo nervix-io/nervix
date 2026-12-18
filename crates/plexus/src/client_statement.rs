@@ -850,6 +850,57 @@ mod tests {
     }
 
     #[test]
+    fn named_deduplicator_completion_uses_the_key_schema_and_input_relay() {
+        let expect = |text: &str, reference| {
+            assert!(
+                suggest_client_expectations(text, text.len())
+                    .contains(&CompletionExpectation::Semantic(reference),),
+                "{text}"
+            );
+        };
+        let schema =
+            SemanticReference::SchemaField(SchemaName::parse("remembered").expect("schema name"));
+        let incoming =
+            SemanticReference::RelayField(RelayName::parse("incoming").expect("relay name"));
+        let create = "CREATE DEDUPLICATOR unique_orders FROM incoming DEDUPLICATE ON SCHEMA";
+        expect(
+            &format!("{create} "),
+            SemanticReference::Model(ModelKind::Schema),
+        );
+        expect(&format!("{create} remembered SET "), schema.clone());
+        expect(
+            &format!("{create} remembered SET order_id = input."),
+            incoming.clone(),
+        );
+        expect(&format!("{create} remembered INHERIT "), incoming);
+        expect(
+            &format!("{create} remembered SET order_id = input.id, copy = output."),
+            schema,
+        );
+        expect(
+            "ALTER DEDUPLICATOR unique_orders SET DEDUPLICATE ON SCHEMA remembered SET order_id = \
+             input.",
+            SemanticReference::DeduplicatorInputField(
+                nervix_models::DeduplicatorName::parse("unique_orders").expect("deduplicator name"),
+            ),
+        );
+        let route = format!(
+            "{create} remembered INHERIT ALL MAX TIME 1m UNPARAMETRIZED TO outgoing SET value = \
+             output."
+        );
+        assert!(
+            !suggest_client_expectations(&route, route.len())
+                .iter()
+                .any(|candidate| {
+                    matches!(
+                        candidate,
+                        CompletionExpectation::Semantic(SemanticReference::SchemaField(_))
+                    )
+                })
+        );
+    }
+
+    #[test]
     fn an_ingestor_head_narrows_the_reference_its_body_names() {
         let expected = |input: &str, reference: IngestorReferenceKind| {
             let expectations = suggest_client_expectations(input, input.len());
@@ -1511,10 +1562,13 @@ mod tests {
                     create.body.as_ref()
             {
                 for output in window_processor.output_routes.outputs() {
-                    nervix_vm::window::lower_window_assignments(&output.construction)
-                        .unwrap_or_else(|error| {
-                            panic!("{name} window aggregate should lower: {error}")
-                        });
+                    nervix_vm::window::lower_window_assignments(
+                        &output.construction,
+                        &nervix_models::SchemaField::arrow_schema(&[]),
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!("{name} window aggregate should lower: {error}")
+                    });
                 }
             }
         }

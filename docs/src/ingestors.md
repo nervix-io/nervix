@@ -953,8 +953,8 @@ Common expression patterns include:
 - nested conditions such as `(active AND amount > 5) OR NOT flagged`
 - chained calls such as `lower(trim(raw))`
 - arithmetic expressions such as `(amount + fee) / divisor`
-- explicit casts such as `raw AS INT64`, and tolerant conversions such as
-  `TRY_CAST(raw AS INT64)`, which yield a typed null instead of failing the message
+- explicit conversions such as `PARSE(raw)` in an assignment to an `I64` field.
+  `TRY_PARSE(raw)` yields a typed null when the text cannot be read as an integer.
 - typed reads of JSON text held in a `STRING` field, such as
   `JSON_VALUE(raw, '$.order.id' AS INT64)`; see
   [JSON Documents](filter-map-functions.md#json-documents)
@@ -994,7 +994,7 @@ fact columns a program reads, shares them across selected views and routes, and 
 body to measure it. For example:
 
 ```plexus,ignore
-FILTER WHERE payload.bytes > (1024 AS U64)
+FILTER WHERE payload.bytes > CAST::<U64>(1024)
 TO measured INHERIT ALL SET size = payload.bytes
   UNPARAMETRIZED FLUSH IMMEDIATE
 ```
@@ -1793,7 +1793,7 @@ polling and emitting alike:
 
 ### Kafka
 
-Kafka topic ingestors can parametrize rows by [inherited parametrizers](partitioning.md). With
+Kafka topic ingestors can parametrize rows by [inherited parametrizers](partitioned-branches.md#inherited-partitions). With
 `OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION`, each reader takes its group's external
 partitions and is placed with the matching parametrizer partition. Consumer-group readers using a
 fixed instance count still inherit the native partition and route records to its owner.
@@ -2090,7 +2090,7 @@ absent. Quiescing does not change the auto-commit loss windows of `MODE NO ACK`.
 
 ### Pulsar
 
-Pulsar topic ingestors can parametrize rows by [inherited parametrizers](partitioning.md). With
+Pulsar topic ingestors can parametrize rows by [inherited parametrizers](partitioned-branches.md#inherited-partitions). With
 `INSTANCES PER TRANSPORT PARTITION`, of any subscription type, each reader consumes only its group's
 partition topics and is placed with the matching parametrizer partition. Readers using a fixed count
 continue to route inherited keys to their branch owners.
@@ -3726,7 +3726,7 @@ metadata fields:
 A field the service omits is null. Invalid numeric system attributes fail the read with a typed
 error naming the attribute; they never become zero or null. Timestamps must fit Nervix's signed
 Unix-nanosecond range. `TIMESTAMP AT metadata.sent_at` selects the service's send time for event
-admission and downstream windows. A route may use `WHERE metadata.receive_count >= (2 AS U32)`
+admission and downstream windows. A route may use `WHERE metadata.receive_count >= CAST::<U32>(2)`
 to direct redeliveries to a retry relay. The values remain attached to their exact message through
 ingest grouping and an in-flight receive completed during quiesce.
 
@@ -4825,14 +4825,16 @@ permits `INSTANCES PER TRANSPORT PARTITION`. KAFKA TOPIC and PULSAR TOPIC declar
 `PerTransportPartition`, because their transports keep partitions that Nervix observes. NATS
 SUBJECT, RABBITMQ QUEUE, SQS QUEUE and MQTT TOPIC declare `Instances`: their transports have no
 partitions, so their instances compete for the same subject, queue or topic. Polling, connection,
-listener, and client-producer entities declare `Single`.
+listener, and client-producer entities declare `Single`. [Partitioned
+Branches](partitioned-branches.md#instances) describes how instances correspond to parametrizer
+partitions and how placement treats each form.
 
 A transport without partitions is not followed even when an operator splits it into several
 queues, subjects, topics or channels and publishes each key to one of them. Such a layout is a
 convention of the broker configuration or the publishers that Nervix cannot observe: its count
 would only be declared, growth and a key routed to two shards would go unnoticed, and a change has
-no point at which state could move safely. Declare `INSTANCES <n>` and let the parametrizer's
-`PARTITIONS n` divide the keys.
+no point at which state could move safely. Declare `INSTANCES <n>` where the entity accepts it, and
+let the parametrizer's `PARTITIONS n` divide the keys.
 
 `INSTANCES <n>` uses a positive 64-bit count (1 through 18,446,744,073,709,551,615). Before
 placement, Nervix refuses a count whose execution-unit entries cannot be addressed on the target.
@@ -4851,7 +4853,7 @@ contract and partition count. Parametrizer names and retention settings may diff
 route must be parametrized; additional unparametrized routes do not define its partition structure.
 Instance `p` is colocated with partition `p` of every constructed relay. A parametrizer with one
 partition places instance `0` with the relay's `Single` unit and deals it every transport partition.
-Under an [inherited parametrizer](partitioning.md), instance `p` reads exactly the transport
+Under an [inherited parametrizer](partitioned-branches.md#inherited-partitions), instance `p` reads exactly the transport
 partitions of parametrizer partition `p`, so no record crosses a node. Under a parametrizer that
 divides its keys by fingerprint (`PARTITIONS n`), a transport partition still carries keys of every
 parametrizer partition, and a record travels once to its key's partition.
