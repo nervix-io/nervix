@@ -1200,11 +1200,16 @@ The schedule line `SHOW CLUSTER STATUS` prints for a unit whose owner changed na
 transition as `transition_from=<former owner> state_recovery=<outcome>`. A planned handoff reports
 `complete`. A forced recovery reports `unverified` when it staged the checkpoints that survived, and
 `reset` when it recreated state, followed by `resets=` and each reset as `<component>:<cause>`. The
-components are `branch_aggregated`, `branch_lifecycle`, `deduplicator`, `kafka_offsets`,
-`materialized_relay`, `wasm_processor`, `window_processor` and `inferencer`. The causes are
-`missing_checkpoint`, `invalid_checkpoint`, `conflicting_checkpoint` and `expired_branch_metadata`,
-the last naming branch-local state whose branch lifecycle no surviving node held. See
-[When The Former Owner Is Gone](shutdown.md#when-the-former-owner-is-gone).
+components a replica keeps are `branch_aggregated`, `branch_lifecycle`, `deduplicator`,
+`kafka_offsets`, `materialized_relay`, `wasm_processor`, `window_processor` and `inferencer`. The
+components only an owner holds are `reorderer_rows`, `correlator_records`,
+`required_wait_messages`, `emitter_uncommitted_records`, `iceberg_staged_rows` and
+`rate_limit_allowances`; [What Each Graph Node Keeps](control-plane.md#what-each-graph-node-keeps)
+lists them by kind. The causes are `missing_checkpoint`, `invalid_checkpoint`,
+`conflicting_checkpoint`, `expired_branch_metadata`, naming branch-local state whose branch
+lifecycle no surviving node held, and `no_replica`, naming state no replica keeps, which every
+forced recovery of a graph node that keeps it reports. See [When The Former Owner Is
+Gone](shutdown.md#when-the-former-owner-is-gone).
 
 Prometheus export is a separate, live process-local registry. Traffic metrics ignore branch
 identity, while lifecycle metrics retain only the bounded parametrizer name. Prometheus
