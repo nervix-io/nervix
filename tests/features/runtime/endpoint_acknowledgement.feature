@@ -92,6 +92,63 @@ Feature: Acknowledged endpoint intake
       | 1            | node-1       | REJECT   | rejected because "application refused" | 503    | processing_failed | rejected |
       | 3            | node-3       | REJECT   | rejected because "application refused" | 503    | processing_failed | rejected |
 
+  @endpoint_ack @deadlock_diagnostics @deloxide_stress_endpoint_ack
+  Scenario Outline: A client batch completes while an HTTP request waits for its own acknowledgement
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (value I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY web_events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY client_events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge ack-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT intake ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR web_orders FROM intake
+        MODE ACK MAX 1 ACK TIMEOUT 30s ON QUIESCE REJECT RETRY AFTER 1s
+        DECODE USING event_codec TO web_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE CLIENT PRODUCER INGESTOR app_orders FROM SCHEMA event
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO client_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE CLIENT CONSUMER EMITTER web_output FROM web_events TO SCHEMA event
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        INHERIT ALL BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;
+      CREATE CLIENT CONSUMER EMITTER app_output FROM client_events TO SCHEMA event
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        INHERIT ALL BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;
+      START;
+      RELOCATE INGESTOR app_orders ONTO NODE node-1 IGNORE PREFERENCES;
+      """
+    And client "app" is connected to node "<entry_node>"
+    When within "30s" client "app" opens producer "orders" on ingestor "app_orders" expecting fields "value I64"
+    And client "app" opens consumer "web" on emitter "web_output" expecting fields "value I64"
+    And client "app" opens consumer "native" on emitter "app_output" expecting fields "value I64"
+    And endpoint request "web order" is posted on node "node-1" host "ack-{{test_id}}.example.com" path "/events"
+      """
+      {"value":42}
+      """
+    And consumer "web" reads output batch "web delivery"
+    And producer "orders" submits batch "app order" with rows
+      | value |
+      | 7     |
+    And consumer "native" reads output batch "app delivery"
+    And output batch "app delivery" is acknowledged
+    Then batch "app order" completes
+    When the endpoint response boundary is recorded
+    And output batch "web delivery" is rejected because "application refused"
+    Then endpoint request "web order" answers HTTP 503 with "processing_failed" cause "rejected"
+    And endpoint request "web order" answers after the recorded response boundary
+
+    Examples:
+      | cluster_size | entry_node |
+      | 1            | node-1     |
+      | 3            | node-3     |
+
   @endpoint_ack
   Scenario Outline: An HTTP endpoint reports a <refusal> refusal using the client outcome vocabulary
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"

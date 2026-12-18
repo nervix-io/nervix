@@ -30,6 +30,11 @@ impl IngestTaskHandles {
         self.inner.trackers.tracked_root()
     }
 
+    /// The drain trackers the intake retained when it bound its routes.
+    pub(super) fn ack_root_trackers(&self) -> &IngestorAckRootTrackers {
+        &self.inner.trackers
+    }
+
     pub(super) fn ingestion_time<'a>(
         &self,
         domain: &'a DomainName,
