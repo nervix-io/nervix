@@ -578,7 +578,7 @@ fn calls_and_scopes_named_like_clause_keywords_round_trip_in_every_region() {
 /// tokens, the `.` of a float with and without spaces beside it, exponent letters, digits and a
 /// minus, the punctuation of statements that an expression never reads, and keywords only an
 /// expression reserves beside ones it reads as names.
-const EXPRESSION_EDIT_PIECES: [&str; 36] = [
+const EXPRESSION_EDIT_PIECES: [&str; 40] = [
     " ",
     "\n",
     "\t",
@@ -612,7 +612,11 @@ const EXPRESSION_EDIT_PIECES: [&str; 36] = [
     " IS ",
     " end ",
     " between ",
+    " CAST ",
     " TRY_CAST ",
+    " PARSE ",
+    " TRY_PARSE ",
+    "::<",
     " max ",
     " first ",
 ];

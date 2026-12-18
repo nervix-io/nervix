@@ -17,7 +17,10 @@
 use error_stack::ResultExt as _;
 use nervix_connector::TypedRecordHeader;
 use nervix_models::HeaderValues;
-use nervix_vm::execute_program_with_selection_in_context;
+use nervix_vm::{
+    DeclaredResult, execute_program_with_selection_in_context, lower_assignment_value,
+    program::{FieldRef, Program},
+};
 
 use super::*;
 
@@ -1762,34 +1765,39 @@ pub(super) fn compile_named_key_projection(
     })
 }
 
+const CONSTANT_OUTPUT_NAMESPACE: &str = "constant";
+
+pub(super) fn lower_constant_expression_vm(
+    expression: &nervix_models::Expression,
+    target: DeclaredResult<'_>,
+) -> RuntimeVmCompileResult<SpannedExpr> {
+    lower_assignment_value(
+        expression,
+        SemanticScopePolicy::read_write("input", CONSTANT_OUTPUT_NAMESPACE),
+        target,
+    )
+    .change_context(RuntimeVmCompileError::InvalidConstantExpression)
+}
+
 pub(super) async fn evaluate_constant_expression_vm(
     executor: &Executor,
-    expression: &nervix_models::Expression,
+    value: SpannedExpr,
     udfs: Option<&UdfExecutor>,
     execution_now: Timestamp,
     vm_settings: nervix_vm::VmSettings,
 ) -> RuntimeVmCompileResult<RuntimeValue> {
-    const OUTPUT_NAMESPACE: &str = "constant";
     const OUTPUT_FIELD: &str = "value";
-    let assignment = nervix_models::Assignment {
-        target: nervix_models::AssignmentTarget::bare(
-            FieldName::parse(OUTPUT_FIELD)
-                .assured("value is a language-defined constant output field name"),
-        ),
-        value: expression.clone(),
-    };
-    let parsed = lower_route_construction(
-        &RouteConstruction {
-            assignments: vec![assignment],
-            ..RouteConstruction::default()
+    let parsed = Program::single_assignment(
+        FieldRef {
+            relay: CONSTANT_OUTPUT_NAMESPACE.to_owned(),
+            field: OUTPUT_FIELD.to_owned(),
         },
-        SemanticScopePolicy::read_write("input", OUTPUT_NAMESPACE),
-    )
-    .change_context(RuntimeVmCompileError::InvalidConstantExpression)?;
+        value,
+    );
     let empty_schema = StdArc::new(arrow_schema::Schema::empty());
     let infer_bindings = vec![
         VmCompileBinding::readonly("input", empty_schema.clone()),
-        VmCompileBinding::writeonly(OUTPUT_NAMESPACE, empty_schema),
+        VmCompileBinding::writeonly(CONSTANT_OUTPUT_NAMESPACE, empty_schema),
     ];
     let inferred = infer_vm_set_expr_types_for_bindings_with_udfs(
         &parsed,
@@ -1807,7 +1815,7 @@ pub(super) async fn evaluate_constant_expression_vm(
     ));
     let bindings = vec![
         VmCompileBinding::readonly("input", StdArc::new(arrow_schema::Schema::empty())),
-        VmCompileBinding::writeonly(OUTPUT_NAMESPACE, output_schema.clone()),
+        VmCompileBinding::writeonly(CONSTANT_OUTPUT_NAMESPACE, output_schema.clone()),
     ];
     let compiled = Arc::new(
         compile_vm_program_with_options_for_bindings_with_sensitivity(

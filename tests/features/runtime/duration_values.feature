@@ -420,10 +420,10 @@ Feature: Duration values
       """
 
     Examples:
-      | cluster_size | target       | assignment                | diagnostic                                                   |
-      | 1            | timed_events | wait = 1y                 | duration unit 'y' has no fixed length                        |
-      | 3            | timed_events | wait = 2M                 | duration unit 'M' has no fixed length                        |
-      | 1            | timed_events | wait = 1w                 | a DURATION literal takes the units ns, us, ms, s, m, h and d |
-      | 3            | timed_events | wait = 106752d            | does not fit a DURATION                                      |
-      | 1            | timed_events | wait = 30 AS DURATION     | converts to no other type                                    |
-      | 3            | plain_events | count = input.wait AS I64 | converts to no other type                                    |
+      | cluster_size | target       | assignment                        | diagnostic                                                   |
+      | 1            | timed_events | wait = 1y                         | duration unit 'y' has no fixed length                        |
+      | 3            | timed_events | wait = 2M                         | duration unit 'M' has no fixed length                        |
+      | 1            | timed_events | wait = 1w                         | a DURATION literal takes the units ns, us, ms, s, m, h and d |
+      | 3            | timed_events | wait = 106752d                    | does not fit a DURATION                                      |
+      | 1            | timed_events | wait = CAST(30)                   | converts to no other type                                    |
+      | 3            | plain_events | count = CAST::< I64 >(input.wait) | converts to no other type                                    |

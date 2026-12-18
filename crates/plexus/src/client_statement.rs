@@ -1562,10 +1562,13 @@ mod tests {
                     create.body.as_ref()
             {
                 for output in window_processor.output_routes.outputs() {
-                    nervix_vm::window::lower_window_assignments(&output.construction)
-                        .unwrap_or_else(|error| {
-                            panic!("{name} window aggregate should lower: {error}")
-                        });
+                    nervix_vm::window::lower_window_assignments(
+                        &output.construction,
+                        &nervix_models::SchemaField::arrow_schema(&[]),
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!("{name} window aggregate should lower: {error}")
+                    });
                 }
             }
         }

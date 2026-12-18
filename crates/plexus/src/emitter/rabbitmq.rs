@@ -375,8 +375,8 @@ mod tests {
             "CREATE RABBITMQ {entity} EMITTER outgoing FROM events TO broker {destination} MODE \
              NO ACK RETRY POLICY BACKOFF 1s MAX 3s ON LOST IN FLIGHT RESEND ENCODE USING \
              events_codec PERSISTENT MANDATORY TIMESTAMP from_unix('second', 1700000000) \
-             PROPERTIES {{'content_type' = 'application/json', 'priority' = 7 AS U8}} INHERIT ALL \
-             FLUSH IMMEDIATE ON ANY ERROR LOG;"
+             PROPERTIES {{'content_type' = 'application/json', 'priority' = CAST::<U8>(7)}} \
+             INHERIT ALL FLUSH IMMEDIATE ON ANY ERROR LOG;"
         );
         let statement = parse_statement(&text).assured("the declared RabbitMQ envelope parses");
         let canonical = statement
@@ -405,7 +405,7 @@ mod tests {
     #[case("DROP PERSISTENT")]
     #[case("SET TIMESTAMP from_unix('second', 1700000000)")]
     #[case("DROP TIMESTAMP")]
-    #[case("SET PROPERTIES {'priority' = 9 AS U8}")]
+    #[case("SET PROPERTIES {'priority' = CAST::<U8>(9)}")]
     #[case("DROP PROPERTIES")]
     fn rabbitmq_targeted_envelope_alterations_round_trip(#[case] operation: &str) {
         let text = format!("ALTER RABBITMQ QUEUE EMITTER outgoing {operation};");
@@ -442,7 +442,7 @@ mod tests {
         let original = emitter.clone();
         for operations in [
             "SET PERSISTENT, SET TIMESTAMP from_unix('second', 0), SET PROPERTIES {'content_type' \
-             = 'application/json', 'priority' = 7 AS U8}",
+             = 'application/json', 'priority' = CAST::<U8>(7)}",
             "SET PROPERTIES {'message_id' = 'next'}",
             "DROP PERSISTENT, DROP TIMESTAMP, DROP PROPERTIES",
         ] {
@@ -488,7 +488,7 @@ mod tests {
         assert!(parse_statement(&exchange_statement("events", "NO ACK", envelope, "")).is_err());
         for operation in [
             "SET PROPERTIES {'unrecognized' = 'value'}",
-            "SET PROPERTIES {'priority' = 1 AS U8, 'priority' = 2 AS U8}",
+            "SET PROPERTIES {'priority' = CAST::<U8>(1), 'priority' = CAST::<U8>(2)}",
         ] {
             assert!(
                 parse_statement(&format!(

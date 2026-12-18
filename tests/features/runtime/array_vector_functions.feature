@@ -173,7 +173,7 @@ Feature: Typed array and vector expressions
       """
       CREATE JUNCTION mixed_arrays FROM sources UNPARAMETRIZED
         TO unsafe_results
-          SET id = input.id, exposed = [input.first, input.second AS I32]
+          SET id = input.id, exposed = [input.first, CAST::< I32 >(input.second)]
           FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node

@@ -24,7 +24,7 @@ use nervix_vm::{
     CompiledProgram as VmCompiledProgram, OutputMode as VmOutputMode,
     SchemaSensitivity as VmSchemaSensitivity, SemanticScopePolicy,
     compile_program_with_options_for_bindings_with_sensitivity as compile_vm_program,
-    lower_route_construction,
+    lower_declared_route_construction,
     window::{CompiledWindowRoute, WindowAggregateProgram, WindowRouteSchemas},
 };
 use nervix_wasm::CompiledWasmProcessor;
@@ -572,16 +572,6 @@ impl CompiledInferencerInputProgram {
                 value: mapping.expression.clone(),
             });
         }
-        let parsed = lower_route_construction(
-            &RouteConstruction {
-                assignments,
-                ..RouteConstruction::default()
-            },
-            SemanticScopePolicy::read_write("input", "mapped_input"),
-        )
-        .change_context_lazy(|| ProcessorCompileError::InferencerInputsMapping {
-            processor: processor.clone(),
-        })?;
         let output_schema = StdArc::new(arrow_schema::Schema::new(
             mappings
                 .iter()
@@ -594,6 +584,17 @@ impl CompiledInferencerInputProgram {
                 })
                 .collect::<Vec<_>>(),
         ));
+        let parsed = lower_declared_route_construction(
+            &RouteConstruction {
+                assignments,
+                ..RouteConstruction::default()
+            },
+            SemanticScopePolicy::read_write("input", "mapped_input"),
+            &output_schema,
+        )
+        .change_context_lazy(|| ProcessorCompileError::InferencerInputsMapping {
+            processor: processor.clone(),
+        })?;
         let input_sensitivity = input_schema.vm_sensitivity();
         let output_sensitivity = VmSchemaSensitivity::from_sensitive_fields(
             mappings
@@ -730,6 +731,19 @@ pub(super) struct CompiledWindowAggregateProgram {
 }
 
 impl CompiledWindowAggregateProgram {
+    pub(super) fn output_schema<'a>(
+        relay: &RelayName,
+        schemas: &'a HashMap<RelayName, Arc<CompiledSchema>>,
+    ) -> error_stack::Result<&'a CompiledSchema, ProcessorCompileError> {
+        let schema = schemas.get(relay).ok_or_else(|| {
+            Report::new(ProcessorCompileError::WindowOutputSchema {
+                relay: relay.clone(),
+            })
+        })?;
+        Ok(schema)
+    }
+
+    #[cfg(any(test, feature = "benchmarks"))]
     pub(super) fn compile(
         aggregate: &WindowAggregateProgram,
         input_relays: &[RelayName],
@@ -738,11 +752,27 @@ impl CompiledWindowAggregateProgram {
         udfs: Option<&UdfExecutor>,
         vm_options: VmCompileOptions,
     ) -> error_stack::Result<Self, ProcessorCompileError> {
-        let output_schema = relay_schemas.get(output_relay).ok_or_else(|| {
-            Report::new(ProcessorCompileError::WindowOutputSchema {
-                relay: output_relay.clone(),
-            })
-        })?;
+        let output_schema = Self::output_schema(output_relay, relay_schemas)?;
+        Self::compile_for_output(
+            aggregate,
+            input_relays,
+            output_relay,
+            output_schema,
+            relay_schemas,
+            udfs,
+            vm_options,
+        )
+    }
+
+    pub(super) fn compile_for_output(
+        aggregate: &WindowAggregateProgram,
+        input_relays: &[RelayName],
+        output_relay: &RelayName,
+        output_schema: &CompiledSchema,
+        relay_schemas: &HashMap<RelayName, Arc<CompiledSchema>>,
+        udfs: Option<&UdfExecutor>,
+        vm_options: VmCompileOptions,
+    ) -> error_stack::Result<Self, ProcessorCompileError> {
         let input_relay = input_relays
             .first()
             .ok_or_else(|| Report::new(ProcessorCompileError::WindowWithoutInput))?;
@@ -1580,15 +1610,17 @@ mod tests {
     #[test]
     fn tensor_mappings_keep_the_sensitivity_of_negated_and_converted_fields() {
         let sensitivity = VmSchemaSensitivity::from_sensitive_fields(["secret"]);
-        let converted = |name: &str| Expression::TryCast {
+        let converted = |name: &str| Expression::Conversion {
             expression: Box::new(input_field(name)),
-            target: ParseAsType::F32,
+            function: nervix_models::ConversionFunction::TryCast,
+            target: Some(ParseAsType::F32),
         };
         let negated_cast = Expression::Unary {
             operator: UnaryOperator::Negate,
-            expression: Box::new(Expression::Cast {
+            expression: Box::new(Expression::Conversion {
                 expression: Box::new(input_field("secret")),
-                target: ParseAsType::F32,
+                function: nervix_models::ConversionFunction::Cast,
+                target: Some(ParseAsType::F32),
             }),
         };
 

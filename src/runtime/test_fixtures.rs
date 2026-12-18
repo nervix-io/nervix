@@ -227,7 +227,7 @@ pub(super) fn with_inherit_all(mut outputs: ProcessorOutputs) -> ProcessorOutput
 }
 
 pub(super) fn window_aggregate(set: &str) -> nervix_vm::window::WindowAggregateProgram {
-    lower_window_assignments(&construction(set))
+    lower_window_assignments(&construction(set), &arrow_schema::Schema::empty())
         .expect("window route construction should lower")
         .inner
 }

@@ -953,8 +953,8 @@ Common expression patterns include:
 - nested conditions such as `(active AND amount > 5) OR NOT flagged`
 - chained calls such as `lower(trim(raw))`
 - arithmetic expressions such as `(amount + fee) / divisor`
-- explicit casts such as `raw AS INT64`, and tolerant conversions such as
-  `TRY_CAST(raw AS INT64)`, which yield a typed null instead of failing the message
+- explicit conversions such as `PARSE(raw)` in an assignment to an `I64` field.
+  `TRY_PARSE(raw)` yields a typed null when the text cannot be read as an integer.
 - typed reads of JSON text held in a `STRING` field, such as
   `JSON_VALUE(raw, '$.order.id' AS INT64)`; see
   [JSON Documents](filter-map-functions.md#json-documents)
@@ -994,7 +994,7 @@ fact columns a program reads, shares them across selected views and routes, and 
 body to measure it. For example:
 
 ```plexus,ignore
-FILTER WHERE payload.bytes > (1024 AS U64)
+FILTER WHERE payload.bytes > CAST::<U64>(1024)
 TO measured INHERIT ALL SET size = payload.bytes
   UNPARAMETRIZED FLUSH IMMEDIATE
 ```
@@ -3726,7 +3726,7 @@ metadata fields:
 A field the service omits is null. Invalid numeric system attributes fail the read with a typed
 error naming the attribute; they never become zero or null. Timestamps must fit Nervix's signed
 Unix-nanosecond range. `TIMESTAMP AT metadata.sent_at` selects the service's send time for event
-admission and downstream windows. A route may use `WHERE metadata.receive_count >= (2 AS U32)`
+admission and downstream windows. A route may use `WHERE metadata.receive_count >= CAST::<U32>(2)`
 to direct redeliveries to a retry relay. The values remain attached to their exact message through
 ingest grouping and an in-flight receive completed during quiesce.
 

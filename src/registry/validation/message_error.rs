@@ -26,7 +26,7 @@ use nervix_models::{
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
     CompileBinding, CompileOptions, OutputMode, SchemaSensitivity, SemanticScopePolicy,
-    compile_program_with_options_for_bindings_with_sensitivity, lower_route_construction,
+    compile_program_with_options_for_bindings_with_sensitivity, lower_declared_route_construction,
     program::{Program, SpannedNode},
 };
 use thiserror::Error;
@@ -663,29 +663,36 @@ fn validate_error_record(
     if let Some(unset) = UnsetErrorRecordFields::of(error_output, assignments) {
         return Err(Report::new(unset).change_context(refusal()));
     }
-    let lowered = lower_route_construction(
+    let output_schema = arrow_schema_for_internal_schema(error_output);
+    let lowered = lower_declared_route_construction(
         &RouteConstruction {
             assignments: assignments.to_vec(),
             ..RouteConstruction::default()
         },
         SemanticScopePolicy::read_write("error_output", "error_output"),
+        &output_schema,
     )
     .change_context_lazy(refusal)?;
     compile_error_program(
         site.node,
         models,
         &lowered,
-        ErrorProgramOutput::Record(error_output),
+        ErrorProgramOutput::Record {
+            schema: error_output,
+            arrow: output_schema,
+        },
         schemas,
         refusal,
     )
 }
 
 /// What a program of an error arm produces.
-#[derive(Clone, Copy)]
 enum ErrorProgramOutput<'a> {
     /// The record an error relay of this schema takes.
-    Record(&'a CreateSchema),
+    Record {
+        schema: &'a CreateSchema,
+        arrow: StdArc<arrow_schema::Schema>,
+    },
     /// Whether the arm handles the error.
     Condition,
 }
@@ -704,10 +711,9 @@ fn compile_error_program(
         domain, identifier, ..
     } = node;
     let (output_schema, output_sensitivity) = match output {
-        ErrorProgramOutput::Record(schema) => (
-            arrow_schema_for_internal_schema(schema),
-            schema_sensitivity_for_internal_schema(schema),
-        ),
+        ErrorProgramOutput::Record { schema, arrow } => {
+            (arrow, schema_sensitivity_for_internal_schema(schema))
+        }
         ErrorProgramOutput::Condition => (
             StdArc::new(arrow_schema::Schema::empty()),
             SchemaSensitivity::default(),

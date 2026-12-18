@@ -21,7 +21,7 @@ mod route;
 use std::{num::NonZeroUsize, time::Duration};
 
 pub(crate) use collection_type::FixedWindowCollection;
-use error_stack::Report;
+use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 use nervix_models::{AssignmentTargetScope, Expression, RouteConstruction, parse_duration_text};
@@ -39,7 +39,7 @@ pub use self::{
 };
 pub use crate::program::{WindowAggregateFunction, WindowAggregateInvocation};
 use crate::{
-    frontend::{SemanticScopePolicy, lower_expression},
+    frontend::{AssignmentTypes, DeclaredResult, SemanticScopePolicy, lower_result},
     program::{Expr, FieldRef, FunctionName, Literal, Span, SpannedExpr, SpannedNode, spanned},
 };
 
@@ -239,15 +239,17 @@ pub struct WindowAggregateDemand {
 }
 
 #[derive(Debug, Error)]
-#[error("{message}")]
-pub struct WindowAggregateError {
-    message: String,
+pub enum WindowAggregateError {
+    #[error("{message}")]
+    Invalid { message: String },
+    #[error("could not lower the window output expression")]
+    LowerExpression,
 }
 
 pub type WindowAggregateResult<T> = Result<T, Report<WindowAggregateError>>;
 
 fn invalid_window_aggregate(message: impl Into<String>) -> Report<WindowAggregateError> {
-    Report::new(WindowAggregateError {
+    Report::new(WindowAggregateError::Invalid {
         message: message.into(),
     })
 }
@@ -342,7 +344,7 @@ impl WindowAggregateProgram {
     /// Combines route-local aggregate programs into the single accumulator plan used by a
     /// window processor. Each route keeps its own compiled output program; this combined plan
     /// owns the shared window state and therefore uses globally unique demand identifiers.
-    pub fn combine_route_programs(programs: &[Self]) -> Self {
+    pub fn combine_route_programs<'a>(programs: impl IntoIterator<Item = &'a Self>) -> Self {
         let mut combined = Self {
             assignments: Vec::new(),
             demands: Vec::new(),
@@ -371,6 +373,7 @@ impl WindowAggregateProgram {
 
 pub fn lower_window_assignments(
     construction: &RouteConstruction,
+    output_schema: &dyn AssignmentTypes,
 ) -> WindowAggregateResult<SpannedNode<WindowAggregateProgram>> {
     if construction.inherit.is_some() {
         return Err(invalid_window_aggregate(
@@ -400,7 +403,14 @@ pub fn lower_window_assignments(
                     relay: "output".to_string(),
                     field: assignment.target.field.as_str().to_string(),
                 },
-                value: lower_window_expression(&assignment.value, span)?,
+                value: lower_window_expression(
+                    &assignment.value,
+                    span,
+                    Some(DeclaredResult::Field {
+                        schema: output_schema,
+                        field: &assignment.target.field,
+                    }),
+                )?,
             })
         })
         .collect::<WindowAggregateResult<Vec<_>>>()?;
@@ -415,6 +425,7 @@ pub fn lower_window_assignments(
 fn lower_window_expression(
     expression: &Expression,
     span: Span,
+    declared_result: Option<DeclaredResult<'_>>,
 ) -> WindowAggregateResult<SpannedNode<WindowAggregateExpr>> {
     match expression {
         Expression::Array(items) => {
@@ -427,24 +438,20 @@ fn lower_window_expression(
                 WindowAggregateExpr::Array(
                     items
                         .iter()
-                        .map(|item| lower_window_expression(item, span))
+                        .map(|item| lower_window_expression(item, span, None))
                         .collect::<WindowAggregateResult<Vec<_>>>()?,
                 ),
                 span,
             ))
         }
         _ => {
-            let expression = {
-                let mapping_input =
-                    lower_expression(expression, SemanticScopePolicy::read_only("output"));
-                match mapping_input {
-                    Ok(mapped_value) => Ok(mapped_value),
-                    Err(error) => Err({
-                        let message = error.current_context().to_string();
-                        error.change_context(WindowAggregateError { message })
-                    }),
-                }
-            }?;
+            let expression = lower_result(
+                expression,
+                SemanticScopePolicy::read_only("output"),
+                span,
+                declared_result,
+            )
+            .change_context(WindowAggregateError::LowerExpression)?;
             validate_aggregate_expr(&expression)?;
             validate_window_input_scope(&expression.inner, false)?;
             Ok(spanned(WindowAggregateExpr::Scalar(expression), span))
@@ -1159,7 +1166,8 @@ mod tests {
     ) -> Result<SpannedNode<WindowAggregateProgram>, String> {
         let construction = nervix_plexus::parse_route_construction(&format!("SET {assignments}"))
             .map_err(|error| error.to_string())?;
-        lower_window_assignments(&construction).map_err(|error| error.to_string())
+        lower_window_assignments(&construction, &arrow_schema::Schema::empty())
+            .map_err(|error| error.to_string())
     }
 
     #[test]
@@ -1280,7 +1288,7 @@ mod tests {
             nervix_plexus::parse_route_construction("SET total = COUNT(output.total)")
                 .expect("route construction should parse");
 
-        let error = lower_window_assignments(&construction)
+        let error = lower_window_assignments(&construction, &arrow_schema::Schema::empty())
             .expect_err("aggregate arguments must read the original input");
 
         assert!(
@@ -1297,7 +1305,7 @@ mod tests {
         )
         .expect("route array construction should parse");
 
-        let lowered = lower_window_assignments(&construction)
+        let lowered = lower_window_assignments(&construction, &arrow_schema::Schema::empty())
             .expect("window array construction should lower");
 
         assert_eq!(lowered.demands().len(), 1);

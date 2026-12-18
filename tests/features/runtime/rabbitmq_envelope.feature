@@ -29,9 +29,9 @@ Feature: RabbitMQ emitter properties follow the declared envelope
         PROPERTIES {
           'content_type' = 'application/json',
           'content_encoding' = 'utf-8',
-          'message_id' = concat('message-', (input.seq AS STRING)),
+          'message_id' = concat('message-', (CAST::< STRING >(input.seq))),
           'correlation_id' = 'correlation', 'reply_to' = 'replies',
-          'expiration' = '600000', 'priority' = (7 AS U8), 'type' = 'event',
+          'expiration' = '600000', 'priority' = (CAST::< U8 >(7)), 'type' = 'event',
           'app_id' = 'nervix', 'user_id' = 'guest'
         }
         INHERIT ALL
@@ -93,7 +93,7 @@ Feature: RabbitMQ emitter properties follow the declared envelope
       """
     When these Plexus commands are executed on the leader node
       """
-      ALTER RABBITMQ <entity> EMITTER outgoing SET PERSISTENT, SET TIMESTAMP from_unix('second', 0), SET PROPERTIES { 'priority' = 9 AS U8 };
+      ALTER RABBITMQ <entity> EMITTER outgoing SET PERSISTENT, SET TIMESTAMP from_unix('second', 0), SET PROPERTIES { 'priority' = CAST::< U8 >(9) };
       """
     And http payload is posted to host "envelope-{{test_id}}.example.com" path "/events"
       """

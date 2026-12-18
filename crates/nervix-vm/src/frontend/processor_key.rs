@@ -67,11 +67,15 @@ pub fn lower_processor_key(
 )]
 mod tests {
     use arrow_schema::DataType;
-    use nervix_models::Inheritance;
+    use nervix_models::{ConversionFunction, Expression, Inheritance};
 
     use super::{
         super::tests::{assert_frontend_error, assignment, field, nullable_schema},
         *,
+    };
+    use crate::{
+        cast::ConversionKind,
+        program::{CastFailure, Expr},
     };
 
     #[test]
@@ -106,5 +110,33 @@ mod tests {
                 found: FieldScope::Branch,
             },
         );
+    }
+
+    #[test]
+    fn a_key_conversion_can_use_its_declared_field_type() {
+        let input = nullable_schema(&[("value", DataType::Utf8)]);
+        let output = nullable_schema(&[("code", DataType::UInt16)]);
+        let mut parse = assignment(AssignmentTargetScope::Bare, "code", "value");
+        parse.value = Expression::Conversion {
+            expression: Box::new(parse.value),
+            function: ConversionFunction::TryParse,
+            target: None,
+        };
+        let key = ProcessorKey {
+            schema: nervix_models::SchemaName::parse("event_key").expect("schema name"),
+            inherit: None,
+            assignments: vec![parse],
+        };
+        let program =
+            lower_processor_key(&key, &input, &output).expect("the key conversion lowers");
+        assert!(matches!(
+            &program.inner.set[0].1.inner,
+            Expr::Cast {
+                data_type: DataType::UInt16,
+                kind: ConversionKind::Parse,
+                on_failure: CastFailure::Null,
+                ..
+            }
+        ));
     }
 }

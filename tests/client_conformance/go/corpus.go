@@ -1306,6 +1306,11 @@ func serverLines(frame []byte, fields, keys []field) ([]string, error) {
 		}
 		return []string{fmt.Sprintf("EVENT REFUSED_OPEN_AVAILABLE kind=%s request=%d",
 			session.EnumNamesRefusedOpenKind[*kind], available.RequestId())}, nil
+	case session.ServerBodyLeaderWriteReady:
+		if err := union(message.Body, new(session.LeaderWriteReady)); err != nil {
+			return nil, err
+		}
+		return []string{"EVENT LEADER_WRITE_READY"}, nil
 	case session.ServerBodyProducerEnded:
 		ended := new(session.ProducerEnded)
 		if err := union(message.Body, ended); err != nil {

@@ -506,57 +506,47 @@ fn collection_expression_body_preserves_route_completion_context() {
 }
 
 #[test]
-fn tolerant_conversion_body_does_not_change_route_completion_context() {
-    let literal = "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = 1 ";
-    let converted = "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = \
-                     TRY_CAST(input.raw AS I64) ";
-    assert_eq!(
-        suggest_statement(literal, literal.len()),
-        suggest_statement(converted, converted.len())
-    );
+fn conversion_completion_offers_the_call_and_the_declared_type() {
+    let junction = "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = ";
+    for function in ["CAST", "TRY_CAST", "PARSE", "TRY_PARSE"] {
+        let call = format!("{junction}{function} ");
+        assert_eq!(suggest_statement(&call, call.len()), ["(", "::<"]);
 
-    let unfinished_conversion = "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET \
-                                 result = TRY_CAST(input.raw AS ";
-    assert_eq!(
-        suggest_statement(unfinished_conversion, unfinished_conversion.len()),
-        Vec::<String>::new(),
-        "a conversion's type position is not an expression operand"
-    );
-}
+        for open in ["::<", "::<VEC<", "::<ARRAY<VEC<"] {
+            let argument = format!("{junction}{function}{open}");
+            let suggestions = suggest_statement(&argument, argument.len());
+            for ty in ["ARRAY", "VEC", "I64", "BOOL", "STRING", "DATETIME"] {
+                assert!(
+                    suggestions.iter().any(|item| item == ty),
+                    "{argument}: {suggestions:?}"
+                );
+            }
+            assert!(
+                !suggestions
+                    .iter()
+                    .any(|item| item.starts_with("ref:expression"))
+            );
+            assert!(!suggestions.iter().any(|item| item == "WHERE"));
+        }
 
-#[test]
-fn list_conversion_body_does_not_change_route_completion_context() {
-    let literal = "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = 1 ";
-    for expression in [
-        "input.readings AS VEC<F32>",
-        "input.matrix AS ARRAY<F64, 64, 2>",
-        "TRY_CAST(input.matrix AS VEC<VEC<I32>>)",
-        "TRY_CAST(input.raw AS VEC<I64> AS ARRAY<STRING, 3>)",
-    ] {
-        let input = format!(
-            "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = {expression} "
-        );
+        let argument = format!("{junction}{function}::<ARRAY<I64, ");
         assert_eq!(
-            suggest_statement(literal, literal.len()),
-            suggest_statement(&input, input.len()),
-            "completion changed after {expression}",
+            suggest_statement(&argument, argument.len()),
+            ["array_length"]
         );
-    }
-
-    for unfinished in [
-        "input.raw AS VEC<",
-        "input.raw AS ARRAY<F32, ",
-        "TRY_CAST(input.raw AS VEC<",
-        "TRY_CAST(input.raw AS ARRAY<VEC<",
-    ] {
-        let input = format!(
-            "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = {unfinished}"
-        );
-        assert_eq!(
-            suggest_statement(&input, input.len()),
-            Vec::<String>::new(),
-            "a list type position is not an expression operand: {unfinished}"
-        );
+        let literal = format!("{junction}1 ");
+        for body in [
+            "(input.raw)",
+            "::<I64>(input.raw)",
+            "::<VEC<ARRAY<I64, 2>>>(input.raw)",
+        ] {
+            let converted = format!("{junction}{function}{body} ");
+            assert_eq!(
+                suggest_statement(&literal, literal.len()),
+                suggest_statement(&converted, converted.len()),
+                "{converted}"
+            );
+        }
     }
 }
 

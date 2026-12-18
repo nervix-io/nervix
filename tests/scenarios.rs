@@ -565,6 +565,8 @@ struct ScenarioWorld {
     kafka_producers: kafka_producers::KafkaProducers,
     /// The sessions the scenario watches leadership through.
     session_leadership: session_leadership::LeadershipWatchers,
+    /// How long the native client took to receive the last command's outcome.
+    native_command_elapsed: Option<Duration>,
     pulsar_producers: pulsar_producers::PulsarProducers,
     mqtt_fixture_publication: Option<mqtt_fixtures::Publication>,
     postgres_fixture_locks: Option<postgres_fixtures::HeldLocks>,
@@ -10972,7 +10974,7 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
             r#"
         CREATE RELAY counted_secondary_events SCHEMA counted_output_event{relay_parametrization};
         CREATE WASM PROCESSOR secondary_guest FROM counted_input_events
-          FILTER WHERE input.sequence < 0 AS I32
+          FILTER WHERE input.sequence < CAST::<I32>(0)
           USING RESOURCE wasm_reset_guest VERSION 1
           FILE 'processors/filter_even.wasm'
           MAX FUEL 1000000000

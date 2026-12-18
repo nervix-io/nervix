@@ -37,7 +37,7 @@ Feature: Real process crash recovery
         TO crash_postgres TABLE 'process_window_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 5s VALUES {
           "postgres_user_id" = input.samples,
-          "postgres_now" = NOW() AS STRING,
+          "postgres_now" = CAST::< STRING >(NOW()),
           "postgres_action" = input.tenant
         } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
@@ -129,7 +129,7 @@ Feature: Real process crash recovery
         TO reading_postgres TABLE 'process_open_windows_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 5s VALUES {
           "postgres_user_id" = input.value,
-          "postgres_now" = NOW() AS STRING,
+          "postgres_now" = CAST::< STRING >(NOW()),
           "postgres_action" = concat('copied:', input.tenant)
         } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
@@ -137,7 +137,7 @@ Feature: Real process crash recovery
         TO reading_postgres TABLE 'process_open_windows_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 5s VALUES {
           "postgres_user_id" = input.value,
-          "postgres_now" = NOW() AS STRING,
+          "postgres_now" = CAST::< STRING >(NOW()),
           "postgres_action" = concat('unique:', input.tenant)
         } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
@@ -145,7 +145,7 @@ Feature: Real process crash recovery
         TO reading_postgres TABLE 'process_open_windows_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 5s VALUES {
           "postgres_user_id" = input.total,
-          "postgres_now" = NOW() AS STRING,
+          "postgres_now" = CAST::< STRING >(NOW()),
           "postgres_action" = concat('window:', input.tenant)
         } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
@@ -249,7 +249,7 @@ Feature: Real process crash recovery
         TO crash_postgres TABLE 'process_crash_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 5s VALUES {
           "postgres_user_id" = input.user_id,
-          "postgres_now" = NOW() AS STRING,
+          "postgres_now" = CAST::< STRING >(NOW()),
           "postgres_action" = input.tenant
         } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
         FLUSH IMMEDIATE;

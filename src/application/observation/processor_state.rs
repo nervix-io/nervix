@@ -351,8 +351,11 @@ fn window_layout(
     };
     let mut sensitive_keys = Vec::new();
     for output in window.config.output_routes.outputs() {
-        let program = nervix_vm::window::lower_window_assignments(&output.construction)
-            .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
+        let fields = relay_schema_fields(schedule, std::slice::from_ref(&output.relay))?;
+        let output_schema = SchemaField::arrow_schema(&fields);
+        let program =
+            nervix_vm::window::lower_window_assignments(&output.construction, &output_schema)
+                .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
         let inferred = nervix_vm::window::CompiledWindowRoute::argument_inspection_fields(
             &program.inner,
             &input,

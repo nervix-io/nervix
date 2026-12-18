@@ -786,9 +786,10 @@ fn stateful_inferencer_serialization_preserves_both_initial_forms() {
     let one = InferencerTensorDimension::Fixed(nonzero!(1u32));
     for initial in [
         InferencerStateInitial::Zeros,
-        InferencerStateInitial::Constant(Expression::Array(vec![Expression::Cast {
+        InferencerStateInitial::Constant(Expression::Array(vec![Expression::Conversion {
             expression: Box::new(Expression::Literal(Literal::I64(3))),
-            target: ParseAsType::F32,
+            function: crate::ConversionFunction::Cast,
+            target: Some(ParseAsType::F32),
         }])),
     ] {
         let mut processor = inferencer(vec![one], vec![one]);

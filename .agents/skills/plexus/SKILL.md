@@ -33,8 +33,8 @@ subprotocols only through `HEADERS { 'sec-websocket-protocol' = '...' }`, and ex
 select one of them: any other answer fails the connection.
 Write `ON LOST IN FLIGHT RESEND`, `ASSUME DELIVERED` or `FAIL` after the retry policy of every
 ClickHouse table emitter. The action handles the rows of one insert whose upload starts and whose
-answer is then lost. Match each `VALUES` expression to its ClickHouse column type. Use an
-explicit conversion such as `input.code AS U32` when text will be stored as a number.
+answer is then lost. Match each `VALUES` expression to its ClickHouse column type. For a `U32`
+column that receives text, write `PARSE::<U32>(input.code)`.
 [ClickHouse emitters](../../../docs/src/emitters.md#clickhouse) describes the actions, the replies
 that reject rows, and the client connection settings.
 `DESCRIBE CLIENT <name>` shows configured values and defaults by block.
@@ -154,6 +154,9 @@ follow the CLI's [Asynchronous Output](../../../docs/src/client-tools-cli.md#asy
 section.
 For native client deadlines, reconnect pacing and retention, read the CLI's
 [Connection Capabilities](../../../docs/src/client-tools-cli.md#connection-capabilities).
+For a command waiting on an election or on the serving leader's write lease, read
+[Leader Discovery, Redirect, And Reconnect](../../../docs/src/client-session-protocol.md#leader-discovery-redirect-and-reconnect)
+before tuning retry delays.
 For VM admission/cache limits, WASM engine resources and connector-host cadences, read
 [Engine And Connector Host Capabilities](../../../docs/src/node-settings.md#engine-and-connector-host-capabilities).
 Keep external-system timing and pool choices in the connector's declared client configuration.
@@ -676,7 +679,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - For every expression, read `Expression Functions`: `Where Expressions Run` for the functions each
   context allows, `Function Properties` and `Errors` for optional results, sensitivity, and where a
   failure goes, then the section of each operator and function the expression uses. Check that:
-  - literals are `I64` and `F64`, so a narrower operand's literal is cast (`input.count > 5 AS U32`),
+  - literals are `I64` and `F64`, so a narrower operand's literal is cast (`input.count > CAST::<U32>(5)`),
     a float is one word (`2.5`, never `2 .5`), and there is no exponent, `DATETIME`, or `BYTES`
     literal;
   - a `DURATION` literal is one or more parts, each a number with its unit `ns`, `us`, `ms`, `s`,
@@ -687,15 +690,17 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     a whole number only through `duration_floor`, `duration_ceil` or `duration_round` and a number
     a duration only through `to_duration`, each with a full unit name (`'second'`), and a result
     outside its type fails the message;
-  - `NOT` binds tighter than comparisons and `AS` tighter than unary minus: write `NOT (a > b)` and
-    `(-128) AS I8`;
+  - write `NOT (a > b)` to negate a comparison and `CAST::<I8>(-128)` to convert a negative value;
+  - `CAST` changes a type and `PARSE` reads text. Their `TRY_` forms yield null on conversion
+    failure. Omit `::<TYPE>` only for the full value or conditional result of a declared assignment.
+    See [Conversions](../../../docs/src/filter-map-functions.md#conversions);
   - a field, call, or `SET`/`INHERIT` target named like a reserved word (`end`, `from`, `in`, `all`,
     `null`, ...) is written between backticks where it stands bare (`` `end` = input.end ``), while
     `input.end` and `udf::case(...)` need none; a statement keyword such as `to`, `on`, or `by` is an
     ordinary name;
   - `AND`, `OR`, and `coalesce` evaluate every operand, so only an `IF` or `CASE` arm shields an
     operand that can fail, such as a division by a field that can be zero;
-  - an optional result (`TRY_CAST`, JSON extraction, `nullif`, `LOOKUP_HASH_MAP`, `regexp_substr`,
+  - an optional result (`TRY_CAST`, `TRY_PARSE`, JSON extraction, `nullif`, `LOOKUP_HASH_MAP`, `regexp_substr`,
     `regexp_extract`, URL components, list `first`/`last`/`nth`/`sum`/`min`/`max`/`mean`, the
     `list_` statistics, sample window statistics, `CASE` without `ELSE`) reaches a required field
     only through `coalesce`;
@@ -707,8 +712,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     `CASE` can match `WHEN NULL`, and `IN` sets can contain `NULL` alongside constants of the
     operand's exact type. See [Comparison And Equality](../../../docs/src/filter-map-functions.md#comparison-and-equality);
   - string positions count from 1 while `nth`, `slice`, and JSON path indexes count from 0;
-  - write the full target list type in `AS` or `TRY_CAST` and check its nesting depth against the
-    operand. Use [Lists](../../../docs/src/filter-map-functions.md#lists) for accepted conversions
+  - check the full target list type and its nesting depth against the operand. Use [Lists](../../../docs/src/filter-map-functions.md#lists) for accepted conversions
     and failure handling;
   - before shaping an inferencer input or reading a nested list, read `Expression Functions` →
     `Array And Vector Functions` and `Processors` → `Inferencer`; check the fixed shape and literal

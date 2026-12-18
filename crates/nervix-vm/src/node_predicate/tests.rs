@@ -57,9 +57,10 @@ fn selector_rows_keep_full_width_facts_nulls_and_original_error_indices() {
     })
     .collect();
     let evaluation = predicate(
-        "(tag('rank') AS I64) = 2 AND node.cpu.count = ('18446744073709551615' AS U64)
+        "(PARSE::<I64>(tag('rank'))) = 2 AND node.cpu.count = \
+         (PARSE::<U64>('18446744073709551615'))
         AND is_null(node.cpu.model) AND is_null(node.memory.limit)
-        AND node.gpu.count = (0 AS U64) AND is_null(node.gpu.memory)
+        AND node.gpu.count = (CAST::<U64>(0)) AND is_null(node.gpu.memory)
         AND is_null(node.gpu.driver) AND is_null(node.onnx.version) AND \
          is_null(node.onnx.providers)
         AND NOT node.onnx.cuda AND NOT node.cuda.available",
@@ -115,7 +116,7 @@ fn selector_reads_detected_gpu_and_runtime_facts() {
         cuda: CudaProviderRegistration::Registered,
     });
     let evaluation = predicate(
-        "node.gpu.count = (2 AS U64) AND node.gpu.memory = (512 AS U64)
+        "node.gpu.count = (CAST::<U64>(2)) AND node.gpu.memory = (CAST::<U64>(512))
         AND node.gpu.driver = '550.54.15' AND first(node.gpu.models) = 'Accelerator A'
         AND is_null(last(node.gpu.models)) AND node.onnx.version = '1.30.0'
         AND last(node.onnx.providers) = 'CPUExecutionProvider' AND node.cuda.available",
