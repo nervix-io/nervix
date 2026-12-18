@@ -1513,9 +1513,11 @@ teardown has already released the node's tasks, connections and storage. The ste
 A node whose run ends before its shutdown begins, such as one the [startup
 preflight](./node-settings.md#the-startup-preflight) refuses, exits within the same bound, counted
 from the end of its run. A preflight that finds a stuck property probe requests an immediate fatal
-exit. The probe may hold the dynamic loader's lock, so the process writes the detailed refusal
-directly to standard error. The fatal watchdog was started before the probe ran. It ends the
-process with status `1` even if the report cannot be written.
+exit. Preflight gives each probe its thread before any probe begins, as [Detected
+properties](./node-settings.md#detected-properties) describes. A probe may hold the dynamic
+loader's lock, so the process writes the detailed refusal directly to standard error. The fatal
+watchdog starts before the probes run and ends the process with status `1` even if the report
+cannot be written.
 
 ## What Survives
 
@@ -1711,7 +1713,9 @@ holds, else the one its storage keeps, and each branch resumes the incarnation t
 records. A window branch therefore reopens the window its retained rows hold, and a deduplicator or
 WASM branch resumes the state it checkpointed. One restore reports once, at `info`, the window
 branches that reopened a running copy rather than a final one, as [What Survives](#what-survives)
-describes. The restore reads only the node's state and the
+describes. A deduplicator checkpoint names the incarnation its keys belong to, and a branch resumes
+only its own: [Deduplicator keys](data-plane-concurrency.md#deduplicator-keys) describes what becomes
+of keys from another lifetime of the branch key. The restore reads only the node's state and the
 processor's execution plan, which carries the schema a window's retained rows are read under, so it
 does not wait for the domain's routing, which installation publishes after it starts the tasks.
 

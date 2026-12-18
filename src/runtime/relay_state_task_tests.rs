@@ -87,7 +87,7 @@ async fn a_retired_transition_applies_the_batch_its_materialized_unit_parked() {
             unit,
             partitioning: partitioning(8),
             state,
-            retention: RelayRetention::default(),
+            parametrizer: None,
             receiver: RelayRuntimeFanIn::new(broadcast.new_receiver()),
             transition: Some(transition.clone()),
             parked_capacity: 2,
@@ -214,11 +214,7 @@ struct PreparedHolder {
 
 /// Unit 1 holds beta from before a change from four to eight partitions. Beta belongs in unit 5
 /// after the change. Gamma stays in unit 1.
-async fn prepare_holder(
-    runtime: &Runtime,
-    sibling_value: Option<i64>,
-    max_branches: NonZeroU64,
-) -> PreparedHolder {
+async fn prepare_holder(runtime: &Runtime, sibling_value: Option<i64>) -> PreparedHolder {
     let domain = domain("default");
     install_unpaced_test_domain(runtime, &domain);
     let relay = named::<RelayName>("profiles");
@@ -278,10 +274,7 @@ async fn prepare_holder(
         unit,
         partitioning: transition.current,
         state,
-        retention: Some(crate::registry::PlannedRelayRetention {
-            ttl: Duration::from_secs(300),
-            max_branches,
-        }),
+        parametrizer: Some(named("by_tenant")),
         receiver: RelayRuntimeFanIn::new(input.new_receiver()),
         transition: Some(transition),
         parked_capacity: 2,
@@ -296,11 +289,7 @@ async fn prepare_holder(
     }
 }
 
-async fn start_holder(
-    runtime: &Runtime,
-    sibling_value: Option<i64>,
-    max_branches: NonZeroU64,
-) -> HolderFixture {
+async fn start_holder(runtime: &Runtime, sibling_value: Option<i64>) -> HolderFixture {
     let PreparedHolder {
         domain,
         spec,
@@ -308,7 +297,7 @@ async fn start_holder(
         read,
         subject,
         schema,
-    } = prepare_holder(runtime, sibling_value, max_branches).await;
+    } = prepare_holder(runtime, sibling_value).await;
     HolderFixture {
         task: runtime.spawn_relay_state_task(&domain, spec),
         input,
@@ -324,7 +313,7 @@ async fn a_materialized_row_release_waits_for_bulk_room_beside_other_input_and_c
     let executor = single_worker_executor();
     let waits = CapacityWaits::new();
     let runtime = Runtime::with_executor(executor.reporting_waits_to(&waits));
-    let holder = start_holder(&runtime, Some(7), nonzero_ext::nonzero!(1024u64)).await;
+    let holder = start_holder(&runtime, Some(7)).await;
 
     let memory = executor
         .reserve(
@@ -390,173 +379,13 @@ async fn a_materialized_row_release_waits_for_bulk_room_beside_other_input_and_c
         .assured("the state task stops");
 }
 
-/// While the requester waits for memory, the holder can apply a sibling key and enforce its
-/// own limit. The reply must reflect that eviction even if encoding the captured row succeeds.
-async fn apply_a_sibling_key_that_evicts_a_row_awaiting_release() {
-    let executor = single_worker_executor();
-    let waits = CapacityWaits::new();
-    let runtime = Runtime::with_executor(executor.reporting_waits_to(&waits));
-    let holder = start_holder(&runtime, None, NonZeroU64::MIN).await;
-
-    let memory = executor
-        .reserve(
-            MemoryClass::Bulk,
-            executor.snapshot().bulk_memory.capacity_bytes,
-        )
-        .await
-        .assured("the fixture holds all bulk memory");
-    let release = request_beta_release(&runtime, &holder.task.commands, &holder.subject);
-    waits.began().await;
-
-    let gamma = string_branch_key("tenant", "gamma");
-    let beta = string_branch_key("tenant", "beta");
-    let mut changed = MaterializedStateWait::new(&runtime.inner.materialized_state_changed);
-    holder.submit_gamma().await;
-    while holder.read.record(&gamma).is_none() {
-        nervix_primitives::task::consume_budget().await;
-        changed.changed().await;
-        changed.register_again();
-    }
-    assert!(
-        holder.read.record(&beta).is_none(),
-        "the holder enforces its local branch limit"
-    );
-
-    drop(memory);
-    let answer = release
-        .await
-        .assured("the request task joins")
-        .assured("the holder answers the release");
-    assert_eq!(answer, PartitionClaimOutcome::NotHeld);
-    holder.task.shutdown.send_replace(true);
-    holder.task.task.await.assured("the state task stops");
-}
-
-#[nervix_primitives::test]
-async fn a_materialized_row_release_obeys_partition_eviction() {
-    timeout(
-        Duration::from_secs(30),
-        apply_a_sibling_key_that_evicts_a_row_awaiting_release(),
-    )
-    .await
-    .assured("eviction and release finish in order");
-}
-
-#[cfg(feature = "shuttle")]
-async fn model_a_materialized_release_during_partition_eviction() {
-    let executor = single_worker_executor();
-    let waits = CapacityWaits::new();
-    let runtime = Runtime::with_executor(executor.reporting_waits_to(&waits));
-    let PreparedHolder {
-        domain,
-        spec,
-        read,
-        subject,
-        schema,
-        ..
-    } = prepare_holder(&runtime, None, NonZeroU64::MIN).await;
-    let RelayStateTaskSpec {
-        relay,
-        unit,
-        partitioning,
-        state,
-        retention,
-        transition,
-        parked_capacity,
-        ..
-    } = spec;
-    let clock = runtime
-        .bind_domain_clock(&domain)
-        .assured("the test clock is installed");
-    let activated_at = clock.snapshot().assured("the test clock is running").now();
-    let branches = state.read().restored_branches(activated_at);
-    let held = branches.snapshot_entries();
-    // The fixture has no catalog peers. Drive the owner events for a key that stays in this unit
-    // and let the unrelated catalog result queue without scheduling its retry timer.
-    let (reports, _catalog) = mpsc::channel(1);
-    // The holder keeps the share of the count that schedules it, as the task it stands for does.
-    let branch_capacity = match retention {
-        None => None,
-        Some(policy) => partitioning.unit_branch_share(
-            transition.as_ref().map(|transition| transition.previous),
-            policy.max_branches,
-            unit,
-        ),
-    };
-    let moves = MaterializedPartitionMoves::begin(
-        &runtime,
-        MovingRelayUnit {
-            domain: domain.clone(),
-            entity: subject.entity.clone(),
-            schema: state.read().schema().clone(),
-            transition: transition.assured("the unit is moving"),
-        },
-        held.iter().map(|entry| &entry.key),
-        reports,
-        parked_capacity,
-    );
-    let mut holder = RelayStateRun {
-        runtime: runtime.clone(),
-        domain,
-        relay,
-        unit,
-        partitioning,
-        state,
-        branches,
-        branch_capacity,
-        clock,
-        moves: Some(moves),
-    };
-    let (commands, mut requests) = mpsc::channel(1);
-    let memory = executor
-        .reserve(
-            MemoryClass::Bulk,
-            executor.snapshot().bulk_memory.capacity_bytes,
-        )
-        .await
-        .assured("the fixture holds all bulk memory");
-    let release = request_beta_release(&runtime, &commands, &subject);
-    let capture = requests.recv().await.assured("the requester asks for beta");
-    assert!(holder.command(capture).await.is_continue());
-    waits.began().await;
-
-    assert!(
-        holder
-            .receive(gamma_batch(&schema), None)
-            .await
-            .is_continue()
-    );
-    assert!(read.record(&string_branch_key("tenant", "gamma")).is_some());
-    assert!(read.record(&string_branch_key("tenant", "beta")).is_none());
-
-    drop(memory);
-    let confirm = requests.recv().await.assured("the requester confirms beta");
-    assert!(holder.command(confirm).await.is_continue());
-    let answer = release
-        .await
-        .assured("the request task joins")
-        .assured("the holder answers the release");
-    assert_eq!(answer, PartitionClaimOutcome::NotHeld);
-}
-
-#[cfg(feature = "shuttle")]
-#[test]
-fn shuttle_materialized_release_does_not_bring_back_a_row_evicted_during_encoding() {
-    nervix_model_harness::shuttle::check_dfs(
-        || {
-            shuttle::future::block_on(model_a_materialized_release_during_partition_eviction());
-        },
-        Some(128),
-    );
-}
-
 #[nervix_primitives::test]
 async fn a_retired_materialized_transition_ends_its_waiting_release() {
     let budget = Duration::from_secs(30);
     let executor = single_worker_executor();
     let waits = CapacityWaits::new();
     let runtime = Runtime::with_executor(executor.reporting_waits_to(&waits));
-    let holder = start_holder(&runtime, None, nonzero_ext::nonzero!(1024u64)).await;
+    let holder = start_holder(&runtime, None).await;
     let memory = executor
         .reserve(
             MemoryClass::Bulk,
@@ -591,4 +420,265 @@ async fn a_retired_materialized_transition_ends_its_waiting_release() {
         .await
         .assured("the retired state task stops")
         .assured("the state task joins");
+}
+
+/// Waits until `done` holds, reading the unit's rows again on every change of materialized state.
+async fn until_rows(runtime: &Runtime, done: impl Fn() -> bool) {
+    let mut changed = MaterializedStateWait::new(&runtime.inner.materialized_state_changed);
+    timeout(Duration::from_secs(30), async {
+        while !done() {
+            nervix_primitives::task::consume_budget().await;
+            changed.changed().await;
+            changed.register_again();
+        }
+    })
+    .await
+    .assured("the unit's rows reach the expected state");
+}
+
+/// A materialized relay unit deletes the row of a branch its parametrizer partition removes, and
+/// only that row; it keeps no list, TTL or limit of its own.
+#[nervix_primitives::test]
+async fn a_materialized_unit_deletes_the_row_of_the_branch_its_partition_removes() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    let relay = named::<RelayName>("profiles");
+    let acme = string_branch_key("tenant", "acme");
+    let beta = string_branch_key("tenant", "beta");
+    let partition = runtime.install_test_branch_partition(
+        &domain,
+        &named("by_tenant"),
+        Unit::SINGLE,
+        named("node-1"),
+        [
+            (acme.clone().assured("a concrete key"), 1),
+            (beta.clone().assured("a concrete key"), 2),
+        ],
+    );
+    let schema = test_schema(&[("value", ParseAsType::I64)]);
+    let mut assignment = runtime.replicated_materialized_stream_state(
+        RuntimeStatePlacement {
+            domain: domain.clone(),
+            state: RuntimeState::MaterializedRelay {
+                schema: SchemaFingerprint::from_digest([7; 32]),
+            },
+            kind: ModelKind::Relay,
+            identifier: ModelName::from(&relay),
+            unit: Unit::SINGLE,
+            branch_key: None,
+        },
+        schema.arrow_schema(),
+        None,
+        Vec::new(),
+        None,
+    );
+    let state = assignment
+        .originator
+        .take()
+        .assured("the unit can update the relay rows");
+    let read = state.read().clone();
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(2));
+    let task = runtime.spawn_relay_state_task(
+        &domain,
+        RelayStateTaskSpec {
+            relay,
+            unit: Unit::SINGLE,
+            partitioning: RelayPartitioning::Whole,
+            state,
+            parametrizer: Some(named("by_tenant")),
+            receiver: RelayRuntimeFanIn::new(input.new_receiver()),
+            transition: None,
+            parked_capacity: 2,
+        },
+    );
+    for (key, value) in [(&acme, 1), (&beta, 2)] {
+        input
+            .broadcast(
+                RelayRecordBatch::single(
+                    schema.clone(),
+                    key.clone(),
+                    relay_row(value, value),
+                    AckSet::empty(),
+                )
+                .assured("the row builds"),
+            )
+            .await
+            .assured("the state task takes the row");
+    }
+    until_rows(&runtime, || {
+        read.record(&acme).is_some() && read.record(&beta).is_some()
+    })
+    .await;
+
+    partition.publish(
+        2,
+        [(
+            acme.clone().assured("a concrete key"),
+            1,
+            nervix_interconnect::BranchDecisionKind::Remove,
+        )],
+    );
+
+    until_rows(&runtime, || read.record(&acme).is_none()).await;
+    assert!(
+        read.record(&beta).is_some(),
+        "the partition's other branch keeps its row"
+    );
+    task.stop(crate::runtime::TaskStopWait::Finish {
+        report_after: Duration::from_secs(1),
+    })
+    .await
+    .assured("the state task stops");
+}
+
+/// The partition removes acme while a batch of acme reaches its materialized relay unit, which
+/// already holds acme's row. Whichever comes first, once the unit has followed the removal it holds
+/// no row of acme: a write taken before the removal is deleted with the branch, and a write taken
+/// after it changes a row the unit then deletes.
+#[cfg(feature = "shuttle")]
+#[test]
+fn shuttle_a_materialized_relay_keeps_no_row_of_a_branch_its_partition_removed() {
+    nervix_model_harness::shuttle::check_dfs(
+        || {
+            shuttle::future::block_on(async {
+                let runtime = Runtime::default();
+                let domain = domain("default");
+                install_unpaced_test_domain(&runtime, &domain);
+                let relay = named::<RelayName>("profiles");
+                let acme = string_branch_key("tenant", "acme");
+                let concrete = acme.clone().assured("a concrete key");
+                let partition = runtime.install_test_branch_partition(
+                    &domain,
+                    &named("by_tenant"),
+                    Unit::SINGLE,
+                    named("node-1"),
+                    [(concrete.clone(), 1)],
+                );
+                let schema = test_schema(&[("value", ParseAsType::I64)]);
+                let mut assignment = runtime.replicated_materialized_stream_state(
+                    RuntimeStatePlacement {
+                        domain: domain.clone(),
+                        state: RuntimeState::MaterializedRelay {
+                            schema: SchemaFingerprint::from_digest([7; 32]),
+                        },
+                        kind: ModelKind::Relay,
+                        identifier: ModelName::from(&relay),
+                        unit: Unit::SINGLE,
+                        branch_key: None,
+                    },
+                    schema.arrow_schema(),
+                    None,
+                    Vec::new(),
+                    None,
+                );
+                let mut state = assignment
+                    .originator
+                    .take()
+                    .assured("the unit can update the relay rows");
+                runtime
+                    .apply_materialized_stream_records(&mut state, &acme, [relay_row(1, 1)])
+                    .await
+                    .assured("the unit holds acme's row");
+                let read = state.read().clone();
+                let mut changes = runtime
+                    .branch_partition_changes(&domain, &named("by_tenant"), Unit::SINGLE)
+                    .assured("the test partition is installed");
+                let mut run = RelayStateRun {
+                    runtime: runtime.clone(),
+                    domain: domain.clone(),
+                    relay,
+                    unit: Unit::SINGLE,
+                    partitioning: RelayPartitioning::Whole,
+                    state,
+                    parametrizer: Some(named("by_tenant")),
+                    moves: None,
+                };
+                let remover = nervix_primitives::task::spawn(async move {
+                    partition.publish(
+                        2,
+                        [(concrete, 1, nervix_interconnect::BranchDecisionKind::Remove)],
+                    );
+                });
+                let batch = RelayRecordBatch::single(
+                    schema.clone(),
+                    acme.clone(),
+                    relay_row(2, 2),
+                    AckSet::empty(),
+                )
+                .assured("the row builds");
+                assert!(run.apply(batch).await.is_continue());
+                remover
+                    .await
+                    .assured("Shuttle fails the execution when a model task panics");
+                changes
+                    .changed()
+                    .await
+                    .assured("the partition publishes the removal");
+                assert!(run.follow_partition().is_continue());
+                assert!(
+                    read.record(&acme).is_none(),
+                    "the unit holds no row of a branch its partition removed"
+                );
+            });
+        },
+        Some(256),
+    );
+}
+
+/// A materialized relay unit that cannot read its partition's table keeps every row and takes every
+/// write: only the table can remove a branch, so an unreadable table authorizes no deletion, and a
+/// partition owner nobody can reach never costs a value.
+#[nervix_primitives::test]
+async fn a_materialized_relay_keeps_its_rows_while_its_partition_table_cannot_be_read() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    let relay = named::<RelayName>("profiles");
+    let acme = string_branch_key("tenant", "acme");
+    let schema = test_schema(&[("value", ParseAsType::I64)]);
+    let mut assignment = runtime.replicated_materialized_stream_state(
+        RuntimeStatePlacement {
+            domain: domain.clone(),
+            state: RuntimeState::MaterializedRelay {
+                schema: SchemaFingerprint::from_digest([7; 32]),
+            },
+            kind: ModelKind::Relay,
+            identifier: ModelName::from(&relay),
+            unit: Unit::SINGLE,
+            branch_key: None,
+        },
+        schema.arrow_schema(),
+        None,
+        Vec::new(),
+        None,
+    );
+    let state = assignment
+        .originator
+        .take()
+        .expect("the unit can update the relay rows");
+    let read = state.read().clone();
+    let mut run = RelayStateRun {
+        runtime: runtime.clone(),
+        domain: domain.clone(),
+        relay,
+        unit: Unit::SINGLE,
+        partitioning: RelayPartitioning::Whole,
+        state,
+        parametrizer: Some(named("by_tenant")),
+        moves: None,
+    };
+    let batch = RelayRecordBatch::single(schema, acme.clone(), relay_row(1, 1), AckSet::empty())
+        .expect("the row builds");
+
+    assert!(run.apply(batch).await.is_continue());
+    assert!(
+        read.record(&acme).is_some(),
+        "a write the partition's table cannot confirm or deny is kept"
+    );
+    assert!(run.follow_partition().is_continue());
+    assert!(
+        read.record(&acme).is_some(),
+        "an unreadable table authorizes no deletion"
+    );
 }

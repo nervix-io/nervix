@@ -29,7 +29,8 @@ use crate::ClientDeadline;
 
 /// How long establishing a connection may take when its client leaves `connect_timeout_ms` out: for
 /// a connection a connector dials for itself, name resolution, the address attempts, TLS and the
-/// protocol handshake; for one a listener accepted, its TLS handshake.
+/// protocol handshake; for one the Syslog listener accepted, its TLS handshake, the one listener
+/// that still bounds it by this key rather than by `handshake_timeout_ms`.
 ///
 /// A policy the connector contract publishes, which a client changes through the key: generous for
 /// a peer across a wide area network, and short enough that a silent name server or an address that
@@ -291,10 +292,17 @@ pub enum DeadlineKey {
     /// TLS and the answer included.
     #[strum(serialize = "timeout_ms")]
     Timeout,
-    /// `connect_timeout_ms`: establishing a connection, name resolution, the address attempts,
-    /// TLS and the protocol's own handshake included.
+    /// `connect_timeout_ms`: establishing a connection a connector opens itself, name resolution,
+    /// the address attempts, TLS and the protocol's own handshake included. The Syslog listener
+    /// still bounds the TLS handshake of a connection it accepted by this key, until it moves to
+    /// `handshake_timeout_ms`.
     #[strum(serialize = "connect_timeout_ms")]
     ConnectTimeout,
+    /// `handshake_timeout_ms`: everything between a listener accepting a connection and that
+    /// connection being ready, TLS and the protocol's own opening handshake included. Expiry
+    /// closes that connection, and the listener goes on serving its other peers.
+    #[strum(serialize = "handshake_timeout_ms")]
+    HandshakeTimeout,
     /// `idle_timeout_ms`: silence while waiting for peer activity on an established connection,
     /// including its liveness probe; expiry closes the connection. Each entity declares its
     /// activity and whether cancellation or handoff backpressure retains the activity deadline.
@@ -377,6 +385,13 @@ mod tests {
                 },
             },
             DeclaredWait {
+                wait: "the handshake of an accepted connection",
+                bound: WaitBound::Key {
+                    key: DeadlineKey::HandshakeTimeout,
+                    omitted: OmittedDeadline::Required,
+                },
+            },
+            DeclaredWait {
                 wait: "an acknowledgement",
                 bound: WaitBound::Clause("ACK TIMEOUT"),
             },
@@ -391,6 +406,7 @@ mod tests {
             vec![
                 DeadlineKey::Timeout,
                 DeadlineKey::ConnectTimeout,
+                DeadlineKey::HandshakeTimeout,
                 DeadlineKey::IdleTimeout,
                 DeadlineKey::PoolAcquireTimeout
             ]
@@ -504,6 +520,7 @@ mod tests {
     fn each_named_key_is_one_stalled_peer_check_written_as_its_client_key() {
         assert_eq!(DeadlineKey::Timeout.key(), "timeout_ms");
         assert_eq!(DeadlineKey::ConnectTimeout.key(), "connect_timeout_ms");
+        assert_eq!(DeadlineKey::HandshakeTimeout.key(), "handshake_timeout_ms");
         assert_eq!(DeadlineKey::IdleTimeout.key(), "idle_timeout_ms");
         assert_eq!(
             DeadlineKey::PoolAcquireTimeout.key(),
@@ -518,6 +535,7 @@ mod tests {
             vec![
                 "STALLED PEER timeout_ms".to_string(),
                 "STALLED PEER connect_timeout_ms".to_string(),
+                "STALLED PEER handshake_timeout_ms".to_string(),
                 "STALLED PEER idle_timeout_ms".to_string(),
                 "STALLED PEER pool_acquire_timeout_ms".to_string()
             ]

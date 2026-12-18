@@ -21,11 +21,11 @@ use std::time::Duration;
 
 use nervix_client_core::{
     DomainClockAttachmentEndReason, DomainClockEvent, DomainClockObservedState,
-    DomainClockTickObservation, DomainName, PacedDomainClock,
+    DomainClockTickObservation, DomainName, PacedDomainClock, RestorationWait,
 };
 
 use crate::{
-    event::RestorationCause,
+    event::{RestorationCause, RestorationWaitKind, declared_retry},
     failure::{Failure, FailureKind},
 };
 
@@ -115,10 +115,20 @@ impl ClockEvent {
         }
     }
 
-    /// How long the client will wait before its next restoration attempt.
+    /// What the client waits for before its next restoration attempt.
+    pub fn restoration_wait(&self) -> Result<RestorationWaitKind, Failure> {
+        Ok(RestorationWaitKind::from(self.restoration_failure_wait()?))
+    }
+
+    /// How long the client waits before its next restoration attempt, when it waits for a declared
+    /// retry.
     pub fn restoration_retry_after(&self) -> Result<Duration, Failure> {
+        declared_retry(self.restoration_failure_wait()?)
+    }
+
+    fn restoration_failure_wait(&self) -> Result<RestorationWait, Failure> {
         match &self.event {
-            DomainClockEvent::RestorationFailed(failure) => Ok(failure.retry_after),
+            DomainClockEvent::RestorationFailed(failure) => Ok(failure.wait),
             _ => Err(self.carries_no("restoration failure")),
         }
     }

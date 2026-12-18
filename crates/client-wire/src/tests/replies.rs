@@ -1,7 +1,7 @@
 //! Replies: every reply body and disposition round trips, and malformed replies are refused.
 
 use flatbuffers::FlatBufferBuilder;
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     DomainClockPeriod, DomainClockSkew, DomainPace, DomainStatus, ModelKind, ModelName, NodeRef,
     PlacementPolicy, RequestedResourceVersion, TransactionInspection,
@@ -560,11 +560,13 @@ fn subscription_lifecycle_replies_round_trip() {
         diagnostics: Vec::new(),
     }));
     for &refusal in crate::reply::ALL_SUBSCRIPTION_REFUSALS {
-        assert_round_trips(ReplyBody::Subscribe(SubscribeOutcome {
-            disposition: SubscribeDisposition::Refused(refusal),
-            message: "relay 'orders' does not exist".to_string(),
-            diagnostics: diagnostics(),
-        }));
+        for &recovery in crate::refused_open::ALL_REFUSAL_RECOVERIES {
+            assert_round_trips(ReplyBody::Subscribe(SubscribeOutcome {
+                disposition: SubscribeDisposition::Refused { refusal, recovery },
+                message: "relay 'orders' does not exist".to_string(),
+                diagnostics: diagnostics(),
+            }));
+        }
     }
     assert_round_trips(ReplyBody::Unsubscribe(UnsubscribeOutcome {
         disposition: UnsubscribeDisposition::Deleted(subscription()),
@@ -850,4 +852,103 @@ fn replies_default_to_single_frames_under_the_default_limits() {
     .encode(&limits())
     .assured("a small reply fits the default limits");
     assert!(matches!(delivery, crate::ReplyDelivery::Frame(_)));
+}
+
+/// A producer, consumer or subscription refusal that leaves out its recovery, or carries one the
+/// schema does not declare, is refused with the field it breaks.
+#[test]
+fn a_refusal_without_a_declared_recovery_is_refused() {
+    let undeclared = wire::RefusalRecovery::ENUM_MAX
+        .checked_add(1)
+        .assured("the current refusal recoveries leave an undeclared byte");
+    for (recovery, defect) in [
+        (None, None),
+        (Some(wire::RefusalRecovery(undeclared)), Some(undeclared)),
+    ] {
+        let mut builder = FlatBufferBuilder::new();
+        let refused = wire::ProducerRefused::create(
+            &mut builder,
+            &wire::ProducerRefusedArgs {
+                refusal: Some(wire::ProducerRefusal::EndpointUnavailable),
+                recovery,
+            },
+        );
+        let message = builder.create_string("refused");
+        let outcome = wire::OpenIngestorOutcome::create(
+            &mut builder,
+            &wire::OpenIngestorOutcomeArgs {
+                disposition_type: wire::OpenIngestorDisposition::ProducerRefused,
+                disposition: Some(refused.as_union_value()),
+                message: Some(message),
+            },
+        );
+        let producer = finish_reply(
+            builder,
+            wire::ReplyBody::OpenIngestorOutcome,
+            outcome.as_union_value(),
+        );
+
+        let mut builder = FlatBufferBuilder::new();
+        let refused = wire::EmitterRefused::create(
+            &mut builder,
+            &wire::EmitterRefusedArgs {
+                refusal: Some(wire::EmitterOpenRefusal::EndpointUnavailable),
+                recovery,
+            },
+        );
+        let message = builder.create_string("refused");
+        let outcome = wire::OpenEmitterOutcome::create(
+            &mut builder,
+            &wire::OpenEmitterOutcomeArgs {
+                disposition_type: wire::OpenEmitterDisposition::EmitterRefused,
+                disposition: Some(refused.as_union_value()),
+                message: Some(message),
+            },
+        );
+        let consumer = finish_reply(
+            builder,
+            wire::ReplyBody::OpenEmitterOutcome,
+            outcome.as_union_value(),
+        );
+
+        let mut builder = FlatBufferBuilder::new();
+        let refused = wire::SubscriptionRefused::create(
+            &mut builder,
+            &wire::SubscriptionRefusedArgs {
+                refusal: Some(wire::SubscriptionRefusal::Unavailable),
+                recovery,
+            },
+        );
+        let message = builder.create_string("refused");
+        let diagnostics = builder.create_vector::<flatbuffers::WIPOffset<wire::Diagnostic>>(&[]);
+        let outcome = wire::SubscribeOutcome::create(
+            &mut builder,
+            &wire::SubscribeOutcomeArgs {
+                disposition_type: wire::SubscribeDisposition::SubscriptionRefused,
+                disposition: Some(refused.as_union_value()),
+                message: Some(message),
+                diagnostics: Some(diagnostics),
+            },
+        );
+        let subscription = finish_reply(
+            builder,
+            wire::ReplyBody::SubscribeOutcome,
+            outcome.as_union_value(),
+        );
+
+        for (frame, field) in [
+            (producer, "ProducerRefused.recovery"),
+            (consumer, "EmitterRefused.recovery"),
+            (subscription, "SubscriptionRefused.recovery"),
+        ] {
+            let expected = match defect {
+                None => WireDecodeError::MissingField { field },
+                Some(value) => WireDecodeError::UnknownEnumValue { field, value },
+            };
+            assert_eq!(
+                decode_error(ServerMessage::decode(&raw_server(frame))),
+                expected
+            );
+        }
+    }
 }

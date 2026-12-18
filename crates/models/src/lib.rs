@@ -84,6 +84,7 @@ mod mqtt_session_retirement;
 mod processor;
 mod quiesce;
 mod rebind_resource;
+mod relay_access;
 mod remote;
 mod remote_branch_key;
 mod reset_wasm_state;
@@ -457,6 +458,7 @@ pub use quiesce::{
     WaitLimit,
 };
 pub use rebind_resource::{RebindResource, RebindResourceMembers, RebindResourceSelection};
+pub use relay_access::{RelayAccess, RelayStateRead, RelayStateReadWay, RelayWrite, RelayWriteWay};
 pub use remote::{
     RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeElementValue,
     RemoteRuntimeField, RemoteRuntimeRecordMetadata, RemoteRuntimeValue,
@@ -505,9 +507,9 @@ pub use state_branch_selection::{
 };
 pub use state_inspection::{
     PartitionTransitionTotals, ProcessorStateSection, ResidentStateMemory,
-    StateInspectionBranchSelection, StateInspectionCounts, StateInspectionEntity,
-    StateInspectionOrigin, StateInspectionPosition, StateInspectionRejection, StateInspectionStage,
-    UnitPartitionCounts,
+    RotateContinuationSecret, StateInspectionBranchSelection, StateInspectionCounts,
+    StateInspectionEntity, StateInspectionOrigin, StateInspectionPosition,
+    StateInspectionRejection, StateInspectionStage, UnitPartitionCounts,
 };
 pub use state_inspection_catalog::{StateInspectionFingerprints, StateInspectionKeyCatalog};
 pub use state_inspection_settings::{

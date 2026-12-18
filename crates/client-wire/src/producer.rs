@@ -29,6 +29,7 @@ use crate::{
     common::RequestId,
     frame::{ClientFrame, EncodedFrame, ServerFrame, VerifiedFrame},
     limits::SessionLimits,
+    refused_open::RefusalRecovery,
     row::{decode_field, encode_field},
     server::finish_server_message,
     wire,
@@ -409,7 +410,11 @@ pub struct ProducerOpened {
 pub enum OpenIngestorDisposition {
     Opened(Box<ProducerOpened>),
     /// Nothing was attached.
-    Refused(ClientProducerRefusal),
+    Refused {
+        refusal: ClientProducerRefusal,
+        /// What the client waits for before it opens the producer again.
+        recovery: RefusalRecovery,
+    },
 }
 
 /// The reply to a request to open a producer.
@@ -429,11 +434,12 @@ impl OpenIngestorOutcome {
                 wire::OpenIngestorDisposition::ProducerOpened,
                 opened.encode(encoder)?,
             ),
-            OpenIngestorDisposition::Refused(refusal) => {
+            OpenIngestorDisposition::Refused { refusal, recovery } => {
                 let refused = wire::ProducerRefused::create(
                     encoder.fbb(),
                     &wire::ProducerRefusedArgs {
                         refusal: Some((*refusal).into()),
+                        recovery: Some((*recovery).into()),
                     },
                 );
                 EncodedUnion::new(wire::OpenIngestorDisposition::ProducerRefused, refused)
@@ -461,9 +467,12 @@ impl OpenIngestorOutcome {
         let disposition = if let Some(opened) = outcome.disposition_as_producer_opened() {
             OpenIngestorDisposition::Opened(Box::new(ProducerOpened::decode(decoder, opened)?))
         } else if let Some(refused) = outcome.disposition_as_producer_refused() {
-            OpenIngestorDisposition::Refused(
-                decoder.required_enumeration("ProducerRefused.refusal", refused.refusal())?,
-            )
+            OpenIngestorDisposition::Refused {
+                refusal: decoder
+                    .required_enumeration("ProducerRefused.refusal", refused.refusal())?,
+                recovery: decoder
+                    .required_enumeration("ProducerRefused.recovery", refused.recovery())?,
+            }
         } else {
             return Err(decoder.unknown_union(
                 "OpenIngestorOutcome.disposition",

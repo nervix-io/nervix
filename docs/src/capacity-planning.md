@@ -266,6 +266,8 @@ The claim does not itself resize executor pools or memory budgets.
   population reflects the TTL plus that scan latency. See [TTL](relay.md#ttl).
 - `MAX BRANCHES <n> EVICT LRU` trades branch coverage against a hard branch-population ceiling.
   Eviction drops the least recently used branch and its suspended or buffered branch-local work.
+  Rows an emitter already holds are not branch-local work: they are delivered whatever happens to
+  their branch.
   The ceiling is the parametrizer's total: each partition owner applies its partition's share, so
   `PARTITIONS 4 MAX BRANCHES 2000` holds at most 2000 live branches, 500 in each partition, and
   adding partitions divides the same total rather than raising it. Partitions start empty. A
@@ -349,8 +351,9 @@ defaults.
   number the node's memory limit will apply to. `nervix_held_memory_by_holder_bytes` breaks it down
   by kind of holder, so a sustained `relays` or `waiting_for_room` line shows where data piles up.
   The lines overlap where holders share a batch and need not add up to the total.
-  The `ingest` figure includes owned Syslog frame storage and whole HTTP and Prometheus response
-  bodies. The `emitters` figure includes OTLP export request storage.
+  The `ingest` figure includes owned Syslog frame storage, whole HTTP and Prometheus response
+  bodies and the credits of the batches client producers send. The `emitters` figure includes OTLP
+  export request storage and the deliveries client consumers have not settled.
   `DESCRIBE CLUSTER` and `SHOW NODES` show the same figures for every live node, each read when the
   command asks that node. See [Bounds and deadlines](connector-contract.md#bounds-and-deadlines).
 - `nervix_graph_node_private_state_bytes` and `nervix_graph_node_shared_state_input_bytes`

@@ -78,8 +78,8 @@ transition and how to inspect it.
        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
    ```
 
-2. **Keep the key through processing.** A parametrized relay holds the branch's presence and, when
-   materialized, its last row. Its partition buffer may carry separate batches for different
+2. **Keep the key through processing.** A parametrized relay holds the branch's part on that relay
+   and, when materialized, its last row. Its partition buffer may carry separate batches for different
    branches. A processor keeps its mutable state for each branch, such as a deduplicator's history,
    a window's retained rows or an inferencer's tensors. Processor and generator routes that
    preserve parametrization use the same parametrizer and carry the same key. A new `acme` order
@@ -90,7 +90,10 @@ transition and how to inspect it.
    preserving the input key. An emitter takes records from its source branches and keeps their
    identity through collection and delivery. A successfully emitted record leaves the graph.
 4. **Retire a branch's state.** Idle expiry and eviction retire the runtime parts for the affected
-   key under their lifecycle rules. A later record for that key can create those parts again.
+   key under their lifecycle rules. A later record for that key can create those parts again, and
+   they start empty: a deduplicator's keys, a window's rows and an inferencer's tensors ended with
+   their branch. WASM guest state is the exception:
+   [a returning key finds it](wasm-state.md#branch-ownership).
    Sending an individual record through a reingestor boundary or out of an emitter ends that
    record's path. Other records can still use the branch while it is live.
 

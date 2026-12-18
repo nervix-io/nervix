@@ -3171,15 +3171,29 @@ to its subject as it receives a Core one, so either entity reads what either
 
 Every `NATS CLIENT` requires a positive `max_message_size` in its `CONFIG` block. It is the
 maximum byte count of one incoming NATS protocol frame, including the protocol line, headers,
-payload and terminators. The same cap applies during the handshake and after reconnecting.
-Changes to the server's advertised `max_payload` cannot change this receive cap.
-Allow room for those protocol bytes when choosing a limit for a payload near the server's maximum.
+payload and terminators. The same cap applies during the handshake and after reconnecting, and no
+announcement of the server changes it.
 
-If an incoming frame exceeds the cap, the driver closes the connection before reading the whole
-frame. The ingestor stops and reports the required and configured sizes as a client error. To
-resume, correct the server's traffic or the client configuration and restart the ingestor. A
-JetStream delivery that fits this connection cap but exceeds `max_pull_bytes` still follows
-the STREAM delivery rule below.
+Each NATS server announces the largest message it accepts, its `max_payload`, 1 MiB unless its
+operator set another. A server that announces more than the client's `max_message_size` is
+refused. The refusal comes in the greeting of the first connection or of one that replaces a lost
+connection, as after the server restarts with a larger limit, before the client logs in, or in an
+update the server sends on an open connection. The ingestor using the client stops at once and
+reports a client error naming both sizes: `client receive limit exceeded: the peer announced a
+maximum message size of 8388608 bytes, configured maximum is 2097152 bytes`. It opens no further
+connection and does not try again, and the refusal is no record's error: a `NATS STREAM`
+ingestor's unacknowledged deliveries stay with its consumer. A server announcing exactly the
+client's `max_message_size` is accepted, so `'max_message_size' = 1048576` works with a server at
+its default. To resume, bring the client's `max_message_size` and the server's `max_payload` into
+line, then restart the ingestor.
+
+`max_payload` counts a message's headers and payload but not its protocol line, so a message within
+the server's limit can still arrive as a frame above `max_message_size`. Allow room for those
+protocol bytes when choosing a limit for a payload near the server's maximum. If an incoming frame
+exceeds the cap, the driver closes the connection before reading the whole frame. The ingestor
+stops and reports the required and configured sizes as a client error. To resume, correct the
+server's traffic or the client configuration and restart the ingestor. A JetStream delivery that
+fits this connection cap but exceeds `max_pull_bytes` still follows the STREAM delivery rule below.
 
 Both ingestors preserve header order, including repeated names separated by other headers.
 For headers `Trace=one`, `Route=blue`, `Trace=two` in that order, `read_header('Trace')`
@@ -3222,7 +3236,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Subscription to`: misconfigured |
 | Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, stops the instance using the client with a client error<br>messages the subscription holds ahead of the host: driver default, 65,536 messages; when full, drops what does not fit without counting it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the subscription's flush: unbounded<br>a silent connection: driver default, a ping every 60 s; the connection ends after 2 go unanswered |
-| Driver limits | None declared. |
+| Driver limits | A server that announces a larger max_payload than the client's max_message_size, when a connection opens or later on an open connection, is refused, and the instance using the client stops with a client error naming both sizes. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [NATS SUBJECT capability and mirror reference](connector-capabilities.md#nats-subject-ingest).
@@ -3322,7 +3336,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`text containing Permissions Violation for Subscription to`: misconfigured<br>`10059`: misconfigured<br>`10014`: misconfigured |
 | Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, stops the instance using the client with a client error<br>deliveries a pull request brought ahead of the host, including the original subject, acknowledgement subject, serialized headers and payload: set by max_pull_bytes; when full, holds back what fills it<br>the pull's inbox subscription, which holds one request's deliveries and two completion statuses: set by ACK PARALLEL MAX plus 2, 3 under ACK SEQUENTIAL; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the consumer lookup: driver default, 5 s request timeout<br>the answer to an acknowledgement, negative acknowledgement or terminal acknowledgement: driver default, 10 s request timeout<br>a pull request, and a silent connection: driver default, a ping every 60 s; the connection ends after 2 go unanswered<br>queueing the inbox drain on a live connection during release: `timeout_ms`; unbounded when omitted<br>taking deliveries until the driver closes the inbox during release: `timeout_ms`; unbounded when omitted<br>queueing negative acknowledgements on a live connection during release: `timeout_ms`; unbounded when omitted<br>flushing the negative acknowledgements to the socket during release: `timeout_ms`; unbounded when omitted |
-| Driver limits | A pull request asks for at most the consumer's MaxRequestBatch and waits at most its MaxRequestExpires, where its operator set them.<br>The consumer's MaxRequestMaxBytes must be at least max_pull_bytes when it is set.<br>The driver holds at most 2^61 - 1 messages on a 64-bit node, including two completion statuses, so a pull request asks for at most 2^61 - 3 deliveries.<br>The release waits share one timeout_ms if set. Loss of the original connection also ends the release. |
+| Driver limits | A pull request asks for at most the consumer's MaxRequestBatch and waits at most its MaxRequestExpires, where its operator set them.<br>The consumer's MaxRequestMaxBytes must be at least max_pull_bytes when it is set.<br>The driver holds at most 2^61 - 1 messages on a 64-bit node, including two completion statuses, so a pull request asks for at most 2^61 - 3 deliveries.<br>The release waits share one timeout_ms if set. Loss of the original connection also ends the release.<br>A server that announces a larger max_payload than the client's max_message_size, when a connection opens or later on an open connection, is refused, and the instance using the client stops with a client error naming both sizes. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
 
 See the [NATS STREAM capability and mirror reference](connector-capabilities.md#nats-stream-ingest).
@@ -3459,10 +3473,10 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | none |
 | Acknowledgement confirmation | none |
 | External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
-| Buffers | connections a listening socket holds from the peers that connect to it, each counted from its accept, handshake included, until it closes; one beyond the ceiling is accepted and closed at once: set by max_connections; when full, immediately refuses the request for its sender to retry<br>the message a peer is sending, every frame of it with the driver's handle for each frame, per connection, across at most max_connections connections of a listening socket or the one connection of a connecting socket: set by max_message_size; when exceeded, closes only that peer's session |
-| Network waits | connecting, retried without limit: unbounded<br>the ZMTP handshake: unbounded<br>receiving the next message: unbounded |
+| Buffers | connections a listening socket holds from the peers that connect to it, each counted from its accept, handshake included, until it closes; one beyond the ceiling is accepted and closed at once, and one that has not completed its handshake within handshake_timeout_ms is closed then: set by max_connections; when full, immediately refuses the request for its sender to retry<br>the message a peer is sending, every frame of it with the driver's handle for each frame, per connection, across at most max_connections connections of a listening socket or the one connection of a connecting socket: set by max_message_size; when exceeded, closes only that peer's session |
+| Network waits | connecting, retried without limit: unbounded<br>the ZMTP handshake of a connecting socket: unbounded<br>the ZMTP handshake of a peer a listening socket accepted: `handshake_timeout_ms`; required<br>accepting again after an accept failed for a reason of the listening socket's own, such as running out of file descriptors: node setting `--listener-accept-retry-delay`; at the bound, accepts again<br>receiving the next message: unbounded |
 | Driver limits | The driver has no heartbeat.<br>The driver retries a refused connection by itself, without limit and with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt.<br>A listening socket notices that a peer closed its connection while the ingestor reads, and only then frees the connection's place. |
-| Stalled-peer checks | None: no client deadline key bounds a wait. |
+| Stalled-peer checks | `STALLED PEER handshake_timeout_ms` |
 
 See the [ZEROMQ PULL capability and mirror reference](connector-capabilities.md#zeromq-pull-ingest).
 <!-- connector-matrix:ingest-zeromq-pull:end -->
@@ -3514,12 +3528,27 @@ closes its connection gives its place back as soon as the socket notices, which 
 ingestor reads. The socket therefore holds at most `max_connections` messages of
 `max_message_size` bytes, as the **Buffers** row above declares.
 
-The ingestor reads no deadline key: a `ZEROMQ` client's `timeout_ms` and `connect_timeout_ms` bound
-only an emitter's waits. A connecting socket connects when the ingestor starts. The driver retries a
-refused connection on its own, without limit, about 1.4 s after the first refusal and then at most
-about 5.4 s apart, as its driver limits declare, and waits for the peer's ZMTP handshake without a
-deadline. Until a peer accepts, `DESCRIBE INGESTOR` shows the ingestor not ready, and the refused
-attempts are not reported as a transient error. Any other failure to bind or connect, such as
+A listening client also sets `handshake_timeout_ms`, the time each peer has, from the moment the
+socket accepts its connection, to complete its ZMTP handshake: its greeting and its `READY`
+command. The key has no default: `CREATE CLIENT` refuses a listening client without it or with a
+value that is not a positive whole number of milliseconds, and refuses the key on a connecting
+client, which accepts no peer. A peer that has not completed its handshake by then, such as a port
+scanner, a health check that only opens the port or a hung process, has its connection closed,
+which gives its place back, and the driver logs the peer's address and the timeout at debug level.
+The ingestor keeps reading its other peers meanwhile. Without the bound, a few programs that
+connect and say nothing would hold every place, and every real peer would be closed at once.
+
+When an accept fails for a reason of the listening socket's own, such as the process running out of
+file descriptors, the socket waits the node's `--listener-accept-retry-delay`, the pause every
+listener of the node takes, before it accepts again. An accept that failed because of the arriving
+connection alone, a peer that reset its connection before the socket took it, is retried at once.
+
+The ingestor reads no other deadline key: a `ZEROMQ` client's `timeout_ms` and `connect_timeout_ms`
+bound only an emitter's waits. A connecting socket connects when the ingestor starts. The driver
+retries a refused connection on its own, without limit, about 1.4 s after the first refusal and
+then at most about 5.4 s apart, as its driver limits declare, and waits for the peer's ZMTP
+handshake without a deadline. Until a peer accepts, `DESCRIBE INGESTOR` shows the ingestor not
+ready, and the refused attempts are not reported as a transient error. Any other failure to bind or connect, such as
 another socket holding the address or a host name that does not resolve, is the ingestor's
 transient error. The ingestor then opens a new socket on its [retry cadence](#retry-cadence), the
 node's reconnect policy. A stop or a quiesce change ends a connection attempt that is still waiting.

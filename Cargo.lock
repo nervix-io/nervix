@@ -678,7 +678,7 @@ dependencies = [
 [[package]]
 name = "async-nats"
 version = "0.49.1"
-source = "git+https://github.com/nervix-io/nats.rs.git?rev=f5d1603b99b63832eddfbbfeeaaeeb2c363c5807#f5d1603b99b63832eddfbbfeeaaeeb2c363c5807"
+source = "git+https://github.com/nervix-io/nats.rs.git?rev=58f6def6b1c7c313934ff2195a12a04fe029e0cb#58f6def6b1c7c313934ff2195a12a04fe029e0cb"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -4475,7 +4475,7 @@ checksum = "17e2ac29387b1aa07a1e448f7bb4f35b500787971e965b02842b900afa5c8f6f"
 [[package]]
 name = "h2"
 version = "0.4.21"
-source = "git+https://github.com/nervix-io/h2.git?rev=1799e262b00fdaa5c74ba1a5e49d3812f5c70f5e#1799e262b00fdaa5c74ba1a5e49d3812f5c70f5e"
+source = "git+https://github.com/nervix-io/h2.git?rev=36781ab409b9e7f097b24db8d468c1111a78dcea#36781ab409b9e7f097b24db8d468c1111a78dcea"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -6865,10 +6865,6 @@ name = "nervix-branches"
 version = "0.1.0-dev"
 dependencies = [
  "ahash",
- "alloc_count",
- "bolero",
- "criterion 0.5.1",
- "imbl",
  "indexmap 2.14.2",
  "meticulous",
  "nervix-models",
@@ -6908,6 +6904,7 @@ dependencies = [
  "nervix-plexus",
  "nervix-primitives",
  "nervix-recovery",
+ "nervix-storage-keys",
  "reedline",
  "rpassword",
  "serde_json",
@@ -7401,6 +7398,7 @@ dependencies = [
 name = "nervix-connector-nats"
 version = "0.1.0-dev"
 dependencies = [
+ "arch-into",
  "async-nats",
  "async-trait",
  "bolero",
@@ -8588,6 +8586,7 @@ dependencies = [
  "nervix-crypto",
  "nervix-model-harness",
  "nervix-primitives",
+ "nervix-recovery",
  "serde",
  "serde_json",
  "strum 0.26.3",
@@ -8603,7 +8602,6 @@ version = "0.1.0-dev"
 dependencies = [
  "arch-into",
  "blake3",
- "clap",
  "combine",
  "error-stack",
  "hickory-proto 0.26.3",
@@ -15615,7 +15613,7 @@ dependencies = [
 [[package]]
 name = "zeromq"
 version = "0.4.1"
-source = "git+https://github.com/nervix-io/zmq.rs.git?rev=775ff3209f45e885a4fac8b814caa0172fd63f3a#775ff3209f45e885a4fac8b814caa0172fd63f3a"
+source = "git+https://github.com/nervix-io/zmq.rs.git?rev=311e6119b0d277d40960673044c3ea257bbc8871#311e6119b0d277d40960673044c3ea257bbc8871"
 dependencies = [
  "async-trait",
  "asynchronous-codec",

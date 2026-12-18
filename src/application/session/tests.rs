@@ -27,9 +27,10 @@ use nervix_client_wire::{
     DomainClockAttachDisposition, DomainClockAttachRefusal, DomainClockAttachmentEndReason,
     DomainClockDetachDisposition, EmitterOpenRefusal, LeaderRedirect as WireLeaderRedirect,
     OpenEmitterDisposition, OpenEmitterRequest, OpenIngestorDisposition, OpenIngestorRequest,
-    ReplyBody, RequestId, RequestRejection, RowSchema, ServerEvent, ServerFrame, ServerMessage,
-    SessionLimitSettings, SessionLimits, SubscribeDisposition, SubscribeOutcome, SubscribeRequest,
-    SubscriptionRefusal, SubscriptionType, TransferAssembly, VerifiedFrame,
+    RefusalRecovery, RefusedOpenAvailable, RefusedOpenKind, ReplyBody, RequestId, RequestRejection,
+    RowSchema, ServerEvent, ServerFrame, ServerMessage, SessionLimitSettings, SessionLimits,
+    SubscribeDisposition, SubscribeOutcome, SubscribeRequest, SubscriptionRefusal,
+    SubscriptionType, TransferAssembly, VerifiedFrame,
 };
 use nervix_models::{
     ClientConsumerLimits, ClientProducerLimits, ClientProducerRefusal, DomainClockObservation,
@@ -175,6 +176,24 @@ impl SessionUnderTest {
         }
     }
 
+    /// The next announcement that a refused open can be sent again. Replies and other events
+    /// before it are skipped.
+    async fn refused_open_available(&mut self) -> RefusedOpenAvailable {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let frame = nervix_primitives::time::timeout(REPLY_TIMEOUT, self.outbound.next())
+                .await
+                .assured("the session announces within the deadline")
+                .assured("the session sends until the test closes it");
+            let frame = VerifiedFrame::<ServerFrame>::verify(frame.into_bytes(), &self.limits)
+                .assured("the session sends verified frames");
+            let message = ServerMessage::decode(&frame).assured("a server frame decodes");
+            if let ServerMessage::Event(ServerEvent::RefusedOpenAvailable(available)) = message {
+                return available;
+            }
+        }
+    }
+
     async fn close(self) {
         self.inbound
             .send(InboundFrame::Closed)
@@ -260,17 +279,42 @@ async fn endpoint_opens_remain_retryable_until_committed_state_is_admitted() {
         match body {
             ReplyBody::OpenIngestor(outcome) => assert_eq!(
                 outcome.disposition,
-                OpenIngestorDisposition::Refused(ClientProducerRefusal::EndpointUnavailable)
+                OpenIngestorDisposition::Refused {
+                    refusal: ClientProducerRefusal::EndpointUnavailable,
+                    recovery: RefusalRecovery::Announced,
+                }
             ),
             ReplyBody::OpenEmitter(outcome) => assert_eq!(
                 outcome.disposition,
-                OpenEmitterDisposition::Refused(EmitterOpenRefusal::EndpointUnavailable)
+                OpenEmitterDisposition::Refused {
+                    refusal: EmitterOpenRefusal::EndpointUnavailable,
+                    recovery: RefusalRecovery::Announced,
+                }
             ),
             outcome => panic!("expected a typed endpoint refusal, received {outcome:?}"),
         }
     }
     admit(&service).await;
     assert!(service.inner.runtime_admission.is_admitted());
+    // The admission ends both refusals' waits: each is announced once, naming its open.
+    let mut announced = Vec::new();
+    for _ in 0..2 {
+        announced.push(session.refused_open_available().await);
+    }
+    announced.sort_by_key(|available| available.request_id);
+    assert_eq!(
+        announced,
+        [
+            RefusedOpenAvailable {
+                kind: RefusedOpenKind::Producer,
+                request_id: request_id(1),
+            },
+            RefusedOpenAvailable {
+                kind: RefusedOpenKind::Consumer,
+                request_id: request_id(2),
+            },
+        ]
+    );
     for (id, request) in [(3, producer), (4, consumer)] {
         session.send(&ClientMessage {
             request_id: request_id(id),
@@ -281,11 +325,17 @@ async fn endpoint_opens_remain_retryable_until_committed_state_is_admitted() {
         match body {
             ReplyBody::OpenIngestor(outcome) => assert_eq!(
                 outcome.disposition,
-                OpenIngestorDisposition::Refused(ClientProducerRefusal::DomainStopped)
+                OpenIngestorDisposition::Refused {
+                    refusal: ClientProducerRefusal::DomainStopped,
+                    recovery: RefusalRecovery::Retry,
+                }
             ),
             ReplyBody::OpenEmitter(outcome) => assert_eq!(
                 outcome.disposition,
-                OpenEmitterDisposition::Refused(EmitterOpenRefusal::DomainStopped)
+                OpenEmitterDisposition::Refused {
+                    refusal: EmitterOpenRefusal::DomainStopped,
+                    recovery: RefusalRecovery::Retry,
+                }
             ),
             outcome => panic!("expected a committed domain refusal, received {outcome:?}"),
         }
@@ -461,6 +511,7 @@ async fn registration_refuses_a_duplicate_and_every_request_beyond_the_limit() {
         selection,
         producers: SessionProducers::default(),
         consumers: super::consumers::SessionConsumers::default(),
+        refused_opens: super::refused_opens::RefusedOpens::default(),
     };
 
     shared
@@ -630,7 +681,10 @@ async fn a_subscription_statement_the_parser_rejects_is_refused_at_its_rejected_
     };
     assert_eq!(
         outcome.disposition,
-        SubscribeDisposition::Refused(SubscriptionRefusal::InvalidStatement)
+        SubscribeDisposition::Refused {
+            refusal: SubscriptionRefusal::InvalidStatement,
+            recovery: RefusalRecovery::Retry,
+        }
     );
     assert_eq!(outcome.message, "parse error");
     let [diagnostic] = outcome.diagnostics.as_slice() else {
@@ -1084,7 +1138,11 @@ async fn admit(service: &SessionServiceImpl) {
 
 /// The refusal a node that has not proved it caught up answers in place of a terminal refusal.
 fn catching_up(outcome: &SubscribeOutcome) -> bool {
-    outcome.disposition == SubscribeDisposition::Refused(SubscriptionRefusal::Unavailable)
+    outcome.disposition
+        == SubscribeDisposition::Refused {
+            refusal: SubscriptionRefusal::Unavailable,
+            recovery: RefusalRecovery::Announced,
+        }
         && outcome.message == "the serving node is catching up with committed domain state"
 }
 
@@ -1112,16 +1170,30 @@ async fn a_subscription_is_refused_by_what_the_committed_state_lacks_once_its_no
     );
 
     admit(&service).await;
+    // The second refusal replaced the first of the same name, and the admission ends its wait.
+    assert_eq!(
+        session.refused_open_available().await,
+        RefusedOpenAvailable {
+            kind: RefusedOpenKind::Subscription,
+            request_id: request_id(2),
+        }
+    );
     let missing_domain = session.subscribe(3, "absent", statement, None).await;
     assert_eq!(
         missing_domain.disposition,
-        SubscribeDisposition::Refused(SubscriptionRefusal::DomainNotFound)
+        SubscribeDisposition::Refused {
+            refusal: SubscriptionRefusal::DomainNotFound,
+            recovery: RefusalRecovery::Retry,
+        }
     );
     assert_eq!(missing_domain.message, "domain 'absent' does not exist");
     let missing_relay = session.subscribe(4, "default", statement, None).await;
     assert_eq!(
         missing_relay.disposition,
-        SubscribeDisposition::Refused(SubscriptionRefusal::RelayNotFound)
+        SubscribeDisposition::Refused {
+            refusal: SubscriptionRefusal::RelayNotFound,
+            recovery: RefusalRecovery::Retry,
+        }
     );
     assert_eq!(
         missing_relay.message,
@@ -1169,7 +1241,10 @@ async fn a_restoration_expecting_another_schema_than_its_relay_announces_is_refu
         .await;
     assert_eq!(
         changed.disposition,
-        SubscribeDisposition::Refused(SubscriptionRefusal::RelayChanged)
+        SubscribeDisposition::Refused {
+            refusal: SubscriptionRefusal::RelayChanged,
+            recovery: RefusalRecovery::Retry,
+        }
     );
     assert_eq!(
         changed.message,
@@ -1188,7 +1263,10 @@ async fn a_restoration_expecting_another_schema_than_its_relay_announces_is_refu
         .await;
     assert_eq!(
         filtered.disposition,
-        SubscribeDisposition::Refused(SubscriptionRefusal::InvalidFilter),
+        SubscribeDisposition::Refused {
+            refusal: SubscriptionRefusal::InvalidFilter,
+            recovery: RefusalRecovery::Retry,
+        },
         "{filtered:?}"
     );
 
@@ -1198,7 +1276,10 @@ async fn a_restoration_expecting_another_schema_than_its_relay_announces_is_refu
     let in_transaction = session.subscribe(6, "default", statement, None).await;
     assert_eq!(
         in_transaction.disposition,
-        SubscribeDisposition::Refused(SubscriptionRefusal::InTransaction)
+        SubscribeDisposition::Refused {
+            refusal: SubscriptionRefusal::InTransaction,
+            recovery: RefusalRecovery::Retry,
+        }
     );
     assert_eq!(in_transaction.message, super::SESSION_LOCAL_IN_TRANSACTION);
 
@@ -1319,6 +1400,7 @@ async fn a_request_that_asked_for_progress_is_reported_until_its_terminal_reply(
         selection,
         producers: SessionProducers::default(),
         consumers: super::consumers::SessionConsumers::default(),
+        refused_opens: super::refused_opens::RefusedOpens::default(),
     });
     let interval = nervix_client_wire::ProgressInterval::new(std::time::Duration::from_millis(100))
         .assured("100 ms is the shortest interval the protocol allows");

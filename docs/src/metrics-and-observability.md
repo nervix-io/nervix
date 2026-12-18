@@ -487,19 +487,23 @@ lifetimes when a broker stops answering.
 - `nervix_held_memory_bytes`: the bytes this node's graphs hold, in motion and at rest, with
   every Arrow buffer that batches share counted once: the batches in relays, route and collect
   buffers, ingest groups and their payloads before decoding (for an answer read as it arrives,
-  the bytes it has not decoded yet), batches waiting for room in a relay
-  and a forwarder's pending batch, deliveries between nodes (the sender's encoded body, and on the
-  receiver the body, the room to decode it and the decoded batch), emitters' buffered records and
-  what they prepared from them, and generators' output. A buffer counts from the moment its batch
-  is made or reaches its first counted holder until the buffer is freed, so memory that work
-  outside these holders still keeps alive, such as a processor working on a batch, stays in it.
+  the bytes it has not decoded yet), the credit of each batch a client producer sends, on the node
+  serving the producer and on the node running its ingestor, until the batch's outcome, batches
+  waiting for room in a relay and a forwarder's pending batch, deliveries between nodes (the
+  sender's encoded body, and on the receiver the body, the room to decode it and the decoded
+  batch), emitters' buffered records and what they prepared from them, a client consumer's
+  deliveries included until its application settles them, and generators' output. A buffer counts
+  from the moment its batch is made or reaches its first counted holder until the buffer is freed,
+  so memory that work outside these holders still keeps alive, such as a processor working on a
+  batch, stays in it.
   The total also covers resident state and the temporary reservation for a lookup's long line.
 - `nervix_held_memory_by_holder_bytes`: what the holders of one kind hold now, by `holder`
   (`ingest`, `buffers`, `relays`, `waiting_for_room`, `deliveries`, `emitters`, `generators`,
   `state`). A line counts the bytes a batch's columns carry, the visible part of each column and its
-  watermark columns; a delivery counts the memory charge it holds. A batch that two kinds hold
-  counts in both lines, and memory only other work keeps alive counts in none, so the lines need
-  not add up to `nervix_held_memory_bytes`. No label names a branch.
+  watermark columns; a delivery counts the memory charge it holds, and a client producer's batch
+  the credit it holds. A batch that two kinds hold counts in both lines, and memory only other work
+  keeps alive counts in none, so the lines need not add up to `nervix_held_memory_bytes`. No label
+  names a branch.
   The `state` holder covers stateful processors, materialized relay records, retained
   publications and loaded lookup tables. It includes distinct Arrow backing allocations held by
   state on this server and a lookup reader's long-line reservation while the reader holds it.
@@ -564,6 +568,14 @@ Control-plane configuration:
   (leadership, registry synchronization, resumption, recovery and expiry), `archive_retention` and
   `restore_staging`. A loop runs a pass only when an event changed what it would do or something it
   keeps became due, so on an idle node none of the three counts rises.
+- `nervix_control_plane_node_loss_proposals_total{ruling="...",outcome="..."}` counts the changes
+  to the recorded node loss verdicts that the scraped node's loss judge proposed while it led, since
+  it started. `ruling` is `record` (a member's recorded run is lost) or `withdraw` (that verdict),
+  and `outcome` is `applied`, or `refused` when consensus took nothing of the proposal. After a
+  refusal for a lease the leader could not confirm or a full retained log, the judge proposes
+  nothing more until that clears or leadership or membership changes, so a leader cut off from the
+  majority counts one `refused` proposal however long the cut lasts.
+  [Judging A Run Lost](./interconnect.md#judging-a-run-lost) describes the judge.
 
 Consensus retention:
 
@@ -1158,8 +1170,9 @@ snapshotted and replicated without retaining the observations themselves.
 
 Nervix maintains internal metric state for `DESCRIBE`, edge statistics, and runtime recovery.
 Stateful processor summaries may use their node-owned snapshot path. Relay metrics are different:
-the relay owner is their sole authority, and buffer, traffic, concrete-presence, and branch-local
-relay summaries are neither persisted nor replicated.
+the relay owner is their sole authority, and buffer, traffic and branch-local relay summaries are
+neither persisted nor replicated. Whether a branch exists is the parametrizer partition's table,
+which the partition persists and replicates itself.
 
 `DESCRIBE RELAY` and `DESCRIBE RELAY ... WHERE (...)` are routed to that authority. A planned move
 fences the moved subgraph, drains admitted work, and activates the committed revision before the

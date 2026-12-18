@@ -23,7 +23,12 @@ the checkout set and rebuild them, so `run` starts each test executable itself, 
 is what the workspace's tests and their libraries read of Cargo's environment at run time, and with
 the loader's path Cargo gives them, because a procedural macro crate's tests link the toolchain's
 `libstd`. Unlike `cargo test` it goes on after a failure, so one run names every test executable
-that failed.
+that failed. The sizing owner, `scripts/build_parallelism.py`, grants the CPUs an executable may
+use, and libtest runs one test per granted CPU. In measured mode the grant follows the machine's
+load, so `run` asks right before each executable starts. In full and cautious mode it does not, so
+`run` asks once, right before the first executable, and keeps that grant for the whole run. A
+`RUST_TEST_THREADS` the caller set is the explicit override, and a test's own `--test-threads`
+contract still wins.
 """
 
 from __future__ import annotations
@@ -37,6 +42,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from scripts import build_parallelism
 from scripts import scenario_shards as shards
 
 ROOT = shards.ROOT
@@ -222,6 +228,7 @@ def run(root: Path) -> None:
     programs = read_programs(root)
     loader_path = library_path(root)
     failed = []
+    size: build_parallelism.RunnerSize | None = None
     for index, program in enumerate(programs, start=1):
         print(f"[{index}/{len(programs)}] {program.executable} in {program.directory}", flush=True)
         directory = root / program.directory
@@ -230,6 +237,13 @@ def run(root: Path) -> None:
             environment["NERVIX_CLIENT_RUBY_TEST_ARTIFACTS"] = str(root / RUBY_ARTIFACTS)
         if program.directory == "crates/client-jvm":
             environment["NERVIX_CLIENT_JVM_TEST_ARTIFACTS"] = str(root / JVM_ARTIFACTS)
+        if not environment.get(build_parallelism.TEST_THREADS_ENV):
+            if size is None or size.follows_load:
+                try:
+                    size = build_parallelism.size_runner(f"unit tests {Path(program.executable).name}")
+                except ValueError as error:
+                    raise shards.ShardError(str(error)) from error
+            environment[build_parallelism.TEST_THREADS_ENV] = str(size.cpus)
         completed = subprocess.run([str(root / program.executable)], cwd=directory, env=environment)
         if completed.returncode != 0:
             failed.append(f"{program.executable} exited {completed.returncode}")

@@ -245,8 +245,10 @@ verified frame as a read-only `IO::Buffer`; `get_string` makes a binary copy (R-
 
 `INTERRUPTED` reports a lost session. Restoration opens a new generation without your resubmitting
 the statement. `RESTORATION_FAILED` reports a temporary refusal with its typed cause, message and
-retry wait; keep the subscription while the client retries. This example's transport relay and
-scenario action inject that refusal before the included recovery checks:
+`RestorationWait`: `ANNOUNCEMENT`, `TRANSACTION_END`, `REQUEST_ANSWERED` or a declared `RETRY`, the
+only wait whose `retry_after_nanos` is not `nil`. Keep the subscription while the client retries.
+This example's transport relay and scenario action inject a refusal nothing announces before the
+included recovery checks:
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/subscriptions_test.rb:subscription_restoration}}
@@ -289,9 +291,11 @@ to the generation and paced mapping it names:
 ```
 
 A session gap reports `INTERRUPTED`. If the next session temporarily refuses the attachment,
-`RESTORATION_FAILED` carries a `RestorationFailure` with its typed cause, message and positive retry
-wait in nanoseconds. The library keeps the attachment desired and retries until a `STATE` reports
-its restoration. The suite provokes an `IN_TRANSACTION` refusal before these checks:
+`RESTORATION_FAILED` carries a `RestorationFailure` with its typed cause, message and wait; a
+transaction's refusal waits for `TRANSACTION_END` and has no retry length; a session that holds no
+transaction sends it again at once. The library keeps the attachment desired and attaches it again
+once the wait ends, until a `STATE` reports its restoration. The suite provokes an `IN_TRANSACTION`
+refusal of a session that holds no transaction before these checks:
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/clocks_test.rb:clock_restoration_failed}}

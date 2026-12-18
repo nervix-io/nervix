@@ -81,7 +81,9 @@ pub use domain_clock::DomainClock;
 pub use endpoint::{
     EndpointState, OpenRefusal, Reopen, ReopenReason, Window, WindowKind, credit, nanos,
 };
-pub use event::{CellState, EndReason, Event, EventKind, RestorationCause};
+pub use event::{
+    CellState, EndReason, Event, EventKind, RestorationCause, RestorationWaitKind, declared_retry,
+};
 pub use failure::{Failure, FailureKind};
 pub use fields::Fields;
 pub use notice::{Notice, NoticeKind, NoticeLevel};

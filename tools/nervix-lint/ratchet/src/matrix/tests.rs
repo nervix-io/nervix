@@ -107,30 +107,54 @@ fn a_failed_configuration_starts_no_later_one_and_awaits_every_started_child() {
 }
 
 #[test]
-fn job_limits_honor_explicit_then_environment_then_default_and_refuse_invalid_counts() {
+fn job_limits_honor_explicit_then_environment_then_the_owner_grant_and_refuse_invalid_counts() {
+    let missing = || Err(std::env::VarError::NotPresent);
     let mut options = options();
     assert_eq!(
         options
-            .jobs_from(Ok("8".into()))
+            .jobs_from(Ok("8".into()), Ok("16".into()))
             .assured("the explicit bound wins"),
         2
     );
     options.jobs = None;
     assert_eq!(
         options
-            .jobs_from(Err(std::env::VarError::NotPresent))
-            .assured("the default is bounded"),
-        4
-    );
-    assert_eq!(
-        options
-            .jobs_from(Ok("3".into()))
+            .jobs_from(Ok("3".into()), Ok("16".into()))
             .assured("the environment chooses the bound"),
         3
     );
-    for invalid in ["0", "-1", "no"] {
-        assert!(options.jobs_from(Ok(invalid.into())).is_err());
+    // One configuration for every four granted CPUs, rounded up: the idle 16-CPU CI runner keeps
+    // its four, an idle 24-CPU workstation runs six, and a busy one with six idle CPUs runs two.
+    for (granted_cpus, jobs) in [("16", 4), ("24", 6), ("6", 2), ("5", 2), ("4", 1), ("1", 1)] {
+        assert_eq!(
+            options
+                .jobs_from(missing(), Ok(granted_cpus.into()))
+                .assured("the owner's grant sizes the matrix"),
+            jobs,
+            "{granted_cpus} CPUs"
+        );
+        assert_eq!(
+            options
+                .jobs_from(Ok(String::new()), Ok(granted_cpus.into()))
+                .assured("an empty explicit count is unset"),
+            jobs
+        );
     }
+    for invalid in ["0", "-1", "no"] {
+        assert!(
+            options
+                .jobs_from(Ok(invalid.into()), Ok("16".into()))
+                .is_err()
+        );
+        assert!(options.jobs_from(missing(), Ok(invalid.into())).is_err());
+    }
+    assert!(matches!(
+        options.jobs_from(missing(), missing()),
+        Err(report) if matches!(
+            report.current_context(),
+            Error::Options { issue: Issue::GrantedCpus }
+        )
+    ));
 }
 
 #[test]

@@ -5,8 +5,7 @@ on:
     types: [opened, synchronize, reopened, labeled, unlabeled]
 
 env:
-  # Boat machines set en_US.UTF-8, whose collation orders `sort` output differently. Keep the
-  # C.UTF-8 locale of GitHub's runner image, which the scripts and their tests expect.
+  # Keep the C.UTF-8 locale that the scripts and their tests expect.
   LC_ALL: C.UTF-8
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   # scripts/kache_remote.py lets each job's local store hold a quarter of its cache volume, so a
@@ -88,7 +87,7 @@ jobs:
 
   checks:
     name: checks (${{ matrix.shard }} of ${{ strategy.job-total }})
-    runs-on: boat-xlarge
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     # Shard 1's cold Clippy matrix exceeded two hours twice, while shard 2 finished
     # with only two minutes left. Give both complete validations room to finish.
     timeout-minutes: 240
@@ -139,7 +138,7 @@ jobs:
 
       - name: Configure cargo
         run: |
-          # A machine whose rustup is installed system-wide, as on Boat, has no Cargo home yet.
+          # A machine with system-wide rustup may have no Cargo home yet.
           mkdir -p ~/.cargo
           tee <<EOF > ~/.cargo/config.toml
           [target.x86_64-unknown-linux-gnu]
@@ -170,8 +169,7 @@ jobs:
       - name: Install ghokin
         run: python3 scripts/install_go_ci_tool.py ghokin "${RUNNER_TEMP}/go-tool-bootstrap"
 
-      # Boat's base image has Ubuntu's git 2.43, and the test selection passes `--no-lazy-fetch`,
-      # which git 2.44 added. GitHub's runner image takes the current git from this PPA too.
+      # The test selection needs Git 2.44's `--no-lazy-fetch`.
       - name: Install the current git
         run: |
           set -euo pipefail
@@ -219,11 +217,11 @@ jobs:
       - name: Start kache remote
         env:
           KACHE_MANIFEST_KEY: ${{ github.job }}-${{ matrix.shard }}-${{ runner.os }}-${{ runner.arch }}
-          KACHE_S3_BUCKET: ${{ secrets.KACHE_EU_BUCKET }}
+          KACHE_S3_BUCKET: ${{ vars.KACHE_BUCKET }}
           KACHE_S3_REGION: ${{ vars.KACHE_BUCKET_REGION }}
-          KACHE_S3_ENDPOINT: ${{ secrets.KACHE_EU_BUCKET_ENDPOINT }}
-          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_EU_BUCKET_ACCESS_KEY_ID }}
-          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_EU_BUCKET_SECRET_ACCESS_KEY }}
+          KACHE_S3_ENDPOINT: ${{ vars.KACHE_BUCKET_ENDPOINT }}
+          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_BUCKET_ACCESS_KEY_ID }}
+          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_BUCKET_SECRET_ACCESS_KEY }}
         run: python3 scripts/kache_remote.py start
 
       - name: Start recording runner load
@@ -267,8 +265,7 @@ jobs:
           phase: finish
           artifact-name: runner-load-checks-${{ matrix.shard }}
 
-      # The docs worker's tests run under Node.js. Boat's own Node.js comes from nvm, which a job's
-      # shell may not load.
+      # The docs worker's tests use the pinned Node.js version.
       - name: Setup Node.js for the docs worker's tests
         if: matrix.shard == 2
         uses: actions/setup-node@v4
@@ -327,7 +324,7 @@ jobs:
     name: diagnostic-evidence
     needs: [test-selection]
     if: needs.test-selection.outputs.tests-required == 'true'
-    runs-on: boat-xlarge
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
     permissions:
       contents: read
@@ -365,7 +362,7 @@ jobs:
 
       - name: Configure cargo
         run: |
-          # A machine whose rustup is installed system-wide, as on Boat, has no Cargo home yet.
+          # A machine with system-wide rustup may have no Cargo home yet.
           mkdir -p ~/.cargo
           tee <<EOF > ~/.cargo/config.toml
           [target.x86_64-unknown-linux-gnu]
@@ -384,11 +381,11 @@ jobs:
       - name: Start kache remote
         env:
           KACHE_MANIFEST_KEY: ${{ github.job }}-${{ runner.os }}-${{ runner.arch }}
-          KACHE_S3_BUCKET: ${{ secrets.KACHE_EU_BUCKET }}
+          KACHE_S3_BUCKET: ${{ vars.KACHE_BUCKET }}
           KACHE_S3_REGION: ${{ vars.KACHE_BUCKET_REGION }}
-          KACHE_S3_ENDPOINT: ${{ secrets.KACHE_EU_BUCKET_ENDPOINT }}
-          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_EU_BUCKET_ACCESS_KEY_ID }}
-          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_EU_BUCKET_SECRET_ACCESS_KEY }}
+          KACHE_S3_ENDPOINT: ${{ vars.KACHE_BUCKET_ENDPOINT }}
+          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_BUCKET_ACCESS_KEY_ID }}
+          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_BUCKET_SECRET_ACCESS_KEY }}
         run: python3 scripts/kache_remote.py start
 
       - name: Start recording runner load
@@ -471,9 +468,9 @@ jobs:
     name: deloxide (${{ matrix.selection }})
     # Temporary CI policy: re-enabling execution requires an explicit user decision.
     if: ${{ false }}
-    runs-on: boat-xlarge
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     # Setup, then at most the lane's bound, the qualification's bound and the reserve the uploads
-    # and the kache report keep after them, within the six hours a Boat CI job may run.
+    # and the kache report keep after them, within this job's six-hour limit.
     timeout-minutes: 360
     strategy:
       # Each selection's verdict and evidence stand on their own.
@@ -511,7 +508,7 @@ jobs:
 
       - name: Configure cargo
         run: |
-          # A machine whose rustup is installed system-wide, as on Boat, has no Cargo home yet.
+          # A machine with system-wide rustup may have no Cargo home yet.
           mkdir -p ~/.cargo
           tee <<EOF > ~/.cargo/config.toml
           [target.x86_64-unknown-linux-gnu]
@@ -564,11 +561,11 @@ jobs:
       - name: Start kache remote
         env:
           KACHE_MANIFEST_KEY: ${{ github.job }}-${{ matrix.selection }}-${{ runner.os }}-${{ runner.arch }}
-          KACHE_S3_BUCKET: ${{ secrets.KACHE_EU_BUCKET }}
+          KACHE_S3_BUCKET: ${{ vars.KACHE_BUCKET }}
           KACHE_S3_REGION: ${{ vars.KACHE_BUCKET_REGION }}
-          KACHE_S3_ENDPOINT: ${{ secrets.KACHE_EU_BUCKET_ENDPOINT }}
-          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_EU_BUCKET_ACCESS_KEY_ID }}
-          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_EU_BUCKET_SECRET_ACCESS_KEY }}
+          KACHE_S3_ENDPOINT: ${{ vars.KACHE_BUCKET_ENDPOINT }}
+          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_BUCKET_ACCESS_KEY_ID }}
+          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_BUCKET_SECRET_ACCESS_KEY }}
         run: python3 scripts/kache_remote.py start
 
       # The bound covers prerequisites, the inventory's separate build and workload budgets,
@@ -785,6 +782,10 @@ jobs:
 
       - name: Tests coverage
         working-directory: ${{ needs.scenarios-build.outputs.checkout }}
+        # Nothing else runs on this runner during the step, so each unit-test executable takes every
+        # CPU it has (full mode), and the run asks the sizing owner once rather than before each one.
+        env:
+          NERVIX_PARALLELISM: full
         run: just test-coverage-run
 
       - name: Upload tests coverage
@@ -893,7 +894,7 @@ jobs:
 
       - name: Configure cargo
         run: |
-          # A machine whose rustup is installed system-wide, as on Boat, has no Cargo home yet.
+          # A machine with system-wide rustup may have no Cargo home yet.
           mkdir -p ~/.cargo
           tee <<EOF > ~/.cargo/config.toml
           [target.x86_64-unknown-linux-gnu]
@@ -921,8 +922,7 @@ jobs:
       - name: Install dockerfmt
         run: python3 scripts/install_go_ci_tool.py dockerfmt "${RUNNER_TEMP}/go-tool-bootstrap"
 
-      # Boat's own Node.js comes from nvm, which a job's shell may not load, so the build uses the
-      # Node.js this step pins instead.
+      # Use the pinned Node.js version for the build.
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -1152,8 +1152,8 @@ jobs:
   # checkout of the same revision at the same path, and runs its share of the scenario runs, which
   # the scenario executable's --shard option deals out. SCENARIO_SHARDS sets how many shards run.
   # A shard compiles nothing, so it needs neither the build's toolchain setup nor the cache.
-  # The scenarios are timing sensitive, so the shards run on Blacksmith, where the build runs and
-  # its checkout path is theirs too: Boat's runners lost up to 58% of their CPU to their hosts.
+  # The scenarios are timing sensitive. Their Blacksmith runners share the build runner's
+  # checkout path, which the restored archive requires.
   scenarios:
     name: scenarios (${{ matrix.shard }} of ${{ strategy.job-total }})
     needs: [scenarios-build]
@@ -1172,11 +1172,9 @@ jobs:
       NO_COLOR: "1"
       CARGO_TERM_COLOR: never
       RUST_LOG_STYLE: never
-      # 24 slots on the 8-CPU runner. Every scenario's steps run on one runner thread, and factor 4,
-      # 64 slots on 16 CPUs (Check 40358096404), kept that thread on a CPU for 86% of the run, made
-      # every scenario about 45% slower and raised no throughput; see the run slots in
-      # docs/src/integration-test-lifecycle.md.
-      NERVIX_TEST_CONCURRENCY_FACTOR: "3"
+      # How many scenarios run at once comes from the sizing owner, scripts/build_parallelism.py,
+      # and the suite's declared scenarios per CPU, never from this job: an idle 8-CPU runner gets
+      # 24 slots. See the run slots in docs/src/integration-test-lifecycle.md.
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -1620,9 +1618,7 @@ jobs:
   client-conformance:
     name: client-conformance
     if: contains(github.event.pull_request.labels.*.name, 'client-conformance')
-    # Blacksmith's 16-CPU, 64 GB runner. On Boat, kache's downloads spent most of their time waiting
-    # for its store's lock, 4.6 seconds each against 0.4 on Blacksmith, and in Check run 40991534806
-    # the build hit 53% of the cache and took 49 of the job's 60 minutes.
+    # The 16-vCPU, 64 GB runner has room for the conformance build and its native bindings.
     runs-on: blacksmith-16vcpu-ubuntu-2404
     # The suite budget below is derived from this limit: builds before the scenarios, then at most
     # the budget, then the reserve the harness keeps for its own cleanup and the log upload.
@@ -1633,7 +1629,8 @@ jobs:
       NO_COLOR: "1"
       CARGO_TERM_COLOR: never
       RUST_LOG_STYLE: never
-      NERVIX_TEST_CONCURRENCY_FACTOR: "2"
+      # How many scenarios run at once comes from the sizing owner, scripts/build_parallelism.py,
+      # and the client conformance suite's declared scenarios per CPU, never from this job.
       # The forty-seven probe scenarios took 17 seconds in Check run 42325403607, and the host
       # suite scenarios, which start first, bound their runners at ten minutes. A short budget leaves
       # the builds before them up to 40 minutes of the job limit instead of the suite job's 25.
@@ -1861,9 +1858,9 @@ jobs:
     if: >-
       needs.test-selection.outputs.tests-required == 'true' &&
       contains(join(github.event.pull_request.labels.*.name, ' '), 'extra-')
-    # Its builds fill about 95 GiB of disk, which only Boat's largest machine holds with room to
-    # spare. Budget cold ordinary instrumentation, compiler checks and modeled primitive builds.
-    runs-on: boat-xlarge
+    # Its builds fill about 95 GiB of disk. The 16-vCPU Blacksmith tier advertises 750 GB.
+    # Budget cold ordinary instrumentation, compiler checks and modeled primitive builds.
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 120
     permissions:
       contents: read
@@ -1906,7 +1903,7 @@ jobs:
       # interchangeable in the shared cache rather than a second set of artifacts.
       - name: Configure cargo
         run: |
-          # A machine whose rustup is installed system-wide, as on Boat, has no Cargo home yet.
+          # A machine with system-wide rustup may have no Cargo home yet.
           mkdir -p ~/.cargo
           tee <<EOF > ~/.cargo/config.toml
           [target.x86_64-unknown-linux-gnu]
@@ -1931,8 +1928,7 @@ jobs:
           sudo dpkg -i /tmp/tinygo.deb
           tinygo version
 
-      # Boat's base image has Ubuntu's git 2.43, and the test selection passes `--no-lazy-fetch`,
-      # which git 2.44 added. GitHub's runner image takes the current git from this PPA too.
+      # The test selection needs Git 2.44's `--no-lazy-fetch`.
       - name: Install the current git
         run: |
           set -euo pipefail
@@ -1948,8 +1944,8 @@ jobs:
           done
           git --no-lazy-fetch --version
 
-      # The runner diagnostics tests that `extra-runners` runs execute sysbench and fio, which Boat's
-      # base image lacks. The diagnostics action installs them too, but each of its steps runs only
+      # The runner diagnostics tests that `extra-runners` runs execute sysbench and fio. The
+      # diagnostics action installs them too, but each of its steps runs only
       # under its own label, so none may precede those tests.
       - name: Install apt deps
         run: |
@@ -1981,11 +1977,11 @@ jobs:
       - name: Start kache remote
         env:
           KACHE_MANIFEST_KEY: ${{ github.job }}-${{ runner.os }}-${{ runner.arch }}
-          KACHE_S3_BUCKET: ${{ secrets.KACHE_EU_BUCKET }}
+          KACHE_S3_BUCKET: ${{ vars.KACHE_BUCKET }}
           KACHE_S3_REGION: ${{ vars.KACHE_BUCKET_REGION }}
-          KACHE_S3_ENDPOINT: ${{ secrets.KACHE_EU_BUCKET_ENDPOINT }}
-          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_EU_BUCKET_ACCESS_KEY_ID }}
-          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_EU_BUCKET_SECRET_ACCESS_KEY }}
+          KACHE_S3_ENDPOINT: ${{ vars.KACHE_BUCKET_ENDPOINT }}
+          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_BUCKET_ACCESS_KEY_ID }}
+          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_BUCKET_SECRET_ACCESS_KEY }}
         run: python3 scripts/kache_remote.py start
 
       # Cheapest first, so a workspace that does not build at all is named in seconds rather than
@@ -2088,6 +2084,10 @@ jobs:
       - name: CI test selection
         if: contains(github.event.pull_request.labels.*.name, 'extra-runners')
         run: just coverage-ci-selection
+
+      - name: Build parallelism validation and test archive sizing
+        if: contains(github.event.pull_request.labels.*.name, 'extra-runners')
+        run: just coverage-parallelism-runner
 
       - name: Web console wasm-bindgen CLI
         if: contains(github.event.pull_request.labels.*.name, 'extra-runners')
@@ -2260,6 +2260,7 @@ jobs:
             target/kache-ci/python.lcov
             target/connector-matrix/python.lcov
             target/ci-selection/python.lcov
+            target/parallelism/python.lcov
             target/wasm-bindgen-coverage/python.lcov
             target/chaos-binding-coverage/python.lcov
             target/client-suites/python.lcov
@@ -2300,7 +2301,7 @@ jobs:
   shuttle:
     name: shuttle
     if: contains(github.event.pull_request.labels.*.name, 'shuttle')
-    runs-on: boat-xlarge
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 240
     permissions:
       contents: read
@@ -2332,7 +2333,7 @@ jobs:
 
       - name: Configure cargo
         run: |
-          # A machine whose rustup is installed system-wide, as on Boat, has no Cargo home yet.
+          # A machine with system-wide rustup may have no Cargo home yet.
           mkdir -p ~/.cargo
           tee <<EOF > ~/.cargo/config.toml
           [target.x86_64-unknown-linux-gnu]
@@ -2385,11 +2386,11 @@ jobs:
       - name: Start kache remote
         env:
           KACHE_MANIFEST_KEY: ${{ github.job }}-${{ runner.os }}-${{ runner.arch }}
-          KACHE_S3_BUCKET: ${{ secrets.KACHE_EU_BUCKET }}
+          KACHE_S3_BUCKET: ${{ vars.KACHE_BUCKET }}
           KACHE_S3_REGION: ${{ vars.KACHE_BUCKET_REGION }}
-          KACHE_S3_ENDPOINT: ${{ secrets.KACHE_EU_BUCKET_ENDPOINT }}
-          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_EU_BUCKET_ACCESS_KEY_ID }}
-          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_EU_BUCKET_SECRET_ACCESS_KEY }}
+          KACHE_S3_ENDPOINT: ${{ vars.KACHE_BUCKET_ENDPOINT }}
+          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_BUCKET_ACCESS_KEY_ID }}
+          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_BUCKET_SECRET_ACCESS_KEY }}
         run: python3 scripts/kache_remote.py start
 
       # Every registered Shuttle check under its exploration and under the nondeterminism detector,
@@ -2506,7 +2507,7 @@ jobs:
   loom:
     name: loom
     if: contains(github.event.pull_request.labels.*.name, 'loom')
-    runs-on: boat-xlarge
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     # The models took 10 to 11 minutes on a warm cache. The limit leaves room for a cold
     # instrumented build and for the models the inventory adds.
     timeout-minutes: 60
@@ -2540,7 +2541,7 @@ jobs:
 
       - name: Configure cargo
         run: |
-          # A machine whose rustup is installed system-wide, as on Boat, has no Cargo home yet.
+          # A machine with system-wide rustup may have no Cargo home yet.
           mkdir -p ~/.cargo
           tee <<EOF > ~/.cargo/config.toml
           [target.x86_64-unknown-linux-gnu]
@@ -2576,11 +2577,11 @@ jobs:
       - name: Start kache remote
         env:
           KACHE_MANIFEST_KEY: ${{ github.job }}-${{ runner.os }}-${{ runner.arch }}
-          KACHE_S3_BUCKET: ${{ secrets.KACHE_EU_BUCKET }}
+          KACHE_S3_BUCKET: ${{ vars.KACHE_BUCKET }}
           KACHE_S3_REGION: ${{ vars.KACHE_BUCKET_REGION }}
-          KACHE_S3_ENDPOINT: ${{ secrets.KACHE_EU_BUCKET_ENDPOINT }}
-          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_EU_BUCKET_ACCESS_KEY_ID }}
-          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_EU_BUCKET_SECRET_ACCESS_KEY }}
+          KACHE_S3_ENDPOINT: ${{ vars.KACHE_BUCKET_ENDPOINT }}
+          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_BUCKET_ACCESS_KEY_ID }}
+          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_BUCKET_SECRET_ACCESS_KEY }}
         run: python3 scripts/kache_remote.py start
 
       # Every registered Loom model of a production owner explored to exhaustion. The proof that
@@ -2687,9 +2688,7 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2]
-    # Blacksmith's 16-CPU, 64 GB runner. On Boat, kache's downloads spent most of their time waiting
-    # for its store's lock, 1.8 and 2.8 seconds each against 0.4 on Blacksmith, and in Check run
-    # 40991534806 both shards reached the two-hour limit after about 107 minutes of compiling.
+    # The 16-vCPU, 64 GB runner supports the instrumented qualification builds.
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 120
     permissions:
@@ -2849,7 +2848,7 @@ jobs:
   turmoil:
     name: turmoil
     if: contains(github.event.pull_request.labels.*.name, 'turmoil')
-    runs-on: boat-large
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     # The complete server's instrumented build shares the job's emergency bound with the tests
     # and upload. `just test-turmoil` separately bounds all test execution to eight minutes.
     timeout-minutes: 60
@@ -2901,7 +2900,7 @@ jobs:
       # shares with them compile identically.
       - name: Configure cargo
         run: |
-          # A machine whose rustup is installed system-wide, as on Boat, has no Cargo home yet.
+          # A machine with system-wide rustup may have no Cargo home yet.
           mkdir -p ~/.cargo
           tee <<EOF > ~/.cargo/config.toml
           [target.x86_64-unknown-linux-gnu]
@@ -2925,11 +2924,11 @@ jobs:
       - name: Start kache remote
         env:
           KACHE_MANIFEST_KEY: ${{ github.job }}-${{ runner.os }}-${{ runner.arch }}
-          KACHE_S3_BUCKET: ${{ secrets.KACHE_EU_BUCKET }}
+          KACHE_S3_BUCKET: ${{ vars.KACHE_BUCKET }}
           KACHE_S3_REGION: ${{ vars.KACHE_BUCKET_REGION }}
-          KACHE_S3_ENDPOINT: ${{ secrets.KACHE_EU_BUCKET_ENDPOINT }}
-          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_EU_BUCKET_ACCESS_KEY_ID }}
-          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_EU_BUCKET_SECRET_ACCESS_KEY }}
+          KACHE_S3_ENDPOINT: ${{ vars.KACHE_BUCKET_ENDPOINT }}
+          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_BUCKET_ACCESS_KEY_ID }}
+          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_BUCKET_SECRET_ACCESS_KEY }}
         run: python3 scripts/kache_remote.py start
 
       - name: Start recording runner load
@@ -3055,9 +3054,9 @@ jobs:
   kani:
     name: kani
     if: contains(github.event.pull_request.labels.*.name, 'kani')
-    runs-on: boat-large
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     # A full run took 7 min 41 s in Check run 49011125460 (verifier build 1 min 34 s; 1 min 42 s
-    # cold in 49010099497), peaking at 3.4 GiB of the machine's 16 GB. The limit leaves room for a
+    # cold in 49010099497), peaking at 3.4 GiB on a prior 16 GB runner. The limit leaves room for a
     # growing inventory and a slow download and still ends a hung run.
     timeout-minutes: 30
     permissions:
@@ -3091,7 +3090,7 @@ jobs:
       # dependencies compile as they do there.
       - name: Configure cargo
         run: |
-          # A machine whose rustup is installed system-wide, as on Boat, has no Cargo home yet.
+          # A machine with system-wide rustup may have no Cargo home yet.
           mkdir -p ~/.cargo
           tee <<EOF > ~/.cargo/config.toml
           [target.x86_64-unknown-linux-gnu]
@@ -3101,6 +3100,12 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@v4
+
+      # The model package's unit tests build the WASM protocol's FlatBuffers bindings.
+      - name: Setup flatc
+        uses: Nugine/setup-flatc@v1
+        with:
+          version: "25.12.19"
 
       # The pinned verifier's driver and wrapper integration, the compiler that builds the proofs,
       # the backend that solves them and the target name the cache with the runner's platform, so
@@ -3120,11 +3125,11 @@ jobs:
       - name: Start kache remote
         env:
           KACHE_MANIFEST_KEY: ${{ github.job }}-${{ steps.verifier.outputs.identity }}-${{ runner.os }}-${{ runner.arch }}
-          KACHE_S3_BUCKET: ${{ secrets.KACHE_EU_BUCKET }}
+          KACHE_S3_BUCKET: ${{ vars.KACHE_BUCKET }}
           KACHE_S3_REGION: ${{ vars.KACHE_BUCKET_REGION }}
-          KACHE_S3_ENDPOINT: ${{ secrets.KACHE_EU_BUCKET_ENDPOINT }}
-          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_EU_BUCKET_ACCESS_KEY_ID }}
-          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_EU_BUCKET_SECRET_ACCESS_KEY }}
+          KACHE_S3_ENDPOINT: ${{ vars.KACHE_BUCKET_ENDPOINT }}
+          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_BUCKET_ACCESS_KEY_ID }}
+          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_BUCKET_SECRET_ACCESS_KEY }}
         run: python3 scripts/kache_remote.py start
 
       - name: Start recording runner load
