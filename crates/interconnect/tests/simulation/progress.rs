@@ -362,6 +362,7 @@ fn progress_through_partition_and_hold(run: ScenarioRun) -> Result<(), Simulatio
                             runtime_ready: Some(3),
                             domain_clock_installed: None,
                             runtime_failure: None,
+                            https_listener: None,
                         }),
                         "a late report moves no phase back"
                     );
@@ -390,6 +391,7 @@ fn progress_through_partition_and_hold(run: ScenarioRun) -> Result<(), Simulatio
                                 revision: 2,
                                 reason: FAILURE_REASON.to_owned(),
                             }),
+                            https_listener: None,
                         }),
                         "the leader holds the failure and its reason"
                     );
@@ -418,6 +420,7 @@ fn progress_through_partition_and_hold(run: ScenarioRun) -> Result<(), Simulatio
                             runtime_ready: None,
                             domain_clock_installed: None,
                             runtime_failure: None,
+                            https_listener: None,
                         }),
                         "preparing the failed revision later replaces the failure"
                     );
