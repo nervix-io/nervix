@@ -91,6 +91,12 @@ jobs:
     # Shard 1's cold Clippy matrix exceeded two hours twice, while shard 2 finished
     # with only two minutes left. Give both complete validations room to finish.
     timeout-minutes: 240
+    # TEMPORARY, reverted before merge (Build Parallelism 07, the cold run): a kache key salt unique
+    # to this run makes every compiler cache lookup miss while the wrapper and its scheduler stay in
+    # place, and the read-only remote keeps the salted entries out of the shared cache.
+    env:
+      KACHE_KEY_SALT: cold-${{ github.run_id }}-${{ github.run_attempt }}
+      KACHE_REMOTE_READONLY: "1"
     # `just validate-ci` divides the checks into two parts, each on a runner of its own: formatting,
     # the ordinary, Turmoil and Deloxide lints and the validations, and the Shuttle, Loom and compiler
     # tooling lints with the ratchet. Each part's verdict stands on its own.
@@ -2517,6 +2523,12 @@ jobs:
       NO_COLOR: "1"
       CARGO_TERM_COLOR: never
       RUST_LOG_STYLE: never
+      # TEMPORARY, reverted before merge (Build Parallelism 07, the cold run): a kache key salt
+      # unique to this run makes every compiler cache lookup miss while the wrapper and its
+      # scheduler stay in place, and the read-only remote keeps the salted entries out of the
+      # shared cache.
+      KACHE_KEY_SALT: cold-${{ github.run_id }}-${{ github.run_attempt }}
+      KACHE_REMOTE_READONLY: "1"
     steps:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@master
