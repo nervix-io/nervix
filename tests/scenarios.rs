@@ -1786,6 +1786,47 @@ fn when_controlled_nats_endpoint_sends_message(world: &mut ScenarioWorld, bytes:
     controlled_nats_endpoint(world).send_each_client_a_message(bytes);
 }
 
+/// Each client connected through the endpoint receives an updated `INFO`, the greeting it saw
+/// announcing a `max_payload` of `bytes`, as a server that announces a new limit on an open
+/// connection.
+#[when(
+    expr = "the controlled NATS endpoint sends each connected client an updated INFO announcing a \
+            maximum of {int} bytes"
+)]
+fn when_controlled_nats_endpoint_sends_info(world: &mut ScenarioWorld, bytes: u32) {
+    controlled_nats_endpoint(world).send_each_client_an_info(bytes);
+}
+
+/// A client that stopped opens no further connection through the endpoint. That connection must
+/// never arrive, so the window only strengthens the assertion.
+#[then(expr = "the controlled NATS endpoint accepts no further connection within {string}")]
+async fn then_controlled_nats_endpoint_accepts_no_further_connection(
+    world: &mut ScenarioWorld,
+    window: String,
+) {
+    let window = parse_duration_text(&window)
+        .unwrap_or_else(|error| panic!("the window '{window}' is invalid: {error}"));
+    let endpoint = controlled_nats_endpoint(world);
+    let accepted = endpoint.accepted();
+    let Some(beyond) = accepted.checked_add(1) else {
+        panic!("the controlled NATS endpoint cannot be held to {accepted} connections");
+    };
+    if nervix_primitives::time::timeout(window, endpoint.accepted_at_least(beyond))
+        .await
+        .is_ok()
+    {
+        panic!(
+            "the controlled NATS endpoint accepted connection {beyond} within {}, expected no \
+             more than {accepted}",
+            humantime::format_duration(window)
+        );
+    }
+    append_cucumber_log_line(&format!(
+        "the controlled NATS endpoint accepted no connection beyond {accepted} within {}",
+        humantime::format_duration(window)
+    ));
+}
+
 #[when("the controlled NATS endpoint drops replies after its next publish")]
 fn when_controlled_nats_endpoint_drops_replies_after_next_publish(world: &mut ScenarioWorld) {
     controlled_nats_endpoint(world).drop_replies_after_next_publish();
