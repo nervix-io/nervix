@@ -724,6 +724,28 @@ the library, and since every node loads ONNX Runtime, the node does not start: t
 refusal names the packaged path. A node loads ONNX Runtime only at startup, so no later step can
 open another library.
 
+### Native Libraries
+
+A node loads every native library it uses while it starts, before it opens a store or binds a
+listener, and none once it is ready. This is what each image loads, and when:
+
+| When | What loads | Images | When it is missing |
+| --- | --- | --- | --- |
+| The process starts | The executable's own dependencies: `libc.so.6`, `libm.so.6` and `libgcc_s.so.1` | Every image | The process does not start |
+| The ONNX Runtime probe | `/usr/local/lib/libonnxruntime.so`, with the C++ runtime `libstdc++.so.6` and the C runtime libraries it names | Every image | The node refuses to start |
+| The GPU probe | The NVIDIA driver's `libnvidia-ml.so.1`, released when the probe ends | Every image; the driver is present only where the container runtime supplies it | The `gpu` properties are undetected |
+| The CUDA execution provider's registration | `libonnxruntime_providers_shared.so` and `libonnxruntime_providers_cuda.so`, with cuBLAS (`libcublas.so.13`, `libcublasLt.so.13`), cuRAND (`libcurand.so.10`), the CUDA runtime (`libcudart.so.13`) and the driver's `libcuda.so.1`, which loads the driver's own compiler libraries | CUDA images | `onnx.cuda: false` and `cuda.available: false` |
+
+The CPU images' ONNX Runtime has no CUDA execution provider, so their registration attempt loads
+nothing. The CUDA images ship cuDNN, which no node loads: only a session on the CUDA execution
+provider would, and every session Nervix creates runs on the CPU execution provider. A FIPS image
+loads what its ordinary counterpart loads, since its cryptographic module is linked into the
+executable.
+
+Each outcome holds for the process's run. A CUDA image started without a GPU keeps
+`cuda.available: false` until it restarts, even when a GPU becomes available meanwhile, and a node
+started with a GPU never loads another CUDA library while it serves.
+
 ### ONNX Runtime Telemetry
 
 A Nervix server keeps ONNX Runtime's own telemetry off. The official ONNX Runtime builds, which the
