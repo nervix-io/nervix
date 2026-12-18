@@ -10,6 +10,11 @@ Feature: Preparing and moving the metadata secret offline
   The outlines run once for each kind of wrapping key a build supports. The task that adds a key
   service adds its row and the fixture that provisions its keys.
 
+  An AWS KMS key is a customer-managed symmetric key of the AWS KMS emulator, reached over TLS that
+  the dev CA terminates. The CLI takes its AWS credentials from the AWS SDK's default chain, here
+  temporary credentials in its environment unless a scenario says otherwise, and never from the
+  machine's own AWS configuration.
+
   Background:
     Given a metadata provisioning directory for scope "acme-prod"
 
@@ -31,6 +36,7 @@ Feature: Preparing and moving the metadata secret offline
       | kind            | files                                                        |
       | local           | metadata.json, providers.json, second.json, site-primary.key |
       | vault           | metadata.json, providers.json, second.json, site.token       |
+      | aws_kms         | metadata.json, providers.json, second.json                   |
       | azure_key_vault | metadata.json, providers.json, second.json                   |
 
   Scenario Outline: An existing metadata secret is wrapped under a <kind> wrapping key and keeps its lookup tokens
@@ -48,6 +54,7 @@ Feature: Preparing and moving the metadata secret offline
       | kind            |
       | local           |
       | vault           |
+      | aws_kms         |
       | azure_key_vault |
 
   Scenario Outline: A metadata secret moves from a <from> to a <to> wrapping key unchanged
@@ -70,6 +77,11 @@ Feature: Preparing and moving the metadata secret offline
       | local           | vault           |
       | vault           | local           |
       | vault           | vault           |
+      | local           | aws_kms         |
+      | aws_kms         | local           |
+      | aws_kms         | aws_kms         |
+      | vault           | aws_kms         |
+      | aws_kms         | vault           |
       | local           | azure_key_vault |
       | azure_key_vault | local           |
       | azure_key_vault | azure_key_vault |
@@ -100,14 +112,15 @@ Feature: Preparing and moving the metadata secret offline
     When wrapped document "metadata.json" is changed to name scope "acme-staging"
     And the providers configuration changes to scope "acme-staging"
     And the CLI rewraps "metadata.json" under key "secondary" of provider "site" into "next.json"
-    Then the CLI metadata command fails with 'the document was changed or its wrapped secret exchanged'
+    Then the CLI metadata command fails with '<refusal>'
     And file "next.json" does not exist
 
     Examples:
-      | kind            |
-      | local           |
-      | vault           |
-      | azure_key_vault |
+      | kind            | refusal                                                                                   |
+      | local           | the document was changed or its wrapped secret exchanged                                  |
+      | vault           | the document was changed or its wrapped secret exchanged                                  |
+      | aws_kms         | the wrapped metadata secret did not open through key "primary" of aws_kms provider "site" |
+      | azure_key_vault | the document was changed or its wrapped secret exchanged                                  |
 
   Scenario: Azure rotation keeps historical secrets accessible to a caller with only unwrap access
     Given a azure_key_vault wrapping key "remote" in provider "site"
@@ -299,14 +312,20 @@ Feature: Preparing and moving the metadata secret offline
       | kind            | files                                           |
       | local           | metadata.json, providers.json, site-primary.key |
       | vault           | metadata.json, providers.json, site.token       |
+      | aws_kms         | metadata.json, providers.json                   |
       | azure_key_vault | metadata.json, providers.json                   |
 
-  Scenario: An output whose directory does not exist is refused before any key is read
-    Given a local wrapping key "primary" in provider "site"
-    And local wrapping key "primary" of provider "site" may not be read
+  Scenario Outline: An output whose directory does not exist is refused before any <kind> key is used
+    Given a <kind> wrapping key "primary" in provider "site"
+    And <kind> wrapping key "primary" of provider "site" may not be used
     When the CLI generates a metadata secret under key "primary" of provider "site" into "absent/metadata.json"
     Then the CLI metadata command fails with 'does not exist'
-    And the provisioning directory holds exactly "providers.json, site-primary.key"
+    And the provisioning directory holds exactly "<files>"
+
+    Examples:
+      | kind    | files                            |
+      | local   | providers.json, site-primary.key |
+      | aws_kms | providers.json                   |
 
   Scenario Outline: A write failure using a <kind> wrapping key leaves the earlier file and no staged copy
     Given a <kind> wrapping key "primary" in provider "site"
@@ -321,6 +340,7 @@ Feature: Preparing and moving the metadata secret offline
       | kind            | files                                           |
       | local           | metadata.json, providers.json, site-primary.key |
       | vault           | metadata.json, providers.json, site.token       |
+      | aws_kms         | metadata.json, providers.json                   |
       | azure_key_vault | metadata.json, providers.json                   |
 
   Scenario Outline: Ctrl-C while waiting for an input to wrap with <kind> preserves the earlier file
@@ -337,4 +357,146 @@ Feature: Preparing and moving the metadata secret offline
       | kind            | files                                                            |
       | local           | metadata.json, metadata.secret, providers.json, site-primary.key |
       | vault           | metadata.json, metadata.secret, providers.json, site.token       |
+      | aws_kms         | metadata.json, metadata.secret, providers.json                   |
       | azure_key_vault | metadata.json, metadata.secret, providers.json                   |
+
+  Scenario: An AWS KMS document records the key ARN and opens through it after its alias moves to another key
+    Given an aws_kms wrapping key "primary" in provider "site" that alias "metadata" names
+    When the CLI generates a metadata secret under key "primary" of provider "site" into "first.json"
+    Then the CLI metadata command succeeds
+    And wrapped document "first.json" records the key ARN alias "metadata" names
+    When alias "metadata" moves to another AWS KMS key
+    And the CLI generates a metadata secret under key "primary" of provider "site" into "second.json"
+    Then the CLI metadata command succeeds
+    And wrapped document "second.json" records the key ARN alias "metadata" names
+    And wrapped documents "first.json" and "second.json" record different key ARNs
+    And wrapped document "first.json" opens under key "primary" of provider "site"
+    When the CLI rewraps "first.json" under key "primary" of provider "site" into "moved.json"
+    Then the CLI metadata command succeeds
+    And wrapped document "moved.json" records the key ARN alias "metadata" names
+    And wrapped document "moved.json" opens under key "primary" of provider "site" to the secret of "first.json"
+
+  Scenario: An AWS KMS document opens through the key ARN it records after its key name points at another key
+    Given an aws_kms wrapping key "primary" in provider "site"
+    And an aws_kms wrapping key "secondary" in provider "site"
+    When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+    Then the CLI metadata command succeeds
+    And wrapped document "metadata.json" opens under key "primary" of provider "site"
+    When aws_kms wrapping key "primary" of provider "site" is replaced by a different key
+    And the CLI rewraps "metadata.json" under key "secondary" of provider "site" into "next.json"
+    Then the CLI metadata command succeeds
+    And wrapped document "next.json" opens under key "secondary" of provider "site" to the secret of "metadata.json"
+
+  Scenario: An AWS KMS document whose key ARN was changed to another key does not open
+    Given an aws_kms wrapping key "primary" in provider "site"
+    And an aws_kms wrapping key "secondary" in provider "site"
+    When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+    Then the CLI metadata command succeeds
+    When wrapped document "metadata.json" is changed to record the key ARN of key "secondary" of provider "site"
+    And the CLI rewraps "metadata.json" under key "secondary" of provider "site" into "next.json"
+    Then the CLI metadata command fails with 'the wrapped metadata secret did not open through key "primary" of aws_kms provider "site"'
+    And the CLI metadata command fails with 'another key wrapped it, or it was altered'
+    And file "next.json" does not exist
+
+  Scenario: An AWS KMS document whose wrapped secret was altered does not open
+    Given an aws_kms wrapping key "primary" in provider "site"
+    And an aws_kms wrapping key "secondary" in provider "site"
+    When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+    Then the CLI metadata command succeeds
+    When the wrapped secret of wrapped document "metadata.json" is altered
+    And the CLI rewraps "metadata.json" under key "secondary" of provider "site" into "next.json"
+    Then the CLI metadata command fails with 'the wrapped metadata secret did not open through key "primary" of aws_kms provider "site"'
+    And file "next.json" does not exist
+
+  Scenario: Every AWS KMS request is signed for the provider's region with the CLI's temporary credentials
+    Given an aws_kms wrapping key "primary" in provider "site"
+    When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+    Then the CLI metadata command succeeds
+    And every AWS KMS request the CLI made for key "primary" of provider "site" was signed for region "us-east-1" with its environment's temporary credentials
+    And no AWS credential appears in the CLI's output or in a wrapped document
+
+  Scenario: The CLI takes its AWS credentials from the profile the provider names
+    Given an aws_kms wrapping key "primary" in provider "site"
+    And the CLI's AWS credentials are temporary credentials of profile "provisioning", which provider "site" names
+    When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+    Then the CLI metadata command succeeds
+    And every AWS KMS request the CLI made for key "primary" of provider "site" was signed for region "us-east-1" with profile "provisioning"'s temporary credentials
+    And wrapped document "metadata.json" opens under key "primary" of provider "site"
+    And no AWS credential appears in the CLI's output or in a wrapped document
+
+  Scenario: The CLI assumes an IAM role with a web identity token and uses that role's temporary credentials
+    Given an aws_kms wrapping key "primary" in provider "site"
+    And the CLI's AWS credentials come from a web identity token for role "arn:aws:iam::123456789012:role/nervix-provisioning"
+    When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+    Then the CLI metadata command succeeds
+    And the CLI asked AWS STS for role "arn:aws:iam::123456789012:role/nervix-provisioning" with its web identity token
+    And every AWS KMS request the CLI made for key "primary" of provider "site" was signed for region "us-east-1" with the temporary credentials AWS STS issued
+    And wrapped document "metadata.json" opens under key "primary" of provider "site"
+
+  Scenario: An AWS KMS key of another account than the provider declares is refused before anything is wrapped
+    Given an aws_kms wrapping key "primary" in provider "site"
+    And provider "site" declares account "210987654321"
+    When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+    Then the CLI metadata command fails with 'belongs to account "123456789012", not the configured "210987654321"'
+    And file "metadata.json" does not exist
+
+  Scenario: An AWS KMS key outside the provider's region is not found there
+    Given an aws_kms wrapping key "primary" in provider "site"
+    And provider "site" declares region "eu-west-1"
+    When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+    Then the CLI metadata command fails with 'key "primary" of provider "site" cannot be used: not configured'
+    And the CLI metadata command fails with 'the key was not found in region "eu-west-1"'
+    And every AWS KMS request the CLI made for key "primary" of provider "site" was signed for region "eu-west-1" with its environment's temporary credentials
+    And file "metadata.json" does not exist
+
+  Scenario: An AWS KMS key whose key policy refuses the CLI is refused as denied
+    Given an aws_kms wrapping key "primary" in provider "site"
+    And the key policy of aws_kms key "primary" of provider "site" denies describing it
+    When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+    Then the CLI metadata command fails with 'key "primary" of provider "site" cannot be used: access denied'
+    And the CLI metadata command fails with 'AWS KMS DescribeKey was refused: AccessDeniedException'
+    And file "metadata.json" does not exist
+
+  Scenario: A disabled AWS KMS key neither wraps nor opens
+    Given an aws_kms wrapping key "primary" in provider "site"
+    And an aws_kms wrapping key "secondary" in provider "site"
+    When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+    Then the CLI metadata command succeeds
+    When aws_kms wrapping key "primary" of provider "site" is disabled
+    And the CLI generates a metadata secret under key "primary" of provider "site" into "second.json"
+    Then the CLI metadata command fails with 'key "primary" of provider "site" cannot be used: access denied'
+    And the CLI metadata command fails with 'the key cannot be used in its state Disabled'
+    And file "second.json" does not exist
+    When the CLI rewraps "metadata.json" under key "secondary" of provider "site" into "next.json"
+    Then the CLI metadata command fails with 'the key cannot be used in its state Disabled'
+    And file "next.json" does not exist
+
+  Scenario: An AWS KMS endpoint nothing answers on is refused as unreachable
+    Given an aws_kms wrapping key "primary" in provider "site"
+    And provider "site" declares an endpoint nothing listens on
+    When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+    Then the CLI metadata command fails with 'key "primary" of provider "site" cannot be used: source unreachable'
+    And the CLI metadata command fails with 'AWS KMS DescribeKey got no answer: its connection failed'
+    And file "metadata.json" does not exist
+
+  Scenario: An AWS KMS request no answer reaches within the provider's timeout is refused as unreachable
+    Given an aws_kms wrapping key "primary" in provider "site"
+    And provider "site" declares an endpoint that never answers and a timeout of 500 milliseconds
+    When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+    Then the CLI metadata command fails with 'key "primary" of provider "site" cannot be used: source unreachable'
+    And the CLI metadata command fails with 'AWS KMS DescribeKey got no answer: it ran out of time'
+    And file "metadata.json" does not exist
+
+  Scenario Outline: An AWS KMS provider declaration with <problem> is refused before any key is used
+    Given an aws_kms wrapping key "primary" in provider "site"
+    And provider "site" declares <member> as <value>
+    When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+    Then the CLI metadata command fails with '<refusal>'
+    And file "metadata.json" does not exist
+
+    Examples:
+      | problem                 | member     | value                      | refusal                                             |
+      | an endpoint without TLS | "endpoint" | "http://127.0.0.1:4566"    | the aws_kms provider "site" has an invalid endpoint |
+      | an account of 11 digits | "account"  | "12345678901"              | the aws_kms provider "site" has an invalid account  |
+      | an empty region         | "region"   | ""                         | the aws_kms provider "site" has an invalid region   |
+      | an unknown member       | "address"  | "https://kms.example.test" | is not valid JSON of its shape (shape)              |

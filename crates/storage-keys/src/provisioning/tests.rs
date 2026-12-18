@@ -21,7 +21,7 @@ use super::{
     operation::{Provisioner, ProvisioningError},
     output::{Existing, Output, OutputError},
     wrapped::{
-        Association, AuthorityRecord, Binding, LocalAlgorithm, MAX_DOCUMENT_BYTES,
+        Association, AuthorityKind, AuthorityRecord, Binding, LocalAlgorithm, MAX_DOCUMENT_BYTES,
         MAX_WRAPPED_SECRET_BYTES, Member, WrappedMetadata, WrappedMetadataError, WrappedSecret,
     },
 };
@@ -697,6 +697,7 @@ async fn a_configuration_declares_local_keys_by_name_and_refuses_what_it_cannot_
         (
             r#"{"scope": "s", "providers": {"p": {"kind": "local", "keys": {}}}}"#,
             Some(ProvidersConfigError::NoKeys {
+                kind: AuthorityKind::Local,
                 location: ConfigLocation::Provider {
                     name: "p".to_owned(),
                 },
@@ -1190,6 +1191,7 @@ fn a_configuration_refuses_an_invalid_provider_or_key_name_and_says_where() {
     );
     assert_eq!(
         ProvidersConfigError::NoKeys {
+            kind: AuthorityKind::Local,
             location: ConfigLocation::Provider {
                 name: "p".to_owned()
             }
