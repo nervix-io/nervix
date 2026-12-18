@@ -1772,19 +1772,23 @@ impl Runtime {
         loop {
             nervix_primitives::task::consume_budget().await;
             let error = match self.remote_stream_target(routing.load(), domain, relay) {
-                Ok(target) => match ingress_unit.map_or(RelayIngressOwnership::Local, |unit| {
-                    self.relay_ingress_ownership(&target.services, unit)
-                }) {
-                    RelayIngressOwnership::Local => return Ok(Some(target)),
-                    RelayIngressOwnership::AwaitingFailover => {
-                        Report::new(RuntimeError::relay_not_instantiated(domain, relay))
+                Ok(target) => {
+                    let ownership = match ingress_unit {
+                        Some(unit) => self.relay_ingress_ownership(&target.services, unit),
+                        None => RelayIngressOwnership::Local,
+                    };
+                    match ownership {
+                        RelayIngressOwnership::Local => return Ok(Some(target)),
+                        RelayIngressOwnership::AwaitingFailover => {
+                            Report::new(RuntimeError::relay_not_instantiated(domain, relay))
+                        }
+                        RelayIngressOwnership::Other => {
+                            return Err(Report::new(RuntimeError::relay_not_instantiated(
+                                domain, relay,
+                            )));
+                        }
                     }
-                    RelayIngressOwnership::Other => {
-                        return Err(Report::new(RuntimeError::relay_not_instantiated(
-                            domain, relay,
-                        )));
-                    }
-                },
+                }
                 Err(error) => error,
             };
             let now = Instant::now();
