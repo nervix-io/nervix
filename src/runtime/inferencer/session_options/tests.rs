@@ -18,7 +18,6 @@ use ort::{logging::LogLevel, session::builder::SessionBuilder};
 
 use super::OnnxSessionOptions;
 
-
 /// The options ONNX Runtime reported applying to one session: the text of the report it logs at
 /// Info level when it creates the session, `Session Options { … }`.
 struct AppliedOptions {

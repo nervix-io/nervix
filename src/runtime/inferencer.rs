@@ -359,7 +359,10 @@ impl OnnxRuntimeProbe {
     /// What the library reports once it is loaded, the refusal of a library that did not load, or
     /// the cancellation of a caller that stopped waiting, which only a start given up makes: the
     /// CUDA step, which can load the provider library and the CUDA runtime, is not begun then.
-    fn run(charge: &Reservation, cancellation: &Cancellation) -> Result<OnnxRuntimeLoad, Cancelled> {
+    fn run(
+        charge: &Reservation,
+        cancellation: &Cancellation,
+    ) -> Result<OnnxRuntimeLoad, Cancelled> {
         let environment = match Self::environment(charge, cancellation)? {
             Ok(environment) => environment,
             Err(refusal) => return Ok(OnnxRuntimeLoad::Refused(refusal)),
@@ -1242,7 +1245,9 @@ mod tests {
                 })
                 .await
         });
-        reading.await.expect("the read-ahead entered its first read");
+        reading
+            .await
+            .expect("the read-ahead entered its first read");
         assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, charged);
         awaiting.abort();
         assert!(
@@ -1252,7 +1257,9 @@ mod tests {
                 .is_cancelled()
         );
         assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, charged);
-        release.send(()).expect("the admitted job still owns its read");
+        release
+            .send(())
+            .expect("the admitted job still owns its read");
         assert_eq!(
             cancellation
                 .await
@@ -1342,15 +1349,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod failed_load {
         use super::*;
-        use crate::runtime::inferencer::{
-            OnnxRuntimeLoad, load_onnx_runtime, onnx_environment,
-        };
+        use crate::runtime::inferencer::{OnnxRuntimeLoad, load_onnx_runtime, onnx_environment};
 
         /// Whether this process maps an ONNX Runtime library, which only loading it does.
         fn onnx_runtime_mapped() -> bool {
             let maps = std::fs::read_to_string("/proc/self/maps")
                 .expect("Linux lists the current process's mappings");
-            maps.lines().any(|mapping| mapping.contains("libonnxruntime"))
+            maps.lines()
+                .any(|mapping| mapping.contains("libonnxruntime"))
         }
 
         /// The refusal one more load returns while the configured library is missing.
@@ -1375,7 +1381,10 @@ mod tests {
                 matches!(before.current_context(), OnnxEnvironmentError::NotLoaded),
                 "{before:#}"
             );
-            assert!(!onnx_runtime_mapped(), "reading the environment loaded the library");
+            assert!(
+                !onnx_runtime_mapped(),
+                "reading the environment loaded the library"
+            );
 
             let executor = Executor::default();
             let first = refused(&executor);
@@ -1388,12 +1397,18 @@ mod tests {
                 .expect("the check installs a loadable library where the node looked");
             let again = refused(&executor);
             assert!(
-                matches!(again.current_context(), OnnxEnvironmentError::StartupLoadFailed),
+                matches!(
+                    again.current_context(),
+                    OnnxEnvironmentError::StartupLoadFailed
+                ),
                 "{again:#}"
             );
             let read = onnx_environment().expect_err("the startup outcome stays a refusal");
             assert!(
-                matches!(read.current_context(), OnnxEnvironmentError::StartupLoadFailed),
+                matches!(
+                    read.current_context(),
+                    OnnxEnvironmentError::StartupLoadFailed
+                ),
                 "{read:#}"
             );
             assert!(

@@ -141,8 +141,12 @@ impl NodeDetection {
         match self {
             Self::Supplied(properties) => {
                 #[cfg(not(feature = "turmoil"))]
-                HostDetection::load_onnx_runtime(executor, timeout, crate::runtime::load_onnx_runtime)
-                    .await?;
+                HostDetection::load_onnx_runtime(
+                    executor,
+                    timeout,
+                    crate::runtime::load_onnx_runtime,
+                )
+                .await?;
                 Ok(properties.clone())
             }
             Self::Host => HostDetection::run(executor, timeout, HostProbes::of_this_host()).await,
@@ -686,11 +690,12 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_supplied_node_without_onnx_runtime_gets_no_properties() {
         let executor = single_worker_executor();
-        let refusal = HostDetection::load_onnx_runtime(&executor, Duration::from_secs(60), |_, _| {
-            Ok(refused())
-        })
-        .await
-        .expect_err("a library that did not load refuses the start");
+        let refusal =
+            HostDetection::load_onnx_runtime(&executor, Duration::from_secs(60), |_, _| {
+                Ok(refused())
+            })
+            .await
+            .expect_err("a library that did not load refuses the start");
         assert!(
             matches!(
                 refusal.current_context(),
@@ -711,7 +716,10 @@ mod tests {
             })
             .await
             .expect_err("no load is admitted while the bulk class is full");
-        assert_eq!(format!("{unfinished:#}"), "the ONNX Runtime probe did not answer");
+        assert_eq!(
+            format!("{unfinished:#}"),
+            "the ONNX Runtime probe did not answer"
+        );
         drop(held);
         assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
     }

@@ -881,11 +881,11 @@ impl SessionServiceImpl {
 
 #[cfg(test)]
 mod tests {
+    use meticulous::ResultExt as _;
     use nervix_models::{
         AckMode, InferencerTensorElementType, InferencerTensorRepresentation, NodeParametrization,
         ProcessorInputs, ProcessorOutputs,
     };
-    use meticulous::ResultExt as _;
     use nonzero_ext::nonzero;
 
     use super::{super::test_fixtures::named, *};

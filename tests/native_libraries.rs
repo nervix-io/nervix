@@ -165,7 +165,10 @@ async fn when_onnx_runtime_is_installed_where_the_server_process_looked(world: &
 /// A server process that refused to start because a FIPS image refuses any ONNX Runtime library
 /// but the packaged one: the policy a FIPS server enforces, selected in a testing build, with the
 /// scenario's real library configured in its place.
-#[when("a nervix-server process enforcing the FIPS model library policy is started with a replacement library")]
+#[when(
+    "a nervix-server process enforcing the FIPS model library policy is started with a \
+     replacement library"
+)]
 async fn when_server_process_enforcing_fips_policy_is_started(world: &mut ScenarioWorld) {
     let replacement = supplied_onnx_runtime_library();
     assert_ne!(replacement, Path::new("/usr/local/lib/libonnxruntime.so"));
@@ -222,8 +225,12 @@ async fn when_server_process_loader_activity_is_noted(world: &mut ScenarioWorld)
         .expect("the server process records its loader's activity");
     let path = loader.path(process_id);
     let record = crate::common::runner_offload::off_the_runner(move || {
-        std::fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("the loader's record {} is unreadable: {error}", path.display()))
+        std::fs::read_to_string(&path).unwrap_or_else(|error| {
+            panic!(
+                "the loader's record {} is unreadable: {error}",
+                path.display()
+            )
+        })
     })
     .await;
     assert!(
@@ -254,8 +261,12 @@ async fn then_server_process_opened_no_library_since_noted(world: &mut ScenarioW
         .expect("a preceding step noted the loader's activity");
     let path = loader.path(process_id);
     let record = crate::common::runner_offload::off_the_runner(move || {
-        std::fs::read(&path)
-            .unwrap_or_else(|error| panic!("the loader's record {} is unreadable: {error}", path.display()))
+        std::fs::read(&path).unwrap_or_else(|error| {
+            panic!(
+                "the loader's record {} is unreadable: {error}",
+                path.display()
+            )
+        })
     })
     .await;
     let noted = usize::try_from(noted).expect("a noted length fits usize");

@@ -267,12 +267,12 @@ mod held_batches;
 mod held_rows_journal;
 mod inferencer;
 mod inferencer_admission;
-pub use inferencer::OnnxRuntimeTelemetry;
 #[cfg(test)]
 pub(crate) use inferencer::OnnxEnvironmentError;
-pub(crate) use inferencer::{OnnxRuntimeLoad, load_onnx_runtime};
+pub use inferencer::OnnxRuntimeTelemetry;
 #[cfg(any(test, feature = "benchmarks"))]
 pub(crate) use inferencer::loaded_onnx_environment;
+pub(crate) use inferencer::{OnnxRuntimeLoad, load_onnx_runtime};
 mod inferencer_archive;
 #[cfg(any(test, feature = "benchmarks"))]
 #[doc(hidden)]
