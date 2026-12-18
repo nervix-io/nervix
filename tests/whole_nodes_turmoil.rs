@@ -3362,7 +3362,7 @@ async fn publish_keyed(
         optional: false,
         sensitive: false,
     };
-    let name = "keyed_ingest"
+    let name: nervix_models::IngestorName = "keyed_ingest"
         .parse()
         .assured("the fixture ingestor name is valid");
     timeout(READY, async {

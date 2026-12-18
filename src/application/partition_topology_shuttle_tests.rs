@@ -12,7 +12,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{collections::BTreeMap, future::Future};
+use std::collections::BTreeMap;
 
 use futures_util::FutureExt as _;
 use meticulous::ResultExt as _;
@@ -37,8 +37,8 @@ const MODEL_TASK_JOINS: &str =
 struct Elections(watch::Receiver<u64>);
 
 impl LeadershipChanges for Elections {
-    fn changed(&mut self) -> impl Future<Output = bool> + Send + '_ {
-        async move { self.0.changed().await.is_ok() }
+    async fn changed(&mut self) -> bool {
+        self.0.changed().await.is_ok()
     }
 }
 
