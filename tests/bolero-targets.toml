@@ -6372,6 +6372,21 @@ test = "create_dialog::placement_draft::tests::bolero_placement_drafts_preserve_
 test_target = "bin:nervix-web-console"
 
 [[target]]
+case_timeout_seconds = 10
+corpus = "crates/web-console/src/create_dialog/__fuzz__/create_dialog__schema_draft__tests__bolero_parametrizer_drafts_preserve_every_partition_declaration/corpus"
+domain_version = 1
+features = []
+id = "console-parametrizer-drafts"
+invariant = "Every parametrizer Model filled into its browser draft through its partition declaration kind builds back to the complete original and canonical Plexus, including a direct count, an inherited declaration whose typed count is never read and a grouped inherited count, the TTL, MAX BRANCHES and IF NOT EXISTS; a direct or grouped count above MAX BRANCHES is refused naming that count, as registry validation refuses it."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-web-console"
+random_iterations = 256
+source = "crates/web-console/src/create_dialog/schema_draft.rs"
+test = "create_dialog::schema_draft::tests::bolero_parametrizer_drafts_preserve_every_partition_declaration"
+test_target = "bin:nervix-web-console"
+
+[[target]]
 case_timeout_seconds = 30
 corpus = "crates/client-ruby/tests/__fuzz__/bolero_columns_round_trip_through_ruby/corpus"
 domain_version = 1

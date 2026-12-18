@@ -27,9 +27,11 @@ left their branch, so a branch's removal never discards them (see [Emitters](emi
 
 The web console's **Create** menu also has a parametrizer form. Its schema picker searches internal
 schemas in the captured domain, including schemas staged earlier in the attached transaction; the
-form requires a TTL and a positive branch maximum for the whole parametrizer, at least its
-partition count, and starts its partition count at 1. Registry validation checks whether the
-selected schema can serve as a branch key. `SHOW CREATE PARAMETRIZER <name>` returns the canonical
+form requires a TTL and a positive branch maximum for the whole parametrizer, at least any
+partition count the declaration writes. It offers every partition declaration, a count, inherited
+partitions and inherited partitions grouped into a count (see [Declaring
+Partitions](partitioned-branches.md#declaring-partitions)), and starts with a count of 1. Registry
+validation checks whether the selected schema can serve as a branch key. `SHOW CREATE PARAMETRIZER <name>` returns the canonical
 declaration and `DESCRIBE PARAMETRIZER <name>` reports its configured maximum and each partition's
 share of it. The [branch lifecycle metrics](metrics-and-observability.md#branch-lifecycle-signals)
 report how many branches are live.
