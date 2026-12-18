@@ -2017,6 +2017,14 @@ between admission and dispatch can be long: the receiver sends the terminal admi
 the owner before it dispatches the batch, and that send waits, and is sent again, until it reaches
 the owner or membership removes the owner.
 
+When a relay keeps its owner during forced recovery, the swap withdraws its removed remote
+consumer routes before waiting for fan-out to finish. If the owner's probes cannot reach the old destination,
+an already-started delivery stops waiting for its admission answer and gives back its dispatch
+permits. Cancellation continues in the background. An indeterminate admission fails the held
+record acknowledgements so the ingestor can send the records again. A destination still serving
+the unit keeps its settlement obligation, including when its acknowledgement mode changes. A
+reachable former destination can still settle deliveries it had begun receiving.
+
 A routed batch that carries record acknowledgements and finds no attached consumer of its relay on
 the receiving node fails those acknowledgements. Its admission stands, so the transport does not
 send it again, but the owner receives a failed record acknowledgement and fails its ingestor attempt.

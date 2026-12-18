@@ -274,7 +274,24 @@ fn whole_nodes_commit_statements_while_the_leader_cannot_reach_a_relay_owner() {
     .check(configuration, |run| {
         Fixture::new()
             .assured("the simulation provisions node directories and certificates")
-            .run(run, Check::OneWayLoss)
+            .run(run, Check::OneWayLoss(OneWayLossTarget::RelayOwner))
+    });
+}
+
+#[test]
+fn whole_nodes_commit_statements_when_a_moved_emitter_cannot_answer_its_relay() {
+    Scenario {
+        name: "a quorum keeps committing statements when a moved emitter cannot answer its relay",
+        fault_plan: "put the ingestor and relay on the leader and the emitter on a follower, hold \
+                     an arriving batch before admission, then drop the follower's packets to the \
+                     leader and let it admit the batch; commit statements through the third node \
+                     while the former emitter cannot answer",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::OneWayLoss(OneWayLossTarget::Emitter))
     });
 }
 
@@ -359,10 +376,16 @@ enum Check {
     ResourceJoin,
     ForwardedConsumers,
     Placement,
-    OneWayLoss,
+    OneWayLoss(OneWayLossTarget),
     BackupOwnerDeparture,
     Barrier(BarrierFault),
     BranchFollowing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OneWayLossTarget {
+    RelayOwner,
+    Emitter,
 }
 
 /// What a barrier waits through while a relay creation applies on every node.
@@ -553,7 +576,7 @@ impl Fixture {
             | Check::ResourceJoin
             | Check::BackupOwnerDeparture
             | Check::Placement
-            | Check::OneWayLoss
+            | Check::OneWayLoss(_)
             | Check::Barrier(_)
             | Check::BranchFollowing => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
@@ -730,8 +753,16 @@ async fn exercise(
             return forwarded_consumers_plan(trace, &first, &second).await;
         }
         Check::Placement => return placement_fault_plan(trace, faults, pauses, leader).await,
-        Check::OneWayLoss => {
-            return one_way_loss_plan(trace, [&first, &second, &third], faults, leader).await;
+        Check::OneWayLoss(target) => {
+            return one_way_loss_plan(
+                trace,
+                [&first, &second, &third],
+                faults,
+                pauses,
+                leader,
+                target,
+            )
+            .await;
         }
         Check::BranchFollowing => {
             return branch_following_plan(trace, [&first, &second, &third], &faults, &leader).await;
@@ -2281,16 +2312,17 @@ const ONE_WAY_LOSS_WINDOW: Duration = Duration::from_secs(45);
 /// The pause between two statements of that window.
 const ONE_WAY_LOSS_STATEMENT_INTERVAL: Duration = Duration::from_secs(1);
 
-/// The chaos `partition-asymmetric` case under the simulated network: the leader loses every
-/// packet it sends to the follower that owns the relay its ingestor feeds, while every other
-/// direction works. The two nodes that can communicate keep a quorum, so a statement through the
-/// third node must commit within its bound for the whole window after the follower is reported
-/// lost.
+/// A one-way loss separates the leader from the follower it delivers to: either the relay that
+/// its ingestor feeds or the emitter that its relay feeds. The two nodes that can communicate
+/// keep a quorum, so statements through the third node must commit within their bound for the
+/// whole window after the follower is reported lost.
 async fn one_way_loss_plan(
     trace: SemanticTrace,
     sessions: [&Client; NODES.len()],
     faults: mpsc::Sender<FaultRequest>,
+    pauses: ConfiguredFaultInjection,
     leader: ClusterNodeName,
+    target: OneWayLossTarget,
 ) -> io::Result<()> {
     let sender = host_name(&leader)?;
     let mut followers = NODES
@@ -2315,6 +2347,15 @@ async fn one_way_loss_plan(
     }
     command(sender_session, "BEGIN;").await?;
     command(sender_session, GRAPH).await?;
+    if target == OneWayLossTarget::Emitter {
+        command(
+            sender_session,
+            "CREATE CLIENT CONSUMER EMITTER output FROM inbound TO SCHEMA event
+             MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+             INHERIT ALL BATCH MAX MESSAGES 1 MAX SIZE 4MiB FLUSH IMMEDIATE;",
+        )
+        .await?;
+    }
     command(sender_session, "COMMIT;").await?;
     command(sender_session, "START;").await?;
     command(
@@ -2322,30 +2363,56 @@ async fn one_way_loss_plan(
         &format!("RELOCATE INGESTOR ingest ONTO NODE {sender} IGNORE PREFERENCES;"),
     )
     .await?;
-    command(
-        sender_session,
-        &format!("RELOCATE RELAY inbound ONTO NODE {receiver} IGNORE PREFERENCES;"),
-    )
-    .await?;
-    publish(sender_session, EVENT_KEY).await?;
-    wait_for_state(sender_session, None).await?;
-    trace.record(
-        "observer",
-        format!("ingestor ingest on {sender} feeds relay inbound on {receiver}"),
-    );
+    let (from, to) = match target {
+        OneWayLossTarget::RelayOwner => {
+            command(
+                sender_session,
+                &format!("RELOCATE RELAY inbound ONTO NODE {receiver} IGNORE PREFERENCES;"),
+            )
+            .await?;
+            publish(sender_session, EVENT_KEY).await?;
+            wait_for_state(sender_session, None).await?;
+            trace.record(
+                "observer",
+                format!("ingestor ingest on {sender} feeds relay inbound on {receiver}"),
+            );
+            (sender, receiver)
+        }
+        OneWayLossTarget::Emitter => {
+            for entity in ["RELAY inbound", "RELAY deduped", "DEDUPLICATOR dedupe"] {
+                command(
+                    sender_session,
+                    &format!("RELOCATE {entity} ONTO NODE {sender} IGNORE PREFERENCES;"),
+                )
+                .await?;
+            }
+            command(
+                sender_session,
+                &format!("RELOCATE EMITTER output ONTO NODE {receiver} IGNORE PREFERENCES;"),
+            )
+            .await?;
+            pauses.pause_remote_relay_admission(DOMAIN);
+            trace.record(
+                "observer",
+                format!("relay inbound on {sender} feeds emitter output on {receiver}"),
+            );
+            (receiver, sender)
+        }
+    };
     let sending = AbortOnDropHandle::new(spawn(keep_sending(sender_session.clone())));
-    request(
-        &faults,
-        Fault::OneWayLoss {
-            from: sender,
-            to: receiver,
-        },
-    )
-    .await?;
+    if target == OneWayLossTarget::Emitter {
+        timeout(READY, pauses.wait_for_remote_relay_admission_pause(DOMAIN))
+            .await
+            .map_err(|_| io::Error::other("the batch never reached the emitter's node"))?;
+    }
+    request(&faults, Fault::OneWayLoss { from, to }).await?;
     trace.record(
         "observer",
-        format!("{sender} loses every packet it sends to {receiver}"),
+        format!("{from} loses every packet it sends to {to}"),
     );
+    if target == OneWayLossTarget::Emitter {
+        pauses.release_remote_relay_admission_pause(DOMAIN);
+    }
     wait_for_node_recorded_lost(bystander_session, receiver).await?;
     trace.record(
         "observer",

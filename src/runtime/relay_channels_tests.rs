@@ -165,7 +165,7 @@ async fn only_a_forced_swap_that_moves_the_owner_withdraws_its_route() {
     );
 
     let consumers_moved = branch.ingress();
-    channels.fence_routing_of(&[Unit::SINGLE], &[]);
+    channels.fence_routing_of(&[Unit::SINGLE], &[], []);
     assert!(consumers_moved.cancellation().is_cancelled());
     assert!(
         !route_withdrawn(&consumers_moved),
@@ -176,7 +176,7 @@ async fn only_a_forced_swap_that_moves_the_owner_withdraws_its_route() {
     let owner_moved = branch.ingress();
     let outbound = branch.outbound(channel());
     assert!(!route_withdrawn(&owner_moved));
-    channels.fence_routing_of(&[Unit::SINGLE], &[Unit::SINGLE]);
+    channels.fence_routing_of(&[Unit::SINGLE], &[Unit::SINGLE], []);
     assert!(owner_moved.cancellation().is_cancelled());
     assert!(
         route_withdrawn(&owner_moved),

@@ -115,7 +115,7 @@ enum FailedRelayAdmissionResolution {
 
 /// The attempt of a delivery whose send or admission wait failed: the node it was sent to, its
 /// position on its channel, and the slot of the route it was sent on, whose withdrawal tells that
-/// failover replaced that node as the route's owner.
+/// failover removed that receiver from the route.
 #[derive(Clone, Copy)]
 struct FailedRelayAttempt<'a> {
     receiver: &'a ClusterNodeName,
@@ -169,10 +169,10 @@ pub(super) enum RemoteDispatchError {
     /// removed by membership, before it admitted the delivery.
     #[error("the run of node '{target}' that granted a relay batch ended before admitting it")]
     ReceiverRunEnded { target: ClusterNodeName },
-    /// Failover replaced the receiver as the owner of the route the delivery was sent on, and this
-    /// node's own probes cannot reach the receiver's run, so the delivery waits for it no more.
-    #[error("failover replaced node '{target}' as the relay owner, and this node cannot reach it")]
-    OwnerReplaced { target: ClusterNodeName },
+    /// Failover withdrew the route from the receiver and this node's probes cannot reach it, so
+    /// the delivery can give its dispatch permits back while cancellation continues.
+    #[error("failover withdrew the relay route to node '{target}', and this node cannot reach it")]
+    ReceiverRouteWithdrawn { target: ClusterNodeName },
     #[error("timed out after {timeout:?} waiting for relay admission from node '{target}'")]
     AdmissionTotalTimeout {
         target: ClusterNodeName,
@@ -388,7 +388,7 @@ pub(super) struct RemoteDispatcher {
     /// The cluster's subscription interest publication, kept from the moment the node attached.
     pub(super) subscription_interest: cluster::SubscriptionInterestWatch,
     /// This node's run probes, kept from the moment the node attached, so a delivery still asking
-    /// an owner that failover replaced ends once this node cannot reach that owner.
+    /// a receiver that failover removed from its route ends once this node cannot reach it.
     pub(super) run_probes: cluster::RunProbesWatch,
 }
 
@@ -916,11 +916,10 @@ impl RemoteDispatcher {
     /// receiver's record of the attempt. The outcome stays indeterminate only when the receiver
     /// leaves the cluster, the run that held the attempt ended, which the run that replaced it
     /// answers for the channels it never opened, the transport refuses the cancellation for good,
-    /// or failover replaced the receiver as the owner of the attempt's route and this node cannot
-    /// reach it; the delivery's cancellation guard then keeps cancelling it in the background. The last
-    /// ends the delivery as the route change that replaced its owner ends every delivery that named
-    /// that owner: a forced swap that waits for the delivery's dispatch gates never waits for an
-    /// owner this node cannot reach and the cluster has replaced.
+    /// or failover withdrew the attempt's route from the receiver and this node cannot reach it.
+    /// The cancellation guard then keeps cancelling it in the background. A forced swap can take
+    /// the dispatch permits of a send to an unreachable former owner or consumer before it
+    /// publishes the successor routes.
     async fn resolve_failed_relay_admission(
         &self,
         attempt: FailedRelayAttempt<'_>,
@@ -951,21 +950,21 @@ impl RemoteDispatcher {
         };
         let target_left = self.interconnect.target_left(node_id);
         tokio::pin!(target_left);
-        let replaced = self.owner_replaced(node_id, route);
-        tokio::pin!(replaced);
-        let replaced_owner = |original_error: Report<RemoteDispatchError>| {
-            indeterminate(
-                original_error.change_context(RemoteDispatchError::OwnerReplaced {
+        let withdrawn = self.receiver_route_withdrawn(node_id, route);
+        tokio::pin!(withdrawn);
+        let withdrawn_receiver = |original_error: Report<RemoteDispatchError>| {
+            indeterminate(original_error.change_context(
+                RemoteDispatchError::ReceiverRouteWithdrawn {
                     target: node_id.clone(),
-                }),
-            )
+                },
+            ))
         };
         let status = loop {
             nervix_primitives::task::consume_budget().await;
             let answer = nervix_primitives::select! {
                 biased;
                 () = &mut target_left => return indeterminate(original_error),
-                () = &mut replaced => return replaced_owner(original_error),
+                () = &mut withdrawn => return withdrawn_receiver(original_error),
                 answer = self.interconnect.cancel_relay(node_id, delivery, timing) => answer,
             };
             match answer {
@@ -1013,7 +1012,7 @@ impl RemoteDispatcher {
             nervix_primitives::select! {
                 biased;
                 () = &mut target_left => return indeterminate(original_error),
-                () = &mut replaced => return replaced_owner(original_error),
+                () = &mut withdrawn => return withdrawn_receiver(original_error),
                 () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Re-ask the status of a cancelled relay delivery. https://app.clickup.com/t/86bd8220c", sleep_until(ask_again)) => {}
             }
         };
@@ -1074,11 +1073,9 @@ impl RemoteDispatcher {
         }
     }
 
-    /// Resolves once failover has replaced `node_id` as the owner `route` delivers to, and this
-    /// node's own probes cannot reach the run `node_id`'s record names. That is the verdict that
-    /// moves a run's work, recorded lost and unreachable, as this node sees it: a forced swap
-    /// withdraws a route only from an owner whose run is recorded lost.
-    async fn owner_replaced(&self, node_id: &ClusterNodeName, route: &RelayOutboundSlot) {
+    /// Resolves once a forced swap withdrew `route` from `node_id` and this node's own probes
+    /// cannot reach the run its record names.
+    async fn receiver_route_withdrawn(&self, node_id: &ClusterNodeName, route: &RelayOutboundSlot) {
         route.route_withdrawn().await;
         self.run_probes.until_unreachable(node_id).await;
     }
