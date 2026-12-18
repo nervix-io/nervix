@@ -5,6 +5,7 @@
 //! - **Depends on.** Nervix DNS, outbound TLS and the primitive for initializing shared state once.
 //! - **Must not know.** Provider credentials, wrapping protocols or cluster sessions.
 
+use error_stack::{Result, ResultExt as _};
 use nervix_dns::{DnsConfiguration, DnsResolver, DnsSettings};
 use nervix_primitives::sync::OnceCell;
 use nervix_tls::OutwardTlsPolicy;
@@ -34,7 +35,7 @@ impl Outward {
                 let resolver =
                     DnsResolver::load(self.configuration.clone(), DnsSettings::default())
                         .await
-                        .map_err(|_| Unavailability::SourceUnreachable)?;
+                        .change_context(Unavailability::SourceUnreachable)?;
                 Ok((resolver, OutwardTlsPolicy::default()))
             })
             .await

@@ -127,10 +127,12 @@ fn an_operation_preserves_exact_bytes_and_refuses_an_unexpected_identity_or_algo
     ] {
         let mut invalid = reply.clone();
         invalid[member] = serde_json::json!(changed);
-        assert_eq!(
-            decode_operation(invalid.to_string().as_bytes(), &kid),
-            Err(Unavailability::InvalidMaterial),
-        );
+        let report = decode_operation(invalid.to_string().as_bytes(), &kid).unwrap_err();
+        assert_eq!(*report.current_context(), Unavailability::InvalidMaterial,);
+        if member == "value" {
+            assert!(report.contains::<base64::DecodeError>());
+            assert!(!format!("{report:?}").contains(changed));
+        }
     }
 }
 

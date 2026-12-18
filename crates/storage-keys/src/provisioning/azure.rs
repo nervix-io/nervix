@@ -21,7 +21,7 @@ use azure_identity::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
-use error_stack::{Report, Result};
+use error_stack::{Report, Result, ResultExt as _};
 use nervix_crypto::secret::SecretBytes;
 use nervix_primitives::sync::StdArc;
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, header};
@@ -45,13 +45,48 @@ use crate::{
 const API_VERSION: &str = "7.4";
 const AUDIENCE: &str = "https://vault.azure.net";
 const SCOPE: &str = "https://vault.azure.net/.default";
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "one ten-second budget bounds each offline HTTP exchange"
+    )
+)]
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the vault reply bound admits RSA-4096 material and its JSON envelope"
+    )
+)]
 const MAX_RESPONSE_BYTES: usize = 16 * 1024;
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the offline vault trust input is a bounded PEM CA file"
+    )
+)]
 const MAX_CA_BYTES: u64 = 64 * 1024;
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the only workload credential read is one bounded projected JWT"
+    )
+)]
 const MAX_ASSERTION_BYTES: u64 = 16 * 1024;
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the wrapped document bounds the canonical vault, key and version identifier"
+    )
+)]
 pub(super) const MAX_KEY_ID_BYTES: usize = 512;
 
-type VaultResult<T> = std::result::Result<T, Unavailability>;
+type VaultResult<T> = Result<T, Unavailability>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::IntoStaticStr, strum::EnumString)]
 pub enum AzureAlgorithm {
@@ -173,13 +208,15 @@ impl AzureVault {
             .send(connection.client.get(connection.key_url("", "")))
             .await?;
         let reply = read_json(checked(response)?).await?;
-        let material: KeyBundle<'_> =
-            serde_json::from_slice(&reply).map_err(|_| Unavailability::InvalidMaterial)?;
-        let kid = AzureKeyId::parse(material.key.kid)
-            .filter(|kid| kid.belongs_to(&self.endpoint, remote_name))
-            .ok_or(Unavailability::InvalidMaterial)?;
-        if !matches!(material.key.kty, "RSA" | "RSA-HSM") {
-            return Err(Unavailability::InvalidMaterial);
+        let material: KeyBundle<'_> = serde_json::from_slice(&reply)
+            .map_err(|source| Report::new(Unavailability::InvalidMaterial).attach(source))?;
+        let Some(kid) = AzureKeyId::parse(material.key.kid) else {
+            return Err(Report::new(Unavailability::InvalidMaterial));
+        };
+        if !kid.belongs_to(&self.endpoint, remote_name)
+            || !matches!(material.key.kty, "RSA" | "RSA-HSM")
+        {
+            return Err(Report::new(Unavailability::InvalidMaterial));
         }
         Ok(AzureAuthority {
             connection,
@@ -230,23 +267,28 @@ impl AzureVault {
                     client_options,
                     user_assigned_id: client_id.map(|id| UserAssignedId::ClientId(id.to_string())),
                 }))
-                .map_err(|_| Unavailability::AccessDenied)?
+                .map_err(|source| Report::new(Unavailability::AccessDenied).attach(source))?
             }
             AzureIdentity::WorkloadIdentity {
                 client_id,
                 token_file,
             } => {
-                let path = token_file
-                    .clone()
-                    .or_else(|| env::var_os("AZURE_FEDERATED_TOKEN_FILE").map(PathBuf::from))
-                    .ok_or(Unavailability::NotConfigured)?;
+                let path = match token_file {
+                    Some(path) => path.clone(),
+                    None => {
+                        let Some(path) = env::var_os("AZURE_FEDERATED_TOKEN_FILE") else {
+                            return Err(Report::new(Unavailability::NotConfigured));
+                        };
+                        PathBuf::from(path)
+                    }
+                };
                 ClientAssertionCredential::new(
                     self.tenant.to_string(),
                     client_id.to_string(),
                     ProjectedAssertion { path },
                     Some(ClientAssertionCredentialOptions { client_options }),
                 )
-                .map_err(|_| Unavailability::AccessDenied)?
+                .map_err(|source| Report::new(Unavailability::AccessDenied).attach(source))?
             }
         };
         Ok(credential)
@@ -262,6 +304,13 @@ struct ProjectedAssertion {
 
 #[async_trait::async_trait]
 impl ClientAssertion for ProjectedAssertion {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::error_boundary(
+            library,
+            reason = "Azure Identity's assertion callback returns an Azure SDK error"
+        )
+    )]
     async fn secret(&self, _: Option<ClientMethodOptions<'_>>) -> azure_core::Result<String> {
         let refusal = || {
             azure_core::Error::with_message(
@@ -271,11 +320,13 @@ impl ClientAssertion for ProjectedAssertion {
         };
         let read = read_document_file(&self.path, MAX_ASSERTION_BYTES)
             .await
-            .map_err(|_| refusal())?;
+            .map_err(|source| azure_core::Error::new(ErrorKind::Credential, source.into_error()))?;
         let DocumentRead::Read(bytes) = read else {
             return Err(refusal());
         };
-        let text = std::str::from_utf8(&bytes).map_err(|_| refusal())?.trim();
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|source| azure_core::Error::new(ErrorKind::Credential, source))?;
+        let text = text.trim();
         if text.is_empty() {
             return Err(refusal());
         }
@@ -291,7 +342,7 @@ async fn https_client(
     let (resolver, policy) = outward.network().await?;
     let config = ClientConfig::builder_with_provider(policy.provider())
         .with_safe_default_protocol_versions()
-        .map_err(|_| Unavailability::InvalidMaterial)?
+        .change_context(Unavailability::InvalidMaterial)?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Client::builder()
@@ -302,7 +353,9 @@ async fn https_client(
         .redirect(reqwest::redirect::Policy::none())
         .timeout(REQUEST_TIMEOUT)
         .build()
-        .map_err(|_| Unavailability::InvalidMaterial)
+        .map_err(|source| {
+            Report::new(source.without_url()).change_context(Unavailability::InvalidMaterial)
+        })
 }
 
 fn public_roots() -> RootCertStore {
@@ -315,20 +368,20 @@ async fn vault_roots(vault: &AzureVault) -> VaultResult<RootCertStore> {
     let Some(path) = &vault.ca_file else {
         return Ok(public_roots());
     };
-    let file = read_document_file(path, MAX_CA_BYTES)
-        .await
-        .map_err(|report| *report.current_context())?;
+    let file = read_document_file(path, MAX_CA_BYTES).await?;
     let DocumentRead::Read(bytes) = file else {
-        return Err(Unavailability::InvalidMaterial);
+        return Err(Report::new(Unavailability::InvalidMaterial));
     };
     let mut roots = RootCertStore::empty();
     for der in CertificateDer::pem_slice_iter(&bytes) {
+        let certificate =
+            der.map_err(|source| Report::new(Unavailability::InvalidMaterial).attach(source))?;
         roots
-            .add(der.map_err(|_| Unavailability::InvalidMaterial)?)
-            .map_err(|_| Unavailability::InvalidMaterial)?;
+            .add(certificate)
+            .change_context(Unavailability::InvalidMaterial)?;
     }
     if roots.is_empty() {
-        return Err(Unavailability::InvalidMaterial);
+        return Err(Report::new(Unavailability::InvalidMaterial));
     }
     Ok(roots)
 }
@@ -358,13 +411,12 @@ impl VaultConnection {
             .get(connection.key_url("", ""))
             .send()
             .await
-            .map_err(|_| Unavailability::SourceUnreachable)?;
+            .map_err(transport_failure)?;
         // Check the vault's tenant over its trusted TLS connection before sending either an
         // access token or any key material. An unauthenticated GET requires no read grant.
         if response.status() != StatusCode::UNAUTHORIZED {
-            return Err(checked(response)
-                .err()
-                .unwrap_or(Unavailability::AccessDenied));
+            checked(response)?;
+            return Err(Report::new(Unavailability::AccessDenied));
         }
         if !response
             .headers()
@@ -373,7 +425,7 @@ impl VaultConnection {
             .filter_map(|value| value.to_str().ok())
             .any(|value| vault_challenge(value, vault.tenant))
         {
-            return Err(Unavailability::AccessDenied);
+            return Err(Report::new(Unavailability::AccessDenied));
         }
         Ok(connection)
     }
@@ -396,16 +448,17 @@ impl VaultConnection {
     }
 
     async fn send(&self, request: RequestBuilder) -> VaultResult<Response> {
+        // The SDK's credential failures may include response values. Keep them as opaque causes.
         let token = self
             .credentials
             .get_token(&[SCOPE], None)
             .await
-            .map_err(|_| Unavailability::AccessDenied)?;
+            .map_err(|source| Report::new(Unavailability::AccessDenied).attach(source))?;
         request
             .bearer_auth(token.token.secret())
             .send()
             .await
-            .map_err(|_| Unavailability::SourceUnreachable)
+            .map_err(transport_failure)
     }
 
     async fn crypt(
@@ -421,9 +474,12 @@ impl VaultConnection {
         };
         // The base64url text needs no escaping. Reserve for it and the fixed JSON fields so
         // serializing a secret cannot leave a copy in an earlier allocation.
-        let mut encoded = Zeroizing::new(Vec::with_capacity(value.len() + 64));
-        serde_json::to_writer(&mut *encoded, &payload)
-            .map_err(|_| unavailable(Unavailability::InvalidMaterial))?;
+        let envelope_bytes = br#"{"alg":"RSA-OAEP-256","value":""}"#.len();
+        let mut encoded = Zeroizing::new(Vec::with_capacity(value.len() + envelope_bytes));
+        serde_json::to_writer(&mut *encoded, &payload).map_err(|source| {
+            let report = Report::new(Unavailability::InvalidMaterial).attach(source);
+            wrapping_failure(report)
+        })?;
         drop(value);
         let response = self
             .send(
@@ -433,27 +489,32 @@ impl VaultConnection {
                     .body(Bytes::from_owner(encoded)),
             )
             .await
-            .map_err(unavailable)?;
+            .map_err(wrapping_failure)?;
         if operation == "unwrapkey" && response.status() == StatusCode::BAD_REQUEST {
             return Err(Report::new(AuthorityError::DidNotOpen));
         }
-        let reply = read_json(checked(response).map_err(unavailable)?)
-            .await
-            .map_err(unavailable)?;
-        decode_operation(&reply, kid).map_err(unavailable)
+        let response = checked(response).map_err(wrapping_failure)?;
+        let reply = read_json(response).await.map_err(wrapping_failure)?;
+        decode_operation(&reply, kid).map_err(wrapping_failure)
     }
 }
 
+fn transport_failure(source: reqwest::Error) -> Report<Unavailability> {
+    Report::new(source.without_url()).change_context(Unavailability::SourceUnreachable)
+}
+
 fn checked(response: Response) -> VaultResult<Response> {
-    match response.status() {
-        StatusCode::OK => Ok(response),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(Unavailability::AccessDenied),
-        StatusCode::NOT_FOUND | StatusCode::GONE => Err(Unavailability::NotConfigured),
+    let status = response.status();
+    let class = match status {
+        StatusCode::OK => return Ok(response),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Unavailability::AccessDenied,
+        StatusCode::NOT_FOUND | StatusCode::GONE => Unavailability::NotConfigured,
         status if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS => {
-            Err(Unavailability::SourceUnreachable)
+            Unavailability::SourceUnreachable
         }
-        _ => Err(Unavailability::InvalidMaterial),
-    }
+        _ => Unavailability::InvalidMaterial,
+    };
+    Err(Report::new(class).attach(status))
 }
 
 fn vault_challenge(value: &str, tenant: Uuid) -> bool {
@@ -505,17 +566,13 @@ fn vault_challenge(value: &str, tenant: Uuid) -> bool {
 
 async fn read_json(mut response: Response) -> VaultResult<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_RESPONSE_BYTES));
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| Unavailability::SourceUnreachable)?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(transport_failure)? {
         if bytes
             .len()
             .checked_add(chunk.len())
             .is_none_or(|length| length > MAX_RESPONSE_BYTES)
         {
-            return Err(Unavailability::InvalidMaterial);
+            return Err(Report::new(Unavailability::InvalidMaterial));
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -548,16 +605,17 @@ struct KeyOperationResult<'a> {
 }
 
 fn decode_operation(json: &[u8], kid: &AzureKeyId) -> VaultResult<Zeroizing<Vec<u8>>> {
-    let output: KeyOperationResult<'_> =
-        serde_json::from_slice(json).map_err(|_| Unavailability::InvalidMaterial)?;
+    // Decoder errors are opaque so a refused response cannot quote any key material.
+    let output: KeyOperationResult<'_> = serde_json::from_slice(json)
+        .map_err(|source| Report::new(Unavailability::InvalidMaterial).attach(source))?;
     let algorithm = <&'static str>::from(AzureAlgorithm::RsaOaep256);
     if output.kid != kid.as_str() || output.alg.is_some_and(|alg| alg != algorithm) {
-        return Err(Unavailability::InvalidMaterial);
+        return Err(Report::new(Unavailability::InvalidMaterial));
     }
     let mut decoded = Zeroizing::new(Vec::with_capacity(output.value.len()));
     URL_SAFE_NO_PAD
         .decode_vec(output.value, &mut decoded)
-        .map_err(|_| Unavailability::InvalidMaterial)?;
+        .map_err(|source| Report::new(Unavailability::InvalidMaterial).attach(source))?;
     Ok(decoded)
 }
 
@@ -570,8 +628,9 @@ pub struct AzureAuthority {
     kid: AzureKeyId,
 }
 
-fn unavailable(class: Unavailability) -> Report<AuthorityError> {
-    Report::new(AuthorityError::Unavailable { class })
+fn wrapping_failure(report: Report<Unavailability>) -> Report<AuthorityError> {
+    let class = *report.current_context();
+    report.change_context(AuthorityError::Unavailable { class })
 }
 
 impl WrappingAuthority for AzureAuthority {
@@ -595,10 +654,13 @@ impl WrappingAuthority for AzureAuthority {
             .crypt(&self.kid, "wrapkey", secret.expose())
             .await?;
         if !matches!(wrapped.len(), 256 | 384 | 512) {
-            return Err(unavailable(Unavailability::InvalidMaterial));
+            return Err(wrapping_failure(Report::new(
+                Unavailability::InvalidMaterial,
+            )));
         }
-        WrappedSecret::new(wrapped.to_vec())
-            .map_err(|_| unavailable(Unavailability::InvalidMaterial))
+        WrappedSecret::new(wrapped.to_vec()).change_context(AuthorityError::Unavailable {
+            class: Unavailability::InvalidMaterial,
+        })
     }
 
     async fn unwrap(
@@ -613,10 +675,11 @@ impl WrappingAuthority for AzureAuthority {
             }));
         }
         let secret = self.connection.crypt(&self.kid, "unwrapkey", bytes).await?;
-        let decoded: &[u8; SECRET_LEN] = secret
-            .as_slice()
-            .try_into()
-            .map_err(|_| unavailable(Unavailability::InvalidMaterial))?;
+        let decoded = <&[u8; SECRET_LEN]>::try_from(secret.as_slice()).change_context(
+            AuthorityError::Unavailable {
+                class: Unavailability::InvalidMaterial,
+            },
+        )?;
         Ok(SecretBytes::copy_from(decoded))
     }
 }

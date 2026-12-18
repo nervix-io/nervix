@@ -92,11 +92,8 @@ impl AzureKeyVault {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        request
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(io::Error::other)?;
+        let response = request.send().await.map_err(io::Error::other)?;
+        response.error_for_status().map_err(io::Error::other)?;
         Ok(())
     }
 }

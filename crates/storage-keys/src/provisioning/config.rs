@@ -289,8 +289,9 @@ impl ProvidersConfig {
             }
             ProviderDeclaration::AzureKeyVault { vault, keys } => {
                 let remote_name = keys.get(key).ok_or_else(unknown_key)?;
-                let outward = outward
-                    .ok_or_else(|| Report::new(unavailable(Unavailability::NotConfigured)))?;
+                let Some(outward) = outward else {
+                    return Err(Report::new(unavailable(Unavailability::NotConfigured)));
+                };
                 let authority = match historical {
                     None => {
                         vault
@@ -312,9 +313,11 @@ impl ProvidersConfig {
                     }
                     Some(_) => return Err(Report::new(LookupError::WrongAuthority)),
                 };
-                authority
-                    .map(|authority| Authority::AzureKeyVault(Box::new(authority)))
-                    .map_err(|class| Report::new(unavailable(class)))
+                let authority = authority.map_err(|report| {
+                    let class = *report.current_context();
+                    report.change_context(unavailable(class))
+                })?;
+                Ok(Authority::AzureKeyVault(Box::new(authority)))
             }
         }
     }
