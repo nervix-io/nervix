@@ -323,10 +323,9 @@ ingestor take nothing more from its transport, which keeps what the allowance ca
   for the allowance leaves its position unconfirmed, so its transport presents it again by its own
   redelivery contract. A payload that `BUFFER` retains was admitted when it arrived, so replaying it
   charges nothing again.
-- A `CLIENT PRODUCER` batch waits for the allowance in the ingestor's admission worker, the batches
-  behind it wait in the endpoint's queue, and producers are told admission stays open, since sending
-  again would not help. A batch no allowance can ever admit is answered `processing_failed` with
-  cause `rejected`.
+- A `CLIENT PRODUCER` batch waits for the allowance in the ingestor's request intake. Later batches
+  wait in the endpoint's queue, and the endpoint reports admission as open. A batch no allowance
+  can ever admit is answered `processing_failed` with cause `rejected`.
 
 A held transport keeps what it holds within its own bounds, as under any other hold of the loop;
 see [When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held). A `SYSLOG
