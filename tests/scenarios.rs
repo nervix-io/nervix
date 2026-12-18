@@ -791,6 +791,10 @@ struct ScenarioWorld {
     captured_schedule_records: Option<schedule_records::AppliedScheduleRecords>,
     /// When the scenario released the work a background Plexus command was waiting for.
     background_plexus_unblocked_at: Option<Instant>,
+    /// When the scenario let a held clock authority install its domain's clock.
+    clock_authority_installed_at: Option<Instant>,
+    /// When the scenario installed again the domain clock an emitter reads.
+    emitter_clock_installed_at: Option<Instant>,
     /// When a client's background Plexus execution finished, which its task records itself.
     background_plexus_finished_at: Option<StdArc<OnceLock<Instant>>>,
     /// The process incarnation each node answered its application progress under when the
@@ -2672,6 +2676,25 @@ async fn then_http_receiver_eventually_receives_requests(
     {
         panic!("HTTP receiver '{name}': {error}");
     }
+}
+
+#[then(expr = "within {string} HTTP receiver {string} receives at least {int} request(s)")]
+async fn then_http_receiver_receives_requests_within(
+    world: &mut ScenarioWorld,
+    duration: String,
+    name: String,
+    expected: usize,
+) {
+    let limit = parse_duration_text(&duration).assured("the scenario duration is valid");
+    let receiver = http_receiver(world, &name);
+    let started = Instant::now();
+    if let Err(error) = receiver.wait_for_requests(expected, limit).await {
+        panic!("HTTP receiver '{name}' within {limit:?}: {error}");
+    }
+    append_cucumber_log_line(&format!(
+        "HTTP receiver {name} received {expected} request(s) {:?} after the step began",
+        started.elapsed()
+    ));
 }
 
 /// Waits until the receiver holds at least `expected` requests besides those for one exact target,
@@ -19622,6 +19645,121 @@ async fn when_domain_clock_progress_resumes(world: &mut ScenarioWorld, domain: S
     .unwrap_or_else(|error| {
         panic!("domain clock progress for '{domain}' was not delivered after release: {error}")
     });
+}
+
+#[given(
+    expr = "the clock authority of domain {string} holds its installation of the domain's clock"
+)]
+async fn given_clock_authority_installation_is_held(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    world
+        .fault_injection
+        .hold_domain_clock_authority_installation(domain);
+}
+
+/// Waits for the clock authority of `domain` to reach its held installation, and logs which node it
+/// is.
+#[then(
+    expr = "within {string} the clock authority of domain {string} reaches its held installation"
+)]
+async fn then_clock_authority_reaches_held_installation(
+    world: &mut ScenarioWorld,
+    duration: String,
+    domain: String,
+) {
+    let limit = parse_duration_text(&duration).assured("the scenario duration is valid");
+    let domain = expand_placeholders(world, &domain);
+    let authority = nervix_primitives::time::timeout(
+        limit,
+        world
+            .fault_injection
+            .wait_for_domain_clock_authority_installation_hold(&domain),
+    )
+    .await
+    .unwrap_or_else(|error| {
+        panic!(
+            "the clock authority of '{domain}' did not reach its held installation within \
+             {limit:?}: {error}"
+        )
+    });
+    append_cucumber_log_line(&format!(
+        "the clock authority of {domain} is {authority}, held before it installs the clock"
+    ));
+}
+
+#[when(expr = "the clock authority of domain {string} installs the domain's clock")]
+async fn when_clock_authority_installs_the_domain_clock(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    world.clock_authority_installed_at = Some(Instant::now());
+    world
+        .fault_injection
+        .release_domain_clock_authority_installation(&domain);
+}
+
+/// Measures the time since the scenario let the held clock authority install its clock, right
+/// after the step that took the receiver's first tick, and logs it.
+#[then(expr = "the first tick followed the clock authority's installation within {string}")]
+async fn then_first_tick_followed_the_installation(world: &mut ScenarioWorld, bound: String) {
+    let bound = parse_duration_text(&bound).assured("the scenario duration is valid");
+    let elapsed = world
+        .clock_authority_installed_at
+        .verified("a preceding step let the clock authority install its clock")
+        .elapsed();
+    append_cucumber_log_line(&format!(
+        "the receiver's first tick followed the clock authority's installation after {elapsed:?}"
+    ));
+    assert!(
+        elapsed <= bound,
+        "the receiver's first tick followed the clock authority's installation after {elapsed:?}, \
+         beyond {bound:?}"
+    );
+}
+
+#[when(expr = "the domain clock emitter {string} reads is withdrawn")]
+async fn when_emitter_clock_is_withdrawn(world: &mut ScenarioWorld, emitter: String) {
+    let emitter = expand_placeholders(world, &emitter);
+    world.fault_injection.withdraw_emitter_clock(&emitter);
+}
+
+#[when(expr = "the domain clock emitter {string} reads is installed again")]
+async fn when_emitter_clock_is_installed_again(world: &mut ScenarioWorld, emitter: String) {
+    let emitter = expand_placeholders(world, &emitter);
+    world.emitter_clock_installed_at = Some(Instant::now());
+    world.fault_injection.install_emitter_clock_again(&emitter);
+}
+
+/// Measures how long after the scenario installed the emitter's clock again one captured request
+/// reached the HTTP receiver, and logs it.
+#[then(
+    expr = "HTTP receiver {string} request {int} followed the emitter clock's installation within \
+            {string}"
+)]
+async fn then_http_request_followed_the_emitter_clock_installation(
+    world: &mut ScenarioWorld,
+    name: String,
+    position: usize,
+    bound: String,
+) {
+    let bound = parse_duration_text(&bound).assured("the scenario duration is valid");
+    let installed_at = world
+        .emitter_clock_installed_at
+        .verified("a preceding step installed the emitter's clock again");
+    let request = captured_http_request(world, &name, position);
+    let Some(elapsed) = request.received_at.checked_duration_since(installed_at) else {
+        panic!(
+            "HTTP receiver '{name}' request {position} arrived before the emitter's clock was \
+             installed again"
+        );
+    };
+    append_cucumber_log_line(&format!(
+        "HTTP receiver {name} request {position} followed the emitter clock's installation after \
+         {elapsed:?}"
+    ));
+    assert!(
+        elapsed <= bound,
+        "HTTP receiver '{name}' request {position} followed the emitter clock's installation \
+         after {elapsed:?}, beyond {bound:?}"
+    );
 }
 
 #[when(expr = "domain clock progress for domain {string} on node {string} resumes")]
