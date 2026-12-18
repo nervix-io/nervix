@@ -555,7 +555,9 @@ node; route-local `FLUSH` controls output delivery from the node. The two polici
 Transforming routes use one [working message](working-message.md) from input through finalization.
 Transforming routes—ingestors after decoding, reingestors, junctions, deduplicators, reorderers,
 and codec emitters—may use `INHERIT`. Generators, windows, inferencers, WASM processors,
-correlators, and direct emitters are set-only and reject `INHERIT`. Generated inferencer and WASM
+correlators, and direct emitters are set-only and reject `INHERIT` on their routes. A correlator's
+`CORRELATE BY SCHEMA` key is no route: each side builds it from its own record with `INHERIT`,
+`SET` or both, as a deduplicator's `DEDUPLICATE ON SCHEMA` key does. Generated inferencer and WASM
 state is an immutable read source shared independently by every route; it is not an automatically
 initialized output and it is not exposed as `input` or `message`.
 

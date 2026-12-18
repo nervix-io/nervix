@@ -637,16 +637,29 @@ fn correlator(left: &str, right: &str) -> RelayProcessorOperationTemplate {
         output_routes: RelayProcessorOutputsTemplate { routes: Vec::new() },
         left_relays: vec![named(left)],
         right_relays: vec![named(right)],
-        correlate_where: expression("left.value = right.value"),
+        correlate_by: value_correlation_key(),
         match_policy: CorrelatorMatchPolicy::Latest,
         max_time: Duration::from_secs(60),
         timeout_policy: CorrelationTimeoutPolicy {
             left: CorrelationTimeoutAction::Drop,
             right: CorrelationTimeoutAction::Drop,
         },
-        compiled_where_program: None,
+        compiled_key_programs: None,
         compiled_output_programs: Vec::new(),
     }
+}
+
+/// The key every correlator fixture pairs by: both sides inherit `value`.
+fn value_correlation_key() -> crate::registry::CorrelationKeyPlan {
+    test_correlation_key_plan(
+        "INHERIT value",
+        "INHERIT value",
+        &[OptionalTestField {
+            name: "value",
+            ty: ParseAsType::I64,
+            optional: false,
+        }],
+    )
 }
 
 #[nervix_primitives::test]
@@ -698,14 +711,14 @@ async fn a_correlator_input_from_neither_side_fails_the_batch_as_an_internal_err
 }
 
 #[nervix_primitives::test]
-async fn a_correlator_without_its_match_program_fails_the_batch_as_an_internal_error() {
+async fn a_correlator_without_its_key_programs_fails_the_batch_as_an_internal_error() {
     let (message, outcome) = report_of_one_batch(|processor| {
         processor.kind = ModelKind::Correlator;
         processor.operation = correlator("incoming", "right_profiles");
     })
     .await;
 
-    let expected = "correlator 'node' internal error in domain 'default': the CORRELATE WHERE \
+    let expected = "correlator 'node' internal error in domain 'default': the CORRELATE BY LEFT \
                     program is not prepared";
     assert_eq!(message, expected);
     assert_eq!(outcome, AckOutcome::NoAck(expected.to_string()));
@@ -1036,22 +1049,15 @@ fn correlator_with_timeout_relays(
     timeout_policy: CorrelationTimeoutPolicy,
 ) {
     let value_schema = test_schema(&[("value", ParseAsType::I64)]);
-    let where_program = compile_correlator_where_program(
+    let key_programs = compile_correlator_key_programs(
         &named("node"),
-        &expression("left.value = right.value"),
-        &[named("incoming")],
-        value_schema.arrow_schema(),
-        &[named("right_profiles")],
-        value_schema.arrow_schema(),
-        runtime_udf_compile_options(
-            None,
-            VmCompileOptions {
-                settings: nervix_vm::VmSettings::default(),
-                ..VmCompileOptions::default()
-            },
-        ),
+        &value_correlation_key(),
+        &value_schema,
+        &value_schema,
+        None,
+        nervix_vm::VmSettings::default(),
     )
-    .assured("the fixture's CORRELATE WHERE compiles");
+    .assured("the fixture's CORRELATE BY compiles");
     processor.kind = ModelKind::Correlator;
     processor.operation = RelayProcessorOperationTemplate::Correlator {
         output_routes: RelayProcessorOutputsTemplate {
@@ -1059,11 +1065,11 @@ fn correlator_with_timeout_relays(
         },
         left_relays: vec![named("incoming")],
         right_relays: vec![named("right_profiles")],
-        correlate_where: expression("left.value = right.value"),
+        correlate_by: value_correlation_key(),
         match_policy: CorrelatorMatchPolicy::Latest,
         max_time: Duration::ZERO,
         timeout_policy,
-        compiled_where_program: Some(where_program),
+        compiled_key_programs: Some(key_programs),
         compiled_output_programs: vec![None],
     };
 }

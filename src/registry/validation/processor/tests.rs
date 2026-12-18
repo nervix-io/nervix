@@ -862,52 +862,100 @@ fn apply_batch_rejects_deduplicator_field_missing_from_schema() {
 }
 
 #[test]
-fn apply_batch_rejects_correlate_where_non_boolean_predicate() {
-    let (domain, models) = example_graph_models(
-        "correlator non-boolean predicate",
-        r#"
-        CREATE SCHEMA event (
-          value STRING
+fn apply_batch_rejects_a_correlation_key_side_whose_construction_does_not_fit_the_key() {
+    for (case, left, right, side, detail) in [
+        (
+            "a mistyped field",
+            "INHERIT value",
+            "SET value = right.count",
+            nervix_models::CorrelatorSide::Right,
+            "value",
+        ),
+        (
+            "a required field left unset",
+            "SET value = left.value",
+            "INHERIT count",
+            nervix_models::CorrelatorSide::Right,
+            "value",
+        ),
+        (
+            "the other side's record",
+            "SET value = right.value",
+            "INHERIT value",
+            nervix_models::CorrelatorSide::Left,
+            "unavailable in the left side of a correlator key",
+        ),
+        (
+            "the processor input",
+            "INHERIT value",
+            "SET value = input.value",
+            nervix_models::CorrelatorSide::Right,
+            "unavailable in the right side of a correlator key",
+        ),
+        (
+            "a sensitive value in a field the key does not declare sensitive",
+            "SET value = left.secret",
+            "INHERIT value",
+            nervix_models::CorrelatorSide::Left,
+            "sensitive",
+        ),
+    ] {
+        let (domain, models) = example_graph_models(
+            case,
+            &format!(
+                r#"
+                CREATE SCHEMA event (
+                  value STRING,
+                  count I64,
+                  secret STRING SENSITIVE
+                );
+                CREATE SCHEMA event_key (
+                  value STRING
+                );
+                CREATE RELAY left_events SCHEMA event UNPARAMETRIZED;
+                CREATE RELAY right_events SCHEMA event UNPARAMETRIZED;
+                CREATE RELAY correlated_events SCHEMA event_key UNPARAMETRIZED;
+
+                CREATE CORRELATOR correlate_events
+                  LEFT FROM left_events
+                  RIGHT FROM right_events
+                  CORRELATE BY SCHEMA event_key LEFT {left} RIGHT {right}
+                  MATCH EARLIEST
+                  MAX TIME 5s
+                  ON CORRELATION TIMEOUT DROP, DROP
+                  UNPARAMETRIZED
+                  TO correlated_events
+                    SET value = left.value
+                    FLUSH IMMEDIATE;
+                "#
+            ),
+        );
+        let path = temp_db_path();
+        let registry = Registry::open(&path).expect("registry should open");
+
+        let err = registry
+            .apply_batch(&domain, models)
+            .expect_err("a side that cannot construct the key is refused");
+
+        assert!(
+            matches!(
+                err.current_context(),
+                RegistryError::CorrelatorKey { side: refused, schema, .. }
+                    if *refused == side && schema.as_str() == "event_key"
+            ),
+            "{case}: {err:#}"
+        );
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains(&format!(
+                "correlator 'correlate_events' in domain '{domain}' CORRELATE BY {side} compile \
+                 failed for schema 'event_key'"
+            )) && rendered.contains(detail),
+            "{case}: {rendered}"
         );
 
-        CREATE SCHEMA correlated_event (
-          value STRING
-        );
-
-        CREATE RELAY left_events SCHEMA event UNPARAMETRIZED;
-        CREATE RELAY right_events SCHEMA event UNPARAMETRIZED;
-        CREATE RELAY correlated_events SCHEMA correlated_event UNPARAMETRIZED;
-
-        CREATE CORRELATOR correlate_events
-          LEFT FROM left_events
-          RIGHT FROM right_events
-          CORRELATE WHERE lower(left.value)
-          MATCH EARLIEST
-          MAX TIME 5s
-          ON CORRELATION TIMEOUT DROP, DROP
-          UNPARAMETRIZED
-          TO correlated_events
-            SET value = left.value
-            FLUSH IMMEDIATE;
-        "#,
-    );
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
-
-    let err = registry
-        .apply_batch(&domain, models)
-        .expect_err("non-boolean CORRELATE WHERE must fail");
-
-    assert!(matches!(
-        err.current_context(),
-        RegistryError::InvalidModel { .. }
-    ));
-    assert!(
-        format!("{err:#}").contains("CORRELATE WHERE compile failed"),
-        "unexpected error: {err:#}"
-    );
-
-    let _ = fs::remove_dir_all(path);
+        let _ = fs::remove_dir_all(path);
+    }
 }
 
 #[test]
@@ -936,7 +984,7 @@ fn apply_batch_accepts_correlator_side_scoped_from_where() {
         CREATE CORRELATOR correlate_events
           LEFT FROM left_events WHERE left.marker > 0
           RIGHT FROM right_events WHERE right.active
-          CORRELATE WHERE left.value = right.value
+          CORRELATE BY SCHEMA correlated_event LEFT INHERIT value RIGHT INHERIT value
           MATCH EARLIEST
           MAX TIME 5s
           ON CORRELATION TIMEOUT DROP, DROP
@@ -952,63 +1000,6 @@ fn apply_batch_accepts_correlator_side_scoped_from_where() {
     registry
         .apply_batch(&domain, models)
         .expect("side source predicates should use their correlator side scope");
-
-    let _ = fs::remove_dir_all(path);
-}
-
-#[test]
-fn apply_batch_rejects_correlate_where_non_input_namespace() {
-    let (domain, models) = example_graph_models(
-        "correlator non-input namespace",
-        r#"
-        CREATE SCHEMA tenant_branch (
-          tenant STRING
-        );
-
-        CREATE SCHEMA event (
-          tenant STRING,
-          value STRING
-        );
-
-        CREATE SCHEMA correlated_event (
-          value STRING
-        );
-
-        CREATE RELAY left_events SCHEMA event PARAMETRIZED BY by_tenant_branch;
-        CREATE RELAY right_events SCHEMA event PARAMETRIZED BY by_tenant_branch;
-        CREATE RELAY correlated_events SCHEMA correlated_event PARAMETRIZED BY by_tenant_branch;
-        CREATE PARAMETRIZER by_tenant_branch
-          SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
-
-        CREATE CORRELATOR correlate_events
-          LEFT FROM left_events
-          RIGHT FROM right_events
-          CORRELATE WHERE input.tenant = left.tenant
-          MATCH EARLIEST
-          MAX TIME 5s
-          ON CORRELATION TIMEOUT DROP, DROP
-          PARAMETRIZED BY by_tenant_branch
-          TO correlated_events
-            SET value = left.value
-            FLUSH IMMEDIATE;
-        "#,
-    );
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
-
-    let err = registry
-        .apply_batch(&domain, models)
-        .expect_err("non-input CORRELATE WHERE namespace must fail");
-
-    assert!(matches!(
-        err.current_context(),
-        RegistryError::InvalidModel { .. }
-    ));
-    let rendered = format!("{err:#}");
-    assert!(
-        rendered.contains("CORRELATE WHERE compile failed") && rendered.contains("input"),
-        "unexpected error: {rendered}"
-    );
 
     let _ = fs::remove_dir_all(path);
 }
@@ -1038,7 +1029,7 @@ fn apply_batch_validates_each_correlator_output_against_its_destination_schema()
         CREATE CORRELATOR correlate_events
           LEFT FROM left_events
           RIGHT FROM right_events
-          CORRELATE WHERE left.value = right.value
+          CORRELATE BY SCHEMA correlated_event LEFT INHERIT value RIGHT INHERIT value
           MATCH EARLIEST
           MAX TIME 5s
           ON CORRELATION TIMEOUT DROP, DROP
@@ -1096,7 +1087,7 @@ fn apply_batch_rejects_correlator_left_side_schema_mismatch() {
         CREATE CORRELATOR correlate_events
           LEFT FROM left_events, other_left_events
           RIGHT FROM right_events
-          CORRELATE WHERE left.value = right.value
+          CORRELATE BY SCHEMA correlated_event LEFT INHERIT value RIGHT INHERIT value
           MATCH EARLIEST
           MAX TIME 5s
           ON CORRELATION TIMEOUT DROP, DROP

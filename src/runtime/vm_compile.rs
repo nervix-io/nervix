@@ -30,6 +30,9 @@ pub(in crate::runtime) enum KeyProjectionKind {
     Deduplicator,
     #[strum(serialize = "reorderer")]
     Reorderer,
+    /// The key one side of a correlator constructs from its own record.
+    #[strum(serialize = "correlator")]
+    Correlator(nervix_models::CorrelatorSide),
 }
 
 impl KeyProjectionKind {
@@ -37,6 +40,8 @@ impl KeyProjectionKind {
         match self {
             Self::Deduplicator => "DEDUPLICATE ON",
             Self::Reorderer => "BY",
+            Self::Correlator(nervix_models::CorrelatorSide::Left) => "CORRELATE BY LEFT",
+            Self::Correlator(nervix_models::CorrelatorSide::Right) => "CORRELATE BY RIGHT",
         }
     }
 
@@ -45,6 +50,15 @@ impl KeyProjectionKind {
         match self {
             Self::Deduplicator => MessageErrorOperation::Deduplicate,
             Self::Reorderer => MessageErrorOperation::Reorder,
+            Self::Correlator(_) => MessageErrorOperation::Correlate,
+        }
+    }
+
+    /// The record a named key of this kind is constructed from.
+    const fn key_input(self) -> nervix_vm::KeyInput {
+        match self {
+            Self::Correlator(side) => nervix_vm::KeyInput::Correlator(side),
+            Self::Deduplicator | Self::Reorderer => nervix_vm::KeyInput::Input,
         }
     }
 }
@@ -53,6 +67,12 @@ impl KeyProjectionKind {
 pub(in crate::runtime) struct KeyProjectionTarget {
     kind: KeyProjectionKind,
     processor: ModelName,
+}
+
+impl KeyProjectionTarget {
+    pub(in crate::runtime) fn new(kind: KeyProjectionKind, processor: ModelName) -> Self {
+        Self { kind, processor }
+    }
 }
 
 impl std::fmt::Display for KeyProjectionTarget {
@@ -1709,20 +1729,21 @@ fn compile_order_projection(
     })
 }
 
+/// Compiles a named key that `target` constructs from records of `input_schema`. A correlator
+/// side's written reads name its own scope and its inherited fields read `input`; both bind that
+/// side's record.
 pub(super) fn compile_named_key_projection(
-    processor: &ModelName,
+    target: KeyProjectionTarget,
     key: &crate::registry::ProcessorKeyPlan,
     input_schema: &CompiledSchema,
     udfs: Option<&UdfExecutor>,
     settings: nervix_vm::VmSettings,
 ) -> RuntimeVmCompileResult<CompiledKeyProjection> {
-    let target = KeyProjectionTarget {
-        kind: KeyProjectionKind::Deduplicator,
-        processor: processor.clone(),
-    };
+    let key_input = target.kind.key_input();
     let schema = crate::runtime_schema::compile_schema(key.schema.as_ref());
     let parsed = nervix_vm::lower_processor_key(
         &key.declaration,
+        key_input,
         &input_schema.arrow_schema(),
         &schema.arrow_schema(),
     )
@@ -1739,11 +1760,17 @@ pub(super) fn compile_named_key_projection(
         target: target.clone(),
         sites: key_part_error_sites(&parsed, target.kind.error_operation(), inherited_fields)?,
     };
-    let bindings = [
+    let mut bindings = vec![
         VmCompileBinding::readonly("input", input_schema.arrow_schema())
             .with_sensitivity(input_schema.vm_sensitivity()),
         VmCompileBinding::writeonly("output", schema.arrow_schema()),
     ];
+    if let nervix_vm::KeyInput::Correlator(side) = key_input {
+        bindings.push(
+            VmCompileBinding::readonly(side.scope_name(), input_schema.arrow_schema())
+                .with_sensitivity(input_schema.vm_sensitivity()),
+        );
+    }
     let program = compile_vm_program_with_options_for_bindings_with_sensitivity(
         &parsed,
         schema.arrow_schema(),
@@ -2257,7 +2284,7 @@ mod tests {
             }],
         );
         let error = compile_named_key_projection(
-            &processor,
+            KeyProjectionTarget::new(KeyProjectionKind::Deduplicator, processor.clone()),
             &key,
             &input,
             None,
@@ -2295,7 +2322,7 @@ mod tests {
             ],
         );
         let compiled = compile_named_key_projection(
-            &named("deduplicated"),
+            KeyProjectionTarget::new(KeyProjectionKind::Deduplicator, named("deduplicated")),
             &key,
             &input,
             None,

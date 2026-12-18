@@ -59,6 +59,8 @@ pub(super) enum ProcessorTemplateError {
     CorrelatorInputSides,
     #[error("dynamic correlator update changed its timeout wiring")]
     CorrelatorTimeoutWiring,
+    #[error("dynamic correlator update changed its key")]
+    CorrelatorKey,
     #[error("dynamic inferencer update changed its inference session")]
     InferencerSession,
     #[error("dynamic WASM update changed its guest binding or limits")]
@@ -256,11 +258,11 @@ impl RelayProcessorOperationNode {
                     output_routes,
                     left_relays,
                     right_relays,
-                    correlate_where,
+                    correlate_by,
                     match_policy,
                     max_time,
                     timeout_policy,
-                    compiled_where_program,
+                    compiled_key_programs,
                     compiled_output_programs,
                     ..
                 },
@@ -268,11 +270,11 @@ impl RelayProcessorOperationNode {
                     output_routes: desired_outputs,
                     left_relays: desired_left_relays,
                     right_relays: desired_right_relays,
-                    correlate_where: desired_correlate_where,
+                    correlate_by: desired_correlate_by,
                     match_policy: desired_match_policy,
                     max_time: desired_max_time,
                     timeout_policy: desired_timeout_policy,
-                    compiled_where_program: desired_where_program,
+                    compiled_key_programs: desired_key_programs,
                     compiled_output_programs: desired_output_programs,
                 },
             ) => {
@@ -282,11 +284,15 @@ impl RelayProcessorOperationNode {
                 if timeout_policy != desired_timeout_policy {
                     return Err(Report::new(ProcessorTemplateError::CorrelatorTimeoutWiring));
                 }
+                // The records waiting in the branch wait under keys the current definition
+                // computed, so a changed key never applies to them in place.
+                if correlate_by != desired_correlate_by {
+                    return Err(Report::new(ProcessorTemplateError::CorrelatorKey));
+                }
                 output_routes.apply_template(desired_outputs)?;
-                *correlate_where = desired_correlate_where.clone();
                 *match_policy = *desired_match_policy;
                 *max_time = *desired_max_time;
-                *compiled_where_program = desired_where_program.clone().map(Box::new);
+                *compiled_key_programs = desired_key_programs.clone().map(Box::new);
                 *compiled_output_programs = desired_output_programs
                     .iter()
                     .cloned()
@@ -667,11 +673,11 @@ impl RelayProcessorTemplate {
                     output_routes,
                     left_relays,
                     right_relays,
-                    correlate_where,
+                    correlate_by,
                     match_policy,
                     max_time,
                     timeout_policy,
-                    compiled_where_program,
+                    compiled_key_programs,
                     compiled_output_programs,
                 } => {
                     let output_routes = Self::instantiate_outputs(output_routes, &held_outputs);
@@ -679,11 +685,11 @@ impl RelayProcessorTemplate {
                         output_routes,
                         left_relays: left_relays.clone(),
                         right_relays: right_relays.clone(),
-                        correlate_where: correlate_where.clone(),
+                        correlate_by: correlate_by.clone(),
                         match_policy: *match_policy,
                         max_time: *max_time,
                         timeout_policy: timeout_policy.clone(),
-                        compiled_where_program: compiled_where_program.clone().map(Box::new),
+                        compiled_key_programs: compiled_key_programs.clone().map(Box::new),
                         compiled_output_programs: compiled_output_programs
                             .iter()
                             .cloned()

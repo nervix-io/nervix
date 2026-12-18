@@ -404,6 +404,7 @@ Feature: Partitioned processors and generators
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, seq integer, amount integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE SCHEMA seq_key (seq I64);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY left_events SCHEMA event PARAMETRIZED BY tenants;
       CREATE RELAY right_events SCHEMA event PARAMETRIZED BY tenants;
@@ -420,7 +421,7 @@ Feature: Partitioned processors and generators
         TO right_events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE CORRELATOR join_events LEFT FROM left_events RIGHT FROM right_events
-        CORRELATE WHERE left.seq = right.seq MATCH EARLIEST MAX TIME 5m
+        CORRELATE BY SCHEMA seq_key LEFT INHERIT seq RIGHT INHERIT seq MATCH EARLIEST MAX TIME 5m
         ON CORRELATION TIMEOUT DROP, DROP PARAMETRIZED BY tenants
         TO joined_events SET tenant = left.tenant, seq = left.seq, amount = left.amount + right.amount
         FLUSH IMMEDIATE;

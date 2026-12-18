@@ -1,7 +1,9 @@
 //! What a processor branch task spends on each batch it handles, measured through its production
 //! owner: a junction, which passes every batch on, a reorderer, which holds what it takes for a
-//! millisecond and then releases it in order, and a correlator, whose right batches match every
-//! row its left batches left waiting.
+//! millisecond and then releases it in order, a correlator, whose right batches match every row
+//! its left batches left waiting under a key of its own, and a correlator whose rows all share one
+//! key. After each measurement it reports the bytes the node's state memory still accounts for,
+//! which for a correlator are its waiting records and the keys they wait under.
 
 use std::{num::NonZeroUsize, time::Duration};
 
@@ -38,6 +40,10 @@ fn processor_branch_benches(criterion: &mut Criterion) {
         (ProcessorBranchBenchmarkCase::Junction, "junction"),
         (ProcessorBranchBenchmarkCase::Reorderer, "reorderer"),
         (ProcessorBranchBenchmarkCase::Correlator, "correlator"),
+        (
+            ProcessorBranchBenchmarkCase::CorrelatorOneKey,
+            "correlator_one_key",
+        ),
     ] {
         let mut group = criterion.benchmark_group(format!("processor_branches/{label}"));
         for rows in ROWS {
@@ -52,6 +58,10 @@ fn processor_branch_benches(criterion: &mut Criterion) {
             assert!(
                 runtime.block_on(benchmark.passes_rows_on(Duration::from_secs(10))),
                 "the measured {label} passes rows on, so the measurement covered its output"
+            );
+            println!(
+                "processor_branches/{label}/{rows}_rows retains {} held bytes",
+                benchmark.held_bytes()
             );
             runtime.block_on(benchmark.stop());
         }

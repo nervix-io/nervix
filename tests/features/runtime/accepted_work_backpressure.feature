@@ -282,6 +282,7 @@ Feature: Accepted work waits for internal CPU room
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (tenant STRING, id STRING, value I64);
       CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE SCHEMA id_key (id STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE RELAY accepted SCHEMA event PARAMETRIZED BY tenants;
@@ -307,7 +308,7 @@ Feature: Accepted work waits for internal CPU room
         TO left_windows SET tenant = LAST(input.tenant), id = LAST(input.id), value = SUM(input.value)
         TO right_windows SET tenant = LAST(input.tenant), id = LAST(input.id), value = SUM(input.value);
       CREATE CORRELATOR pairs LEFT FROM left_windows RIGHT FROM right_windows
-        CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 5m
+        CORRELATE BY SCHEMA id_key LEFT INHERIT id RIGHT INHERIT id MATCH EARLIEST MAX TIME 5m
         ON CORRELATION TIMEOUT DROP, DROP PARAMETRIZED BY tenants
         TO delivered SET tenant = left.tenant, id = left.id, value = right.value
           FLUSH IMMEDIATE;

@@ -1645,10 +1645,38 @@ pub fn alter_route_construction<'src>()
     )
 }
 
+/// Where a processor key construction being written reads its record from, for semantic
+/// completion: the key schema its targets name, the record its reads name and the scope that names
+/// that record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KeyCompletion {
+    pub(crate) schema: nervix_models::SchemaName,
+    /// A deduplicator's input relay, or the first relay of a correlator side.
+    pub(crate) input: nervix_models::SemanticReference,
+    /// `INPUT` for a deduplicator, `LEFT` or `RIGHT` for a correlator side.
+    pub(crate) scope: Identifier,
+}
+
 /// A processor key names an internal schema and writes INHERIT, SET, or both.
 pub(crate) fn processor_key<'src>(
     inside_alter: bool,
 ) -> impl Parser<'src, &'src [Token], nervix_models::ProcessorKey, extra::Err<ParseError<'src>>> + Clone
+{
+    schema_ref()
+        .then(key_construction(inside_alter))
+        .map(|(schema, construction)| nervix_models::ProcessorKey {
+            schema,
+            inherit: construction.inherit,
+            assignments: construction.assignments,
+        })
+        .boxed()
+}
+
+/// What a key construction writes after its schema or its side: INHERIT, SET, or both, in that
+/// order. A list it holds goes on past a comma only where the statement's list separator does.
+pub(crate) fn key_construction<'src>(
+    inside_alter: bool,
+) -> impl Parser<'src, &'src [Token], nervix_models::KeyConstruction, extra::Err<ParseError<'src>>> + Clone
 {
     let separator = if inside_alter {
         alter_list_separator().boxed()
@@ -1661,13 +1689,8 @@ pub(crate) fn processor_key<'src>(
             read_processor_key_prefix(tokens, first, separator.clone())
         }))
     };
-    schema_ref()
-        .then(boxed_choice!(
-            clause(RouteClause::Inherit),
-            clause(RouteClause::Set)
-        ))
-        .map(|(schema, construction)| nervix_models::ProcessorKey {
-            schema,
+    boxed_choice!(clause(RouteClause::Inherit), clause(RouteClause::Set))
+        .map(|construction| nervix_models::KeyConstruction {
             inherit: construction.inherit,
             assignments: construction.assignments,
         })

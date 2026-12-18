@@ -77,9 +77,10 @@ const WRITERS: [Writer; 11] = [
     },
     Writer {
         kind: "correlator",
-        before: "CREATE CORRELATOR node LEFT FROM incoming RIGHT FROM settlements CORRELATE WHERE \
-                 left.id = right.id MATCH EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP \
-                 UNPARAMETRIZED TO out SET id = left.id FLUSH IMMEDIATE",
+        before: "CREATE CORRELATOR node LEFT FROM incoming RIGHT FROM settlements CORRELATE BY \
+                 SCHEMA id_key LEFT INHERIT id RIGHT INHERIT id MATCH EARLIEST MAX TIME 5s ON \
+                 CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO out SET id = left.id FLUSH \
+                 IMMEDIATE",
         after: ";",
     },
     Writer {

@@ -45,7 +45,7 @@ mod list_statistics;
 mod processor_key;
 
 pub use conversion::{AssignmentTypes, DeclaredResult, lower_assignment_value};
-pub use processor_key::lower_processor_key;
+pub use processor_key::{KeyInput, lower_processor_key};
 
 /// A compile-time frontend failure together with the semantic operation it belongs to.
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -81,8 +81,8 @@ pub enum FrontendErrorKind {
     },
     #[error("processor key SET targets must name a key field, found {found:?}")]
     InvalidProcessorKeyTarget { found: AssignmentTargetScope },
-    #[error("{found:?} is unavailable in a processor key. Use input or output")]
-    ScopeUnavailableInProcessorKey { found: FieldScope },
+    #[error("{found:?} is unavailable in {input}. Use {} or output", input.scope_name())]
+    ScopeUnavailableInProcessorKey { input: KeyInput, found: FieldScope },
     #[error("parametrization SET targets unknown branch field '{field}'")]
     UnknownParametrizationTarget { field: FieldName },
     #[error("parametrization reads unknown branch field '{field}'")]

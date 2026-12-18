@@ -56,9 +56,9 @@ struct ProcessorInputExpressionContext<'a> {
 }
 
 /// A row of a batch whose key part could not be computed, and the error it raised.
-struct FailedKeyRow {
-    row: usize,
-    error: RaisedMessageError,
+pub(in crate::runtime) struct FailedKeyRow {
+    pub(in crate::runtime) row: usize,
+    pub(in crate::runtime) error: RaisedMessageError,
 }
 
 /// The deduplicator or reorderer whose key failed for some rows of a batch, as it names itself on
@@ -1367,11 +1367,11 @@ impl RelayProcessorNode {
                     output_routes,
                     left_relays,
                     right_relays,
-                    correlate_where: _,
+                    correlate_by: _,
                     match_policy,
                     max_time: _,
                     timeout_policy: _,
-                    compiled_where_program,
+                    compiled_key_programs,
                     compiled_output_programs,
                     state,
                 } => {
@@ -1391,17 +1391,85 @@ impl RelayProcessorNode {
                         );
                         return;
                     };
-                    let Some(where_program) = compiled_where_program.as_ref() else {
+                    let projection = KeyProjectionKind::Correlator(side);
+                    let Some(key_programs) = compiled_key_programs.as_deref() else {
                         branch.runtime.handle_internal_processor_error_for_acks(
                             &branch.domain,
                             self.kind,
                             &self.processor,
                             batch.acks.iter(),
-                            &Report::new(CorrelatorError::MissingMatchProgram),
+                            &Report::new(RelayProcessorError::MissingKeyProgram { projection }),
                         );
                         return;
                     };
-                    let messages = match batch.clone().try_into_messages() {
+                    // Every record's key is computed once, for the whole batch, before anything
+                    // of the waiting state changes.
+                    let arriving = self
+                        .remote_ack_timing
+                        .keep_alive_while_pending(
+                            &batch,
+                            self.remote_ack_timing.keep_alive_while_pending(
+                                &*state,
+                                correlator_arriving_keys(
+                                    ProgramRun {
+                                        executor: branch.runtime.executor(),
+                                        now: execution_now,
+                                        ack_timing: &self.remote_ack_timing,
+                                    },
+                                    key_programs.side(side),
+                                    side,
+                                    &batch,
+                                    &materialized_values,
+                                ),
+                            ),
+                        )
+                        .await;
+                    let ArrivingKeys { keys, failed } = match arriving {
+                        Ok(arriving) => arriving,
+                        Err(error) => {
+                            branch.runtime.handle_internal_processor_error_for_acks(
+                                &branch.domain,
+                                self.kind,
+                                &self.processor,
+                                batch.acks.iter(),
+                                &error,
+                            );
+                            return;
+                        }
+                    };
+                    if keys.len() != batch.acks.len() {
+                        branch.runtime.handle_internal_processor_error_for_acks(
+                            &branch.domain,
+                            self.kind,
+                            &self.processor,
+                            batch.acks.iter(),
+                            &Report::new(CorrelatorError::ArrivingKeyCount {
+                                keys: keys.len(),
+                                rows: batch.acks.len(),
+                            }),
+                        );
+                        return;
+                    }
+                    // A record without a key fails alone: it pairs with nothing, waits for
+                    // nothing and changes no waiting record.
+                    let mut batch = batch;
+                    let refused = refuse_failed_keys(
+                        branch,
+                        KeyFailureContext {
+                            node_kind: self.kind,
+                            processor: &self.processor,
+                            projection,
+                            materialized_state: &materialized_values,
+                            execution_now,
+                        },
+                        &mut batch,
+                        failed,
+                    )
+                    .await;
+                    if !refused {
+                        return;
+                    }
+                    let messages = match batch.try_into_messages() {
                         Ok(messages) => messages,
                         Err(error_and_batch) => {
                             let failure = *error_and_batch;
@@ -1422,47 +1490,20 @@ impl RelayProcessorNode {
                     let mut correlations =
                         Vec::<(CorrelatorPendingMessage, CorrelatorPendingMessage)>::new();
                     let materialized_state = state.side_inputs(materialized_values);
-                    for message in messages {
+                    for (message, key) in messages.into_iter().zip(keys) {
                         nervix_primitives::task::consume_budget().await;
+                        // A record whose key failed left the batch with its acknowledgement, as
+                        // its error was reported above.
+                        let Some(key) = key else {
+                            continue;
+                        };
                         let incoming = CorrelatorPendingMessage::arriving(
                             execution_now,
                             message,
                             materialized_state.clone(),
                         );
-                        match self
-                            .remote_ack_timing
-                            .keep_alive_while_pending(
-                                &batch,
-                                self.remote_ack_timing.keep_alive_while_pending(
-                                    correlations.as_slice(),
-                                    correlate_incoming_message(
-                                        ProgramRun {
-                                            executor: branch.runtime.executor(),
-                                            now: execution_now,
-                                            ack_timing: &self.remote_ack_timing,
-                                        },
-                                        where_program,
-                                        side,
-                                        *match_policy,
-                                        state,
-                                        incoming,
-                                    ),
-                                ),
-                            )
-                            .await
-                        {
-                            Ok(Some(pair)) => correlations.push(pair),
-                            Ok(None) => {}
-                            Err(failure) => {
-                                failure
-                                    .report(CorrelatorComparisonContext {
-                                        branch: &*branch,
-                                        node_kind: self.kind,
-                                        processor: &self.processor,
-                                        execution_now,
-                                    })
-                                    .await;
-                            }
+                        if let Some(pair) = state.correlate(side, *match_policy, key, incoming) {
+                            correlations.push(pair);
                         }
                     }
                     if correlations.is_empty() {

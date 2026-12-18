@@ -1029,6 +1029,15 @@ impl DomainState {
                         "correlator right input",
                     )?;
                     validate_correlator_input_sides_do_not_overlap(domain, identifier, correlator)?;
+                    let key_schema = expect_kind(
+                        domain,
+                        identifier,
+                        models,
+                        &indices,
+                        &correlator.correlate_by.schema,
+                        ModelKind::Schema,
+                    )?;
+                    graph.add_edge(key_schema, source, EdgeKind::RequiredBy);
 
                     ensure_processor_output_relays(
                         domain,

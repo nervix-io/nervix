@@ -66,6 +66,11 @@ CREATE SCHEMA chaos_correlate_branch_key (
   branch_name STRING
 );
 
+CREATE SCHEMA chaos_correlate_key (
+  order_id STRING,
+  payable BOOL
+);
+
 CREATE PARAMETRIZER chaos_correlate_branch SCHEMA chaos_correlate_branch_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
 
 CREATE RELAY chaos_correlate_orders SCHEMA chaos_correlate_order PARAMETRIZED BY chaos_correlate_branch CAPACITY 64;
@@ -111,7 +116,9 @@ CREATE CORRELATOR chaos_correlate_settle
   LEFT FROM chaos_correlate_orders
   RIGHT FROM chaos_correlate_payments
   ATTACHED
-  CORRELATE WHERE left.order_id = right.order_id AND right.amount / right.units > 0
+  CORRELATE BY SCHEMA chaos_correlate_key
+    LEFT INHERIT order_id SET payable = true
+    RIGHT INHERIT order_id SET payable = right.amount / right.units > 0
   MATCH EARLIEST
   MAX TIME 30m
   ON CORRELATION TIMEOUT DROP, DROP

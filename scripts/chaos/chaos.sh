@@ -191,10 +191,10 @@ key-failures  A deduplicator whose key cannot be computed for every third record
               acknowledgement or error event (three-node)
 correlator-comparison  Burst loads of orders from an acknowledged and an unacknowledged Kafka
                        source, waiting in a correlator, and of payments from an unacknowledged
-                       one, some of whose comparisons cannot be computed, judged strictly: every
-                       expected pair exactly once, no other pair, no negative acknowledgement, no
-                       error event but the reported comparison failures, and one reported
-                       EVALUATION error for each payment whose comparison fails
+                       one, some of whose correlation keys cannot be computed, judged strictly:
+                       every expected pair exactly once, no other pair, no negative
+                       acknowledgement, no error event but the reported key failures, and one
+                       reported EVALUATION error for each payment whose key fails
                        topologies: one-node (--nodes 1), three-node (--nodes 3, default)
 window-result  A failed window calculation beside a good result, with exact output ledgers
                and source replay checks for acknowledged and unacknowledged Kafka input (three-node)

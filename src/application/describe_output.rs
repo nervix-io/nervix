@@ -1050,9 +1050,8 @@ pub(in crate::application) fn format_correlator_describe_output(
         format!("mode: {}", correlator.mode.as_ref()),
         format!("match: {}", correlator.match_policy.as_ref()),
         format!(
-            "correlate where: {}",
-            expression_to_plexus(&correlator.correlate_where)
-                .unwrap_or_else(|error| format!("<invalid: {error}>"))
+            "correlate by: {}",
+            correlator.correlate_by.to_canonical_plexus()?
         ),
         format!("max time: {}", correlator.max_time),
         format!(

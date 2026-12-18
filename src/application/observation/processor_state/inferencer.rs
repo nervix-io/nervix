@@ -297,6 +297,7 @@ fn admitted_sections(
         section: ProcessorStateSection::Header,
         payload: header,
         sensitive_keys: Vec::new(),
+        key: Vec::new(),
     });
     for index in 0..entries {
         cancellation
@@ -309,6 +310,7 @@ fn admitted_sections(
             section,
             payload: tensor.clone(),
             sensitive_keys: Vec::new(),
+            key: Vec::new(),
         });
     }
     assert_eq!(

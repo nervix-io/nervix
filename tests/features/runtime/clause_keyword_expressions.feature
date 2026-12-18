@@ -16,6 +16,7 @@ Feature: Clause keywords written inside expressions
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA reading ( id I64, name STRING, readings <readings_type> );
+      CREATE SCHEMA suffix_key ( id I64, suffix STRING );
       CREATE RELAY sensors SCHEMA reading UNPARAMETRIZED;
       CREATE RELAY labels SCHEMA reading UNPARAMETRIZED;
       CREATE RELAY peaks SCHEMA reading UNPARAMETRIZED;
@@ -27,7 +28,9 @@ Feature: Clause keywords written inside expressions
       CREATE CORRELATOR suffix_matches
         LEFT FROM sensors WHERE (right(left.name, 2) = 'ab')
         RIGHT FROM labels
-        CORRELATE WHERE left.id = right.id
+        CORRELATE BY SCHEMA suffix_key
+          LEFT INHERIT id SET suffix = right(left.name, 2)
+          RIGHT INHERIT id SET suffix = right(right.name, 2)
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT DROP, DROP
@@ -56,7 +59,9 @@ Feature: Clause keywords written inside expressions
         LEFT FROM sensors WHERE right(left.name, 2) = 'ab'
         RIGHT FROM labels
         ATTACHED
-        CORRELATE WHERE left.id = right.id
+        CORRELATE BY SCHEMA suffix_key
+          LEFT INHERIT id SET suffix = right(left.name, 2)
+          RIGHT INHERIT id SET suffix = right(right.name, 2)
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT DROP, DROP
@@ -82,7 +87,9 @@ Feature: Clause keywords written inside expressions
         LEFT FROM sensors WHERE right(left.name, 2) = 'ab'
         RIGHT FROM labels
         ATTACHED
-        CORRELATE WHERE left.id = right.id
+        CORRELATE BY SCHEMA suffix_key
+          LEFT INHERIT id SET suffix = right(left.name, 2)
+          RIGHT INHERIT id SET suffix = right(right.name, 2)
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT DROP, DROP

@@ -2441,17 +2441,17 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "src/runtime/__fuzz__/runtime__correlator__tests__bolero_correlator_arrivals_keep_every_waiting_record_a_failed_comparison_meets/corpus"
-domain_version = 1
+corpus = "src/runtime/correlator/__fuzz__/runtime__correlator__waiting_tests__bolero_correlator_key_arrivals_match_the_reference_for_every_pair_waiting_record_timeout_and_failure/corpus"
+domain_version = 2
 features = []
 id = "correlator-arrivals"
-invariant = "Every arrival on either side of a correlator settles against a reference of both sides' waiting records: a computed comparison pairs the arriving record with its earliest or latest match and acknowledges every other match, one that matches nothing leaves it waiting, and one that could not be computed, for the record's data or by Nervix, fails the arriving record alone while every waiting record stays on its side, in its order and unanswered."
+invariant = "Every arrival on either side of a correlator settles against a reference of both sides' waiting records with their keys: an arrival meets only the other side's records waiting under an equal key, pairs with the earliest or latest of them and acknowledges every other, one that meets none waits under its own key, one whose key could not be computed changes nothing, and every advance of the clock takes the records that waited MAX TIME, left first and each side in arrival order, while every waiting record stays on its side, in its order and unanswered."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-server"
 random_iterations = 256
-source = "src/runtime/correlator.rs"
-test = "runtime::correlator::tests::bolero_correlator_arrivals_keep_every_waiting_record_a_failed_comparison_meets"
+source = "src/runtime/correlator/waiting_tests.rs"
+test = "runtime::correlator::waiting_tests::bolero_correlator_key_arrivals_match_the_reference_for_every_pair_waiting_record_timeout_and_failure"
 test_target = "lib"
 
 [[target]]
@@ -6344,10 +6344,10 @@ test_target = "bin:nervix-web-console"
 [[target]]
 case_timeout_seconds = 30
 corpus = "crates/web-console/src/create_dialog/__fuzz__/create_dialog__processor_model_tests__bolero_processor_drafts_preserve_every_complete_model/corpus"
-domain_version = 32
+domain_version = 33
 features = []
 id = "console-processor-drafts"
-invariant = "Every complete junction, deduplicator, reorderer, window processor, correlator, reingestor, generator, inferencer and WASM processor Model filled into its browser draft builds back to the complete original and canonical Plexus, including ordered inputs, predicates, collection, node parametrization, deduplicator key schema, inheritance and assignment order, BY order, exact MAX TIME text, WIDTH and STEP bounds, MAX STATE SIZE, both correlator sides with their collection, CORRELATE WHERE, match policy and timeout actions, a generator's materialized relay and EACH period, a requested resource version and exact file, ordered INPUTS, STATE and OUTPUT SCHEMA tensors with every axis, INITIAL values, MAX FUEL and MAX MEMORY, the rejected-state policy, the node's own error arms, materialized dependencies and every route's construction, parametrization, flush and ordered error arms, with blank files and tensor or port names, which the forms require, named."
+invariant = "Every complete junction, deduplicator, reorderer, window processor, correlator, reingestor, generator, inferencer and WASM processor Model filled into its browser draft builds back to the complete original and canonical Plexus, including ordered inputs, predicates, collection, node parametrization, deduplicator key schema, inheritance and assignment order, BY order, exact MAX TIME text, WIDTH and STEP bounds, MAX STATE SIZE, both correlator sides with their collection, the CORRELATE BY key schema with each side's inheritance and assignment order, match policy and timeout actions, a generator's materialized relay and EACH period, a requested resource version and exact file, ordered INPUTS, STATE and OUTPUT SCHEMA tensors with every axis, INITIAL values, MAX FUEL and MAX MEMORY, the rejected-state policy, the node's own error arms, materialized dependencies and every route's construction, parametrization, flush and ordered error arms, with blank files and tensor or port names, which the forms require, named."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-web-console"

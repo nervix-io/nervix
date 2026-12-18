@@ -125,7 +125,7 @@ pub(crate) enum ParametrizedProcessorOperationSpec {
         output_routes: ParametrizedProcessorOutputsSpec,
         left_relays: Vec<RelayName>,
         right_relays: Vec<RelayName>,
-        correlate_where: nervix_models::Expression,
+        correlate_by: CorrelationKeyPlan,
         match_policy: CorrelatorMatchPolicy,
         max_time: String,
         timeout_policy: CorrelationTimeoutPolicy,
@@ -163,6 +163,24 @@ pub(crate) enum ParametrizedProcessorOperationSpec {
 pub(crate) struct ProcessorKeyPlan {
     pub(crate) declaration: ProcessorKey,
     pub(crate) schema: Arc<SchemaDefinition>,
+}
+
+/// A correlator's key, the construction of each side and their shared schema's resolved definition,
+/// with no entity labels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CorrelationKeyPlan {
+    pub(crate) declaration: nervix_models::CorrelationKey,
+    pub(crate) schema: Arc<SchemaDefinition>,
+}
+
+impl CorrelationKeyPlan {
+    /// The key `side` constructs, as a processor key plan of the shared schema.
+    pub(crate) fn side(&self, side: nervix_models::CorrelatorSide) -> ProcessorKeyPlan {
+        ProcessorKeyPlan {
+            declaration: self.declaration.side_key(side),
+            schema: self.schema.clone(),
+        }
+    }
 }
 
 /// A validated fixed state port pair. Initial expressions are materialized during node binding.
@@ -525,7 +543,13 @@ pub(crate) fn parametrized_node_specs_from_models(
                         output_routes: parametrized_outputs(&correlator.output_routes),
                         left_relays: correlator.left.relays().to_vec(),
                         right_relays: correlator.right.relays().to_vec(),
-                        correlate_where: correlator.correlate_where.clone(),
+                        correlate_by: CorrelationKeyPlan {
+                            declaration: correlator.correlate_by.clone(),
+                            schema: schemas
+                                .get(&correlator.correlate_by.schema)
+                                .verified("correlator key schemas were resolved during validation")
+                                .clone(),
+                        },
                         match_policy: correlator.match_policy,
                         max_time: correlator.max_time.clone(),
                         timeout_policy: correlator.timeout_policy.clone(),

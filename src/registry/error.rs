@@ -902,6 +902,16 @@ pub(crate) enum RegistryError {
         node: ModelName,
         schema: nervix_models::SchemaName,
     },
+    #[error(
+        "correlator '{node}' in domain '{domain}' CORRELATE BY {side} compile failed for schema \
+         '{schema}'"
+    )]
+    CorrelatorKey {
+        domain: DomainName,
+        node: ModelName,
+        schema: nervix_models::SchemaName,
+        side: nervix_models::CorrelatorSide,
+    },
     #[error("{kind} emitter '{identifier}' in domain '{domain}' has an invalid LOCATION")]
     EmitterLocation {
         domain: DomainName,

@@ -780,6 +780,97 @@ impl ProcessorKey {
     }
 }
 
+/// What one side of a correlator writes into its key: fields it inherits from its own record,
+/// ordered assignments, or both.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct KeyConstruction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherit: Option<Inheritance>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignments: Vec<Assignment>,
+}
+
+impl KeyConstruction {
+    pub fn construction(&self) -> RouteConstruction {
+        RouteConstruction {
+            inherit: self.inherit.clone(),
+            assignments: self.assignments.clone(),
+            ..RouteConstruction::default()
+        }
+    }
+}
+
+/// How a correlator recognises the two records of a pair: one schema of its domain, which each side
+/// constructs from its own record alone. Two records pair when the keys their sides constructed are
+/// equal.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct CorrelationKey {
+    pub schema: SchemaName,
+    pub left: KeyConstruction,
+    pub right: KeyConstruction,
+}
+
+impl CorrelationKey {
+    /// What `side` writes into the key.
+    pub fn construction(&self, side: CorrelatorSide) -> &KeyConstruction {
+        match side {
+            CorrelatorSide::Left => &self.left,
+            CorrelatorSide::Right => &self.right,
+        }
+    }
+
+    /// The key `side` constructs, as a processor key of the shared schema.
+    pub fn side_key(&self, side: CorrelatorSide) -> ProcessorKey {
+        let construction = self.construction(side);
+        ProcessorKey {
+            schema: self.schema.clone(),
+            inherit: construction.inherit.clone(),
+            assignments: construction.assignments.clone(),
+        }
+    }
+}
+
+/// One side of a correlator: the records of its `LEFT FROM` relays or of its `RIGHT FROM` relays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::Display, AsRefStr)]
+pub enum CorrelatorSide {
+    #[strum(serialize = "LEFT")]
+    Left,
+    #[strum(serialize = "RIGHT")]
+    Right,
+}
+
+impl CorrelatorSide {
+    pub const BOTH: [Self; 2] = [Self::Left, Self::Right];
+
+    /// The side whose records a record arriving on this one pairs with.
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+
+    /// The scope an expression of this side reads its own record through.
+    pub const fn scope(self) -> crate::FieldScope {
+        match self {
+            Self::Left => crate::FieldScope::Left,
+            Self::Right => crate::FieldScope::Right,
+        }
+    }
+
+    /// The name of [`Self::scope`] as an expression writes it.
+    pub const fn scope_name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
+
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -885,7 +976,7 @@ pub struct CreateCorrelator {
     pub right: ProcessorInputs,
     pub output_routes: ProcessorOutputs,
     pub parametrized_by: NodeParametrization,
-    pub correlate_where: crate::Expression,
+    pub correlate_by: CorrelationKey,
     pub match_policy: CorrelatorMatchPolicy,
     pub max_time: String,
     pub timeout_policy: CorrelationTimeoutPolicy,

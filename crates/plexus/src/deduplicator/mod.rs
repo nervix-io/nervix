@@ -14,13 +14,13 @@ use chumsky::prelude::*;
 use meticulous::OptionExt as _;
 use nervix_models::{
     AlterDeduplicator, AlterDeduplicatorOperation, CreateDeduplicator, CreateStatement,
-    ProcessorKey, SchemaName, SemanticReference,
+    ProcessorKey, SemanticReference,
 };
 
 use crate::{
     lexer::{Identifier, Token},
     parser_support::{
-        LexedInput, ParseError, ParseFromSourceError, ack_mode, alter_op_separator,
+        KeyCompletion, LexedInput, ParseError, ParseFromSourceError, ack_mode, alter_op_separator,
         alter_processor_operation, completion_context, completion_tokens, deduplicator_name,
         deduplicator_ref, duration_lit, error_arms, filter_where_clause, flushed_processor_outputs,
         from_relay_clauses, if_not_exists_clause, into_parse_error, kw, kw_phrase2, kw_phrase3,
@@ -40,7 +40,7 @@ fn deduplicate_on<'src>(
 /// The key schema and input of the construction at the cursor. The shared construction parser
 /// decides where the key ends so clauses after MAX TIME or the next ALTER operation use their own
 /// completion scope.
-pub(crate) fn key_completion(tokens: &[Token]) -> Option<(SchemaName, SemanticReference)> {
+pub(crate) fn key_completion(tokens: &[Token]) -> Option<KeyCompletion> {
     let keyword = |token: &Token, expected| matches!(token, Token::Word(crate::lexer::Word::KnownWord { iden, .. }) if *iden == expected);
     let first = tokens.first()?;
     let inside_alter = keyword(first, Identifier::Alter);
@@ -96,7 +96,11 @@ pub(crate) fn key_completion(tokens: &[Token]) -> Option<(SchemaName, SemanticRe
             return None;
         }
     }
-    Some((schema, input))
+    Some(KeyCompletion {
+        schema,
+        input,
+        scope: Identifier::Input,
+    })
 }
 
 pub fn create_deduplicator_parser<'src>()

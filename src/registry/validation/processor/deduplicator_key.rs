@@ -13,7 +13,7 @@
 use error_stack::{Report, ResultExt as _};
 use nervix_models::{CreateDeduplicator, CreateSchema, DomainName, ModelIndex, ModelName};
 use nervix_vm::{
-    CompileBinding, CompileOptions, OutputMode,
+    CompileBinding, CompileOptions, KeyInput, OutputMode,
     compile_program_with_options_for_bindings_with_sensitivity, lower_processor_key,
 };
 
@@ -59,6 +59,7 @@ pub(super) fn validate_deduplicator_key(
     }
     let lowered = lower_processor_key(
         key,
+        KeyInput::Input,
         &arrow_schema_for_internal_schema(input_schema),
         &key_columns,
     )

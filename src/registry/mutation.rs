@@ -563,10 +563,19 @@ pub(in crate::registry) fn classify_quiesce(
                 {
                     purges.push(StatePurge::DeduplicatorKeyspace);
                 }
+                // A changed key schema changes what every waiting record's key means, as a
+                // changed key does.
+                if correlator_key_schema_changed(base, candidate, base_model, candidate_model)
+                    && !purges.contains(&StatePurge::CorrelationBuffer)
+                {
+                    purges.push(StatePurge::CorrelationBuffer);
+                }
                 if aspects.is_empty() && purges.is_empty() {
                     continue;
                 }
-                let level = if purges.contains(&StatePurge::DeduplicatorKeyspace) {
+                let level = if purges.contains(&StatePurge::DeduplicatorKeyspace)
+                    || purges.contains(&StatePurge::CorrelationBuffer)
+                {
                     aspects.quiesce_level().max(QuiesceLevel::EntityPause)
                 } else {
                     aspects.quiesce_level()
@@ -634,6 +643,22 @@ pub(in crate::registry) fn classify_quiesce(
         affected_entities,
         changed,
     }
+}
+
+fn correlator_key_schema_changed(
+    base: &ModelIndex,
+    candidate: &ModelIndex,
+    before: &Model,
+    after: &Model,
+) -> bool {
+    let (Model::Correlator(before), Model::Correlator(after)) = (before, after) else {
+        return false;
+    };
+    base.configured::<nervix_models::CreateSchema>(&before.correlate_by.schema)
+        .map(|schema| &schema.fields)
+        != candidate
+            .configured::<nervix_models::CreateSchema>(&after.correlate_by.schema)
+            .map(|schema| &schema.fields)
 }
 
 fn deduplicator_key_schema_changed(
