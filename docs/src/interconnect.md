@@ -2061,7 +2061,8 @@ acknowledgements, such as a detached send, completes at admission as before.
 
 ## Parametrizer Partition Decisions
 
-Each scheduled parametrizer partition has one owner. A route that computes a new branch key sends
+Each scheduled parametrizer partition has one owner; [Execution
+Units](partitioned-branches.md#execution-units) describes the unit. A route that computes a new branch key sends
 one typed place request to that owner while retaining its one source record and acknowledgement.
 The owner serializes these requests, chooses any capacity removal, persists its registry revision,
 and publishes the removal and creation in one immutable branch-table revision. Nodes running
