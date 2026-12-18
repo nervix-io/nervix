@@ -2047,6 +2047,48 @@ async fn an_owner_reads_storage_only_for_a_placement_it_holds_no_state_for() {
     );
 }
 
+/// On a restarted replica, a durable branch lifecycle can already exist when the newly installed
+/// replica task has published its empty handle and has yet to load the copy from disk.
+#[nervix_primitives::test]
+async fn forced_recovery_reads_a_durable_lifecycle_before_the_replica_task_loads_it() {
+    let directory = tempdir().expect("temporary runtime state directory should open");
+    let database = Database::builder(directory.path())
+        .open()
+        .expect("database should open");
+    let runtime = Runtime::with_persistence(Some(database), Duration::from_secs(3_600))
+        .expect("runtime with persistence should open");
+    let placement = owned_placement(
+        RuntimeState::BranchLru {
+            schema: unchanged_schema_fingerprint(),
+        },
+        ModelKind::WasmProcessor,
+        "counting_guest",
+        None,
+    );
+    let revision = 7;
+    let payload = encode_branch_lru_snapshot(&[]).expect("the lifecycle checkpoint encodes");
+    runtime
+        .inner
+        .state_store
+        .as_ref()
+        .expect("the runtime has stable storage")
+        .persist_latest_snapshot(&placement, revision, &payload)
+        .expect("the earlier replica run persisted its lifecycle");
+    let lifecycle = runtime.replicated_branch_lifecycle(&placement);
+    assert!(lifecycle.latest().is_none());
+
+    let recovered = runtime
+        .forced_recovery_checkpoint(&placement, &[], Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("the forced recovery can read this replica's state");
+    let copy = recovered
+        .copy
+        .expect("forced recovery selects the durable copy before the replica task restores it");
+    assert_eq!(copy.metadata().lsm, revision);
+    assert!(lifecycle.latest().is_none());
+    runtime.shutdown().await;
+}
+
 /// The owner lists the branch checkpoints of the branch states it owns for an entity, and answers
 /// that it holds none for an entity whose branch state it never held.
 #[rstest::rstest]
