@@ -63,7 +63,7 @@ Feature: Native libraries a node loads before it serves
       START;
       """
     Given client "reader" is connected to the server process
-    And http payload is posted to the server process with host "native-libraries-{{test_id}}.example.com" path "/features"
+    When http payload is posted to the server process with host "native-libraries-{{test_id}}.example.com" path "/features"
       """
       {"tenant":"acme","vector":[1.0,10.0]}
       """
@@ -86,9 +86,9 @@ Feature: Native libraries a node loads before it serves
       """
     And http payload is posted to the server process with host "native-libraries-{{test_id}}.example.com" path "/features"
       """
-      {"tenant":"acme","vector":[2.0,20.0]}
+      {"tenant":"gamma","vector":[2.0,20.0]}
       """
-    Then within "30s" client "reader" observes a new publication of inferencer "running" for tenant "acme"
+    Then within "30s" client "reader" observes a new publication of inferencer "running" for tenant "gamma"
     And the server process opened no library since its loader activity was noted
     When the server process receives SIGTERM
     Then the server process exits with status 0
