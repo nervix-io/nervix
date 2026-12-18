@@ -313,6 +313,7 @@ class InventoryTests(unittest.TestCase):
             "plexus-statement-text",
             "plexus-emitter-envelopes",
             "plexus-error-arms",
+            "plexus-http-response-arms",
             "plexus-expression-text",
             "plexus-duration-literal-text",
             "plexus-duration-literal-malformed",
