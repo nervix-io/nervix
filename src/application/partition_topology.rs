@@ -254,7 +254,7 @@ impl SessionServiceImpl {
         let deadline =
             nervix_primitives::time::Instant::now() + self.inner.runtime.entity_gate_deadline();
         let gate = self
-            .engage_cluster_alteration_gates(
+            .engage_cluster_entity_gates_in_order(
                 ClusterEntityGateScope {
                     domain,
                     relays: plan.relays(),

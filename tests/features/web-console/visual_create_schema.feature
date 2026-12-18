@@ -299,6 +299,60 @@ Feature: Web console visual schema and branch creation
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".terminal" contains "CREATE PARAMETRIZER bounded_tenants SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 6 EVICT LRU;" exactly 2 times
 
+  Scenario: A branch form declares inherited partitions and inherited partitions grouped into a count
+    Given a 1 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE DOMAIN {{domain}};
+      CREATE SCHEMA tenant_key (tenant U32);
+      """
+    And the web console is opened on the leader node
+    Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
+    Then selector ".topbar-status .pill.ok" contains "CONNECTED"
+    When selector ".create-menu-button" is clicked
+    And selector ".create-menu [data-create-kind='parametrizer']" is clicked
+    And selector ".create-name" is filled with "observed_tenants"
+    And selector ".create-schema-ref .create-choice-search" is filled with "tenant_key"
+    Then selector ".create-schema-ref [data-value='tenant_key']" exists
+    When selector ".create-schema-ref [data-value='tenant_key']" is clicked
+    And selector ".create-ttl" is filled with "5m"
+    And selector ".create-max-branches" is filled with "2"
+    Then selector ".create-partitions-options [data-value='<count>'].active" exists
+    And selector ".create-partitions" has value "1"
+    When selector ".create-partitions" is filled with "8"
+    And selector ".create-submit" is clicked
+    Then selector ".create-validation" contains "Maximum branches must be at least the partition count, 8"
+    When selector ".create-partitions-options [data-value='INHERITED']" is clicked
+    Then selector ".create-partitions-options [data-value='INHERITED'].active" exists
+    And selector ".create-partitions" does not exist
+    And selector ".create-preview" contains "TTL 5m PARTITIONS INHERITED MAX BRANCHES 2 EVICT LRU"
+    When selector ".create-submit" is clicked
+    Then selector ".create-status" contains "Completed"
+    When selector ".create-close" is clicked
+    And selector ".prompt-row input" is filled with "SHOW CREATE PARAMETRIZER observed_tenants;"
+    And selector ".prompt-row input" is pressed with "Enter"
+    Then selector ".terminal" contains "CREATE PARAMETRIZER observed_tenants SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 2 EVICT LRU;" exactly 2 times
+    # A reopened form keeps its draft, so the second parametrizer starts from the first one's choices.
+    When selector ".create-menu-button" is clicked
+    And selector ".create-menu [data-create-kind='parametrizer']" is clicked
+    Then selector ".create-partitions-options [data-value='INHERITED'].active" exists
+    When selector ".create-name" is filled with "grouped_tenants"
+    And selector ".create-partitions-options [data-value='<count> INHERITED']" is clicked
+    Then selector ".create-partitions" has value "8"
+    When selector ".create-partitions" is filled with "4"
+    And selector ".create-max-branches" is filled with "3"
+    And selector ".create-submit" is clicked
+    Then selector ".create-validation" contains "Maximum branches must be at least the partition count, 4"
+    When selector ".create-max-branches" is filled with "4"
+    Then selector ".create-preview" contains "TTL 5m PARTITIONS 4 INHERITED MAX BRANCHES 4 EVICT LRU"
+    When selector ".create-submit" is clicked
+    Then selector ".create-status" contains "Completed"
+    When selector ".create-close" is clicked
+    And selector ".prompt-row input" is filled with "SHOW CREATE PARAMETRIZER grouped_tenants;"
+    And selector ".prompt-row input" is pressed with "Enter"
+    Then selector ".terminal" contains "CREATE PARAMETRIZER grouped_tenants SCHEMA tenant_key TTL 5m PARTITIONS 4 INHERITED MAX BRANCHES 4 EVICT LRU;" exactly 2 times
+
   Scenario: Changing a branch draft's domain retains and invalidates its selected schema
     Given a 1 node nervix cluster is started
     And the active domain is "{{domain}}"

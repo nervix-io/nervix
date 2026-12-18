@@ -74,6 +74,7 @@ arrow-schema = { workspace = true }
 async-nats = { workspace = true, features = ["nkeys"] }
 aws-config = { workspace = true }
 aws-credential-types = { workspace = true }
+aws-sdk-kms = { workspace = true }
 aws-sdk-sqs = { workspace = true }
 nervix-crypto = { workspace = true }
 nervix-licensing-protocol = { workspace = true }

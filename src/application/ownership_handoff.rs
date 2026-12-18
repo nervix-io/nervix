@@ -42,9 +42,8 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     ChangeDependencies, ClusterNodeIncarnation, ClusterNodeName, CoordinationIdentity, DomainName,
-    NodePlacement, NodeRef, NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateReset,
-    OwnershipStateResetCause, OwnershipTransition, PlacedNode, ScheduledDomain, ScheduledNode,
-    Unit,
+    NodePlacement, NodeRef, NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateResetCause,
+    OwnershipTransition, PlacedNode, ScheduledDomain, ScheduledNode, Unit,
 };
 use nervix_primitives::{
     sync::StdArc,
@@ -429,12 +428,13 @@ impl AssignmentRelocation {
             Self::Failure if promoted_replica => OwnershipStateRecoveryOutcome::Unverified,
             Self::Failure => OwnershipStateRecoveryOutcome::Reset,
         };
+        // A promoted replica's preparation reports what its destination could not continue, the
+        // state no replica keeps included, before the recovery is published.
         let resets = if state_recovery == OwnershipStateRecoveryOutcome::Reset {
             node.ownership_state_components()
                 .into_iter()
-                .map(|component| OwnershipStateReset {
-                    component,
-                    cause: OwnershipStateResetCause::MissingCheckpoint,
+                .map(|component| {
+                    component.failover_reset(OwnershipStateResetCause::MissingCheckpoint)
                 })
                 .collect()
         } else {
@@ -920,7 +920,7 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
             .verified("the forced recovery move was derived from this target schedule")
             .ownership_state_components()
             .into_iter()
-            .map(|component| OwnershipStateReset { component, cause })
+            .map(|component| component.failover_reset(cause))
             .collect();
         Self::record_transition(
             target,
@@ -1644,12 +1644,15 @@ impl SessionServiceImpl {
                     .to_string(),
             })
         })?;
+        // A moved node that delivers into a relay the hold fences, because a node the move leaves
+        // alone writes into it too, drains before that relay closes.
+        let hold_order = gate_plan.hold_order(Some(&current.schedule));
         let gate = nervix_primitives::declare_timer!(
             deadline,
             "Bounds the wait by the operation's deadline",
             nervix_primitives::time::timeout_at(
                 preparation_deadline,
-                self.engage_cluster_entity_gates(
+                self.engage_cluster_entity_gates_in_order(
                     ClusterEntityGateScope {
                         domain,
                         relays,
@@ -1657,6 +1660,7 @@ impl SessionServiceImpl {
                         purpose: EntityGatePurpose::OwnershipHandoff,
                         participants: EntityGateParticipants::AvailableAmong(&participants),
                     },
+                    &hold_order,
                     preparation_deadline,
                     impact.clone(),
                 ),
