@@ -67,6 +67,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+if __package__:
+    from . import build_parallelism
+else:
+    import build_parallelism
+
 ROOT = Path(__file__).resolve().parent.parent
 COVERAGE_DEBUG = Path("target/llvm-cov-target/debug")
 MANIFEST = Path("target/scenario-suite/manifest.json")
@@ -99,16 +104,17 @@ WASM_GUESTS = (
 SCENARIO_EXECUTABLE = re.compile(r"^scenarios-[0-9a-f]+$")
 # The shard counts a workflow matrix may hold; GitHub runs at most 256 jobs of one matrix.
 MAXIMUM_SHARDS = 256
-COMPRESSION = ("zstd", "-T0", "-3")
+COMPRESSION = ("zstd", "-3")
+# Each level-3 worker holds its own compression buffers as well as an input block.
+COMPRESSION_MEMORY_PER_CPU = 64 * 1024**2
 ELF_MAGIC = b"\x7fELF"
 # What an archive's objects are stored without: their DWARF debug information. The symbol table and
 # every other section stay, the coverage mapping `cargo llvm-cov report` reads among them.
 STRIP = ("objcopy", "--strip-debug")
-# Where the stripped copies wait to be archived, under their paths below the checkout, and how many
-# are stripped at once. An objcopy holds about the copy it writes in memory: 0.74 GiB for a 2.9 GiB
-# server test executable, so eight at once stay within a build runner's memory.
+# The stripped copies wait below their paths in the checkout. An objcopy holds about the copy it
+# writes in memory: 0.74 GiB for a 2.9 GiB server test executable, rounded up to a whole GiB.
 STRIPPED = Path("target/archive-stripped")
-STRIPPING_AT_ONCE = 8
+STRIPPING_MEMORY_PER_CPU = 1024**3
 
 
 class ShardError(Exception):
@@ -430,8 +436,10 @@ def strip_objects(root: Path, objects: Sequence[Path]) -> set[Path]:
         shutil.copymode(root / path, copy)
 
     started = time.monotonic()
-    with ThreadPoolExecutor(STRIPPING_AT_ONCE) as pool:
-        list(pool.map(strip, first_paths.values()))
+    if first_paths:
+        sizing = build_parallelism.size_runner("strip test archive objects", memory_per_cpu=STRIPPING_MEMORY_PER_CPU)
+        with ThreadPoolExecutor(max_workers=sizing.cpus) as pool:
+            list(pool.map(strip, first_paths.values()))
     for first, path in links:
         copy = staging / path
         copy.parent.mkdir(parents=True, exist_ok=True)
@@ -478,6 +486,7 @@ def write_listed(root: Path, archive: Path, manifest_path: Path, paths: Sequence
     written.write_text(json.dumps(manifest.to_json(), indent=1) + "\n")
     listing = "\0".join([*sources, manifest_path.as_posix()]) + "\0"
     archive.parent.mkdir(parents=True, exist_ok=True)
+    sizing = build_parallelism.size_runner("compress test archive", memory_per_cpu=COMPRESSION_MEMORY_PER_CPU)
     started = time.monotonic()
     with archive.open("wb") as output:
         # A stripped copy is stored under the path of the object it was copied from.
@@ -489,7 +498,7 @@ def write_listed(root: Path, archive: Path, manifest_path: Path, paths: Sequence
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
         )
-        compress = subprocess.Popen([*COMPRESSION, "--stdout"], stdin=tar.stdout, stdout=output)
+        compress = subprocess.Popen([*COMPRESSION, f"-T{sizing.cpus}", "--stdout"], stdin=tar.stdout, stdout=output)
         if tar.stdin is None or tar.stdout is None:
             raise ShardError("tar was started without its pipes")
         tar.stdout.close()
@@ -518,7 +527,7 @@ def restore_archive(
         raise ShardError(f"{archive} is missing")
     started = time.monotonic()
     with archive.open("rb") as source:
-        decompress = subprocess.Popen([COMPRESSION[0], "--decompress", "-T0", "--stdout"], stdin=source, stdout=subprocess.PIPE)
+        decompress = subprocess.Popen([COMPRESSION[0], "--decompress", "--stdout"], stdin=source, stdout=subprocess.PIPE)
         tar = subprocess.Popen(["tar", "--extract", "--file=-", "--directory", str(root)], stdin=decompress.stdout)
         if decompress.stdout is None:
             raise ShardError(f"{COMPRESSION[0]} was started without its output pipe")
