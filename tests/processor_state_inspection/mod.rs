@@ -403,24 +403,20 @@ async fn holds_in_branches(
 }
 
 #[then(
-    expr = "within {string} client {string} sees {word} {string} for branch key {string} hold \
-            {int} rows in {int} branches"
+    expr = "within {string} client {string} sees deduplicator {string} for branch key {string} \
+            hold {int} rows in {int} branches"
 )]
-async fn branch_holds(
+async fn deduplicator_branch_holds(
     world: &mut ScenarioWorld,
     duration: String,
     client: String,
-    kind: String,
     name: String,
     key: String,
     rows: u64,
     branches: u64,
 ) {
     let name = expand_placeholders(world, &name);
-    let statement = format!(
-        "SHOW {} {name} STATE FOR BRANCH KEY {key} FORMAT JSON;",
-        statement_kind(&kind)
-    );
+    let statement = format!("SHOW DEDUPLICATOR {name} STATE FOR BRANCH KEY {key} FORMAT JSON;");
     await_counts(world, &duration, &client, statement, (rows, branches)).await;
 }
 

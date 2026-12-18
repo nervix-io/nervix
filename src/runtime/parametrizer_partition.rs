@@ -156,11 +156,6 @@ impl BranchTableView {
         Some(self.branches.get(&ViewKey(key.clone()))?.parts.clone())
     }
 
-    /// The owner whose table this view mirrors, absent until a complete table arrived.
-    pub(super) fn owner(&self) -> Option<&ClusterNodeName> {
-        self.owner.as_ref()
-    }
-
     /// Record `decision` for `key`, keeping the parts of the same incarnation and linking those of
     /// an earlier one that this node still holds.
     fn decide(&mut self, key: BranchKey, decision: BranchTableEntry) {
@@ -969,11 +964,6 @@ impl ParametrizerPartitionService {
 
     pub(super) fn changes(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
-    }
-
-    /// The owner this service's partition is scheduled on.
-    pub(super) fn scheduled_owner(&self) -> &ClusterNodeName {
-        &self.scheduled_owner
     }
 
     /// Mark this service as replaced by a newer one of the same partition unit, and wake its

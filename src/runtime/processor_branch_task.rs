@@ -377,7 +377,9 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
 }
 
 mod node_runtime;
-pub(super) use node_runtime::{ProcessorUnitStart, run_processor_node_runtime, run_processor_unit};
+pub(super) use node_runtime::run_processor_node_runtime;
+#[cfg(test)]
+pub(super) use node_runtime::{ProcessorUnitStart, run_processor_unit};
 
 /// An event the unit took that waits for what came before it.
 enum WaitingEvent {
