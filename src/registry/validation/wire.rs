@@ -1511,7 +1511,8 @@ mod tests {
                 counts.clone(),
             ),
         ];
-        let mut types = ParseAsType::scalar_variants().to_vec();
+        // Every scalar kind, a DECIMAL among them, which no codec binds by any wire type or rule.
+        let mut types = every_scalar_type();
         types.extend(lists);
         let wires = [
             Json(JsonType::String),
@@ -1697,7 +1698,7 @@ mod tests {
             Some(CodecEncoding::Base64),
         ];
         for item in AvroType::scalar_variants() {
-            for element in ParseAsType::scalar_variants() {
+            for element in &every_scalar_type() {
                 for encoding in encodings {
                     let scalar = CodecBindingCase::new(
                         WireCase::Avro(item.clone()),
@@ -1720,6 +1721,39 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// One type of every scalar kind, a `DECIMAL` of ten digits, two after the point, for its kind.
+    fn every_scalar_type() -> Vec<ParseAsType> {
+        let decimal = nervix_models::DecimalType::new(10, 2).assured("ten digits, two after the point");
+        nervix_models::ScalarKind::ALL
+            .into_iter()
+            .map(|kind| kind.with_decimal(decimal))
+            .collect()
+    }
+
+    #[test]
+    fn a_codec_whose_schema_holds_a_decimal_at_any_depth_is_refused_naming_the_field() {
+        let decimal = ParseAsType::Decimal(
+            nervix_models::DecimalType::new(40, 4).assured("forty digits, four after the point"),
+        );
+        for internal in [
+            decimal.clone(),
+            ParseAsType::Vec {
+                element: Box::new(decimal),
+            },
+        ] {
+            let error = CodecBindingCase::new(WireCase::Json(JsonType::String), internal, None)
+                .validate()
+                .expect_err("no codec carries a DECIMAL");
+            assert!(
+                matches!(
+                    error.current_context(),
+                    RegistryError::CodecDecimalField { field, .. } if field.as_str() == "value"
+                ),
+                "{error:#}"
+            );
         }
     }
 

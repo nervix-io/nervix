@@ -4,7 +4,7 @@
 //! of itself, and importing the array or the stream yields the same batch, down to its canonical
 //! Arrow IPC stream. Arrow data a host's library made is held to the endpoint's schema.
 
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroU32;
 
 use arrow_array::{
     Array as _, ArrayRef, Int64Array, ListArray, RecordBatch, RecordBatchIterator, StringArray,
@@ -14,8 +14,8 @@ use arrow_array::{
 use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_arbitrary::Entropy;
-use nervix_models::{FieldName, ParseAsType, SchemaField};
+use nervix_arbitrary::{Arbitrary, Domain, Entropy};
+use nervix_models::{DecimalType, DecimalValue, FieldName, ParseAsType, SchemaField, i256};
 use nervix_primitives::sync::StdArc;
 
 use crate::{Batch, BatchBuilder, FailureKind, FieldType, Schema};
@@ -56,18 +56,12 @@ fn list(element: ParseAsType) -> ParseAsType {
     }
 }
 
-/// Any scalar the vocabulary has.
-fn scalar(entropy: &mut Entropy<'_>) -> ParseAsType {
-    let scalars = ParseAsType::scalar_variants();
-    let count = NonZeroUsize::new(scalars.len()).assured("the vocabulary has scalar types");
-    let index = entropy.index(count);
-    scalars[index].clone()
-}
-
 /// A scalar inside up to [`LISTS`] lists, each a variable-length list or a fixed-size list of one
-/// to [`FIXED_ELEMENTS`] elements.
-fn generated_type(entropy: &mut Entropy<'_>) -> ParseAsType {
-    let mut ty = scalar(entropy);
+/// to [`FIXED_ELEMENTS`] elements. The scalar is any the vocabulary has, a decimal of any digits
+/// included.
+fn generated_type(arbitrary: &mut Arbitrary<'_>) -> ParseAsType {
+    let mut ty = arbitrary.scalar_type();
+    let entropy = arbitrary.entropy();
     for _ in 0..entropy.count(LISTS) {
         let element = Box::new(ty);
         if entropy.flag() {
@@ -131,7 +125,7 @@ fn blobs(entropy: &mut Entropy<'_>, count: usize) -> Vec<Vec<u8>> {
 /// Sets every level of column `column`, whose field is `field`, to generated values for `rows`
 /// rows: any value under a null row, and every bit pattern of a fixed-width value.
 fn set_column(
-    entropy: &mut Entropy<'_>,
+    arbitrary: &mut Arbitrary<'_>,
     builder: &mut BatchBuilder,
     column: usize,
     field: &SchemaField,
@@ -140,7 +134,7 @@ fn set_column(
     if field.optional {
         let mut present = Vec::with_capacity(rows);
         for _ in 0..rows {
-            present.push(entropy.flag());
+            present.push(arbitrary.entropy().flag());
         }
         builder
             .presence(column, &present)
@@ -156,7 +150,7 @@ fn set_column(
                 let mut end = 0_u64;
                 offsets.push(end);
                 for _ in 0..cells {
-                    let elements = u64::try_from(entropy.count(ELEMENTS))
+                    let elements = u64::try_from(arbitrary.entropy().count(ELEMENTS))
                         .assured("a generated count is small");
                     end += elements;
                     offsets.push(end);
@@ -173,14 +167,14 @@ fn set_column(
                 ty = element;
             }
             ParseAsType::String => {
-                let values = Varlen::of(&texts(entropy, cells));
+                let values = Varlen::of(&texts(arbitrary.entropy(), cells));
                 builder
                     .varlen(column, level, &values.offsets, &values.data)
                     .assured("generated texts are UTF-8");
                 return;
             }
             ParseAsType::Bytes => {
-                let values = Varlen::of(&blobs(entropy, cells));
+                let values = Varlen::of(&blobs(arbitrary.entropy(), cells));
                 builder
                     .varlen(column, level, &values.offsets, &values.data)
                     .assured("generated blobs fill their level");
@@ -189,11 +183,18 @@ fn set_column(
             ParseAsType::Bool => {
                 let mut values = Vec::with_capacity(cells);
                 for _ in 0..cells {
-                    values.push(u8::from(entropy.flag()));
+                    values.push(u8::from(arbitrary.entropy().flag()));
                 }
                 builder
                     .fixed(column, level, &values)
                     .assured("generated booleans are zero or one");
+                return;
+            }
+            ParseAsType::Decimal(decimal) => {
+                let values = decimal_words(arbitrary, *decimal, cells);
+                builder
+                    .fixed(column, level, &values)
+                    .assured("generated decimals hold their digits");
                 return;
             }
             scalar => {
@@ -202,7 +203,7 @@ fn set_column(
                     .assured("every other scalar is fixed-width");
                 let mut values = Vec::with_capacity(cells * width);
                 for _ in 0..cells * width {
-                    values.push(entropy.byte());
+                    values.push(arbitrary.entropy().byte());
                 }
                 builder
                     .fixed(column, level, &values)
@@ -214,24 +215,40 @@ fn set_column(
     }
 }
 
+/// The unscaled words of `count` generated values of `decimal`, in native byte order, as a host
+/// copies them into a decimal level.
+fn decimal_words(arbitrary: &mut Arbitrary<'_>, decimal: DecimalType, count: usize) -> Vec<u8> {
+    let mut words = Vec::with_capacity(count * decimal.width().bytes());
+    for _ in 0..count {
+        let value = arbitrary.decimal_value(decimal);
+        words.extend_from_slice(&crate::HostDecimal::of_words(
+            value.to_le_bytes().as_slice(),
+            decimal,
+        )
+        .assured("a generated value's little-endian words are native on every test target")
+        .words());
+    }
+    words
+}
+
 /// A batch of up to [`ROWS`] rows of one to four generated columns, nullable or not and
 /// sensitive or not, built level by level as a host builds one.
-fn generated_batch(entropy: &mut Entropy<'_>) -> Batch {
-    let rows = entropy.count(ROWS);
-    let columns = 1 + entropy.count(MORE_COLUMNS);
+fn generated_batch(arbitrary: &mut Arbitrary<'_>) -> Batch {
+    let rows = arbitrary.entropy().count(ROWS);
+    let columns = 1 + arbitrary.entropy().count(MORE_COLUMNS);
     let mut fields = Vec::with_capacity(columns);
     for index in 0..columns {
-        let ty = generated_type(entropy);
+        let ty = generated_type(arbitrary);
         fields.push(SchemaField {
-            optional: entropy.flag(),
-            sensitive: entropy.flag(),
+            optional: arbitrary.entropy().flag(),
+            sensitive: arbitrary.entropy().flag(),
             ..field(&format!("column_{index}"), ty)
         });
     }
     let schema = Schema::of_fields(fields.clone());
     let mut builder = BatchBuilder::new(schema, rows);
     for (column, field) in fields.iter().enumerate() {
-        set_column(entropy, &mut builder, column, field, rows);
+        set_column(arbitrary, &mut builder, column, field, rows);
     }
     builder
         .finish()
@@ -273,8 +290,8 @@ fn bolero_host_columns_round_trip_through_the_arrow_c_data_interface() {
         .with_iterations(256)
         .with_max_len(512)
         .for_each(|input: &[u8]| {
-            let mut entropy = Entropy::new(input);
-            let batch = generated_batch(&mut entropy);
+            let mut arbitrary = Arbitrary::new(input, Domain::Vocabulary);
+            let batch = generated_batch(&mut arbitrary);
             assert_round_trip(&batch);
         });
 }
@@ -474,4 +491,86 @@ fn an_imported_array_is_a_struct_without_null_rows_and_a_stream_is_concatenated(
     let concatenated = Batch::import_stream(stream, endpoint_schema())
         .assured("a stream of the endpoint's columns imports");
     assert_eq!(concatenated.record_batch(), built.record_batch());
+}
+
+/// A decimal column of `decimal` whose one row holds `unscaled`, which Arrow builds whatever its
+/// digits.
+fn decimal_rows(decimal: DecimalType, unscaled: i256) -> RecordBatch {
+    let column: ArrayRef = match decimal.width() {
+        nervix_models::DecimalWidth::Bits128 => StdArc::new(
+            arrow_array::Decimal128Array::from(vec![unscaled.as_i128()])
+                .with_data_type(decimal.arrow_data_type()),
+        ),
+        nervix_models::DecimalWidth::Bits256 => StdArc::new(
+            arrow_array::Decimal256Array::from(vec![unscaled])
+                .with_data_type(decimal.arrow_data_type()),
+        ),
+    };
+    let fields = [field("price", ParseAsType::Decimal(decimal))];
+    RecordBatch::try_new(StdArc::new(SchemaField::arrow_schema(&fields)), vec![column])
+        .assured("one decimal column makes one batch")
+}
+
+#[test]
+fn a_decimal_value_with_more_digits_than_its_field_is_refused_before_it_is_sent() {
+    for (precision, scale) in [(10_u8, 2_u8), (40, 4)] {
+        let decimal = DecimalType::new(u64::from(precision), u64::from(scale))
+            .assured("valid test digits");
+        let schema = Schema::of_fields(vec![field("price", ParseAsType::Decimal(decimal))]);
+        let largest = DecimalValue::read(
+            &format!("{}{}", "9".repeat(usize::from(precision - scale)), ""),
+            decimal.digits(),
+        )
+        .assured("a whole number of all nines fills the digits before the point");
+        let too_wide = i256::from_i128(10)
+            .checked_pow(u32::from(precision))
+            .assured("ten to a precision of at most 76 fits 256 bits");
+        // The builder refuses unscaled words with one digit more than the precision.
+        let mut builder = BatchBuilder::new(schema.clone(), 1);
+        let words = crate::HostDecimal::of_words(largest.to_le_bytes().as_slice(), decimal)
+            .assured("the largest value is a value of its digits")
+            .words();
+        builder.fixed(0, 0, &words).assured("the largest value fits");
+        builder.finish().assured("a batch of the largest value builds");
+        let mut builder = BatchBuilder::new(schema.clone(), 1);
+        let mut wider = too_wide.to_le_bytes()[..decimal.width().bytes()].to_vec();
+        if cfg!(target_endian = "big") {
+            wider.reverse();
+        }
+        builder
+            .fixed(0, 0, &wider)
+            .assured("the words have the level's width");
+        let refused = builder
+            .finish()
+            .err()
+            .assured("a value of one digit more is refused");
+        assert_eq!(refused.kind(), FailureKind::InvalidArgument);
+        assert!(refused.message().contains("more digits than"), "{refused:?}");
+        // A host's Arrow data is held to the same digits.
+        let refused = Batch::conform(decimal_rows(decimal, too_wide), schema.clone())
+            .err()
+            .assured("imported data with one digit more is refused");
+        assert!(refused.message().contains("more digits than"), "{refused:?}");
+        Batch::conform(decimal_rows(decimal, largest.unscaled()), schema)
+            .assured("imported data of the largest value conforms");
+    }
+}
+
+#[test]
+fn decimal_words_and_text_name_the_same_value() {
+    let price = DecimalType::new(10, 2).assured("ten digits, two after the point");
+    let value = crate::HostDecimal::of_text("-19.9", price).assured("-19.9 fits DECIMAL<10, 2>");
+    assert_eq!(value.text(), "-19.90");
+    let words = value.words();
+    assert_eq!(words.len(), 16);
+    assert_eq!(
+        crate::HostDecimal::of_words(&words, price)
+            .assured("words read back")
+            .text(),
+        "-19.90"
+    );
+    for text in ["19.999", "123456789.00", "1e10", "abc"] {
+        assert!(crate::HostDecimal::of_text(text, price).is_err(), "{text}");
+    }
+    assert!(crate::HostDecimal::of_words(&words[..8], price).is_err());
 }

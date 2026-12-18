@@ -431,6 +431,7 @@ fn json_wire_type(ty: &ParseAsType, duration_as_text: bool) -> JsonType {
         ParseAsType::Array { .. } | ParseAsType::Vec { .. } => JsonType::Array,
         ParseAsType::Duration if duration_as_text => JsonType::String,
         ParseAsType::Duration => JsonType::Integer,
+        ParseAsType::Decimal(_) => unreachable!("a codec domain draws no DECIMAL, which no codec carries"),
     }
 }
 
@@ -453,6 +454,7 @@ fn cbor_wire_type(ty: &ParseAsType, duration_as_text: bool) -> CborType {
         ParseAsType::Array { .. } | ParseAsType::Vec { .. } => CborType::Array,
         ParseAsType::Duration if duration_as_text => CborType::Text,
         ParseAsType::Duration => CborType::Integer,
+        ParseAsType::Decimal(_) => unreachable!("a codec domain draws no DECIMAL, which no codec carries"),
     }
 }
 
@@ -544,6 +546,9 @@ fn avro_wire_type(ty: &ParseAsType, bytes_as_text: bool, duration_as_text: bool)
         }
         ParseAsType::Duration if duration_as_text => AvroType::String,
         ParseAsType::Duration => AvroType::Long,
+        ParseAsType::Decimal(_) => {
+            unreachable!("the Avro domain declares no DECIMAL, which no codec carries")
+        }
     }
 }
 
@@ -1165,7 +1170,8 @@ fn holds_non_finite_float(value: &LogicalValue) -> bool {
         | LogicalValue::String(_)
         | LogicalValue::Bytes(_)
         | LogicalValue::Datetime(_)
-        | LogicalValue::Duration(_) => false,
+        | LogicalValue::Duration(_)
+        | LogicalValue::Decimal(_) => false,
     }
 }
 

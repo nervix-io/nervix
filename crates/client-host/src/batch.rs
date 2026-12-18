@@ -137,6 +137,7 @@ impl<'a> LevelData<'a> {
             | ParseAsType::String
             | ParseAsType::Datetime
             | ParseAsType::Duration
+            | ParseAsType::Decimal(_)
             | ParseAsType::F32
             | ParseAsType::F64
             | ParseAsType::Bytes => None,
@@ -303,7 +304,7 @@ impl Batch {
     pub fn fixed_len(&self, column: usize, level: usize) -> Result<usize, Failure> {
         let cells = self.level(column, level)?;
         let field_type = FieldType::from(cells.ty);
-        let Some(width) = field_type.fixed_width() else {
+        let Some(width) = FieldType::width_of(cells.ty) else {
             return Err(Failure::new(
                 FailureKind::Type,
                 format!(
@@ -323,7 +324,7 @@ impl Batch {
     pub fn fixed(&self, column: usize, level: usize, values: &mut [u8]) -> Result<(), Failure> {
         let cells = self.level(column, level)?;
         let field_type = FieldType::from(cells.ty);
-        let Some(width) = field_type.fixed_width() else {
+        let Some(width) = FieldType::width_of(cells.ty) else {
             return Err(Failure::new(
                 FailureKind::Type,
                 format!(

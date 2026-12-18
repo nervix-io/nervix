@@ -94,6 +94,7 @@ mod batch_container;
 mod bounded_encoding_properties;
 mod cbor;
 mod client_batch;
+mod decimal_digits;
 #[cfg(test)]
 pub(crate) mod codec_properties;
 #[cfg(test)]

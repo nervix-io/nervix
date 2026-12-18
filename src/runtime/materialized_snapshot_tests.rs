@@ -459,6 +459,26 @@ fn generated_columns(
         ),
         T::F64 => primitive!(Float64Array, f64::from_bits(arbitrary.entropy().any_u64())),
         T::Duration => primitive!(DurationNanosecondArray, arbitrary.entropy().any_i64()),
+        T::Decimal(decimal) => {
+            let values = valid
+                .iter()
+                .map(|valid| valid.then(|| arbitrary.decimal_value(*decimal).unscaled()))
+                .collect::<Vec<_>>();
+            match decimal.width() {
+                nervix_models::DecimalWidth::Bits128 => StdArc::new(
+                    Decimal128Array::from(
+                        values
+                            .into_iter()
+                            .map(|value| value.map(|value| value.as_i128()))
+                            .collect::<Vec<_>>(),
+                    )
+                    .with_data_type(decimal.arrow_data_type()),
+                ),
+                nervix_models::DecimalWidth::Bits256 => StdArc::new(
+                    Decimal256Array::from(values).with_data_type(decimal.arrow_data_type()),
+                ),
+            }
+        }
         T::Bytes => {
             StdArc::new(BinaryArray::from_iter(valid.iter().map(|valid| {
                 valid.then(|| arbitrary.entropy().any_u64().to_le_bytes())

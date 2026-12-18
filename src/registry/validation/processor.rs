@@ -13,7 +13,7 @@
 )]
 
 use ahash::{HashMap, HashSet, HashSetExt};
-use error_stack::{Report, ResultExt as _};
+use error_stack::Report;
 use meticulous::ResultExt;
 use nervix_models::{
     CorrelationTimeoutAction, CreateCorrelator, CreateDeduplicator, CreateGenerator,

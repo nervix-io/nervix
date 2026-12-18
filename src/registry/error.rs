@@ -728,12 +728,6 @@ pub(crate) enum RegistryError {
         demand: usize,
         argument: usize,
     },
-    #[error("window output '{route}' is invalid for processor '{processor}' in domain '{domain}'")]
-    WindowRouteLower {
-        domain: DomainName,
-        processor: ModelName,
-        route: RelayName,
-    },
     #[error(
         "model '{processor}' in domain '{domain}' is invalid: window output '{route}' is invalid"
     )]

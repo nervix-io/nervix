@@ -217,7 +217,8 @@ host_enum! {
 }
 
 host_enum! {
-    /// One level of a field's type: a scalar, or one of the two kinds of list.
+    /// One level of a field's type: a scalar, a decimal of its level's digits, or one of the two
+    /// kinds of list.
     FieldType from FieldType {
         U8 = 1 as "U8",
         I8 = 2 as "I8",
@@ -236,6 +237,7 @@ host_enum! {
         FixedList = 15 as "FIXED_LIST",
         List = 16 as "LIST",
         Duration = 17 as "DURATION",
+        Decimal = 18 as "DECIMAL",
     }
 }
 

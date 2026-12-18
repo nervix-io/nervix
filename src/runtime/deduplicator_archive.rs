@@ -596,9 +596,9 @@ mod tests {
     /// A key field type, bounded to two collection levels over any supported scalar.
     fn generated_key_type(entropy: &mut Entropy<'_>, depth: usize) -> DataType {
         let bound = if depth == 0 {
-            nonzero!(15_usize)
-        } else {
             nonzero!(17_usize)
+        } else {
+            nonzero!(19_usize)
         };
         match entropy.index(bound) {
             0 => DataType::Int8,
@@ -616,12 +616,14 @@ mod tests {
             12 => DataType::Binary,
             13 => DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
             14 => DataType::Duration(TimeUnit::Nanosecond),
+            15 => DataType::Decimal128(10, 2),
+            16 => DataType::Decimal256(40, 4),
             index => {
                 let element = StdArc::new(Field::new_list_field(
                     generated_key_type(entropy, depth - 1),
                     true,
                 ));
-                if index == 15 {
+                if index == 17 {
                     DataType::List(element)
                 } else {
                     DataType::FixedSizeList(element, 2)
@@ -644,6 +646,7 @@ mod tests {
         Datetime(i64),
         Duration(i64),
         List(Vec<ExactPart>),
+        Decimal(nervix_models::i256),
     }
 
     impl From<&ReorderKeyPart> for ExactPart {
@@ -660,6 +663,7 @@ mod tests {
                 ReorderKeyPart::Datetime(value) => Self::Datetime(*value),
                 ReorderKeyPart::Duration(value) => Self::Duration(*value),
                 ReorderKeyPart::List(values) => Self::List(values.iter().map(Self::from).collect()),
+                ReorderKeyPart::Decimal(value) => Self::Decimal(**value),
             }
         }
     }
@@ -799,6 +803,38 @@ mod tests {
             }
             DataType::Duration(TimeUnit::Nanosecond) => {
                 values!(DurationNanosecondArray, entropy.any_i64())
+            }
+            // Values well within their digits: below ten to the tenth for ten digits, and any 64-bit
+            // integer for forty.
+            DataType::Decimal128(_, _) => {
+                let mut values = Vec::with_capacity(rows);
+                for _ in 0..rows {
+                    if entropy.flag() {
+                        values.push(None);
+                    } else {
+                        values.push(Some(i128::from(entropy.any_i64() % 10_000_000_000)));
+                    }
+                }
+                let array = arrow_array::Decimal128Array::from(values)
+                    .with_data_type(data_type.clone());
+                let array: ArrayRef = StdArc::new(array);
+                array
+            }
+            DataType::Decimal256(_, _) => {
+                let mut values = Vec::with_capacity(rows);
+                for _ in 0..rows {
+                    if entropy.flag() {
+                        values.push(None);
+                    } else {
+                        values.push(Some(nervix_models::i256::from_i128(i128::from(
+                            entropy.any_i64(),
+                        ))));
+                    }
+                }
+                let array = arrow_array::Decimal256Array::from(values)
+                    .with_data_type(data_type.clone());
+                let array: ArrayRef = StdArc::new(array);
+                array
             }
             DataType::List(field) => {
                 let mut offsets = vec![0_i32];

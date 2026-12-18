@@ -79,6 +79,65 @@ fn fields_element<'local>(
     Ok(())
 }
 
+native!(
+    fields_add_decimal(
+        handle: long,
+        name: JString,
+        precision: int,
+        scale: int,
+        nullable: boolean,
+        sensitive: boolean,
+    ) -> ()
+);
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "JNI adds its environment and class to the foreign field declaration"
+)]
+fn fields_add_decimal<'local>(
+    env: &mut jni::Env<'local>,
+    _class: jni::objects::JClass<'local>,
+    handle: jlong,
+    name: jni::objects::JString<'local>,
+    precision: jint,
+    scale: jint,
+    nullable: jboolean,
+    sensitive: jboolean,
+) -> Result<(), crate::error::Error> {
+    let name = name.try_to_string(env)?;
+    let (precision, scale) = digits(precision, scale)?;
+    mutable!(handle)
+        .fields_mut()?
+        .add_decimal(&name, precision, scale, nullable, sensitive)?;
+    Ok(())
+}
+
+native!(fields_element_decimal(handle: long, precision: int, scale: int) -> ());
+
+fn fields_element_decimal<'local>(
+    _env: &mut jni::Env<'local>,
+    _class: jni::objects::JClass<'local>,
+    handle: jlong,
+    precision: jint,
+    scale: jint,
+) -> Result<(), crate::error::Error> {
+    let (precision, scale) = digits(precision, scale)?;
+    mutable!(handle)
+        .fields_mut()?
+        .element_decimal(precision, scale)?;
+    Ok(())
+}
+
+/// A decimal's precision and scale as the shared field list takes them; a Java `int` outside a
+/// byte is no decimal's digits, and the field list refuses digits outside a decimal's bounds.
+fn digits(precision: jint, scale: jint) -> Result<(u8, u8), crate::error::Error> {
+    let precision = u8::try_from(precision)
+        .map_err(|_| Error::argument("precision", "must be from 1 to 76"))?;
+    let scale =
+        u8::try_from(scale).map_err(|_| Error::argument("scale", "must be from 0 to the precision"))?;
+    Ok((precision, scale))
+}
+
 native!(fields_schema(handle: long) -> long);
 
 fn fields_schema<'local>(
@@ -380,6 +439,8 @@ pub(crate) const METHODS: &[jni::NativeMethod] = &[
     fields_new::METHOD,
     fields_add::METHOD,
     fields_element::METHOD,
+    fields_add_decimal::METHOD,
+    fields_element_decimal::METHOD,
     fields_schema::METHOD,
     schema_fields::METHOD,
     schema_parametrizer::METHOD,

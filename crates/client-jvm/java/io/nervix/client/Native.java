@@ -36,6 +36,8 @@ final class Native {
     static native long fieldsNew();
     static native void fieldsAdd(long handle, String name, int kind, long length, boolean nullable, boolean sensitive);
     static native void fieldsElement(long handle, int kind, long length);
+    static native void fieldsAddDecimal(long handle, String name, int precision, int scale, boolean nullable, boolean sensitive);
+    static native void fieldsElementDecimal(long handle, int precision, int scale);
     static native long fieldsSchema(long handle);
     static native Object[] schemaFields(long handle, int part);
     static native String schemaParametrizer(long handle);

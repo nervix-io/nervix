@@ -358,7 +358,43 @@ fn column(field: &SchemaField, cells: &[&str]) -> ArrayRef {
             }
             StdArc::new(BooleanArray::from(values))
         }
+        ParseAsType::Decimal(decimal) => {
+            // A cell is decimal text, read exactly under the field's digits, and the column holds
+            // its unscaled integers in the width the digits take.
+            let mut values = Vec::with_capacity(cells.len());
+            for cell in cells {
+                let value = optional_cell(cell).map(|text| {
+                    nervix_models::DecimalValue::read(&text, decimal.digits())
+                        .unwrap_or_else(|refusal| panic!("'{text}' is no {decimal}: {refusal}"))
+                        .unscaled()
+                });
+                values.push(value);
+            }
+            decimal_column(*decimal, values)
+        }
         other => panic!("the harness builds no column of type {other:?}"),
+    }
+}
+
+/// A column of `decimal` holding `values`, unscaled integers Arrow takes whatever their digits.
+fn decimal_column(
+    decimal: nervix_models::DecimalType,
+    values: Vec<Option<nervix_models::i256>>,
+) -> ArrayRef {
+    match decimal.width() {
+        nervix_models::DecimalWidth::Bits128 => {
+            let narrow = values
+                .into_iter()
+                .map(|value| value.map(|value| value.as_i128()))
+                .collect::<Vec<_>>();
+            StdArc::new(
+                arrow_array::Decimal128Array::from(narrow)
+                    .with_data_type(decimal.arrow_data_type()),
+            )
+        }
+        nervix_models::DecimalWidth::Bits256 => StdArc::new(
+            arrow_array::Decimal256Array::from(values).with_data_type(decimal.arrow_data_type()),
+        ),
     }
 }
 
@@ -426,6 +462,23 @@ fn defective_body(fields: &[SchemaField], kind: &str) -> Bytes {
         "two record batches" => {
             let batch = RecordBatch::new_empty(StdArc::new(SchemaField::arrow_schema(fields)));
             arrow_stream(&[batch.clone(), batch])
+        }
+        // One row whose every decimal field holds ten to its precision, one digit more than the
+        // field holds, which Arrow builds and writes without checking.
+        "with a decimal beyond its digits" => {
+            let mut columns = Vec::with_capacity(fields.len());
+            for field in fields {
+                let ParseAsType::Decimal(decimal) = &field.ty else {
+                    panic!("this defect is written for a schema of decimal fields only");
+                };
+                let beyond = nervix_models::i256::from_i128(10)
+                    .checked_pow(u32::from(decimal.precision()))
+                    .expect("ten to a precision of at most 76 fits 256 bits");
+                columns.push(decimal_column(*decimal, vec![Some(beyond)]));
+            }
+            let schema = StdArc::new(SchemaField::arrow_schema(fields));
+            let batch = RecordBatch::try_new(schema, columns).expect("the columns make one batch");
+            arrow_stream(&[batch])
         }
         other => panic!("unknown defective batch kind '{other}'"),
     }

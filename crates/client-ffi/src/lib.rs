@@ -31,6 +31,7 @@ mod clock_event;
 mod command_reports;
 mod connect_options;
 mod consumer;
+mod decimal;
 mod delivery;
 mod domain_clock;
 mod entity_labels;
