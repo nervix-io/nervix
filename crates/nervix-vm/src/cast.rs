@@ -508,6 +508,14 @@ enum RowDefect {
     Element { elements: Range<usize> },
 }
 
+/// What the reasons of a list conversion's failed rows are built from: the elements that failed,
+/// what a reason may show of their values, and where the conversion sits in its program.
+struct FailureReports<'a> {
+    element_failures: Option<&'a ElementFailures>,
+    disclosure: Disclosure,
+    span: Span,
+}
+
 /// The elements a conversion could not convert, the elements it read, and the type it converted
 /// them to.
 struct ElementFailures {
@@ -587,30 +595,51 @@ impl ListCast {
         } else {
             self.gather(&column, &converted.values, &failures)?
         };
-        if on_failure.reports_error() {
-            for failure in failures {
-                let reason = match failure.defect {
-                    RowDefect::Length { expected, found } => {
-                        SideErrorReason::ListCastLengthMismatch {
-                            operation: self.kind,
-                            expected,
-                            found,
-                        }
-                    }
-                    RowDefect::Element { elements } => {
-                        let element_failures = converted
-                            .failures
-                            .as_ref()
-                            .verified("a row fails for an element only when an element failed");
-                        SideErrorReason::Conversion(
-                            element_failures.first_in(&elements, disclosure),
-                        )
-                    }
-                };
-                row_errors.push(failure.row, SideError { reason, span });
-            }
+        if on_failure.reports_error() && !failures.is_empty() {
+            let reports = FailureReports {
+                element_failures: converted.failures.as_ref(),
+                disclosure,
+                span,
+            };
+            self.report(failures, &reports, row_errors);
         }
         Ok(TypedArray::Generic(output))
+    }
+
+    /// Records why each of `failures` does not convert. A failure is rare, so this stays out of
+    /// the conversion, whose loops over every row then stay as compact as without it.
+    #[cold]
+    #[inline(never)]
+    fn report(
+        &self,
+        failures: Vec<RowFailure>,
+        reports: &FailureReports<'_>,
+        row_errors: &mut RowErrors,
+    ) {
+        for failure in failures {
+            let reason = match failure.defect {
+                RowDefect::Length { expected, found } => SideErrorReason::ListCastLengthMismatch {
+                    operation: self.kind,
+                    expected,
+                    found,
+                },
+                RowDefect::Element { elements } => {
+                    let element_failures = reports
+                        .element_failures
+                        .verified("a row fails for an element only when an element failed");
+                    SideErrorReason::Conversion(
+                        element_failures.first_in(&elements, reports.disclosure),
+                    )
+                }
+            };
+            row_errors.push(
+                failure.row,
+                SideError {
+                    reason,
+                    span: reports.span,
+                },
+            );
+        }
     }
 
     /// For every level, whether each of its values, a null or hidden one included, holds exactly
