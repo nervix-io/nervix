@@ -24,9 +24,7 @@ use std::{
 use blake3::Hasher;
 use error_stack::{Report, ResultExt as _};
 use nervix_interconnect::{
-    HandlerRegistrationError, HttpsListenerInstallation, HttpsListenerInstallationRequest,
-    HttpsListenerInstallationResponse, TlsConfigBundle, Transport, TransportClock,
-    TransportIdentity,
+    HttpsListenerInstallation, TlsConfigBundle, Transport, TransportClock, TransportIdentity,
 };
 #[cfg(not(feature = "testing"))]
 use nervix_models::ClusterNodeName;
@@ -588,8 +586,8 @@ impl ConfiguredFaultInjection {
 struct ListenerInstallation {
     /// The TLS VHOSTs the current server configuration presents.
     presented: ListenerVhosts,
-    /// The latest installation attempt; `Pending` before this process attempted one.
-    latest: HttpsListenerInstallation,
+    /// The latest installation attempt, absent before this process attempted one.
+    latest: Option<HttpsListenerInstallation>,
 }
 
 /// The certificates this node's HTTPS listener presents.
@@ -639,7 +637,7 @@ impl HttpsListenerCertificates {
                 server_config: RwLock::new(None),
                 installation: AsyncMutex::new(ListenerInstallation {
                     presented: ListenerVhosts::default(),
-                    latest: HttpsListenerInstallation::Pending,
+                    latest: None,
                 }),
             }),
         }
@@ -663,13 +661,13 @@ impl HttpsListenerCertificates {
     ) -> Result<(), Report<HttpsListenerError>> {
         let desired = ListenerVhosts::from_schedule(schedule)?;
         let mut installation = self.inner.installation.lock().await;
-        if let Some(latest) = installation.latest.revision()
-            && latest >= revision
+        if let Some(latest) = &installation.latest
+            && latest.revision() >= revision
         {
             return Ok(());
         }
         if desired == installation.presented {
-            installation.latest = HttpsListenerInstallation::Installed { revision };
+            installation.latest = Some(HttpsListenerInstallation::Installed { revision });
             return Ok(());
         }
 
@@ -689,52 +687,25 @@ impl HttpsListenerCertificates {
             Ok(server_config) => {
                 *self.inner.server_config.write() = server_config;
                 installation.presented = desired;
-                installation.latest = HttpsListenerInstallation::Installed { revision };
+                installation.latest = Some(HttpsListenerInstallation::Installed { revision });
                 info!(revision, "installed HTTPS listener TLS configuration");
                 Ok(())
             }
             Err(error) => {
-                installation.latest = HttpsListenerInstallation::Failed {
+                installation.latest = Some(HttpsListenerInstallation::Failed {
                     revision,
                     reason: format!("{error:#}"),
-                };
+                });
                 Err(error)
             }
         }
     }
 
-    /// Where the listener stands against `revision`: the latest installation when it was made for
-    /// that revision or a later one, otherwise `Pending`.
-    pub(in crate::application) async fn installation(
-        &self,
-        revision: u64,
-    ) -> HttpsListenerInstallation {
-        let installation = self.inner.installation.lock().await;
-        match installation.latest.revision() {
-            Some(latest) if latest >= revision => installation.latest.clone(),
-            Some(_) | None => HttpsListenerInstallation::Pending,
-        }
-    }
-
-    /// Answers another node's HTTPS listener installation barrier for this process incarnation.
-    pub(in crate::application) fn register_installation_handler(
-        &self,
-        interconnect: &Transport,
-    ) -> Result<(), Report<HandlerRegistrationError>> {
-        let certificates = self.clone();
-        interconnect.register_handler::<HttpsListenerInstallationRequest, _, _>(
-            move |_context, request| {
-                let certificates = certificates.clone();
-                async move {
-                    let identity = certificates.inner.cluster.local_node_identity().await;
-                    let installation = certificates.installation(request.revision).await;
-                    HttpsListenerInstallationResponse {
-                        identity,
-                        installation,
-                    }
-                }
-            },
-        )
+    /// The latest installation of the listener, absent before this process attempted one. The
+    /// runtime applicator records it in this incarnation's application progress, in the same change
+    /// as the revision it prepared or failed to prepare, so one report to the leader carries both.
+    pub(in crate::application) async fn latest(&self) -> Option<HttpsListenerInstallation> {
+        self.inner.installation.lock().await.latest.clone()
     }
 }
 
@@ -1020,16 +991,17 @@ mod tests {
         let second = cluster_schedule(vec![("orders", vec![vhost("edge", "localhost", Some(2))])]);
 
         assert_eq!(
-            certificates.installation(5).await,
-            HttpsListenerInstallation::Pending
+            certificates.latest().await,
+            None,
+            "a listener that attempted nothing has no installation to report"
         );
         certificates
             .install(5, &first)
             .await
             .expect("the first version's bundle loads");
         assert_eq!(
-            certificates.installation(5).await,
-            HttpsListenerInstallation::Installed { revision: 5 }
+            certificates.latest().await,
+            Some(HttpsListenerInstallation::Installed { revision: 5 })
         );
         let presented = certificates
             .server_config()
@@ -1054,10 +1026,10 @@ mod tests {
             ),
             "{error:#}"
         );
-        let HttpsListenerInstallation::Failed { revision, reason } =
-            certificates.installation(6).await
+        let Some(HttpsListenerInstallation::Failed { revision, reason }) =
+            certificates.latest().await
         else {
-            panic!("the failed installation is the latest one at or after revision 6");
+            panic!("the failed installation is the latest one");
         };
         assert_eq!(revision, 7);
         assert!(reason.contains("tls_bundle@2"), "{reason}");
@@ -1075,21 +1047,20 @@ mod tests {
             .install(7, &second)
             .await
             .expect("an attempted revision is not attempted again");
-        assert!(matches!(
-            certificates.installation(7).await,
-            HttpsListenerInstallation::Failed { revision: 7, .. }
-        ));
-        assert_eq!(
-            certificates.installation(8).await,
-            HttpsListenerInstallation::Pending
+        assert!(
+            matches!(
+                certificates.latest().await,
+                Some(HttpsListenerInstallation::Failed { revision: 7, .. })
+            ),
+            "neither the older state nor the attempted revision replaces the failure of revision 7"
         );
         certificates
             .install(8, &second)
             .await
             .expect("the next revision attempts the installation again");
         assert_eq!(
-            certificates.installation(8).await,
-            HttpsListenerInstallation::Installed { revision: 8 }
+            certificates.latest().await,
+            Some(HttpsListenerInstallation::Installed { revision: 8 })
         );
         let replaced = certificates
             .server_config()
@@ -1324,8 +1295,8 @@ mod tests {
                  'orders': {hostname_cause}"
             )
         );
-        let HttpsListenerInstallation::Failed { revision, reason } =
-            certificates.installation(3).await
+        let Some(HttpsListenerInstallation::Failed { revision, reason }) =
+            certificates.latest().await
         else {
             panic!("the installation of revision 3 failed");
         };
@@ -1365,8 +1336,8 @@ mod tests {
 
         assert!(certificates.server_config().is_none());
         assert_eq!(
-            certificates.installation(2).await,
-            HttpsListenerInstallation::Installed { revision: 2 }
+            certificates.latest().await,
+            Some(HttpsListenerInstallation::Installed { revision: 2 })
         );
 
         drop(service);

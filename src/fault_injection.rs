@@ -78,6 +78,7 @@ mod gossip_state_turns;
 mod handoff_gate_link;
 mod health_links;
 mod health_rounds;
+mod https_listener_confirmation;
 mod ingestor_fault;
 pub(crate) use ingestor_fault::IngestorResumeFault;
 mod ingestor_quiesce_hold;

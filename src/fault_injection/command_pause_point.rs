@@ -54,6 +54,8 @@ pub(super) enum CommandPausePoint {
     Admission(ClusterNodeName),
     ClientInspectionAdmission(DomainName),
     RuntimeInstallation(ClusterNodeName),
+    /// A command's confirmation that every live HTTPS listener installed its runtime revision.
+    HttpsListenerConfirmation(ClusterNodeName),
     BackgroundReconciliation(ClusterNodeName),
     DomainTeardown(DomainName),
     InitialClusterParameters(ClusterNodeName),
