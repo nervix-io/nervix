@@ -3486,6 +3486,7 @@ const RETIREMENT_KEYS: std::ops::RangeInclusive<i64> = 1..=8;
 const PARTITIONED_GRAPH: &str = "
     CREATE SCHEMA keyed_event ( tenant I64, seq I64 );
     CREATE SCHEMA tenant_key ( tenant I64 );
+    CREATE SCHEMA seen_key ( seq I64 );
     CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS 4 MAX BRANCHES 1024
         EVICT LRU;
     CREATE RELAY keyed_inbound SCHEMA keyed_event PARAMETRIZED BY by_tenant;
@@ -3496,7 +3497,7 @@ const PARTITIONED_GRAPH: &str = "
         TIMESTAMP NOW TO keyed_inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant FLUSH IMMEDIATE;
     CREATE DEDUPLICATOR keyed_dedupe FROM keyed_inbound
-        DEDUPLICATE ON input.seq MAX TIME 1h PARAMETRIZED BY by_tenant
+        DEDUPLICATE ON SCHEMA seen_key INHERIT seq MAX TIME 1h PARAMETRIZED BY by_tenant
         TO keyed_deduped INHERIT ALL FLUSH IMMEDIATE;
 ";
 

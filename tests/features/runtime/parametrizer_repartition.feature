@@ -1212,6 +1212,7 @@ Feature: Changing a running parametrizer's partition count
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE SCHEMA seen_key (seq I64);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE PARAMETRIZER by_account SCHEMA tenant_key TTL 1h PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY tenant_events SCHEMA event PARAMETRIZED BY by_tenant;
@@ -1226,10 +1227,12 @@ Feature: Changing a running parametrizer's partition count
         FLUSH IMMEDIATE
         TO account_events INHERIT ALL PARAMETRIZED BY by_account SET tenant = message.tenant
         FLUSH IMMEDIATE;
-      CREATE DEDUPLICATOR tenant_seen FROM tenant_events DEDUPLICATE ON input.seq MAX TIME 1h
-        PARAMETRIZED BY by_tenant TO unique_tenant_events INHERIT ALL FLUSH IMMEDIATE;
-      CREATE DEDUPLICATOR account_seen FROM account_events DEDUPLICATE ON input.seq MAX TIME 1h
-        PARAMETRIZED BY by_account TO unique_account_events INHERIT ALL FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR tenant_seen FROM tenant_events
+        DEDUPLICATE ON SCHEMA seen_key INHERIT seq MAX TIME 1h PARAMETRIZED BY by_tenant
+        TO unique_tenant_events INHERIT ALL FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR account_seen FROM account_events
+        DEDUPLICATE ON SCHEMA seen_key INHERIT seq MAX TIME 1h PARAMETRIZED BY by_account
+        TO unique_account_events INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to node "node-1" with host "retire-{{test_id}}.example.com" path "/events"
