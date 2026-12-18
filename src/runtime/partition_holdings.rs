@@ -47,7 +47,7 @@ use nervix_primitives::{
 use tracing::debug;
 
 use super::{
-    BranchKey, ProcessorNodeCommand, RelayUnitRef, Runtime,
+    BranchKey, ProcessorNodeCommand, RelayUnitRef, Runtime, WeakRuntime,
     partition_claims::{KeyPartitionTarget, UnitPartitionTransition},
     processor_partition_moves::HolderKeyRequest,
 };
@@ -259,7 +259,10 @@ impl PartitionHoldingsRegistry {
 /// also counted in the node's keys-pending gauge of the unit's branch, and withdrawn from it with
 /// the publication.
 pub(super) struct UnitHoldingsPublication {
-    runtime: Runtime,
+    /// Held weakly: a parametrizer partition's owner in transition keeps its publication in the
+    /// node's own state, so a strong handle would keep that state, its database included, alive
+    /// after the node ends.
+    runtime: WeakRuntime,
     unit: DomainNodeUnitRef,
     published: Arc<ArcSwap<UnitHoldings>>,
 }
@@ -283,14 +286,18 @@ impl UnitHoldingsPublication {
             .partition_holdings
             .register(unit.clone(), holdings);
         Self {
-            runtime: runtime.clone(),
+            runtime: runtime.downgrade(),
             unit,
             published,
         }
     }
 
-    /// Replaces the published holdings with `holdings`.
+    /// Replaces the published holdings with `holdings`. Once the node's state has ended nothing
+    /// reads them, so nothing is published.
     pub(super) fn publish(&self, holdings: UnitHoldings) {
+        let Some(runtime) = self.runtime.upgrade() else {
+            return;
+        };
         let was_settled = self.published.load().counts().is_settled();
         let counts = holdings.counts();
         if was_settled != counts.is_settled() {
@@ -307,13 +314,13 @@ impl UnitHoldingsPublication {
             );
         }
         let before = self.published.load().pending();
-        self.runtime.observe_partition_keys_pending(
+        runtime.observe_partition_keys_pending(
             &self.unit.entity.domain,
             &holdings.parametrizer,
             before,
             holdings.pending(),
         );
-        self.runtime
+        runtime
             .inner
             .partition_holdings
             .publish(&self.published, holdings);
@@ -321,8 +328,11 @@ impl UnitHoldingsPublication {
 
     /// Counts one key claimed into the unit in the node's claimed counter of its parametrizer.
     fn observe_claimed(&self, parametrizer: &ParametrizerName) {
-        let dispatcher = self.runtime.inner.remote_dispatcher.load();
-        self.runtime
+        let Some(runtime) = self.runtime.upgrade() else {
+            return;
+        };
+        let dispatcher = runtime.inner.remote_dispatcher.load();
+        runtime
             .inner
             .metrics
             .observe_parametrizer_partition_key_claimed(
@@ -337,15 +347,19 @@ impl UnitHoldingsPublication {
 
 impl Drop for UnitHoldingsPublication {
     fn drop(&mut self) {
+        // The node's state ended with its registry and its gauges, so nothing is left to withdraw.
+        let Some(runtime) = self.runtime.upgrade() else {
+            return;
+        };
         // A successor owner of the same unit may have registered already; only this owner's own
         // publication is withdrawn.
         let published = &self.published;
-        self.runtime
+        runtime
             .inner
             .partition_holdings
             .withdraw(&self.unit, published);
         let withdrawn = published.load();
-        self.runtime.observe_partition_keys_pending(
+        runtime.observe_partition_keys_pending(
             &self.unit.entity.domain,
             &withdrawn.parametrizer,
             withdrawn.pending(),
@@ -792,5 +806,52 @@ impl Runtime {
         };
         self.answer_materialized_holder_step(&commands, subject, key, step)
             .await
+    }
+}
+
+#[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
+mod tests {
+    use meticulous::ResultExt as _;
+    use nervix_models::{
+        DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, ModelName, ParametrizerName,
+        PartitionEpochNumber, Unit,
+    };
+
+    use super::{MisplacedKeys, Runtime, UnitHoldings, UnitHoldingsPublication};
+
+    /// A parametrizer partition's owner in transition keeps its unit's holdings publication in the
+    /// node's own state, so the publication must not keep that state alive: the node's runtime, and
+    /// the database it holds, end with the node's last handle, as a crashed node's do.
+    #[test]
+    fn a_holdings_publication_does_not_keep_its_node_state_alive() {
+        let runtime = Runtime::new();
+        let state = runtime.downgrade();
+        let publication = UnitHoldingsPublication::register(
+            &runtime,
+            DomainNodeUnitRef::new(
+                DomainNodeRef::node_in(
+                    DomainName::parse("payments").assured("the test domain name is valid"),
+                    ModelKind::Deduplicator,
+                    ModelName::parse("distinct_events").assured("the test entity name is valid"),
+                ),
+                Unit::partition(1),
+            ),
+            UnitHoldings {
+                parametrizer: ParametrizerName::parse("by_tenant")
+                    .assured("the test parametrizer name is valid"),
+                epoch: PartitionEpochNumber::FIRST.next(),
+                misplaced: MisplacedKeys::new(),
+                claimed: 0,
+                claiming: 1,
+                waiting: 0,
+            },
+        );
+        drop(runtime);
+        assert!(
+            state.upgrade().is_none(),
+            "a unit's holdings publication kept its node's runtime alive"
+        );
+        // Ending after its node's state, the publication finds nothing left to withdraw.
+        drop(publication);
     }
 }
