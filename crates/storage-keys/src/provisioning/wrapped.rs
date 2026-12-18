@@ -103,6 +103,15 @@ pub const MAX_KEY_ARN_BYTES: usize = 256;
 
 /// The most bytes one kind's own authority members add to a document, none of whose characters
 /// JSON escapes: Azure Key Vault's key identifier and tenant, or AWS KMS's key ARN.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "a document records the members of exactly one kind of authority, so the larger \
+                  of the Azure Key Vault identifier with its tenant text and the AWS KMS key ARN \
+                  bounds them"
+    )
+)]
 const LONGEST_KIND_MEMBERS: usize = {
     let azure = MAX_KEY_ID_BYTES + 36; // The canonical tenant UUID text.
     if azure > MAX_KEY_ARN_BYTES {
