@@ -40,7 +40,6 @@ impl ControlPlaneCadences {
         family.set_help(help.to_string());
         family.set_field_type(MetricType::GAUGE);
         for (operation, duration) in [
-            ("membership", capabilities.membership_interval()),
             ("scheduling", capabilities.scheduling_interval()),
             ("health", capabilities.health_probe_interval()),
             (

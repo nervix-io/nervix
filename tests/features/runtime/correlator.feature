@@ -111,7 +111,7 @@ Feature: Relay correlation
         TO correlated_profiles
         SET tenant = left.tenant,
           normalized_name = lower(left.first_name),
-          left_marker = left.marker,
+          left_marker = CAST(left.marker),
           surname = upper(right.surname),
           memo = NULL
         FLUSH IMMEDIATE

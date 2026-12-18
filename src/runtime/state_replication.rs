@@ -211,6 +211,26 @@ impl Runtime {
         }))
     }
 
+    /// Carries an unrestored lifecycle to a same-node replacement whose schema identity changed.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "an outgoing processor copies its unread lifecycle once for its replacement"
+        )
+    )]
+    pub(super) fn copy_branch_lru_snapshot(
+        &self,
+        source: &RuntimeStatePlacement,
+        destination: RuntimeStatePlacement,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        let _publication = self.backup_publication(&destination.domain);
+        if let Some(lifecycle) = self.restorable_branch_lru_snapshot(source)? {
+            self.persist_branch_lru_snapshot(destination, lifecycle.snapshot)?;
+        }
+        Ok(())
+    }
+
     /// Release `restored` once its task has installed every branch it names. A checkpoint a
     /// transfer left is consumed then, unless a later transfer replaced it since it was read.
     #[cfg_attr(

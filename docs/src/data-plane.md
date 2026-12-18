@@ -60,7 +60,8 @@ the ordering fences required by delivery and ownership contracts.
 
 Every relay has one scheduled owner, and a relay whose parametrizer declares several partitions has
 one owner per partition, each placed on its own; see [Relay
-Partitions](./relay.md#relay-partitions). Producers on other cluster nodes use one fixed dispatch
+Partitions](./relay.md#relay-partitions) and, for the execution units of every graph node,
+[Partitioned Branches](./partitioned-branches.md#execution-units). Producers on other cluster nodes use one fixed dispatch
 slot per relay, and per partition of a partitioned relay, and serialize each batch once for the
 owner of its key. An owner alone maintains the bounded relay buffer, branch presence, metrics,
 subscriptions, and fan-out for the keys it owns. It sends at most one serialized copy to each remote
@@ -77,8 +78,8 @@ inspection before relying on its changed cut.
 Nervix is not a durable event log for every in-flight row. If hot-path message or ACK state is lost, external systems and ingestors react according to their delivery mode, offsets, and retry policy.
 
 Parametrization is native runtime isolation based on explicit `CREATE PARAMETRIZER` declarations. A
-parametrizer declares the branch-key schema shape with `SCHEMA <schema>`, TTL, its partition count,
-and optional eviction policy. The parametrizer's name is part of the branch identity: branches of
+parametrizer declares the branch-key schema shape with `SCHEMA <schema>`, TTL, its partitions,
+and its required `MAX BRANCHES … EVICT LRU` limit. The parametrizer's name is part of the branch identity: branches of
 differently named parametrizers remain incompatible even when they reference the same schema. Ingestor and reingestor routes construct keys with
 `PARAMETRIZED BY <parametrizer> SET ...` or send records unparametrized. A reingestor's named destination must
 differ from the parametrizations of all its inputs. Relays and parametrization-preserving processors
@@ -88,8 +89,9 @@ those branches share the declared relay's owner buffer, or the buffer of the own
 partition.
 
 A parametrized processor or generator has one supervisor per partition index, placed independently.
-Each supervisor owns its branch registry, buffers, state and lifecycle metrics; prepared programs
-remain shared by the logical node. A processor receives only its input partition, while common
+Each supervisor owns its branch handles, buffers and state, and follows the branch table of its
+parametrizer partition, which alone holds the branch registry and the branch lifecycle metrics;
+prepared programs remain shared by the logical node. A processor receives only its input partition, while common
 consumers retain one queue across partitions. Materialized dependency reads resolve the requested
 key's unit owner, and generators enumerate only their own unit's materialized rows.
 

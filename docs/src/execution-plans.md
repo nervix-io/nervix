@@ -151,6 +151,11 @@ both use the same schedule-to-revision planning boundary.
 | Emitters | Typed emitter and optional connector client or codec, ordered source relays and predicates, construction, request, ordering and envelope expressions, flush, batching, ACK, and whether its error arms read rows | Resolve local mounts and schemas, bind programs, register local or remote consumers, and open the emitter |
 | Message errors | Every list of error arms in order, with the source and optional partial-output schemas its programs read, each arm's class and lowered `WHERE`, and each `SEND TO`'s target relay and branch, route flush contract and ordered `SET` program | Bind once for the installed revision; offer each failed record to its list, using the record's captured state |
 
+Expression lowering settles a conversion's result type against the declared field of the
+candidate graph when the expression omits its type argument. Validation and plan binding use the
+same rule, including for branch keys, window results, materialized defaults and error outputs.
+Changing a declaration validates and prepares the affected conversions before publication.
+
 Inherited entrypoint routes carry a typed projection of the source's committed external set,
 parametrizer layout and epoch, together with the declared immutable partition metadata field.
 Binding prepares that projection once. Record admission reads the transport coordinate and
@@ -714,7 +719,8 @@ Diagnostics](./errors-and-diagnostics.md) owns the error taxonomy and public rep
 
 Each typed node carries its parametrization and schema fingerprint and the state components it may
 own. Each unit carries its scheduled primary, assigned nodes, ownership transition, and guest-state
-generations. State placement and restoration use the node and unit together. Each relay unit has one
+generations; [Execution Units](./partitioned-branches.md#execution-units) lists the units of each
+graph node. State placement and restoration use the node and unit together. Each relay unit has one
 execution owner; its optional materialized state has scheduler-selected replicas. A configured
 listener is different: it runs on every live server node even when its graph node is not the local
 primary. Each executing listener installs its own node-local metric checkpoint writer and restores

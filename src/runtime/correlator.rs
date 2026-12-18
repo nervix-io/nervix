@@ -270,9 +270,12 @@ impl CorrelatorOutputCompileContext<'_> {
             processor: self.processor.clone(),
             relay: self.output_relay.clone(),
         };
-        let parsed =
-            lower_route_construction(self.construction, SemanticScopePolicy::write_only("output"))
-                .change_context_lazy(invalid_output)?;
+        let parsed = nervix_vm::lower_declared_route_construction(
+            self.construction,
+            SemanticScopePolicy::write_only("output"),
+            &self.output_schema,
+        )
+        .change_context_lazy(invalid_output)?;
         if !parsed.inner.invoke.is_empty() || parsed.inner.set.is_empty() {
             return Err(Report::new(ProcessorCompileError::CorrelatorOutputShape {
                 processor: self.processor.clone(),

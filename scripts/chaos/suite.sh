@@ -93,8 +93,8 @@ validate_definitions() {
         def entry_problems($suite):
             . as $entry
             | ($entry.id | tostring) as $id
-            | (if ($entry.id | type == "string" and test("^[a-z0-9][a-z0-9-]{0,39}$")) | not
-               then "\($suite): entry id \($id) must be 1 to 40 lowercase letters, digits or hyphens" else empty end),
+            | (if ($entry.id | type == "string" and test("^[a-z0-9][a-z0-9-]{0,46}$")) | not
+               then "\($suite): entry id \($id) must be 1 to 47 lowercase letters, digits or hyphens" else empty end),
               (if ($entry.shard | whole and . >= 1) | not
                then "\($suite)/\($id): shard must be a positive integer" else empty end),
               (if ($entry.budget_minutes | whole and . >= 2 and . <= 360) | not

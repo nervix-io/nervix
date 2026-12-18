@@ -88,6 +88,59 @@ fn forced_routing_fence_ends_changed_channels_until_publication(#[case] move_own
     assert!(retained.cancellation().is_cancelled());
 }
 
+#[test]
+fn a_forced_fence_withdraws_only_the_consumer_route_it_removes() {
+    use futures_util::FutureExt as _;
+
+    let consumer = |node: &str, mode: AckMode| RemoteRuntimeConsumer {
+        node_id: named(node),
+        relay: named("events"),
+        mode: Some(mode),
+        unit_modes: BTreeMap::new(),
+    };
+    let installed = vec![
+        consumer("node-2", AckMode::Attached),
+        consumer("node-3", AckMode::Attached),
+    ];
+    let services = RelayBoundaryServices::new(
+        RelayBoundaryFanout::direct_with_capacity(NonZeroUsize::MIN),
+        0,
+        0,
+        installed,
+        None,
+        RelayPartitioning::Whole,
+        Arc::new(crate::runtime_ack::AckRootTracker::default()),
+    );
+    let owners = RelayOwnerRoutes::single(named("node-1"));
+    services.replace_owner_routes(owners.clone());
+    let ingress = services.ingress_slot(&None, Unit::SINGLE);
+    let channel = |node: &str| {
+        services.outbound_slot(
+            &named(node),
+            &named("events"),
+            RelayPayloadKind::Routed,
+            &None,
+            Unit::SINGLE,
+        )
+    };
+    let removed = channel("node-2");
+    let staying = channel("node-3");
+    let destinations = vec![consumer("node-3", AckMode::Detached)];
+
+    services.fence_routing_change(&owners, &destinations);
+
+    assert!(removed.cancellation().is_cancelled());
+    assert!(staying.cancellation().is_cancelled());
+    assert!(removed.route_withdrawn().now_or_never().is_some());
+    assert!(staying.route_withdrawn().now_or_never().is_none());
+    assert!(ingress.route_withdrawn().now_or_never().is_none());
+
+    services.replace_remote_runtime_consumers(destinations);
+    let successor = channel("node-3");
+    assert!(!successor.cancellation().is_cancelled());
+    assert!(successor.route_withdrawn().now_or_never().is_none());
+}
+
 /// A drop withdraws the destinations it destroyed without a new routing generation, so the
 /// channels of what stays keep their lifetime. Only a withdrawal is installed: a destination it
 /// would add, or one it would make attached, waits for the schedule application that fences it.

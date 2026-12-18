@@ -496,7 +496,7 @@ fn later_arm_conditions_run_only_for_rows_earlier_arms_leave_open() {
 fn a_scalar_condition_selects_every_row_or_none() {
     let probe = StdArc::new(ProbeInjector::default());
     let compiled = compile_with_probe(
-        "SET probed = CASE WHEN now() > ('2001-01-01T00:00:00Z' AS DATETIME) THEN \
+        "SET probed = CASE WHEN now() > (PARSE::<DATETIME>('2001-01-01T00:00:00Z')) THEN \
          udf::probe(input.value) ELSE 0 END",
         &flag_and_value_schema(),
         vec![Field::new("probed", DataType::Int64, true)],
@@ -614,7 +614,7 @@ fn a_narrowed_cast_reports_only_the_failures_of_selected_rows() {
         Field::new("text", DataType::Utf8, true),
     ]);
     let compiled = compile(
-        "SET parsed = CASE WHEN input.flag THEN (input.text AS I64) ELSE 0 END",
+        "SET parsed = CASE WHEN input.flag THEN (PARSE::<I64>(input.text)) ELSE 0 END",
         &input_schema,
         vec![Field::new("parsed", DataType::Int64, true)],
         CompileOptions::default(),
@@ -937,7 +937,7 @@ fn tolerant_cast_observes_selection(compiled: &CompiledProgram, target: Register
 #[test]
 fn a_tolerant_cast_in_an_arm_parses_only_the_rows_it_selects() {
     let compiled = compile(
-        "SET parsed = CASE WHEN input.flag THEN TRY_CAST(input.text AS I64) ELSE -1 END",
+        "SET parsed = CASE WHEN input.flag THEN TRY_PARSE::<I64>(input.text) ELSE -1 END",
         &flag_and_text_schema(),
         vec![Field::new("parsed", DataType::Int64, true)],
         CompileOptions::default(),
@@ -963,7 +963,8 @@ fn a_tolerant_cast_in_an_arm_parses_only_the_rows_it_selects() {
 #[test]
 fn a_tolerant_numeric_cast_in_an_arm_runs_over_the_batch() {
     let compiled = compile(
-        "SET narrowed = CASE WHEN input.flag THEN TRY_CAST(input.value AS U8) ELSE 0 AS U8 END",
+        "SET narrowed = CASE WHEN input.flag THEN TRY_CAST::<U8>(input.value) ELSE CAST::<U8>(0) \
+         END",
         &flag_and_value_schema(),
         vec![Field::new("narrowed", DataType::UInt8, true)],
         CompileOptions::default(),
@@ -989,8 +990,8 @@ fn a_tolerant_numeric_cast_in_an_arm_runs_over_the_batch() {
 #[test]
 fn a_tolerant_cast_repeated_outside_its_arm_converts_every_row() {
     let compiled = compile(
-        "SET parsed = coalesce(CASE WHEN input.flag THEN TRY_CAST(input.text AS I64) END, \
-         TRY_CAST(input.text AS I64))",
+        "SET parsed = coalesce(CASE WHEN input.flag THEN TRY_PARSE::<I64>(input.text) END, \
+         TRY_PARSE::<I64>(input.text))",
         &flag_and_text_schema(),
         vec![Field::new("parsed", DataType::Int64, true)],
         CompileOptions::default(),

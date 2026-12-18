@@ -10,6 +10,7 @@ Feature: Typed inspection of published deduplicator keys and window state
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event (tenant STRING, event_id I64, secret STRING SENSITIVE);
+      CREATE SCHEMA remembered_event (event_id I64, secret STRING SENSITIVE);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, event_id integer, secret string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
@@ -23,7 +24,8 @@ Feature: Typed inspection of published deduplicator keys and window state
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR remembered FROM incoming
-        DEDUPLICATE ON input.event_id, input.secret MAX TIME 1h PARAMETRIZED BY by_tenant
+        DEDUPLICATE ON SCHEMA remembered_event INHERIT event_id, secret
+        MAX TIME 1h PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION unique_evidence TO unique_events;
       START;
@@ -56,13 +58,13 @@ Feature: Typed inspection of published deduplicator keys and window state
     Then the last processor state counts 4 rows in 2 branches
     And the last processor state section "keys" rows match
       """
-      {"branch":{"tenant":"east"},"fields":{"key_1":1,"key_2":"\u003cmasked\u003e"}}
-      {"branch":{"tenant":"east"},"fields":{"key_1":2,"key_2":"\u003cmasked\u003e"}}
-      {"branch":{"tenant":"west"},"fields":{"key_1":1,"key_2":"\u003cmasked\u003e"}}
-      {"branch":{"tenant":"west"},"fields":{"key_1":2,"key_2":"\u003cmasked\u003e"}}
+      {"branch":{"tenant":"east"},"fields":{"event_id":1,"secret":"\u003cmasked\u003e"}}
+      {"branch":{"tenant":"east"},"fields":{"event_id":2,"secret":"\u003cmasked\u003e"}}
+      {"branch":{"tenant":"west"},"fields":{"event_id":1,"secret":"\u003cmasked\u003e"}}
+      {"branch":{"tenant":"west"},"fields":{"event_id":2,"secret":"\u003cmasked\u003e"}}
       """
     And the last deduplicator state dates every visible key
-    And the last processor state redacts "key_2" in section "keys"
+    And the last processor state redacts "secret" in section "keys"
     And the last processor state never carries the bytes of "east-one", "east-two", "west-one" or "west-two"
     And the last inspection JSON is the complete typed envelope
     And client "reader" reads deduplicator "remembered" state one row per page with unchanged complete counts
@@ -243,8 +245,9 @@ Feature: Typed inspection of published deduplicator keys and window state
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA remembered_key (event_id I64, secret STRING SENSITIVE);
       CREATE DEDUPLICATOR remembered FROM incoming
-        DEDUPLICATE ON input.event_id, input.secret MAX TIME 5s PARAMETRIZED BY by_tenant
+        DEDUPLICATE ON SCHEMA remembered_key INHERIT event_id, secret MAX TIME 5s PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION unique_evidence TO unique_events;
       START;

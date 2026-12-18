@@ -32,7 +32,7 @@ impl PublishedPage {
                             return Err(Report::new(ProcessorStatePageError::Columns));
                         }
                         payload.push(
-                            ReorderKeyPart::typed_column(
+                            named_key_column(
                                 field.data_type(),
                                 self.keys.iter().map(|row| &row.key.parts()[column]),
                                 self.keys.len(),

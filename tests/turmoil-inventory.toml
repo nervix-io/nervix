@@ -126,8 +126,10 @@ tests = [
 [[invocation]]
 name = "whole-nodes"
 tests = [
+  "whole_nodes_admit_a_learner_when_its_replication_link_returns",
   "whole_nodes_attach_a_receiver_registered_while_its_clock_authority_catches_up",
   "whole_nodes_commit_statements_while_the_leader_cannot_reach_a_relay_owner",
+  "whole_nodes_commit_statements_when_a_moved_emitter_cannot_answer_its_relay",
   "whole_nodes_complete_waiting_barriers_through_held_progress_exchanges",
   "whole_nodes_confirm_https_listeners_through_their_progress_records",
   "whole_nodes_deliver_a_checkpoint_offer_across_a_broken_link",
@@ -140,6 +142,7 @@ tests = [
   "whole_nodes_reassign_a_clock_when_a_lease_recovers_or_a_new_leader_wins",
   "whole_nodes_replay_partition_restart_and_leader_loss_during_relocation",
   "whole_nodes_replicate_a_resource_after_source_loss_leader_change_and_rejoin",
+  "whole_nodes_replace_admission_verdicts_when_leadership_moves",
   "whole_nodes_resume_placement_work_after_a_partition_and_election",
   "whole_nodes_run_the_graph_through_client_sessions",
 ]

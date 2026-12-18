@@ -60,7 +60,8 @@ A sequence in one list stays together within its record when a batch is split. A
 produce that field from its retained rows. [Window Aggregates](filter-map-functions.md#window-aggregates).
 
 `ARRAY` and `VEC` are distinct and are never implicitly converted. An expression converts a list's
-container or element type only explicitly, with `AS` or `TRY_CAST` to the full target list type;
+container or element type with an explicit [conversion](filter-map-functions.md#lists) to the full
+target list type.
 see [Lists](filter-map-functions.md#lists). Every fixed
 axis must have a positive length no greater than 2147483647, the largest length
 an Arrow `FixedSizeList` carries, fixed arrays must contain exactly that many
@@ -109,7 +110,7 @@ CREATE SCHEMA attempt (
   its bins. A duration is not a number: an expression takes no `*`, `/` or `%` of one, and `SUM`,
   `AVG` and the other numeric aggregates refuse it. A Roto UDF can multiply and divide one by a
   whole number ([Roto column operations](udfs.md#roto-column-operations)).
-- **Converting.** No implicit conversion, `AS` or `TRY_CAST` reads a duration from a number, text or
+- **Converting.** No cast or parse reads a duration from a number, text or
   `DATETIME`, or turns one into them. `duration_floor`, `duration_ceil` and `duration_round` count a
   duration's whole units, and `to_duration` makes one from a count of them, each with the unit and
   the rounding written out

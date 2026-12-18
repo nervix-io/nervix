@@ -588,7 +588,11 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
             name: named(identifier_raw),
             from: ProcessorInputs::new(Vec::new(), Vec::new()),
             output_routes: ProcessorOutputs::new(Vec::new()),
-            deduplicate_on: Vec::new(),
+            deduplicate_on: nervix_models::ProcessorKey {
+                schema: named("test_key"),
+                inherit: Some(nervix_models::Inheritance::All),
+                assignments: Vec::new(),
+            },
             max_time: "1m".to_string(),
             parametrized_by: NodeParametrization::unparametrized(),
             mode: AckMode::Attached,
@@ -1016,7 +1020,7 @@ pub(in crate::application) async fn build_test_service_inner(
         .service_tasks
         .spawn(super::session::leadership::observe_leadership(
             service.inner.leadership.clone(),
-            consensus.observer(),
+            consensus.proposer(),
             service.inner.cluster.clone(),
         ));
     (

@@ -1239,23 +1239,29 @@ impl Runtime {
                         ) {
                             continue;
                         }
+                        let refused = || MaterializedReadError::DefaultExpression {
+                            domain: domain.clone(),
+                            relay: dependency.relay.clone(),
+                            branch: branch_key.clone(),
+                            field: assignment.target.field.clone(),
+                        };
+                        let expression = super::lower_constant_expression_vm(
+                            &assignment.value,
+                            nervix_vm::DeclaredResult::Field {
+                                schema: spec.schema.as_ref(),
+                                field: &assignment.target.field,
+                            },
+                        )
+                        .change_context_lazy(refused)?;
                         let value = evaluate_constant_expression_vm(
                             self.executor(),
-                            &assignment.value,
+                            expression,
                             Some(&routing.udfs),
                             execution_now,
                             self.inner.vm_settings,
                         )
                         .await
-                        .map_err(|reason| {
-                            Report::new(MaterializedReadError::DefaultExpression {
-                                domain: domain.clone(),
-                                relay: dependency.relay.clone(),
-                                branch: branch_key.clone(),
-                                field: assignment.target.field.clone(),
-                            })
-                            .attach_printable(reason)
-                        })?;
+                        .change_context_lazy(refused)?;
                         resolved.insert(
                             format!(
                                 "relay_state.{}.{}",

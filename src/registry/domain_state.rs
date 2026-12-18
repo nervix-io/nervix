@@ -956,6 +956,15 @@ impl DomainState {
                         &deduplicator.from,
                         "deduplicator input",
                     )?;
+                    let key_schema = expect_kind(
+                        domain,
+                        identifier,
+                        models,
+                        &indices,
+                        &deduplicator.deduplicate_on.schema,
+                        ModelKind::Schema,
+                    )?;
+                    graph.add_edge(key_schema, source, EdgeKind::RequiredBy);
                     ensure_deduplicator_key_compiles(
                         domain,
                         identifier,

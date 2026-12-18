@@ -19,15 +19,13 @@ use nervix_models::{
     DomainClockObservation, DomainClockObservedState, DomainClockPeriod, DomainClockSkew,
     DomainClockState, DomainClockTickObservation, DomainTimeRate, PacedDomainClock, Timestamp,
 };
-use nervix_primitives::sync::{Arc, blocking::Mutex, mpsc};
+use nervix_primitives::sync::mpsc;
 
 use super::{DEADLINE, client_on, detached_exchange, domain, reply_frame, verified};
 use crate::{
     Client, ClientError, DomainClockEvent, DomainClockInterruption, DomainClockRestorationCause,
     DomainClockRestorationFailure, RestorationWait,
-    exchange::{
-        Exchange, ExchangeReader, PendingReplies, ReaderFlow, SESSION_LIMITS, SessionEvents,
-    },
+    exchange::{Exchange, ExchangeReader, ReaderFlow, SESSION_LIMITS, SessionEvents},
 };
 
 /// One exchange the test serves: the frames the client sends on it, and the reader the client
@@ -42,14 +40,12 @@ impl ServedExchange {
     /// client knows no server, so a session it loses is not opened again.
     fn connect() -> (Client, Self) {
         let (frames, requests) = mpsc::channel(8);
-        let pending = Arc::new(Mutex::new(PendingReplies::new()));
         let exchange = detached_exchange(
             frames,
-            pending.clone(),
             SessionEvents::new(crate::ClientCapabilities::default()).emitters,
         );
         let reader = ExchangeReader::new(
-            pending,
+            exchange.requests.pending.clone(),
             exchange.emitters.clone(),
             exchange.generation.clone(),
             nervix_client_wire::SessionLimits::DEFAULT,
@@ -62,11 +58,10 @@ impl ServedExchange {
     /// installs.
     fn reopen(client: &Client) -> (Exchange, Self) {
         let (frames, requests) = mpsc::channel(8);
-        let pending = Arc::new(Mutex::new(PendingReplies::new()));
         let emitters = client.inner.events.emitters.clone();
-        let exchange = detached_exchange(frames, pending.clone(), emitters.clone());
+        let exchange = detached_exchange(frames, emitters.clone());
         let reader = ExchangeReader::new(
-            pending,
+            exchange.requests.pending.clone(),
             emitters,
             exchange.generation.clone(),
             nervix_client_wire::SessionLimits::DEFAULT,

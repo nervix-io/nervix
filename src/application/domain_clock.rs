@@ -392,35 +392,55 @@ impl DomainClockAttachmentSender {
         let token = cancel.clone();
         let pending = request.clone();
         let handle = nervix_primitives::task::spawn(async move {
-            let interconnect = &service.inner.interconnect;
-            let authority = pending.authority.node_id();
-            let mut link = interconnect.link(authority);
-            // The request goes once. A failure on the way sends it again as soon as a connection
-            // to the authority can carry it; every answer ends it, and committed state that changes
-            // the request replaces this sender.
-            let attachment = interconnect
-                .retry::<DomainClockAttachRequest>(authority)
-                .until_answered_on(&mut link, || {
-                    interconnect.request(authority, pending.clone())
-                });
-            let answer = nervix_primitives::select! {
-                biased;
-                _ = token.cancelled() => return,
-                answer = attachment => answer,
-            };
-            match answer {
-                Ok(DomainClockAttachReceipt::Accepted | DomainClockAttachReceipt::Registered) => {}
-                Ok(receipt) => {
-                    debug!(domain = %pending.domain_id, authority = %pending.authority, ?receipt, "the clock authority refused the attachment for good; committed state replaces the request")
-                }
-                Err(error) => {
-                    debug!(domain = %pending.domain_id, authority = %pending.authority, error = %format_args!("{error:#}"), "the domain clock attachment was not answered")
-                }
-            }
+            Self::send(&service.inner.interconnect, &pending, &token).await;
         });
         Self {
             request,
             task: BackgroundTask { cancel, handle },
+        }
+    }
+
+    async fn send(
+        interconnect: &Transport,
+        request: &DomainClockAttachRequest,
+        stop: &CancellationToken,
+    ) {
+        let authority = request.authority.node_id();
+        let mut link = interconnect.link(authority);
+        let answer = loop {
+            nervix_primitives::task::consume_budget().await;
+            let attachment = interconnect
+                .retry::<DomainClockAttachRequest>(authority)
+                .until_answered_on(&mut link, || {
+                    interconnect.request(authority, request.clone())
+                });
+            let answer = nervix_primitives::select! {
+                biased;
+                _ = stop.cancelled() => return,
+                answer = attachment => answer,
+            };
+            match answer {
+                Err(error) if RetryEnd::of(&error) == Some(RetryEnd::MemberLeft) => {
+                    // The live transport can withdraw the authority before it is able to carry
+                    // this committed attachment. The request still stands until the receiver
+                    // installs another revision or authority, which cancels this sender.
+                    nervix_primitives::select! {
+                        biased;
+                        _ = stop.cancelled() => return,
+                        () = interconnect.target_returned(authority) => {}
+                    }
+                }
+                answer => break answer,
+            }
+        };
+        match answer {
+            Ok(DomainClockAttachReceipt::Accepted | DomainClockAttachReceipt::Registered) => {}
+            Ok(receipt) => {
+                debug!(domain = %request.domain_id, authority = %request.authority, ?receipt, "the clock authority refused the attachment for good; committed state replaces the request")
+            }
+            Err(error) => {
+                debug!(domain = %request.domain_id, authority = %request.authority, error = %format_args!("{error:#}"), "the domain clock attachment was not answered")
+            }
         }
     }
 }
@@ -1275,6 +1295,62 @@ impl SessionServiceImpl {
 mod tests {
     use super::*;
     use crate::runtime::{Runtime, RuntimeEvent, report_observer::ReportLogObserver};
+
+    #[nervix_primitives::test]
+    async fn attachment_waits_for_the_committed_authority_to_return_to_the_transport() {
+        use nervix_models::{ClusterNodeIncarnation, DomainClockAuthorityRevision};
+
+        use crate::application::test_fixtures::{TestCertificateAuthority, test_teardown_ceiling};
+
+        let ca = TestCertificateAuthority::generate();
+        let authority = ClusterNodeName::parse("authority").assured("the test node name is valid");
+        let receiver = ClusterNodeName::parse("receiver").assured("the test node name is valid");
+        let authority_transport = ca.interconnect("clock", &authority).await;
+        let receiver_transport = ca.interconnect("clock", &receiver).await;
+        let (received, seen) = watch::channel(None);
+        authority_transport
+            .register_handler::<DomainClockAttachRequest, _, _>(move |_, request| {
+                let received = received.clone();
+                async move {
+                    received.send_replace(Some(request));
+                    DomainClockAttachReceipt::Registered
+                }
+            })
+            .assured("the test authority registers its attachment handler once");
+
+        receiver_transport.replace_live_nodes(&BTreeSet::from([receiver.clone()]));
+        let request = DomainClockAttachRequest {
+            domain_id: DomainName::parse("clock").assured("the test domain name is valid"),
+            target: ClusterNodeIdentity::new(receiver.clone(), ClusterNodeIncarnation::new(1)),
+            installed_revision: 1,
+            generation: 1,
+            authority_revision: DomainClockAuthorityRevision::INITIAL,
+            authority: ClusterNodeIdentity::new(authority.clone(), ClusterNodeIncarnation::new(1)),
+        };
+        let shutdown = CancellationToken::new();
+        {
+            let attach =
+                DomainClockAttachmentSender::send(&receiver_transport, &request, &shutdown);
+            tokio::pin!(attach);
+            assert!(
+                futures_util::poll!(attach.as_mut()).is_pending(),
+                "the committed attachment must wait while the authority is absent from the \
+                 transport"
+            );
+            assert!(seen.borrow().is_none());
+
+            receiver_transport.replace_live_nodes(&BTreeSet::from([receiver, authority.clone()]));
+            receiver_transport
+                .register_outbound_target(authority, authority_transport.local_addr().into());
+            nervix_primitives::time::timeout(Duration::from_secs(30), attach)
+                .await
+                .assured("the attachment is answered after the authority rejoins");
+        }
+        assert_eq!(seen.borrow().as_ref(), Some(&request));
+
+        receiver_transport.shutdown(test_teardown_ceiling()).await;
+        authority_transport.shutdown(test_teardown_ceiling()).await;
+    }
 
     #[nervix_primitives::test]
     async fn progress_resumes_when_the_same_clock_receiver_returns_to_membership() {

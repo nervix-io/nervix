@@ -27,9 +27,11 @@ Feature: A moving processor key has one inspection partition
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
-      CREATE DEDUPLICATOR quick FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h
+      CREATE IF NOT EXISTS SCHEMA quick_key (seq I64);
+      CREATE DEDUPLICATOR quick FROM incoming DEDUPLICATE ON SCHEMA quick_key INHERIT seq MAX TIME 1h
         PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;
-      CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h
+      CREATE IF NOT EXISTS SCHEMA remembered_key (seq I64);
+      CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON SCHEMA remembered_key INHERIT seq MAX TIME 1h
         PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT quickest FOR quick REQUIRE NODES WHERE node.name = 'node-1';
       CREATE PLACEMENT slowest FOR remembered REQUIRE NODES WHERE node.name = '<held_owner>';
@@ -109,6 +111,7 @@ Feature: A moving processor key has one inspection partition
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event (tenant STRING, seq I64);
+      CREATE SCHEMA partition_read_key (seq I64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
@@ -174,12 +177,12 @@ Feature: A moving processor key has one inspection partition
 
     Examples:
       | cluster_size | kind         | model            | before | after | holder | claimant | definition                                                                                                                                                                                                        |
-      | 1            | deduplicator | deduplicator     | 4      | 8     | 1      | 5        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                                              |
-      | 3            | deduplicator | deduplicator     | 4      | 8     | 1      | 5        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                                              |
+      | 1            | deduplicator | deduplicator     | 4      | 8     | 1      | 5        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON SCHEMA partition_read_key INHERIT seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                  |
+      | 3            | deduplicator | deduplicator     | 4      | 8     | 1      | 5        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON SCHEMA partition_read_key INHERIT seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                  |
       | 1            | window       | window_processor | 4      | 8     | 1      | 5        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq); |
       | 3            | window       | window_processor | 4      | 8     | 1      | 5        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq); |
-      | 1            | deduplicator | deduplicator     | 8      | 4     | 5      | 1        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                                              |
-      | 3            | deduplicator | deduplicator     | 8      | 4     | 5      | 1        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                                              |
+      | 1            | deduplicator | deduplicator     | 8      | 4     | 5      | 1        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON SCHEMA partition_read_key INHERIT seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                  |
+      | 3            | deduplicator | deduplicator     | 8      | 4     | 5      | 1        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON SCHEMA partition_read_key INHERIT seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                  |
       | 1            | window       | window_processor | 8      | 4     | 5      | 1        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq); |
       | 3            | window       | window_processor | 8      | 4     | 5      | 1        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq); |
 

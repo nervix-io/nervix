@@ -1768,7 +1768,7 @@ async fn a_drop_between_an_input_predicates_rejected_rows_releases_them_and_the_
         vm: offloaded_vm_settings(),
         flush: FlushPolicy::Immediate,
         // A row whose user id is zero divides by zero, so the predicate rejects it with an error.
-        filter_where: Some("input.user_id / input.user_id > (0 AS U32)"),
+        filter_where: Some("input.user_id / input.user_id > (CAST::<U32>(0))"),
         ..BufferingReingestorSetup::default()
     });
     let mut events = reingestor.runtime.subscribe_events();
@@ -1808,7 +1808,7 @@ async fn a_drop_between_a_routes_failed_rows_releases_their_shares_and_the_route
         vm: offloaded_vm_settings(),
         flush: FlushPolicy::Immediate,
         // A row whose user id is zero divides by zero, so the route fails it with an error.
-        route: "INHERIT ALL WHERE input.user_id / input.user_id > (0 AS U32)",
+        route: "INHERIT ALL WHERE input.user_id / input.user_id > (CAST::<U32>(0))",
         ..BufferingReingestorSetup::default()
     });
     let mut events = reingestor.runtime.subscribe_events();
@@ -1847,10 +1847,10 @@ async fn a_drop_ends_an_arm_waiting_for_a_data_worker_and_releases_the_routes_ro
         flush: FlushPolicy::Immediate,
         // The route's program runs inline. A row whose user id is zero divides by zero, so the
         // route fails it with an error.
-        route: "INHERIT ALL WHERE input.user_id / input.user_id > (0 AS U32)",
+        route: "INHERIT ALL WHERE input.user_id / input.user_id > (CAST::<U32>(0))",
         // The arm's condition runs behind the data-path semaphore.
         route_arms: Some(FixtureArms {
-            plexus: "ON EVALUATION ERROR WHERE input.user_id = (0 AS U32) LOG",
+            plexus: "ON EVALUATION ERROR WHERE input.user_id = (CAST::<U32>(0)) LOG",
             vm: offloaded_vm_settings(),
         }),
         audit_route: Some("INHERIT ALL"),
@@ -1896,10 +1896,10 @@ async fn a_drop_ends_a_node_arm_waiting_for_a_data_worker_and_releases_the_kept_
         flush: FlushPolicy::Immediate,
         // The predicate's program runs inline. A row whose user id is zero divides by zero, so the
         // predicate fails it with an error, which goes to the reingestor's own arms.
-        filter_where: Some("input.user_id / input.user_id > (0 AS U32)"),
+        filter_where: Some("input.user_id / input.user_id > (CAST::<U32>(0))"),
         // The arm's condition runs behind the data-path semaphore.
         node_arms: Some(FixtureArms {
-            plexus: "ON EVALUATION ERROR WHERE input.user_id = (0 AS U32) LOG",
+            plexus: "ON EVALUATION ERROR WHERE input.user_id = (CAST::<U32>(0)) LOG",
             vm: offloaded_vm_settings(),
         }),
         ..BufferingReingestorSetup::default()
@@ -1943,8 +1943,8 @@ async fn a_drop_ends_a_hand_over_while_a_later_routes_output_waits_and_releases_
         },
         entry_point_capacity: 1,
         // Both routes carry user 3. The other messages still belong to only one route each.
-        route: "INHERIT ALL WHERE input.user_id <= (3 AS U32)",
-        audit_route: Some("INHERIT ALL WHERE input.user_id >= (3 AS U32)"),
+        route: "INHERIT ALL WHERE input.user_id <= (CAST::<U32>(3))",
+        audit_route: Some("INHERIT ALL WHERE input.user_id >= (CAST::<U32>(3))"),
         ..BufferingReingestorSetup::default()
     });
     // A batch nobody takes holds the first route's entry point's one place.

@@ -143,7 +143,7 @@ Feature: Inferencer admission
       CREATE INFERENCER checked FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/checked_running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS {
-          'features' <tensor_type>[2] = [input.amount AS F32, input.other]<extra_input>
+          'features' <tensor_type>[2] = [PARSE::< F32 >(input.amount), input.other]<extra_input>
         }
         <state>
         OUTPUT SCHEMA { 'score' <tensor_type>[1]<extra_output> }
@@ -193,9 +193,9 @@ Feature: Inferencer admission
     And the relay subscription does not receive a payload within "1s"
 
     Examples: Stateless
-      | cluster_size | extra_input                                              | state | extra_output                       | acme_last | beta_last | tensor_type       | score_type    |
-      | 1            | , 'state_in' DENSE TENSOR<F32>[2] = [0 AS F32, 0 AS F32] |       | , 'state_out' DENSE TENSOR<F32>[2] | 31.0      | 3001.0    | DENSE TENSOR<F32> | ARRAY<F32, 1> |
-      | 3            | , 'state_in' DENSE TENSOR<F32>[2] = [0 AS F32, 0 AS F32] |       | , 'state_out' DENSE TENSOR<F32>[2] | 31.0      | 3001.0    | DENSE TENSOR<F32> | ARRAY<F32, 1> |
+      | cluster_size | extra_input                                                              | state | extra_output                       | acme_last | beta_last | tensor_type       | score_type    |
+      | 1            | , 'state_in' DENSE TENSOR<F32>[2] = [CAST::< F32 >(0), CAST::< F32 >(0)] |       | , 'state_out' DENSE TENSOR<F32>[2] | 31.0      | 3001.0    | DENSE TENSOR<F32> | ARRAY<F32, 1> |
+      | 3            | , 'state_in' DENSE TENSOR<F32>[2] = [CAST::< F32 >(0), CAST::< F32 >(0)] |       | , 'state_out' DENSE TENSOR<F32>[2] | 31.0      | 3001.0    | DENSE TENSOR<F32> | ARRAY<F32, 1> |
 
     Examples: Stateful
       | cluster_size | extra_input | state                                                                    | extra_output | acme_last | beta_last | tensor_type       | score_type    |
@@ -289,7 +289,7 @@ Feature: Inferencer admission
       CREATE INFERENCER scoring FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = input.vector,
-                 'state_in' <tensor_type>[2] = [0 AS F32, 0 AS F32] }
+                 'state_in' <tensor_type>[2] = [CAST::< F32 >(0), CAST::< F32 >(0)] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1], 'state_out' <tensor_type>[2] }
         UNPARAMETRIZED
         ON INTERNAL ERROR SEND TO rejected
@@ -361,7 +361,7 @@ Feature: Inferencer admission
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
-        TO ratios SET ratio = 1 AS F32 / dot(score, score) FLUSH IMMEDIATE
+        TO ratios SET ratio = CAST::< F32 >(1) / dot(score, score) FLUSH IMMEDIATE
           ON ANY ERROR SEND TO rejected SET failed_id = input.id;
       """
     When these Plexus commands are executed on the leader node

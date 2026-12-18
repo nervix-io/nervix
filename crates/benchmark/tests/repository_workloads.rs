@@ -46,6 +46,49 @@ fn assert_run_accepts(slug: &str, part: &str, source: &str) {
     );
 }
 
+#[test]
+fn kafka_partition_workloads_cover_single_node_scaling_and_controlled_relay_hops() {
+    let hashed = load("kafka-branch-hashed");
+    let inherited = load("kafka-branch-inherited");
+    assert_eq!(hashed.definition().load, inherited.definition().load);
+    let layouts = [
+        (&hashed, "nervix", 1, false),
+        (&hashed, "three-nodes", 3, false),
+        (&inherited, "nervix", 1, false),
+        (&inherited, "three-nodes-local", 3, true),
+        (&inherited, "three-nodes-remote", 3, true),
+    ];
+    for (benchmark, variant, nodes, has_placement) in layouts {
+        let Implementation::Nervix(implementation) =
+            &benchmark.definition().implementations[variant]
+        else {
+            panic!("partition benchmarks run Nervix");
+        };
+        assert_eq!(implementation.nodes, nodes, "{variant}");
+        assert_eq!(
+            implementation.after_start.is_some(),
+            has_placement,
+            "{variant}"
+        );
+        assert_eq!(
+            implementation
+                .wait_for_relay_partitions
+                .as_ref()
+                .map(|required| (required.relay.as_str(), required.count.get())),
+            has_placement.then_some(("benchmark_records", 3)),
+            "{variant}"
+        );
+        assert!(
+            !implementation.require_consumer_group_membership,
+            "{variant}"
+        );
+        assert_eq!(
+            benchmark.definition().load.shape,
+            LoadShape::PartitionedPassthrough
+        );
+    }
+}
+
 /// Vector refuses a configuration with a top-level table it does not define, and its container
 /// then never becomes ready. These are Vector's own names, which no Nervix vocabulary change
 /// renames.
@@ -71,11 +114,11 @@ fn vector_tables(rendered: &str) -> BTreeSet<&str> {
 }
 
 #[test]
-fn every_end_to_end_workload_renders_all_three_implementations() {
+fn every_end_to_end_workload_renders_its_implementations() {
     let benchmarks = repository_catalog()
         .discover()
         .expect("repository benchmark catalog should load");
-    assert_eq!(benchmarks.len(), 7);
+    assert_eq!(benchmarks.len(), 9);
     let dependency_endpoints = BTreeMap::new();
     let inputs = KafkaRenderInputs {
         kafka_bootstrap_servers: "kafka-benchmark:9093",
@@ -93,12 +136,12 @@ fn every_end_to_end_workload_renders_all_three_implementations() {
             .keys()
             .map(String::as_str)
             .collect::<Vec<_>>();
-        assert_eq!(
-            implementations,
-            ["flink", "nervix", "vector"],
-            "{}",
-            benchmark.slug()
-        );
+        let variant_names: &[&str] = match benchmark.slug() {
+            "kafka-branch-hashed" => &["nervix", "three-nodes"],
+            "kafka-branch-inherited" => &["nervix", "three-nodes-local", "three-nodes-remote"],
+            _ => &["flink", "nervix", "vector"],
+        };
+        assert_eq!(implementations, variant_names, "{}", benchmark.slug());
         let settings = RunSettings::resolve(benchmark.definition(), &[], Some(1))
             .expect("repository workload settings should resolve");
         for implementation in implementations {

@@ -25,7 +25,8 @@ Feature: Snapshot receive decoding under overlapping bulk memory
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE;
-      CREATE DEDUPLICATOR unique_events FROM events DEDUPLICATE ON input.value, input.source
+      CREATE IF NOT EXISTS SCHEMA unique_events_key (value I64, source STRING);
+      CREATE DEDUPLICATOR unique_events FROM events DEDUPLICATE ON SCHEMA unique_events_key INHERIT value, source
         MAX TIME 30m PARAMETRIZED BY by_tenant
         TO accepted INHERIT ALL FLUSH IMMEDIATE;
       START;

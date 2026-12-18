@@ -1132,6 +1132,11 @@ the backup graph across the three nodes:
   state
 - the other follower runs the emitter
 
+Before injecting a fault, the controller waits for nine successful Kafka transport acknowledgements
+from the placed ingestor, as shown in its metrics. Every successful archive must still contain a
+next offset of at least nine. A row visible at the output broker can still be awaiting an
+acknowledgement.
+
 For the first three faults, an acknowledgement gate holds the cut open until the fault lands:
 
 - **The gate.** Pumba netem on the broker drops every packet the broker sends to the emitter's
@@ -1816,14 +1821,12 @@ The run proceeds in order:
    Its readiness and the schedule its own status reports are recorded. The survivors must keep
    delivering throughout the window.
 6. Healing must restore default rules and an open matrix. Within 90 seconds, the former owner must
-   then log runtime admission, no earlier than the start of the heal. It must also have waited for
-   linearizable consensus catch-up before that admission. The samples of step 5 show the wait when
-   they pass, and the node's warning `runtime execution is waiting for linearizable consensus
-   catch-up` shows it when it precedes the admission. The node logs that warning only when an
-   admission read fails ([Recovered Ownership Is
-   Fenced](./shutdown.md#recovered-ownership-is-fenced)). A read that stays
-   pending until the link returns fails nothing, so a former owner that already knew its leader
-   can wait the whole isolation without one. `admission.json` names the evidence it used.
+   log runtime admission with its committed index, no earlier than the start of healing. The
+   passing samples from step 5 show that the former owner waited for linearizable consensus
+   catch-up through the isolation. Its first catch-up read can stay pending until the links
+   reopen. The node logs a waiting warning when a read fails, and any warning must precede
+   admission. `admission.json` records the evidence. [Recovered Ownership Is
+   Fenced](./shutdown.md#recovered-ownership-is-fenced)
 7. Within 150 seconds, every node must agree on a caught-up leader with every peer connected, and
    the former owner must report the changed owners through `DESCRIBE` and its own schedule. The
    consumer group must run only on the scheduled ingestor owner, output must advance, and a canary
@@ -2525,6 +2528,7 @@ records the partitioning, the roles, the boundaries, the resets, the timings and
 ```bash
 just chaos run repartition --image nervix:al2023 --partitioning inherited --growth sequential --fault holder-crash
 just chaos run repartition --image nervix:al2023 --partitioning inherited --growth sequential --fault leader-crash
+just chaos run repartition --image nervix:al2023 --partitioning inherited-group --growth sequential --fault holder-crash
 ```
 
 An operator grows co-producing topics one after the other, and between the two requests Nervix
@@ -2579,11 +2583,14 @@ The verdicts differ in two places:
 `results/repartition-progress.json` also records the growth, how long the sources disagreed, the
 records offered meanwhile and the window's reads.
 
-The soak suite runs the holder crash. The leader crash is the chaos reproduction of [Partition
-moves: Keep a moving branch's open window when the leader crashes and returns while co-partitioned
-Kafka sources disagree](https://app.clickup.com/t/1k5v1m78pez): on revision `e1a5018cf` the branch
-that moves loses the open window of its window processor, nothing reports a reset, and the window
-verdict fails. It joins the soak suite with that fix.
+The soak suite runs all three placements above. The leader crash and grouped-reader holder crash
+reproduce [Partition moves: Keep a moving branch's open window when a node crashes and returns
+while co-partitioned Kafka sources disagree](https://app.clickup.com/t/1k5v1m78pez). On revision
+`e1a5018cf`, both lost the moving branch's open window without reporting a reset; the ordinary
+per-partition holder crash kept it. A window that began on partition 7 must still emit every row
+after its branch moves to partition 3. The window verdict checks its retained rows, and the
+three-node Cucumber regression checks the result's destination partition. These two chaos
+placements run on both the release and diagnostic images.
 
 ### Endpoints
 
@@ -3121,6 +3128,9 @@ Before the first fault, a step requires two settled observations in a row that r
 references identically. An observation reads every node's own `SHOW CLUSTER STATUS` and the owners
 of the ingestor, relay and emitter through every node. It is settled when every node is connected
 and free of warnings and all of them agree on leader, term, log position and owners.
+
+A step that includes a pause also records the policy installed by all nodes before the first fault.
+The pause verifier uses that record even if an earlier action has stopped a voter.
 
 **Quorum policy.** A kill, stop, pause or isolation takes its node out of a quorum, quorum loss takes
 every node, and a degraded link takes none. One-way loss takes out whichever of its two nodes is not
@@ -4176,9 +4186,9 @@ shards:
 | 11 | `backup-under-leader-crash` 14; `backup-under-partition` 15; `rolling-restart-during-backup-stream` 20; `restore-under-leader-partition` 20; `restore-reclamation-under-owner-crash` 19 |
 | 12 | `endpoints-1` 10; `endpoints-1-cluster-restart` 12; `endpoints-3` 10; `endpoints-3-owner-crash`, `endpoints-3-owner-partition`, `endpoints-3-cluster-restart` 12 each; `repartition-group-claimant-crash` (`--partitioning inherited-group --fault claimant-crash`) 21 |
 | 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22; `repartition-inherited-holder-crash` (`--partitioning inherited --fault holder-crash`) 20 |
-| 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each |
+| 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each; `repartition-sequential-group-holder-crash` (`--partitioning inherited-group --growth sequential --fault holder-crash`) 23 |
 | 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20 |
-| 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 21 |
+| 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 21; `repartition-sequential-leader-crash` (`--partitioning inherited --growth sequential --fault leader-crash`) 20 |
 | 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `alteration-handover-error-arm` (`--replaces error-arm`) 12; `inspection-3-owner-crash` 30; `repartition-sequential-holder-crash` (`--partitioning inherited --growth sequential --fault holder-crash`) 22 |
 | 18 | `capability-roll` 10; `parameter-return` 9; `parameter-live` 7; `prerequisite-refusal` 10; `acknowledgements` 15; `inferencer-errors` 8; `repartition-holder-loss` (`--fault holder-crash --state-replicas 0`) 24 |
 
@@ -4216,7 +4226,10 @@ A few soak entries need explanation:
   whose holders come back without a replica, took 9 minutes 19 seconds and has 24.
   `repartition-sequential-holder-crash`, the [sequential growth](#sequential-growth), took up to
   8 minutes 43 seconds on a developer worker, on the release and diagnostic images, and joins the
-  lightest shard, 17, with 22. The first soak runs on the CI worker measure them again.
+  lightest shard, 17, with 22. The leader crash took about 7 minutes 36 seconds and the
+  grouped-reader holder crash about 9 minutes 2 seconds in their retained reproductions. Their
+  budgets of 20 and 23 minutes are about two and a half times those durations. They join shards
+  16 and 14, respectively; the first soak runs on the CI worker measure them again.
 - **Shard 18.** The [node-settings](#node-setting-changes) entries of smoke shard 7, with the same
   estimated budgets, so the soak still runs every delivered scenario.
 
