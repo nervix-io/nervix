@@ -195,7 +195,9 @@ impl FrontState {
     fn record(&self, method: Method) {
         let mut inner = self.inner.lock();
         let calls = inner.calls.entry(method).or_default();
-        *calls = calls.saturating_add(1);
+        *calls = calls
+            .checked_add(1)
+            .assured("a scenario sends a front far fewer than 2^64 requests");
     }
 
     fn take_fault(&self, method: Method) -> Option<Fault> {
@@ -415,12 +417,8 @@ impl CloudKmsFront {
             .map_err(|error| {
                 std::io::Error::other(format!("the Cloud KMS emulator is unreachable: {error}"))
             })?;
-        let tag = uuid::Uuid::now_v7().simple().to_string();
         let state = Arc::new(FrontState {
-            tag: tag
-                .get(tag.len().saturating_sub(12)..)
-                .unwrap_or(&tag)
-                .to_owned(),
+            tag: uuid::Uuid::now_v7().simple().to_string(),
             emulator: KeyManagementServiceClient::new(channel),
             inner: Mutex::new(FrontInner::default()),
         });
@@ -464,7 +462,10 @@ impl CloudKmsFront {
     /// Create `key`, a CryptoKey's full resource name, as a fresh key on the emulator.
     pub async fn create_key(&self, key: &str) -> std::io::Result<()> {
         let generation = match self.state.inner.lock().keys.get(key) {
-            Some(mapped) => mapped.generation.saturating_add(1),
+            Some(mapped) => mapped
+                .generation
+                .checked_add(1)
+                .assured("a scenario replaces one key far fewer than 2^64 times"),
             None => 1,
         };
         let parts = KeyParts::of(key)?;
@@ -517,14 +518,10 @@ impl CloudKmsFront {
 
     /// Give `key` a new version and make it the primary one, returning the version's identifier.
     pub async fn rotate_key(&self, key: &str) -> std::io::Result<String> {
-        let emulator_key = self
-            .state
-            .inner
-            .lock()
-            .keys
-            .get(key)
-            .map(|mapped| mapped.emulator.clone())
-            .ok_or_else(|| std::io::Error::other(format!("{key} was never created")))?;
+        let emulator_key = match self.state.inner.lock().keys.get(key) {
+            Some(mapped) => mapped.emulator.clone(),
+            None => return Err(std::io::Error::other(format!("{key} was never created"))),
+        };
         let mut emulator = self.state.emulator.clone();
         let version = emulator
             .create_crypto_key_version(CreateCryptoKeyVersionRequest {
@@ -593,7 +590,10 @@ impl CloudKmsFront {
     fn issue(&self, lifetime: Duration) -> String {
         let token = {
             let mut inner = self.state.inner.lock();
-            inner.issued = inner.issued.saturating_add(1);
+            inner.issued = inner
+                .issued
+                .checked_add(1)
+                .assured("a scenario's metadata server issues far fewer than 2^64 tokens");
             format!("ya29.metadata-{}-{}", self.state.tag, inner.issued)
         };
         self.grant(&token, None, Some(lifetime));
@@ -732,7 +732,9 @@ fn token_answer(
     }
     let token = front.issue(lifetime);
     let mut count = issued.lock();
-    *count = count.saturating_add(1);
+    *count = count
+        .checked_add(1)
+        .assured("a scenario's metadata server issues far fewer than 2^64 tokens");
     drop(count);
     let body = serde_json::json!({
         "access_token": token,
