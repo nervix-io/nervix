@@ -87,7 +87,10 @@ impl OpenWindowFixture {
         let mut relay_schemas = HashMap::default();
         relay_schemas.insert(input_relay.clone(), input_schema.clone());
         relay_schemas.insert(output_relay.clone(), output_schema.clone());
-        let aggregate = window_aggregate("SET samples = COUNT(input.latency)");
+        let aggregate = window_aggregate(
+            "SET samples = COUNT(input.latency)",
+            &output_schema.arrow_schema(),
+        );
         let compiled = CompiledWindowAggregateProgram::compile(
             &aggregate,
             std::slice::from_ref(&input_relay),

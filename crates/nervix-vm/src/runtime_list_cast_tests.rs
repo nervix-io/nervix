@@ -212,8 +212,8 @@ fn a_conditional_arm_reports_the_failures_of_only_the_rows_it_selects() {
     ]);
     // A CASE selects only scalar results, so each arm reduces the list it converts.
     let compiled = compile(
-        "SET total = CASE WHEN input.strict THEN sum(CAST::<ARRAY<I64, 2>>(input.counts)) ELSE \
-         sum(TRY_CAST::<ARRAY<I64, 2>>(input.counts)) END",
+        "SET total = CASE WHEN input.strict THEN sum::<I64>(CAST::<ARRAY<I64, 2>>(input.counts)) \
+         ELSE sum::<I64>(TRY_CAST::<ARRAY<I64, 2>>(input.counts)) END",
         &input_schema,
         vec![Field::new("total", DataType::Int64, true)],
     )
@@ -264,8 +264,9 @@ fn a_tolerant_list_conversion_of_text_runs_only_over_the_rows_its_arm_selects() 
         Field::new("counts", vec_type(DataType::Int64), false),
     ]);
     let compiled = compile(
-        "SET parsed = CASE WHEN input.convert THEN sum(TRY_PARSE::<VEC<I64>>(input.texts)) END, \
-         widened = CASE WHEN input.convert THEN sum(TRY_CAST::<VEC<F64>>(input.counts)) END",
+        "SET parsed = CASE WHEN input.convert THEN sum::<I64>(TRY_PARSE::<VEC<I64>>(input.texts)) \
+         END, widened = CASE WHEN input.convert THEN \
+         sum::<F64>(TRY_CAST::<VEC<F64>>(input.counts)) END",
         &input_schema,
         vec![
             Field::new("parsed", DataType::Int64, true),

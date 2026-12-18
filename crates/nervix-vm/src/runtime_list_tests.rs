@@ -213,7 +213,7 @@ fn numeric_vector_dispatch_preserves_integer_dot_types_and_float_results() {
                 panic!("integer dot keeps the element type");
             };
             assert_eq!(dot.value(0), $five);
-            let mean = execute_list_mean(&list, &mut errors, (0..1).into())
+            let mean = execute_list_mean(&list, &DataType::Float64, &mut errors, (0..1).into())
                 .verified("numeric vectors support mean");
             let TypedArray::Float64(mean) = mean else {
                 panic!("mean produces F64");
@@ -428,8 +428,8 @@ fn numeric_lists_keep_empty_null_overflow_and_dimension_contracts() {
     assert!(errors.row(4).is_empty());
 
     let mut errors = RowErrors::new(5);
-    let mean =
-        execute_list_mean(&left, &mut errors, span).verified("I64 list elements are numeric");
+    let mean = execute_list_mean(&left, &DataType::Float64, &mut errors, span)
+        .verified("I64 list elements are numeric");
     let TypedArray::Float64(mean) = mean else {
         panic!("mean returns F64");
     };
@@ -470,8 +470,8 @@ fn non_finite_vector_results_report_only_the_affected_row() {
     let span: Span = (0..1).into();
 
     let mut mean_errors = RowErrors::new(2);
-    let mean =
-        execute_list_mean(&left, &mut mean_errors, span).verified("F64 vectors support mean");
+    let mean = execute_list_mean(&left, &DataType::Float64, &mut mean_errors, span)
+        .verified("F64 vectors support mean");
     let TypedArray::Float64(mean) = mean else {
         panic!("mean yields F64");
     };

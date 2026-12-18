@@ -768,7 +768,7 @@ fn compile_text_transform() -> Arc<CompiledProgram> {
 
 fn compile_list() -> Arc<CompiledProgram> {
     let program = parse_program(
-        "SET total = sum(input.values), first_value = first(input.values), last_value = \
+        "SET total = sum::<I64>(input.values), first_value = first(input.values), last_value = \
          last(input.values), nth_value = nth(input.values, input.index), value_count = \
          count(input.values)",
     )
@@ -801,7 +801,7 @@ fn compile_ragged_collection() -> Arc<CompiledProgram> {
     compile_numeric_program(
         "SET sliced = slice(input.values, 0, 2), member = contains(input.values, input.index), \
          shared = overlap(input.values, input.values), least = min(input.values), average = \
-         mean(input.values), distance_value = distance(input.values, input.values)",
+         mean::<F64>(input.values), distance_value = distance(input.values, input.values)",
         collection_schema(),
         &[
             ("sliced", DataType::List(item)),

@@ -728,3 +728,21 @@ fn bolero_statement_text_is_canonical_or_rejected() {
             }
         });
 }
+
+/// A key schema is a statement-level reference, so one named like a keyword is written as it is and
+/// reads back as itself, in a deduplicator and in an alteration of its key.
+#[test]
+fn key_schemas_named_like_keywords_round_trip() {
+    for source in [
+        "CREATE DEDUPLICATOR d FROM s DEDUPLICATE ON SCHEMA case INHERIT id MAX TIME 10m \
+         UNPARAMETRIZED TO t INHERIT ALL FLUSH IMMEDIATE;",
+        "CREATE DEDUPLICATOR d FROM s DEDUPLICATE ON SCHEMA set SET id = input.id MAX TIME 10m \
+         UNPARAMETRIZED TO t INHERIT ALL FLUSH IMMEDIATE;",
+        "ALTER DEDUPLICATOR d SET DEDUPLICATE ON SCHEMA when INHERIT id;",
+        "ALTER DEDUPLICATOR d SET DEDUPLICATE ON SCHEMA inherit SET id = input.id;",
+    ] {
+        let statement = parse_client_statement(source)
+            .unwrap_or_else(|error| panic!("{source}\nmust parse: {error:?}"));
+        assert_statement_round_trips(&statement);
+    }
+}

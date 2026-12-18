@@ -551,6 +551,52 @@ fn conversion_completion_offers_the_call_and_the_declared_type() {
 }
 
 #[test]
+fn total_completion_offers_the_declared_type_after_a_total_only() {
+    let junction = "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = ";
+    let window = "CREATE WINDOW PROCESSOR summary FROM readings WIDTH 3 MESSAGES STEP 3 MESSAGES \
+                  UNPARAMETRIZED TO summaries SET result = ";
+    for (route, function) in [
+        (junction, "sum"),
+        (junction, "MEAN"),
+        (window, "SUM"),
+        (window, "avg"),
+    ] {
+        let head = format!("{route}{function}::");
+        assert_eq!(suggest_statement(&head, head.len()), ["<"], "{head}");
+
+        let argument = format!("{route}{function}::<");
+        let suggestions = suggest_statement(&argument, argument.len());
+        for ty in ["I64", "U8", "F32", "F64"] {
+            assert!(
+                suggestions.iter().any(|item| item == ty),
+                "{argument}: {suggestions:?}"
+            );
+        }
+        assert!(
+            !suggestions
+                .iter()
+                .any(|item| item.starts_with("ref:expression"))
+        );
+
+        let literal = format!("{route}1 ");
+        let written = format!("{route}{function}::<I64>(input.raw) ");
+        assert_eq!(
+            suggest_statement(&literal, literal.len()),
+            suggest_statement(&written, written.len()),
+            "{written}"
+        );
+    }
+    for function in ["abs", "count", "first"] {
+        let head = format!("{junction}{function}::");
+        let suggestions = suggest_statement(&head, head.len());
+        assert!(
+            !suggestions.iter().any(|item| item == "<"),
+            "{head}: {suggestions:?}"
+        );
+    }
+}
+
+#[test]
 fn reingestor_output_context_suggestions_do_not_leak_schema_keywords() {
     let input = "CREATE REINGESTOR log_splitter FROM incoming_logs TO errors_ss FLUSH IMMEDIATE ";
     let suggestions = suggest_statement(input, input.len());

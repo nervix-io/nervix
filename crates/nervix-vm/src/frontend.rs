@@ -20,10 +20,10 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     Assignment, AssignmentTarget, AssignmentTargetScope, BinaryOperator as ModelBinaryOperator,
-    CaseBranch as ModelCaseBranch, ConversionFunction, DurationValue,
+    BuiltinFunctionName, CaseBranch as ModelCaseBranch, ConversionFunction, DurationValue,
     Expression as ModelExpression, FieldName, FieldReference, FieldScope, Inheritance, JsonPath,
     Literal as ModelLiteral, MembershipOperator, ParseAsType, RangeOperator, RouteConstruction,
-    UnaryOperator as ModelUnaryOperator,
+    TotalFunction, UnaryOperator as ModelUnaryOperator,
 };
 use strum::VariantNames as _;
 use thiserror::Error;
@@ -181,6 +181,18 @@ pub enum FrontendErrorKind {
         "{function} needs a result type here. Write {function}::<I64>(...) with the intended type"
     )]
     MissingConversionTarget { function: ConversionFunction },
+    /// A total that neither writes its result type nor fills a declared field as a whole.
+    #[error(
+        "{function} needs a result type here. Write {function}::<{}>(...) with the intended type",
+        crate::total::example_result_type(*total)
+    )]
+    MissingTotalResultType {
+        function: BuiltinFunctionName,
+        total: TotalFunction,
+    },
+    /// A type written after the name of a builtin that returns its one result type.
+    #[error("function '{function}' returns its one result type and takes no written type")]
+    UnchosenResultType { function: BuiltinFunctionName },
     #[error("could not read the declared type of '{field}'")]
     DeclaredTypeUnavailable { field: FieldName },
     #[error("{operation} cannot read {defect}")]
@@ -439,6 +451,7 @@ pub fn lower_transforming_route(
                     function: nervix_models::BuiltinFunctionName::parse("leak_sensitive")
                         .assured("leak_sensitive is a language-defined built-in function"),
                     arguments: vec![input],
+                    result_type: None,
                 }
             } else {
                 input
@@ -1274,12 +1287,14 @@ fn resolve_expression(
         ModelExpression::Call {
             function,
             arguments,
+            result_type,
         } => ModelExpression::Call {
             function: function.clone(),
             arguments: arguments
                 .iter()
                 .map(|argument| resolve_expression(argument, resolve_field))
                 .collect::<FrontendResult<Vec<_>>>()?,
+            result_type: result_type.clone(),
         },
         ModelExpression::UdfCall {
             function,
@@ -1609,12 +1624,29 @@ pub(crate) fn lower_result(
         ModelExpression::Call {
             function,
             arguments,
+            result_type,
         } => {
             let args = arguments
                 .iter()
                 .map(|argument| lower_expression_with_span(argument, scope_policy, span))
                 .collect::<FrontendResult<Vec<_>>>()?;
-            if let Ok(shape) = function
+            if let Some(total) = TotalFunction::of(function) {
+                conversion::lower_total(
+                    function,
+                    total,
+                    result_type.as_ref(),
+                    args,
+                    span,
+                    declared_result,
+                )?
+            } else if result_type.is_some() {
+                return Err(FrontendError::report(
+                    span,
+                    FrontendErrorKind::UnchosenResultType {
+                        function: function.clone(),
+                    },
+                ));
+            } else if let Ok(shape) = function
                 .as_str()
                 .parse::<crate::program::ListShapeFunctionName>()
             {

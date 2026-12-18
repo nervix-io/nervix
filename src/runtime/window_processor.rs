@@ -117,6 +117,11 @@ pub(super) enum WindowProcessorError {
     SumOverflow { data_type: ArrowDataType },
     #[error("{} of the window is not finite", .function.plexus_name())]
     StatisticNotFinite { function: WindowAggregateFunction },
+    #[error("{} of the window does not fit {data_type:?}", .function.plexus_name())]
+    StatisticOverflow {
+        function: WindowAggregateFunction,
+        data_type: ArrowDataType,
+    },
     #[error("window aggregate did not initialize required output field '{field}'")]
     UninitializedOutputField { field: String },
     #[error("failed to build the window aggregate output batch")]

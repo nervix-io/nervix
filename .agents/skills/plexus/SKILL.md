@@ -694,6 +694,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   - `CAST` changes a type and `PARSE` reads text. Their `TRY_` forms yield null on conversion
     failure. Omit `::<TYPE>` only for the full value or conditional result of a declared assignment.
     See [Conversions](../../../docs/src/filter-map-functions.md#conversions);
+  - `SUM`, `AVG`, `sum`, and `mean` return the type of the field they fill, or the type written
+    after the name in a filter, an operand, or an argument (`SUM::<I64>(input.small) > 1000`). A
+    sum of integers returns any integer type, a sum of floats and an average `F32` or `F64`; any
+    other type is reached with `CAST`. See [Result Types Of
+    Totals](../../../docs/src/filter-map-functions.md#result-types-of-totals);
   - a field, call, or `SET`/`INHERIT` target named like a reserved word (`end`, `from`, `in`, `all`,
     `null`, ...) is written between backticks where it stands bare (`` `end` = input.end ``), while
     `input.end` and `udf::case(...)` need none; a statement keyword such as `to`, `on`, or `by` is an
