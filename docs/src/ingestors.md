@@ -1793,7 +1793,7 @@ polling and emitting alike:
 
 ### Kafka
 
-Kafka topic ingestors can parametrize rows by [inherited parametrizers](partitioning.md). With
+Kafka topic ingestors can parametrize rows by [inherited parametrizers](partitioned-branches.md#inherited-partitions). With
 `OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION`, each reader takes its group's external
 partitions and is placed with the matching parametrizer partition. Consumer-group readers using a
 fixed instance count still inherit the native partition and route records to its owner.
@@ -2090,7 +2090,7 @@ absent. Quiescing does not change the auto-commit loss windows of `MODE NO ACK`.
 
 ### Pulsar
 
-Pulsar topic ingestors can parametrize rows by [inherited parametrizers](partitioning.md). With
+Pulsar topic ingestors can parametrize rows by [inherited parametrizers](partitioned-branches.md#inherited-partitions). With
 `INSTANCES PER TRANSPORT PARTITION`, of any subscription type, each reader consumes only its group's
 partition topics and is placed with the matching parametrizer partition. Readers using a fixed count
 continue to route inherited keys to their branch owners.
@@ -4825,14 +4825,16 @@ permits `INSTANCES PER TRANSPORT PARTITION`. KAFKA TOPIC and PULSAR TOPIC declar
 `PerTransportPartition`, because their transports keep partitions that Nervix observes. NATS
 SUBJECT, RABBITMQ QUEUE, SQS QUEUE and MQTT TOPIC declare `Instances`: their transports have no
 partitions, so their instances compete for the same subject, queue or topic. Polling, connection,
-listener, and client-producer entities declare `Single`.
+listener, and client-producer entities declare `Single`. [Partitioned
+Branches](partitioned-branches.md#instances) describes how instances correspond to parametrizer
+partitions and how placement treats each form.
 
 A transport without partitions is not followed even when an operator splits it into several
 queues, subjects, topics or channels and publishes each key to one of them. Such a layout is a
 convention of the broker configuration or the publishers that Nervix cannot observe: its count
 would only be declared, growth and a key routed to two shards would go unnoticed, and a change has
-no point at which state could move safely. Declare `INSTANCES <n>` and let the parametrizer's
-`PARTITIONS n` divide the keys.
+no point at which state could move safely. Declare `INSTANCES <n>` where the entity accepts it, and
+let the parametrizer's `PARTITIONS n` divide the keys.
 
 `INSTANCES <n>` uses a positive 64-bit count (1 through 18,446,744,073,709,551,615). Before
 placement, Nervix refuses a count whose execution-unit entries cannot be addressed on the target.
@@ -4851,7 +4853,7 @@ contract and partition count. Parametrizer names and retention settings may diff
 route must be parametrized; additional unparametrized routes do not define its partition structure.
 Instance `p` is colocated with partition `p` of every constructed relay. A parametrizer with one
 partition places instance `0` with the relay's `Single` unit and deals it every transport partition.
-Under an [inherited parametrizer](partitioning.md), instance `p` reads exactly the transport
+Under an [inherited parametrizer](partitioned-branches.md#inherited-partitions), instance `p` reads exactly the transport
 partitions of parametrizer partition `p`, so no record crosses a node. Under a parametrizer that
 divides its keys by fingerprint (`PARTITIONS n`), a transport partition still carries keys of every
 parametrizer partition, and a record travels once to its key's partition.

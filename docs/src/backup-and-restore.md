@@ -910,7 +910,7 @@ selects under the restored count, and starts the parametrizer's first partition 
 parametrizer restores its captured topology and epochs; each key's immutable external origin places
 its state, while a retained key that has no inherited origin stays in its captured holding unit.
 Captured intake counts keep Kafka next offsets addressable before a fresh broker observation.
-See [Inherited Partitions](partitioning.md#topology-changes-and-state). Every other section restores
+See [Inherited Partitions](partitioned-branches.md#topology-changes-and-state). Every other section restores
 into its archived unit.
 
 Materialized group coordinates are zero-based decimal numbers padded to ten digits. A descriptor

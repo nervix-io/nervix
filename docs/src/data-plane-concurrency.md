@@ -2425,6 +2425,9 @@ existing receiver whose `borrow` leaves a subsequent `changed` able to see an in
 
 ### Partition transitions and key claims
 
+[Repartitioning](partitioned-branches.md#repartitioning) describes partition epochs, key catalogs
+and claims as part of the partition model. This section owns how they publish, wait and recover.
+
 A committed change of a direct parametrizer's partition count begins the parametrizer's next partition epoch. The
 activation is an entity-level swap of every entity the parametrizer reaches: its relays, the processors
 it divides into units, and every producer into and consumer of its relays. The swap's gate drains
