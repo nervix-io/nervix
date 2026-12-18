@@ -919,10 +919,24 @@ not consult `ON QUIESCE`: an already admitted payload continues through its rout
 and endpoint admission stop. The drain includes relay rings, processor work, moved-ingestor ACK
 roots, emitter buffers and active publishing, and an Iceberg emitter's staged commit. Internal
 relays whose every producer moves with the same hard group remain open so admitted work can reach
-the group's output boundary.
+the group's output boundary. A producer is any entity that writes rows into the relay, whichever way
+it writes them: along a route, through an error arm of a route, of the entity itself or of an
+emitter, or along a correlation timeout ([Execution
+Plans](execution-plans.md#incremental-changes-and-rebuilds)). A relay that an entity the move leaves
+alone writes into, in any of those ways, is fenced.
+
+The hold closes its relays upstream first, in the order an alteration's hold uses. When a moved
+entity delivers into a relay the hold fences, because an entity the move leaves alone writes into it
+too, the moved entity drains before that relay closes, so it never waits at the hold that waits for
+it. Each phase closes a fenced relay together with the first moved unit that reads it, and drains
+only moved units, so no phase holds more than the move itself does. Moved ingestors drain first only
+when their rows reach a fenced relay. Every phase stays in force until the whole hold is engaged,
+and the drain of the whole hold freezes the state for capture. A move without such a relay closes
+everything at once.
 
 The hold's participants are the live nodes on which the current or the target schedule runs a
-moved entity, a relay the hold fences, or an entity that writes to such a relay. An ingestor that
+moved entity, a relay the hold fences, or an entity that writes rows into such a relay, in any of
+the ways above. An ingestor that
 runs on every node counts on each node it is assigned to. Only those nodes can admit work into the
 moved unit, hold work it must drain, or run the unit once the handoff activates. The coordinator
 asks no other node to hold anything and waits for none of them, so a live node that runs none of

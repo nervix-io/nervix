@@ -404,7 +404,8 @@ pub use operation::{
     OperationResolution, ResolveOperation, ShowOperations, WaitingOperation, WaitingOperationKind,
 };
 pub use parametrizer_partitions::{
-    BranchShareGroup, BranchShares, ParametrizerPartitions, ResolvedParametrizerPartitions,
+    BranchShareGroup, BranchShares, ParametrizerPartitions, ParametrizerPartitionsKind,
+    ResolvedParametrizerPartitions,
 };
 pub use partition_epoch::{ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition};
 pub use partition_topology::{

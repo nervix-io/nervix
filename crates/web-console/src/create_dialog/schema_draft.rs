@@ -19,8 +19,9 @@ use std::{
 use error_stack::Report;
 use nervix_models::{
     AvroType, CborType, CreateParametrizer, CreateSchema, CreateWireSchema, FieldName, JsonType,
-    Model, ModelKind, NodeRef, ParametrizerName, ParseAsType, SchemaField, SchemaName,
-    WireSchemaField, WireSchemaName, WireSchemaStrictness,
+    Model, ModelKind, NodeRef, ParametrizerName, ParametrizerPartitions,
+    ParametrizerPartitionsKind, ParseAsType, SchemaField, SchemaName, WireSchemaField,
+    WireSchemaName, WireSchemaStrictness,
 };
 use thiserror::Error;
 
@@ -466,20 +467,26 @@ pub(super) struct ParametrizerDraft {
     /// A changed domain keeps the prior reference visible until it is reselected.
     pub(super) schema: Option<SelectedReference<SchemaName>>,
     pub(super) ttl: String,
-    /// The partition count as typed; a new draft starts at the single partition every parametrizer
-    /// has when its declaration writes no count.
+    /// The kind of partition declaration chosen. A new draft declares the single direct partition
+    /// every parametrizer has when its declaration writes no count.
+    pub(super) partitions_kind: ParametrizerPartitionsKind,
+    /// The partition count as typed. Only a kind that writes a count reads it, and choosing
+    /// another kind keeps it for the next kind that does.
     pub(super) partitions: String,
     pub(super) max_branches: String,
 }
 
 impl Default for ParametrizerDraft {
     fn default() -> Self {
+        let partitions = ParametrizerPartitions::ONE;
         Self {
             name: String::new(),
             if_not_exists: false,
             schema: None,
             ttl: String::new(),
-            partitions: nervix_models::ParametrizerPartitions::ONE.to_string(),
+            partitions_kind: ParametrizerPartitionsKind::from(partitions),
+            // A direct declaration is written as its count.
+            partitions: partitions.to_string(),
             max_branches: String::new(),
         }
     }
@@ -522,21 +529,21 @@ impl ParametrizerDraft {
         if ttl.is_empty() {
             return Err(Report::new(SchemaDraftError::TtlRequired));
         }
-        let partitions = self
-            .partitions
-            .trim()
-            .parse::<NonZeroU16>()
-            .map_err(|cause| Report::new(cause).change_context(SchemaDraftError::Partitions))?;
+        let partitions = self.partitions_kind.declare(|| self.partition_count())?;
         let max_branches = self
             .max_branches
             .trim()
             .parse::<NonZeroU64>()
             .map_err(|cause| Report::new(cause).change_context(SchemaDraftError::MaxBranches))?;
-        // The partitions divide the parametrizer's maximum into their shares, and every partition
-        // needs room for one branch, as registry validation also requires.
-        if max_branches.get() < u64::from(partitions.get()) {
+        // A count the declaration writes, direct or grouped, divides the parametrizer's maximum
+        // into the shares of its partitions, and every partition needs room for one branch. An
+        // inherited count is observed after the commit, so nothing checks it here, as registry
+        // validation also decides.
+        if let Some(count) = partitions.declared_count()
+            && max_branches.get() < u64::from(count.get())
+        {
             return Err(Report::new(SchemaDraftError::MaxBranchesBelowPartitions {
-                partitions,
+                partitions: count,
             }));
         }
         Ok(CreateParametrizer {
@@ -544,9 +551,17 @@ impl ParametrizerDraft {
             name,
             schema: schema.clone(),
             ttl: ttl.to_string(),
-            partitions: nervix_models::ParametrizerPartitions::Direct(partitions),
+            partitions,
             max_branches,
         })
+    }
+
+    /// The typed partition count, read only for a declaration kind that writes one.
+    fn partition_count(&self) -> error_stack::Result<NonZeroU16, SchemaDraftError> {
+        self.partitions
+            .trim()
+            .parse::<NonZeroU16>()
+            .map_err(|cause| Report::new(cause).change_context(SchemaDraftError::Partitions))
     }
 }
 
@@ -882,6 +897,10 @@ mod tests {
             max_branches: "10".to_string(),
             ..ParametrizerDraft::default()
         };
+        assert_eq!(
+            parametrizer.partitions_kind,
+            ParametrizerPartitionsKind::Direct
+        );
         assert_eq!(parametrizer.partitions, "1");
         let model = parametrizer
             .build()
@@ -908,6 +927,163 @@ mod tests {
                 "{invalid:?} is not a partition count"
             );
         }
+    }
+
+    #[test]
+    fn every_partition_declaration_builds_its_model_and_canonical_text() {
+        let schema = SchemaName::parse("tenant_key").assured("the test name is valid");
+        let mut parametrizer = ParametrizerDraft {
+            name: "by_tenant".to_string(),
+            schema: Some(SelectedReference::chosen(schema)),
+            ttl: "5m".to_string(),
+            partitions: "65535".to_string(),
+            max_branches: "65535".to_string(),
+            ..ParametrizerDraft::default()
+        };
+        let largest = NonZeroU16::MAX;
+        for (kind, declaration, written) in [
+            (
+                ParametrizerPartitionsKind::Direct,
+                ParametrizerPartitions::Direct(largest),
+                "PARTITIONS 65535",
+            ),
+            (
+                ParametrizerPartitionsKind::Inherited,
+                ParametrizerPartitions::Inherited,
+                "PARTITIONS INHERITED",
+            ),
+            (
+                ParametrizerPartitionsKind::InheritedGrouped,
+                ParametrizerPartitions::InheritedGrouped(largest),
+                "PARTITIONS 65535 INHERITED",
+            ),
+        ] {
+            parametrizer.partitions_kind = kind;
+            let model = parametrizer
+                .build()
+                .assured("the largest count fits an equal maximum");
+            assert_eq!(model.partitions, declaration);
+            assert_eq!(
+                model
+                    .to_canonical_plexus()
+                    .assured("a complete parametrizer has a canonical command"),
+                format!(
+                    "CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m {written} MAX \
+                     BRANCHES 65535 EVICT LRU;"
+                )
+            );
+            assert_canonical_round_trip(Model::Parametrizer(model), false);
+        }
+
+        // A grouped declaration of one partition still writes its count, unlike the direct one.
+        parametrizer.partitions = "1".to_string();
+        let grouped = parametrizer
+            .build()
+            .assured("one partition fits any maximum");
+        assert_eq!(
+            grouped
+                .to_canonical_plexus()
+                .assured("a complete parametrizer has a canonical command"),
+            "CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 1 INHERITED MAX \
+             BRANCHES 65535 EVICT LRU;"
+        );
+    }
+
+    #[test]
+    fn only_a_count_the_declaration_writes_is_held_to_the_branch_maximum() {
+        let schema = SchemaName::parse("tenant_key").assured("the test name is valid");
+        let mut parametrizer = ParametrizerDraft {
+            name: "by_tenant".to_string(),
+            schema: Some(SelectedReference::chosen(schema)),
+            ttl: "5m".to_string(),
+            partitions: "8".to_string(),
+            max_branches: "3".to_string(),
+            ..ParametrizerDraft::default()
+        };
+        let eight = NonZeroU16::new(8).assured("positive test count");
+        for kind in [
+            ParametrizerPartitionsKind::Direct,
+            ParametrizerPartitionsKind::InheritedGrouped,
+        ] {
+            parametrizer.partitions_kind = kind;
+            assert_eq!(
+                draft_error(parametrizer.build()),
+                SchemaDraftError::MaxBranchesBelowPartitions { partitions: eight },
+                "{kind:?} declares eight partitions for three branches"
+            );
+        }
+
+        parametrizer.partitions_kind = ParametrizerPartitionsKind::Inherited;
+        let inherited = parametrizer
+            .build()
+            .assured("an inherited count is observed after the commit");
+        assert_eq!(inherited.partitions, ParametrizerPartitions::Inherited);
+        assert_eq!(
+            inherited.max_branches,
+            NonZeroU64::new(3).assured("positive test maximum")
+        );
+        // The inherited declaration never reads the typed count, so no count can refuse it.
+        for unread in ["0", "65536", "", "four"] {
+            parametrizer.partitions = unread.to_string();
+            assert_eq!(
+                parametrizer
+                    .build()
+                    .assured("an inherited declaration writes no count"),
+                inherited,
+                "{unread:?} is not read"
+            );
+        }
+        parametrizer.partitions_kind = ParametrizerPartitionsKind::InheritedGrouped;
+        assert_eq!(
+            draft_error(parametrizer.build()),
+            SchemaDraftError::Partitions,
+            "a grouped declaration reads the count it writes"
+        );
+    }
+
+    #[test]
+    fn bolero_parametrizer_drafts_preserve_every_partition_declaration() {
+        bolero::check!()
+            .with_iterations(256)
+            .with_max_len(1024)
+            .for_each(|bytes: &[u8]| {
+                let mut arbitrary =
+                    nervix_arbitrary::Arbitrary::new(bytes, nervix_arbitrary::Domain::Plexus);
+                let parametrizer = arbitrary.create_parametrizer();
+                let declared = parametrizer.partitions.declared_count();
+                // A declaration that writes no count leaves whatever was typed unread.
+                let partitions = match declared {
+                    Some(count) => count.to_string(),
+                    None => arbitrary.positive_u64().to_string(),
+                };
+                let draft = ParametrizerDraft {
+                    name: parametrizer.name.as_str().to_string(),
+                    if_not_exists: arbitrary.entropy().flag(),
+                    schema: Some(SelectedReference::chosen(parametrizer.schema.clone())),
+                    ttl: parametrizer.ttl.clone(),
+                    partitions_kind: ParametrizerPartitionsKind::from(parametrizer.partitions),
+                    partitions,
+                    max_branches: parametrizer.max_branches.to_string(),
+                };
+                if let Some(count) = declared
+                    && parametrizer.max_branches.get() < u64::from(count.get())
+                {
+                    assert_eq!(
+                        draft_error(draft.build()),
+                        SchemaDraftError::MaxBranchesBelowPartitions { partitions: count },
+                        "a declared count above the maximum is refused, as registry validation \
+                         refuses it"
+                    );
+                    return;
+                }
+                assert_eq!(
+                    draft
+                        .build()
+                        .assured("valid names, a TTL and a count within its maximum complete it"),
+                    parametrizer
+                );
+                assert_canonical_round_trip(Model::Parametrizer(parametrizer), draft.if_not_exists);
+            });
     }
 
     #[test]
