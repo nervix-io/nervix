@@ -10,6 +10,8 @@
     nervix::layer(vocabulary, reason = "owns typed internal schema inputs")
 )]
 
+use std::collections::BTreeSet;
+
 use meticulous::ResultExt as _;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
@@ -82,7 +84,7 @@ pub fn processor_key_metadata_field(
     let names = fields
         .iter()
         .map(|field| field.name.as_str())
-        .collect::<std::collections::HashSet<_>>();
+        .collect::<BTreeSet<_>>();
     let mut name = base.to_string();
     for suffix in 1..=fields.len() {
         if !names.contains(name.as_str()) {
