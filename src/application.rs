@@ -804,6 +804,8 @@ impl Application {
             }
         };
         let cluster = Arc::new(cluster);
+        #[cfg(feature = "testing")]
+        fault_injection.register_admission_gossip(node_id.clone(), &cluster);
         let local_health_identity = cluster.local_node_identity().await;
         let application_progress =
             completion::ApplicationProgressState::new(local_health_identity.clone());
@@ -932,7 +934,6 @@ impl Application {
         // Nothing on this node protects data with these keys yet; its metrics and its reload loop
         // keep the published provider observable and current until that consumer arrives.
         drop(storage_keys.keys);
-        let membership_interval = settings.operational.control_plane.membership_interval();
         let scheduling_interval = settings.operational.control_plane.scheduling_interval();
         let health_interval = settings.operational.control_plane.health_probe_interval();
         let leadership_sync_retry = settings.operational.control_plane.leadership_sync_retry();
@@ -1027,28 +1028,26 @@ impl Application {
                 controller.run(memory_runtime, memory_shutdown).await;
             }));
         }
-        background_tasks.push(membership_reconciliation::spawn(
+        let (membership_task, mut membership_failure) = membership_reconciliation::spawn(
             membership_reconciliation::MembershipReconciliation {
                 cluster: cluster_for_membership_reconcile,
                 administrator: administrator_for_membership_reconcile,
                 proposer: proposer_for_parameter_seeding,
                 shutdown: membership_reconcile_shutdown,
                 allow_bootstrap,
-                startup_delay,
-                membership_interval,
                 parameter_seeds,
+                metrics: runtime.metrics(),
                 fault: fault_injection.clone(),
             },
-        ));
+            shutdown_coordinator.clone(),
+        );
+        background_tasks.push(membership_task);
         let certificates = HttpsListenerCertificates::new(
             &resource_store,
             &fault_injection,
             &cluster,
             outward_tls.clone(),
         );
-        certificates
-            .register_installation_handler(&interconnect)
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
         let events = SessionEvents::new(settings.operational.session.notice_channel_capacity());
         let service = SessionServiceImpl {
             inner: Arc::new(SessionServiceInner {
@@ -1303,38 +1302,31 @@ impl Application {
         let registry = service.inner.registry.clone();
         #[cfg(feature = "testing")]
         fault_injection.pause_initial_cluster_parameters_if_armed(&node_id).await;
-        let record = loop {
-            nervix_primitives::task::consume_budget().await;
-            let record = if has_bootstrap_candidates {
-                cluster.live_cluster_parameters().await
-            } else {
-                consensus.observer().cluster_parameters()
-            };
-            if let Some(record) = record {
-                preflight::validate_selected_policy(
-                    &record.values,
-                    &node_id,
-                    &capabilities,
-                    &settings.operational,
-                    &db_path,
-                )
-                .change_context(AppError::Preflight)?;
-                break record;
-            }
-            nervix_primitives::expect_lint!(nervix::undeclared_timer, "Startup polls gossip (or consensus) for a cluster parameter record. https://app.clickup.com/t/86bd9guqu", sleep(settings.membership.gossip_interval())).await;
-        };
+        let observer = consensus.observer();
+        let record = membership_reconciliation::wait_for_initial_parameters(
+            &cluster, &observer, has_bootstrap_candidates,
+        ).await?;
+        preflight::validate_selected_policy(
+            &record.values,
+            &node_id,
+            &capabilities,
+            &settings.operational,
+            &db_path,
+        ).change_context(AppError::Preflight)?;
         interconnect.install_cluster_parameters(record.values);
         runtime.install_cluster_parameters(record.values);
         registry.install_cluster_parameters(record.values);
         // Runtime admission waits for the same or a later committed publication before installing
         // the graph; a returning node never runs its stale local policy or schedule.
         runtime.set_construction_parameters(record);
+        let mut committed = observer.subscribe_cluster_parameters();
         loop {
+            nervix_primitives::task::consume_budget().await;
             match service.caught_up_cluster_parameters() {
                 Ok(_) => break,
                 Err(cluster_parameters::ClusterParameterAdmissionError::AwaitingPublication
                     | cluster_parameters::ClusterParameterAdmissionError::AwaitingCatchUp) => {
-                    nervix_primitives::expect_lint!(nervix::undeclared_timer, "Startup polls until applied parameters catch up with the construction record. https://app.clickup.com/t/86bd9guqu", sleep(settings.membership.gossip_interval())).await;
+                    committed.changed().await.change_context(AppError::ClusterParameterSourceStopped)?;
                 }
                 Err(error) => {
                     return Err(Report::new(error).change_context(AppError::InvalidClusterParameters));
@@ -2868,6 +2860,9 @@ impl Application {
             return Err(Report::new(refusal).change_context(AppError::JoinRefused));
         }
         gossip_failure.result()?;
+        if let Ok(failure) = membership_failure.try_recv() {
+            return Err(failure);
+        }
         initialization_result?;
         listeners.result?;
         cluster_shutdown_result?;

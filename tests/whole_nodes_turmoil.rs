@@ -35,12 +35,12 @@ use nervix_dns::{DnsResolver, DnsSettings};
 use nervix_interconnect::TransportEntropy;
 use nervix_model_harness::turmoil;
 use nervix_models::{
-    ClientConsumerLimits, ClientProducerLimits, ClusterNodeName, DomainName, NodeEndpoint,
-    ParseAsType, SchemaField,
+    AdmissionVerdict, ClientConsumerLimits, ClientProducerLimits, ClusterNodeName, DomainName,
+    NodeEndpoint, ParseAsType, SchemaField,
 };
 use nervix_primitives::{
     net::TcpStream,
-    sync::{StdArc, mpsc, oneshot},
+    sync::{Notify, StdArc, mpsc, oneshot},
     task::{AbortOnDropHandle, consume_budget, spawn},
     time::{Instant, sleep, sleep_until, system_time, timeout},
 };
@@ -86,6 +86,36 @@ fn whole_nodes_run_the_graph_through_client_sessions() {
         Fixture::new()
             .assured("the simulation provisions node directories and certificates")
             .run(run, Check::Start)
+    });
+}
+
+#[test]
+fn whole_nodes_admit_a_learner_when_its_replication_link_returns() {
+    Scenario {
+        name: "admission resumes when a learner can replicate",
+        fault_plan: "start a newcomer through an established voter while its replication link to \
+                     the leader is cut, then repair the link after the first attempt times out",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::Admission(AdmissionFault::LearnerTimeout))
+    });
+}
+
+#[test]
+fn whole_nodes_replace_admission_verdicts_when_leadership_moves() {
+    Scenario {
+        name: "a joining node receives the new leader's verdict",
+        fault_plan: "transfer leadership while the old leader waits for a learner, then cut and \
+                     restore the joiner's link to the successor",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::Admission(AdmissionFault::LeaderChange))
     });
 }
 
@@ -376,6 +406,38 @@ fn whole_nodes_complete_waiting_barriers_through_held_progress_exchanges() {
     }
 }
 
+#[test]
+fn whole_nodes_confirm_https_listeners_through_their_progress_records() {
+    for (fault, plan) in [
+        (
+            ListenerFault::LostLink,
+            "restart a peer after a VHOST creation's readiness, then break its link to the leader \
+             under the report of its listener's installation",
+        ),
+        (
+            ListenerFault::LeaderChange,
+            "move leadership to a follower while the leader's VHOST creation waits for a \
+             restarted peer's listener, then let the peer record its installation",
+        ),
+        (
+            ListenerFault::Restart,
+            "restart a peer again while a VHOST creation waits for its listener, then let its \
+             newest run record its installation",
+        ),
+    ] {
+        Scenario {
+            name: plan,
+            fault_plan: plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::Listener(fault))
+        });
+    }
+}
+
 fn configuration(seed: u64) -> SimulationConfig {
     SimulationConfig {
         seed,
@@ -402,6 +464,7 @@ struct Fixture {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Check {
     Start,
+    Admission(AdmissionFault),
     Disrupt,
     Drain(DrainFault),
     DomainDrain(DomainDrainFault),
@@ -414,7 +477,23 @@ enum Check {
     BackupOwnerDeparture,
     Barrier(BarrierFault),
     BranchFollowing,
+    Listener(ListenerFault),
     ClockAttachment(AttachmentFault),
+}
+
+/// What a VHOST creation's HTTPS listener confirmation waits through, on the leader that runs the
+/// creation, while a peer that restarted after the creation's readiness has not yet recorded its
+/// listener's installation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListenerFault {
+    /// The peer's link to the leader breaks under the report of its installation, and the
+    /// confirmation completes once the link returns and the report owed is sent again.
+    LostLink,
+    /// Leadership moves to a follower while the confirmation waits on the former leader.
+    LeaderChange,
+    /// The peer restarts again while the confirmation waits, and counts only once its newest run
+    /// recorded its installation.
+    Restart,
 }
 
 /// What a receiver meets while its clock authority keeps its attachment until it installs the clock.
@@ -433,6 +512,12 @@ enum AttachmentFault {
 enum OneWayLossTarget {
     RelayOwner,
     Emitter,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdmissionFault {
+    LearnerTimeout,
+    LeaderChange,
 }
 
 /// What a barrier waits through while a relay creation applies on every node.
@@ -555,10 +640,14 @@ impl Fixture {
     fn run(self, run: ScenarioRun, check: Check) -> Result<(), SimulationError> {
         let seed = run.seed();
         let trace = run.trace();
-        let nodes = NODES.map(|name| {
+        let mut nodes = NODES.map(|name| {
             self.provision(name)
                 .assured("the fixture can provision its declared node")
         });
+        let launch_newcomer = StdArc::new(Notify::new());
+        if matches!(check, Check::Admission(_)) {
+            nodes[2].cluster_bootstrap_host = Some(format!("{}:{INTERCONNECT_PORT}", NODES[1]));
+        }
         let resource_dir = self.root.path().join("resource-fixture");
         if matches!(check, Check::Resources | Check::ResourceJoin) {
             fs::create_dir(&resource_dir).assured("the resource fixture directory is created");
@@ -581,10 +670,12 @@ impl Fixture {
                 let started = Cell::new(false);
                 let fault = host_faults.clone();
                 let host_trace = trace.clone();
+                let launch_newcomer = launch_newcomer.clone();
                 simulation.host(name, move || {
                     let identity = identity.clone();
                     let fault = fault.clone();
                     let trace = host_trace.clone();
+                    let launch_newcomer = launch_newcomer.clone();
                     let first_start = !started.replace(true);
                     let transport_seed = stream.next_u64();
                     let entropy = SimulatedEntropy::new(transport_seed, "interconnect");
@@ -594,6 +685,9 @@ impl Fixture {
                         gossip: stream.next_u64(),
                     };
                     HostSupervisor::run(async move {
+                        if matches!(check, Check::Admission(_)) && name == NODES[2] && first_start {
+                            launch_newcomer.notified().await;
+                        }
                         if first_start {
                             trace.record(name, "starting the node");
                         } else {
@@ -608,6 +702,10 @@ impl Fixture {
             }
             simulation.client("observer", async move {
                 HostSupervisor::run(async move {
+                    if let Check::Admission(fault) = check {
+                        return admission_fault_plan(trace, faults, pauses, launch_newcomer, fault)
+                            .await;
+                    }
                     exercise(trace, check, faults, pauses, resource_dir).await
                 })
                 .await
@@ -615,7 +713,8 @@ impl Fixture {
         };
         match check {
             Check::Start | Check::ForwardedConsumers => run.simulate(setup),
-            Check::Disrupt
+            Check::Admission(_)
+            | Check::Disrupt
             | Check::Drain(_)
             | Check::DomainDrain(_)
             | Check::ClockWrite
@@ -626,6 +725,7 @@ impl Fixture {
             | Check::OneWayLoss(_)
             | Check::Barrier(_)
             | Check::BranchFollowing
+            | Check::Listener(_)
             | Check::ClockAttachment(_) => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                     fault.apply(simulation, &controls);
@@ -697,7 +797,7 @@ impl Fixture {
             )
             .map_err(|report| io::Error::other(format!("{report:#}")))?;
         }
-        if let Check::Barrier(_) = check {
+        if let Check::Barrier(_) | Check::Listener(_) = check {
             // Both are longer than a barrier's whole deadline, so a barrier that waited on either
             // would miss the bounds the plan measures, and a cut link starts no election.
             settings.raft = nervix_consensus::RaftTimings::resolve(Some(BARRIER_PACE))
@@ -769,7 +869,7 @@ async fn exercise(
     let first = ready(NODES[0]).await?;
     let second = ready(NODES[1]).await?;
     let third = ready(NODES[2]).await?;
-    wait_for_voters(&first).await?;
+    wait_for_voters(&first, &NODES).await?;
     let leader = observe_leader(&first, None).await?;
     trace.record("observer", format!("three nodes ready, leader {leader}"));
     match check {
@@ -815,8 +915,20 @@ async fn exercise(
         Check::BranchFollowing => {
             return branch_following_plan(trace, [&first, &second, &third], &faults, &leader).await;
         }
+        Check::Admission(_) => unreachable!("admission starts the newcomer after the fault"),
         Check::Barrier(fault) => {
             return barrier_fault_plan(
+                trace,
+                [&first, &second, &third],
+                faults,
+                pauses,
+                leader,
+                fault,
+            )
+            .await;
+        }
+        Check::Listener(fault) => {
+            return listener_fault_plan(
                 trace,
                 [&first, &second, &third],
                 faults,
@@ -1246,6 +1358,124 @@ async fn wait_for_clock_lease_to_lapse(
     .map_err(|_| io::Error::other("the cut-off leader never lost its writable lease"))
 }
 
+async fn admission_fault_plan(
+    trace: SemanticTrace,
+    faults: mpsc::Sender<FaultRequest>,
+    controls: ConfiguredFaultInjection,
+    launch_newcomer: StdArc<Notify>,
+    fault: AdmissionFault,
+) -> io::Result<()> {
+    let first = ready(NODES[0]).await?;
+    wait_for_voters(&first, &NODES[..2]).await?;
+    let leader = observe_leader(&first, None).await?;
+    if leader.as_str() != NODES[0] {
+        return Err(io::Error::other(
+            "the bootstrap node should still be leader",
+        ));
+    }
+    let observer = controls.consensus_observer(&leader);
+    let mut events = observer.subscribe_events();
+    request(&faults, Fault::Sever(NODES[0], NODES[2])).await?;
+    launch_newcomer.notify_one();
+    let expected = match fault {
+        AdmissionFault::LearnerTimeout => "raft membership wait timed out",
+        AdmissionFault::LeaderChange => "raft add learner",
+    };
+    timeout(READY, async {
+        loop {
+            let event = events.recv().await.map_err(io::Error::other)?;
+            if event.starts_with(expected) && event.contains("learner 'node-3'") {
+                return Ok::<_, io::Error>(());
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other(format!(
+            "the old leader never reported {expected} for the newcomer"
+        ))
+    })??;
+    trace.record("observer", expected);
+
+    match fault {
+        AdmissionFault::LearnerTimeout => request(&faults, Fault::Mend(NODES[0], NODES[2])).await?,
+        AdmissionFault::LeaderChange => {
+            admission_leadership_change(&trace, &faults, &controls, leader).await?
+        }
+    }
+    let newcomer = ready(NODES[2]).await?;
+    wait_for_voters(&newcomer, &NODES).await?;
+    trace.record(
+        "observer",
+        "the repaired link let the newcomer become a voter",
+    );
+    Ok(())
+}
+
+async fn admission_leadership_change(
+    trace: &SemanticTrace,
+    faults: &mpsc::Sender<FaultRequest>,
+    controls: &ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+) -> io::Result<()> {
+    let successor: ClusterNodeName = NODES[1].parse().assured("the second voter is named");
+    let newcomer = NODES[2].parse().assured("the simulated newcomer is named");
+    let original = controls
+        .gossiped_admission_verdicts(&leader, &leader)
+        .await
+        .ok_or_else(|| io::Error::other("the original leader has no published verdicts"))?;
+    controls.request_leadership_transfer(leader.clone(), successor.clone());
+    timeout(READY, async {
+        loop {
+            let old = controls.gossiped_admission_verdicts(&leader, &leader).await;
+            let new = controls
+                .gossiped_admission_verdicts(&successor, &successor)
+                .await;
+            if old.is_none()
+                && new.is_some_and(|verdicts| verdicts.leader_term() > original.leader_term())
+            {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other("leadership changed without replacing its verdict publication")
+    })?;
+    trace.record(
+        "observer",
+        "the old leader withdrew its verdicts and the successor published its own",
+    );
+
+    request(faults, Fault::Sever(NODES[1], NODES[2])).await?;
+    request(faults, Fault::Mend(NODES[0], NODES[2])).await?;
+    request(faults, Fault::Mend(NODES[1], NODES[2])).await?;
+    timeout(READY, async {
+        loop {
+            let received = controls
+                .gossiped_admission_verdicts(&newcomer, &successor)
+                .await;
+            if received.is_some_and(|verdicts| {
+                verdicts.leader_term() > original.leader_term()
+                    && verdicts.verdicts().iter().any(|(run, verdict)| {
+                        run.node_id() == &newcomer && *verdict == AdmissionVerdict::Accepted
+                    })
+            }) {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other("the newcomer did not receive its verdict from the successor"))?;
+    trace.record(
+        "observer",
+        "the newcomer received the successor's verdict after the link recovered",
+    );
+    Ok(())
+}
+
 async fn placement_fault_plan(
     trace: SemanticTrace,
     faults: mpsc::Sender<FaultRequest>,
@@ -1569,6 +1799,185 @@ async fn barrier_fault_plan(
             trace.record("observer", "the retired peer returned");
         }
     }
+    Ok(())
+}
+
+/// The creation of a VHOST without TLS: every node's HTTPS listener installs the revision that
+/// changes the VHOSTs, and the creation confirms each installation before it answers.
+fn vhost_creation(vhost: &str, host: &str) -> String {
+    format!("CREATE VHOST {vhost} {host}.example.com;")
+}
+
+/// Starts `statement` through `session` and returns its task.
+fn begin_command(session: &Client, statement: String) -> AbortOnDropHandle<io::Result<()>> {
+    let session = session.clone();
+    AbortOnDropHandle::new(spawn(async move {
+        command(&session, &statement).await?;
+        Ok(())
+    }))
+}
+
+/// Restarts `host` with its next runtime preparation held, so its new run has installed its
+/// listener's certificates but recorded nothing yet, and waits until that run holds the pause and
+/// `observer` serves it live.
+async fn restart_holding_preparation(
+    faults: &mpsc::Sender<FaultRequest>,
+    controls: &ConfiguredFaultInjection,
+    observer: &Client,
+    host: &'static str,
+    node: &ClusterNodeName,
+) -> io::Result<()> {
+    request(faults, Fault::Crash(host)).await?;
+    controls.pause_runtime_preparation_on(node.clone());
+    request(faults, Fault::Restart(host)).await?;
+    timeout(READY, controls.wait_for_runtime_preparation_pause(node))
+        .await
+        .map_err(|_| io::Error::other(format!("{node}'s new run never held its preparation")))?;
+    wait_for_node_live(observer, host).await
+}
+
+async fn listener_fault_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; NODES.len()],
+    faults: mpsc::Sender<FaultRequest>,
+    controls: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+    fault: ListenerFault,
+) -> io::Result<()> {
+    let leader_host = host_name(&leader)?;
+    let mut followers = NODES.into_iter().filter(|name| *name != leader_host);
+    let follower_host = followers.next().assured("three nodes leave two followers");
+    let peer_host = followers.next().assured("three nodes leave two followers");
+    let follower: ClusterNodeName = follower_host.parse().assured("the follower is named");
+    let peer: ClusterNodeName = peer_host.parse().assured("the peer is named");
+    let mut by_host = BTreeMap::new();
+    for (name, session) in NODES.into_iter().zip(sessions) {
+        by_host.insert(name, session);
+    }
+    let leader_session = *by_host
+        .get(leader_host)
+        .assured("the fixture opened one client session on every host");
+    let follower_session = *by_host
+        .get(follower_host)
+        .assured("the fixture opened one client session on every host");
+    command(leader_session, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    for session in sessions {
+        session.set_domain(Some(domain())).await;
+    }
+    trace.record(
+        "observer",
+        format!("leader {leader}, follower {follower}, peer {peer}"),
+    );
+
+    // A model change runs on the leader, whichever node its client reaches, so the creation, sent
+    // through the follower, holds on the leader before its confirmation, once every node prepared
+    // its revision. The peer then restarts, so its new run is live, has installed its listener's
+    // certificates, and has recorded no installation the confirmation can read.
+    controls.pause_https_listener_confirmation_on(leader.clone());
+    let creating = begin_command(
+        follower_session,
+        vhost_creation("confirmed_edge", "confirmed"),
+    );
+    timeout(
+        READY,
+        controls.wait_for_https_listener_confirmation_pause(&leader),
+    )
+    .await
+    .map_err(|_| io::Error::other("the creation never reached its listener confirmation"))?;
+    restart_holding_preparation(&faults, &controls, leader_session, peer_host, &peer).await?;
+    controls.release_https_listener_confirmation_pause(&leader);
+    trace.record(
+        "observer",
+        format!("{leader}'s confirmation waits for {peer}'s new run"),
+    );
+
+    let (completed_by, event) = match fault {
+        ListenerFault::LostLink => {
+            // The peer's answers to the leader's record exchange are held, so only its report can
+            // tell the confirmation that it installed. Its link to the leader breaks under that
+            // report, and the report owed is sent again once the link returns.
+            controls.pause_application_progress_reports_from(peer.clone());
+            controls.pause_application_revision_responses_from(peer.clone());
+            controls.release_runtime_preparation_pause(&peer);
+            timeout(
+                READY,
+                controls.wait_for_application_progress_report_pause(&peer),
+            )
+            .await
+            .map_err(|_| io::Error::other("the peer never held its report"))?;
+            controls
+                .break_link_under_next(leader.clone(), LinkBreakRequest::ApplicationProgressReport);
+            controls.release_application_progress_reports_from(&peer);
+            wait_for_link_break(&controls, &leader).await?;
+            trace.record(
+                "observer",
+                format!("{peer}'s link to {leader} broke under its report"),
+            );
+            (Instant::now(), "the link broke under the peer's report")
+        }
+        ListenerFault::LeaderChange => {
+            controls.request_leadership_transfer(leader.clone(), follower.clone());
+            let observer = controls.consensus_observer(&peer);
+            timeout(READY, async {
+                loop {
+                    consume_budget().await;
+                    if let Some(tenure) = observer.current_leader_tenure()
+                        && tenure.leader_id() == &follower
+                    {
+                        return;
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .map_err(|_| io::Error::other("leadership never moved to the follower"))?;
+            trace.record(
+                "observer",
+                format!("leadership moved to {follower} while {leader}'s confirmation waits"),
+            );
+            controls.release_runtime_preparation_pause(&peer);
+            (Instant::now(), "the peer recorded its installation")
+        }
+        ListenerFault::Restart => {
+            restart_holding_preparation(&faults, &controls, leader_session, peer_host, &peer)
+                .await?;
+            trace.record(
+                "observer",
+                format!("{peer} restarted again while the confirmation waits"),
+            );
+            if creating.is_finished() {
+                return Err(io::Error::other(
+                    "the creation completed before the peer's newest run installed",
+                ));
+            }
+            controls.release_runtime_preparation_pause(&peer);
+            (
+                Instant::now(),
+                "the peer's newest run recorded its installation",
+            )
+        }
+    };
+    let deadline = completed_by
+        .checked_add(BARRIER_BOUND)
+        .assured("the bound after a simulated instant is representable");
+    let answered = nervix_primitives::time::timeout_at(deadline, creating)
+        .await
+        .map_err(|_| {
+            io::Error::other(format!(
+                "the VHOST creation was not confirmed within {BARRIER_BOUND:?} after {event}"
+            ))
+        })?;
+    answered.map_err(io::Error::other)??;
+    if fault == ListenerFault::LostLink {
+        controls.release_application_revision_responses_from(&peer);
+    }
+    trace.record(
+        "observer",
+        format!(
+            "the confirmation completed {:?} after {event}",
+            completed_by.elapsed()
+        ),
+    );
     Ok(())
 }
 
@@ -1922,7 +2331,7 @@ async fn resource_join_plan(
     request(&faults, Fault::Restart(joiner)).await?;
     let returned = ready(joiner).await?;
     returned.set_domain(Some(domain())).await;
-    wait_for_voters(observer).await?;
+    wait_for_voters(observer, &NODES).await?;
     wait_for_resource_ready(&returned, joiner).await?;
     trace.record(
         "observer",
@@ -2037,7 +2446,7 @@ async fn resource_fault_plan(
     request(&faults, Fault::Restart(leader_name)).await?;
     let returned = ready(leader_name).await?;
     returned.set_domain(Some(domain())).await;
-    wait_for_voters(survivor).await?;
+    wait_for_voters(survivor, &NODES).await?;
     wait_for_resource_ready(&returned, leader_name).await?;
     trace.record(
         "observer",
@@ -2416,7 +2825,7 @@ async fn fault_plan(
     let returned = ready(destination).await?;
     returned.set_domain(Some(domain())).await;
     wait_for_state(&returned, Some(&owner)).await?;
-    wait_for_voters(observer).await?;
+    wait_for_voters(observer, &NODES).await?;
     trace.record(
         "observer",
         format!("{destination} reopened its stores and served the graph"),
@@ -3090,17 +3499,17 @@ async fn ready(name: &str) -> io::Result<Client> {
     .map_err(|_| io::Error::other(format!("{name} never served cluster status")))
 }
 
-async fn wait_for_voters(client: &Client) -> io::Result<()> {
+async fn wait_for_voters(client: &Client, nodes: &[&str]) -> io::Result<()> {
     timeout(READY, async {
         loop {
             consume_budget().await;
             if let Ok(outcome) = command(client, "SHOW NODES;").await
                 && let Some(inspection) = outcome.node_inspection
-                && NODES.into_iter().all(|name| {
+                && nodes.iter().all(|name| {
                     inspection
                         .nodes
                         .iter()
-                        .any(|row| row.name.as_str() == name && row.live && row.voter)
+                        .any(|row| row.name.as_str() == *name && row.live && row.voter)
                 })
             {
                 return;
@@ -3109,7 +3518,11 @@ async fn wait_for_voters(client: &Client) -> io::Result<()> {
         }
     })
     .await
-    .map_err(|_| io::Error::other("the three simulated hosts never became live voters"))
+    .map_err(|_| {
+        io::Error::other(format!(
+            "the simulated hosts {nodes:?} never became live voters"
+        ))
+    })
 }
 
 async fn observe_leader(

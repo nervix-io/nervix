@@ -3,7 +3,7 @@
 //! Layer: engines and infrastructure.
 //! - **Owns.** The announcements derived by comparing a published revision with the one it
 //!   replaces: domain mutation leases, command executions, the inputs of restore staging retention
-//!   and cluster parameters.
+//!   and the committed inputs of cluster membership and parameter publication.
 //! - **Depends on.** The structural sharing of the persistent record maps.
 //! - **Must not know.** Waiters, maintenance or how a command mutates the state.
 
@@ -31,6 +31,8 @@ pub(crate) struct DerivedChanges {
     pub(crate) restore_retention: bool,
     /// The committed cluster parameters changed.
     pub(crate) cluster_parameters: bool,
+    /// The first cluster identity appeared or an admission fence changed.
+    pub(crate) membership: bool,
 }
 
 impl StateMachineData {
@@ -51,6 +53,10 @@ impl StateMachineData {
             command_executions,
             restore_retention,
             cluster_parameters: self.parameters != preceding.parameters,
+            membership: self.cluster_identity.is_some() != preceding.cluster_identity.is_some()
+                || !self
+                    .node_admission_fences
+                    .shares_entries(&preceding.node_admission_fences),
         }
     }
 

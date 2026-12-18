@@ -388,7 +388,10 @@ impl SessionServiceImpl {
             .await;
         // The listener presents the certificates of the same revision before this node reports it
         // prepared. A failed installation keeps the certificates already presented and is reported
-        // to the command that changed them through its installation barrier.
+        // to the command that changed them through its installation barrier, which reads the
+        // listener's latest installation in this node's progress record. It is recorded in the
+        // same change as the revision prepared, or as the failure to prepare it, so one report to
+        // the leader carries both.
         if let Err(error) = inner
             .https_certificates
             .install(state.revision, &state.schedule)
@@ -401,11 +404,14 @@ impl SessionServiceImpl {
                 "failed to install the HTTPS listener TLS configuration"
             );
         }
+        let https_listener = inner.https_certificates.latest().await;
         if let Err(error) = &runtime_application {
             // The barriers waiting for this revision read why this node did not prepare it.
-            inner
-                .application_progress
-                .fail_runtime(state.revision, format!("{error:#}"));
+            inner.application_progress.fail_runtime(
+                state.revision,
+                format!("{error:#}"),
+                https_listener.clone(),
+            );
         }
         runtime_application.change_context(crate::runtime::RuntimeError::ApplyRevision {
             node: local_node_id.clone(),
@@ -421,7 +427,7 @@ impl SessionServiceImpl {
             .await;
         inner
             .application_progress
-            .advance(ApplicationProgressPhase::RuntimePrepared, state.revision);
+            .record_runtime_prepared(state.revision, https_listener);
         debug!(
             %local_node_id,
             revision = state.revision,
