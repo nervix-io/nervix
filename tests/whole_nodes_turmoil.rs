@@ -1532,6 +1532,12 @@ async fn placement_fault_plan(
         "the repaired link carried the run's record and strict read",
     );
 
+    let leader = placement_loss_leader(&observer, &leader, &controls).await?;
+    let leader_observer = controls.consensus_observer(&leader);
+    trace.record(
+        "observer",
+        format!("{leader} leads the repaired cluster before the health fault"),
+    );
     let successor = NODES
         .into_iter()
         .find(|name| *name != NODES[2] && *name != leader.as_str())
@@ -1539,8 +1545,16 @@ async fn placement_fault_plan(
     let successor = successor.parse().assured("the surviving voter is named");
     controls.fail_health_responses_between(leader.clone(), joiner.clone());
     wait_for_simulated_loss(&leader_observer, &joiner, true, READY).await?;
+    trace.record(
+        "observer",
+        format!("{leader} recorded the loss of {joiner}"),
+    );
     let observer = controls.consensus_observer(&successor);
     wait_for_simulated_loss(&observer, &joiner, true, READY).await?;
+    trace.record(
+        "observer",
+        format!("{successor} also applied the loss of {joiner}"),
+    );
     controls.hold_health_round(successor.clone());
     timeout(
         Duration::from_secs(5),
@@ -1548,6 +1562,10 @@ async fn placement_fault_plan(
     )
     .await
     .map_err(|_| io::Error::other("the successor did not pause its health rounds"))?;
+    trace.record(
+        "observer",
+        format!("{successor} held its next health round before the transfer"),
+    );
     controls.request_leadership_transfer(leader, successor.clone());
     wait_for_simulated_loss(&observer, &joiner, false, Duration::from_secs(5)).await?;
     trace.record(
@@ -1556,6 +1574,36 @@ async fn placement_fault_plan(
     );
     controls.release_health_round(&successor);
     Ok(())
+}
+
+/// Finds the leader after both network cuts. If the repaired joiner won an election, hands
+/// leadership back to an established voter so the test can fault just that leader's probes
+/// of the joiner and leave the other voter's probes intact.
+async fn placement_loss_leader(
+    joiner: &nervix_consensus::Observer,
+    initial_leader: &ClusterNodeName,
+    controls: &ConfiguredFaultInjection,
+) -> io::Result<ClusterNodeName> {
+    let node = joiner.local_node_id();
+    let mut topology = joiner.subscribe_topology();
+    timeout(READY, async {
+        loop {
+            let tenure = topology.leader_tenure();
+            if let Some(tenure) = &tenure {
+                if tenure.leader_id() != node {
+                    return Ok(tenure.leader_id().clone());
+                }
+                controls.request_leadership_transfer(node.clone(), initial_leader.clone());
+            }
+            if !topology.changed_tenure(tenure.as_ref()).await {
+                return Err(io::Error::other(
+                    "consensus stopped before the health fault",
+                ));
+            }
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other("no established voter led the repaired cluster"))?
 }
 
 /// The Raft heartbeat and runtime-state retry interval of the barrier checks: longer than a
@@ -1997,7 +2045,19 @@ async fn wait_for_simulated_loss(
         }
     })
     .await
-    .map_err(|_| io::Error::other(format!("the expected loss state of {node} did not commit")))
+    .map_err(|_| {
+        let expected = if lost {
+            "recorded lost"
+        } else {
+            "recorded available"
+        };
+        io::Error::other(format!(
+            "{} did not observe {node} {expected}. Leadership: {:?}. Recorded member: {:?}",
+            observer.local_node_id(),
+            observer.current_leader_tenure(),
+            observer.recorded_members().get(node),
+        ))
+    })
 }
 
 async fn check_session_response_date(node: &str) -> io::Result<()> {
