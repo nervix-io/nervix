@@ -80,9 +80,9 @@ Feature: Preparing and moving the metadata secret offline
     And file "next.json" does not exist
 
     Examples:
-      | kind            | refusal                                                                          |
-      | local           | the wrapped metadata secret did not open through key "primary" of                |
-      | azure_key_vault | the document's wrapping authority does not match the configured provider and key |
+      | kind            | refusal                                                           |
+      | local           | the wrapped metadata secret did not open through key "primary" of |
+      | azure_key_vault | wrapping authority does not match the configured provider and key |
 
   Scenario Outline: A wrapped document changed to name another scope is refused when its <kind> key opens it
     Given a <kind> wrapping key "primary" in provider "site"

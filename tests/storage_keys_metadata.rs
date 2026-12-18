@@ -45,6 +45,9 @@ use super::ScenarioWorld;
 /// How long one CLI run, one wait for the CLI to open its input and one wait for its exit may take.
 const CLI_WAIT: Duration = Duration::from_secs(60);
 
+/// The time a scenario gives Azure fixture shutdown before reporting a teardown failure.
+const AZURE_FIXTURE_SHUTDOWN: Duration = Duration::from_secs(60);
+
 /// The bounds the fixture reads a providers configuration with: the key document's defaults.
 const LIMITS: DocumentLimits = DocumentLimits {
     max_document_bytes: 16 * 1024 * 1024,
@@ -70,6 +73,30 @@ struct AzureFixture {
     vault: AzureKeyVault,
     keys: Vec<String>,
     caller: &'static str,
+}
+
+impl AzureFixture {
+    async fn start() -> Self {
+        // Testcontainers can synchronously drop a network while another fixture is creating one.
+        // Start and stop each environment on its own task so this cannot block the Cucumber
+        // task that polls all scenarios.
+        nervix_primitives::task::spawn(async {
+            let scope = format!("az{}", uuid::Uuid::now_v7().simple());
+            let mut environment = DependencyEnvironment::from_environment(scope);
+            let vault = environment
+                .start_azure_key_vault()
+                .await
+                .assured("the Azure Key Vault fixture starts");
+            Self {
+                environment,
+                vault,
+                keys: Vec::new(),
+                caller: PROVISION,
+            }
+        })
+        .await
+        .assured("the Azure Key Vault fixture startup task finishes")
+    }
 }
 
 /// One scenario's provisioning directory and everything the scenario wrote and ran there.
@@ -208,16 +235,22 @@ impl MetadataProvisioning {
         let Some(mut fixture) = self.azure.take() else {
             return;
         };
-        for key in fixture.keys {
-            if let Err(error) = fixture.vault.remove_key(&key).await {
-                super::append_cucumber_log_line(&format!(
-                    "Azure fixture key cleanup failed: {error}"
-                ));
+        let cleanup = nervix_primitives::task::spawn(async move {
+            for key in fixture.keys {
+                if let Err(error) = fixture.vault.remove_key(&key).await {
+                    super::append_cucumber_log_line(&format!(
+                        "Azure fixture key cleanup failed: {error}"
+                    ));
+                }
             }
-        }
-        if let Err(error) = fixture.environment.shutdown().await {
-            super::append_cucumber_log_line(&format!("Azure fixture teardown failed: {error}"));
-        }
+            if let Err(error) = fixture.environment.shutdown().await {
+                super::append_cucumber_log_line(&format!("Azure fixture teardown failed: {error}"));
+            }
+        });
+        nervix_primitives::time::timeout(AZURE_FIXTURE_SHUTDOWN, cleanup)
+            .await
+            .assured("Azure fixture teardown finishes within 60 seconds")
+            .assured("the Azure fixture teardown task finishes");
     }
 
     fn write_secret_text(&mut self, file: &str, text: String) {
@@ -421,18 +454,7 @@ async fn given_wrapping_key(
     if kind == "azure_key_vault" {
         let fixture = provisioning(world);
         if fixture.azure.is_none() {
-            let scope = format!("az{}", uuid::Uuid::now_v7().simple());
-            let mut environment = DependencyEnvironment::from_environment(scope);
-            let vault = environment
-                .start_azure_key_vault()
-                .await
-                .assured("the Azure Key Vault fixture starts");
-            fixture.azure = Some(AzureFixture {
-                environment,
-                vault,
-                keys: Vec::new(),
-                caller: PROVISION,
-            });
+            fixture.azure = Some(AzureFixture::start().await);
         }
         fixture.declare_azure_key(name).await;
     } else {
