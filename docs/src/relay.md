@@ -27,9 +27,11 @@ left their branch, so a branch's removal never discards them (see [Emitters](emi
 
 The web console's **Create** menu also has a parametrizer form. Its schema picker searches internal
 schemas in the captured domain, including schemas staged earlier in the attached transaction; the
-form requires a TTL and a positive branch maximum for the whole parametrizer, at least its
-partition count, and starts its partition count at 1. Registry validation checks whether the
-selected schema can serve as a branch key. `SHOW CREATE PARAMETRIZER <name>` returns the canonical
+form requires a TTL and a positive branch maximum for the whole parametrizer, at least any
+partition count the declaration writes. It offers every partition declaration, a count, inherited
+partitions and inherited partitions grouped into a count (see [Declaring
+Partitions](partitioned-branches.md#declaring-partitions)), and starts with a count of 1. Registry
+validation checks whether the selected schema can serve as a branch key. `SHOW CREATE PARAMETRIZER <name>` returns the canonical
 declaration and `DESCRIBE PARAMETRIZER <name>` reports its configured maximum and each partition's
 share of it. The [branch lifecycle metrics](metrics-and-observability.md#branch-lifecycle-signals)
 report how many branches are live.
@@ -189,12 +191,14 @@ domain:
 ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
 ```
 
-The change begins the parametrizer's next partition epoch. On a running domain it activates entity by
-entity, without pausing the domain: Nervix gates, drains and force-flushes the relays of the parametrizer,
-the processors and generators it divides into partitions, and every producer into and consumer of
-those relays, and from then on producers place each key by the new count. Every other entity of
-the domain keeps running, and session subscriptions of the relays keep receiving rows. On a stopped
-domain the epoch begins at the commit, and the next `START` builds the new set of partitions.
+The change begins the parametrizer's next partition epoch. On a running domain it activates entity
+by entity, without pausing the domain: Nervix gates, drains and force-flushes the relays of the
+parametrizer, the processors and generators it divides into partitions, and every entity that reads
+rows or materialized state from those relays or writes rows into them, through a route, an error arm
+or a correlation timeout alike, and from then on producers place each key by the new count. Every
+other entity of the domain keeps running, and session subscriptions of the relays keep receiving
+rows. On a stopped domain the epoch begins at the commit, and the next `START` builds the new set of
+partitions.
 
 A key whose partition changes keeps its state. The partition the new count places a key in claims
 it the first time it receives one of the key's records: that record and the key's later records

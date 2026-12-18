@@ -459,10 +459,11 @@ A parametrizer's partitions can change while its domain runs. `ALTER PARAMETRIZE
 changes any declaration, and the leader publishes a new topology for an inherited parametrizer
 when its sources' transport partitions grow or a source is replaced. Each change begins the
 parametrizer's next **partition epoch**; `DESCRIBE PARAMETRIZER` reports `partition epoch: 1` until
-the first change. Nothing pauses the domain: the change activates entity by entity, gating,
-draining and force-flushing the parametrizer's relays, the graph nodes it divides and every
-producer into and consumer of those relays, while the rest of the domain keeps running. On a
-stopped domain the epoch begins at the commit, and the next `START` builds the new partitions.
+the first change. Nothing pauses the domain: the change activates entity by entity, gating, draining
+and force-flushing the parametrizer's relays, the graph nodes it divides and every graph node that
+reads rows or materialized state from those relays or writes rows into them, through a route, an
+error arm or a correlation timeout alike, while the rest of the domain keeps running. On a stopped
+domain the epoch begins at the commit, and the next `START` builds the new partitions.
 
 Keys then move one at a time, when they are needed:
 
