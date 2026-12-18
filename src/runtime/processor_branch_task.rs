@@ -1194,10 +1194,15 @@ impl PreparedProcessorBranch {
             })?;
         let delivery_lifetime = instance.delivery_lifetime.clone();
         let mut branch = instance.into_inner();
+        let processor = ModelName::from(&template.owner.node.identifier);
+        if let ProcessorBranchLifetime::Appeared = lifetime
+            && let Some(node) = branch.processors.get_mut(&processor)
+        {
+            node.begin_deduplicator_state();
+        }
         if template.owner.node.kind == ModelKind::WindowProcessor
             && let ProcessorBranchLifetime::Appeared = lifetime
         {
-            let processor = ModelName::from(&template.owner.node.identifier);
             if let Some(node) = branch.processors.get_mut(&processor) {
                 node.reset_window_state();
             }

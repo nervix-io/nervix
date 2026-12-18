@@ -1554,12 +1554,23 @@ impl SessionServiceImpl {
 
         let relay = subscription.relay.clone();
         let runtime_revision = self.inner.consensus.current_runtime_state().await.revision;
-        // Nothing announces that every live node made the revision ready yet, so this refusal is a
-        // declared retry. https://app.clickup.com/t/1k5v1m772af
         if let Err(err) = self.wait_for_runtime_revision(runtime_revision).await {
+            let message = format!("failed to subscribe to relay '{}': {err:#}", relay.as_str());
+            if let RuntimeError::RuntimeRevisionReadiness { revision, .. }
+            | RuntimeError::RuntimeRevisionFailed { revision, .. } = err.current_context()
+            {
+                return Err(RefusedSubscription::passing(
+                    SubscriptionRefusal::Unavailable,
+                    message,
+                    &subscription.name,
+                    SubscriptionRefusalCause::RuntimeRevision {
+                        revision: *revision,
+                    },
+                ));
+            }
             return Err(RefusedSubscription::new(
                 SubscriptionRefusal::Unavailable,
-                format!("failed to subscribe to relay '{}': {err:#}", relay.as_str()),
+                message,
             ));
         }
         let lease = self

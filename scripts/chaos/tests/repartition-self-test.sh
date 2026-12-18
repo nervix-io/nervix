@@ -54,8 +54,19 @@ expect_usage_error() {
 }
 
 grep -Fq repartition <<<"$("${chaos_dir}/chaos.sh" list)" || fail 'the scenario list omits repartition'
-expect_setup_rejection 'repartition fault is validated' '--fault for repartition must be none, holder-crash or claimant-crash' \
+expect_setup_rejection 'repartition fault is validated' \
+    '--fault for repartition must be none, holder-crash, claimant-crash or leader-crash' \
     "${chaos_dir}/run-baseline.sh" --scenario repartition --image fixture --fault owner-crash
+expect_setup_rejection 'the growth is validated' '--growth must be together or sequential' \
+    "${chaos_dir}/run-baseline.sh" --scenario repartition --image fixture --partitioning inherited --growth staggered
+expect_setup_rejection 'other scenarios reject the growth' '--growth applies only to repartition' \
+    "${chaos_dir}/run-baseline.sh" --scenario stateful --image fixture --growth sequential
+expect_setup_rejection 'a declared change grows no Kafka source' \
+    '--growth requires --partitioning inherited or inherited-group' \
+    "${chaos_dir}/run-baseline.sh" --scenario repartition --image fixture --growth sequential
+expect_setup_rejection 'the leader is killed only while the sources disagree' \
+    '--fault leader-crash for repartition requires --growth sequential' \
+    "${chaos_dir}/run-baseline.sh" --scenario repartition --image fixture --partitioning inherited --fault leader-crash
 expect_setup_rejection 'repartition needs three nodes' 'repartition requires --nodes 3' \
     "${chaos_dir}/run-baseline.sh" --scenario repartition --image fixture --nodes 1
 expect_setup_rejection 'the partitioning is validated' '--partitioning must be declared, inherited or inherited-group' \
@@ -108,8 +119,15 @@ replicated_after() {
 }
 replicated_after >"${tmp_dir}/after.txt"
 recovery_layout() {
-    jq -n --arg fault "$1" --arg target "$2" --argjson replicas "$3" '
-        {fault: $fault, target: $target, replicas: $replicas, domain: "chaos_baseline",
+    local role
+    case "$1" in
+        holder-crash) role=holder ;;
+        claimant-crash) role=claimant ;;
+        leader-crash) role=leader ;;
+        *) role=none ;;
+    esac
+    jq -n --arg fault "$1" --arg target "$2" --argjson replicas "$3" --arg role "${role}" '
+        {fault: $fault, target: $target, target_role: $role, replicas: $replicas, domain: "chaos_baseline",
          entities: [{kind: "deduplicator", name: "chaos_dedup"}, {kind: "relay", name: "chaos_profiles"},
                     {kind: "relay", name: "chaos_state_records"}, {kind: "emitter", name: "chaos_counted_emitter"}],
          holdings: {deduplicator: {kind: "deduplicator", name: "chaos_dedup",
@@ -158,6 +176,23 @@ recovery_layout none node-3 1 >"${tmp_dir}/recovery-none.json"
 expect_pass 'a run without a fault' recovery_verdict "${tmp_dir}/recovery-none.json" "${tmp_dir}/before.txt"
 jq -e '.verdict == "not exercised"' "${tmp_dir}/recovery.json" >/dev/null \
     || fail 'a run without a fault was judged as a recovery'
+# The leader is killed for its leadership: when it owned no stateful unit nothing moved and nothing
+# is judged, and a stateful unit it did own is judged like any other.
+recovery_layout leader-crash node-1 1 >"${tmp_dir}/recovery-leader.json"
+expect_pass 'a killed leader that owned no stateful unit' \
+    recovery_verdict "${tmp_dir}/recovery-leader.json" "${tmp_dir}/after.txt"
+jq -e '.verdict == "not exercised" and .moved_units == 0 and .target_role == "leader"' "${tmp_dir}/recovery.json" >/dev/null \
+    || fail "a killed leader that owned nothing was judged: $(jq -c '{verdict, moved_units}' "${tmp_dir}/recovery.json")"
+recovery_layout leader-crash node-3 1 >"${tmp_dir}/recovery-leader-owner.json"
+expect_pass 'a killed leader whose stateful units reported their forced recovery' \
+    recovery_verdict "${tmp_dir}/recovery-leader-owner.json" "${tmp_dir}/after.txt"
+jq -e '.verdict == "pass" and .moved_units == 7' "${tmp_dir}/recovery.json" >/dev/null \
+    || fail "the units a killed leader owned were not judged: $(jq -c '{verdict, moved_units}' "${tmp_dir}/recovery.json")"
+expect_failure 'a killed leader whose moved unit reports no forced recovery' 'reports no forced recovery' \
+    "${tmp_dir}/recovery.json" recovery_verdict "${tmp_dir}/recovery-leader-owner.json" "${tmp_dir}/after-unreported.txt"
+expect_usage_error 'a recovery layout whose target role contradicts its fault' \
+    "${verifier}" recovery --layout <(jq '.target_role = "holder"' "${tmp_dir}/recovery-none.json") \
+    --before "${tmp_dir}/before.txt" --after "${tmp_dir}/before.txt" --result "${tmp_dir}/recovery.json"
 
 # Without replicas the units node-3 owned that keep state come back reset: the holders of both keys
 # name their deduplicator state, and the emptied holders of the materialized rows name theirs. A
@@ -247,7 +282,7 @@ jq -n '[{key: {branch_name: "alpha"}, payload: {branch_name: "alpha", profile_ve
 jq '[.[] | select(.key.branch_name == "alpha")]' "${tmp_dir}/profiles.json" >"${tmp_dir}/profiles-expired.json"
 jq -n '{parametrizer: "chaos_state_branch", domain: "chaos_baseline", previous: 4, current: 8, epoch: 2,
         fault: "holder-crash", fault_started_at: "2026-12-14T10:00:00.000000000Z",
-        branches: ["alpha", "beta"], profile_version: 3,
+        branches: ["alpha", "beta"], profile_version: 3, growth: "together",
         held: [{kind: "deduplicator", name: "chaos_dedup", unit: 2, branch_name: "alpha"},
                {kind: "deduplicator", name: "chaos_dedup", unit: 0, branch_name: "beta"},
                {kind: "window_processor", name: "chaos_window", unit: 2, branch_name: "alpha"},
@@ -311,6 +346,132 @@ expect_usage_error 'a transition without metrics' \
 expect_usage_error 'a transition layout without its fault time' \
     transition_verdict "${tmp_dir}/at-fault.txt" "${tmp_dir}/retired.txt" "${tmp_dir}/metrics" \
     <(jq 'del(.fault_started_at)' "${tmp_dir}/transition.json")
+expect_usage_error 'a transition layout without its growth' \
+    transition_verdict "${tmp_dir}/at-fault.txt" "${tmp_dir}/retired.txt" "${tmp_dir}/metrics" \
+    <(jq 'del(.growth)' "${tmp_dir}/transition.json")
+expect_usage_error 'the window transcripts of a change that grew together' \
+    "${verifier}" transition --layout "${tmp_dir}/transition.json" --opened "${tmp_dir}/opened.txt" \
+    --at-fault "${tmp_dir}/at-fault.txt" --retired "${tmp_dir}/retired.txt" --metrics "${tmp_dir}/metrics" \
+    --logs "${tmp_dir}/logs" --profiles "${tmp_dir}/profiles.json" --before-close "${tmp_dir}/at-fault.txt" \
+    --result "${tmp_dir}/transition-result.json"
+
+# Sequential growth. Two co-producing sources of twelve partitions, read by two instances each for
+# brevity, grew one after the other: the first at 09:59:00 and the second at 10:01:00. The leader
+# was killed at 10:00:00 and restarted while every reader waited, the epoch of sixteen partitions
+# began once the sources agreed, and the new leader retired it at 10:02:30.
+sequential_dir="${tmp_dir}/sequential"
+mkdir -p "${sequential_dir}/logs"
+# DESCRIBE PARAMETRIZER of the previous epoch, which the parametrizer keeps while its sources
+# disagree, of the begun epoch and of the retired one.
+describe_inherited() {
+    printf 'parametrizer: chaos_state_branch\nschema: chaos_branch_key\nttl: 5m\nmax branches: 16\n'
+    printf 'partition declaration: INHERITED\n'
+    case "$1" in
+        previous) printf 'partitions: 12\nexternal partitions: 12\npartition epoch: 1\nlabels: {}\n' ;;
+        begun)
+            printf 'partitions: 16\nexternal partitions: 16\npartition epoch: 2\nprevious partitions: 12\nlabels: {}\n'
+            printf 'deduplicator chaos_dedup partition 7: owner=node-3 held=1 claiming=0 waiting=0 claimed=0\n'
+            printf 'keys pending: 1\nkeys claimed: 0\n'
+            ;;
+        retired) printf 'partitions: 16\nexternal partitions: 16\npartition epoch: 2\nlabels: {}\n' ;;
+    esac
+}
+describe_inherited previous >"${sequential_dir}/at-fault.txt"
+cp "${sequential_dir}/at-fault.txt" "${sequential_dir}/before-close.txt"
+describe_inherited begun >"${sequential_dir}/opened.txt"
+describe_inherited retired >"${sequential_dir}/retired.txt"
+# DESCRIBE INGESTOR of both readers, one transcript after the other as the scenario reads them:
+# every instance waiting for a coherent topology, except that instance 1 of the state reader reports
+# READY and TRANSIENT_ERROR when they are given, or is left out with OMIT. A transcript's metric lines
+# follow its last unit block.
+readers_transcript() {
+    local ready="${1:-false}" transient_error="${2:-waiting for a coherent external partition topology}"
+    local omit="${3:-}"
+    local reader instance unit_ready unit_error blocks
+    for reader in chaos_state_ingestor chaos_profile_ingestor; do
+        blocks=()
+        for instance in 0 1; do
+            unit_ready=false
+            unit_error='waiting for a coherent external partition topology'
+            if [[ "${reader}" == chaos_state_ingestor && "${instance}" == 1 ]]; then
+                [[ "${omit}" != omit ]] || continue
+                unit_ready="${ready}"
+                unit_error="${transient_error}"
+            fi
+            blocks+=("$(printf 'ingestor: %s\nkind: INGESTOR\ninstance %s: node=node-%s status=running ready=%s\nstatus: running\nready: %s\nquiesce state: none\ntransient error: %s\nreconnect backoff: -' \
+                "${reader}" "${instance}" "$((instance + 2))" "${unit_ready}" "${unit_ready}" "${unit_error}")")
+        done
+        printf '%s\n\n' "${blocks[0]}"
+        if ((${#blocks[@]} > 1)); then
+            printf '%s\n' "${blocks[1]}"
+        fi
+        printf 'messages_total direction=sent relay=chaos_state_records 104\n\n\n'
+    done
+}
+readers_transcript >"${sequential_dir}/readers-at-fault.txt"
+cp "${sequential_dir}/readers-at-fault.txt" "${sequential_dir}/readers-before-close.txt"
+printf '%s\n' "${retirement_line}" >"${sequential_dir}/logs/nervix-1.log"
+: >"${sequential_dir}/logs/nervix-2.log"
+# The topology publication failure the new leader logged before the sources agreed counts for nothing.
+publication_failure='2026-12-14T09:59:30.000000Z  WARN nervix_server::application::session_service: server error reported to sessions error=partition topology could not be published for domain '"'"'chaos_baseline'"'"': the ownership handoff did not complete kind=ControlPlane'
+printf '%s\n' "${publication_failure}" >"${sequential_dir}/logs/nervix-3.log"
+jq -n '{parametrizer: "chaos_state_branch", domain: "chaos_baseline", previous: 12, current: 16, epoch: 2,
+        fault: "leader-crash", fault_started_at: "2026-12-14T10:00:00.000000000Z",
+        branches: ["alpha", "beta"], profile_version: 3, held: [], growth: "sequential",
+        window_opened_at: "2026-12-14T09:59:00.000000000Z", window_closed_at: "2026-12-14T10:01:00.000000000Z",
+        readers: [{name: "chaos_state_ingestor", units: 2}, {name: "chaos_profile_ingestor", units: 2}]}' \
+    >"${sequential_dir}/transition.json"
+sequential_verdict() {
+    "${verifier}" transition --layout "${sequential_dir}/transition.json" --opened "${sequential_dir}/opened.txt" \
+        --at-fault "${1:-${sequential_dir}/at-fault.txt}" --retired "${sequential_dir}/retired.txt" \
+        --metrics "${tmp_dir}/metrics" --logs "${5:-${sequential_dir}/logs}" --profiles "${tmp_dir}/profiles.json" \
+        --readers-at-fault "${2:-${sequential_dir}/readers-at-fault.txt}" \
+        --readers-before-close "${3:-${sequential_dir}/readers-before-close.txt}" \
+        --before-close "${4:-${sequential_dir}/before-close.txt}" --result "${tmp_dir}/transition-result.json"
+}
+expect_pass 'a fault and restart while the sources disagreed, published once they agreed' sequential_verdict
+jq -e '.growth == "sequential" and .held_at_fault == null
+       and .window.at_fault.previous_layout and .window.at_fault.readers_suspended
+       and .window.before_close.previous_layout and .window.before_close.readers_suspended
+       and (.window.at_fault.readers | length) == 4 and .window.failed_publications_after_close == []
+       and (.failed_publications | length) == 1' \
+    "${tmp_dir}/transition-result.json" >/dev/null \
+    || fail "the sequential transition verdict misread its evidence: $(jq -c '.window | del(.at_fault.readers, .before_close.readers)' "${tmp_dir}/transition-result.json")"
+cp "${sequential_dir}/opened.txt" "${sequential_dir}/at-fault-agreed.txt"
+expect_failure 'a fault after the sources agreed' 'had left its previous layout when the fault began' \
+    "${tmp_dir}/transition-result.json" sequential_verdict "${sequential_dir}/at-fault-agreed.txt"
+readers_transcript true - >"${sequential_dir}/readers-running.txt"
+expect_failure 'a fault while a reader was still reading' 'was not waiting for a coherent external partition topology when the fault began' \
+    "${tmp_dir}/transition-result.json" sequential_verdict '' "${sequential_dir}/readers-running.txt"
+expect_failure 'a reader that resumed before the second source grew' 'once the restarted node was back' \
+    "${tmp_dir}/transition-result.json" sequential_verdict '' '' "${sequential_dir}/readers-running.txt"
+readers_transcript false 'the broker could not be reached' >"${sequential_dir}/readers-unreachable.txt"
+expect_failure 'a reader that waited for something else' 'once the restarted node was back' \
+    "${tmp_dir}/transition-result.json" sequential_verdict '' '' "${sequential_dir}/readers-unreachable.txt"
+readers_transcript false '' omit >"${sequential_dir}/readers-short.txt"
+expect_failure 'a reader that listed fewer units than the layout names' 'when the fault began' \
+    "${tmp_dir}/transition-result.json" sequential_verdict '' "${sequential_dir}/readers-short.txt"
+cp "${sequential_dir}/opened.txt" "${sequential_dir}/before-close-agreed.txt"
+expect_failure 'a parametrizer that left its previous layout before the second source grew' \
+    'left its previous layout before the second source grew' \
+    "${tmp_dir}/transition-result.json" sequential_verdict '' '' '' "${sequential_dir}/before-close-agreed.txt"
+cp -r "${sequential_dir}/logs" "${sequential_dir}/logs-failed"
+printf '%s\n' "${publication_failure/09:59:30/10:01:30}" >>"${sequential_dir}/logs-failed/nervix-2.log"
+expect_failure 'a failed publication after the sources agreed' 'failed partition topology publication after the second source grew' \
+    "${tmp_dir}/transition-result.json" sequential_verdict '' '' '' '' "${sequential_dir}/logs-failed"
+expect_usage_error 'a sequential transition without the readers at the fault' \
+    "${verifier}" transition --layout "${sequential_dir}/transition.json" --opened "${sequential_dir}/opened.txt" \
+    --at-fault "${sequential_dir}/at-fault.txt" --retired "${sequential_dir}/retired.txt" --metrics "${tmp_dir}/metrics" \
+    --logs "${sequential_dir}/logs" --profiles "${tmp_dir}/profiles.json" \
+    --readers-before-close "${sequential_dir}/readers-before-close.txt" --before-close "${sequential_dir}/before-close.txt" \
+    --result "${tmp_dir}/transition-result.json"
+expect_usage_error 'a sequential layout without the moment the window closed' \
+    "${verifier}" transition --layout <(jq 'del(.window_closed_at)' "${sequential_dir}/transition.json") \
+    --opened "${sequential_dir}/opened.txt" --at-fault "${sequential_dir}/at-fault.txt" \
+    --retired "${sequential_dir}/retired.txt" --metrics "${tmp_dir}/metrics" --logs "${sequential_dir}/logs" \
+    --profiles "${tmp_dir}/profiles.json" --readers-at-fault "${sequential_dir}/readers-at-fault.txt" \
+    --readers-before-close "${sequential_dir}/readers-before-close.txt" --before-close "${sequential_dir}/before-close.txt" \
+    --result "${tmp_dir}/transition-result.json"
 
 # The scenario's own layouts, reads and placement predicates, through stand-ins for the CLI.
 scenario_checks() {
@@ -334,8 +495,15 @@ scenario_checks() {
         }
         # shellcheck disable=SC2329
         domain_cli_command() {
-            [[ "$1" == 'DESCRIBE PARAMETRIZER chaos_state_branch;' ]] || fail "unexpected domain command: $1"
-            cat "${describe_answer}"
+            local reader
+            case "$1" in
+                'DESCRIBE PARAMETRIZER chaos_state_branch;') cat "${describe_answer}" ;;
+                'DESCRIBE INGESTOR '*';')
+                    reader="${1#DESCRIBE INGESTOR }"
+                    cat "${tmp_dir}/ingestor-answer-${reader%;}.txt"
+                    ;;
+                *) fail "unexpected domain command: $1" ;;
+            esac
         }
         [[ "$(repartition_status_entity 'WINDOW PROCESSOR chaos_window')" == 'window_processor chaos_window' \
             && "$(repartition_status_entity 'WASM PROCESSOR chaos_counter')" == 'wasm_processor chaos_counter' \
@@ -420,6 +588,61 @@ scenario_checks() {
             status_with $((previous - 1)) '[]' "${previous}" "${follow}" >"${status_answer}"
             if repartition_topology_published "${tmp_dir}/topology-units"; then
                 fail 'a topology whose units had not all started counted as published'
+            fi
+            # A domain offsets reader runs one instance with each of the twelve partitions, a
+            # consumer-group reader one unit.
+            local reader_units=1
+            [[ "${partitioning}" != inherited ]] || reader_units="${previous}"
+            jq -e --argjson units "${reader_units}" \
+                '. == [{name: "chaos_state_ingestor", units: $units}, {name: "chaos_profile_ingestor", units: $units}]' \
+                <<<"$(repartition_readers_json)" >/dev/null || fail "the ${partitioning} readers were $(repartition_readers_json)"
+            # Writes the DESCRIBE INGESTOR answer of both readers: every unit waits for a coherent
+            # topology on node-3, except the state reader's unit 1, or its single unit, which reports
+            # READY and TRANSIENT_ERROR on NODE.
+            ingestor_answers() {
+                local ready="$1" transient_error="$2" node="$3"
+                local reader instance unit_ready unit_error unit_node
+                for reader in chaos_state_ingestor chaos_profile_ingestor; do
+                    for ((instance = 0; instance < reader_units; instance++)); do
+                        unit_ready=false
+                        unit_error='waiting for a coherent external partition topology'
+                        unit_node=node-3
+                        if [[ "${reader}" == chaos_state_ingestor && "${instance}" == $((reader_units == 1 ? 0 : 1)) ]]; then
+                            unit_ready="${ready}"
+                            unit_error="${transient_error}"
+                            unit_node="${node}"
+                        fi
+                        printf 'ingestor: %s\nkind: INGESTOR\n' "${reader}"
+                        if [[ "${partitioning}" == inherited ]]; then
+                            printf 'instance %s: node=%s status=running ready=%s\n' "${instance}" "${unit_node}" "${unit_ready}"
+                        fi
+                        printf 'status: running\nready: %s\ntransient error: %s\n\n' "${unit_ready}" "${unit_error}"
+                    done >"${tmp_dir}/ingestor-answer-${reader}.txt"
+                done
+            }
+            ingestor_answers false 'waiting for a coherent external partition topology' node-3
+            repartition_readers_waiting nervix-1 "${tmp_dir}/readers-waiting" \
+                || fail "${partitioning} readers that all waited for a coherent topology were not recognized"
+            grep -Fxq 'ingestor: chaos_profile_ingestor' "${tmp_dir}/readers-waiting.txt" \
+                || fail 'the reader transcripts did not keep both readers'
+            ingestor_answers true - node-3
+            if repartition_readers_waiting nervix-1 "${tmp_dir}/readers-reading"; then
+                fail "a ${partitioning} reader that was reading counted as waiting"
+            fi
+            ingestor_answers false 'waiting for a coherent external partition topology' node-2
+            if [[ "${partitioning}" == inherited ]] \
+                && repartition_readers_waiting nervix-1 "${tmp_dir}/readers-away" node-2; then
+                fail 'an instance on the killed node counted as waiting on a live node'
+            fi
+            # The window is open while the parametrizer keeps the previous epoch's layout.
+            ingestor_answers false 'waiting for a coherent external partition topology' node-3
+            printf 'parametrizer: chaos_state_branch\npartition declaration: INHERITED\npartitions: 12\nexternal partitions: 12\npartition epoch: 1\n' \
+                >"${describe_answer}"
+            repartition_window_open "${tmp_dir}/window" || fail 'an open window was not recognized'
+            printf 'parametrizer: chaos_state_branch\npartition declaration: INHERITED\npartitions: 16\nexternal partitions: 16\npartition epoch: 2\nprevious partitions: 12\n' \
+                >"${describe_answer}"
+            if repartition_window_open "${tmp_dir}/window-closed"; then
+                fail 'a begun epoch counted as an open window'
             fi
         fi
         # Before the change: every unit on the holder node, the claimant partitions of an inherited

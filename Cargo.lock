@@ -8599,7 +8599,6 @@ version = "0.1.0-dev"
 dependencies = [
  "arch-into",
  "blake3",
- "clap",
  "combine",
  "error-stack",
  "hickory-proto 0.26.3",
