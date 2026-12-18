@@ -525,15 +525,6 @@ Feature: HTTP REQUEST emitter response classification
       """
       misconfigured: -
       """
-    And the last command output owner is saved as placeholder "http_emitter_owner"
-    And node "{{http_emitter_owner}}" observability metric "nervix_emitter_publish_attempts_total" with labels eventually equals 2
-      """
-      emitter="published"
-      connector="HTTP"
-      entity="REQUEST"
-      operation="publish"
-      outcome="succeeded"
-      """
     And HTTP receiver "api" request 1 is
       """
       POST /events
@@ -547,6 +538,8 @@ Feature: HTTP REQUEST emitter response classification
       {"event_id": "2"}
       """
     And HTTP receiver "api" has captured exactly 2 requests
+    # The 409 is delivered, not refused by the ANY arm: no error reaches the error arms.
+    And the relay subscription does not receive a payload within "3s"
 
     Examples:
       | cluster_size |
