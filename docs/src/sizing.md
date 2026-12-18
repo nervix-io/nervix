@@ -15,6 +15,10 @@ every option `nervix-server` accepts. Every setting option has an environment va
 `NERVIX_NODE_CPU_COUNT` for `--node-cpu-count`. Each name starts with the service or operation it
 configures, as [Option Names](node-settings.md#option-names) describes.
 
+Membership reconciliation runs when an admission input changes, so there is no periodic membership
+work to size on an idle cluster. Gossip keeps its own configured round for peer discovery and for
+carrying admission verdicts and cluster parameters.
+
 Resource replication has no idle polling rate to size. A node checks for a missing copy when the
 catalog, source availability or leadership changes. Only a copy whose fetch or local installation
 failed is retried on `--control-plane-resource-replication-retry-interval`, which defaults to one

@@ -20,6 +20,22 @@ pub(super) enum RowKey<'a> {
 /// The key of `row` in `keys`, the output of a key program whose `count` parts are its columns from
 /// `offset`.
 pub(super) fn row_key(keys: &VmTypedBatch, offset: usize, count: usize, row: usize) -> RowKey<'_> {
+    row_key_with(keys, offset, count, row, reorder_key_part)
+}
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "the reorderer and deduplicator pass their pure typed column readers"
+    )
+)]
+pub(super) fn row_key_with(
+    keys: &VmTypedBatch,
+    offset: usize,
+    count: usize,
+    row: usize,
+    read: impl Fn(&VmTypedArray, usize) -> ReorderKeyPart,
+) -> RowKey<'_> {
     if let Some(error) = keys.errors().row(row).first() {
         return RowKey::Failed(error);
     }
@@ -28,7 +44,7 @@ pub(super) fn row_key(keys: &VmTypedBatch, offset: usize, count: usize, row: usi
         let column = offset
             .checked_add(index)
             .assured("a key's columns are columns of one batch held in memory");
-        parts.push(reorder_key_part(keys.column(column), row));
+        parts.push(read(keys.column(column), row));
     }
     RowKey::Parts(parts)
 }
@@ -150,7 +166,7 @@ pub(super) fn reorder_key_part(array: &VmTypedArray, row: usize) -> ReorderKeyPa
 pub(super) enum ReorderKeyColumnError {
     #[error("a key part does not have the type its key expression produces")]
     PartType,
-    #[error("the selected key values exceed the maximum size of an Arrow text or byte column")]
+    #[error("the selected key values exceed the maximum size of an Arrow column")]
     ValuesTooLarge,
 }
 
@@ -207,6 +223,9 @@ impl ReorderKeyPart {
                 for part in parts {
                     match part {
                         ReorderKeyPart::Null => builder.append_null(),
+                        ReorderKeyPart::Float32(OrderedFloat(value)) => {
+                            builder.append_value(*value)
+                        }
                         ReorderKeyPart::Float64(OrderedFloat(value)) => {
                             // A single-precision key part was widened exactly, so narrowing it back
                             // recovers the same value; anything else was never this column's part.

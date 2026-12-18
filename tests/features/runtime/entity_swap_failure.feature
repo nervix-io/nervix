@@ -175,8 +175,9 @@ Feature: A failed entity swap keeps the running domain
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA swap_dedup_key (event_id STRING);
       CREATE DEDUPLICATOR swap_dedup FROM swap_events
-        DEDUPLICATE ON input.event_id
+        DEDUPLICATE ON SCHEMA swap_dedup_key INHERIT event_id
         MAX TIME 10m
         PARAMETRIZED BY by_swap_tenant
         TO swap_unique_events INHERIT ALL FLUSH IMMEDIATE;
@@ -247,7 +248,7 @@ Feature: A failed entity swap keeps the running domain
     And the entity swap in domain "{{domain}}" on node "{{dedup_owner}}" pauses while replacing deduplicator "swap_dedup"
     When these Plexus commands begin executing in the background
       """
-      ALTER DEDUPLICATOR swap_dedup SET DEDUPLICATE ON input.content;
+      ALTER DEDUPLICATOR swap_dedup SET DEDUPLICATE ON SCHEMA swap_dedup_key SET event_id = input.content;
       """
     Then the entity swap in domain "{{domain}}" on node "{{dedup_owner}}" reaches its replacement pause
     When these Kafka messages are rapidly published to topic "swap_acked_{{test_id}}"
@@ -388,8 +389,9 @@ Feature: A failed entity swap keeps the running domain
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA swap_dedup_key (event_id STRING);
       CREATE DEDUPLICATOR swap_dedup FROM swap_events
-        DEDUPLICATE ON input.event_id
+        DEDUPLICATE ON SCHEMA swap_dedup_key INHERIT event_id
         MAX TIME 10m
         PARAMETRIZED BY by_swap_tenant
         TO swap_unique_events INHERIT ALL FLUSH IMMEDIATE;
@@ -466,7 +468,7 @@ Feature: A failed entity swap keeps the running domain
     And the entity swap in domain "{{domain}}" on node "{{dedup_owner}}" pauses while replacing deduplicator "swap_dedup"
     When these Plexus commands begin executing in the background
       """
-      ALTER DEDUPLICATOR swap_dedup SET DEDUPLICATE ON input.content;
+      ALTER DEDUPLICATOR swap_dedup SET DEDUPLICATE ON SCHEMA swap_dedup_key SET event_id = input.content;
       """
     Then the entity swap in domain "{{domain}}" on node "{{dedup_owner}}" reaches its replacement pause
     When these Kafka messages are rapidly published to topic "swap_acked_{{test_id}}"

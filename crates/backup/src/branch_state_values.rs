@@ -195,8 +195,8 @@ impl Values<'_> {
                 .checked_add(u64::try_from(rows).assured("bounded key counts fit"))
                 .assured("a bounded keyspace holds fewer keys than u64 counts");
             let schema = Schema::new(vec![
-                Field::new("key_0", DataType::Utf8, true),
-                Field::new("key_1", DataType::Int64, true),
+                Field::new("tenant", DataType::Utf8, true),
+                Field::new("order_id", DataType::Int64, true),
                 Field::new(
                     "seen_at",
                     DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),

@@ -63,8 +63,9 @@ Feature: Narrow schedule activation on ownership change
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped
@@ -234,8 +235,9 @@ Feature: Narrow schedule activation on ownership change
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id
         MAX TIME 10m
         PARAMETRIZED BY by_gauge_tenant
         TO deduped
@@ -678,8 +680,9 @@ Feature: Narrow schedule activation on ownership change
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id
         MAX TIME 10m
         PARAMETRIZED BY by_group_tenant
         TO deduped

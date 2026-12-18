@@ -133,12 +133,11 @@ async fn accepted_work_deduplicator_retains_keys_without_reporting_worker_pressu
     .assured("the test executor is valid");
     let mut node = OneProcessorBranch::with_runtime(runtime, |processor| {
         processor.kind = ModelKind::Deduplicator;
-        let keys = vec![expression("input.value")];
+        let keys = test_inherited_key_plan("value", ParseAsType::I64);
         let program = compile_deduplicator_key_program(
             &named("node"),
-            &[named("incoming")],
             &keys,
-            test_schema(&[("value", ParseAsType::I64)]).arrow_schema(),
+            &test_schema(&[("value", ParseAsType::I64)]),
             None,
             offloaded_vm_settings(),
         )
@@ -282,12 +281,25 @@ fn refused_for_division_by_zero(outcome: &AckOutcome, program: &str) -> bool {
 async fn a_row_whose_deduplication_key_fails_is_refused_alone_and_a_null_key_part_stays_a_key() {
     let mut node = OneProcessorBranch::new(|processor| {
         processor.kind = ModelKind::Deduplicator;
-        let keys = keyed_row_keys();
+        let keys = test_key_plan(
+            "SET region = input.region, value = input.value / input.divisor",
+            &[
+                OptionalTestField {
+                    name: "region",
+                    ty: ParseAsType::String,
+                    optional: true,
+                },
+                OptionalTestField {
+                    name: "value",
+                    ty: ParseAsType::I64,
+                    optional: false,
+                },
+            ],
+        );
         let program = compile_deduplicator_key_program(
             &named("node"),
-            &[named("incoming")],
             &keys,
-            keyed_row_schema().arrow_schema(),
+            &keyed_row_schema(),
             None,
             nervix_vm::VmSettings::default(),
         )

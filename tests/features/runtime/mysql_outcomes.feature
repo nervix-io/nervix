@@ -27,7 +27,7 @@ Feature: MySQL answers and table verification
       CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };
       CREATE MYSQL TABLE EMITTER checked FROM events TO db TABLE 'missing_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        VALUES { "mysql_user_id" = input.seq, "mysql_now" = NOW() AS STRING, "mysql_action" = input.action }
+        VALUES { "mysql_user_id" = input.seq, "mysql_now" = CAST::< STRING >(NOW()), "mysql_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
       START;
@@ -74,7 +74,7 @@ Feature: MySQL answers and table verification
       CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };
       CREATE MYSQL TABLE EMITTER checked FROM events TO db TABLE 'columns_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        VALUES { "mysql_user_id" = input.seq, "mysql_now" = NOW() AS STRING, "mysql_action" = input.action }
+        VALUES { "mysql_user_id" = input.seq, "mysql_now" = CAST::< STRING >(NOW()), "mysql_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
       START;
@@ -120,7 +120,7 @@ Feature: MySQL answers and table verification
       CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };
       CREATE MYSQL TABLE EMITTER checked FROM events TO db TABLE 'dropped_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        VALUES { "mysql_user_id" = input.seq, "mysql_now" = NOW() AS STRING, "mysql_action" = input.action }
+        VALUES { "mysql_user_id" = input.seq, "mysql_now" = CAST::< STRING >(NOW()), "mysql_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
       START;
@@ -173,7 +173,7 @@ Feature: MySQL answers and table verification
       CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{late_addr}}' };
       CREATE MYSQL TABLE EMITTER checked FROM events TO db TABLE 'login_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        VALUES { "mysql_user_id" = input.seq, "mysql_now" = NOW() AS STRING, "mysql_action" = input.action }
+        VALUES { "mysql_user_id" = input.seq, "mysql_now" = CAST::< STRING >(NOW()), "mysql_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
       START;
@@ -221,7 +221,7 @@ Feature: MySQL answers and table verification
       CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{legacy_addr}}' };
       CREATE MYSQL TABLE EMITTER checked FROM events TO db TABLE 'method_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        VALUES { "mysql_user_id" = input.seq, "mysql_now" = NOW() AS STRING, "mysql_action" = input.action }
+        VALUES { "mysql_user_id" = input.seq, "mysql_now" = CAST::< STRING >(NOW()), "mysql_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
       START;
@@ -269,7 +269,7 @@ Feature: MySQL answers and table verification
       CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{reader_addr}}' };
       CREATE MYSQL TABLE EMITTER checked FROM events TO db TABLE 'privileged_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        VALUES { "mysql_user_id" = input.seq, "mysql_now" = NOW() AS STRING, "mysql_action" = input.action }
+        VALUES { "mysql_user_id" = input.seq, "mysql_now" = CAST::< STRING >(NOW()), "mysql_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
       START;
@@ -324,7 +324,7 @@ Feature: MySQL answers and table verification
       CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };
       CREATE MYSQL TABLE EMITTER checked FROM events TO db TABLE 'rejecting_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        VALUES { "mysql_user_id" = input.seq, "mysql_now" = NOW() AS STRING, "mysql_action" = input.action }
+        VALUES { "mysql_user_id" = input.seq, "mysql_now" = CAST::< STRING >(NOW()), "mysql_action" = input.action }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_events

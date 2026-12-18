@@ -1729,6 +1729,57 @@ async fn a_replaced_processor_hands_over_the_branches_it_has_not_restored() {
     successor.stop().await;
 }
 
+#[nervix_primitives::test]
+async fn a_schema_change_carries_the_lifecycle_when_the_outgoing_restore_is_still_pending() {
+    let fixture = OpenWindowFixture::new();
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let executor = single_worker_executor();
+    let (runtime, domain) = fixture.runtime(executor.clone(), &directory);
+    let key = string_branch_key("tenant", "alpha");
+    fixture
+        .store_checkpoints(
+            &runtime,
+            &domain,
+            5,
+            &[OpenBranch {
+                key: key.clone(),
+                incarnation: 3,
+                latency: 10,
+            }],
+        )
+        .await;
+    let filled = HeldBulkMemory::hold(&executor);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let outgoing = fixture.start(&runtime, &domain, &input, Vec::new());
+    let refused = outgoing
+        .checkpoint()
+        .await
+        .expect_err("the outgoing task still waits to restore");
+    assert!(matches!(
+        refused.current_context(),
+        OwnershipHandoffError::BranchesUnrestored { .. }
+    ));
+
+    let unit = branch_lru_placement(&runtime, &domain, &fixture.template)
+        .expect("the outgoing lifecycle is placed")
+        .unit_ref();
+    let slot = runtime.state_assignment_for_unit(&unit);
+    let mut replacement = (*slot.load_full().expect("the unit is assigned")).clone();
+    replacement.identity.schema_fingerprint =
+        nervix_models::SchemaFingerprint::from_digest([42; 32]);
+    runtime.publish_unit_state_assignment(unit, replacement);
+    assert!(outgoing.handoff().await.is_empty());
+
+    filled.release();
+    let successor = fixture.start(&runtime, &domain, &input, Vec::new());
+    let restored = successor.restored_lifecycle().await;
+    assert_eq!(
+        (restored.lsm, branch_lifetimes(&restored)),
+        (5, vec![(key, 3)])
+    );
+    successor.stop().await;
+}
+
 /// A handover gives the old processor time to restore its branch lifetimes and process queued
 /// input. The successor then opens the windows left by that work.
 #[cfg(feature = "testing")]

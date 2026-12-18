@@ -116,8 +116,8 @@ Feature: Expression function semantics
         UNPARAMETRIZED
         TO compared_measurements
           INHERIT ALL
-          SET equal = (input.left_text AS F64) = (input.right_text AS F64),
-              nullified = is_null(nullif((input.left_text AS F64), (input.right_text AS F64)))
+          SET equal = (PARSE::< F64 >(input.left_text)) = (PARSE::< F64 >(input.right_text)),
+              nullified = is_null(nullif((PARSE::< F64 >(input.left_text)), (PARSE::< F64 >(input.right_text))))
           FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION compared_measurements_subscription TO compared_measurements;
       START;
@@ -462,7 +462,7 @@ Feature: Expression function semantics
               tail = substr(input.text, input.position),
               part = split_part(input.text, '.', input.position),
               guarded = CASE
-                WHEN input.position < (10 AS U64) THEN repeat(input.text, input.position)
+                WHEN input.position < (CAST::< U64 >(10)) THEN repeat(input.text, input.position)
                 ELSE 'skipped'
               END,
               repeated = repeat(input.text, input.times),

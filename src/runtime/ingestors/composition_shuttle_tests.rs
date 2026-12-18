@@ -156,7 +156,7 @@ fn a_pause_meets_a_composed_unit<E: FakeIngestorEntity>(pause: Pause) {
         let start = node.compose(plan).await;
         let HostedUnit { instance, host } =
             node.host::<FakeStartPlan<E, BrokerLoop>>(start, quiesce.clone(), shutdown_rx.clone());
-        let unit = nervix_primitives::task::spawn(instance.start(host, shutdown_rx));
+        let unit = nervix_primitives::task::spawn(instance.start(host, shutdown_rx).run);
         let mut accounting = Accounting {
             node,
             quiesce: quiesce.clone(),
@@ -306,7 +306,7 @@ fn rebinds_meet_a_composed_unit_that_keeps_its_positions_in_its_domain() {
             quiesce,
             shutdown_rx.clone(),
         );
-        let unit = nervix_primitives::task::spawn(instance.start(host, shutdown_rx));
+        let unit = nervix_primitives::task::spawn(instance.start(host, shutdown_rx).run);
         for value in [1, 2] {
             messages
                 .send(message(value))

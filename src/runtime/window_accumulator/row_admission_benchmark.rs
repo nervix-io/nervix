@@ -51,7 +51,7 @@ impl WindowRowAdmissionBenchmark {
         let to = RelayName::try_from("summaries").assured("the relay name is valid");
         let construction = nervix_plexus::parse_route_construction("SET total = SUM(input.value)")
             .assured("the benchmark route is valid Plexus");
-        let aggregate = lower_window_assignments(&construction)
+        let aggregate = lower_window_assignments(&construction, output.arrow_schema().as_ref())
             .assured("the window route lowers")
             .inner;
         let schemas = HashMap::from_iter([

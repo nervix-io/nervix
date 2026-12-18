@@ -822,13 +822,14 @@ licensing-smoke-key:
         exit 1
     fi
 
-# DESCRIBE LICENSE lists every catalog capability; a license can enable licensing.dummy and
-# storage.encryption, and a removed storage.encryption stays permitted until its grace ends.
+# DESCRIBE LICENSE lists every catalog capability; a license can enable licensing.dummy,
+# storage.encryption and each of its external key providers on its own, and a removed one stays
+# permitted until its own grace ends.
 test-licensing-capabilities *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     #!/usr/bin/env bash
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
-    cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/licensing/{capabilities,storage_encryption}.feature") }} {{ quote(args) }}
+    cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/licensing/{capabilities,storage_encryption,external_key_providers}.feature") }} {{ quote(args) }}
 
 # Verify a maintained SSE parser source tree with its dependency-owner regressions.
 test-licensing-parser-source source *args:

@@ -59,8 +59,9 @@ Feature: A node plans each domain's change from the revision that domain runs
       CREATE JUNCTION lag_check FROM lag_events
         PARAMETRIZED BY by_lag_tenant
         TO lag_checked_events INHERIT ALL FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA lag_dedup_key (event_id STRING);
       CREATE DEDUPLICATOR lag_dedup FROM lag_checked_events
-        DEDUPLICATE ON input.event_id
+        DEDUPLICATE ON SCHEMA lag_dedup_key INHERIT event_id
         MAX TIME 10m
         PARAMETRIZED BY by_lag_tenant
         TO lag_unique_events INHERIT ALL FLUSH IMMEDIATE;
@@ -84,9 +85,10 @@ Feature: A node plans each domain's change from the revision that domain runs
       CREATE SCHEMA late_event ( event_id STRING, content STRING );
       CREATE RELAY late_events SCHEMA late_event UNPARAMETRIZED;
       CREATE RELAY late_unique_events SCHEMA late_event UNPARAMETRIZED;
+      CREATE IF NOT EXISTS SCHEMA late_dedup_key (event_id STRING);
       CREATE DEDUPLICATOR late_dedup
         FROM late_events
-        DEDUPLICATE ON input.event_id
+        DEDUPLICATE ON SCHEMA late_dedup_key INHERIT event_id
         MAX TIME 10m
         UNPARAMETRIZED
         TO late_unique_events INHERIT ALL FLUSH IMMEDIATE;
@@ -149,7 +151,7 @@ Feature: A node plans each domain's change from the revision that domain runs
     And the active domain is "{{failing_domain}}"
     When these Plexus commands begin executing in the background
       """
-      ALTER DEDUPLICATOR late_dedup SET DEDUPLICATE ON input.content;
+      ALTER DEDUPLICATOR late_dedup SET DEDUPLICATE ON SCHEMA late_dedup_key SET event_id = input.content;
       """
     Then the background Plexus execution fails with "injected entity-level schedule apply failure"
     # The node's attempt at the next revision applies this change to the first domain and then
@@ -158,7 +160,7 @@ Feature: A node plans each domain's change from the revision that domain runs
     Given the active domain is "{{flowing_domain}}"
     When these Plexus commands begin executing in the background
       """
-      ALTER DEDUPLICATOR lag_dedup SET DEDUPLICATE ON input.content;
+      ALTER DEDUPLICATOR lag_dedup SET DEDUPLICATE ON SCHEMA lag_dedup_key SET event_id = input.content;
       """
     Then the background Plexus execution fails with "injected entity-level schedule apply failure"
     # The first domain runs the change on the lagging node: its deduplicator now keys on the
@@ -186,7 +188,7 @@ Feature: A node plans each domain's change from the revision that domain runs
     Given the entity gate for domain "{{flowing_domain}}" pauses after engagement
     When these Plexus commands begin executing in the background
       """
-      ALTER DEDUPLICATOR lag_dedup SET DEDUPLICATE ON input.event_id;
+      ALTER DEDUPLICATOR lag_dedup SET DEDUPLICATE ON SCHEMA lag_dedup_key INHERIT event_id;
       """
     Then the entity gate pause for domain "{{flowing_domain}}" is reached
     When these Kafka messages are rapidly published to topic "lag_acked_{{test_id}}"

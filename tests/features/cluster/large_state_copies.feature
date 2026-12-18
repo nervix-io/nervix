@@ -38,7 +38,8 @@ Feature: State copies larger than a node's restore pool
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
-      CREATE DEDUPLICATOR unique_events FROM events DEDUPLICATE ON input.seq, input.note
+      CREATE IF NOT EXISTS SCHEMA unique_events_key (seq I64, note STRING);
+      CREATE DEDUPLICATOR unique_events FROM events DEDUPLICATE ON SCHEMA unique_events_key INHERIT seq, note
         MAX TIME 30m PARAMETRIZED BY by_tenant
         TO accepted SET tenant = input.tenant, seq = input.seq, note_bytes = octet_length(input.note)
         FLUSH IMMEDIATE;
@@ -117,7 +118,8 @@ Feature: State copies larger than a node's restore pool
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
-      CREATE DEDUPLICATOR unique_events FROM events DEDUPLICATE ON input.seq, input.note
+      CREATE IF NOT EXISTS SCHEMA unique_events_key (seq I64, note STRING);
+      CREATE DEDUPLICATOR unique_events FROM events DEDUPLICATE ON SCHEMA unique_events_key INHERIT seq, note
         MAX TIME 30m PARAMETRIZED BY by_tenant
         TO accepted SET tenant = input.tenant, seq = input.seq, note_bytes = octet_length(input.note)
         FLUSH IMMEDIATE;
@@ -219,7 +221,8 @@ Feature: State copies larger than a node's restore pool
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
-      CREATE DEDUPLICATOR unique_events FROM events DEDUPLICATE ON input.seq, input.note
+      CREATE IF NOT EXISTS SCHEMA unique_events_key (seq I64, note STRING);
+      CREATE DEDUPLICATOR unique_events FROM events DEDUPLICATE ON SCHEMA unique_events_key INHERIT seq, note
         MAX TIME 30m PARAMETRIZED BY by_tenant
         TO accepted SET tenant = input.tenant, seq = input.seq, note_bytes = octet_length(input.note)
         FLUSH IMMEDIATE;
@@ -308,7 +311,8 @@ Feature: State copies larger than a node's restore pool
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
-      CREATE DEDUPLICATOR unique_events FROM events DEDUPLICATE ON input.seq, input.note
+      CREATE IF NOT EXISTS SCHEMA unique_events_key (seq I64, note STRING);
+      CREATE DEDUPLICATOR unique_events FROM events DEDUPLICATE ON SCHEMA unique_events_key INHERIT seq, note
         MAX TIME 30m PARAMETRIZED BY by_tenant
         TO accepted SET tenant = input.tenant, seq = input.seq, note_bytes = octet_length(input.note)
         FLUSH IMMEDIATE;

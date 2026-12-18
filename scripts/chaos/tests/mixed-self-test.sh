@@ -353,6 +353,53 @@ mixed_action_dir=([1a]="${tmp_dir}/1a-kill" [1b]="${tmp_dir}/1b-pause" [1c]="${t
     || fail "nervix-2 expected $(mixed_expected_events nervix-2 1c 1d | tr '\n' ' ')"
 [[ -z "$(mixed_expected_events nervix-3 1a 1c 1d)" ]] || fail 'a node no fault named expected lifecycle events'
 
+(
+    script_dir="${chaos_dir}"
+    artifact_dir="${tmp_dir}/mixed-verified-pause"
+    mkdir -p "${artifact_dir}/results"
+    # shellcheck source=../mixed-scenario.sh
+    source "${chaos_dir}/mixed-scenario.sh"
+
+    # The first action has already stopped the original CLI target. A second action must use
+    # the all-node policy captured as the mixed step began.
+    mixed_step_dir="${artifact_dir}/step"
+    mkdir -p "${mixed_step_dir}" "${artifact_dir}/tools"
+    printf 'all nodes matched revision 8 before the first fault\n' >"${mixed_step_dir}/pause-cluster-parameters.txt"
+    printf '{"revision":"8"}\n' >"${mixed_step_dir}/pause-cluster-parameters.json"
+    script_dir="${artifact_dir}/tools"
+    cat >"${script_dir}/verify-pause-evidence.sh" <<'VERIFY'
+#!/usr/bin/env bash
+grep -Fxq '{"revision":"8"}' "$8"
+VERIFY
+    chmod +x "${script_dir}/verify-pause-evidence.sh"
+
+    scenario=mixed-instability
+    run_id=mixed-fixture
+    project_name=mixed-fixture
+    image_id=fixture
+    pumba_image_id=fixture
+    mixed_ref_host=([peer]="nervix-2")
+    mixed_active=(6a)
+    mixed_action_impaired=([6a]="nervix-1")
+    mixed_policy_check() { printf '{}\n' >"$1/policy.json"; }
+    mixed_describe_hosts() { printf '[]\n'; }
+    mixed_trace_record() { :; }
+    owned_service_container() { [[ "$1" == nervix-2 ]] && printf 'fixture-node-2\n'; }
+    inspect_target() { printf '[{"Name":"/fixture-node-2","State":{"Paused":true}}]\n' >"$2"; }
+    capture_cluster_parameters() { fail 'the second fault requested policy over the stopped CLI route'; }
+    node_fault_dry_run() { :; }
+    node_fault_begin() { node_fault_since='fixture'; node_fault_since_ns=1; }
+    node_fault_pumba() { :; }
+    node_fault_wait_paused() { :; }
+    epoch_ms() { printf '42\n'; }
+
+    mixed_inject 6 '{"id":"6b","family":"pause","node":"peer","hold_seconds":3}'
+    wait "${mixed_pause_pid[6b]}"
+    cmp -s "${mixed_step_dir}/pause-cluster-parameters.json" \
+        "${mixed_step_dir}/6b-pause/pause-cluster-parameters.json" \
+        || fail 'the pause lost the policy captured before the first fault'
+)
+
 # The action trace must be complete, ordered and cover the plan; resources must stay within limits.
 jq -n '{seed: 1, policy: "preserve-quorum", nodes: 3, duration_seconds: 900,
         coverage: ["kill:leader", "degrade:follower"],

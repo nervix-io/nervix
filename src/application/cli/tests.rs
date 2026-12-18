@@ -252,7 +252,6 @@ const SETTING_NAMES: &[&str] = &[
     "connector-http-request-max-header-bytes",
     "connector-http-request-max-header-fields",
     "client-batch-rows",
-    "control-plane-membership-interval",
     "control-plane-scheduling-interval",
     "control-plane-resource-replication-retry-interval",
     "control-plane-health-probe-interval",

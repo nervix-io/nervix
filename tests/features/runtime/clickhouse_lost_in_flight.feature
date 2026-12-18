@@ -39,7 +39,7 @@ Feature: A ClickHouse emitter chooses what to do when it loses an insert's answe
         TO clickhouse_out TABLE 'cut_insert_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT <action>
         VALUES {
-          'clickhouse_user_id' = 1 AS U32, 'clickhouse_action' = input.record,
+          'clickhouse_user_id' = CAST::< U32 >(1), 'clickhouse_action' = input.record,
           'clickhouse_now' = input.padding
         }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE

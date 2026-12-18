@@ -469,7 +469,9 @@ pub enum Identifier {
     Between,
     Is,
     Distinct,
+    Cast,
     TryCast,
+    TryParse,
     JsonValue,
     TryJsonValue,
     JsonExists,
@@ -579,7 +581,10 @@ impl Identifier {
                 | Self::Sensitive
                 | Self::Invoke
                 | Self::As
+                | Self::Cast
                 | Self::TryCast
+                | Self::Parse
+                | Self::TryParse
                 | Self::JsonValue
                 | Self::TryJsonValue
                 | Self::JsonExists
@@ -954,8 +959,8 @@ mod tests {
     fn lexes_the_keywords_of_expression_forms_case_insensitively() {
         assert_eq!(
             keywords(
-                "if CASE when Then ELSE end in NOT Between is Distinct fRoM TRY_CAST try_cast \
-                 Json_Value TRY_JSON_VALUE json_exists"
+                "if CASE when Then ELSE end in NOT Between is Distinct fRoM CAST try_cast paRSE \
+                 TRY_PARSE Json_Value TRY_JSON_VALUE json_exists"
             ),
             [
                 Identifier::If,
@@ -970,8 +975,10 @@ mod tests {
                 Identifier::Is,
                 Identifier::Distinct,
                 Identifier::From,
+                Identifier::Cast,
                 Identifier::TryCast,
-                Identifier::TryCast,
+                Identifier::Parse,
+                Identifier::TryParse,
                 Identifier::JsonValue,
                 Identifier::TryJsonValue,
                 Identifier::JsonExists,
@@ -982,7 +989,7 @@ mod tests {
             keywords("try cast json value from_unix input"),
             [
                 None,
-                None,
+                Some(Identifier::Cast),
                 Some(Identifier::Json),
                 None,
                 None,

@@ -280,6 +280,9 @@ follows the record of every required incarnation it still waits for, other than 
 the leader's view carries, through one request per node, shared the same way, which the node
 answers once its record advances or records a failure, so a participant completes through
 whichever of its report and its own answer arrives first.
+If transport membership temporarily withdraws a peer, a view, record or report that still follows
+it waits for its return to that membership before sending again. A returned record is still checked
+against the followed incarnation, and a returned leader view is checked against the observed tenure.
 While nothing changes, a waiting barrier sends nothing. A barrier that knows no leader, or whose
 leader changes while it waits, wakes on the election and moves to the new leader's view. Its
 deadline is the only timer for a bounded request. Every wake checks the current leader tenure,

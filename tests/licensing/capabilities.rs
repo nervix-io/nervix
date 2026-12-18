@@ -69,6 +69,29 @@ impl DescribedLicense {
         self.capability_state(capability) == Some("permitted")
             && self.only_transition_of(capability).is_some()
     }
+
+    /// Whether the license permits every one of `capabilities` under exactly one transition, the
+    /// same one for all of them.
+    fn permits_all_under_one_transition(&self, capabilities: &[String]) -> bool {
+        let mut shared: Option<&String> = None;
+        for capability in capabilities {
+            if !self.permits_under_one_transition(capability) {
+                return false;
+            }
+            let Some(transition) = self.only_transition_of(capability) else {
+                return false;
+            };
+            let Some(id) = transition.get("transition_id") else {
+                return false;
+            };
+            match shared {
+                Some(first) if first != id => return false,
+                Some(_) => {}
+                None => shared = Some(id),
+            }
+        }
+        true
+    }
 }
 
 /// The text of one typed cell, as the licensing steps compare it.
@@ -243,7 +266,56 @@ async fn disable_capability(world: &mut ScenarioWorld, name: String) {
         .await;
 }
 
+/// The capabilities a step's table names, one per row under its `capability` heading.
+fn tabled_capabilities(step: &Step) -> Vec<String> {
+    let table = step
+        .table
+        .as_ref()
+        .verified("the step lists its capabilities in a table");
+    let Some((heading, rows)) = table.rows.split_first() else {
+        panic!("the capability table has a heading row");
+    };
+    assert_eq!(
+        heading.as_slice(),
+        ["capability"],
+        "the table has one capability column"
+    );
+    let mut capabilities = Vec::with_capacity(rows.len());
+    for row in rows {
+        let [capability] = row.as_slice() else {
+            panic!("each capability row has one cell: {row:?}");
+        };
+        capabilities.push(capability.clone());
+    }
+    assert!(
+        !capabilities.is_empty(),
+        "the table names at least one capability"
+    );
+    capabilities
+}
+
+/// Disables every capability the table names in one plan change, so one decision removes them all.
+#[when("the licensing service disables these capabilities in one change")]
+async fn disable_capabilities(world: &mut ScenarioWorld, #[step] step: &Step) {
+    let names = tabled_capabilities(step);
+    world
+        .licensing_service
+        .as_ref()
+        .verified("the fixture started its HTTPS licensing service")
+        .configure(|model| {
+            let mut plan = model.conditions();
+            for name in names {
+                plan.usage
+                    .capabilities
+                    .insert(name, ConditionValue::Known(Capability::Disabled));
+            }
+            model.plan(plan);
+        })
+        .await;
+}
+
 #[given(expr = "the licensing service grants {int} seconds of grace when a capability is removed")]
+#[when(expr = "the licensing service grants {int} seconds of grace when a capability is removed")]
 async fn capability_removal_grace(world: &mut ScenarioWorld, seconds: u64) {
     world
         .licensing_service
@@ -306,51 +378,85 @@ async fn permits_for_full_grace(
     after: String,
     saved: String,
 ) {
+    permit_for_full_grace(world, &[capability], &after, saved).await;
+}
+
+/// Every node keeps every capability the table names permitted under one transition, the same one
+/// for all of them, whose grace is exactly the signed capability removal grace and began no
+/// earlier than the instant saved as `after`: one decision removed them together.
+#[then(
+    expr = "every node permits these capabilities under one transition for a full grace that \
+            began after placeholder {string}, saved as placeholder {string}"
+)]
+async fn permits_all_for_full_grace(
+    world: &mut ScenarioWorld,
+    after: String,
+    saved: String,
+    #[step] step: &Step,
+) {
+    let capabilities = tabled_capabilities(step);
+    permit_for_full_grace(world, &capabilities, &after, saved).await;
+}
+
+/// Asserts on every node that one transition keeps all of `capabilities` permitted for exactly the
+/// signed grace, which began no earlier than the instant saved as `after`, and saves that
+/// transition and its deadline as `saved`.
+async fn permit_for_full_grace(
+    world: &mut ScenarioWorld,
+    capabilities: &[String],
+    after: &str,
+    saved: String,
+) {
     let after = public_license_timestamp(
         world
             .placeholders
-            .get(&after)
+            .get(after)
             .verified("an earlier step saved the instant the grace follows"),
     );
     let grace = signed_capability_grace(world).await;
     let mut agreed: Option<SavedGrace> = None;
     for node in world.cluster().node_ids() {
-        let described = describe_until(world, &node, "a permitted capability", |described| {
-            described.permits_under_one_transition(&capability)
+        let described = describe_until(world, &node, "permitted capabilities", |described| {
+            described.permits_all_under_one_transition(capabilities)
         })
         .await;
-        let permitted = described
-            .capability(&capability)
-            .verified("the description above lists the capability");
-        let transition = described
-            .only_transition_of(&capability)
-            .verified("the description above holds one transition of the capability");
-        let started_at = row_time(transition, "started_at");
-        let deadline = row_time(transition, "deadline");
-        assert!(
-            started_at >= after,
-            "node '{node}' started the grace at {started_at}, before {after}"
-        );
-        assert_eq!(
-            deadline.signed_duration_since(started_at),
-            grace,
-            "node '{node}' committed a grace other than the signed one: {transition:?}"
-        );
-        assert_eq!(
-            row_time(permitted, "permitted_until"),
-            row_time(transition, "effective_until"),
-            "node '{node}' permits the capability until another instant than its transition"
-        );
-        let observed = SavedGrace {
-            transition_id: transition
-                .get("transition_id")
-                .verified("every transition row names its transition")
-                .clone(),
-            deadline: deadline.to_rfc3339(),
-        };
-        match &agreed {
-            Some(first) => assert_eq!(&observed, first, "node '{node}' disagrees on the grace"),
-            None => agreed = Some(observed),
+        for capability in capabilities {
+            let permitted = described
+                .capability(capability)
+                .verified("the description above lists the capability");
+            let transition = described
+                .only_transition_of(capability)
+                .verified("the description above holds one transition of the capability");
+            let started_at = row_time(transition, "started_at");
+            let deadline = row_time(transition, "deadline");
+            assert!(
+                started_at >= after,
+                "node '{node}' started the grace of {capability} at {started_at}, before {after}"
+            );
+            assert_eq!(
+                deadline.signed_duration_since(started_at),
+                grace,
+                "node '{node}' committed a grace other than the signed one: {transition:?}"
+            );
+            assert_eq!(
+                row_time(permitted, "permitted_until"),
+                row_time(transition, "effective_until"),
+                "node '{node}' permits {capability} until another instant than its transition"
+            );
+            let observed = SavedGrace {
+                transition_id: transition
+                    .get("transition_id")
+                    .verified("every transition row names its transition")
+                    .clone(),
+                deadline: deadline.to_rfc3339(),
+            };
+            match &agreed {
+                Some(first) => assert_eq!(
+                    &observed, first,
+                    "node '{node}' disagrees on the grace of {capability}"
+                ),
+                None => agreed = Some(observed),
+            }
         }
     }
     let agreed = agreed.verified("the cluster has at least one node");
@@ -358,6 +464,13 @@ async fn permits_for_full_grace(
         saved,
         serde_json::to_string(&agreed).assured("a grace serializes"),
     );
+}
+
+/// Moves the cluster's licensing clock just past the deadline of the grace saved as `saved`.
+#[when(expr = "the cluster licensing clock passes the deadline of placeholder {string}")]
+fn pass_saved_grace(world: &mut ScenarioWorld, saved: String) {
+    let deadline = saved_grace(world, &saved).deadline();
+    super::set_licensing_clock_after(world, deadline);
 }
 
 /// Every node keeps `capability` permitted until the deadline saved earlier, under the same

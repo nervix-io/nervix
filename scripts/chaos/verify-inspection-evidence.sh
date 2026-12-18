@@ -174,7 +174,7 @@ jq -n \
                       and .fields.branch_name == $branch
                       and (.fields.profile_version | type) == "number" and .fields.profile_version >= $version)
               then empty else "the \($label) holds no profile of version \($version) or later for \($branch)" end ];
-    def dedup_keys: [.rows[] | select(.section == "keys") | {branch, key: .fields.key_1}] | unique;
+    def dedup_keys: [.rows[] | select(.section == "keys") | {branch, key: .fields.dedup_key}] | unique;
     def durable_key_failures($milestone):
         read_label as $label
         | ((($milestone | dedup_keys) - dedup_keys)) as $lost

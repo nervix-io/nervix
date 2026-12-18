@@ -394,8 +394,9 @@ Feature: Graceful shutdown
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id MAX TIME 10m
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
@@ -779,8 +780,9 @@ Feature: Graceful shutdown
           PARAMETRIZED BY by_shutdown_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA shutdown_order_dedup_key (order_id I64);
       CREATE DEDUPLICATOR shutdown_order_dedup FROM shutdown_orders
-        DEDUPLICATE ON input.order_id
+        DEDUPLICATE ON SCHEMA shutdown_order_dedup_key INHERIT order_id
         MAX TIME 10m
         PARAMETRIZED BY by_shutdown_tenant
         TO shutdown_unique_orders
@@ -1726,8 +1728,9 @@ Feature: Graceful shutdown
         SET transaction_id = message.transaction_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id
         MAX TIME 10m
         PARAMETRIZED BY by_source_txns
         TO deduped

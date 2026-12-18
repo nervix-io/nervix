@@ -22,7 +22,9 @@ use meticulous::ResultExt as _;
 use nervix_crypto::secret::SecretBytes;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use uuid::Uuid;
 
+use super::azure::{AzureAlgorithm, AzureKeyId, MAX_KEY_ID_BYTES};
 use crate::{
     derivation::{Context, derive},
     document::SyntaxCategory,
@@ -98,6 +100,8 @@ const fn base64_len(bytes: usize) -> usize {
     )
 )]
 const LARGEST_DOCUMENT_BYTES: usize = 3 * 2 * MAX_NAME_BYTES
+    + MAX_KEY_ID_BYTES
+    + 36 // The canonical tenant UUID text.
     + base64_len(MAX_WRAPPED_SECRET_BYTES)
     + base64_len(BINDING_LEN)
     + DOCUMENT_FRAME_BYTES;
@@ -121,12 +125,15 @@ const _: () = assert!(LARGEST_DOCUMENT_BYTES <= MAX_DOCUMENT_BYTES);
 pub enum AuthorityKind {
     /// A local key-encryption key a provider of kind `local` declares.
     Local,
+    /// A versioned RSA key in Azure Key Vault.
+    AzureKeyVault,
 }
 
 impl AuthorityKind {
     fn tag(self) -> u8 {
         match self {
             Self::Local => 1,
+            Self::AzureKeyVault => 5,
         }
     }
 }
@@ -158,6 +165,13 @@ pub enum AuthorityRecord {
         key: Name,
         algorithm: LocalAlgorithm,
     },
+    AzureKeyVault {
+        provider: Name,
+        key: Name,
+        tenant: Uuid,
+        kid: AzureKeyId,
+        algorithm: AzureAlgorithm,
+    },
 }
 
 impl AuthorityRecord {
@@ -165,6 +179,7 @@ impl AuthorityRecord {
     pub fn kind(&self) -> AuthorityKind {
         match self {
             Self::Local { .. } => AuthorityKind::Local,
+            Self::AzureKeyVault { .. } => AuthorityKind::AzureKeyVault,
         }
     }
 
@@ -172,7 +187,7 @@ impl AuthorityRecord {
     #[must_use]
     pub fn provider(&self) -> &Name {
         match self {
-            Self::Local { provider, .. } => provider,
+            Self::Local { provider, .. } | Self::AzureKeyVault { provider, .. } => provider,
         }
     }
 
@@ -180,7 +195,7 @@ impl AuthorityRecord {
     #[must_use]
     pub fn key(&self) -> &Name {
         match self {
-            Self::Local { key, .. } => key,
+            Self::Local { key, .. } | Self::AzureKeyVault { key, .. } => key,
         }
     }
 
@@ -189,6 +204,7 @@ impl AuthorityRecord {
     pub fn algorithm(&self) -> &'static str {
         match self {
             Self::Local { algorithm, .. } => <&'static str>::from(*algorithm),
+            Self::AzureKeyVault { algorithm, .. } => <&'static str>::from(*algorithm),
         }
     }
 
@@ -196,15 +212,23 @@ impl AuthorityRecord {
     /// with its length or of a fixed width, so equal records and only equal records share it.
     pub(crate) fn encoded(&self) -> Vec<u8> {
         let mut encoded = vec![self.kind().tag()];
+        push_name(&mut encoded, self.provider());
+        push_name(&mut encoded, self.key());
         match self {
-            Self::Local {
-                provider,
-                key,
+            Self::Local { algorithm, .. } => encoded.push(algorithm.tag()),
+            Self::AzureKeyVault {
+                tenant,
+                kid,
                 algorithm,
+                ..
             } => {
-                push_name(&mut encoded, provider);
-                push_name(&mut encoded, key);
-                encoded.push(algorithm.tag());
+                let algorithm_tag = match algorithm {
+                    AzureAlgorithm::RsaOaep256 => 1,
+                };
+                encoded.push(algorithm_tag);
+                encoded.extend_from_slice(tenant.as_bytes());
+                // The identifier is the last member and occupies the remaining bytes.
+                encoded.extend_from_slice(kid.as_str().as_bytes());
             }
         }
         encoded
@@ -396,6 +420,8 @@ pub enum WrappedMetadataError {
         kind: AuthorityKind,
         algorithm: String,
     },
+    #[error("the wrapped metadata document has an invalid Azure Key Vault authority")]
+    InvalidAzureAuthority,
     #[error("the wrapped metadata document's {member} is not standard base64")]
     NotBase64 { member: Member },
     #[error(
@@ -424,6 +450,24 @@ struct RawAuthority {
     provider: String,
     key: String,
     algorithm: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    tenant: Option<Uuid>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    kid: Option<String>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 /// A wrapped metadata secret with everything needed to open it and to check that it is the secret
@@ -463,13 +507,22 @@ impl WrappedMetadata {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let engine = base64::engine::general_purpose::STANDARD;
+        let authority = &self.association.authority;
+        let (tenant, kid) = match authority {
+            AuthorityRecord::Local { .. } => (None, None),
+            AuthorityRecord::AzureKeyVault { tenant, kid, .. } => {
+                (Some(*tenant), Some(kid.as_str().to_owned()))
+            }
+        };
         let raw = RawDocument {
             scope: self.association.scope.as_str().to_owned(),
             authority: RawAuthority {
-                kind: self.association.authority.kind().as_ref().to_owned(),
-                provider: self.association.authority.provider().as_str().to_owned(),
-                key: self.association.authority.key().as_str().to_owned(),
-                algorithm: self.association.authority.algorithm().to_owned(),
+                kind: authority.kind().as_ref().to_owned(),
+                provider: authority.provider().as_str().to_owned(),
+                key: authority.key().as_str().to_owned(),
+                algorithm: authority.algorithm().to_owned(),
+                tenant,
+                kid,
             },
             wrapped: engine.encode(self.wrapped.as_bytes()),
             binding: engine.encode(self.binding.0),
@@ -576,6 +629,9 @@ impl RawAuthority {
         let key = name(&self.key, Member::Key)?;
         match kind {
             AuthorityKind::Local => {
+                if self.tenant.is_some() || self.kid.is_some() {
+                    return Err(Report::new(WrappedMetadataError::InvalidAzureAuthority));
+                }
                 let algorithm = match LocalAlgorithm::from_str(&self.algorithm) {
                     Ok(algorithm) => algorithm,
                     Err(error) => {
@@ -590,6 +646,26 @@ impl RawAuthority {
                 Ok(AuthorityRecord::Local {
                     provider,
                     key,
+                    algorithm,
+                })
+            }
+            AuthorityKind::AzureKeyVault => {
+                let algorithm = AzureAlgorithm::from_str(&self.algorithm).map_err(|_| {
+                    Report::new(WrappedMetadataError::UnsupportedAlgorithm {
+                        kind,
+                        algorithm: self.algorithm,
+                    })
+                })?;
+                let tenant = self.tenant.filter(|id| !id.is_nil());
+                let kid = self.kid.as_deref().and_then(AzureKeyId::parse);
+                let (Some(tenant), Some(kid)) = (tenant, kid) else {
+                    return Err(Report::new(WrappedMetadataError::InvalidAzureAuthority));
+                };
+                Ok(AuthorityRecord::AzureKeyVault {
+                    provider,
+                    key,
+                    tenant,
+                    kid,
                     algorithm,
                 })
             }

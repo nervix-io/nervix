@@ -557,10 +557,21 @@ pub(in crate::registry) fn classify_quiesce(
         let (change_level, state_resets) = match candidate.get(key) {
             Some(candidate_model) => {
                 let aspects = base_model.change_aspects_against(candidate_model);
-                if aspects.is_empty() {
+                let mut purges = aspects.state_purges();
+                if deduplicator_key_schema_changed(base, candidate, base_model, candidate_model)
+                    && !purges.contains(&StatePurge::DeduplicatorKeyspace)
+                {
+                    purges.push(StatePurge::DeduplicatorKeyspace);
+                }
+                if aspects.is_empty() && purges.is_empty() {
                     continue;
                 }
-                (aspects.quiesce_level(), aspects.state_purges())
+                let level = if purges.contains(&StatePurge::DeduplicatorKeyspace) {
+                    aspects.quiesce_level().max(QuiesceLevel::EntityPause)
+                } else {
+                    aspects.quiesce_level()
+                };
+                (level, purges)
             }
             None => (ModelChangeAspect::EntityDropped.quiesce_level(), Vec::new()),
         };
@@ -623,4 +634,20 @@ pub(in crate::registry) fn classify_quiesce(
         affected_entities,
         changed,
     }
+}
+
+fn deduplicator_key_schema_changed(
+    base: &ModelIndex,
+    candidate: &ModelIndex,
+    before: &Model,
+    after: &Model,
+) -> bool {
+    let (Model::Deduplicator(before), Model::Deduplicator(after)) = (before, after) else {
+        return false;
+    };
+    base.configured::<nervix_models::CreateSchema>(&before.deduplicate_on.schema)
+        .map(|schema| &schema.fields)
+        != candidate
+            .configured::<nervix_models::CreateSchema>(&after.deduplicate_on.schema)
+            .map(|schema| &schema.fields)
 }

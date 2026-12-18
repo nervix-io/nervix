@@ -238,8 +238,9 @@ Feature: Physical infrastructure deadlines under domain pacing
           PARAMETRIZED BY physical_wait_by_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA physical_wait_processor_key (id STRING);
       CREATE DEDUPLICATOR physical_wait_processor FROM physical_wait_pending
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA physical_wait_processor_key INHERIT id
         MAX TIME 1h
         PARAMETRIZED BY physical_wait_by_tenant
         USING MATERIALIZED STATE physical_wait_preferences REQUIRED WAIT
