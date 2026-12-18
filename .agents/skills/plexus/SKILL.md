@@ -127,6 +127,8 @@ For deduplicator keys and retained window state, read [Runtime Nodes → Inspect
 and [Inspect Retained Window State](../../../docs/src/processors.md#inspect-retained-window-state).
 Follow those sections for sensitive argument projection, branch selectors, paging and the distinction
 between retained rows and window metadata; use each processor's `DESCRIBE` for a count summary.
+Deduplicator state shows the fields of the named key schema in schema order. The last column is the
+first-seen time, named `seen_at` or its first free numbered suffix when a key field already uses it.
 For inspections while partitions change, also read [Relay → Changing the partition count](../../../docs/src/relay.md#changing-the-partition-count)
 before interpreting a key's partition or retrying a raced inspection.
 For carried inference tensors, read [Runtime Nodes → Inspect Carried Inference State](../../../docs/src/processors.md#inspect-carried-inference-state)
@@ -778,6 +780,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   ingestor, reingestor, generator, and placement ALTER statements.
   Include every dependent wire, internal, codec, and node mutation required for the candidate graph
   to validate in the same transaction.
+- Declare a deduplicator key with `DEDUPLICATE ON SCHEMA <schema>` followed by `INHERIT`, ordered
+  `SET` assignments, or both. Use the schema's field names and exact types. Bare right-hand names
+  and `input.field` read the original record. `output.field` reads a key field initialized earlier.
+  A change to the key definition, including a field rename, clears its history after the pause.
+  Use `SET LABELS` for changes to the schema's descriptive labels.
 - Treat JSON, CBOR, and AVRO wire schemas as distinct entity kinds. Their names may coincide, so
   creation, alteration and addressing must select the exact format. For codec reference syntax,
   follow `Schemas And Codecs` → `Codecs`; its head supplies the wire format.

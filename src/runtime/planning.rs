@@ -935,9 +935,8 @@ fn bind_processor_template_programs(
                 *compiled_key_program = Some(
                     compile_deduplicator_key_program(
                         &processor.processor,
-                        &processor.input_relays,
                         deduplicate_on,
-                        primary_schema.arrow_schema(),
+                        primary_schema,
                         udfs,
                         vm_settings,
                     )

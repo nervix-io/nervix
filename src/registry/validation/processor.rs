@@ -35,7 +35,7 @@ use petgraph::{graph::DiGraph, prelude::NodeIndex};
 mod deduplicator_key;
 mod sketch;
 
-pub(in crate::registry) use deduplicator_key::deduplicator_key_types;
+use deduplicator_key::validate_deduplicator_key;
 
 use crate::registry::{
     error::RegistryError,
@@ -1104,7 +1104,7 @@ pub(in crate::registry) fn ensure_deduplicator_key_compiles(
             reason: "deduplicator input requires at least one input relay".to_string(),
         }));
     };
-    deduplicator_key_types(domain, identifier, models, deduplicator, primary_schema)?;
+    validate_deduplicator_key(domain, identifier, models, deduplicator, primary_schema)?;
     Ok(())
 }
 

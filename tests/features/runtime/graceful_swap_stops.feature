@@ -132,8 +132,9 @@ Feature: A change stops the parts it replaces without cutting what they hold
           PARAMETRIZED BY by_swap_tenant
           SET tenant = input.tenant
           FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+      CREATE IF NOT EXISTS SCHEMA swap_dedup_key (event_id STRING);
       CREATE DEDUPLICATOR swap_dedup FROM swap_regrouped
-        DEDUPLICATE ON input.event_id
+        DEDUPLICATE ON SCHEMA swap_dedup_key INHERIT event_id
         MAX TIME 10m
         PARAMETRIZED BY by_swap_tenant
         TO swap_delivered INHERIT ALL FLUSH IMMEDIATE;
@@ -154,7 +155,7 @@ Feature: A change stops the parts it replaces without cutting what they hold
       """
       BEGIN;
       ALTER REINGESTOR swap_regroup SET FILTER WHERE input.event_id != 'none';
-      ALTER DEDUPLICATOR swap_dedup SET DEDUPLICATE ON input.content;
+      ALTER DEDUPLICATOR swap_dedup SET DEDUPLICATE ON SCHEMA swap_dedup_key SET event_id = input.content;
       COMMIT;
       """
     Then the background Plexus execution fails with "injected entity-level schedule apply failure"
@@ -245,8 +246,9 @@ Feature: A change stops the parts it replaces without cutting what they hold
               tenant = relay_state.swap_state.tenant,
               content = relay_state.swap_state.content
           FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+      CREATE IF NOT EXISTS SCHEMA swap_dedup_key (event_id STRING);
       CREATE DEDUPLICATOR swap_dedup FROM swap_generated
-        DEDUPLICATE ON input.event_id
+        DEDUPLICATE ON SCHEMA swap_dedup_key INHERIT event_id
         MAX TIME 10m
         PARAMETRIZED BY by_swap_tenant
         TO swap_delivered INHERIT ALL FLUSH IMMEDIATE;
@@ -293,7 +295,7 @@ Feature: A change stops the parts it replaces without cutting what they hold
               tenant = relay_state.swap_state.tenant,
               content = 'replaced'
           FLUSH IMMEDIATE;
-      ALTER DEDUPLICATOR swap_dedup SET DEDUPLICATE ON input.content;
+      ALTER DEDUPLICATOR swap_dedup SET DEDUPLICATE ON SCHEMA swap_dedup_key SET event_id = input.content;
       COMMIT;
       """
     Then the background Plexus execution fails with "injected entity-level schedule apply failure"

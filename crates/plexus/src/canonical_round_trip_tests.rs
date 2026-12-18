@@ -555,8 +555,8 @@ fn calls_and_scopes_named_like_clause_keywords_round_trip_in_every_region() {
         "CREATE JUNCTION peaks FROM sensors WHERE (max(input.readings) > 10) FILTER WHERE \
          (output.total > 0) UNPARAMETRIZED TO alerts INHERIT ALL FLUSH IMMEDIATE;",
         "CREATE DEDUPLICATOR distinct_peaks FROM sensors FILTER WHERE max(input.readings) > 0 \
-         DEDUPLICATE ON max(input.readings), input.id MAX TIME 10m UNPARAMETRIZED TO \
-         distinct_readings INHERIT ALL FLUSH IMMEDIATE;",
+         DEDUPLICATE ON SCHEMA remembered INHERIT id SET peak = max(input.readings) MAX TIME 10m \
+         UNPARAMETRIZED TO distinct_readings INHERIT ALL FLUSH IMMEDIATE;",
         "CREATE REORDERER peaks_in_order FROM sensors BY (max(input.readings)) MAX TIME 10s \
          UNPARAMETRIZED TO ordered_readings INHERIT ALL FLUSH IMMEDIATE;",
         "CREATE CORRELATOR suffix_matches LEFT FROM sensors WHERE (right(left.name, 2) = \
@@ -565,8 +565,8 @@ fn calls_and_scopes_named_like_clause_keywords_round_trip_in_every_region() {
          UNPARAMETRIZED TO matched SET id = left.id FLUSH IMMEDIATE;",
         "ALTER JUNCTION peaks SET FILTER WHERE concat(input.name, replace(input.name, 'a', 'b')) \
          != '', ADD FROM labels WHERE max(input.readings) > output.total, SET DETACHED;",
-        "ALTER DEDUPLICATOR distinct_peaks SET DEDUPLICATE ON input.id, replace(input.name, 'a', \
-         'b'), SET MAX TIME 20m;",
+        "ALTER DEDUPLICATOR distinct_peaks SET DEDUPLICATE ON SCHEMA remembered INHERIT id SET \
+         name = replace(input.name, 'a', 'b'), SET MAX TIME 20m;",
     ] {
         let statement = parse_client_statement(source)
             .unwrap_or_else(|error| panic!("{source}\nmust parse: {error:?}"));

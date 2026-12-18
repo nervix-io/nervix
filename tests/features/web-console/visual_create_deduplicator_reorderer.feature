@@ -9,6 +9,7 @@ Feature: Web console visual deduplicator and reorderer creation
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA visual_dedup_event (tenant STRING, event_id STRING, message STRING, note STRING);
       CREATE SCHEMA visual_dedup_key (tenant STRING);
+      CREATE SCHEMA visual_event_key (event_id STRING);
       CREATE PARAMETRIZER visual_dedup_tenant SCHEMA visual_dedup_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE WIRE JSON SCHEMA visual_dedup_wire MODE STRICT (tenant string, event_id string, message string, note string);
       CREATE WIRE JSON CODEC visual_dedup_codec FROM WIRE SCHEMA visual_dedup_wire TO SCHEMA visual_dedup_event;
@@ -33,7 +34,10 @@ Feature: Web console visual deduplicator and reorderer creation
     And selector ".create-processor-input .create-choice-search" is filled with "visual_dedup_input"
     Then selector ".create-processor-input [data-value='visual_dedup_input']" exists
     When selector ".create-processor-input [data-value='visual_dedup_input']" is clicked
-    And selector ".create-processor-key-expression" is filled with "input.event_id"
+    And selector ".create-processor-key-schema .create-choice-search" is filled with "visual_event_key"
+    Then selector ".create-processor-key-schema [data-value='visual_event_key']" exists
+    When selector ".create-processor-key-schema [data-value='visual_event_key']" is clicked
+    And selector ".create-processor-key-expression" is filled with "event_id = input.event_id"
     And selector ".create-processor-max-time" is filled with "10m"
     And selector ".create-processor-route-relay .create-choice-search" is filled with "visual_dedup_output"
     Then selector ".create-processor-route-relay [data-value='visual_dedup_output']" exists
@@ -41,7 +45,7 @@ Feature: Web console visual deduplicator and reorderer creation
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
     Then selector ".create-preview" contains "CREATE DEDUPLICATOR visual_dedup_stage"
-    And selector ".create-preview" contains "DEDUPLICATE ON input.event_id MAX TIME 10m PARAMETRIZED BY visual_dedup_tenant"
+    And selector ".create-preview" contains "DEDUPLICATE ON SCHEMA visual_event_key SET event_id = input.event_id MAX TIME 10m PARAMETRIZED BY visual_dedup_tenant"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -174,6 +178,7 @@ Feature: Web console visual deduplicator and reorderer creation
       CREATE SCHEMA visual_check_event (tenant STRING, event_id STRING, message STRING);
       CREATE SCHEMA visual_check_other (tenant STRING, message STRING);
       CREATE SCHEMA visual_check_key (tenant STRING);
+      CREATE SCHEMA visual_check_event_key (event_id STRING, message STRING);
       CREATE PARAMETRIZER visual_check_tenant SCHEMA visual_check_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY visual_check_input SCHEMA visual_check_event PARAMETRIZED BY visual_check_tenant;
       CREATE RELAY visual_check_second SCHEMA visual_check_event PARAMETRIZED BY visual_check_tenant;
@@ -206,11 +211,18 @@ Feature: Web console visual deduplicator and reorderer creation
     When selector ".create-processor-route-relay [data-value='visual_check_output']" is clicked
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-submit" is clicked
-    Then selector ".create-validation" contains "DEDUPLICATE ON expression 1"
-    When selector ".create-processor-key-expression" is filled with "input.event_id +"
+    Then selector ".create-validation" contains "Choose a key schema"
+    When selector ".create-processor-key-schema .create-choice-search" is filled with "visual_check_event_key"
+    Then selector ".create-processor-key-schema [data-value='visual_check_event_key']" exists
+    When selector ".create-processor-key-schema [data-value='visual_check_event_key']" is clicked
     And selector ".create-submit" is clicked
-    Then selector ".create-validation" contains "DEDUPLICATE ON expression 1"
-    When selector ".create-processor-key-expression" is filled with "input.missing_field"
+    Then selector ".create-validation" contains "DEDUPLICATE ON assignment 1"
+    When selector ".create-processor-key-expression" is filled with "event_id = input.event_id +"
+    And selector ".create-submit" is clicked
+    Then selector ".create-validation" contains "DEDUPLICATE ON assignment 1"
+    When selector ".create-processor-key-expression" is filled with "event_id = input.missing_field"
+    And selector ".create-processor-add-key" is clicked
+    And selector ".create-processor-key-expression" is filled with "message = lower(input.message)"
     And selector ".create-submit" is clicked
     Then selector ".create-validation" contains "MAX TIME"
     When selector ".create-processor-max-time" is filled with "10m"
@@ -232,11 +244,10 @@ Feature: Web console visual deduplicator and reorderer creation
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Failed"
     And selector ".create-error" contains "missing_field"
-    When selector ".create-processor-key-expression" is filled with "input.event_id"
-    And selector ".create-processor-add-key" is clicked
-    And selector ".create-processor-key-expression" is filled with "lower(input.message)"
-    And selector ".create-processor-key-up" is clicked
-    Then selector ".create-preview" contains "FROM visual_check_input, visual_check_second ATTACHED DEDUPLICATE ON lower(input.message), input.event_id MAX TIME 10m"
+    When selector ".create-processor-key-up" is clicked
+    And selector ".create-processor-key-list [data-key='1']" is clicked
+    And selector ".create-processor-key-expression" is filled with "event_id = input.event_id"
+    Then selector ".create-preview" contains "FROM visual_check_input, visual_check_second ATTACHED DEDUPLICATE ON SCHEMA visual_check_event_key SET message = lower(input.message), event_id = input.event_id MAX TIME 10m"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -244,7 +255,9 @@ Feature: Web console visual deduplicator and reorderer creation
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".terminal" contains
       """
-      DEDUPLICATE ON lower(input.message), input.event_id
+      DEDUPLICATE ON SCHEMA visual_check_event_key
+        SET message = lower(input.message),
+            event_id = input.event_id
         MAX TIME 10m
       """
 

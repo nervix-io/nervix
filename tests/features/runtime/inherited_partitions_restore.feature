@@ -30,8 +30,9 @@ Feature: Inherited topology and provenance survive a native backup and restore
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA distinct_events_key (seq I64);
       CREATE DEDUPLICATOR distinct_events FROM events
-        DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY by_tenant
+        DEDUPLICATE ON SCHEMA distinct_events_key INHERIT seq MAX TIME 10m PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER inherited_writer FROM unique_events INSTANCES PER PARTITION
         TO broker TOPIC 'growing_output_{{test_id}}'
@@ -142,7 +143,7 @@ Feature: Inherited topology and provenance survive a native backup and restore
     And the current leader node is saved as placeholder "leader"
     Given the restore coordinator uses remote placement in a multi-node cluster
     When the CLI restores "domain {{domain}} --resume" from "inherited-topology.nvxb" on node "{{leader}}" reporting JSON
-    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 11 models
+    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 12 models
     And the CLI restore reports no warnings
     And within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
     And within "60s" every instance of emitter "inherited_writer" reports running on its scheduled owner

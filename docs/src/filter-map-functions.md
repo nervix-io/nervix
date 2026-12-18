@@ -244,7 +244,7 @@ message, the record reports the first. The scope is the one error record every e
 | `error.external_code` | optional `STRING` | The outside system's own code for a refusal, such as a PostgreSQL SQLSTATE; null for every expression failure |
 | `error.message` | `STRING` | The message above. It never contains a value of the message, except as the [regular expressions](#regular-expressions) section describes |
 | `error.operation` | `STRING` | The clause that failed, such as `set`, `inherit`, `route_where`, `filter_where`, `source_where`, `values`, `invoke`, or a deduplicator's or reorderer's key, `deduplicate` or `reorder` |
-| `error.operation_index` | optional `U32` | The zero-based position of the failed assignment, counting `INHERIT` fields first, or of the failed `DEDUPLICATE ON` or `BY` key part, or null for a `WHERE` |
+| `error.operation_index` | optional `U32` | The zero-based position of the failed assignment, counting `INHERIT` fields first, or of the failed `DEDUPLICATE ON` assignment in written order or `BY` key part, or null for a `WHERE` |
 | `error.fields` | `VEC<STRING>` | The assigned field, if any, and every field the failed expression reads |
 | `error.occurred_at` | `DATETIME` | The execution's domain time |
 | `error.payload` | optional `BYTES`, `SENSITIVE` | The bytes a transport payload's codec refused (the value that failed, for a payload read value by value) or of a payload its `RATE LIMIT` refused, offered to its ingestor's own arms; null for every expression failure |
@@ -372,8 +372,8 @@ A statement reads an expression it embeds for as long as the expression can go o
 statement's next clause begins where it cannot, so an expression needs no parentheses to end. After
 `WHERE input.total > 10`, a `TO`, `MAX TIME`, or correlator `RIGHT FROM` continues no expression,
 so it begins the next clause. A word written where an operand, a call, or a field belongs is part of
-the expression, whatever keyword it spells: in `DEDUPLICATE ON max(input.readings), max MAX TIME 10m`
-the first `max` is a call, the second a field, and the third begins `MAX TIME`, and a correlator's
+the expression, whatever keyword it spells: in `DEDUPLICATE ON SCHEMA peak_key SET max = max(input.readings) MAX TIME 10m`
+the first `max` is a field, the second a call, and the third begins `MAX TIME`, and a correlator's
 left input can test `right(left.name, 2) = right` before its `RIGHT FROM`.
 
 When the expression goes on with a token and then cannot finish, as an `IN (` that is never closed

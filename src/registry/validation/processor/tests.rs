@@ -375,10 +375,11 @@ fn apply_batch_accepts_processor_from_where() {
 
         CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
         CREATE RELAY deduped_metrics SCHEMA metric UNPARAMETRIZED;
+        CREATE SCHEMA metric_key (source STRING);
 
         CREATE DEDUPLICATOR dedup_metrics
           FROM raw_metrics WHERE input.value >= 0
-          DEDUPLICATE ON input.source
+          DEDUPLICATE ON SCHEMA metric_key INHERIT source
           MAX TIME 10m
           UNPARAMETRIZED
           TO deduped_metrics INHERIT ALL FLUSH IMMEDIATE;
@@ -406,10 +407,11 @@ fn apply_batch_rejects_non_boolean_processor_from_where() {
 
         CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
         CREATE RELAY deduped_metrics SCHEMA metric UNPARAMETRIZED;
+        CREATE SCHEMA metric_key (source STRING);
 
         CREATE DEDUPLICATOR dedup_metrics
           FROM raw_metrics WHERE input.value
-          DEDUPLICATE ON input.source
+          DEDUPLICATE ON SCHEMA metric_key INHERIT source
           MAX TIME 10m
           UNPARAMETRIZED
           TO deduped_metrics INHERIT ALL FLUSH IMMEDIATE;
@@ -446,10 +448,11 @@ fn apply_batch_rejects_processor_from_where_unavailable_scope() {
 
         CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
         CREATE RELAY deduped_metrics SCHEMA metric UNPARAMETRIZED;
+        CREATE SCHEMA metric_key (source STRING);
 
         CREATE DEDUPLICATOR dedup_metrics
           FROM raw_metrics WHERE branch.value >= 0
-          DEDUPLICATE ON input.source
+          DEDUPLICATE ON SCHEMA metric_key INHERIT source
           MAX TIME 10m
           UNPARAMETRIZED
           TO deduped_metrics INHERIT ALL FLUSH IMMEDIATE;
@@ -535,10 +538,11 @@ fn apply_batch_accepts_unconditional_processor_output_route() {
                     )))
                     .with_flush_policy(FlushPolicy::Immediate),
                     parametrized_by: NodeParametrization::unparametrized(),
-                    deduplicate_on: vec![
-                        nervix_plexus::parse_expression("input.value")
-                            .expect("deduplicate expression must parse"),
-                    ],
+                    deduplicate_on: nervix_models::ProcessorKey {
+                        schema: named("event_schema"),
+                        inherit: Some(nervix_models::Inheritance::All),
+                        assignments: Vec::new(),
+                    },
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
                     filter_where: None,
@@ -698,10 +702,11 @@ fn apply_batch_rejects_multiple_deduplicator_inputs_with_different_schemas() {
                     output_routes: (ProcessorOutputs::single(named("deduped")))
                         .with_flush_policy(FlushPolicy::Immediate),
                     parametrized_by: NodeParametrization::unparametrized(),
-                    deduplicate_on: vec![
-                        nervix_plexus::parse_expression("input.value")
-                            .expect("deduplicate expression must parse"),
-                    ],
+                    deduplicate_on: nervix_models::ProcessorKey {
+                        schema: named("event_schema"),
+                        inherit: Some(nervix_models::Inheritance::All),
+                        assignments: Vec::new(),
+                    },
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
                     filter_where: None,
@@ -773,6 +778,40 @@ fn apply_batch_rejects_incompatible_junction_stream_schemas() {
 }
 
 #[test]
+fn named_keys_validate_construction_before_the_graph_is_committed() {
+    for (construction, accepted) in [
+        ("INHERIT ALL", true),
+        ("INHERIT ALL EXCEPT id SET id = input.id", true),
+        ("INHERIT id, secret", true),
+        ("INHERIT secret SET id = input.id, id = output.id", true),
+        ("INHERIT secret SET id = output.id", false),
+        ("INHERIT secret SET id = branch.id", false),
+        ("INHERIT secret SET id = input.wide", false),
+        ("INHERIT secret SET id = input.maybe", false),
+        ("INHERIT secret", false),
+        (
+            "INHERIT secret SET id = input.id, scratch = input.secret",
+            false,
+        ),
+    ] {
+        let graph = format!(
+            "CREATE SCHEMA event (id I16, wide I64, maybe I16 OPTIONAL, secret STRING SENSITIVE);
+             CREATE SCHEMA key_fields (id I16, secret STRING SENSITIVE, scratch STRING OPTIONAL);
+             CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
+             CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
+             CREATE DEDUPLICATOR remember FROM incoming DEDUPLICATE ON SCHEMA key_fields
+               {construction} MAX TIME 1m UNPARAMETRIZED TO outgoing INHERIT ALL FLUSH IMMEDIATE;"
+        );
+        let (domain, models) = example_graph_models("named key construction", &graph);
+        let path = temp_db_path();
+        let registry = Registry::open(&path).expect("registry should open");
+        let result = registry.apply_batch(&domain, models);
+        assert_eq!(result.is_ok(), accepted, "{construction}: {result:?}");
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+#[test]
 fn apply_batch_rejects_deduplicator_field_missing_from_schema() {
     let path = temp_db_path();
     let registry = Registry::open(&path).expect("registry should open");
@@ -800,7 +839,7 @@ fn apply_batch_rejects_deduplicator_field_missing_from_schema() {
 
     assert!(matches!(
         err.current_context(),
-        RegistryError::InvalidModel { .. }
+        RegistryError::DeduplicatorKey { .. }
     ));
     assert!(format!("{err}").contains("DEDUPLICATE ON compile failed"));
 

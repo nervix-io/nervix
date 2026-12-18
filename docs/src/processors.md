@@ -280,13 +280,17 @@ backpressure until the gate is released.
 
 ## Deduplicator
 
-Deduplication expressions are structured and evaluated in source order:
+Name the fields Nervix should remember in a schema. The deduplicator constructs one key in that
+schema for each input record. For example, a notification is a repeat if the tenant and event ID
+both match an earlier notification in the same branch.
 
 ```plexus
+CREATE SCHEMA notification_key (tenant STRING, event_id STRING);
+
 CREATE DEDUPLICATOR unique_notifications
   FROM notifications
   FILTER WHERE input.active
-  DEDUPLICATE ON input.tenant, input.event_id
+  DEDUPLICATE ON SCHEMA notification_key INHERIT tenant, event_id
   MAX TIME 10m
   PARAMETRIZED BY by_tenant
   TO unique_events
@@ -311,12 +315,19 @@ branch in it. A branch that moves to another node or partition, or stops and sta
 is the same branch and keeps its deduplicator's keys. Unparametrized work has no branch to end, so
 its one deduplicator keeps each key for `MAX TIME`.
 
-A row's key is the list of values its `DEDUPLICATE ON` expressions compute, in written order. A part
-that evaluates to null, such as an optional field that holds no value, is a value like any other:
-rows whose keys are equal, nulls included, are repeats. A part that cannot be computed, such as a
-division by zero, is not a value. Its row fails alone with an `evaluation` error of operation
-`deduplicate`, whose `error.operation_index` is the failing part's zero-based position and whose
-`error.fields` are the fields that part reads. The row reserves no key, is compared with no remembered
+A key uses the fields of its schema in declaration order. `INHERIT` copies fields of the same name
+from the input record before any `SET` assignments run. `INHERIT ALL` copies matching fields, a list
+names the fields to copy, and `INHERIT ALL EXCEPT` excludes named fields. `SET` assigns fields in
+written order and may replace an inherited value or an earlier assignment. Bare names and
+`input.field` read the original record. `output.field` reads a key field initialized earlier.
+The key must have every required field assigned, with the exact declared type and sensitivity.
+An unassigned optional field holds a typed null.
+
+Equal keys are repeats. Two nulls compare equal. Lists compare element by element in order,
+including nested lists. A missing list and a present empty list are different keys. When a
+`SET` assignment fails, for example on division by zero, the row fails alone with an
+`evaluation` error of operation `deduplicate`. `error.operation_index` is the failing assignment's
+zero-based position among the written assignments and `error.fields` reports the fields it reads. The row reserves no key, is compared with no remembered
 key and is never dropped as a repeat, and the rows around it are deduplicated as if it were absent.
 The error comes before any route, as [Message errors](#message-errors) describes.
 
@@ -329,9 +340,9 @@ SHOW DEDUPLICATOR unique_notifications STATE
 
 `SHOW DEDUPLICATOR <name> STATE` reads one immutable publication per selected branch through the
 [shared inspection envelope](state-inspection.md#the-envelope). Its `keys` section contains
-`key_1` onwards in `DEDUPLICATE ON` order, with each expression's exact type, followed by
-`seen_at`, the key's ingestion time. A key expression that reads a sensitive input or branch field
-is redacted. Keys are listed oldest first within each branch. Expired keys are excluded using one
+the declared fields in schema order with their exact types. Sensitive values are redacted. The
+last column is the time the key was first seen. It uses `seen_at` when available, then the first
+free name among `seen_at_1`, `seen_at_2` and so on. Keys are listed oldest first within each branch. Expired keys are excluded using one
 domain-clock reading, including when no new input has caused the branch task to prune them.
 
 The ordered `FOR`, `LIMIT ... AFTER` and `FORMAT` clauses, owner routing and typed refusals are
@@ -351,7 +362,7 @@ the partition. An unavailable owner reports its typed refusal in place of the co
 
 ```plexus
 ALTER DEDUPLICATOR unique_notifications
-  SET DEDUPLICATE ON input.tenant, input.external_id,
+  SET DEDUPLICATE ON SCHEMA notification_key INHERIT tenant SET event_id = input.external_id,
   SET MAX TIME 30m,
   SET FILTER WHERE input.active,
   REPLACE ROUTE TO unique_events
@@ -359,18 +370,23 @@ ALTER DEDUPLICATOR unique_notifications
     FLUSH IMMEDIATE;
 ```
 
-The deduplicator-specific operations are `SET DEDUPLICATE ON <expr>, ...` and `SET MAX TIME
-<duration>`. It also supports the junction-style input, collection, filter, attachment,
+The deduplicator-specific operations are `SET DEDUPLICATE ON SCHEMA <schema>` followed by the new construction,
+and `SET MAX TIME <duration>`. It also supports the junction-style input, collection, filter, attachment,
 parametrization, materialized-state, route, and error arm operations described above. A processor
 must retain at least one input and one route. Duplicate materialized dependencies are rejected, and
 drop/replace route operations require a unique target when multiple routes use the same relay.
 
 Changing only `MAX TIME`, filters, per-input `WHERE`, collection, route construction/flush, or error
-arms that keep the same error relays is dynamic. Changing the deduplication expressions is an
+arms that keep the same error relays is dynamic. Changing the key construction is an
 entity-pause operation: Nervix gates and drains the input relays, stops the old task, purges its
 branch-local and persisted deduplication keyspace, then starts the replacement. Input/route
 topology, attachment, parametrization, dependencies, and changed error-route targets also use entity
 pause.
+
+A structural edit to the key schema takes the schema-change pause and clears every affected
+keyspace. Renaming a field clears the keys even if it still reads the same value. Editing only
+schema labels preserves the keys. A rename that changes an assignment target can be applied in
+the same transaction as the corresponding change to the key construction.
 
 A [backup](backup-and-restore.md) archives each branch's keyspace with the time every key was
 first seen. A restore installs those keys, so a duplicate of an archived message is suppressed and

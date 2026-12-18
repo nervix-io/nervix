@@ -598,7 +598,7 @@ them:
   control semaphore, so projected columns never wait for a second grant while retaining the first,
   and typed native identities convert only after their allocation is charged.
 - **Deduplicator keyspaces.** Every key group decodes under the exact Arrow schema the restored
-  `DEDUPLICATE ON` expressions give it, one bounded group at a time, charged to bulk memory only
+  named key schema declares, one bounded group at a time, charged to bulk memory only
   while it converts. The restoring task admits a group's keys in cooperative units of 1,024 rows,
   yielding between them. The conversion holds the keyspace as the runtime holds a
   restored one, every key normalized in an expiry map, which is how a key the archive holds twice is
@@ -1080,7 +1080,7 @@ As the domain starts:
   its own. A restored row lives exactly as long as the parametrizer partition holds its branch: the
   partition restores each branch's incarnation and last activity from its own archived registry, and
   the relay deletes the row when the partition removes the branch, never by a lifetime of its own.
-- A deduplicator branch holds every archived key, normalized as the restored `DEDUPLICATE ON`
+- A deduplicator branch holds every archived key, normalized as the restored `DEDUPLICATE ON SCHEMA`
   expressions key it, with the time it was first seen in the source cluster, so a key expires its
   `MAX TIME` after that first sighting. A branch whose incarnation differs from its restored
   lifecycle's starts without keys.

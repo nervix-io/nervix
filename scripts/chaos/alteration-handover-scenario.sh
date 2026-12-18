@@ -115,7 +115,7 @@ alteration_handover_request() {
     (
         local compose_call_timeout="${alteration_handover_answer_bound}"
         local status=0
-        alteration_handover_cli "ALTER DEDUPLICATOR ${alteration_handover_deduplicator} SET DEDUPLICATE ON input.content;" \
+        alteration_handover_cli "ALTER DEDUPLICATOR ${alteration_handover_deduplicator} SET DEDUPLICATE ON SCHEMA chaos_event_key SET event_id = input.content;" \
             >"${case_dir}/alter-answer.txt" 2>&1 || status=$?
         epoch_ms >"${case_dir}/alter.answered-ms"
         printf '%s\n' "${status}" >"${case_dir}/alter.exit"

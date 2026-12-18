@@ -1232,9 +1232,9 @@ mod tests {
         ArmOwner {
             kind: ModelKind::Deduplicator,
             route: None,
-            statement: "CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON input.id MAX \
-                        TIME 10m UNPARAMETRIZED {arms} TO totals INHERIT id, amount FLUSH \
-                        IMMEDIATE;",
+            statement: "CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON SCHEMA reading \
+                        INHERIT ALL MAX TIME 10m UNPARAMETRIZED {arms} TO totals INHERIT id, \
+                        amount FLUSH IMMEDIATE;",
         },
         ArmOwner {
             kind: ModelKind::Reorderer,
@@ -1292,9 +1292,9 @@ mod tests {
         ArmOwner {
             kind: ModelKind::Deduplicator,
             route: Some("totals"),
-            statement: "CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON input.id MAX \
-                        TIME 10m UNPARAMETRIZED TO totals INHERIT id, amount FLUSH IMMEDIATE \
-                        {arms};",
+            statement: "CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON SCHEMA reading \
+                        INHERIT ALL MAX TIME 10m UNPARAMETRIZED TO totals INHERIT id, amount \
+                        FLUSH IMMEDIATE {arms};",
         },
         ArmOwner {
             kind: ModelKind::Reorderer,

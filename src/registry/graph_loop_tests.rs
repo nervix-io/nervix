@@ -104,7 +104,9 @@ fn nodes_feeding_each_other_are_a_loop() {
     );
     assert_refused(
         "a deduplicator and a junction",
-        "CREATE DEDUPLICATOR d FROM a DEDUPLICATE ON input.k MAX TIME 10m UNPARAMETRIZED
+        "CREATE SCHEMA loop_key (k STRING);
+         CREATE DEDUPLICATOR d FROM a DEDUPLICATE ON SCHEMA loop_key INHERIT k MAX TIME 10m \
+         UNPARAMETRIZED
            TO b INHERIT ALL FLUSH IMMEDIATE;
          CREATE JUNCTION j FROM b UNPARAMETRIZED TO a INHERIT ALL FLUSH IMMEDIATE;",
         "RELAY 'a' → DEDUPLICATOR 'd' → RELAY 'b' → JUNCTION 'j' → RELAY 'a'",

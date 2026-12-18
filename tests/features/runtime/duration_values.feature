@@ -193,8 +193,9 @@ Feature: Duration values
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      CREATE IF NOT EXISTS SCHEMA first_per_wait_key (wait DURATION);
       CREATE DEDUPLICATOR first_per_wait FROM timed_requests
-        DEDUPLICATE ON input.wait
+        DEDUPLICATE ON SCHEMA first_per_wait_key INHERIT wait
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO first_waits INHERIT ALL FLUSH IMMEDIATE;

@@ -84,6 +84,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
     )]
     let mut instances = ProcessorBranches::new();
     let mut last_persisted_lru_lsm = 0;
+    let initial_lru_placement = branch_lru_placement(&runtime_handle, &domain, &template);
     // The task restores its branches before it takes any input. Until one attempt installs every
     // branch, its input stays queued in its relays, so no record starts a new lifetime for a branch
     // the restore would resume. An attempt that makes progress keeps every command waiting behind
@@ -1243,6 +1244,32 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 ack.no_ack("the processor unit stopped before its key's claim settled");
             }
             drop(input.work);
+        }
+    }
+    // An entity swap can install a new schema identity before asking this task for its branches.
+    // The replacement needs their lifecycle under that identity even when its revision is the
+    // same as the checkpoint written under the previous identity.
+    if handoff_response.is_some()
+        && let Ok(initial) = initial_lru_placement
+        && let Ok(placement) = branch_lru_placement(&runtime_handle, &domain, &template)
+        && initial != placement
+    {
+        last_persisted_lru_lsm = 0;
+        // A task replaced during restore still has the checkpoint it was about to read, instead
+        // of a live set of branches to write. Its successor needs that checkpoint too.
+        if pending_restore.is_some()
+            && let Err(error) = nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "the outgoing task transfers its unread lifecycle once to its successor",
+                runtime_handle.copy_branch_lru_snapshot(&initial, placement)
+            )
+        {
+            warn!(
+                domain = domain.as_str(),
+                processor = processor.as_str(),
+                error = %format_args!("{error:#}"),
+                "failed to copy the pending processor branch lifecycle for handoff"
+            );
         }
     }
     if let Err(error) = nervix_primitives::expect_lint!(

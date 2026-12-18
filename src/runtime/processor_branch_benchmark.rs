@@ -199,7 +199,7 @@ impl FixtureProcessor {
                 from: ProcessorInputs::single(inputs[0].clone()),
                 output_routes: routes,
                 parametrized_by: NodeParametrization::unparametrized(),
-                deduplicate_on: vec![expression("input.id")],
+                deduplicate_on: super::test_key_declaration("id_key", "INHERIT ALL"),
                 max_time: "1h".to_owned(),
                 mode: AckMode::Attached,
                 filter_where: None,
@@ -328,11 +328,30 @@ impl ProcessorBranchFixture {
                 },
             );
         }
-        let specs = parametrized_node_specs_from_models(std::iter::once(PlannedModel {
-            kind,
-            identifier: processor.clone(),
-            model: processor_shape.model(&processor, &inputs, &output),
-        }));
+        let specs = parametrized_node_specs_from_models(
+            [
+                PlannedModel {
+                    kind: ModelKind::Schema,
+                    identifier: name("id_key"),
+                    model: Model::Schema(CreateSchema {
+                        labels: Default::default(),
+                        name: name("id_key"),
+                        fields: vec![SchemaField {
+                            name: name("id"),
+                            ty: ParseAsType::I64,
+                            optional: false,
+                            sensitive: false,
+                        }],
+                    }),
+                },
+                PlannedModel {
+                    kind,
+                    identifier: processor.clone(),
+                    model: processor_shape.model(&processor, &inputs, &output),
+                },
+            ]
+            .into_iter(),
+        );
         let spec = specs
             .processors
             .first()

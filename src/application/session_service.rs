@@ -25,9 +25,9 @@ use nervix_consensus::{Administrator, CommandExecutionTransactionTarget, Propose
 use nervix_interconnect::Transport;
 use nervix_models::{
     BuiltinFunctionScope, CodecDirection, CommandExecutionReference, DomainName, Model, ModelIndex,
-    ModelName, PlacementPolicy, RelayQuestion, ReportedError, RequestedResourceVersion, ResourceId,
-    ResourceName, ResourceVersionStatus, SemanticReference, Setting, Statement,
-    TransactionPosition,
+    ModelKind, ModelName, NodeRef, PlacementPolicy, RelayQuestion, ReportedError,
+    RequestedResourceVersion, ResourceId, ResourceName, ResourceVersionStatus, SemanticReference,
+    Setting, Statement, TransactionPosition,
 };
 use nervix_plexus::{
     Token, Word,
@@ -364,6 +364,9 @@ pub(in crate::application) fn create_registry_error_response(
         | RegistryError::InvalidModel { .. } => {
             failed_at(format!("{err}"), find_identifier_span(query, model_id))
         }
+        RegistryError::DeduplicatorKey { .. } => {
+            failed_at(format!("{err:#}"), find_identifier_span(query, model_id))
+        }
         RegistryError::MissingReference { reference, .. } => {
             // A reference that is not a model name has nothing to underline in the query, and a
             // diagnostic without a span is still the diagnostic the operator needs.
@@ -599,20 +602,17 @@ impl CompletionSnapshot<'_> {
                 .filter(|name| name.starts_with(&prefix))
                 .collect(),
             SemanticReference::RelayField(relay_name) => {
-                let Some(relay) = self.models.relay(&relay_name) else {
+                self.relay_field_candidates(&relay_name, &prefix)
+            }
+            SemanticReference::DeduplicatorInputField(name) => {
+                let node = NodeRef::new(ModelKind::Deduplicator, &name);
+                let Some(Model::Deduplicator(deduplicator)) = self.models.get(&node) else {
                     return Vec::new();
                 };
-                let schema_name = &relay.schema;
-                self.models
-                    .models()
-                    .filter_map(|model| match model {
-                        Model::Schema(schema) if &schema.name == schema_name => Some(schema),
-                        _ => None,
-                    })
-                    .flat_map(|schema| &schema.fields)
-                    .filter(|field| field.name.as_str().starts_with(&prefix))
-                    .map(|field| field.name.to_string())
-                    .collect()
+                let Some(relay) = deduplicator.from.first() else {
+                    return Vec::new();
+                };
+                self.relay_field_candidates(relay, &prefix)
             }
             SemanticReference::BuiltinFunction(scope) => {
                 let mut names = FunctionName::ordinary_completion_names();
@@ -674,6 +674,23 @@ impl CompletionSnapshot<'_> {
 }
 
 impl CompletionSnapshot<'_> {
+    /// The fields of the relay's declared schema whose names start with `prefix`.
+    fn relay_field_candidates(&self, name: &nervix_models::RelayName, prefix: &str) -> Vec<String> {
+        let Some(relay) = self.models.relay(name) else {
+            return Vec::new();
+        };
+        let node = NodeRef::new(ModelKind::Schema, &relay.schema);
+        let Some(Model::Schema(schema)) = self.models.get(&node) else {
+            return Vec::new();
+        };
+        schema
+            .fields
+            .iter()
+            .filter(|field| field.name.as_str().starts_with(prefix))
+            .map(|field| field.name.to_string())
+            .collect()
+    }
+
     /// The codecs that work in `direction`, by the rule the decoding- and encoding-codec choices
     /// apply, whose names start with `prefix`.
     fn codecs(&self, direction: CodecDirection, prefix: &str) -> Vec<String> {
