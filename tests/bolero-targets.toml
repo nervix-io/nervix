@@ -221,6 +221,81 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_wrapped_documents_round_trip_exactly/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-wrapped-metadata"
+invariant = "A bounded generated wrapped metadata document of valid names, a wrapped secret of 1 to 8192 bytes and any binding encodes within the 16 KiB document bound and decodes to the complete original, every member unchanged."
+manifest = "Cargo.toml"
+max_input_bytes = 16384
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/provisioning/property_tests.rs"
+test = "provisioning::property_tests::bolero_wrapped_documents_round_trip_exactly"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_malformed_wrapped_documents_are_refused_or_read_canonically/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-wrapped-metadata-malformed"
+invariant = "Arbitrary bytes are refused as a wrapped metadata document with a typed error and no panic, and a document they are accepted as encodes to a document that decodes to itself."
+manifest = "Cargo.toml"
+max_input_bytes = 4096
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/provisioning/property_tests.rs"
+test = "provisioning::property_tests::bolero_malformed_wrapped_documents_are_refused_or_read_canonically"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_providers_configurations_read_back_every_key_exactly/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-providers-config"
+invariant = "A generated providers configuration of valid unique names reads back its scope and every local provider and key with the exact inline, environment or file source written for it."
+manifest = "Cargo.toml"
+max_input_bytes = 4096
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/provisioning/property_tests.rs"
+test = "provisioning::property_tests::bolero_providers_configurations_read_back_every_key_exactly"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_malformed_providers_configurations_are_refused_without_panicking/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-providers-config-malformed"
+invariant = "Arbitrary bytes are refused as a providers configuration with a typed error and no panic, and every local provider a configuration is accepted with declares at least one key."
+manifest = "Cargo.toml"
+max_input_bytes = 4096
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/provisioning/property_tests.rs"
+test = "provisioning::property_tests::bolero_malformed_providers_configurations_are_refused_without_panicking"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_associations_share_an_encoding_exactly_when_equal/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-association-encoding"
+invariant = "The canonical encoding of a generated association decodes to its exact scope, authority kind, provider, key and algorithm, and two associations share an encoding exactly when they are equal."
+manifest = "Cargo.toml"
+max_input_bytes = 2048
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/provisioning/property_tests.rs"
+test = "provisioning::property_tests::bolero_associations_share_an_encoding_exactly_when_equal"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "tools/nervix-lint/ratchet/src/__fuzz__/representations__bolero_lease_round_trip/corpus"
 domain_version = 1
 features = []

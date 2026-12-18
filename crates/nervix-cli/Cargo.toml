@@ -31,6 +31,7 @@ nervix-models = { workspace = true }
 nervix-plexus = { workspace = true, features = ["client"] }
 nervix-primitives = { workspace = true, features = ["native"] }
 nervix-recovery = { workspace = true }
+nervix-storage-keys = { workspace = true }
 reedline = { workspace = true, features = ["external_printer"] }
 rpassword = { workspace = true }
 serde_json = { workspace = true }

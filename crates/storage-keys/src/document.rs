@@ -25,6 +25,7 @@ use serde::{
     de::{MapAccess, Visitor},
 };
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use crate::{derivation::KeyKind, names::Name};
 
@@ -38,15 +39,23 @@ pub struct DocumentLimits {
 }
 
 /// Where one secret lives. Effective configuration shows the reference, never the value.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum SecretSource {
-    /// The secret written inline, as standard base64 of its 32 bytes.
-    Base64(String),
+    /// The secret written inline, as standard base64 of its 32 bytes. Every copy of the text is
+    /// cleared when it is dropped.
+    Base64(#[serde(deserialize_with = "zeroizing_text")] Zeroizing<String>),
     /// An environment variable holding the base64 secret, read when the process started.
     Env(String),
     /// A file holding the base64 secret, optionally followed by one line ending.
     File(PathBuf),
+}
+
+/// Read an inline secret's text into a cell that clears it when dropped.
+fn zeroizing_text<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Zeroizing<String>, D::Error> {
+    String::deserialize(deserializer).map(Zeroizing::new)
 }
 
 impl fmt::Debug for SecretSource {
@@ -71,7 +80,7 @@ impl fmt::Display for SecretSource {
 
 /// One object's members in written order, duplicates included, so validation refuses a
 /// duplicate name instead of serde keeping the last.
-struct Members<V>(Vec<(String, V)>);
+pub(crate) struct Members<V>(pub(crate) Vec<(String, V)>);
 
 impl<V> Default for Members<V> {
     fn default() -> Self {
@@ -120,10 +129,11 @@ struct RawDocument {
     roots: Members<RawKey>,
 }
 
+/// One `{"secret": ...}` member: where a key's secret lives.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawSecretHolder {
-    secret: SecretSource,
+pub(crate) struct RawSecretHolder {
+    pub(crate) secret: SecretSource,
 }
 
 #[derive(Deserialize)]
@@ -173,6 +183,18 @@ pub enum SyntaxCategory {
     Syntax,
     Shape,
     Truncated,
+}
+
+impl SyntaxCategory {
+    /// The category of one serde_json refusal. serde_json's message can quote the text it read,
+    /// which may hold a secret, so a refusal keeps only this category and the error's position.
+    pub(crate) fn of(error: &serde_json::Error) -> Self {
+        match error.classify() {
+            serde_json::error::Category::Eof => Self::Truncated,
+            serde_json::error::Category::Data => Self::Shape,
+            serde_json::error::Category::Syntax | serde_json::error::Category::Io => Self::Syntax,
+        }
+    }
 }
 
 /// Why a document was refused.
@@ -252,17 +274,8 @@ impl Document {
             Ok(raw) => return raw.validate(limits),
             Err(error) => error,
         };
-        // serde_json's message can quote the document, whose text may hold secrets, so the
-        // refusal keeps only the category and position.
-        let category = match error.classify() {
-            serde_json::error::Category::Eof => SyntaxCategory::Truncated,
-            serde_json::error::Category::Data => SyntaxCategory::Shape,
-            serde_json::error::Category::Syntax | serde_json::error::Category::Io => {
-                SyntaxCategory::Syntax
-            }
-        };
         Err(Report::new(DocumentError::Syntax {
-            category,
+            category: SyntaxCategory::of(&error),
             line: error.line(),
             column: error.column(),
         }))

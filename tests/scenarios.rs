@@ -322,6 +322,7 @@ mod session_tls;
 mod standalone_transaction;
 mod start_placement;
 mod storage_keys;
+mod storage_keys_metadata;
 mod store_encodings;
 mod subscription_restoration;
 mod unit_stops;
@@ -928,6 +929,8 @@ struct ScenarioWorld {
     storage_key_tokens: storage_keys::DerivedTokens,
     /// A data key wrapped under a customer's derived key, with its root.
     storage_key_wrapped: storage_keys::DerivedWrapped,
+    /// The directory, keys and CLI runs of a scenario that provisions a metadata secret offline.
+    metadata_provisioning: Option<storage_keys_metadata::MetadataProvisioning>,
 }
 
 impl fmt::Debug for ScenarioWorld {
