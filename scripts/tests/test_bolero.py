@@ -302,6 +302,7 @@ class InventoryTests(unittest.TestCase):
             "storage-keys-wrapped-metadata-malformed",
             "storage-keys-providers-config",
             "storage-keys-providers-config-malformed",
+            "storage-keys-azure-operation-response",
             "storage-keys-association-encoding",
             "nats-user-authentication",
             "nats-authentication-malformed",
