@@ -177,7 +177,7 @@ pub(super) async fn credential_reload_plan(
     request(&faults, Fault::Crash(restarted)).await?;
     request(&faults, Fault::Restart(restarted)).await?;
     let returned = ready(restarted).await?;
-    wait_for_voters(&returned).await?;
+    wait_for_voters(&returned, &NODES).await?;
     request(&faults, Fault::Partition(isolated)).await?;
     trace.record(
         "observer",
