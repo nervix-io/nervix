@@ -77,8 +77,8 @@ struct NodeAnswer {
 enum Refusal {
     /// Raft progress clears it while this node leads: a quorum acknowledgement or log room.
     Blocked(PlacementProposalBlock),
-    /// Something the round read changed before the commit applied: a round planned again from the
-    /// current inputs may commit.
+    /// Something the commit read changed before it applied: a commit planned again from the current
+    /// inputs may commit, with the round's answers while they still stand.
     Stale,
     /// A transaction, an alteration or the holder of the domain's mutation lease, such as a command
     /// that stops or starts it, was changing the domain.
@@ -113,27 +113,30 @@ impl Refusal {
     }
 }
 
-/// What the leader asks about one transition, and what it retires the transition with once every
-/// node answered: the committed schedule and the planning inputs it read before it asked. The
-/// commit depends on the keyed units and the runs that own them as those inputs read them, so a
-/// unit that moved or a run that ended since refuses the commit rather than retiring on an answer
-/// that no longer holds.
+/// What the leader asks about one transition, and what its answers stand on: the planning inputs
+/// it read before it asked. The round lasts while newer inputs read its keyed units and the runs
+/// that own them as those did, so a unit that moved or a run that ended asks again. The commit is
+/// planned from the inputs of the pass that makes it and depends on those units and runs as they
+/// read there, so a commit whose reads change before it applies is refused rather than retiring on
+/// an answer that no longer holds.
 struct RetirementRound {
     /// Tags the answers of this round's questions, so an answer to a round that was replaced never
     /// counts for its successor.
     number: u64,
     epoch: PartitionEpochNumber,
-    scheduled: ScheduledDomain,
     planning: DomainPlanningInputs,
     fence: AutomaticScheduleFence,
+    /// The transition's keyed units, which its questions are about.
+    units: BTreeSet<NodeUnitRef>,
     /// Every keyed unit, by the node the committed schedule runs it on.
     owners: BTreeMap<ClusterNodeName, Vec<NodeUnitRef>>,
     /// Some keyed unit has no node running it, so nothing can answer for it: the round waits for a
     /// schedule that places it.
     unowned: bool,
     settled: BTreeMap<ClusterNodeName, SettledNode>,
-    /// A commit was refused for a reason only a newer schedule or another leadership clears.
-    refused: bool,
+    /// The committed schedule a commit was refused under, for a reason only a newer schedule or
+    /// another leadership clears.
+    refused: Option<ScheduledDomain>,
     /// Withdraws every question of the round.
     questions: CancellationToken,
 }
@@ -148,15 +151,34 @@ impl RetirementRound {
                 .all(|owner| self.settled.contains_key(owner))
     }
 
-    /// Whether this round still asks about the transition `scheduled` holds in `epoch`, under the
-    /// leadership `fence` names.
-    fn asks_about(
+    /// Whether this round's questions and answers still stand for the transition a committed
+    /// schedule holds in `epoch` with the keyed units `units`, under the leadership `fence` names,
+    /// as `planning` reads them: the epoch, the leader's tenure and the units are the ones it asked
+    /// about, every unit keeps its node and its record, and every node that runs one keeps its run.
+    /// Any other change to the domain's schedule, such as another parametrizer's transition
+    /// beginning or retiring, leaves them standing.
+    fn stands(
         &self,
         epoch: PartitionEpochNumber,
-        scheduled: &ScheduledDomain,
+        units: &BTreeSet<NodeUnitRef>,
         fence: &AutomaticScheduleFence,
+        planning: &DomainPlanningInputs,
     ) -> bool {
-        self.epoch == epoch && &self.fence == fence && &self.scheduled == scheduled
+        if self.epoch != epoch || &self.fence != fence || &self.units != units {
+            return false;
+        }
+        let answered = self.planning.answered_by(self.units.iter().cloned());
+        planning.reads_alike(&self.planning, &answered)
+    }
+
+    /// Clears a refusal that only a newer schedule clears once `scheduled`, which leaves this round
+    /// [standing](Self::stands), differs from the schedule the commit was refused under.
+    fn follow(&mut self, scheduled: &ScheduledDomain) {
+        if let Some(refused_under) = &self.refused
+            && refused_under != scheduled
+        {
+            self.refused = None;
+        }
     }
 
     /// The keys the transition's units claimed in its epoch, as their nodes answered.
@@ -170,20 +192,20 @@ impl RetirementRound {
         claimed
     }
 
-    /// Commits the transition's retirement, depending on the keyed units and their runs as this
-    /// round read them before it asked.
+    /// Commits the transition's retirement, planned from `scheduled` and `planning`, which leave
+    /// this round [standing](Self::stands). The commit depends on the keyed units and their runs as
+    /// those inputs read them, which is how they read when the round asked.
     async fn retire(
         &self,
         service: &SessionServiceImpl,
         parametrizer: &ParametrizerName,
+        scheduled: &ScheduledDomain,
+        planning: &DomainPlanningInputs,
     ) -> error_stack::Result<(), ConsensusError> {
-        let units = self.owners.values().flatten().cloned();
-        let answered = self.planning.answered_by(units);
-        let retired = self
-            .scheduled
-            .with_partition_transition_retired(parametrizer);
-        let planned = self.planning.placement_change(Some(&retired));
-        let change = self.planning.depending_on(planned, &answered);
+        let answered = planning.answered_by(self.units.iter().cloned());
+        let retired = scheduled.with_partition_transition_retired(parametrizer);
+        let planned = planning.placement_change(Some(&retired));
+        let change = planning.depending_on(planned, &answered);
         service
             .inner
             .consensus
@@ -326,15 +348,16 @@ impl Retirement {
             .next_round
             .checked_add(1)
             .assured("a leader starts fewer than 2^64 retirement rounds in one run");
+        let units = SessionServiceImpl::keyed_units(scheduled, &key.parametrizer);
         let mut owners = BTreeMap::<ClusterNodeName, Vec<NodeUnitRef>>::new();
         let mut unowned = false;
-        for unit in SessionServiceImpl::keyed_units(scheduled, &key.parametrizer) {
+        for unit in &units {
             let owner = scheduled
                 .placement
-                .unit(&unit)
+                .unit(unit)
                 .and_then(|placed| placed.primary_node.clone());
             match owner {
-                Some(owner) => owners.entry(owner).or_default().push(unit),
+                Some(owner) => owners.entry(owner).or_default().push(unit.clone()),
                 None => unowned = true,
             }
         }
@@ -355,13 +378,13 @@ impl Retirement {
         RetirementRound {
             number,
             epoch,
-            scheduled: scheduled.clone(),
             planning: planning.clone(),
             fence,
+            units,
             owners,
             unowned,
             settled: BTreeMap::new(),
-            refused: false,
+            refused: None,
             questions,
         }
     }
@@ -428,20 +451,21 @@ impl Retirement {
         if !self
             .rounds
             .values()
-            .any(|round| round.answered() && !round.refused)
+            .any(|round| round.answered() && round.refused.is_none())
         {
             return waits;
         }
         let Some(key) = self.retirable(service, &mut waits).await else {
             return waits;
         };
-        self.retire_one(service, &key, &mut waits).await;
+        self.retire_one(service, &input, &key, &mut waits).await;
         waits
     }
 
-    /// Brings the rounds in line with the transitions `input`'s committed schedule holds: a
-    /// transition no current round asks about under this leadership gets a new round, and a round
-    /// whose transition the schedule no longer holds withdraws its questions.
+    /// Brings the rounds in line with the transitions `input`'s committed schedule holds. A round
+    /// whose questions still [stand](RetirementRound::stands) keeps its questions and answers, a
+    /// transition without one gets a new round under this leadership, and a round whose transition
+    /// the schedule no longer holds withdraws its questions.
     async fn follow_schedule(
         &mut self,
         service: &SessionServiceImpl,
@@ -460,19 +484,22 @@ impl Retirement {
                     parametrizer: parametrizer.clone(),
                 };
                 held.insert(key.clone());
-                if self
-                    .rounds
-                    .get(&key)
-                    .is_some_and(|round| round.asks_about(epoch.number, scheduled, &fence))
+                let Some(planning) = input.planning_inputs(domain) else {
+                    if let Some(replaced) = self.rounds.remove(&key) {
+                        replaced.questions.cancel();
+                    }
+                    continue;
+                };
+                let units = SessionServiceImpl::keyed_units(scheduled, parametrizer);
+                if let Some(round) = self.rounds.get_mut(&key)
+                    && round.stands(epoch.number, &units, &fence, planning)
                 {
+                    round.follow(scheduled);
                     continue;
                 }
                 if let Some(replaced) = self.rounds.remove(&key) {
                     replaced.questions.cancel();
                 }
-                let Some(planning) = input.planning_inputs(domain) else {
-                    continue;
-                };
                 let round = self.ask(
                     service,
                     &key,
@@ -512,7 +539,7 @@ impl Retirement {
         let mut retirable = None;
         for (key, round) in &self.rounds {
             nervix_primitives::task::consume_budget().await;
-            if !round.answered() || round.refused {
+            if !round.answered() || round.refused.is_some() {
                 continue;
             }
             if committing.contains(&key.domain) {
@@ -553,11 +580,12 @@ impl Retirement {
         retirable
     }
 
-    /// Commits the retirement of `key`'s transition, and records in `waits` what a refused commit
-    /// waits for.
+    /// Commits the retirement of `key`'s transition, planned from `input`, and records in `waits`
+    /// what a refused commit waits for.
     async fn retire_one(
         &mut self,
         service: &SessionServiceImpl,
+        input: &AutomaticScheduleInput,
         key: &TransitionKey,
         waits: &mut RetirementWaits,
     ) {
@@ -565,7 +593,17 @@ impl Retirement {
             .rounds
             .get(key)
             .assured("the retirable transition was just found among the rounds");
-        let retired = round.retire(service, &key.parametrizer).await;
+        let scheduled = input
+            .runtime_state()
+            .schedule
+            .domain(&key.domain)
+            .verified("the pass kept this round for a transition its input's schedule holds");
+        let planning = input
+            .planning_inputs(&key.domain)
+            .verified("the pass kept this round for a domain its input holds planning inputs for");
+        let retired = round
+            .retire(service, &key.parametrizer, scheduled, planning)
+            .await;
         let claimed = round.claimed();
         let epoch = round.epoch;
         match retired {
@@ -592,12 +630,7 @@ impl Retirement {
                 );
                 match refusal {
                     Refusal::Blocked(block) => waits.block = Some(block),
-                    Refusal::Stale => {
-                        if let Some(stale) = self.rounds.remove(key) {
-                            stale.questions.cancel();
-                        }
-                        waits.again = true;
-                    }
+                    Refusal::Stale => waits.again = true,
                     Refusal::DomainChanging => {
                         waits.transactions = true;
                         waits.guards.insert(key.domain.clone());
@@ -605,7 +638,7 @@ impl Retirement {
                     }
                     Refusal::Other => {
                         if let Some(round) = self.rounds.get_mut(key) {
-                            round.refused = true;
+                            round.refused = Some(scheduled.clone());
                         }
                     }
                 }
