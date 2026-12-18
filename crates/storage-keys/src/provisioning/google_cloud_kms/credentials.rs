@@ -187,9 +187,9 @@ fn without_line_ending(text: &[u8]) -> &[u8] {
 }
 
 fn token_text(bytes: &[u8]) -> Result<BearerValue, CredentialError> {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return Err(Report::new(CredentialError::NotAToken));
-    };
+    // A UTF-8 failure names only a byte position, never the token's text.
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| Report::new(error).change_context(CredentialError::NotAToken))?;
     BearerValue::of(text)
 }
 

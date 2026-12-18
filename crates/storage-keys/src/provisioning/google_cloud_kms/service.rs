@@ -175,13 +175,15 @@ impl Service {
             };
             tls = tls.ca_certificate(Certificate::from_pem(pem.as_slice()));
         }
+        let undialable = |error: tonic::transport::Error| {
+            Report::new(error)
+                .change_context(KmsError::Endpoint)
+                .change_context(Unavailability::InvalidMaterial)
+        };
         let endpoint = Endpoint::from_shared(declaration.endpoint().as_str().to_owned())
-            .and_then(|endpoint| endpoint.tls_config(tls))
-            .map_err(|error| {
-                Report::new(error)
-                    .change_context(KmsError::Endpoint)
-                    .change_context(Unavailability::InvalidMaterial)
-            })?
+            .map_err(undialable)?;
+        let endpoint = endpoint.tls_config(tls).map_err(undialable)?;
+        let endpoint = endpoint
             .connect_timeout(bounds.timeout)
             .timeout(bounds.timeout)
             .tcp_nodelay(true)
@@ -194,12 +196,13 @@ impl Service {
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(bounds.timeout));
         let channel = endpoint.connect_with_connector_lazy(connector);
-        let tokens = Tokens::open(declaration.credentials(), resolver, bounds.timeout)
-            .await
-            .map_err(|report| {
+        let tokens = match Tokens::open(declaration.credentials(), resolver, bounds.timeout).await {
+            Ok(tokens) => tokens,
+            Err(report) => {
                 let class = report.current_context().class();
-                report.change_context(class)
-            })?;
+                return Err(report.change_context(class));
+            }
+        };
         Ok(Self {
             client: KeyManagementServiceClient::new(channel),
             tokens,

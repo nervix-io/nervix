@@ -46,6 +46,14 @@ const MAX_VERSION_ID_DIGITS: usize = 20;
 
 /// The longest version name: a CryptoKey's name of at most [`MAX_NAME_BYTES`] bytes, then
 /// `/cryptoKeyVersions/` and the version's identifier.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "a CryptoKeyVersion's resource name is its CryptoKey's name, which a validated \
+                  name bounds, then /cryptoKeyVersions/ and an identifier of at most 20 digits"
+    )
+)]
 pub const MAX_VERSION_NAME_BYTES: usize =
     MAX_NAME_BYTES + 1 + CRYPTO_KEY_VERSIONS.len() + 1 + MAX_VERSION_ID_DIGITS;
 
