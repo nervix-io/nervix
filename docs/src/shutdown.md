@@ -1095,7 +1095,7 @@ What that contract is depends on the ingestor, and three groups differ sharply:
 | Kafka, Pulsar, RabbitMQ, SQS, MQTT, and NATS STREAM in an `ACK` mode | The offset is committed, the broker acknowledged, or the message deleted only after the record is acknowledged through the graph | Redelivered after the restart |
 | HTTP polling, Prometheus | None; the ingestor polls the external system each cadence | Not redelivered. A later HTTP poll reads what the endpoint answers then, and a later Prometheus query asks for its own instant |
 | NATS SUBJECT, Redis Pub/Sub, ZeroMQ, WebSocket clients, Syslog | None exists; these ingestors offer no acknowledged mode | Lost, with nothing to redeliver it |
-| HTTP and WebSocket endpoints | `MODE NO ACK` confirms admission; `MODE ACK` holds its reply through the graph root | Held ACK replies report unavailable on intake stop; only the sender can retry, and admitted effects may duplicate |
+| HTTP and WebSocket endpoints | `MODE NO ACK` confirms admission. `MODE ACK` holds its reply through the graph root. | Held ACK replies report unavailable on interruption. HTTP can also report an interrupted handoff as of unknown outcome in `MODE NO ACK`. Only the sender can retry, which can repeat effects already delivered. |
 | Client ingestors | The producer receives each batch's outcome once its acknowledgement root resolves | Reported to its producer as of unknown outcome, or not at all when the producer's session ended first; the application decides whether to submit it again |
 
 Ingestors without an acknowledged mode lose a record admitted but not yet emitted when the save cuts
@@ -1689,7 +1689,9 @@ holds, else the one its storage keeps, and each branch resumes the incarnation t
 records. A window branch therefore reopens the window its retained rows hold, and a deduplicator or
 WASM branch resumes the state it checkpointed. One restore reports once, at `info`, the window
 branches that reopened a running copy rather than a final one, as [What Survives](#what-survives)
-describes. The restore reads only the node's state and the
+describes. A deduplicator checkpoint names the incarnation its keys belong to, and a branch resumes
+only its own: [Deduplicator keys](data-plane-concurrency.md#deduplicator-keys) describes what becomes
+of keys from another lifetime of the branch key. The restore reads only the node's state and the
 processor's execution plan, which carries the schema a window's retained rows are read under, so it
 does not wait for the domain's routing, which installation publishes after it starts the tasks.
 

@@ -678,7 +678,7 @@ dependencies = [
 [[package]]
 name = "async-nats"
 version = "0.49.1"
-source = "git+https://github.com/nervix-io/nats.rs.git?rev=f5d1603b99b63832eddfbbfeeaaeeb2c363c5807#f5d1603b99b63832eddfbbfeeaaeeb2c363c5807"
+source = "git+https://github.com/nervix-io/nats.rs.git?rev=58f6def6b1c7c313934ff2195a12a04fe029e0cb#58f6def6b1c7c313934ff2195a12a04fe029e0cb"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -6904,6 +6904,7 @@ dependencies = [
  "nervix-plexus",
  "nervix-primitives",
  "nervix-recovery",
+ "nervix-storage-keys",
  "reedline",
  "rpassword",
  "serde_json",
@@ -7397,6 +7398,7 @@ dependencies = [
 name = "nervix-connector-nats"
 version = "0.1.0-dev"
 dependencies = [
+ "arch-into",
  "async-nats",
  "async-trait",
  "bolero",
@@ -8582,6 +8584,7 @@ dependencies = [
  "nervix-crypto",
  "nervix-model-harness",
  "nervix-primitives",
+ "nervix-recovery",
  "serde",
  "serde_json",
  "strum 0.26.3",
@@ -8597,7 +8600,6 @@ version = "0.1.0-dev"
 dependencies = [
  "arch-into",
  "blake3",
- "clap",
  "combine",
  "error-stack",
  "hickory-proto 0.26.3",

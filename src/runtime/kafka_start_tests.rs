@@ -354,6 +354,7 @@ async fn a_failed_swap_refuses_no_commit_of_a_unit_it_kept_running() {
             shutdown: StdArc::new(shutdown),
             parametrized: Vec::new(),
             tasks: Vec::new(),
+            endpoint_intake: None,
             domain_offsets: Some(kept.clone()),
         },
     );

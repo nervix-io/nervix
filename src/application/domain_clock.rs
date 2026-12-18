@@ -25,7 +25,8 @@ use nervix_consensus::{
     WritableTenure,
 };
 use nervix_interconnect::{
-    DomainClockAttachReceipt, DomainClockAttachRequest, DomainClockProgressRequest, RetryEnd,
+    DomainClockAttachReceipt, DomainClockAttachRequest, DomainClockProgressRequest, PeerRunChanges,
+    RetryEnd, Transport,
 };
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeName, DomainClockAdvancement, DomainClockAuthority,
@@ -136,7 +137,15 @@ impl DomainClockProgressDelivery {
         let peer_process_epoch = target.peer_process_epoch;
         let lifetime = target.lifetime.clone();
         let handle = nervix_primitives::task::spawn(async move {
-            Self::run(service, target, receiver, task_token).await;
+            Self::run(
+                &service.inner.interconnect,
+                #[cfg(feature = "testing")]
+                service.inner.runtime.fault_injection(),
+                target,
+                receiver,
+                task_token,
+            )
+            .await;
         });
         Self {
             latest,
@@ -165,27 +174,31 @@ impl DomainClockProgressDelivery {
     }
 
     async fn run(
-        service: SessionServiceImpl,
+        interconnect: &Transport,
+        #[cfg(feature = "testing")] fault_injection: &crate::ConfiguredFaultInjection,
         target: DomainClockAttachmentTarget,
         mut latest: watch::Receiver<Option<DomainClockProgressRequest>>,
         shutdown: CancellationToken,
     ) {
-        let interconnect = &service.inner.interconnect;
         let receiver = target.identity.node_id();
         let run = target.peer_process_epoch;
         // One subscription to the receiver's link serves every delivery of this target.
         let mut link = interconnect.link(receiver);
+        let mut retry_pending = false;
         loop {
             nervix_primitives::task::consume_budget().await;
-            let changed = nervix_primitives::select! {
-                biased;
-                _ = shutdown.cancelled() => return,
-                _ = target.lifetime.cancelled() => return,
-                changed = latest.changed() => changed,
-            };
-            if changed.is_err() {
-                return;
+            if !retry_pending {
+                let changed = nervix_primitives::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return,
+                    _ = target.lifetime.cancelled() => return,
+                    changed = latest.changed() => changed,
+                };
+                if changed.is_err() {
+                    return;
+                }
             }
+            retry_pending = false;
             let domain_id = match latest.borrow().as_ref() {
                 Some(request) => request.domain_id.clone(),
                 None => continue,
@@ -198,7 +211,7 @@ impl DomainClockProgressDelivery {
                 .until_answered_on(&mut link, || {
                     let request = latest.borrow_and_update().clone();
                     #[cfg(feature = "testing")]
-                    if let Some(broken) = service.inner.runtime.fault_injection().take_link_break(
+                    if let Some(broken) = fault_injection.take_link_break(
                         receiver,
                         crate::fault_injection::LinkBreakRequest::DomainClockProgress,
                     ) {
@@ -229,6 +242,18 @@ impl DomainClockProgressDelivery {
                 continue;
             };
             match RetryEnd::of(&error) {
+                Some(RetryEnd::MemberLeft) => {
+                    // The transport can withdraw a receiver while this attachment still owns its
+                    // delivery. Wait for transport membership and then resend the newest tick
+                    // under the same process fence, even if the clock has not published again.
+                    nervix_primitives::select! {
+                        biased;
+                        _ = shutdown.cancelled() => return,
+                        _ = target.lifetime.cancelled() => return,
+                        () = interconnect.target_returned(receiver) => {}
+                    }
+                    retry_pending = true;
+                }
                 Some(
                     RetryEnd::Unavoidable | RetryEnd::DeadlinePassed | RetryEnd::CallerStopped,
                 )
@@ -241,7 +266,9 @@ impl DomainClockProgressDelivery {
                          when it is published"
                     );
                 }
-                Some(RetryEnd::MemberLeft | RetryEnd::RunEnded | RetryEnd::TransportStopped) => {
+                Some(RetryEnd::RunEnded | RetryEnd::TransportStopped) => {
+                    // Another run of the receiver's node connected, which also ends the
+                    // attachment at the producer's next observation, or the transport stopped.
                     debug!(
                         domain = domain_id.as_str(),
                         node = %target.identity,
@@ -255,6 +282,13 @@ impl DomainClockProgressDelivery {
     }
 }
 
+/// What a producer follows to keep its delivery targets current: the attachments its authority
+/// accepted and the receiver runs the interconnect's connections bound.
+struct ProducerObservation {
+    attachments: DomainClockAttachmentObserver,
+    runs: PeerRunChanges,
+}
+
 #[derive(Default)]
 struct DomainClockProgressDeliveries {
     targets: HashMap<ClusterNodeIdentity, DomainClockProgressDelivery>,
@@ -265,13 +299,14 @@ impl DomainClockProgressDeliveries {
         &mut self,
         service: &SessionServiceImpl,
         spec: &DomainClockTaskSpec,
-        attachments: &mut DomainClockAttachmentObserver,
+        observation: &mut ProducerObservation,
         latest: Option<&DomainClockProgress>,
         shutdown: &CancellationToken,
         domain_id: &DomainName,
     ) -> bool {
-        attachments.prepare_observation();
-        let availability = service.inner.cluster.availability_state().await;
+        // Register for attachments and receiver runs before reading membership and the runs.
+        observation.attachments.prepare_observation();
+        observation.runs.mark_seen();
         let members = service
             .inner
             .consensus
@@ -279,9 +314,13 @@ impl DomainClockProgressDeliveries {
             .await
             .into_keys()
             .collect();
-        let mut desired = match attachments.observe(&availability.live_identities(), &members) {
+        let interconnect = &service.inner.interconnect;
+        let mut desired = match observation
+            .attachments
+            .observe(&members, |node| interconnect.peer_run(node))
+        {
             DomainClockAttachmentObservation::Current(targets) => targets,
-            // Its unseen attachment version wakes the producer for a fresh availability read.
+            // Its unseen attachment version wakes the producer for a fresh membership read.
             DomainClockAttachmentObservation::Refresh => return true,
             DomainClockAttachmentObservation::Superseded => return false,
         };
@@ -353,25 +392,29 @@ impl DomainClockAttachmentSender {
         let token = cancel.clone();
         let pending = request.clone();
         let handle = nervix_primitives::task::spawn(async move {
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                let result = nervix_primitives::select! {
-                    biased;
-                    _ = token.cancelled() => return,
-                    result = service.inner.interconnect.request(pending.authority.node_id(), pending.clone()) => result,
-                };
-                match result {
-                    Ok(DomainClockAttachReceipt::Accepted) => return,
-                    Ok(receipt) => {
-                        debug!(domain = %pending.domain_id, authority = %pending.authority, ?receipt, "domain clock attachment is not yet accepted")
-                    }
-                    Err(error) => {
-                        debug!(domain = %pending.domain_id, authority = %pending.authority, error = %format_args!("{error:#}"), "failed to attach domain clock delivery")
-                    }
+            let interconnect = &service.inner.interconnect;
+            let authority = pending.authority.node_id();
+            let mut link = interconnect.link(authority);
+            // The request goes once. A failure on the way sends it again as soon as a connection
+            // to the authority can carry it; every answer ends it, and committed state that changes
+            // the request replaces this sender.
+            let attachment = interconnect
+                .retry::<DomainClockAttachRequest>(authority)
+                .until_answered_on(&mut link, || {
+                    interconnect.request(authority, pending.clone())
+                });
+            let answer = nervix_primitives::select! {
+                biased;
+                _ = token.cancelled() => return,
+                answer = attachment => answer,
+            };
+            match answer {
+                Ok(DomainClockAttachReceipt::Accepted | DomainClockAttachReceipt::Registered) => {}
+                Ok(receipt) => {
+                    debug!(domain = %pending.domain_id, authority = %pending.authority, ?receipt, "the clock authority refused the attachment for good; committed state replaces the request")
                 }
-                nervix_primitives::select! {
-                    _ = token.cancelled() => return,
-                    _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resends a receiver's attachment until the authority accepts it. https://app.clickup.com/t/86bd9gn3y", sleep(service.inner.operational.control_plane.domain_clock_progress_retry_interval())) => {}
+                Err(error) => {
+                    debug!(domain = %pending.domain_id, authority = %pending.authority, error = %format_args!("{error:#}"), "the domain clock attachment was not answered")
                 }
             }
         });
@@ -540,6 +583,10 @@ pub(in crate::application) async fn reconcile_domain_clock_tasks(
     let local_identity = service.inner.cluster.local_node_identity().await;
 
     let mut desired = HashMap::<DomainName, DomainClockTaskSpec>::new();
+    // The clocks committed to this authority that it does not run yet: its runtime has not
+    // installed the domain's assignment, or a retiring producer of the domain still runs. The
+    // attachment owner keeps the requests that address them instead of refusing them.
+    let mut waiting = HashMap::<DomainName, DomainClockTaskSpec>::new();
     for (domain_id, domain) in &state.domains {
         nervix_primitives::task::consume_budget().await;
         if matches!(domain.status, DomainStatus::Stopped)
@@ -553,13 +600,6 @@ pub(in crate::application) async fn reconcile_domain_clock_tasks(
         let Some(authority) = state.domain_clock_authorities.get(domain_id) else {
             continue;
         };
-        if !service.inner.runtime.has_domain_clock_authority(
-            domain_id,
-            domain.start_version,
-            authority,
-        ) {
-            continue;
-        }
         let Some(owner) = authority.owner() else {
             continue;
         };
@@ -569,16 +609,22 @@ pub(in crate::application) async fn reconcile_domain_clock_tasks(
         let DomainPace::Paced { period, .. } = domain.config.pace else {
             continue;
         };
-        desired.insert(
-            domain_id.clone(),
-            DomainClockTaskSpec {
-                clock,
-                period,
-                generation: domain.start_version,
-                authority_revision: authority.revision(),
-                authority: owner.clone(),
-            },
-        );
+        let spec = DomainClockTaskSpec {
+            clock,
+            period,
+            generation: domain.start_version,
+            authority_revision: authority.revision(),
+            authority: owner.clone(),
+        };
+        if service.inner.runtime.has_domain_clock_authority(
+            domain_id,
+            domain.start_version,
+            authority,
+        ) {
+            desired.insert(domain_id.clone(), spec);
+        } else {
+            waiting.insert(domain_id.clone(), spec);
+        }
     }
 
     let existing = tasks.keys().cloned().collect::<Vec<_>>();
@@ -592,8 +638,20 @@ pub(in crate::application) async fn reconcile_domain_clock_tasks(
         }
     }
 
-    desired.retain(|domain, _| !retirements.contains(domain));
-    installation.install(&desired, state.revision);
+    // A domain whose preceding producer still retires waits for it to finish.
+    waiting.extend(desired.extract_if(|domain, _| retirements.contains(domain)));
+    #[cfg(feature = "testing")]
+    service
+        .inner
+        .runtime
+        .fault_injection()
+        .hold_domain_clock_authority_installation_if_armed(
+            desired.keys(),
+            local_identity.node_id(),
+            shutdown,
+        )
+        .await;
+    installation.install(&desired, &waiting, state.revision);
     for (domain_id, spec) in desired {
         nervix_primitives::task::consume_budget().await;
         if tasks.contains_key(&domain_id) || retirements.contains(&domain_id) {
@@ -764,10 +822,14 @@ async fn run_domain_clock(
     service: SessionServiceImpl,
     domain_id: DomainName,
     spec: DomainClockTaskSpec,
-    mut attachments: DomainClockAttachmentObserver,
+    attachments: DomainClockAttachmentObserver,
     shutdown: CancellationToken,
 ) {
-    let mut cluster_state = service.inner.cluster.subscribe_state_changes().await;
+    let mut membership = service.inner.consensus.subscribe_topology();
+    let mut observation = ProducerObservation {
+        attachments,
+        runs: service.inner.interconnect.subscribe_peer_runs(),
+    };
     // Reconciliation checked this node's installed mapping and authority fence before starting
     // the producer. Another node's preparation or graph activation must not delay its progress.
 
@@ -787,7 +849,7 @@ async fn run_domain_clock(
             .reconcile(
                 &service,
                 &spec,
-                &mut attachments,
+                &mut observation,
                 latest_progress.as_ref(),
                 &shutdown,
                 &domain_id,
@@ -835,13 +897,12 @@ async fn run_domain_clock(
                 if let Some(remaining) = spacing.checked_sub(last.elapsed())
                     && !remaining.is_zero()
                 {
-                    let cluster_change = cluster_state.wait_for_change_or_next_unavailability();
-                    tokio::pin!(cluster_change);
                     nervix_primitives::select! {
                         _ = shutdown.cancelled() => break,
                         _ = nervix_primitives::declare_timer!(cadence, "Minimum wall spacing between two ticks", sleep(remaining)) => {},
-                        _ = &mut cluster_change => {},
-                        _ = attachments.changed() => {},
+                        open = membership.changed() => if !open { break },
+                        open = observation.runs.changed() => if !open { break },
+                        _ = observation.attachments.changed() => {},
                     }
                     continue;
                 }
@@ -904,13 +965,12 @@ async fn run_domain_clock(
         };
         // `due_advancement` returned `None`, so this boundary is strictly in the logical future.
         // The model converts that positive delta with ceiling and a one-nanosecond minimum.
-        let cluster_change = cluster_state.wait_for_change_or_next_unavailability();
-        tokio::pin!(cluster_change);
         nervix_primitives::select! {
             _ = shutdown.cancelled() => break,
             _ = nervix_primitives::declare_timer!(cadence, "Sleeps to the next tick boundary", sleep(wait)) => {}
-            _ = &mut cluster_change => {}
-            _ = attachments.changed() => {}
+            open = membership.changed() => if !open { break },
+            open = observation.runs.changed() => if !open { break },
+            _ = observation.attachments.changed() => {}
         }
     }
     deliveries.stop_all().await;
@@ -1215,6 +1275,106 @@ impl SessionServiceImpl {
 mod tests {
     use super::*;
     use crate::runtime::{Runtime, RuntimeEvent, report_observer::ReportLogObserver};
+
+    #[nervix_primitives::test]
+    async fn progress_resumes_when_the_same_clock_receiver_returns_to_membership() {
+        use nervix_models::{ClusterNodeIncarnation, DomainClockAuthorityRevision};
+
+        use crate::application::test_fixtures::{TestCertificateAuthority, test_teardown_ceiling};
+
+        let ca = TestCertificateAuthority::generate();
+        let authority = ClusterNodeName::parse("authority").assured("the test node name is valid");
+        let receiver = ClusterNodeName::parse("receiver").assured("the test node name is valid");
+        let sender = ca.interconnect("clock", &authority).await;
+        let peer = ca.interconnect("clock", &receiver).await;
+        let (observed, mut ticks) = watch::channel(0);
+        peer.register_handler::<DomainClockProgressRequest, _, _>(move |_, request| {
+            let observed = observed.clone();
+            async move {
+                observed.send_replace(request.progress.tick.tick_id);
+            }
+        })
+        .assured("the test receiver registers its clock progress handler once");
+        sender.register_outbound_target(receiver.clone(), peer.local_addr().into());
+
+        let authority_identity =
+            ClusterNodeIdentity::new(authority.clone(), ClusterNodeIncarnation::new(1));
+        let domain_id = DomainName::parse("clock").assured("the test domain name is valid");
+        let period = DomainClockPeriod::try_from(Duration::from_secs(1))
+            .assured("one second is a valid clock period");
+        let progress = |tick_id| DomainClockProgressRequest {
+            domain_id: domain_id.clone(),
+            progress: DomainClockProgress {
+                generation: 1,
+                authority_revision: DomainClockAuthorityRevision::INITIAL,
+                authority: authority_identity.clone(),
+                tick: DomainTick {
+                    tick_id,
+                    logical_timestamp: Timestamp::from_unix_nanos(0),
+                    wall_clock: Timestamp::from_unix_nanos(0),
+                    period,
+                },
+            },
+        };
+        let test_bound = Duration::from_secs(30);
+        nervix_primitives::time::timeout(test_bound, sender.request(&receiver, progress(1)))
+            .await
+            .assured("the clock can reach the receiver within the test bound")
+            .assured("the receiver accepted the first tick");
+        assert_eq!(*ticks.borrow_and_update(), 1);
+        let run = sender
+            .peer_run(&receiver)
+            .assured("the first tick authenticated the receiver");
+
+        sender.replace_live_nodes(&BTreeSet::from([authority.clone()]));
+        let (latest, pending) = watch::channel(None);
+        latest.send_replace(Some(progress(2)));
+        latest.send_replace(Some(progress(3)));
+        let shutdown = CancellationToken::new();
+        #[cfg(feature = "testing")]
+        let fault_injection = crate::ConfiguredFaultInjection::default();
+        let delivery = DomainClockProgressDelivery::run(
+            &sender,
+            #[cfg(feature = "testing")]
+            &fault_injection,
+            DomainClockAttachmentTarget {
+                identity: ClusterNodeIdentity::new(
+                    receiver.clone(),
+                    ClusterNodeIncarnation::new(1),
+                ),
+                revision: 1,
+                peer_process_epoch: run,
+                lifetime: CancellationToken::new(),
+            },
+            pending,
+            shutdown.clone(),
+        );
+        tokio::pin!(delivery);
+        assert!(
+            futures_util::poll!(delivery.as_mut()).is_pending(),
+            "the attachment must survive the transport marking its receiver unavailable"
+        );
+
+        sender.replace_live_nodes(&BTreeSet::from([authority, receiver.clone()]));
+        sender.register_outbound_target(receiver, peer.local_addr().into());
+        let tick = nervix_primitives::time::timeout(test_bound, async {
+            nervix_primitives::select! {
+                () = &mut delivery => panic!("the clock delivery ended before the receiver got a tick"),
+                changed = ticks.changed() => {
+                    changed.assured("the test receiver retains its tick sender");
+                    *ticks.borrow_and_update()
+                }
+            }
+        })
+        .await
+        .assured("the same receiver gets the latest tick after rejoining");
+        assert_eq!(tick, 3);
+
+        shutdown.cancel();
+        delivery.await;
+        sender.shutdown(test_teardown_ceiling()).await;
+        peer.shutdown(test_teardown_ceiling()).await;
+    }
 
     #[nervix_primitives::test]
     async fn runtime_report_chain_clock_events_and_logs() {

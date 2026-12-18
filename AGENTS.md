@@ -2165,8 +2165,9 @@ and restarts a running Check, so set labels before the run you mean to keep.
   human agrees to that global adjustment; agreement to a temporary, per-job or per-change alignment
   does not count and is not sought. A concurrency a test's own contract fixes, such as a model
   checker's serial run, a Turmoil simulation, a Deloxide inventory's declared load or a benchmark's
-  measurement settings, is part of that test, not parallelism policy. [How much runs at
-  once](docs/src/developing-nervix.md#how-much-runs-at-once) lists what each place sets today.
+  measurement settings, is part of that test, not parallelism policy. `just validate-parallelism`
+  enforces the rule and checks the declarations in `tests/parallelism-contracts.toml`.
+  [How much runs at once](docs/src/developing-nervix.md#how-much-runs-at-once) lists what each place sets today.
 
 ### Finishing a change
 

@@ -232,6 +232,13 @@ later one. The runtime applicator records it when applying a revision fails, for
 incarnation keeps retrying on its reconciliation cadence. A failure of an earlier revision never
 replaces a later one, and the reason names domains and entities, never the records they carry.
 
+The record also keeps the latest installation of the incarnation's HTTPS listener: the runtime
+revision it was made for, and whether it installed or failed, with the reason the incarnation
+rendered. The listener installs a revision's certificates just before its incarnation reports that
+revision prepared, so the runtime applicator records the installation in the same change as the
+revision prepared, or as the failure to prepare it, and one report carries both. An installation of
+a later revision replaces the one held, and a new incarnation starts with none.
+
 The local owner publishes advances through a watch. A node pushes its newest record to its
 observed leader, which retains reports by full incarnation and merges late reports monotonically.
 A barrier combines its own record, the reports its leader received and authenticated revision-query
@@ -275,8 +282,8 @@ answers once its record advances or records a failure, so a participant complete
 whichever of its report and its own answer arrives first.
 While nothing changes, a waiting barrier sends nothing. A barrier that knows no leader, or whose
 leader changes while it waits, wakes on the election and moves to the new leader's view. Its
-deadline is its only timer. Every wake still checks the current leader tenure, required process
-incarnations, fixed revision and deadline. [Application
+deadline is the only timer for a bounded request. Every wake checks the current leader tenure,
+required process incarnations and fixed revision. [Application
 Progress](./interconnect.md#application-progress) describes the exchanges and the progress slots
 they hold.
 
@@ -284,7 +291,16 @@ A required incarnation whose record, held report or query reply shows that it fa
 barrier's runtime revision, or a later one, and has not prepared it since, ends a prepared or ready
 barrier at once with that node and its reason, instead of leaving it to the deadline. The command
 answers with them; the node keeps retrying, and a later success replaces the failure in its record.
-An authoritative barrier reads no runtime failure.
+An authoritative barrier reads no runtime failure. The HTTPS listener barrier of a VHOST change reads
+each incarnation's latest listener installation instead: one made for the barrier's revision, or a
+later one, completes the incarnation when it installed and ends the barrier at once with that node
+and its reason when it failed, and an earlier one, or none, leaves the incarnation pending.
+
+A subscription refused for incomplete runtime readiness uses the same barrier to watch for
+readiness of the revision it checked. A reported failure keeps that node pending until it reaches
+readiness or leaves the live set. The watch follows progress and membership events. It ends when
+the notice is sent, the registration is replaced, the subscription opens, or the session ends. See
+[Refused Opens And Their Announcements](client-session-protocol.md#refused-opens-and-their-announcements).
 
 Runtime activation has two explicit phases. First, every required node applies the authoritative
 models, schedules, clocks, resource bindings, and stopped or running lifecycle state and reports
@@ -472,8 +488,9 @@ already finished. Nodes may include the drop in a later installation. The collec
 transaction's completion revision so a later command's discards cannot enter this report.
 Paced-domain clock authority is part of the same revision. TLS-changing model effects wait for
 every affected listener to install the configuration. Each node installs the TLS VHOSTs of a
-runtime revision before it reports that revision prepared, and the command then confirms the
-installation on every live process incarnation. A failed installation fails the command. A batch
+runtime revision before it reports that revision prepared, records the installation with it, and
+the command then confirms the installation on every live process incarnation through a barrier over
+their progress records. A failed installation fails the command. A batch
 that did not pause is rolled back by the same record that stores the failure, and the command waits
 until every listener presents the restored certificates; a paused batch keeps its committed models
 like any other activation failure. See

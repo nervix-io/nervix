@@ -1785,9 +1785,16 @@ The NATS connection reader uses the configured client's required `max_message_si
 incoming protocol frame, including handshake traffic, server replies and subscription messages.
 The driver checks the complete frame size when it reads the size line. The same cap bounds an
 unfinished protocol line. It runs before any per-subscription delivery checks and cannot be
-increased by a server announcement. If the frame exceeds it, the connection closes and the
-driver signals a typed client failure with both sizes. The host ends the connector instance
-and leaves ordinary transport retries and record settlement to their own contracts.
+increased by a server announcement. A server whose `INFO` announces a larger `max_payload` is
+refused: in the `INFO` that opens every connection, before the client sends `CONNECT`, and in an
+`INFO` the server sends later on an open connection. An announcement equal to `max_message_size`
+is accepted. `max_payload` counts a message's headers and payload but not its protocol line, so a
+message within the announced size can still arrive as a frame above `max_message_size`, and the
+frame check still refuses it. On either refusal the connection closes without a reconnect and the
+driver signals a typed client failure with both sizes, `Announced` or `Frame`, which the shared
+NATS client options hand the instance's `ClientReceiveStop`. The host ends the connector instance
+and leaves ordinary transport retries and record settlement to their own contracts. The refusal is
+never a record's outcome and never retried.
 
 One request at a time asks within the host's delivery window, the consumer's `MaxRequestBatch`
 and `max_pull_bytes`. It waits without expiry or for the consumer's `MaxRequestExpires`. The

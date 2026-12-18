@@ -101,6 +101,7 @@ class ScenarioArgumentTests(unittest.TestCase):
                     "Upload retry reports one assigned version",
                     "An upload whose installing call loses its reply reports its one assigned version",
                 },
+                (),
             ),
             (
                 "test-client-upload-conflict-conformance",
@@ -113,6 +114,8 @@ class ScenarioArgumentTests(unittest.TestCase):
                 None,
                 12,
                 {"A <runtime> client distinguishes an upload identity conflict from its completed retry"},
+                # The conformance scenarios take the client conformance suite's run slots.
+                ("--suite", "client-conformance"),
             ),
         )
         with tempfile.TemporaryDirectory(prefix="upload identity arguments ") as directory:
@@ -140,7 +143,7 @@ class ScenarioArgumentTests(unittest.TestCase):
             environment["SCENARIO_ARGUMENT_CAPTURE"] = str(capture)
             from scripts.deloxide_lane import parse_scenarios
 
-            for recipe, selected_input, features, tag, pattern, count, names in cases:
+            for recipe, selected_input, features, tag, pattern, count, names, suite in cases:
                 with self.subTest(recipe=recipe):
                     completed = subprocess.run(
                         [shutil.which("just"), "--no-deps", recipe],
@@ -151,13 +154,14 @@ class ScenarioArgumentTests(unittest.TestCase):
                     observed = json.loads(capture.read_text())
                     expected = [
                         "test", "--package", "nervix-scenarios", "--test", "scenarios", "--",
-                        "--input", selected_input,
+                        *suite, "--input", selected_input,
                     ]
                     if tag is not None:
                         expected.extend(("--tags", tag))
                     if pattern is not None:
                         expected.extend(("--name", pattern))
-                    expected.extend(("--concurrency", "2", "--retry", "0"))
+                    # The owner sizes the run; the recipe fixes only that a failure stays one.
+                    expected.extend(("--retry", "0"))
                     self.assertEqual(observed, expected)
                     self.assertFalse("--tags" in observed and "--name" in observed,
                                      "Cucumber's name and tag selectors are mutually exclusive")

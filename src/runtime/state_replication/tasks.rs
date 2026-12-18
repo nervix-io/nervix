@@ -448,7 +448,7 @@ impl Runtime {
 
     /// Write what a branch that has stopped published last, and offer the checkpoint to its
     /// replicas.
-    async fn persist_stopped_branch_state<R: SnapshotFailureReporter>(
+    pub(super) async fn persist_stopped_branch_state<R: SnapshotFailureReporter>(
         &self,
         state: &PublishedBranchState,
         store: &RuntimeStateStore,

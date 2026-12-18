@@ -84,7 +84,7 @@ pub(super) fn scheduled_snapshot(
     }
 }
 
-fn unparametrized_junction(name: &str, input: &str, output: &str) -> Model {
+pub(super) fn unparametrized_junction(name: &str, input: &str, output: &str) -> Model {
     let mut model = junction(name, &[input], output);
     let Model::Junction(junction) = &mut model else {
         unreachable!("the junction fixture constructs a junction model");

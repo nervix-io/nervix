@@ -19,6 +19,7 @@
 )]
 
 use std::{
+    collections::BTreeMap,
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -73,9 +74,11 @@ mod entity_swap_tests;
 mod execution;
 mod explicit_commit;
 mod forced_recovery;
+mod gossip_state_turns;
 mod handoff_gate_link;
 mod health_links;
 mod health_rounds;
+mod https_listener_confirmation;
 mod ingestor_fault;
 pub(crate) use ingestor_fault::IngestorResumeFault;
 mod ingestor_quiesce_hold;
@@ -410,6 +413,9 @@ struct FaultInjectionState {
     /// Published whenever a gossip link may have become open, which an exchange held by a blocked
     /// one waits for.
     gossip_links: watch::Sender<()>,
+    /// The nodes whose gossip state another task holds in turns, as a slow gossip round does.
+    gossip_state_turns:
+        watch::Sender<BTreeMap<ClusterNodeName, gossip_state_turns::GossipStateTurns>>,
     /// Restart regressions retain one relayed heartbeat until the first scheduling pass finishes.
     relayed_voter_gossip: DashMap<ClusterNodeName, RelayedVoterGossip, RandomState>,
     /// Whether a restart fixture waits for a leader of the restarted cluster to judge every voter,
@@ -505,6 +511,8 @@ struct FaultInjectionState {
     /// Runtime and harness waiters clone a pause so it remains alive after its map guard drops.
     domain_clock_progress_pauses:
         DashMap<DomainClockProgressPausePoint, Arc<TestPause>, RandomState>,
+    /// Holds of a clock authority's installation and withdrawals of the clock an emitter reads.
+    domain_clock_hooks: domain_clock::DomainClockHooks,
     /// One-shot, node-scoped refusals of the next domain-clock authority reconciliation the node
     /// proposes as leader, consumed before the proposal reaches Raft.
     domain_clock_authority_proposal_rejections: DashMap<ClusterNodeName, (), RandomState>,
@@ -737,6 +745,7 @@ impl Default for FaultInjection {
                 failed_health_links: DashMap::default(),
                 blocked_gossip_nodes: DashMap::default(),
                 gossip_links: watch::channel(()).0,
+                gossip_state_turns: watch::channel(BTreeMap::new()).0,
                 relayed_voter_gossip: DashMap::default(),
                 restarted_voter_judgement,
                 health_response_pauses: DashMap::default(),
@@ -772,6 +781,7 @@ impl Default for FaultInjection {
                 lowered_membership: Default::default(),
                 forced_recovery_pauses: DashMap::default(),
                 domain_clock_progress_pauses: DashMap::default(),
+                domain_clock_hooks: Default::default(),
                 domain_clock_authority_proposal_rejections: DashMap::default(),
                 clock_authority_proposal_probes: DashMap::default(),
                 wasm_checkpoint_pauses: DashMap::default(),
