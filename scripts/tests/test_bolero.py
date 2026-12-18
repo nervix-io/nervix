@@ -364,6 +364,8 @@ class InventoryTests(unittest.TestCase):
             "domain-writes",
             "execution-revision-units",
             "branch-partition-hops",
+            "registry-graph-loops",
+            "registry-entity-hold-order",
             "models-archived-counts",
             "consensus-archived-counts",
             "registry-archived-models",

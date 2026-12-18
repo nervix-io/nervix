@@ -1542,6 +1542,36 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/registry/__fuzz__/registry__graph_loop__tests__bolero_the_search_finds_a_loop_exactly_when_the_hops_hold_a_cycle/corpus"
+domain_version = 1
+features = []
+id = "registry-graph-loops"
+invariant = "The loop search names a loop exactly when petgraph finds a cycle through the hops the generated nodes declare, and the loop it names is a closed walk of those hops that starts at its first relay."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-server"
+random_iterations = 512
+source = "src/registry/graph_loop_tests.rs"
+test = "registry::graph_loop::tests::bolero_the_search_finds_a_loop_exactly_when_the_hops_hold_a_cycle"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/registry/__fuzz__/registry__entity_hold_order__tests__bolero_every_affected_node_drains_before_its_rows_would_meet_a_closed_relay/corpus"
+domain_version = 1
+features = []
+id = "registry-entity-hold-order"
+invariant = "The phases of an alteration's hold drain every affected node before its rows would meet a relay the hold has closed, close exactly the relays the alteration has to hold, and are as few as any such order needs."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-server"
+random_iterations = 512
+source = "src/registry/entity_hold_order_tests.rs"
+test = "registry::entity_hold_order::tests::bolero_every_affected_node_drains_before_its_rows_would_meet_a_closed_relay"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/models/tests/representations/__fuzz__/models__bolero_models_and_statements_round_trip_through_their_archives/corpus"
 domain_version = 103
 features = []
