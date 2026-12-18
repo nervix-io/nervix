@@ -104,11 +104,11 @@ impl TerminationSignal {
 /// Registration and supervision are separate steps because the process registers before the
 /// coordinator a signal stops exists. A signal that arrives in between is held rather than lost,
 /// and it is delivered as soon as supervision starts.
-pub struct TerminationSignals {
+pub struct ProcessSignals {
     signals: Signals,
 }
 
-impl TerminationSignals {
+impl ProcessSignals {
     /// Registers both signals. From here on neither can end the process by its default action.
     pub fn register() -> Result<Self, Report<AppError>> {
         let numbers = TerminationSignal::ALL.map(TerminationSignal::number);

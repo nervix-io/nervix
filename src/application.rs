@@ -208,6 +208,8 @@ mod process;
 #[cfg(not(feature = "turmoil"))]
 mod process_exit;
 #[cfg(not(feature = "turmoil"))]
+mod process_signals;
+#[cfg(not(feature = "turmoil"))]
 pub use process::run_cli;
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
 pub use process::run_server_process;
@@ -241,8 +243,6 @@ mod statement_routing;
 mod storage_keys;
 mod subscription;
 mod teardown_report;
-#[cfg(not(feature = "turmoil"))]
-mod termination_signals;
 #[cfg(test)]
 pub(crate) mod test_fixtures;
 mod tls;
@@ -2888,7 +2888,7 @@ impl Application {
 /// only through the names below.
 pub use error::AppError;
 #[cfg(not(feature = "turmoil"))]
-pub use termination_signals::TerminationSignals;
+pub use process_signals::ProcessSignals;
 pub use tracing_setup::{
     NodeTraceExport, TraceCollector, TracingGuard, init_tracing, init_tracing_to_file,
 };
