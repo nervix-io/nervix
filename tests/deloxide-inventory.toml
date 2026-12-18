@@ -5877,6 +5877,8 @@ workloads = [
   "stress.inferencer-capacity",
   "scenario.inferencer-replica",
   "stress.inferencer-replica",
+  "scenario.inferencer-named-state-restart",
+  "stress.inferencer-named-state-restart",
   "scenario.inferencer-relocation",
   "stress.inferencer-relocation",
   "scenario.inferencer-drain",
@@ -7513,6 +7515,26 @@ id = "stress.inferencer-replica"
 invariant = "A promoted inference replica continues both branches from at least their confirmed checkpoints."
 invocation = "stress-restore-scenarios"
 scenario = "A promoted inference replica continues both branches from at least their confirmed checkpoints"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "Named state fields: periodic and final checkpoint persistence of each branch's schema-named fields, their restore after a restart and replica installation reach the state store's tracked installation locks. Native tensor operations, pointer publication, async admission and transport waits are outside Deloxide; the carrier Shuttle check and typed transport Turmoil scenario cover their declared boundaries."
+examples = 2
+feature = "tests/features/runtime/inferencer_named_state.feature"
+id = "scenario.inferencer-named-state-restart"
+invariant = "Two branches that start from the same nonzero named INITIALIZE total each resume their own named totals after a restart."
+invocation = "scenarios"
+scenario = "Two branches start from the same nonzero named total and resume their own totals after a restart"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: Named state fields: periodic and final checkpoint persistence of each branch's schema-named fields, their restore after a restart and replica installation reach the state store's tracked installation locks. Native tensor operations, pointer publication, async admission and transport waits are outside Deloxide; the carrier Shuttle check and typed transport Turmoil scenario cover their declared boundaries."
+examples = 2
+feature = "tests/features/runtime/inferencer_named_state.feature"
+id = "stress.inferencer-named-state-restart"
+invariant = "Two branches that start from the same nonzero named INITIALIZE total each resume their own named totals after a restart."
+invocation = "stress-restore-scenarios"
+scenario = "Two branches start from the same nonzero named total and resume their own totals after a restart"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]

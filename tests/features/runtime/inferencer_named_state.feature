@@ -4,7 +4,7 @@ Feature: Named inferencer state fields
   fresh branch its whole first record, INPUTS reads a field into a model input with `state.<field>`,
   and SAVE declares which model output, with its tensor type, becomes each field's next value.
 
-  @stateful_inferencer_persistence @inferencer_named_state
+  @stateful_inferencer_persistence @deloxide_stress_restore @inferencer_named_state
   Scenario Outline: Two branches start from the same nonzero named total and resume their own totals after a restart
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And the production sticky scheduler is configured
