@@ -182,9 +182,8 @@ pub(super) struct RelayOutboundSlot {
     pub(super) gate: Mutex<()>,
     sequence: nervix_primitives::sync::blocking::Mutex<RelayOutboundSequence>,
     cancellation: CancellationToken,
-    /// Cancelled when a forced swap withdraws the route this slot delivers on from the owner it
-    /// names, because failover replaced that owner. A slot that delivers to no owner never sees it
-    /// cancelled.
+    /// Cancelled when a forced swap withdraws this ingress or routed consumer slot's route from
+    /// the receiver it names.
     withdrawn: CancellationToken,
 }
 
@@ -232,18 +231,21 @@ impl RelayOutboundSlot {
     }
 
     fn with_cancellation(cancellation: CancellationToken) -> Self {
-        Self::to_owner(cancellation, CancellationToken::new())
+        Self::with_route_withdrawal(cancellation, CancellationToken::new())
     }
 
     /// A slot that delivers to an owner and learns through `withdrawn` that failover replaced it.
     #[cfg(test)]
     pub(super) fn to_owner_withdrawn_by(withdrawn: CancellationToken) -> Self {
-        Self::to_owner(CancellationToken::new(), withdrawn)
+        Self::with_route_withdrawal(CancellationToken::new(), withdrawn)
     }
 
-    /// A slot that delivers to the owner its route names, ending with `cancellation` and learning
-    /// through `withdrawn` that failover replaced that owner.
-    fn to_owner(cancellation: CancellationToken, withdrawn: CancellationToken) -> Self {
+    /// A slot whose route ends with `cancellation`. A forced swap signals `withdrawn` if it also
+    /// replaces the receiver that route names.
+    fn with_route_withdrawal(
+        cancellation: CancellationToken,
+        withdrawn: CancellationToken,
+    ) -> Self {
         Self {
             gate: Mutex::new(()),
             sequence: nervix_primitives::sync::blocking::Mutex::new(
@@ -280,9 +282,7 @@ impl RelayOutboundSlot {
         &self.cancellation
     }
 
-    /// Resolves once a forced swap has withdrawn the route this slot delivers on from the owner it
-    /// names: failover replaced that owner. It never resolves for a slot whose route a successor
-    /// replaced or whose relay retired, nor for one that delivers to no owner.
+    /// Resolves when a forced swap withdraws this route from its receiver.
     pub(super) async fn route_withdrawn(&self) {
         self.withdrawn.cancelled().await;
     }
@@ -1563,8 +1563,9 @@ impl RelayBoundaryServices {
     /// A committed forced move cannot drain through its fenced former owner. Retire only a
     /// changed route's preceding channels while its dispatch gate is closed; normal publication
     /// creates the successor generation after the swap has installed its consumers. A unit whose
-    /// owner moves is withdrawn from that owner first, so a delivery already sent to it stops
-    /// waiting for its answer once this node cannot reach it, and gives the gate back.
+    /// owner moves is withdrawn from that owner first, as are the routes to removed remote
+    /// consumers. A delivery to one of those receivers stops waiting for its answer once this
+    /// node cannot reach it, and gives the gate back.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1578,13 +1579,25 @@ impl RelayBoundaryServices {
         consumers: &[RemoteRuntimeConsumer],
     ) {
         let moved_owners = self.owners.load().changed_units(routes);
+        let installed_consumers = self.remote_runtime_consumers.load();
         let mut changed = moved_owners.clone();
-        changed.extend(self.changed_consumer_units(consumers));
+        let changed_consumers = self.changed_consumer_units(&installed_consumers, consumers);
+        changed.extend(changed_consumers.iter().copied());
         changed.sort_unstable();
         changed.dedup();
-        if !changed.is_empty() {
-            self.channels.fence_routing_of(&changed, &moved_owners);
+        if changed.is_empty() {
+            return;
         }
+        // A new relay owner publishes its own fan-out table. Where the owner stays, compare the
+        // two tables to find the exact receiver that left.
+        let removed_consumers = Self::removed_consumer_routes(
+            &installed_consumers,
+            consumers,
+            &changed_consumers,
+            &moved_owners,
+        );
+        self.channels
+            .fence_routing_of(&changed, &moved_owners, &removed_consumers);
     }
 
     pub(super) fn dispatch_is_fenced(&self, unit: Unit) -> bool {

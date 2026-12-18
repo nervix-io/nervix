@@ -943,6 +943,7 @@ pub(in crate::application) fn format_deduplicator_describe_output(
     scheduled_node: Option<&NodeSchedule>,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
+    let key = deduplicator.deduplicate_on.to_canonical_plexus()?;
     let mut lines = vec![
         format!("deduplicator: {}", name.as_str()),
         "kind: DEDUPLICATOR".to_string(),
@@ -951,10 +952,7 @@ pub(in crate::application) fn format_deduplicator_describe_output(
     lines.extend([
         format!("from: {}", processor_input_names(&deduplicator.from)),
         format!("mode: {}", deduplicator.mode.as_ref()),
-        format!(
-            "deduplicate on: {}",
-            format_expression_list(&deduplicator.deduplicate_on)
-        ),
+        format!("deduplicate on: {key}"),
         format!("max time: {}", deduplicator.max_time),
         format!(
             "filter-where: {}",
@@ -974,10 +972,7 @@ pub(in crate::application) fn format_deduplicator_describe_output(
         "structure 0:".to_string(),
         "  function: DEDUPLICATE_ON".to_string(),
         "  storage: recent_key_set".to_string(),
-        format!(
-            "  key expressions: {}",
-            format_expression_list(&deduplicator.deduplicate_on)
-        ),
+        format!("  key construction: {key}"),
         format!("  max time: {}", deduplicator.max_time),
     ]);
     lines.extend(format_error_arm_lines("", &deduplicator.error_arms)?);

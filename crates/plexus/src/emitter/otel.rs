@@ -45,14 +45,13 @@ pub(super) fn otel_literal_expression(expression: &nervix_models::Expression) ->
         nervix_models::Expression::Field(_)
         | nervix_models::Expression::Unary { .. }
         | nervix_models::Expression::Binary { .. }
-        | nervix_models::Expression::Cast { .. }
+        | nervix_models::Expression::Conversion { .. }
         | nervix_models::Expression::Call { .. }
         | nervix_models::Expression::UdfCall { .. }
         | nervix_models::Expression::If { .. }
         | nervix_models::Expression::Case { .. }
         | nervix_models::Expression::Membership { .. }
         | nervix_models::Expression::Range { .. }
-        | nervix_models::Expression::TryCast { .. }
         | nervix_models::Expression::JsonValue { .. }
         | nervix_models::Expression::TryJsonValue { .. }
         | nervix_models::Expression::JsonExists { .. } => false,

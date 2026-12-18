@@ -141,6 +141,16 @@ pub struct CompiledSchema {
     arrow_schema: StdArc<ArrowSchema>,
 }
 
+impl nervix_vm::AssignmentTypes for CompiledSchema {
+    fn field_type(
+        &self,
+        field: &nervix_models::FieldName,
+        span: nervix_vm::program::Span,
+    ) -> nervix_vm::FrontendResult<ArrowDataType> {
+        nervix_vm::AssignmentTypes::field_type(self.arrow_schema.as_ref(), field, span)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CompiledSchemaField {
     name: String,

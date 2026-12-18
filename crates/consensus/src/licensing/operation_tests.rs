@@ -1261,3 +1261,291 @@ fn a_new_activation_after_a_release_starts_from_the_free_policy_and_keeps_no_ear
          granted"
     );
 }
+
+/// `storage.encryption` and its four external key providers, in catalog order.
+const STORAGE_CAPABILITIES: [&str; 5] = [
+    nervix_licensing_protocol::conditions::STORAGE_ENCRYPTION,
+    nervix_licensing_protocol::conditions::STORAGE_ENCRYPTION_VAULT,
+    nervix_licensing_protocol::conditions::STORAGE_ENCRYPTION_AWS_KMS,
+    nervix_licensing_protocol::conditions::STORAGE_ENCRYPTION_GOOGLE_KMS,
+    nervix_licensing_protocol::conditions::STORAGE_ENCRYPTION_AZURE_KEY_VAULT,
+];
+
+/// A signed fixture whose decision enables each of `names`.
+fn enabling(names: &[&str]) -> SignedFixture {
+    use nervix_licensing_protocol::conditions::{Capability, ConditionValue};
+    let mut fixture = SignedFixture::new();
+    for name in names {
+        fixture.decision.conditions.usage.capabilities.insert(
+            (*name).to_owned(),
+            ConditionValue::Known(Capability::Enabled),
+        );
+    }
+    fixture
+}
+
+/// The entries that keep `names` after their removal, in the order a transition lists them.
+fn kept(names: &[&str]) -> nervix_licensing_protocol::documents::AffectedConditions {
+    nervix_licensing_protocol::documents::AffectedConditions::Capabilities(
+        names
+            .iter()
+            .map(
+                |name| nervix_licensing_protocol::documents::AffectedCapability {
+                    condition: (*name).to_owned(),
+                },
+            )
+            .collect(),
+    )
+}
+
+/// The decision after `previous` that gives each capability `changes` names its state, issued and
+/// received `seconds` after `previous`, with the next decision and conditions revisions.
+fn changing(
+    previous: &nervix_licensing_protocol::documents::Decision,
+    changes: &[(&str, nervix_licensing_protocol::conditions::Capability)],
+    seconds: u64,
+    id: u128,
+) -> nervix_licensing_protocol::documents::Decision {
+    use nervix_licensing_protocol::conditions::ConditionValue;
+    let mut next = previous.clone();
+    for (name, state) in changes {
+        next.conditions
+            .usage
+            .capabilities
+            .insert((*name).to_owned(), ConditionValue::Known(*state));
+    }
+    next.conditions.conditions_revision += 1;
+    next.decision_revision += 1;
+    next.decision_id = test_fixture::id(id);
+    next.in_reply_to = test_fixture::id(id + 1_000);
+    next.issued_at = nervix_models::Timestamp::try_from(previous.issued_at)
+        .assured("the fixture issue time fits the timestamp coordinate")
+        .checked_add(std::time::Duration::from_secs(seconds))
+        .assured("a few seconds later fits the timestamp coordinate")
+        .into_datetime();
+    next
+}
+
+/// Applies `decision`, which follows the one at `expected_revision`, and returns its receipt time.
+fn apply_decision(
+    state: &mut StateMachineData,
+    fixture: &SignedFixture,
+    decision: &nervix_licensing_protocol::documents::Decision,
+    expected_revision: u64,
+) -> nervix_models::Timestamp {
+    let received = fixture.received(decision, &record(state).trust);
+    let received_at = received.received_at;
+    applied(
+        state,
+        ConsensusCommand::ApplyLicenseDecision {
+            decision: Box::new(received),
+            expected_revision,
+        },
+    );
+    received_at
+}
+
+/// The committed transition that keeps `name`; exactly one does.
+fn keeping(state: &StateMachineData, name: &str) -> CommittedTransition {
+    let entries: Vec<CommittedTransition> = committed(state)
+        .into_iter()
+        .filter(|entry| entry.transition.affected.keeps_capability(name))
+        .collect();
+    let [entry] = entries.as_slice() else {
+        panic!("one transition keeps {name}: {entries:?}");
+    };
+    entry.clone()
+}
+
+#[test]
+fn each_external_key_provider_removal_keeps_its_own_grace_and_a_later_removal_moves_no_deadline() {
+    use nervix_licensing_protocol::conditions::{
+        Capability, STORAGE_ENCRYPTION_AZURE_KEY_VAULT, STORAGE_ENCRYPTION_GOOGLE_KMS,
+        STORAGE_ENCRYPTION_VAULT,
+    };
+    let fixture = enabling(&STORAGE_CAPABILITIES);
+    let mut state = activated(&fixture);
+    let grace = capability_grace(&fixture);
+
+    let vault_removal = changing(
+        &fixture.decision,
+        &[(STORAGE_ENCRYPTION_VAULT, Capability::Disabled)],
+        10,
+        701,
+    );
+    let vault_received = apply_decision(
+        &mut state,
+        &fixture,
+        &vault_removal,
+        fixture.decision.decision_revision,
+    );
+    let vault = keeping(&state, STORAGE_ENCRYPTION_VAULT);
+    assert_eq!(vault.transition.affected, kept(&[STORAGE_ENCRYPTION_VAULT]));
+    assert_eq!(vault.transition.started_at, vault_received.into_datetime());
+    let vault_deadline = vault_received
+        .checked_add(grace)
+        .assured("the fixture grace fits the timestamp coordinate");
+    assert_eq!(vault.transition.deadline, vault_deadline.into_datetime());
+    assert_eq!(
+        committed(&state).len(),
+        1,
+        "only the removed provider is kept"
+    );
+
+    let cloud_removal = changing(
+        &vault_removal,
+        &[
+            (STORAGE_ENCRYPTION_GOOGLE_KMS, Capability::Disabled),
+            (STORAGE_ENCRYPTION_AZURE_KEY_VAULT, Capability::Disabled),
+        ],
+        20,
+        702,
+    );
+    let cloud_received = apply_decision(
+        &mut state,
+        &fixture,
+        &cloud_removal,
+        vault_removal.decision_revision,
+    );
+    let cloud = keeping(&state, STORAGE_ENCRYPTION_GOOGLE_KMS);
+    assert_eq!(
+        cloud.transition.affected,
+        kept(&[
+            STORAGE_ENCRYPTION_GOOGLE_KMS,
+            STORAGE_ENCRYPTION_AZURE_KEY_VAULT
+        ]),
+        "one decision's removals share one transition, in catalog order"
+    );
+    assert_eq!(cloud.transition.started_at, cloud_received.into_datetime());
+    let cloud_deadline = cloud_received
+        .checked_add(grace)
+        .assured("the fixture grace fits the timestamp coordinate");
+    assert_eq!(cloud.transition.deadline, cloud_deadline.into_datetime());
+    assert!(
+        cloud_deadline > vault_deadline,
+        "the later removal ends later"
+    );
+    assert_eq!(
+        keeping(&state, STORAGE_ENCRYPTION_VAULT),
+        vault,
+        "a later removal moves no running deadline"
+    );
+    assert_eq!(committed(&state).len(), 2);
+
+    let saved = record(&state).clone();
+    let replayed = fixture.received(&cloud_removal, &record(&state).trust);
+    applied(
+        &mut state,
+        ConsensusCommand::ApplyLicenseDecision {
+            decision: Box::new(replayed),
+            expected_revision: u64::MAX,
+        },
+    );
+    assert_eq!(
+        record(&state),
+        &saved,
+        "a replayed decision starts no second grace and moves no deadline"
+    );
+
+    let google_again = changing(
+        &cloud_removal,
+        &[(STORAGE_ENCRYPTION_GOOGLE_KMS, Capability::Enabled)],
+        5,
+        703,
+    );
+    apply_decision(
+        &mut state,
+        &fixture,
+        &google_again,
+        cloud_removal.decision_revision,
+    );
+    let azure = keeping(&state, STORAGE_ENCRYPTION_AZURE_KEY_VAULT);
+    assert_eq!(
+        azure.transition.affected,
+        kept(&[STORAGE_ENCRYPTION_AZURE_KEY_VAULT]),
+        "enabling one provider again ends only its grace"
+    );
+    assert_eq!(
+        azure.transition.transition_id,
+        cloud.transition.transition_id
+    );
+    assert_eq!(azure.transition.deadline, cloud.transition.deadline);
+    assert_eq!(keeping(&state, STORAGE_ENCRYPTION_VAULT), vault);
+
+    let every_provider_again = changing(
+        &google_again,
+        &[
+            (STORAGE_ENCRYPTION_VAULT, Capability::Enabled),
+            (STORAGE_ENCRYPTION_AZURE_KEY_VAULT, Capability::Enabled),
+        ],
+        5,
+        704,
+    );
+    apply_decision(
+        &mut state,
+        &fixture,
+        &every_provider_again,
+        google_again.decision_revision,
+    );
+    assert!(
+        committed(&state).is_empty(),
+        "enabling every removed provider again ends every grace"
+    );
+}
+
+#[test]
+fn a_suspension_and_the_end_of_the_term_keep_every_enabled_storage_capability_under_one_grace() {
+    use nervix_licensing_protocol::{
+        conditions::{
+            FREE_POLICY, STORAGE_ENCRYPTION, STORAGE_ENCRYPTION_AWS_KMS, STORAGE_ENCRYPTION_VAULT,
+        },
+        documents::{DecisionStatus, TransitionReason},
+    };
+    let enabled = [
+        STORAGE_ENCRYPTION,
+        STORAGE_ENCRYPTION_VAULT,
+        STORAGE_ENCRYPTION_AWS_KMS,
+    ];
+
+    let fixture = enabling(&enabled);
+    let mut state = activated(&fixture);
+    let mut suspended = changing(&fixture.decision, &[], 10, 711);
+    suspended.status = DecisionStatus::Suspended;
+    // A status other than active resolves to the free policy, a new conditions revision.
+    suspended.conditions.usage = FREE_POLICY.usage();
+    let received_at = apply_decision(
+        &mut state,
+        &fixture,
+        &suspended,
+        fixture.decision.decision_revision,
+    );
+    let entries = committed(&state);
+    let [entry] = entries.as_slice() else {
+        panic!("a suspension keeps every enabled capability under one transition: {entries:?}");
+    };
+    assert_eq!(
+        entry.transition.affected,
+        kept(&enabled),
+        "storage.encryption and only the providers the license enabled, in catalog order"
+    );
+    assert_eq!(entry.transition.started_at, received_at.into_datetime());
+    assert_eq!(entry.transition.reason, TransitionReason::PlanChanged);
+
+    let fixture = enabling(&enabled);
+    let mut state = activated(&fixture);
+    let term_ended = nervix_models::Timestamp::try_from(fixture.decision.timing.term_ends_at)
+        .assured("the fixture term end fits the timestamp coordinate");
+    applied(
+        &mut state,
+        ConsensusCommand::AdvanceLicensingTime {
+            observed_at: term_ended,
+        },
+    );
+    let entries = committed(&state);
+    let [entry] = entries.as_slice() else {
+        panic!("the term's end keeps every enabled capability under one transition: {entries:?}");
+    };
+    assert_eq!(entry.transition.affected, kept(&enabled));
+    assert_eq!(entry.transition.reason, TransitionReason::TermEnded);
+    assert_eq!(entry.transition.started_at, term_ended.into_datetime());
+}

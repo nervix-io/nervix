@@ -2619,11 +2619,11 @@ then hands them to the unit's owner on the published route, its own owner buffer
 moved to its node. A producer whose own branch ended meanwhile fails the rows instead. A route
 change that retires a channel before a delivery sent anything on it does the same while the change
 holds the unit's gate; with no change in progress the delivery fails as before. Each further delivery follows another route change, so a producer never loops on a
-retired route. Remote admission that may have reached the former owner reconciles by cancellation,
-asked again until the former owner answers, membership removes it, or the delivery's admission
-bound passes, rather than retaining a permit until the former owner resumes or the entity gate
-deadline passes. Unconfirmed deliveries fail their record ACKs for ingestor retry; already admitted
-work keeps its acknowledgement until its receiver run ends. The owner tests
+retired route. Remote admission that may have reached the former owner reconciles by cancellation.
+The receiver's answer or the end of its run can resolve the attempt. After a forced swap withdraws
+the exact route, failed local health probes also let the delivery give back its permits while
+cancellation continues. Unconfirmed deliveries fail their record ACKs for ingestor retry. Work
+confirmed as admitted keeps its acknowledgement obligation. The owner tests
 `a_batch_forwarded_to_a_departed_owner_follows_the_route_that_replaces_it`,
 `a_batch_waiting_to_store_its_records_follows_the_route_that_replaces_its_departed_owner`,
 `a_batch_held_before_its_grant_follows_the_route_that_replaces_its_departed_owner`,
@@ -2637,7 +2637,8 @@ failover installation is held.
 The production channel-owner Shuttle check
 `shuttle_forced_routing_fence_cancels_racing_bindings_until_successor_publication` races first-use
 binding against retirement and requires every preceding slot to remain cancelled across successor
-publication. For a partitioned relay,
+publication. A withdrawn consumer gets the same signal whether its channel binds before or during
+the fence. A consumer still serving that unit retains its settlement obligation. For a partitioned relay,
 `shuttle_replacing_one_partition_owner_retires_only_that_partitions_channels` races the producers
 of two partitions against replacing one partition's owner: the other partition's channel is never
 cancelled or rebound, the moved partition's preceding channel is cancelled, and its branch rebinds

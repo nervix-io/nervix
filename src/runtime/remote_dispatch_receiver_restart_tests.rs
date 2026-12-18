@@ -661,7 +661,7 @@ async fn a_delivery_to_an_owner_failover_replaced_ends_once_this_node_cannot_rea
         ),
         "{error:?}"
     );
-    let replaced = RemoteDispatchError::OwnerReplaced {
+    let replaced = RemoteDispatchError::ReceiverRouteWithdrawn {
         target: receiver.clone(),
     }
     .to_string();

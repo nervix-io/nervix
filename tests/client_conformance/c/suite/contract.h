@@ -1524,7 +1524,7 @@ static void test_inspection_retains_typed_state_after_its_outcome_is_released(vo
         suite_drop(license_outcome);
         uint64_t license_branches = 0, license_rows = 0, license_bytes = 0;
         REQUIRE(nx_inspection_counts(license_inspection, &license_branches, &license_rows, &license_bytes));
-        REQUIRE(license_branches == 0 && license_rows == 3 && license_bytes > 0);
+        REQUIRE(license_branches == 0 && license_rows == 7 && license_bytes > 0);
         uint64_t license_private_bytes = 0, license_shared_bytes = 0;
         REQUIRE(!nx_inspection_state_memory(license_inspection, &license_private_bytes, &license_shared_bytes));
         nx_schema *license_facts = NULL; /* the `summary` section's columns, one per fact */

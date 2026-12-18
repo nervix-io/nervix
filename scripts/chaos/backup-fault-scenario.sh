@@ -28,6 +28,8 @@ backup_fault_wait="4m"
 backup_fault_exit_seconds=300
 # The isolation holds longer than the quiesce timeout, so the cut cannot wait it out.
 backup_fault_isolation_seconds=35
+# Every successful archive must carry at least this Kafka next offset.
+backup_fault_minimum_offset=9
 # The archive the rolling restart interrupts carries an incompressible resource this large, and the
 # archive holder streams it to the client at this rate, so the stream outlasts both followers'
 # restarts.
@@ -41,6 +43,19 @@ backup_fault_fail() {
 # The node host serving NODE.
 backup_fault_host() {
     printf 'nervix-%s\n' "${1##*-}"
+}
+
+# A broker append can already be visible while the emitter still owes the acknowledgement.
+# Use successful transport acknowledgements on the placed sequential ingestor to establish
+# enough committed input before the fault can interrupt the path.
+backup_fault_offset_baseline() {
+    local case_dir="$1"
+    local metrics="${case_dir}/baseline-ingestor-metrics.txt"
+    local committed
+    node_metrics "$(backup_fault_host "${backup_fault_owner}")" "${metrics}" || return 1
+    committed="$(metric_value "${metrics}" nervix_ingestor_transport_acknowledgements_total \
+        'domain="chaos_baseline"' 'ingestor="chaos_ingestor"' 'operation="acknowledge"' 'outcome="succeeded"')"
+    [[ "${committed}" =~ ^[0-9]+$ ]] && ((committed >= backup_fault_minimum_offset))
 }
 
 # Places the backup graph so that the leader coordinates, a follower owns the ingestor and relay
@@ -77,6 +92,7 @@ backup_fault_place() {
         '{leader:$leader,state_owner:$owner,emitter_owner:$emitter,
           evidence:["describe-ingestor.txt","describe-relay.txt","describe-emitter.txt","leader.txt"]}' \
         >"${case_dir}/placement.json"
+    wait_for 'Kafka ingestor committed its backup offset baseline' 60 backup_fault_offset_baseline "${case_dir}"
 }
 
 backup_fault_gate_name() {
@@ -217,7 +233,7 @@ backup_fault_judge_outcome() {
             recovery_finding "${case_dir}" 'the cut released while the acknowledgement gate withheld an admitted publish'
         fi
         backup_verify_archive "${archive_dir}" "${archive_dir}/fault.nvxb" \
-            "${archive_dir}/fault-description.json" 9
+            "${archive_dir}/fault-description.json" "${backup_fault_minimum_offset}"
         backup_verify_restore "${archive_dir}" "${archive_dir}/fault.nvxb" \
             "${archive_dir}/fault-description.json" chaos_fault_restored \
             "${archive_dir}/fault-restore-report.json" \
@@ -260,7 +276,7 @@ backup_fault_recover_reference() {
             || { recovery_finding "${case_dir}" 'the recovery reported success without an archive'; return 0; }
         backup_require_quiesced_report "${case_dir}/recovered-backup.json"
         backup_verify_archive "${archive_dir}" "${archive_dir}/recovered.nvxb" \
-            "${archive_dir}/recovered-description.json" 9
+            "${archive_dir}/recovered-description.json" "${backup_fault_minimum_offset}"
         return 0
     fi
     backup_fault_recovery=refused
@@ -309,7 +325,7 @@ backup_fault_fresh_backup() {
     backup_cut_window "${case_dir}/fresh-backup.json"
     backup_fault_fresh_freeze_ms=$((backup_released_ms - backup_engaged_ms))
     backup_verify_archive "${archive_dir}" "${archive_dir}/fresh.nvxb" \
-        "${archive_dir}/fresh-description.json" 9
+        "${archive_dir}/fresh-description.json" "${backup_fault_minimum_offset}"
     backup_verify_restore "${archive_dir}" "${archive_dir}/fresh.nvxb" \
         "${archive_dir}/fresh-description.json" chaos_restored \
         "${archive_dir}/fresh-restore-report.json" \

@@ -677,11 +677,12 @@ fn otel_literal_domains_are_admitted_by_the_registry_with_typed_refusals() {
                     otel_mapping("body"),
                     OtelValueMapping {
                         column: "severity_number".into(),
-                        expression: Expression::Cast {
+                        expression: Expression::Conversion {
                             expression: Box::new(Expression::Literal(nervix_models::Literal::I64(
                                 value,
                             ))),
-                            target: ParseAsType::I32,
+                            function: nervix_models::ConversionFunction::Cast,
+                            target: Some(ParseAsType::I32),
                         },
                     },
                 ],

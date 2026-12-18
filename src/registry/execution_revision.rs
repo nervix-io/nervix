@@ -1698,9 +1698,9 @@ mod tests {
                 processor.to_vec(),
             ),
             (
-                "CREATE DEDUPLICATOR waiting FROM events DEDUPLICATE ON input.value MAX TIME 10m \
-                 PARAMETRIZED BY by_tenant USING MATERIALIZED STATE kept REQUIRED WAIT TO out \
-                 INHERIT ALL FLUSH IMMEDIATE",
+                "CREATE DEDUPLICATOR waiting FROM events DEDUPLICATE ON SCHEMA event_key INHERIT \
+                 value MAX TIME 10m PARAMETRIZED BY by_tenant USING MATERIALIZED STATE kept \
+                 REQUIRED WAIT TO out INHERIT ALL FLUSH IMMEDIATE",
                 vec![
                     State::BranchAggregated,
                     State::BranchLifecycle,

@@ -138,6 +138,10 @@ no cluster quota: a capability's own limit is the only cluster quota a later cat
 | --- | --- | --- |
 | `licensing.dummy` | capability, cluster; removing it affects no existing use | none: it changes nothing |
 | `storage.encryption` | capability, cluster; removing it affects existing use | storage encryption, through the published licensing policy's verdict; no state owner reads it yet |
+| `storage.encryption.vault` | capability, cluster; removing it affects existing use | storage encryption with HashiCorp Vault keys, through the policy's storage encryption verdict beside `storage.encryption`; no state owner reads it yet |
+| `storage.encryption.aws_kms` | capability, cluster; removing it affects existing use | storage encryption with AWS KMS keys, through the policy's storage encryption verdict beside `storage.encryption`; no state owner reads it yet |
+| `storage.encryption.google_kms` | capability, cluster; removing it affects existing use | storage encryption with Google Cloud KMS keys, through the policy's storage encryption verdict beside `storage.encryption`; no state owner reads it yet |
+| `storage.encryption.azure_key_vault` | capability, cluster; removing it affects existing use | storage encryption with Azure Key Vault keys, through the policy's storage encryption verdict beside `storage.encryption`; no state owner reads it yet |
 | `license.activations.persistent` | quota, license | service activation capacity |
 | `license.activations.ephemeral` | quota, license | service activation capacity |
 | `activation.kinds` | persistent/ephemeral set, organization | service activation admission |
@@ -155,9 +159,15 @@ declares whether a reduction affects existing usage; that decides whether its re
 transition. Nothing in Nervix reads `licensing.dummy`: a license enables it so that
 `DESCRIBE LICENSE` shows that a verified decision reached the cluster, and since nothing uses it,
 removing it starts no transition. `storage.encryption` permits Nervix to protect the state it
-stores and to read protected state back; no storage owner reads it yet. Its use is not measured:
-it counts as in use whenever it is enabled, so every removal of an enabled `storage.encryption` keeps it permitted for the
-capability removal grace. A bounded quota of zero, an unlimited quota, and an absent override are
+stores and to read protected state back; no storage owner reads it yet. Its four external key
+provider add-ons, `storage.encryption.vault`, `storage.encryption.aws_kms`,
+`storage.encryption.google_kms` and `storage.encryption.azure_key_vault`, each permit it to keep
+wrapping keys in that provider. They are independent capabilities: a plan enables any subset of
+them, and the free policy disables all of them like every other capability. The use of none of
+these five is measured: each counts as in use whenever it is enabled, so every removal of an
+enabled one keeps it permitted for the capability removal grace. A decision that removes several of
+them at once records one transition that keeps them all, with one deadline; each removal keeps its
+own deadline, which a later removal of another capability never moves. A bounded quota of zero, an unlimited quota, and an absent override are
 distinct. Plans provide every catalog name except capabilities; overrides replace
 complete values for only the names they contain. The service refuses unknown names. A receiving
 cluster retains an unknown name's complete external JSON and ignores it during evaluation; a known

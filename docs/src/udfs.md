@@ -106,7 +106,7 @@ CREATE JUNCTION scoring FROM raw_events
 ```
 
 The Plexus compiler validates exact arity and types when the consuming model is created. Use an
-explicit `AS` or `TRY_CAST` conversion when conversion is intended. An unqualified call never
+explicit [conversion](filter-map-functions.md#conversions) when conversion is intended. An unqualified call never
 resolves to a UDF. The separate namespace allows a UDF name to equal a builtin name without
 changing either call when a later Nervix version adds builtins. Results retain the maximum
 sensitivity of their arguments.

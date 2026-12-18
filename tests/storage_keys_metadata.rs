@@ -33,6 +33,10 @@ use nervix_storage_keys::{
     keyset::{KeySet, Resolved},
     provisioning::{ProvidersConfig, WrappedMetadata},
 };
+use nervix_test_environment::{
+    DependencyEnvironment,
+    azure_key_vault::{self, AzureKeyVault, OPEN, PROVISION, TENANT},
+};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
 
@@ -40,6 +44,9 @@ use super::ScenarioWorld;
 
 /// How long one CLI run, one wait for the CLI to open its input and one wait for its exit may take.
 const CLI_WAIT: Duration = Duration::from_secs(60);
+
+/// The time a scenario gives Azure fixture shutdown before reporting a teardown failure.
+const AZURE_FIXTURE_SHUTDOWN: Duration = Duration::from_secs(60);
 
 /// The bounds the fixture reads a providers configuration with: the key document's defaults.
 const LIMITS: DocumentLimits = DocumentLimits {
@@ -60,6 +67,38 @@ struct RunningCli {
     stderr: Vec<u8>,
 }
 
+/// The vault fixture, caller permissions and keys a single scenario owns.
+struct AzureFixture {
+    environment: DependencyEnvironment,
+    vault: AzureKeyVault,
+    keys: Vec<String>,
+    caller: &'static str,
+}
+
+impl AzureFixture {
+    async fn start() -> Self {
+        // Testcontainers can synchronously drop a network while another fixture is creating one.
+        // Start and stop each environment on its own task so this cannot block the Cucumber
+        // task that polls all scenarios.
+        nervix_primitives::task::spawn(async {
+            let scope = format!("az{}", uuid::Uuid::now_v7().simple());
+            let mut environment = DependencyEnvironment::from_environment(scope);
+            let vault = environment
+                .start_azure_key_vault()
+                .await
+                .assured("the Azure Key Vault fixture starts");
+            Self {
+                environment,
+                vault,
+                keys: Vec::new(),
+                caller: PROVISION,
+            }
+        })
+        .await
+        .assured("the Azure Key Vault fixture startup task finishes")
+    }
+}
+
 /// One scenario's provisioning directory and everything the scenario wrote and ran there.
 #[derive(Default)]
 pub(super) struct MetadataProvisioning {
@@ -77,6 +116,7 @@ pub(super) struct MetadataProvisioning {
     /// Everything every CLI run printed.
     outputs: Vec<Output>,
     running: Option<RunningCli>,
+    azure: Option<AzureFixture>,
 }
 
 impl Drop for MetadataProvisioning {
@@ -166,6 +206,53 @@ impl MetadataProvisioning {
         self.write_providers();
     }
 
+    async fn declare_azure_key(&mut self, key: KeyName) {
+        let fixture = self
+            .azure
+            .as_mut()
+            .verified("the scenario starts Azure Key Vault first");
+        let remote_key = fixture
+            .vault
+            .create_key()
+            .await
+            .assured("the emulator provisions a fresh RSA key");
+        let provider = self.providers.entry(key.provider).or_insert_with(|| {
+            serde_json::json!({
+                "kind": "azure_key_vault",
+                "vault": fixture.vault.endpoint,
+                "tenant": TENANT,
+                "ca_file": fixture.vault.ca_file,
+                "identity": {"kind": "managed_identity"},
+                "keys": {},
+            })
+        });
+        provider["keys"][key.key] = serde_json::json!(remote_key);
+        fixture.keys.push(remote_key);
+        self.write_providers();
+    }
+
+    pub(super) async fn cleanup_azure(&mut self) {
+        let Some(mut fixture) = self.azure.take() else {
+            return;
+        };
+        let cleanup = nervix_primitives::task::spawn(async move {
+            for key in fixture.keys {
+                if let Err(error) = fixture.vault.remove_key(&key).await {
+                    super::append_cucumber_log_line(&format!(
+                        "Azure fixture key cleanup failed: {error}"
+                    ));
+                }
+            }
+            if let Err(error) = fixture.environment.shutdown().await {
+                super::append_cucumber_log_line(&format!("Azure fixture teardown failed: {error}"));
+            }
+        });
+        nervix_primitives::time::timeout(AZURE_FIXTURE_SHUTDOWN, cleanup)
+            .await
+            .assured("Azure fixture teardown finishes within 60 seconds")
+            .assured("the Azure fixture teardown task finishes");
+    }
+
     fn write_secret_text(&mut self, file: &str, text: String) {
         std::fs::write(self.path(file), &text).assured("the scenario's directory is writable");
         self.secret_texts.insert(file.to_owned(), text);
@@ -192,14 +279,24 @@ impl MetadataProvisioning {
         arguments
     }
 
-    fn command(arguments: &[OsString]) -> tokio::process::Command {
+    fn command(
+        &self,
+        arguments: &[OsString],
+        caller: Option<&'static str>,
+    ) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(super::scenario_cli_binary());
         command.args(arguments).kill_on_drop(true);
+        if let Some(fixture) = &self.azure {
+            command
+                .env("IDENTITY_ENDPOINT", &fixture.vault.identity_endpoint)
+                .env("IDENTITY_HEADER", caller.unwrap_or(fixture.caller));
+        }
         command
     }
 
     async fn run(&mut self, arguments: Vec<OsString>) {
-        let output = nervix_primitives::time::timeout(CLI_WAIT, Self::command(&arguments).output())
+        let mut command = self.command(&arguments, None);
+        let output = nervix_primitives::time::timeout(CLI_WAIT, command.output())
             .await
             .unwrap_or_else(|_| panic!("the CLI did not end within {CLI_WAIT:?}"))
             .unwrap_or_else(|error| panic!("the CLI could not start: {error}"));
@@ -216,17 +313,83 @@ impl MetadataProvisioning {
             std::fs::read(self.path("providers.json")).assured("the fixture wrote it");
         let configuration = ProvidersConfig::parse(&configuration, &LIMITS)
             .unwrap_or_else(|report| panic!("the configuration is valid: {report:?}"));
-        let authority = configuration
-            .authority(&name(provider), &name(key))
-            .await
-            .unwrap_or_else(|report| panic!("the key is usable: {report:?}"));
-        let secret = document
-            .open(&authority)
-            .await
-            .unwrap_or_else(|report| panic!("{file} opens: {report:?}"));
-        let secret = *secret.expose();
+        let record = document.association().authority();
+        assert_eq!(record.provider().as_str(), provider);
+        assert_eq!(record.key().as_str(), key);
+        let secret =
+            if record.kind() == nervix_storage_keys::provisioning::AuthorityKind::AzureKeyVault {
+                self.open_azure(file).await
+            } else {
+                let authority = configuration
+                    .source_authority(record)
+                    .await
+                    .unwrap_or_else(|report| panic!("the key is usable: {report:?}"));
+                let secret = document
+                    .open(&authority)
+                    .await
+                    .unwrap_or_else(|report| panic!("{file} opens: {report:?}"));
+                *secret.expose()
+            };
         self.secrets.insert(file.to_owned(), secret);
         secret
+    }
+
+    /// Open Azure through the real child CLI with an identity that has unwrap and has no GET
+    /// permission. The resulting fixture document is local and can be opened in this process.
+    async fn open_azure(&mut self, input: &str) -> [u8; 32] {
+        let scratch = tempfile::tempdir().assured("an observation directory");
+        let config_file = scratch.path().join("provider.json");
+        let output_file = scratch.path().join("result.json");
+        let mut providers = self.providers.clone();
+        providers.insert(
+            "observation".to_owned(),
+            serde_json::json!({
+                "kind": "local",
+                "keys": {"key": {"secret": {"base64": base64_text(&random_bytes(32))}}},
+            }),
+        );
+        let config = serde_json::json!({ "scope": self.scope, "providers": providers }).to_string();
+        std::fs::write(&config_file, &config).assured("the observation configuration is writable");
+        let arguments = [
+            "storage-keys".into(),
+            "metadata".into(),
+            "rewrap".into(),
+            "--config".into(),
+            config_file.into_os_string(),
+            "--input".into(),
+            self.path(input).into_os_string(),
+            "--provider".into(),
+            "observation".into(),
+            "--key".into(),
+            "key".into(),
+            "--output".into(),
+            output_file.clone().into_os_string(),
+        ];
+        let mut command = self.command(&arguments, Some(OPEN));
+        let output = nervix_primitives::time::timeout(CLI_WAIT, command.output())
+            .await
+            .assured("the historical lookup finishes")
+            .assured("the CLI starts");
+        assert!(
+            output.status.success(),
+            "historical open failed: {}",
+            described(&output)
+        );
+        self.outputs.push(output);
+        let config = ProvidersConfig::parse(config.as_bytes(), &LIMITS)
+            .assured("valid fixture configuration");
+        let document =
+            WrappedMetadata::parse(&std::fs::read(output_file).assured("an observed document"))
+                .assured("the observation document is valid");
+        let authority = config
+            .source_authority(document.association().authority())
+            .await
+            .assured("the observation wraps under a local key");
+        *document
+            .open(&authority)
+            .await
+            .assured("the observation opens")
+            .expose()
     }
 
     fn secret_of(&self, file: &str) -> [u8; 32] {
@@ -281,8 +444,22 @@ fn given_provisioning_directory(world: &mut ScenarioWorld, scope: String) {
 }
 
 #[given(expr = "a {word} wrapping key {string} in provider {string}")]
-fn given_wrapping_key(world: &mut ScenarioWorld, kind: String, key: String, provider: String) {
-    provisioning(world).declare_key(&kind, KeyName { provider, key }, 32);
+async fn given_wrapping_key(
+    world: &mut ScenarioWorld,
+    kind: String,
+    key: String,
+    provider: String,
+) {
+    let name = KeyName { provider, key };
+    if kind == "azure_key_vault" {
+        let fixture = provisioning(world);
+        if fixture.azure.is_none() {
+            fixture.azure = Some(AzureFixture::start().await);
+        }
+        fixture.declare_azure_key(name).await;
+    } else {
+        provisioning(world).declare_key(&kind, name, 32);
+    }
 }
 
 #[given(expr = "a {word} wrapping key {string} in provider {string} holding {int} bytes")]
@@ -297,17 +474,61 @@ fn given_wrapping_key_of_length(
 }
 
 #[when(expr = "{word} wrapping key {string} of provider {string} is replaced by a different key")]
-fn when_wrapping_key_replaced(
+async fn when_wrapping_key_replaced(
     world: &mut ScenarioWorld,
     kind: String,
     key: String,
     provider: String,
 ) {
-    assert_eq!(
-        kind, "local",
-        "only a local key's material is replaced by the fixture"
-    );
-    provisioning(world).write_key(&KeyName { provider, key }, 32);
+    let name = KeyName { provider, key };
+    let fixture = provisioning(world);
+    if kind == "azure_key_vault" {
+        fixture.declare_azure_key(name).await;
+    } else {
+        assert_eq!(kind, "local");
+        fixture.write_key(&name, 32);
+    }
+}
+
+#[when(expr = "Azure Key Vault rotates key {string} of provider {string}")]
+async fn when_azure_key_rotates(world: &mut ScenarioWorld, key: String, provider: String) {
+    let fixture = provisioning(world);
+    let azure = fixture
+        .azure
+        .as_ref()
+        .verified("the Azure fixture is running");
+    let remote = fixture.providers[&provider]["keys"][&key]
+        .as_str()
+        .verified("the key exists");
+    azure
+        .vault
+        .rotate(remote)
+        .await
+        .assured("the emulator installs another key version");
+}
+
+#[given(expr = "the Azure identity can only unwrap keys")]
+fn given_azure_open_only(world: &mut ScenarioWorld) {
+    provisioning(world)
+        .azure
+        .as_mut()
+        .verified("the Azure fixture is running")
+        .caller = OPEN;
+}
+
+#[then(expr = "Azure documents {string} and {string} use different key versions")]
+fn then_azure_versions_differ(world: &mut ScenarioWorld, earlier: String, later: String) {
+    use nervix_storage_keys::provisioning::AuthorityRecord;
+    let fixture = provisioning(world);
+    let read = |file| {
+        let bytes = std::fs::read(fixture.path(file)).assured("the CLI wrote the Azure document");
+        let wrapped = WrappedMetadata::parse(&bytes).assured("a valid Azure wrapped document");
+        let AuthorityRecord::AzureKeyVault { kid, .. } = wrapped.association().authority() else {
+            panic!("expected an Azure document");
+        };
+        kid.as_str().to_owned()
+    };
+    assert_ne!(read(&earlier), read(&later));
 }
 
 #[given(expr = "{word} wrapping key {string} of provider {string} may not be read")]
@@ -510,7 +731,7 @@ fn when_starts_wrapping(
 ) {
     let fixture = provisioning(world);
     let arguments = wrap_arguments(fixture, &file, &key, &provider, &output, true);
-    let mut command = MetadataProvisioning::command(&arguments);
+    let mut command = fixture.command(&arguments, None);
     command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -786,6 +1007,12 @@ fn then_no_secret_appears(world: &mut ScenarioWorld) {
         }
     }
     for (place, bytes) in &places {
+        if fixture.azure.is_some() {
+            assert!(
+                !azure_key_vault::contains_credential(bytes),
+                "an Azure identity credential appears in {place}",
+            );
+        }
         for form in &forms {
             assert!(
                 !bytes

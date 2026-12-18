@@ -91,7 +91,7 @@ fn literal_and_typed_nulls_share_the_equality_rule_in_constant_expressions() {
         ("nullif(42, 42) = NULL", true),
         ("nullif(nullif(42, 42), nullif(42, 42)) = NULL", true),
         ("nullif(42, 7) != NULL", true),
-        ("TRY_CAST('unreadable' AS I64) = NULL", true),
+        ("TRY_PARSE::<I64>('unreadable') = NULL", true),
         (
             "CASE NULL WHEN 1 THEN FALSE WHEN NULL THEN TRUE ELSE FALSE END",
             true,
@@ -101,7 +101,7 @@ fn literal_and_typed_nulls_share_the_equality_rule_in_constant_expressions() {
             true,
         ),
         (
-            "CASE NULL WHEN TRY_CAST('unreadable' AS I64) THEN TRUE ELSE FALSE END",
+            "CASE NULL WHEN TRY_PARSE::<I64>('unreadable') THEN TRUE ELSE FALSE END",
             true,
         ),
         ("NULL IN (1, NULL)", true),
@@ -110,10 +110,10 @@ fn literal_and_typed_nulls_share_the_equality_rule_in_constant_expressions() {
         ("NULL NOT IN (1)", true),
         ("NULL IN ()", false),
         ("NULL NOT IN ()", true),
-        ("NULL IN (TRY_CAST('unreadable' AS I64))", true),
-        ("NULL IN (-TRY_CAST('unreadable' AS I64))", true),
-        ("TRY_CAST('unreadable' AS I64) IN (42, NULL)", true),
-        ("TRY_CAST('unreadable' AS I64) NOT IN (42, NULL)", false),
+        ("NULL IN (TRY_PARSE::<I64>('unreadable'))", true),
+        ("NULL IN (-TRY_PARSE::<I64>('unreadable'))", true),
+        ("TRY_PARSE::<I64>('unreadable') IN (42, NULL)", true),
+        ("TRY_PARSE::<I64>('unreadable') NOT IN (42, NULL)", false),
         ("42 IN (NULL)", false),
         ("42 NOT IN (NULL)", true),
     ];
@@ -201,7 +201,7 @@ fn bolero_equality_matches_scalar_values_for_every_operand_shape() {
                  input.first_value != input.second_value, same = input.first_value IS NOT \
                  DISTINCT FROM input.second_value, distinct_value = input.first_value IS DISTINCT \
                  FROM input.second_value, is_zero = input.first_value = 0.0, is_present = \
-                 TRY_CAST('unreadable' AS F64) != input.second_value, member = input.first_value \
+                 TRY_PARSE::<F64>('unreadable') != input.second_value, member = input.first_value \
                  IN (0.0, 2.5, NULL)",
                 &input,
                 [
@@ -282,9 +282,9 @@ fn membership_decides_equality_as_the_comparison_operator_does() {
         &format!(
             "SET open = input.status IN ('open', 'held', 'open'), settled = input.status NOT IN \
              ('open', 'held'), nothing = input.status IN (), anything = input.status NOT IN (), \
-             urgent = input.priority IN (1 AS I32, -1 AS I32), zero = input.reading IN (0.0, \
-             'nan' AS F64), day = input.stamp AS DATETIME IN ('2026-01-01T00:00:00Z' AS \
-             DATETIME), catalogued = input.code IN ({catalogue})"
+             urgent = input.priority IN (CAST::<I32>(1), -CAST::<I32>(1)), zero = input.reading \
+             IN (0.0, PARSE::<F64>('nan')), day = PARSE::<DATETIME>(input.stamp) IN \
+             (PARSE::<DATETIME>('2026-01-01T00:00:00Z')), catalogued = input.code IN ({catalogue})"
         ),
         &input,
         vec![
