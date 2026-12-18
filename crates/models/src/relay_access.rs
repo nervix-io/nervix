@@ -33,8 +33,8 @@ use crate::{
     CreateIngestor, CreateJunction, CreateLookup, CreateParametrizer, CreatePlacement,
     CreateReingestor, CreateRelay, CreateReorderer, CreateSchema, CreateSignalingProtocol,
     CreateUdf, CreateVhost, CreateWasmProcessor, CreateWindowProcessor, CreateWireSchema,
-    ErrorArms, MaterializedStateDependency, Model, ProcessorInputs, ProcessorOutput,
-    ProcessorOutputs, RelayName,
+    ErrorArms, MaterializedStateDependency, MaterializedStatePolicy, Model, ProcessorInputs,
+    ProcessorOutput, ProcessorOutputs, RelayName,
 };
 
 /// The relays one node reads and writes.
@@ -54,14 +54,15 @@ pub struct RelayAccess<'model> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RelayStateRead<'model> {
     pub relay: &'model RelayName,
-    pub way: RelayStateReadWay,
+    pub way: RelayStateReadWay<'model>,
 }
 
 /// How a node reads a relay's materialized state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RelayStateReadWay {
-    /// A declared dependency, whose state the node's expressions read beside its input.
-    Dependency,
+pub enum RelayStateReadWay<'model> {
+    /// A declared dependency, whose state the node's expressions read beside its input, with what
+    /// a key absent from that state does: a `REQUIRED WAIT` holds the message until it is present.
+    Dependency(&'model MaterializedStatePolicy),
     /// The one relay a generator samples on its cadence, which takes the place of an input.
     GeneratorSource,
 }
@@ -283,10 +284,10 @@ fn input_relays(inputs: &ProcessorInputs) -> Vec<&RelayName> {
 fn dependency_reads(dependencies: &[MaterializedStateDependency]) -> Vec<RelayStateRead<'_>> {
     let mut reads = Vec::with_capacity(dependencies.len());
     for dependency in dependencies {
-        let MaterializedStateDependency { relay, policy: _ } = dependency;
+        let MaterializedStateDependency { relay, policy } = dependency;
         reads.push(RelayStateRead {
             relay,
-            way: RelayStateReadWay::Dependency,
+            way: RelayStateReadWay::Dependency(policy),
         });
     }
     reads

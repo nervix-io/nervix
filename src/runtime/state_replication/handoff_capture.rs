@@ -282,7 +282,7 @@ impl Runtime {
                 ));
             }
         }
-        if Self::node_has_branch_lifecycle(entity.kind) {
+        if entity.kind.keeps_branch_lifecycle() {
             let branch_lru = self
                 .state_placement_for_unit(
                     domain,

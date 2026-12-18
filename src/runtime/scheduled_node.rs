@@ -67,34 +67,21 @@ pub(super) enum PlacedNodeState {
 }
 
 impl PlacedNodeState {
-    /// The state the placement of `node` replicates, as the plans decided from its schedule
-    /// describe it.
+    /// The state the placement of `node` replicates, as the state it declares says. A materialized
+    /// relay's snapshots take their schema from the domain's activation plan.
     pub(super) fn of(node: &ExecutionNode, revision: &ExecutionRevision) -> Option<Self> {
-        match node.kind() {
-            ModelKind::Relay => {
-                let relay = revision
-                    .activation
-                    .relays
-                    .get(&RelayName::from(&node.identifier))
-                    .assured("the activation plan holds every relay of the schedule it came from");
-                if relay.materialized {
-                    Some(Self::MaterializedRelay(relay.schema.arrow_schema()))
-                } else {
-                    None
-                }
-            }
-            ModelKind::Ingestor => {
-                if revision.entrypoints.ingestors().any(|plan| {
-                    ModelName::from(&plan.ingestor.name) == node.identifier
-                        && plan.keeps_domain_offsets()
-                }) {
-                    Some(Self::KafkaDomainOffsets)
-                } else {
-                    None
-                }
-            }
-            _ => None,
+        if node.keeps(OwnershipStateComponent::MaterializedRelay) {
+            let relay = revision
+                .activation
+                .relays
+                .get(&RelayName::from(&node.identifier))
+                .assured("the activation plan holds every relay of the schedule it came from");
+            return Some(Self::MaterializedRelay(relay.schema.arrow_schema()));
         }
+        if node.keeps(OwnershipStateComponent::KafkaOffsets) {
+            return Some(Self::KafkaDomainOffsets);
+        }
+        None
     }
 }
 
