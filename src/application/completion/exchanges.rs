@@ -31,7 +31,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{LeaderTenure, Observer};
 use nervix_interconnect::{
     ApplicationCompletionPeersRequest, ApplicationCompletionPeersResponse, ApplicationProgress,
-    ApplicationRevisionRequest, RequestError, RetryEnd, Transport,
+    ApplicationRevisionRequest, InterconnectRequest, RequestError, RetryEnd, Transport,
 };
 use nervix_models::{ClusterNodeIdentity, ClusterNodeName};
 use nervix_primitives::{
@@ -147,9 +147,10 @@ impl CompletionWire for TransportWire {
         held: Option<ApplicationCompletionPeersResponse>,
     ) -> Result<Option<ApplicationCompletionPeersResponse>, ExchangeEnd> {
         let leader = tenure.leader_id();
-        self.interconnect
-            .retry::<ApplicationCompletionPeersRequest>(leader)
-            .until_answered(|| {
+        request_completion_peer::<ApplicationCompletionPeersRequest, _, _, _>(
+            &self.interconnect,
+            leader,
+            || {
                 self.interconnect.request(
                     leader,
                     ApplicationCompletionPeersRequest {
@@ -157,9 +158,10 @@ impl CompletionWire for TransportWire {
                         held: held.clone(),
                     },
                 )
-            })
-            .await
-            .map_err(|error| ExchangeEnd::after(&error, "leader view"))
+            },
+        )
+        .await
+        .map_err(|error| ExchangeEnd::after(&error, "leader view"))
     }
 
     async fn record(
@@ -167,14 +169,45 @@ impl CompletionWire for TransportWire {
         node: &ClusterNodeName,
         held: Option<ApplicationProgress>,
     ) -> Result<ApplicationProgress, ExchangeEnd> {
-        self.interconnect
-            .retry::<ApplicationRevisionRequest>(node)
-            .until_answered(|| {
+        request_completion_peer::<ApplicationRevisionRequest, _, _, _>(
+            &self.interconnect,
+            node,
+            || {
                 self.interconnect
                     .request(node, ApplicationRevisionRequest { held: held.clone() })
-            })
-            .await
-            .map_err(|error| ExchangeEnd::after(&error, "incarnation record"))
+            },
+        )
+        .await
+        .map_err(|error| ExchangeEnd::after(&error, "incarnation record"))
+    }
+}
+
+/// The transport can withdraw a peer before a still-current leader or followed incarnation
+/// returns to its live set. The owner of the view, record or report cancels the wait when it stops
+/// following that participant or tenure.
+pub(super) async fn request_completion_peer<M, T, F, Fut>(
+    interconnect: &Transport,
+    node: &ClusterNodeName,
+    mut attempt: F,
+) -> Result<T, Report<RequestError>>
+where
+    M: InterconnectRequest,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, Report<RequestError>>>,
+{
+    let mut link = interconnect.link(node);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let answer = interconnect
+            .retry::<M>(node)
+            .until_answered_on(&mut link, &mut attempt)
+            .await;
+        match answer {
+            Err(error) if RetryEnd::of(&error) == Some(RetryEnd::MemberLeft) => {
+                interconnect.target_returned(node).await;
+            }
+            answer => return answer,
+        }
     }
 }
 

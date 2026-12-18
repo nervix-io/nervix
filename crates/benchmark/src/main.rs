@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     net::{Ipv4Addr, SocketAddrV4},
     num::NonZeroUsize,
@@ -15,7 +15,8 @@ use nervix_benchmark::{
     AbArm, AbSummary, BenchmarkCatalog, BenchmarkDependency, BenchmarkRunFailure,
     BenchmarkSuiteReport, ContainerImplementation, Implementation, KafkaRenderInputs, LoadShape,
     LoadedBenchmark, NERVIX_METRICS_PROMETHEUS_FILE, NERVIX_METRICS_REPORT_FILE,
-    NervixImplementation, NervixMetricsReport, RunSettings, provision_topics,
+    NervixImplementation, NervixMetricsReport, RunSettings, ScheduledRelayPartitions,
+    provision_topics,
 };
 use nervix_client_core::{
     Client, CommandOutcome, ConnectOptions, DomainName, split_query_statements,
@@ -440,6 +441,18 @@ enum BenchmarkCliError {
 
     #[error("failed to query Nervix cluster status")]
     QueryClusterStatus,
+
+    #[error(
+        "relay '{relay}' in benchmark domain '{domain}' did not report owners for its {count} \
+         partitions before the placement deadline; see {}",
+        path.display()
+    )]
+    RelayPartitionsNotReady {
+        relay: String,
+        domain: String,
+        count: u16,
+        path: PathBuf,
+    },
 
     #[error("benchmark subject has no Nervix control endpoint")]
     MissingControlEndpoint,
@@ -972,13 +985,12 @@ async fn execute_run(
     };
 
     let benchmark_result = async {
-        if let Implementation::Nervix(_) = implementation {
+        if let Implementation::Nervix(nervix) = implementation {
             subject
                 .configure_nervix(
-                    &resolved.domain,
                     &rendered,
                     after_start.as_deref(),
-                    resolved.wait_timeout,
+                    nervix.wait_for_relay_partitions.as_ref(),
                     resolved,
                 )
                 .await?;
@@ -990,13 +1002,15 @@ async fn execute_run(
             &host_bootstrap,
             &mut subject,
             match implementation {
-                Implementation::Nervix(_) => resolved.partitions,
+                Implementation::Nervix(nervix) if nervix.require_consumer_group_membership => {
+                    resolved.partitions
+                }
                 Implementation::Container(container)
                     if container.require_consumer_group_membership =>
                 {
                     resolved.partitions
                 }
-                Implementation::Container(_) => 0,
+                Implementation::Nervix(_) | Implementation::Container(_) => 0,
             },
         )
         .await
@@ -1544,12 +1558,13 @@ impl LocalNode {
 impl Subject {
     async fn configure_nervix(
         &mut self,
-        domain: &str,
         graph: &str,
         after_start: Option<&str>,
-        timeout: Duration,
+        wait_for_relay_partitions: Option<&ScheduledRelayPartitions>,
         resolved: &ResolvedRun,
     ) -> error_stack::Result<(), BenchmarkCliError> {
+        let domain = resolved.domain.as_str();
+        let timeout = resolved.wait_timeout;
         let deadline = nervix_primitives::time::Instant::now() + timeout;
         let client = loop {
             nervix_primitives::task::consume_budget().await;
@@ -1610,6 +1625,10 @@ impl Subject {
             &resolved.run_directory.join("start-domain.txt"),
         )
         .await?;
+        if let Some(partitions) = wait_for_relay_partitions {
+            self.wait_for_relay_partitions(&client, partitions, resolved)
+                .await?;
+        }
         if let Some(after_start) = after_start {
             self.execute_graph_statements(
                 &client,
@@ -1619,6 +1638,48 @@ impl Subject {
             .await?;
         }
         Ok(())
+    }
+
+    async fn wait_for_relay_partitions(
+        &mut self,
+        client: &Client,
+        partitions: &ScheduledRelayPartitions,
+        resolved: &ResolvedRun,
+    ) -> error_stack::Result<(), BenchmarkCliError> {
+        // The domain can acknowledge START before Kafka's topology has been installed. Observe
+        // the schedule before placing the graph, and keep the last status for a failed setup.
+        let mut last_status = None;
+        let result = nervix_primitives::time::timeout(resolved.wait_timeout, async {
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                self.ensure_running()?;
+                let outcome = client
+                    .execute("SHOW CLUSTER STATUS;")
+                    .await
+                    .change_context(BenchmarkCliError::QueryClusterStatus)?;
+                let ready = outcome.succeeded()
+                    && relay_partitions_are_scheduled(
+                        &outcome.message,
+                        &resolved.domain,
+                        partitions,
+                    );
+                last_status = Some(outcome);
+                if ready {
+                    return Ok(());
+                }
+                nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        let path = resolved.run_directory.join("relay-partition-status.txt");
+        fs::write(&path, format!("{last_status:#?}\n"))
+            .change_context_lazy(|| BenchmarkCliError::WriteFile { path: path.clone() })?;
+        result.change_context_lazy(|| BenchmarkCliError::RelayPartitionsNotReady {
+            relay: partitions.relay.as_str().to_string(),
+            domain: resolved.domain.clone(),
+            count: partitions.count.get(),
+            path,
+        })?
     }
 
     /// Submits the graph one statement at a time.
@@ -2214,6 +2275,28 @@ fn cluster_status_is_ready(status: &str, expected: usize) -> bool {
     voters == expected && last_log_index.is_some() && last_log_index == last_applied
 }
 
+fn relay_partitions_are_scheduled(
+    status: &str,
+    domain: &str,
+    required: &ScheduledRelayPartitions,
+) -> bool {
+    let prefix = format!(
+        "- domain={domain} kind=relay name={} unit=partition:",
+        required.relay.as_str()
+    );
+    let installed = status
+        .lines()
+        .filter_map(|line| line.strip_prefix(&prefix)?.split_once(" owner="))
+        .filter(|(_, rest)| {
+            rest.split_whitespace()
+                .next()
+                .is_some_and(|owner| owner != "-")
+        })
+        .filter_map(|(index, _)| index.parse::<u16>().ok())
+        .collect::<BTreeSet<_>>();
+    installed.into_iter().eq(0..required.count.get())
+}
+
 fn write_run_manifest(
     resolved: &ResolvedRun,
     description: &str,
@@ -2241,6 +2324,18 @@ fn write_run_manifest(
         Implementation::Container(_) => 1,
     };
     table.insert("subject_nodes".to_string(), i64::from(subject_nodes).into());
+    if let Implementation::Nervix(nervix) = implementation
+        && let Some(partitions) = &nervix.wait_for_relay_partitions
+    {
+        let required = toml::Table::from_iter([
+            ("relay".to_string(), partitions.relay.as_str().into()),
+            (
+                "count".to_string(),
+                i64::from(partitions.count.get()).into(),
+            ),
+        ]);
+        table.insert("wait_for_relay_partitions".to_string(), required.into());
+    }
     if let Some(image) = image {
         table.insert("image".to_string(), image.into());
     }
@@ -2396,6 +2491,7 @@ fn utf8_path(path: &Path) -> error_stack::Result<&str, BenchmarkCliError> {
 fn shape_arguments(shape: &LoadShape) -> Vec<String> {
     match shape {
         LoadShape::UniformPassthrough => vec!["uniform-passthrough".to_string()],
+        LoadShape::PartitionedPassthrough => vec!["partitioned-passthrough".to_string()],
         LoadShape::UniformUppercase => vec!["uniform-uppercase".to_string()],
         LoadShape::UniformFilterMap => vec!["uniform-filter-map".to_string()],
         LoadShape::UniformFanout { outputs_per_input } => vec![

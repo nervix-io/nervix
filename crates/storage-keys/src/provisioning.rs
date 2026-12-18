@@ -8,8 +8,8 @@
 //!   open and rewrap operations, publishing a document safely and the conformance suite every
 //!   authority runs.
 //! - **Depends on.** The crypto boundary's randomness, key wrapping, derivation, digests and
-//!   fixed-width secrets, validated names, secret sources and their bounded reads, the node
-//!   resolver, the AWS SDK's KMS client, serde_json and the maintained base64 implementation.
+//!   fixed-width secrets, validated names, bounded reads, serde_json, base64, the Nervix outbound
+//!   network policy the remote authorities use, and the AWS SDK's KMS client.
 //! - **Must not know.** Nodes, sessions, licensing, saved state, command lines or runtime policy.
 //!
 //! Nothing here needs a node, a cluster session, an activation or a license. An authority sees the
@@ -19,13 +19,14 @@
 
 pub mod authority;
 pub mod aws_kms;
+pub mod azure;
 pub mod config;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
 pub mod local;
 pub mod operation;
 pub mod output;
-pub mod outward;
+mod outward;
 pub mod wrapped;
 
 pub use authority::{Authority, AuthorityError, GeneratedSecret, WrappingAuthority};

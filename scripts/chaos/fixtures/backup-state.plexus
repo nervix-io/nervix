@@ -9,10 +9,15 @@ BEGIN;
 
 CREATE RELAY chaos_unique SCHEMA chaos_record PARAMETRIZED BY chaos_branch CAPACITY 1;
 
+CREATE SCHEMA chaos_backup_key (
+  sequence_bucket I64
+);
+
 CREATE DEDUPLICATOR chaos_dedup
   FROM chaos_records
   ATTACHED
-  DEDUPLICATE ON input.sequence % 30
+  DEDUPLICATE ON SCHEMA chaos_backup_key
+  SET sequence_bucket = input.sequence % 30
   MAX TIME 1h
   PARAMETRIZED BY chaos_branch
   TO chaos_unique

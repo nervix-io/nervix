@@ -212,10 +212,13 @@ pub(crate) async fn kms_client(
     provider: &AwsKmsProvider,
     outward: &Outward,
 ) -> Result<Client, ClientError> {
-    let dns = outward
-        .resolver()
+    // The outward TLS policy does not reach the TLS configuration Smithy builds, a driver-owned
+    // gap the cryptography chapter lists; the client takes AWS-LC and the SDK's cipher filtering.
+    let (resolver, _policy) = outward
+        .network()
         .await
         .map_err(|report| report.change_context(ClientError::Resolver))?;
+    let dns = resolver.clone();
     let http = http_client(provider, dns.clone()).await?;
     let region = Region::new(provider.region().as_str().to_owned());
     // The SDK's own timeouts, its connect timeout among them, which `timeout_ms` adds the

@@ -224,9 +224,9 @@ preserve the dependencies' handshake, protocol and connection machinery. The int
 its independent fixed provider and TLS 1.3 mutual authentication under every outward policy.
 Client tools, client-core and native bindings use the boundary's explicit `fips` provider, independent
 of a provider an embedding host installed; the AWS KMS client of `nervix-cli`'s offline
-`storage-keys metadata` commands is the driver-owned gap listed below. Rustls's process default remains AWS-LC's default
-provider for SDKs that construct their own configurations; its first-installation ownership stays
-unchanged.
+`storage-keys metadata` commands is the driver-owned gap listed below. Rustls's process default
+remains AWS-LC's default provider for SDKs that construct their own configurations; its
+first-installation ownership stays unchanged.
 
 The governed shared-provider paths are HTTP requests, ClickHouse, Iceberg catalog/object storage,
 Pulsar, Redis subscriptions and command pools, WebSocket connections, Syslog, Prometheus, Sentry and
@@ -504,6 +504,12 @@ and sends it over TLS on AWS-LC through its Smithy client, a driver-owned config
 Policy](#outward-tls-policy)). Which service performs the wrapping, a FIPS endpoint or another, is the
 provider's `endpoint` and region, the customer's choice ([Customer connector
 uses](#customer-connector-uses)).
+
+Azure Key Vault wrapping uses RSA-OAEP-256 at that service. Nervix generates the metadata secret
+through AWS-LC and sends it to the trusted vault over TLS. The Azure Identity SDK obtains the
+credential, and its transport and the vault connection use the Nervix outbound TLS policy.
+The wrapped document's binding authenticates the exact vault key version and tenant. The
+offline CLI never uses the key identifier in a document as a network destination.
 
 ## Classification Register
 
@@ -992,6 +998,15 @@ in the storage sealer differs from the approved non-TLS encryption path describe
 2.7 of the [AWS-LC 4 security policy](https://csrc.nist.gov/CSRC/media/projects/cryptographic-module-validation-program/documents/security-policies/140sp5596.pdf#page=20).
 When a production caller makes that operation reachable, the release review needs evidence of
 an approved service or an exercised refusal before it can take effect.
+
+For offline Azure metadata provisioning, exercise the vault and Microsoft Entra HTTPS
+connections from the packaged CLI and record the negotiated TLS parameters. The deployment
+qualifies the configured Azure Key Vault service and key for its RSA-OAEP-256 operations.
+
+For offline AWS KMS metadata provisioning, the deployment qualifies the configured AWS KMS endpoint
+and key, the credential sources the SDK's default chain reaches and the SDK's request signing, as
+the `storage-metadata-aws-kms` customer-managed row records; the SDK owns the TLS configuration of
+those connections ([Outward TLS Policy](#outward-tls-policy)).
 
 For state inspection continuations, follow a paged `SHOW ... STATE` read through the continuation
 key's derivation and its sealing, an opening on another node, and `ROTATE CONTINUATION SECRET`. The

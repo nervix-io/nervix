@@ -36,8 +36,9 @@ Feature: MAX BRANCHES is a parametrizer's total, and each partition holds its sh
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING notification_codec
         TO notifications INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA first_seen_key (seq I64);
       CREATE DEDUPLICATOR first_seen FROM notifications
-        DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY by_tenant
+        DEDUPLICATE ON SCHEMA first_seen_key INHERIT seq MAX TIME 10m PARAMETRIZED BY by_tenant
         TO first_notifications INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observed TO first_notifications;
       START;

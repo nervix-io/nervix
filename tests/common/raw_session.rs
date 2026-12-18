@@ -1144,6 +1144,7 @@ impl TestSession {
             // session restores nothing, so an announcement that a refused open may open again
             // finds no restoration to wake.
             ServerEvent::ProducerAdmissionChanged(_)
+            | ServerEvent::LeaderWriteReady
             | ServerEvent::RefusedOpenAvailable(_)
             | ServerEvent::ProducerEnded(_)
             | ServerEvent::Domains(_)

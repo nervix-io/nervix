@@ -5,9 +5,8 @@
 //!
 //! - **Owns.** The commands' arguments, reading the providers configuration and the document to
 //!   rewrap, publishing the result, cancellation by Ctrl-C, and what each command prints.
-//! - **Depends on.** The storage keys provisioning interface, the key document's bounds the node
-//!   settings declare and the resolver configuration the CLI's DNS options name, which a key
-//!   service's connections resolve through.
+//! - **Depends on.** The storage keys provisioning interface, key document bounds and the CLI's
+//!   resolver configuration for remote authorities.
 //! - **Must not know.** Sessions, servers or licensing: the commands need none of them.
 //!
 //! Ctrl-C cancels a command until its document is complete, and nothing is written then. Once the
@@ -23,7 +22,7 @@ use std::{io::Write as _, path::PathBuf};
 
 use clap::{Args, Subcommand};
 use error_stack::{Report as StackReport, Result};
-use nervix_dns::{DnsConfiguration, DnsSettings};
+use nervix_dns::DnsConfiguration;
 use nervix_recovery::Discarded as _;
 use nervix_storage_keys::{
     DocumentLimits, Name,
@@ -76,7 +75,7 @@ pub(super) enum MetadataCommand {
 /// The configuration, the key a command wraps under, and where its document goes.
 #[derive(Args, Debug, Clone)]
 pub(super) struct Target {
-    /// The providers configuration: the deployment's scope and the keys its providers declare
+    /// The providers configuration with the deployment scope and its local or Azure Key Vault keys
     #[arg(long)]
     config: PathBuf,
     /// The provider of the key to wrap under
@@ -162,7 +161,7 @@ async fn prepare(
                 path: target.config.clone(),
             })
         })?;
-    let provisioner = Provisioner::new(config, Outward::new(dns, DnsSettings::default()));
+    let provisioner = Provisioner::new(config).with_outward(Outward::new(dns));
     match command {
         MetadataCommand::Generate { target } => provisioner
             .generate(&target.provider, &target.key)
@@ -198,8 +197,7 @@ fn report_failure(report: &StackReport<MetadataCommandError>) {
     }
 }
 
-/// Run one `storage-keys` command and report how it ended. A key service's connections resolve
-/// their hosts through `dns`, which a run that uses only local keys never reads.
+/// Run one `storage-keys` command and report how it ended.
 pub(super) async fn run(command: StorageKeysCommand, dns: DnsConfiguration) -> RunEnd {
     let StorageKeysCommand::Metadata { command } = command;
     let target = command.target();

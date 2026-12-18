@@ -49,6 +49,7 @@ use testcontainers::{
 };
 use thiserror::Error;
 
+pub mod azure_key_vault;
 pub mod collector_exports;
 pub mod collector_output;
 pub mod counting_redis;
@@ -87,6 +88,7 @@ const MOTO_KMS_DOCKERFILE: &[u8] = include_bytes!("../../../docker/moto-kms/Dock
 const MOTO_KMS_FIDELITY: &[u8] = include_bytes!("../../../docker/moto-kms/kms_fidelity.py");
 const DEPENDENCY_CONFIGURATION_SOURCE: &[u8] = include_bytes!("lib.rs");
 const DEPENDENCY_CONFIGURATION_FILES: &[&[u8]] = &[
+    include_bytes!("azure_key_vault.rs"),
     include_bytes!("http_readiness.rs"),
     include_bytes!("kafka_broker.rs"),
     include_bytes!("kafka_token_server.rs"),

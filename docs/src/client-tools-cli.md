@@ -121,11 +121,10 @@ memory; it does not change wire-frame limits or server policy. Overflow still en
 affected subscription with `ConsumerOverflow`, preserving other events. A notice that does not fit
 the notice bounds drops the notices held, and the next read reports that gap.
 
-A call that is redirected or waits for an election is sent again at most as many times as its
-budget holds waits of `--retry-backoff`: the budget is `--retry-timeout`, or `--backup-wait-timeout`
-for a `BACKUP` command, which allows 1,200 attempts by default for any call other than a `BACKUP`.
-Every wait lasts at least `--retry-backoff`, so a shorter backoff schedule never runs out of
-attempts before the deadline of a call that has one.
+A command waiting for a leader resumes as soon as its session announces a usable leader. If the
+same leader becomes able to accept writes again, its readiness notice also resumes the command.
+These waits use `--retry-timeout`, or `--backup-wait-timeout` for a `BACKUP` command.
+`--retry-backoff` paces reconnection, failed transfers and outcomes whose recovery has no notice.
 
 For a slow connection, for example:
 
@@ -824,13 +823,15 @@ nervix-cli storage-keys metadata rewrap --config providers.json --input metadata
 
 These subcommands prepare a deployment's metadata secret offline: `generate` makes a fresh one,
 `wrap` protects one read from a file, and `rewrap` moves the exact same secret under another
-wrapping key, a local key or a key in AWS KMS. They contact no Nervix server and need no license, so
-they work before a cluster exists. With an AWS KMS key they call AWS KMS with the credentials the AWS
-SDK's default chain finds, resolving every host through the `--dns-*` options. Each writes one
-wrapped document, readable only by its owner, and refuses an existing output unless `--replace` is
-given. Ctrl-C before the document is complete cancels the command with status `130`
-and writes nothing. [Protecting The Metadata Secret](storage-keys.md#protecting-the-metadata-secret)
-describes the providers configuration, the document and every refusal.
+wrapping key: a local key, a key in AWS KMS or a key held by Azure Key Vault. They work before a
+Nervix cluster exists and need no license. A key in AWS KMS or Azure Key Vault requires network
+access to that service and permission to use the configured key; for AWS KMS the CLI takes the
+credentials the AWS SDK's default chain finds. Every host a key service needs resolves through the
+`--dns-*` options. Each writes one wrapped document, readable only by its owner, and refuses an
+existing output unless `--replace` is given. Ctrl-C before the document is complete cancels the
+command with status `130` and writes nothing. [Protecting The Metadata
+Secret](storage-keys.md#protecting-the-metadata-secret) describes the providers configuration, the
+document and every refusal.
 
 ## Shell Completions
 

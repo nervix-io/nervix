@@ -43,8 +43,6 @@ mod property_tests;
 #[cfg(all(test, not(feature = "shuttle")))]
 mod tests;
 
-use std::collections::HashMap;
-
 use aws_sdk_kms::{
     Client,
     primitives::Blob,
@@ -161,13 +159,11 @@ async fn describe(
     described.usable(declaration.account())
 }
 
-/// The encryption context of a wrapped metadata secret bound to `association`.
-fn encryption_context(association: &Association) -> HashMap<String, String> {
+/// The value of the one encryption-context member, [`CONTEXT_MEMBER`], of a wrapped metadata secret
+/// bound to `association`: the standard base64 of SHA-256 over the association's canonical encoding.
+fn encryption_context(association: &Association) -> String {
     let digest = nervix_crypto::digest::sha256(&association.encoded());
-    HashMap::from([(
-        CONTEXT_MEMBER.to_owned(),
-        base64::engine::general_purpose::STANDARD.encode(digest),
-    )])
+    base64::engine::general_purpose::STANDARD.encode(digest)
 }
 
 /// The authority contract's refusal for `report`.
@@ -199,7 +195,7 @@ impl WrappingAuthority for AwsKmsAuthority {
             .encrypt()
             .key_id(self.key_arn.as_str())
             .plaintext(Blob::new(secret.expose().to_vec()))
-            .set_encryption_context(Some(encryption_context(association)))
+            .encryption_context(CONTEXT_MEMBER, encryption_context(association))
             .encryption_algorithm(EncryptionAlgorithmSpec::SymmetricDefault)
             .send()
             .await;
@@ -217,7 +213,7 @@ impl WrappingAuthority for AwsKmsAuthority {
             .decrypt()
             .key_id(self.key_arn.as_str())
             .ciphertext_blob(Blob::new(wrapped.as_bytes().to_vec()))
-            .set_encryption_context(Some(encryption_context(association)))
+            .encryption_context(CONTEXT_MEMBER, encryption_context(association))
             .encryption_algorithm(EncryptionAlgorithmSpec::SymmetricDefault)
             .send()
             .await;
@@ -231,7 +227,7 @@ impl WrappingAuthority for AwsKmsAuthority {
             .generate_data_key()
             .key_id(self.key_arn.as_str())
             .key_spec(DataKeySpec::Aes256)
-            .set_encryption_context(Some(encryption_context(association)))
+            .encryption_context(CONTEXT_MEMBER, encryption_context(association))
             .send()
             .await;
         let answer =

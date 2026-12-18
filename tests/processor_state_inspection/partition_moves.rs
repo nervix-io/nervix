@@ -111,7 +111,7 @@ fn one_partition(world: &mut ScenarioWorld, partition: u32) {
 fn values(world: &mut ScenarioWorld) {
     let state = last_state(world);
     let (section, value_field) = match processor_kind(state) {
-        ModelKind::Deduplicator => ("keys", "key_1"),
+        ModelKind::Deduplicator => ("keys", "seq"),
         ModelKind::WindowProcessor => ("rows", "seq"),
         _ => panic!("the fixture inspects deduplicator keys or retained windows"),
     };

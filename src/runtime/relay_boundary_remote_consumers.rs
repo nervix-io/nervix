@@ -262,11 +262,12 @@ impl RelayBoundaryServices {
         &self,
         consumers: Vec<RemoteRuntimeConsumer>,
     ) {
-        if *self.remote_runtime_consumers.load().as_ref() == consumers {
+        let current = self.remote_runtime_consumers.load();
+        if *current.as_ref() == consumers {
             return;
         }
         self.channels
-            .replace_owner_of(&self.changed_consumer_units(&consumers));
+            .replace_owner_of(&self.changed_consumer_units(&current, &consumers));
         self.remote_runtime_consumers.store(StdArc::new(consumers));
     }
 
@@ -345,8 +346,11 @@ impl RelayBoundaryServices {
         true
     }
 
-    pub(super) fn changed_consumer_units(&self, next: &[RemoteRuntimeConsumer]) -> Vec<Unit> {
-        let current = self.remote_runtime_consumers.load();
+    pub(super) fn changed_consumer_units(
+        &self,
+        current: &[RemoteRuntimeConsumer],
+        next: &[RemoteRuntimeConsumer],
+    ) -> Vec<Unit> {
         self.partitioning
             .units()
             .into_iter()
@@ -364,5 +368,47 @@ impl RelayBoundaryServices {
                 !before.eq(after)
             })
             .collect()
+    }
+
+    /// Destinations a forced swap removes from changing units that keep their relay owner.
+    /// A destination that still receives the unit retains its settlement obligation, including
+    /// when its acknowledgement mode changes or another destination on that unit moves.
+    pub(super) fn removed_consumer_routes(
+        current: &[RemoteRuntimeConsumer],
+        next: &[RemoteRuntimeConsumer],
+        units: &[Unit],
+        moved_owners: &[Unit],
+    ) -> Vec<(Unit, RelayOutboundChannel)> {
+        let remaining = next
+            .iter()
+            .map(|consumer| ((&consumer.node_id, &consumer.relay), consumer))
+            .collect::<BTreeMap<_, _>>();
+        let mut removed = Vec::new();
+        for &unit in units {
+            if moved_owners.binary_search(&unit).is_ok() {
+                continue;
+            }
+            for consumer in current
+                .iter()
+                .filter(|consumer| consumer.mode_for(unit).is_some())
+            {
+                let destination = (&consumer.node_id, &consumer.relay);
+                if remaining
+                    .get(&destination)
+                    .is_some_and(|next| next.mode_for(unit).is_some())
+                {
+                    continue;
+                }
+                removed.push((
+                    unit,
+                    RelayOutboundChannel {
+                        node_id: consumer.node_id.clone(),
+                        relay: consumer.relay.clone(),
+                        kind: RelayPayloadKind::Routed,
+                    },
+                ));
+            }
+        }
+        removed
     }
 }

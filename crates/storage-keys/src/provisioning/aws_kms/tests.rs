@@ -298,11 +298,11 @@ fn an_aws_kms_document_records_its_key_arn_and_reads_back_exactly() {
     };
     assert_eq!(
         edited(&|json| json["authority"]["key_arn"] = serde_json::json!("arn with spaces")),
-        Some(WrappedMetadataError::InvalidKeyArn)
+        Some(WrappedMetadataError::InvalidAwsKmsAuthority)
     );
     assert_eq!(
         edited(&|json| json["authority"]["key_arn"] = serde_json::json!("")),
-        Some(WrappedMetadataError::InvalidKeyArn)
+        Some(WrappedMetadataError::InvalidAwsKmsAuthority)
     );
     assert_eq!(
         edited(&|json| json["authority"]["algorithm"] = serde_json::json!("rsaes-oaep-sha-256")),
@@ -317,11 +317,20 @@ fn an_aws_kms_document_records_its_key_arn_and_reads_back_exactly() {
             .verified("the authority is an object")
             .remove("key_arn");
     });
-    let local_with_arn = edited(&|json| json["authority"]["kind"] = serde_json::json!("local"));
-    let unknown_member = edited(&|json| json["authority"]["region"] = serde_json::json!("x"));
-    for refused in [without_arn, local_with_arn, unknown_member] {
-        assert!(matches!(refused, Some(WrappedMetadataError::Syntax { .. })));
+    let local_with_arn = edited(&|json| {
+        json["authority"]["kind"] = serde_json::json!("local");
+        json["authority"]["algorithm"] = serde_json::json!("aes-256-kw");
+    });
+    let with_tenant = edited(&|json| {
+        json["authority"]["tenant"] = serde_json::json!("cdf37f86-f193-4da3-9a9d-24ea52da81c0");
+    });
+    for refused in [without_arn, local_with_arn, with_tenant] {
+        assert_eq!(refused, Some(WrappedMetadataError::InvalidAwsKmsAuthority));
     }
+    assert!(matches!(
+        edited(&|json| json["authority"]["region"] = serde_json::json!("x")),
+        Some(WrappedMetadataError::Syntax { .. })
+    ));
     assert_eq!(
         edited(&|json| json["authority"]["kind"] = serde_json::json!("vault")),
         Some(WrappedMetadataError::UnsupportedKind {
@@ -355,28 +364,26 @@ fn the_record_encoding_carries_the_key_arn_with_its_length() {
     )
     .encoded();
     assert_ne!(first, other);
-    let mut expected = vec![1, b's', 3, 1, b'p', 1, b'k'];
+    let mut expected = vec![1, b's', 3, 1, b'p', 1, b'k', 1];
     let length = u16::try_from(ARN.len()).assured("a test ARN fits two bytes");
     expected.extend_from_slice(&length.to_be_bytes());
     expected.extend_from_slice(ARN.as_bytes());
-    expected.push(1);
     assert_eq!(first, expected);
 }
 
 #[test]
 fn the_encryption_context_is_a_digest_of_the_association_and_names_nothing() {
+    assert_eq!(CONTEXT_MEMBER, "nervix-metadata");
     let association = Association::new(name("acme-prod"), aws_record("finance", "billing", ARN));
-    let context = encryption_context(&association);
-    assert_eq!(context.len(), 1);
-    let value = context.get(CONTEXT_MEMBER).verified("the one member");
+    let value = encryption_context(&association);
     let expected = base64::engine::general_purpose::STANDARD
         .encode(nervix_crypto::digest::sha256(&association.encoded()));
-    assert_eq!(value, &expected);
+    assert_eq!(value, expected);
     for named in ["acme-prod", "finance", "billing", ARN] {
         assert!(!value.contains(named));
     }
     let rescoped = Association::new(name("acme-staging"), aws_record("finance", "billing", ARN));
-    assert_ne!(encryption_context(&rescoped), context);
+    assert_ne!(encryption_context(&rescoped), value);
 }
 
 fn described() -> DescribedKey {

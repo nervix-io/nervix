@@ -851,6 +851,9 @@ impl Runtime {
             };
             inputs.push((relay.clone(), input));
         }
+        // The task reads its retained state as soon as it starts. Its previous identity must
+        // already be installed even if the journal still has other units to put back.
+        self.install_state_identity_for_unit(restore.previous, &owner.node, owner.unit);
         let task = spawn_processor_node_runtime_with_handoffs(
             ProcessorRuntimeContext::new(self.clone(), restore.domain.clone()),
             &restore.shutdown,

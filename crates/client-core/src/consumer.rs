@@ -399,8 +399,10 @@ impl ConsumerLifecycle {
 
     fn exchange_ended(&self, generation: &Arc<()>) {
         let mut state = self.state.lock();
+        let had_attachment = matches!(&state.phase, ConsumerPhase::Active(_));
         if state.end_exchange(generation) {
-            state.interruption_pending = true;
+            // A replacement exchange that ends before opening the consumer leaves the same gap.
+            state.interruption_pending |= had_attachment;
             drop(state);
             self.changed.send_replace(());
         }

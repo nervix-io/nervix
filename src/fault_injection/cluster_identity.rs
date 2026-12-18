@@ -1,7 +1,7 @@
-//! A bootstrap test arrangement that submits two independently generated identity candidates.
+//! Test controls for preparing and proposing the first cluster identity.
 //!
 //! Layer: test harness.
-//! - **Owns.** Arming competing bootstrap proposals and observing their completion.
+//! - **Owns.** A one-shot key import failure and the state of competing bootstrap proposals.
 //! - **Depends on.** The fault harness's node-scoped registry and typed node names.
 //! - **Must not know.** Private keys, candidate values, consensus storage or winning order.
 
@@ -21,6 +21,21 @@ pub(super) enum BootstrapProposals {
 }
 
 impl FaultInjection {
+    pub fn fail_first_cluster_key_import(&self, node: ClusterNodeName) {
+        self.inner
+            .consensus_probes
+            .entry(node)
+            .or_default()
+            .fail_first_key_import = true;
+    }
+
+    pub(crate) fn take_first_cluster_key_import_failure(&self, node: &ClusterNodeName) -> bool {
+        let Some(mut state) = self.inner.consensus_probes.get_mut(node) else {
+            return false;
+        };
+        std::mem::take(&mut state.fail_first_key_import)
+    }
+
     pub fn request_competing_cluster_identity_proposals(&self, node: ClusterNodeName) {
         self.inner
             .consensus_probes

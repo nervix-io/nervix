@@ -5,7 +5,7 @@
 //! - **Owns.** The [`WrappingAuthority`] trait, its refusals, the secret an authority generates and
 //!   the [`Authority`] that dispatches to each supported kind.
 //! - **Depends on.** The crypto boundary's randomness and fixed-width secrets, the wrapped
-//!   document's records and the local and AWS KMS authorities.
+//!   document's records and the local, AWS KMS and Azure authorities.
 //! - **Must not know.** Documents on disk, configuration files, command lines or runtime policy.
 //!
 //! A key service joins by implementing [`WrappingAuthority`] and a variant of [`Authority`]; the
@@ -20,6 +20,7 @@ use thiserror::Error;
 
 use super::{
     aws_kms::AwsKmsAuthority,
+    azure::AzureAuthority,
     local::LocalAuthority,
     wrapped::{Association, AuthorityRecord, WrappedSecret},
 };
@@ -89,6 +90,7 @@ pub trait WrappingAuthority: Send + Sync {
 pub enum Authority {
     Local(LocalAuthority),
     AwsKms(AwsKmsAuthority),
+    AzureKeyVault(Box<AzureAuthority>),
 }
 
 impl WrappingAuthority for Authority {
@@ -96,6 +98,7 @@ impl WrappingAuthority for Authority {
         match self {
             Self::Local(local) => local.record(),
             Self::AwsKms(aws) => aws.record(),
+            Self::AzureKeyVault(azure) => azure.record(),
         }
     }
 
@@ -107,6 +110,7 @@ impl WrappingAuthority for Authority {
         match self {
             Self::Local(local) => local.wrap(secret, association).await,
             Self::AwsKms(aws) => aws.wrap(secret, association).await,
+            Self::AzureKeyVault(azure) => azure.wrap(secret, association).await,
         }
     }
 
@@ -118,6 +122,7 @@ impl WrappingAuthority for Authority {
         match self {
             Self::Local(local) => local.unwrap(wrapped, association).await,
             Self::AwsKms(aws) => aws.unwrap(wrapped, association).await,
+            Self::AzureKeyVault(azure) => azure.unwrap(wrapped, association).await,
         }
     }
 
@@ -125,6 +130,7 @@ impl WrappingAuthority for Authority {
         match self {
             Self::Local(local) => local.generate(association).await,
             Self::AwsKms(aws) => aws.generate(association).await,
+            Self::AzureKeyVault(azure) => azure.generate(association).await,
         }
     }
 }

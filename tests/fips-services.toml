@@ -315,8 +315,8 @@ sources = [
 id = "storage-external-kms"
 outcome = "unreachable"
 owner = "Nervix storage key provider"
-reason = "A node reads its keys from the local provider only and calls no external KMS. An external provider on a node requires its own service, credential and recovery evidence when it ships."
-scope = "External key stores, signing and key wrapping on a node, outside the local provider."
+reason = "Nervix nodes still use the local provider for saved state. A node-side external provider requires service, credential and recovery evidence when it ships."
+scope = "External key operations while a Nervix node writes or recovers saved state."
 sources = [
   "crates/storage-keys/src/provider.rs",
   "src/application/storage_keys.rs",
@@ -327,11 +327,44 @@ id = "storage-metadata-aws-kms"
 outcome = "customer-managed"
 owner = "Customer AWS KMS deployment"
 reason = "The customer's AWS KMS key wraps and opens the metadata secret inside AWS KMS. The provider's endpoint, account, key and credentials select that service and its endpoint, and the AWS SDK signs each request outside AWS-LC, as the SQS connector's requests are signed."
-scope = "The offline storage-keys metadata commands of nervix-cli with an aws_kms provider: GenerateDataKey, Encrypt and Decrypt in AWS KMS, SigV4 request signing, the SDK's default credentials chain and its connections."
+scope = "The offline storage-keys metadata commands of nervix-cli with an aws_kms provider: GenerateDataKey, Encrypt and Decrypt in AWS KMS, SigV4 request signing, the SDK's default credentials chain and its connections, whose TLS configuration the SDK owns."
 sources = [
   "crates/storage-keys/src/provisioning/aws_kms",
   "crates/nervix-cli/src/storage_keys.rs",
   "Cargo.lock",
+]
+
+[[operation]]
+id = "azure-metadata-provisioning-tls"
+indicator_unavailable = "Use the executed vault and Entra handshakes and the applicable module-level operation evidence."
+outcome = "approved"
+owner = "Nervix offline metadata provisioning"
+parameters = [
+  "protocol",
+  "signature_scheme",
+  "negotiated_group",
+  "cipher_suite",
+  "endpoint_coverage",
+]
+reason = "Vault requests and workload identity exchanges need TLS to authenticate the endpoint and protect credentials and material."
+scope = "The offline CLI's vault HTTPS and Microsoft Entra HTTPS exchanges for Azure Key Vault."
+service = "TLS authentication, key establishment and record protection"
+sources = [
+  "crates/storage-keys/src/provisioning/azure.rs",
+  "crates/storage-keys/src/provisioning/outward.rs",
+  "crates/tls/src",
+  "Cargo.lock",
+]
+
+[[operation]]
+id = "azure-key-vault-wrap"
+outcome = "customer-managed"
+owner = "Customer Azure Key Vault deployment"
+reason = "The operator chooses the vault, tenant, identity and provisioned key. The service applies RSA-OAEP-256 under that key."
+scope = "The Azure vault's wrapKey and unwrapKey operations for offline metadata provisioning."
+sources = [
+  "crates/storage-keys/src/provisioning/azure.rs",
+  "docs/src/storage-keys.md",
 ]
 
 [[operation]]

@@ -1,42 +1,41 @@
 //! The providers configuration: the deployment's scope and the providers whose keys may wrap its
-//! metadata secret, each declared by name with its kind: for a local provider its keys and where
-//! their secrets live, for an AWS KMS provider its region, account and keys.
+//! metadata secret, each declared by name with its kind, the members its kind declares and its
+//! keys.
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** Decoding the configuration with serde_json, its bounds and validation, and reading
-//!   one declared key into the authority it names, or a recorded authority into the one that opens
-//!   what it wrapped.
-//! - **Depends on.** serde_json, validated names, secret sources and their bounded reads, the run's
-//!   outward services and the authorities this build supports.
+//!   one declared key into the authority it names.
+//! - **Depends on.** serde_json, validated names, secret sources and their bounded reads, and the
+//!   authorities this build supports.
 //! - **Must not know.** The documents it wraps, command lines or runtime policy.
 //!
 //! The configuration keeps the key document's rules: its names, secret forms and byte and entry
 //! bounds, a refusal of every duplicate or unknown member, and no text of it in any refusal. A
 //! provider of a kind this build does not support is refused by name before anything else.
-//!
-//! The configuration is read twice. The first reading takes only each provider's kind. The second
-//! reads each provider with the members of the kind the first found for it, straight from the JSON,
-//! so an inline secret is decoded once into the cell that clears it, as in the key document.
 
-use std::{collections::BTreeMap, fmt, path::Path, str::FromStr as _};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    path::{Path, PathBuf},
+    str::FromStr as _,
+};
 
 use error_stack::{Report, Result};
 use meticulous::{OptionExt as _, ResultExt as _};
-use serde::{
-    Deserialize, Deserializer,
-    de::{DeserializeSeed, Error as _, MapAccess, Visitor},
-};
+use serde::Deserialize;
 use strum::VariantNames as _;
 use thiserror::Error;
+use uuid::Uuid;
 
 use super::{
+    Outward,
     authority::Authority,
     aws_kms::{
         AwsAccount, AwsEndpoint, AwsKeyId, AwsKmsAuthority, AwsKmsMember, AwsKmsMemberError,
-        AwsKmsProvider, AwsRegion, AwsTrust, KmsFailure, Outcome, kms_client,
+        AwsKmsProvider, AwsRegion, AwsTrust, Outcome, kms_client,
     },
+    azure::{AzureIdentity, AzureVault, key_segment, vault_endpoint},
     local::LocalAuthority,
-    outward::Outward,
     wrapped::{AuthorityKind, AuthorityRecord},
 };
 use crate::{
@@ -51,18 +50,13 @@ use crate::{
 pub enum ProviderDeclaration {
     /// Local key-encryption keys, by name, each with where its secret lives.
     Local { keys: BTreeMap<Name, SecretSource> },
-    /// AWS KMS keys of one region and account, by name, each with the key ID AWS KMS resolves.
+    /// AWS KMS keys of one account and region, by name, each with the key ID AWS KMS resolves.
     AwsKms(AwsKmsProvider),
-}
-
-impl ProviderDeclaration {
-    #[must_use]
-    pub fn kind(&self) -> AuthorityKind {
-        match self {
-            Self::Local { .. } => AuthorityKind::Local,
-            Self::AwsKms(_) => AuthorityKind::AwsKms,
-        }
-    }
+    /// A trusted vault and its configured logical-to-vault key names.
+    AzureKeyVault {
+        vault: AzureVault,
+        keys: BTreeMap<Name, String>,
+    },
 }
 
 /// A validated providers configuration whose secrets are still references.
@@ -132,6 +126,8 @@ pub enum ProvidersConfigError {
         location: ConfigLocation,
         member: AwsKmsMember,
     },
+    #[error("the Azure Key Vault {location} has invalid or missing settings")]
+    InvalidAzureSettings { location: ConfigLocation },
 }
 
 /// Why a declared key could not be read into its authority.
@@ -141,15 +137,8 @@ pub enum LookupError {
     UnknownProvider { provider: Name },
     #[error("provider {provider:?} declares no key {key:?}")]
     UnknownKey { provider: Name, key: Name },
-    #[error(
-        "provider {provider:?} is a {declared} provider, not the {named} provider the document \
-         names"
-    )]
-    KindMismatch {
-        provider: Name,
-        declared: AuthorityKind,
-        named: AuthorityKind,
-    },
+    #[error("the document's wrapping authority does not match the configured provider and key")]
+    WrongAuthority,
     #[error("key {key:?} of provider {provider:?} cannot be used: {class}")]
     Unavailable {
         provider: Name,
@@ -172,194 +161,50 @@ struct RawKind {
 }
 
 /// The second reading, once every kind is known: the complete configuration.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawConfig {
     scope: String,
-    providers: Vec<(String, RawProvider)>,
+    #[serde(default)]
+    providers: Members<RawProvider>,
 }
 
-/// One provider's members, as its kind declares them.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum RawProvider {
-    Local(RawLocalProvider),
-    AwsKms(RawAwsKmsProvider),
+    Local {
+        keys: Members<RawSecretHolder>,
+    },
+    AwsKms {
+        region: String,
+        account: String,
+        profile: Option<String>,
+        endpoint: Option<String>,
+        trust: Option<RawTrust>,
+        timeout_ms: Option<u64>,
+        keys: Members<RawAwsKey>,
+    },
+    AzureKeyVault {
+        vault: String,
+        tenant: Uuid,
+        ca_file: Option<PathBuf>,
+        identity: AzureIdentity,
+        keys: Members<String>,
+    },
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawLocalProvider {
-    kind: LocalKind,
-    keys: Members<RawSecretHolder>,
-}
-
-/// The one kind a local provider's members accept.
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum LocalKind {
-    Local,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawAwsKmsProvider {
-    kind: AwsKmsKind,
-    region: String,
-    account: String,
-    #[serde(default)]
-    profile: Option<String>,
-    #[serde(default)]
-    endpoint: Option<String>,
-    #[serde(default)]
-    trust: Option<RawTrust>,
-    #[serde(default)]
-    timeout_ms: Option<u64>,
-    keys: Members<RawAwsKey>,
-}
-
-/// The one kind an AWS KMS provider's members accept.
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum AwsKmsKind {
-    AwsKms,
-}
-
+/// The trust an AWS KMS provider declares: the CA file its connections trust alone.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawTrust {
-    ca_file: std::path::PathBuf,
+    ca_file: PathBuf,
 }
 
+/// One AWS KMS key as a provider declares it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawAwsKey {
     key_id: String,
-}
-
-/// The members of the configuration object.
-#[derive(Deserialize)]
-#[serde(field_identifier, rename_all = "snake_case")]
-enum ConfigMember {
-    Scope,
-    Providers,
-}
-
-/// Reads the configuration object with each provider's kind, in the order the first reading found
-/// them.
-struct ConfigSeed<'kinds> {
-    kinds: &'kinds [AuthorityKind],
-}
-
-impl<'de> DeserializeSeed<'de> for ConfigSeed<'_> {
-    type Value = RawConfig;
-
-    fn deserialize<D: Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> std::result::Result<RawConfig, D::Error> {
-        deserializer.deserialize_map(self)
-    }
-}
-
-impl<'de> Visitor<'de> for ConfigSeed<'_> {
-    type Value = RawConfig;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a providers configuration object")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(
-        self,
-        mut access: A,
-    ) -> std::result::Result<RawConfig, A::Error> {
-        let mut scope = None;
-        let mut providers = None;
-        while let Some(member) = access.next_key::<ConfigMember>()? {
-            match member {
-                ConfigMember::Scope => {
-                    if scope.is_some() {
-                        return Err(A::Error::duplicate_field("scope"));
-                    }
-                    scope = Some(access.next_value::<String>()?);
-                }
-                ConfigMember::Providers => {
-                    if providers.is_some() {
-                        return Err(A::Error::duplicate_field("providers"));
-                    }
-                    providers = Some(access.next_value_seed(ProvidersSeed { kinds: self.kinds })?);
-                }
-            }
-        }
-        let Some(scope) = scope else {
-            return Err(A::Error::missing_field("scope"));
-        };
-        Ok(RawConfig {
-            scope,
-            providers: providers.unwrap_or_default(),
-        })
-    }
-}
-
-/// Reads the providers object, each provider with the members of its kind.
-struct ProvidersSeed<'kinds> {
-    kinds: &'kinds [AuthorityKind],
-}
-
-impl<'de> DeserializeSeed<'de> for ProvidersSeed<'_> {
-    type Value = Vec<(String, RawProvider)>;
-
-    fn deserialize<D: Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> std::result::Result<Self::Value, D::Error> {
-        deserializer.deserialize_map(self)
-    }
-}
-
-impl<'de> Visitor<'de> for ProvidersSeed<'_> {
-    type Value = Vec<(String, RawProvider)>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("an object of named providers")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(
-        self,
-        mut access: A,
-    ) -> std::result::Result<Self::Value, A::Error> {
-        let mut providers = Vec::new();
-        let mut kinds = self.kinds.iter();
-        while let Some(name) = access.next_key::<String>()? {
-            let Some(kind) = kinds.next() else {
-                return Err(A::Error::custom(
-                    "a provider the first reading did not find",
-                ));
-            };
-            let provider = access.next_value_seed(ProviderSeed { kind: *kind })?;
-            providers.push((name, provider));
-        }
-        Ok(providers)
-    }
-}
-
-/// Reads one provider with the members of `kind`.
-struct ProviderSeed {
-    kind: AuthorityKind,
-}
-
-impl<'de> DeserializeSeed<'de> for ProviderSeed {
-    type Value = RawProvider;
-
-    fn deserialize<D: Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> std::result::Result<RawProvider, D::Error> {
-        match self.kind {
-            AuthorityKind::Local => {
-                RawLocalProvider::deserialize(deserializer).map(RawProvider::Local)
-            }
-            AuthorityKind::AwsKms => {
-                RawAwsKmsProvider::deserialize(deserializer).map(RawProvider::AwsKms)
-            }
-        }
-    }
 }
 
 fn syntax(error: &serde_json::Error) -> Report<ProvidersConfigError> {
@@ -403,29 +248,18 @@ impl ProvidersConfig {
                 limit: limits.max_document_bytes,
             }));
         }
-        let declared = serde_json::from_slice::<RawKinds>(bytes).map_err(|error| syntax(&error))?;
-        let mut kinds = Vec::with_capacity(declared.providers.0.len());
-        for (provider, declared) in declared.providers.0 {
-            match AuthorityKind::from_str(&declared.kind) {
-                Ok(kind) => kinds.push(kind),
-                Err(error) => {
-                    return Err(Report::new(error).change_context(
-                        ProvidersConfigError::UnsupportedKind {
-                            provider,
-                            kind: declared.kind,
-                        },
-                    ));
-                }
+        let kinds = serde_json::from_slice::<RawKinds>(bytes).map_err(|error| syntax(&error))?;
+        for (provider, declared) in kinds.providers.0 {
+            if let Err(error) = AuthorityKind::from_str(&declared.kind) {
+                return Err(Report::new(error).change_context(
+                    ProvidersConfigError::UnsupportedKind {
+                        provider,
+                        kind: declared.kind,
+                    },
+                ));
             }
         }
-        let mut reader = serde_json::Deserializer::from_slice(bytes);
-        let raw = match (ConfigSeed { kinds: &kinds }).deserialize(&mut reader) {
-            Ok(raw) => raw,
-            Err(error) => return Err(syntax(&error)),
-        };
-        if let Err(error) = reader.end() {
-            return Err(syntax(&error));
-        }
+        let raw = serde_json::from_slice::<RawConfig>(bytes).map_err(|error| syntax(&error))?;
         raw.validate(limits)
     }
 
@@ -439,21 +273,27 @@ impl ProvidersConfig {
         &self.providers
     }
 
-    fn declaration(&self, provider: &Name) -> Result<&ProviderDeclaration, LookupError> {
-        self.providers.get(provider).ok_or_else(|| {
-            Report::new(LookupError::UnknownProvider {
-                provider: provider.clone(),
-            })
-        })
+    /// Read key `key` of provider `provider` into the authority it declares.
+    pub async fn authority(&self, provider: &Name, key: &Name) -> Result<Authority, LookupError> {
+        self.resolve_authority(provider, key, None, None).await
     }
 
-    /// Read key `key` of provider `provider` into the authority it declares, reaching a key
-    /// service through `outward`.
-    pub async fn authority(
+    /// Resolve the authority a wrapped document names through the operator's trusted configuration.
+    /// A versioned authority opens its recorded version without discovering the active version.
+    pub async fn source_authority(
+        &self,
+        record: &AuthorityRecord,
+    ) -> Result<Authority, LookupError> {
+        self.resolve_authority(record.provider(), record.key(), Some(record), None)
+            .await
+    }
+
+    pub(super) async fn resolve_authority(
         &self,
         provider: &Name,
         key: &Name,
-        outward: &Outward,
+        historical: Option<&AuthorityRecord>,
+        outward: Option<&Outward>,
     ) -> Result<Authority, LookupError> {
         let unknown_key = || {
             Report::new(LookupError::UnknownKey {
@@ -461,117 +301,117 @@ impl ProvidersConfig {
                 key: key.clone(),
             })
         };
-        match self.declaration(provider)? {
-            ProviderDeclaration::Local { keys } => {
-                let Some(source) = keys.get(key) else {
-                    return Err(unknown_key());
-                };
-                let read =
-                    LocalAuthority::read(provider.clone(), key.clone(), source.clone()).await;
-                let local = match read {
-                    Ok(local) => local,
-                    Err(report) => {
-                        let class = *report.current_context();
-                        return Err(report.change_context(LookupError::Unavailable {
-                            provider: provider.clone(),
-                            key: key.clone(),
-                            class,
-                        }));
-                    }
-                };
-                Ok(Authority::Local(local))
-            }
-            ProviderDeclaration::AwsKms(declaration) => {
-                let Some(key_id) = declaration.keys().get(key) else {
-                    return Err(unknown_key());
-                };
-                let client = aws_client(provider, key, declaration, outward).await?;
-                let resolved = AwsKmsAuthority::resolve(
-                    provider.clone(),
-                    key.clone(),
-                    key_id,
-                    declaration,
-                    client,
-                )
-                .await;
-                match resolved {
-                    Ok(authority) => Ok(Authority::AwsKms(authority)),
-                    Err(report) => Err(unavailable_key(provider, key, report)),
-                }
-            }
-        }
-    }
-
-    /// The authority that opens what the authority `record` names wrapped, reaching a key service
-    /// through `outward`. A local key is read by its name; an AWS KMS key is the key ARN the record
-    /// names, through its provider's region, account and credentials, whatever key the provider's
-    /// name for it declares now.
-    pub async fn opening_authority(
-        &self,
-        record: &AuthorityRecord,
-        outward: &Outward,
-    ) -> Result<Authority, LookupError> {
-        let provider = record.provider();
-        let declaration = self.declaration(provider)?;
-        if declaration.kind() != record.kind() {
-            return Err(Report::new(LookupError::KindMismatch {
-                provider: provider.clone(),
-                declared: declaration.kind(),
-                named: record.kind(),
-            }));
-        }
-        match (record, declaration) {
-            (
-                AuthorityRecord::AwsKms { key, key_arn, .. },
-                ProviderDeclaration::AwsKms(declaration),
-            ) => {
-                let client = aws_client(provider, key, declaration, outward).await?;
-                let pinned = AwsKmsAuthority::pin(
-                    provider.clone(),
-                    key.clone(),
-                    key_arn.clone(),
-                    declaration,
-                    client,
-                )
-                .await;
-                match pinned {
-                    Ok(authority) => Ok(Authority::AwsKms(authority)),
-                    Err(report) => Err(unavailable_key(provider, key, report)),
-                }
-            }
-            _ => self.authority(provider, record.key(), outward).await,
-        }
-    }
-}
-
-/// The KMS client of key `key` of provider `provider`.
-async fn aws_client(
-    provider: &Name,
-    key: &Name,
-    declaration: &AwsKmsProvider,
-    outward: &Outward,
-) -> Result<aws_sdk_kms::Client, LookupError> {
-    kms_client(declaration, outward).await.map_err(|report| {
-        let class = report.current_context().class();
-        report.change_context(LookupError::Unavailable {
+        let unavailable = |class| LookupError::Unavailable {
             provider: provider.clone(),
             key: key.clone(),
             class,
-        })
-    })
-}
-
-/// The lookup refusal of key `key` of provider `provider`, which AWS KMS refused as `report` says.
-fn unavailable_key(provider: &Name, key: &Name, report: Report<KmsFailure>) -> Report<LookupError> {
-    let class = match report.current_context().outcome() {
-        Outcome::Unavailable(class) => class,
-        Outcome::DidNotOpen => Unavailability::InvalidMaterial,
-    };
-    report.change_context(LookupError::Unavailable {
-        provider: provider.clone(),
-        key: key.clone(),
-        class,
-    })
+        };
+        let Some(declaration) = self.providers.get(provider) else {
+            return Err(Report::new(LookupError::UnknownProvider {
+                provider: provider.clone(),
+            }));
+        };
+        match declaration {
+            ProviderDeclaration::Local { keys } => {
+                if historical.is_some_and(|record| !matches!(record, AuthorityRecord::Local { .. }))
+                {
+                    return Err(Report::new(LookupError::WrongAuthority));
+                }
+                let source = keys.get(key).ok_or_else(unknown_key)?;
+                let read =
+                    LocalAuthority::read(provider.clone(), key.clone(), source.clone()).await;
+                match read {
+                    Ok(local) => Ok(Authority::Local(local)),
+                    Err(report) => {
+                        let class = *report.current_context();
+                        Err(report.change_context(unavailable(class)))
+                    }
+                }
+            }
+            ProviderDeclaration::AwsKms(declaration) => {
+                let key_id = declaration.keys().get(key).ok_or_else(unknown_key)?;
+                let Some(outward) = outward else {
+                    return Err(Report::new(unavailable(Unavailability::NotConfigured)));
+                };
+                let client = match kms_client(declaration, outward).await {
+                    Ok(client) => client,
+                    Err(report) => {
+                        let class = report.current_context().class();
+                        return Err(report.change_context(unavailable(class)));
+                    }
+                };
+                // A document opens through the key ARN it records, whatever key its name declares
+                // now; a new document wraps under the key the declared key ID names now.
+                let authority = match historical {
+                    None => {
+                        AwsKmsAuthority::resolve(
+                            provider.clone(),
+                            key.clone(),
+                            key_id,
+                            declaration,
+                            client,
+                        )
+                        .await
+                    }
+                    Some(AuthorityRecord::AwsKms { key_arn, .. }) => {
+                        AwsKmsAuthority::pin(
+                            provider.clone(),
+                            key.clone(),
+                            key_arn.clone(),
+                            declaration,
+                            client,
+                        )
+                        .await
+                    }
+                    Some(_) => return Err(Report::new(LookupError::WrongAuthority)),
+                };
+                match authority {
+                    Ok(authority) => Ok(Authority::AwsKms(authority)),
+                    Err(report) => {
+                        let class = match report.current_context().outcome() {
+                            Outcome::Unavailable(class) => class,
+                            Outcome::DidNotOpen => Unavailability::InvalidMaterial,
+                        };
+                        Err(report.change_context(unavailable(class)))
+                    }
+                }
+            }
+            ProviderDeclaration::AzureKeyVault { vault, keys } => {
+                let remote_name = keys.get(key).ok_or_else(unknown_key)?;
+                let Some(outward) = outward else {
+                    return Err(Report::new(unavailable(Unavailability::NotConfigured)));
+                };
+                let authority = match historical {
+                    None => {
+                        vault
+                            .active(provider.clone(), key.clone(), remote_name, outward)
+                            .await
+                    }
+                    Some(AuthorityRecord::AzureKeyVault { tenant, kid, .. })
+                        if vault.owns(*tenant, kid, remote_name) =>
+                    {
+                        vault
+                            .historical(
+                                provider.clone(),
+                                key.clone(),
+                                kid.clone(),
+                                remote_name,
+                                outward,
+                            )
+                            .await
+                    }
+                    Some(_) => return Err(Report::new(LookupError::WrongAuthority)),
+                };
+                match authority {
+                    Ok(authority) => Ok(Authority::AzureKeyVault(Box::new(authority))),
+                    Err(report) => {
+                        let class = *report.current_context();
+                        Err(report.change_context(unavailable(class)))
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl RawConfig {
@@ -589,17 +429,14 @@ impl RawConfig {
             })
         })?;
         let mut providers = BTreeMap::new();
-        for (name, provider) in self.providers {
+        for (name, provider) in self.providers.0 {
             let location = ConfigLocation::Provider { name: name.clone() };
             let validated = Name::new(&name).map_err(|report| {
                 report.change_context(ProvidersConfigError::InvalidName {
                     location: location.clone(),
                 })
             })?;
-            let declaration = match provider {
-                RawProvider::Local(local) => local.validate(&name)?,
-                RawProvider::AwsKms(aws) => aws.validate(&name)?,
-            };
+            let declaration = provider.validate(&name)?;
             if providers.insert(validated, declaration).is_some() {
                 return Err(Report::new(ProvidersConfigError::Duplicate { location }));
             }
@@ -609,13 +446,13 @@ impl RawConfig {
 
     fn entry_count(&self) -> u64 {
         let mut count = 0_u64;
-        for (_, provider) in &self.providers {
-            let declared = match provider {
-                RawProvider::Local(local) => local.keys.0.len(),
-                RawProvider::AwsKms(aws) => aws.keys.0.len(),
-            };
-            let keys = u64::try_from(declared)
-                .assured("every supported target addresses memory with at most 64 bits");
+        for (_, provider) in &self.providers.0 {
+            let keys = u64::try_from(match provider {
+                RawProvider::Local { keys } => keys.0.len(),
+                RawProvider::AwsKms { keys, .. } => keys.0.len(),
+                RawProvider::AzureKeyVault { keys, .. } => keys.0.len(),
+            })
+            .assured("every supported target addresses memory with at most 64 bits");
             count = count.checked_add(keys).assured(
                 "a parsed configuration's members each occupy memory, far fewer than 2^64",
             );
@@ -624,51 +461,113 @@ impl RawConfig {
     }
 }
 
-/// The keys of a provider, by validated name, refusing an invalid or repeated name.
-fn keys<V, T>(
-    kind: AuthorityKind,
-    provider: &str,
-    declared: Members<V>,
-    mut read: impl FnMut(V, &ConfigLocation) -> Result<T, ProvidersConfigError>,
-) -> Result<BTreeMap<Name, T>, ProvidersConfigError> {
-    if declared.0.is_empty() {
-        return Err(Report::new(ProvidersConfigError::NoKeys {
-            kind,
-            location: ConfigLocation::Provider {
-                name: provider.to_owned(),
-            },
-        }));
-    }
-    let mut keys = BTreeMap::new();
-    for (key, value) in declared.0 {
-        let location = ConfigLocation::Key {
-            provider: provider.to_owned(),
-            key: key.clone(),
-        };
-        let name = Name::new(&key).map_err(|report| {
-            report.change_context(ProvidersConfigError::InvalidName {
-                location: location.clone(),
-            })
-        })?;
-        let value = read(value, &location)?;
-        if keys.insert(name, value).is_some() {
-            return Err(Report::new(ProvidersConfigError::Duplicate { location }));
+impl RawProvider {
+    fn validate(self, provider: &str) -> Result<ProviderDeclaration, ProvidersConfigError> {
+        match self {
+            Self::Local { keys } => Self::local(provider, keys),
+            Self::AwsKms {
+                region,
+                account,
+                profile,
+                endpoint,
+                trust,
+                timeout_ms,
+                keys,
+            } => {
+                let members = RawAwsKmsMembers {
+                    region,
+                    account,
+                    profile,
+                    endpoint,
+                    trust,
+                    timeout_ms,
+                };
+                members.validate(provider, keys)
+            }
+            Self::AzureKeyVault {
+                vault,
+                tenant,
+                ca_file,
+                identity,
+                keys,
+            } => {
+                let location = ConfigLocation::Provider {
+                    name: provider.to_owned(),
+                };
+                let invalid =
+                    |location| Report::new(ProvidersConfigError::InvalidAzureSettings { location });
+                let endpoint = vault_endpoint(&vault).ok_or_else(|| invalid(location.clone()))?;
+                if tenant.is_nil() || keys.0.is_empty() {
+                    return Err(invalid(location));
+                }
+                let vault = AzureVault {
+                    endpoint,
+                    tenant,
+                    ca_file,
+                    identity,
+                };
+                let mut named = BTreeMap::new();
+                for (key, remote) in keys.0 {
+                    let location = ConfigLocation::Key {
+                        provider: provider.to_owned(),
+                        key: key.clone(),
+                    };
+                    let name = Name::new(&key).map_err(|report| {
+                        report.change_context(ProvidersConfigError::InvalidName {
+                            location: location.clone(),
+                        })
+                    })?;
+                    if !key_segment(&remote, 127) {
+                        return Err(invalid(location));
+                    }
+                    if named.insert(name, remote).is_some() {
+                        return Err(Report::new(ProvidersConfigError::Duplicate { location }));
+                    }
+                }
+                Ok(ProviderDeclaration::AzureKeyVault { vault, keys: named })
+            }
         }
     }
-    Ok(keys)
-}
 
-impl RawLocalProvider {
-    fn validate(self, provider: &str) -> Result<ProviderDeclaration, ProvidersConfigError> {
-        let Self {
-            kind: LocalKind::Local,
-            keys: declared,
-        } = self;
-        let keys = keys(AuthorityKind::Local, provider, declared, |holder, _| {
-            Ok(holder.secret)
-        })?;
+    fn local(
+        provider: &str,
+        declared: Members<RawSecretHolder>,
+    ) -> Result<ProviderDeclaration, ProvidersConfigError> {
+        if declared.0.is_empty() {
+            return Err(Report::new(ProvidersConfigError::NoKeys {
+                kind: AuthorityKind::Local,
+                location: ConfigLocation::Provider {
+                    name: provider.to_owned(),
+                },
+            }));
+        }
+        let mut keys = BTreeMap::new();
+        for (key, holder) in declared.0 {
+            let location = ConfigLocation::Key {
+                provider: provider.to_owned(),
+                key: key.clone(),
+            };
+            let name = Name::new(&key).map_err(|report| {
+                report.change_context(ProvidersConfigError::InvalidName {
+                    location: location.clone(),
+                })
+            })?;
+            if keys.insert(name, holder.secret).is_some() {
+                return Err(Report::new(ProvidersConfigError::Duplicate { location }));
+            }
+        }
         Ok(ProviderDeclaration::Local { keys })
     }
+}
+
+/// The members of an AWS KMS provider beyond its kind and keys, as the configuration writes them.
+struct RawAwsKmsMembers {
+    region: String,
+    account: String,
+    profile: Option<String>,
+    endpoint: Option<String>,
+    trust: Option<RawTrust>,
+    timeout_ms: Option<u64>,
 }
 
 /// The refusal of `member` of the AWS KMS provider at `location`, whose value `report` refused.
@@ -685,26 +584,21 @@ fn invalid_member(
     }
 }
 
-impl RawAwsKmsProvider {
-    fn validate(self, provider: &str) -> Result<ProviderDeclaration, ProvidersConfigError> {
-        let Self {
-            kind: AwsKmsKind::AwsKms,
-            region,
-            account,
-            profile,
-            endpoint,
-            trust,
-            timeout_ms,
-            keys: declared,
-        } = self;
+impl RawAwsKmsMembers {
+    /// The declaration of AWS KMS provider `provider`, with its keys `declared`.
+    fn validate(
+        self,
+        provider: &str,
+        declared: Members<RawAwsKey>,
+    ) -> Result<ProviderDeclaration, ProvidersConfigError> {
         let location = ConfigLocation::Provider {
             name: provider.to_owned(),
         };
-        let region =
-            AwsRegion::new(&region).map_err(invalid_member(&location, AwsKmsMember::Region))?;
-        let account =
-            AwsAccount::new(&account).map_err(invalid_member(&location, AwsKmsMember::Account))?;
-        let profile = match profile {
+        let region = AwsRegion::new(&self.region)
+            .map_err(invalid_member(&location, AwsKmsMember::Region))?;
+        let account = AwsAccount::new(&self.account)
+            .map_err(invalid_member(&location, AwsKmsMember::Account))?;
+        let profile = match self.profile {
             Some(profile) => match Name::new(&profile) {
                 Ok(profile) => Some(profile),
                 Err(report) => {
@@ -714,14 +608,14 @@ impl RawAwsKmsProvider {
             },
             None => None,
         };
-        let endpoint = match endpoint {
+        let endpoint = match self.endpoint {
             Some(endpoint) => Some(
                 AwsEndpoint::new(&endpoint)
                     .map_err(invalid_member(&location, AwsKmsMember::Endpoint))?,
             ),
             None => None,
         };
-        let trust = match trust {
+        let trust = match self.trust {
             Some(RawTrust { ca_file }) if ca_file.as_os_str().is_empty() => {
                 let refused = Report::new(AwsKmsMemberError::Trust);
                 return Err(invalid_member(&location, AwsKmsMember::Trust)(refused));
@@ -729,7 +623,7 @@ impl RawAwsKmsProvider {
             Some(RawTrust { ca_file }) => AwsTrust::CaFile(ca_file),
             None => AwsTrust::Platform,
         };
-        let timeout = match timeout_ms {
+        let timeout = match self.timeout_ms {
             Some(0) => {
                 let refused = Report::new(AwsKmsMemberError::TimeoutMs);
                 return Err(invalid_member(&location, AwsKmsMember::TimeoutMs)(refused));
@@ -737,15 +631,29 @@ impl RawAwsKmsProvider {
             Some(milliseconds) => Some(std::time::Duration::from_millis(milliseconds)),
             None => None,
         };
-        let keys = keys(
-            AuthorityKind::AwsKms,
-            provider,
-            declared,
-            |declared, location| {
-                AwsKeyId::new(&declared.key_id)
-                    .map_err(invalid_member(location, AwsKmsMember::KeyId))
-            },
-        )?;
+        if declared.0.is_empty() {
+            return Err(Report::new(ProvidersConfigError::NoKeys {
+                kind: AuthorityKind::AwsKms,
+                location,
+            }));
+        }
+        let mut keys = BTreeMap::new();
+        for (key, holder) in declared.0 {
+            let location = ConfigLocation::Key {
+                provider: provider.to_owned(),
+                key: key.clone(),
+            };
+            let name = Name::new(&key).map_err(|report| {
+                report.change_context(ProvidersConfigError::InvalidName {
+                    location: location.clone(),
+                })
+            })?;
+            let key_id = AwsKeyId::new(&holder.key_id)
+                .map_err(invalid_member(&location, AwsKmsMember::KeyId))?;
+            if keys.insert(name, key_id).is_some() {
+                return Err(Report::new(ProvidersConfigError::Duplicate { location }));
+            }
+        }
         Ok(ProviderDeclaration::AwsKms(AwsKmsProvider {
             region,
             account,

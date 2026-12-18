@@ -33,9 +33,10 @@ Feature: Preparing and moving the metadata secret offline
     And the provisioning directory holds exactly "<files>"
 
     Examples:
-      | kind    | files                                                        |
-      | local   | metadata.json, providers.json, second.json, site-primary.key |
-      | aws_kms | metadata.json, providers.json, second.json                   |
+      | kind            | files                                                        |
+      | local           | metadata.json, providers.json, second.json, site-primary.key |
+      | aws_kms         | metadata.json, providers.json, second.json                   |
+      | azure_key_vault | metadata.json, providers.json, second.json                   |
 
   Scenario Outline: An existing metadata secret is wrapped under a <kind> wrapping key and keeps its lookup tokens
     Given a <kind> wrapping key "primary" in provider "site"
@@ -49,9 +50,10 @@ Feature: Preparing and moving the metadata secret offline
     And no metadata secret appears in the CLI's output or in a wrapped document
 
     Examples:
-      | kind    |
-      | local   |
-      | aws_kms |
+      | kind            |
+      | local           |
+      | aws_kms         |
+      | azure_key_vault |
 
   Scenario Outline: A metadata secret moves from a <from> to a <to> wrapping key unchanged
     Given a <from> wrapping key "old" in provider "before"
@@ -68,21 +70,29 @@ Feature: Preparing and moving the metadata secret offline
     And no metadata secret appears in the CLI's output or in a wrapped document
 
     Examples:
-      | from    | to      |
-      | local   | local   |
-      | local   | aws_kms |
-      | aws_kms | local   |
-      | aws_kms | aws_kms |
+      | from            | to              |
+      | local           | local           |
+      | local           | aws_kms         |
+      | aws_kms         | local           |
+      | aws_kms         | aws_kms         |
+      | local           | azure_key_vault |
+      | azure_key_vault | local           |
+      | azure_key_vault | azure_key_vault |
 
-  Scenario: A wrapped document does not open under another local key that took its key's name
-    Given a local wrapping key "primary" in provider "site"
-    And a local wrapping key "secondary" in provider "site"
+  Scenario Outline: A wrapped document does not open under another <kind> key that took its key's name
+    Given a <kind> wrapping key "primary" in provider "site"
+    And a <kind> wrapping key "secondary" in provider "site"
     When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
     Then the CLI metadata command succeeds
-    When local wrapping key "primary" of provider "site" is replaced by a different key
+    When <kind> wrapping key "primary" of provider "site" is replaced by a different key
     And the CLI rewraps "metadata.json" under key "secondary" of provider "site" into "next.json"
-    Then the CLI metadata command fails with 'the wrapped metadata secret did not open through key "primary" of'
+    Then the CLI metadata command fails with '<refusal>'
     And file "next.json" does not exist
+
+    Examples:
+      | kind            | refusal                                                           |
+      | local           | the wrapped metadata secret did not open through key "primary" of |
+      | azure_key_vault | wrapping authority does not match the configured provider and key |
 
   Scenario Outline: A wrapped document changed to name another scope is refused when its <kind> key opens it
     Given a <kind> wrapping key "primary" in provider "site"
@@ -96,9 +106,35 @@ Feature: Preparing and moving the metadata secret offline
     And file "next.json" does not exist
 
     Examples:
-      | kind    | refusal                                                                                   |
-      | local   | the document was changed or its wrapped secret exchanged                                  |
-      | aws_kms | the wrapped metadata secret did not open through key "primary" of aws_kms provider "site" |
+      | kind            | refusal                                                                                   |
+      | local           | the document was changed or its wrapped secret exchanged                                  |
+      | aws_kms         | the wrapped metadata secret did not open through key "primary" of aws_kms provider "site" |
+      | azure_key_vault | the document was changed or its wrapped secret exchanged                                  |
+
+  Scenario: Azure rotation keeps historical secrets accessible to a caller with only unwrap access
+    Given a azure_key_vault wrapping key "remote" in provider "site"
+    And a local wrapping key "local" in provider "recovery"
+    And a metadata secret file "metadata.secret"
+    When the CLI wraps metadata secret file "metadata.secret" under key "remote" of provider "site" into "first.json"
+    Then the CLI metadata command succeeds
+    When Azure Key Vault rotates key "remote" of provider "site"
+    And the CLI wraps metadata secret file "metadata.secret" under key "remote" of provider "site" into "second.json"
+    Then the CLI metadata command succeeds
+    And Azure documents "first.json" and "second.json" use different key versions
+    Given the Azure identity can only unwrap keys
+    When the CLI rewraps "first.json" under key "local" of provider "recovery" into "recovered.json"
+    Then the CLI metadata command succeeds
+    And wrapped document "recovered.json" opens under key "local" of provider "recovery" to the secret of "metadata.secret"
+    And wrapped document "recovered.json" derives the same lookup tokens as metadata secret file "metadata.secret"
+    And no metadata secret appears in the CLI's output or in a wrapped document
+
+  Scenario: A permission to open Azure keys does not let a caller discover a version for writing
+    Given a azure_key_vault wrapping key "primary" in provider "site"
+    And file "metadata.json" holds "an earlier document"
+    And the Azure identity can only unwrap keys
+    When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json", replacing it
+    Then the CLI metadata command fails with 'access denied'
+    And file "metadata.json" still holds "an earlier document"
 
   Scenario: A wrapped document of another deployment is refused
     Given a local wrapping key "primary" in provider "site"
@@ -169,9 +205,10 @@ Feature: Preparing and moving the metadata secret offline
     And the provisioning directory holds exactly "<files>"
 
     Examples:
-      | kind    | files                                           |
-      | local   | metadata.json, providers.json, site-primary.key |
-      | aws_kms | metadata.json, providers.json                   |
+      | kind            | files                                           |
+      | local           | metadata.json, providers.json, site-primary.key |
+      | aws_kms         | metadata.json, providers.json                   |
+      | azure_key_vault | metadata.json, providers.json                   |
 
   Scenario Outline: An output whose directory does not exist is refused before any <kind> key is used
     Given a <kind> wrapping key "primary" in provider "site"
@@ -185,7 +222,7 @@ Feature: Preparing and moving the metadata secret offline
       | local   | providers.json, site-primary.key |
       | aws_kms | providers.json                   |
 
-  Scenario Outline: An output the CLI cannot write leaves the earlier file and no staged copy, under a <kind> wrapping key
+  Scenario Outline: A write failure using a <kind> wrapping key leaves the earlier file and no staged copy
     Given a <kind> wrapping key "primary" in provider "site"
     And file "metadata.json" holds "an earlier document"
     And the provisioning directory may not be written
@@ -195,11 +232,12 @@ Feature: Preparing and moving the metadata secret offline
     And the provisioning directory holds exactly "<files>"
 
     Examples:
-      | kind    | files                                           |
-      | local   | metadata.json, providers.json, site-primary.key |
-      | aws_kms | metadata.json, providers.json                   |
+      | kind            | files                                           |
+      | local           | metadata.json, providers.json, site-primary.key |
+      | aws_kms         | metadata.json, providers.json                   |
+      | azure_key_vault | metadata.json, providers.json                   |
 
-  Scenario Outline: Ctrl-C while the CLI waits for its input cancels it, and nothing is written, under a <kind> wrapping key
+  Scenario Outline: Ctrl-C while waiting for an input to wrap with <kind> preserves the earlier file
     Given a <kind> wrapping key "primary" in provider "site"
     And file "metadata.json" holds "an earlier document"
     And a metadata secret file "metadata.secret" that the CLI waits on
@@ -210,9 +248,10 @@ Feature: Preparing and moving the metadata secret offline
     And the provisioning directory holds exactly "<files>"
 
     Examples:
-      | kind    | files                                                            |
-      | local   | metadata.json, metadata.secret, providers.json, site-primary.key |
-      | aws_kms | metadata.json, metadata.secret, providers.json                   |
+      | kind            | files                                                            |
+      | local           | metadata.json, metadata.secret, providers.json, site-primary.key |
+      | aws_kms         | metadata.json, metadata.secret, providers.json                   |
+      | azure_key_vault | metadata.json, metadata.secret, providers.json                   |
 
   Scenario: An AWS KMS document records the key ARN and opens through it after its alias moves to another key
     Given an aws_kms wrapping key "primary" in provider "site" that alias "metadata" names
@@ -235,6 +274,7 @@ Feature: Preparing and moving the metadata secret offline
     And an aws_kms wrapping key "secondary" in provider "site"
     When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
     Then the CLI metadata command succeeds
+    And wrapped document "metadata.json" opens under key "primary" of provider "site"
     When aws_kms wrapping key "primary" of provider "site" is replaced by a different key
     And the CLI rewraps "metadata.json" under key "secondary" of provider "site" into "next.json"
     Then the CLI metadata command succeeds

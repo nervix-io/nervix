@@ -42,6 +42,7 @@ use nervix_vm::{
 use crate::{
     emitter_execution_plan::{EmitterExecutionPlan, EmitterOrderingGroupPlan},
     registry::{
+        domain_state::in_node_order,
         error::{
             ConnectorDeclarationIssue, ConnectorDurationSetting, EnvelopeValueSite,
             IngestorPayloadReadSite, OtelMappingIssue, OtelMappingSection, OtelMappingSignal,
@@ -2139,7 +2140,7 @@ pub(in crate::registry) fn validate_vhost_hostnames(
 ) -> Result<(), Report<RegistryError>> {
     let mut owners = HashMap::<String, VhostName>::new();
 
-    for (key, model) in models {
+    for (key, model) in in_node_order(models) {
         let Model::Vhost(vhost) = model else {
             continue;
         };
@@ -2178,7 +2179,7 @@ pub(in crate::registry) fn validate_endpoint_paths(
 ) -> Result<(), Report<RegistryError>> {
     let mut routes = HashMap::<(VhostName, String), EndpointName>::new();
 
-    for (key, model) in models {
+    for (key, model) in in_node_order(models) {
         let Model::Endpoint(endpoint) = model else {
             continue;
         };

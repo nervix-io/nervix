@@ -1586,7 +1586,7 @@ fn parses_create_emitter_postgres() {
             TO postgres_client TABLE 'my_table'
             MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
                 "postgres_user_id" = input.user_id,
-                "postgres_now" = NOW() AS STRING,
+                "postgres_now" = CAST::<STRING>(NOW()),
                 "postgres_action" = LOWER(input.action)
             } BATCH MAX MESSAGES 25 MAX SIZE 1MiB
             FLUSH EACH 10s MAX BATCH SIZE 1MiB;
@@ -1617,7 +1617,7 @@ fn parses_create_emitter_postgres() {
             },
             PostgresValueMapping {
                 column: "postgres_now".to_string(),
-                expression: expression("NOW ( ) AS STRING"),
+                expression: expression("CAST::<STRING>(NOW ( ))"),
             },
             PostgresValueMapping {
                 column: "postgres_action".to_string(),
@@ -1818,7 +1818,7 @@ fn parses_create_emitter_mysql() {
             TO mysql_client TABLE 'my_table'
             MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
                 "mysql_user_id" = input.user_id,
-                "mysql_now" = NOW() AS STRING,
+                "mysql_now" = CAST::<STRING>(NOW()),
                 "mysql_action" = LOWER(input.action)
             } BATCH MAX MESSAGES 25 MAX SIZE 1MiB
             FLUSH EACH 10s MAX BATCH SIZE 1MiB;
@@ -1848,7 +1848,7 @@ fn parses_create_emitter_mysql() {
             },
             MySqlValueMapping {
                 column: "mysql_now".to_string(),
-                expression: expression("NOW ( ) AS STRING"),
+                expression: expression("CAST::<STRING>(NOW ( ))"),
             },
             MySqlValueMapping {
                 column: "mysql_action".to_string(),
@@ -1993,7 +1993,7 @@ fn parses_create_emitter_mongodb() {
             TO mongodb_client COLLECTION 'my_collection'
             MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
                 "mongodb_user_id" = input.user_id,
-                "mongodb_now" = NOW() AS STRING,
+                "mongodb_now" = CAST::<STRING>(NOW()),
                 "mongodb_action" = LOWER(input.action)
             } BATCH MAX MESSAGES 25 MAX SIZE 1MiB
             FLUSH EACH 10s MAX BATCH SIZE 1MiB;
@@ -2025,7 +2025,7 @@ fn parses_create_emitter_mongodb() {
             },
             MongoDbValueMapping {
                 column: "mongodb_now".to_string(),
-                expression: expression("NOW ( ) AS STRING"),
+                expression: expression("CAST::<STRING>(NOW ( ))"),
             },
             MongoDbValueMapping {
                 column: "mongodb_action".to_string(),
@@ -2568,7 +2568,7 @@ fn parses_codec_emitter_route_construction() {
             TO broker1 TOPIC 'topic' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
             ENCODE USING my_codec
             INHERIT ALL EXCEPT raw
-            SET normalized = lower(input.name), score = input.score AS FLOAT64
+            SET normalized = lower(input.name), score = CAST::<F64>(input.score)
             WHERE output.active
             INVOKE write_header(lower("TENANT"), input.tenant), write_header("route", output.normalized)
             FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
