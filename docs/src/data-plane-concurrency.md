@@ -2205,29 +2205,28 @@ blocking synchronization.
 
 Each client ingestor a node executes has one endpoint task that owns every producer attached to it:
 the batches each queued, the round-robin order among them, the batches handed to the execution's
-admission worker or admitted and awaiting acknowledgement, and whether admission is open. Producers,
-the admission worker, the quiesce watch, and lifecycle changes reach that state only as commands on
-the task's channel, applied in the order they were sent, so nothing locks it. An execution is installed before its admission worker and quiesce watch start, so the watch's
-first report, which opens admission, is applied after the installation.
+intake or awaiting acknowledgement, and whether admission is open. Producers, the request intake,
+the quiesce watch and lifecycle changes reach that state as ordered commands on the task's channel.
+The connector installs the execution before publishing its first admission state.
 
-The admission worker takes one batch at a time over a channel of one. A worker that stops refuses
-the batch it was handed and never took, and closes the channel so that the endpoint refuses any
-later batch itself. The worker's task is joined before the endpoint learns that the execution
-stopped, so a batch the endpoint still holds then was taken by a worker that was aborted when its
-stop outlasted the grace period, possibly while dispatching it: its outcome is unknown, never
-refused. The endpoint task awaits each admitted batch's acknowledgement itself, among its commands
-and before further ones once it resolves, so an ending endpoint leaves no task behind, and a
-resolution for an attachment that already ended finds nothing to answer.
+The connector's task takes one batch at a time over a channel of one and publishes admission
+changes from the same task. It dispatches validated Arrow rows through the host's request intake.
+On stop, it closes the channel and refuses the batch it was handed and never took. The endpoint
+refuses further batches once that channel closes. The host joins the connector task before the
+endpoint learns that the execution stopped. If the node had to abort the task and the endpoint
+still holds a batch handed to it, the producer receives an unknown outcome, since some rows may
+have entered the graph. The endpoint task waits for those acknowledgements alongside its commands
+and handles a resolved acknowledgement first. A resolution for an ended attachment has no
+recipient.
 
-A producer's turn gives its next queued batch a slot of the window whether or not the worker is
-free, so a busy worker never passes a producer over. A local producer's batch is then ready for the
-worker. A batch that another node forwards first waits among the producer's batches awaiting
-clearance while the endpoint asks the serving node over the producer's own clearance channel. The
+A producer's turn gives its next queued batch a slot of the window even while intake is busy.
+A local producer's batch is then ready for intake. A batch that another node forwards first joins
+the queue awaiting clearance while the endpoint asks the serving node over the producer's channel. The
 clearance returns as a command, and clearances arrive in the order they were requested, so the one
 that arrives names the oldest batch awaiting it, or a batch the endpoint has already refused, which
-it ignores; the cleared batch is then ready for the worker too. A free worker takes a ready batch,
+it ignores; the cleared batch is then ready for intake too. The intake takes a ready batch,
 which already holds its slot. A refusal, a close, an end, or a detach answers or drops the batches
-still awaiting clearance or the worker, which never reached it, and releases their slots in the same
+still awaiting clearance or intake, and releases their slots in the same
 command, so a lost serving node never leaks a slot of the window.
 
 After each command the task publishes its producer, outstanding, and window counts into plain
@@ -2481,7 +2480,8 @@ and claims as part of the partition model. This section owns how they publish, w
 
 A committed change of a direct parametrizer's partition count begins the parametrizer's next partition epoch. The
 activation is an entity-level swap of every entity the parametrizer reaches: its relays, the processors
-it divides into units, and every producer into and consumer of its relays. The swap's gate drains
+it divides into units, and every node that reads rows from one of its relays, reads the materialized
+state of one, or writes rows into one, whichever way it writes them. The swap's gate drains
 and force-flushes those entities first, so no unit holds pending work for a key when producers start
 placing keys by the new count. Each relay of the parametrizer gets new boundary services for the new
 unit set; its fan-out, subscriptions and the unit audiences of the units both counts share are kept,
@@ -2761,7 +2761,7 @@ shared locks nor wait for the reset.
 ### Client batch admission fence
 
 A client batch is validated before it is dispatched, and a quiesce can engage in between. The
-admission worker therefore tracks the batch's ACK root with the ingestor's drain accounting first,
+request intake therefore tracks the batch's ACK root with the ingestor's drain accounting first,
 and only then reads the quiesce publication. Either the read comes before the engagement, so the
 drain that follows counts the root and waits for it, or the read observes the engagement and the
 batch is refused with its root resolved before anything was dispatched under it. No batch can be
@@ -4793,7 +4793,7 @@ where it is answered.
 
 An ingestor that writes `RATE LIMIT` gives each execution unit one allowance, a
 `nervix-rate-limit` limiter of direct clauses that the one task admitting the unit's payloads owns:
-the broker loop's host, or a client execution's admission worker. Admission and the read budget
+the broker loop's host, or a client connector's request intake. Admission and the read budget
 borrow it exclusively, so the allowance takes no lock and publishes nothing; the hold, rejection and
 program-rejection counters are children the unit resolves when it starts and withdraws with its
 other series. No shared map is reached by a read, a payload or a hold.

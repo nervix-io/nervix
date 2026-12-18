@@ -562,8 +562,9 @@ use ingest_decoding::{
 };
 use ingest_group::{
     BoundIngestor, BoundIngestorInput, ClientBatchDispatch, ClientBatchMetadata, EntrypointInput,
-    IngestGroupDispatch, IngestRouteCollector, IngestRun, IngestorDependencies,
-    IngestorRouteRuntimes, PayloadRoot, RefusedPayloadBytes, prepare_parametrized_entrypoint_input,
+    IngestGroupContext, IngestGroupDispatch, IngestRouteCollector, IngestRun, IngestorDependencies,
+    IngestorRouteRuntimes, PayloadRoot, RefusedPayloadBytes, RequestIntake,
+    prepare_parametrized_entrypoint_input,
 };
 use ingest_metadata::{
     BRANCH_NAMESPACE, INGEST_METADATA_NAMESPACE, INGEST_PAYLOAD_NAMESPACE,

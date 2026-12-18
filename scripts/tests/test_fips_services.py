@@ -459,7 +459,7 @@ evidence = "artifacts/readelf.txt#crypto-symbols"
         customer_operations = (
             "configured-connector-tls", "database-password-mechanisms", "kafka-native-credentials",
             "nats-nonce-signing", "rabbitmq-pkcs12", "cloud-request-signing", "iceberg-parquet-encryption",
-            "kafka-native-curl-cryptography",
+            "kafka-native-curl-cryptography", "storage-metadata-aws-kms",
         )
         for operation in customer_operations:
             with self.subTest(operation=operation):
