@@ -1016,7 +1016,7 @@ pub(in crate::application) async fn build_test_service_inner(
         .service_tasks
         .spawn(super::session::leadership::observe_leadership(
             service.inner.leadership.clone(),
-            consensus.observer(),
+            consensus.proposer(),
             service.inner.cluster.clone(),
         ));
     (

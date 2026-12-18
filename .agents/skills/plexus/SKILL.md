@@ -152,6 +152,9 @@ follow the CLI's [Asynchronous Output](../../../docs/src/client-tools-cli.md#asy
 section.
 For native client deadlines, reconnect pacing and retention, read the CLI's
 [Connection Capabilities](../../../docs/src/client-tools-cli.md#connection-capabilities).
+For a command waiting on an election or on the serving leader's write lease, read
+[Leader Discovery, Redirect, And Reconnect](../../../docs/src/client-session-protocol.md#leader-discovery-redirect-and-reconnect)
+before tuning retry delays.
 For VM admission/cache limits, WASM engine resources and connector-host cadences, read
 [Engine And Connector Host Capabilities](../../../docs/src/node-settings.md#engine-and-connector-host-capabilities).
 Keep external-system timing and pool choices in the connector's declared client configuration.

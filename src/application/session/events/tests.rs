@@ -43,7 +43,7 @@ fn redirect_to(name: &str) -> LeadershipStep {
 }
 
 #[test]
-fn a_native_session_is_told_each_leadership_an_election_passes_through() {
+fn a_native_session_forwards_each_leadership_publication() {
     let mut told = ToldLeadership::new(SessionTransport::Grpc);
     assert_eq!(
         told.step(Leadership::ServingNode(node("node-1"))),
@@ -60,8 +60,8 @@ fn a_native_session_is_told_each_leadership_an_election_passes_through() {
     );
     assert_eq!(
         told.step(Leadership::Remote(advertised("node-2"))),
-        LeadershipStep::Nothing,
-        "a session is not told again the leadership it was told last"
+        LeadershipStep::Tell(Leadership::Remote(advertised("node-2"))),
+        "another tenure can name the same node and endpoints"
     );
 }
 
