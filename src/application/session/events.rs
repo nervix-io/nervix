@@ -288,7 +288,8 @@ impl ToldLeadership {
         }
     }
 
-    /// The step `observed` takes. A session is told a leadership unless it was told that one last.
+    /// The step `observed` takes. The publication gives native sessions every distinct tenure
+    /// and endpoint observation. Two tenures may carry the same leader and endpoints.
     ///
     /// A console session is served only by the leader, so it is redirected once its node can name
     /// the console of another node that leads. Until then it stays open, whether it was served
@@ -296,8 +297,10 @@ impl ToldLeadership {
     /// or that the leader's console is not. An election therefore ends it with one redirect,
     /// straight to the node that won, or tells it that its own node leads again.
     fn step(&mut self, observed: Leadership) -> LeadershipStep {
-        if let SessionTransport::Console = self.transport
-            && let Leadership::Remote(leader) = &observed
+        if let SessionTransport::Grpc = self.transport {
+            return LeadershipStep::Tell(observed);
+        }
+        if let Leadership::Remote(leader) = &observed
             && leader.web_console_uri.is_some()
         {
             return LeadershipStep::Redirect(WireLeaderRedirect {

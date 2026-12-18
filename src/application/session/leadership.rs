@@ -3,8 +3,8 @@
 //! Layer: edges.
 //!
 //! - **Owns.** The one value of leadership this node observes, the owner that works it out again
-//!   when consensus announces a leader or gossip announces the endpoints a node advertises, and
-//!   each session's subscription to that value.
+//!   when consensus announces a leader's tenure or gossip announces a node's endpoints, and each
+//!   session's subscription to that value.
 //! - **Depends on.** The Raft topology watch for the leader, the gossip live-node watch and the
 //!   endpoints discovery established for a node, and governed watch channels.
 //! - **Must not know.** Frames, transports, consoles or what a session does with a change.
@@ -22,7 +22,7 @@
 use std::future::Future;
 
 use nervix_client_wire::{Leadership, NodeEndpoints};
-use nervix_consensus::{Observer, Proposer, RaftTopologyWatcher};
+use nervix_consensus::{LeaderTenure, Observer, Proposer, RaftTopologyWatcher};
 use nervix_models::ClusterNodeName;
 use nervix_primitives::sync::{Arc, watch};
 use tracing::debug;
@@ -37,9 +37,16 @@ use crate::{
 /// latest pass worked out.
 #[derive(Clone)]
 pub(in crate::application) struct LeadershipPublication {
-    sender: watch::Sender<Option<Leadership>>,
+    sender: watch::Sender<Option<PublishedLeadership>>,
     refused_term: watch::Sender<Option<u64>>,
     write_ready: watch::Sender<()>,
+}
+
+/// The term distinguishes two elections that return the same leader and endpoints.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PublishedLeadership {
+    term: Option<u64>,
+    leadership: Leadership,
 }
 
 impl LeadershipPublication {
@@ -111,7 +118,7 @@ impl LeadershipPublication {
     }
 
     /// Publishes `observed` unless it is the published value already, and says whether it did.
-    fn publish(&self, observed: Leadership) -> bool {
+    fn publish(&self, observed: PublishedLeadership) -> bool {
         self.sender.send_if_modified(|published| {
             if published.as_ref() == Some(&observed) {
                 return false;
@@ -124,9 +131,9 @@ impl LeadershipPublication {
 
 /// One session's subscription to the leadership its node publishes.
 pub(super) struct LeadershipFollower {
-    published: watch::Receiver<Option<Leadership>>,
+    published: watch::Receiver<Option<PublishedLeadership>>,
     /// The value the session took last.
-    taken: Option<Leadership>,
+    taken: Option<PublishedLeadership>,
 }
 
 impl LeadershipFollower {
@@ -140,8 +147,9 @@ impl LeadershipFollower {
             if let Some(published) = published
                 && self.taken.as_ref() != Some(&published)
             {
-                self.taken = Some(published.clone());
-                return Some(published);
+                let leadership = published.leadership.clone();
+                self.taken = Some(published);
+                return Some(leadership);
             }
             if self.published.changed().await.is_err() {
                 return None;
@@ -156,8 +164,8 @@ trait LeadershipInputs {
     /// ended, after which nothing on this node changes leadership.
     fn changed(&mut self) -> impl Future<Output = bool> + Send;
 
-    /// The leader the leadership input names now, read from the watch [`Self::changed`] waits on.
-    fn leader(&mut self) -> Option<ClusterNodeName>;
+    /// The elected tenure from the topology that [`Self::changed`] waits on.
+    fn tenure(&mut self) -> Option<LeaderTenure>;
 
     /// The endpoints discovery established for `node`, each absent until discovery has it.
     fn endpoints(&self, node: ClusterNodeName) -> impl Future<Output = NodeEndpoints> + Send;
@@ -197,14 +205,23 @@ impl<I: LeadershipInputs> LeadershipOwner<I> {
         }
     }
 
-    async fn observe(&mut self) -> Leadership {
-        let Some(leader) = self.inputs.leader() else {
-            return Leadership::Unknown;
+    async fn observe(&mut self) -> PublishedLeadership {
+        let Some(tenure) = self.inputs.tenure() else {
+            return PublishedLeadership {
+                term: None,
+                leadership: Leadership::Unknown,
+            };
         };
-        if leader == self.local {
-            return Leadership::ServingNode(leader);
+        let leader = tenure.leader_id().clone();
+        let leadership = if leader == self.local {
+            Leadership::ServingNode(leader)
+        } else {
+            Leadership::Remote(self.inputs.endpoints(leader).await)
+        };
+        PublishedLeadership {
+            term: Some(tenure.term()),
+            leadership,
         }
-        Leadership::Remote(self.inputs.endpoints(leader).await)
     }
 }
 
@@ -249,8 +266,8 @@ impl LeadershipInputs for NodeLeadershipInputs {
         }
     }
 
-    fn leader(&mut self) -> Option<ClusterNodeName> {
-        self.topology.current_leader()
+    fn tenure(&mut self) -> Option<LeaderTenure> {
+        self.topology.leader_tenure()
     }
 
     async fn endpoints(&self, node: ClusterNodeName) -> NodeEndpoints {

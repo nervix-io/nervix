@@ -75,7 +75,7 @@ Unsolicited `ServerMessage` bodies carry no request identity:
 | Body | Meaning |
 | --- | --- |
 | `SessionOpened` | The five checked session limits and the node's session and web console pacing, first on a WebSocket session |
-| `LeadershipObserved` | Which node leads, first after the limits are announced and again on every change |
+| `LeadershipObserved` | Which node leads, first after the limits and again when leadership or the leader's endpoints change |
 | `LeaderWriteReady` | The leader serving a native session confirmed its lease after refusing a write |
 | `DomainsObserved` | The domain list, after leadership and again on every change |
 | `DomainSnapshotObserved`, `ClusterObserved` | The selected domain's live graph and entities, and the cluster summary, after `SelectDomainRequest` |
@@ -470,8 +470,9 @@ reset. A genuine reset failure arrives as `RequestFailed` and follows the failur
   serving node to send `LeaderWriteReady`. It MUST start observing before sending the request,
   keep the original identity, and apply the call's deadline and cancellation. When the session
   ends, it follows D-5. An endpoint received from either a redirect or leadership observation is
-  eligible for D-1. The console waits for its node to announce leadership or end the session with
-  a redirect.
+  eligible for D-1. After another election the announcement can carry the same leader and
+  endpoints. The console waits for its node to announce leadership or end the session with a
+  redirect.
 - **D-3.** A client SHOULD remember a bounded set of endpoints it learned from redirects and
   `LeadershipObserved`, and try them, and its configured seeds, when its session is lost.
 - **D-4.** A client MUST bound every call with a deadline of its own. A client that asked for

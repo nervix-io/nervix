@@ -1249,10 +1249,11 @@ owns their units and retry counting.
 
 After its limits announcement, every session receives `LeadershipObserved` and then
 `DomainsObserved`, and each again whenever it changes. The serving node observes leadership once
-for all its sessions and tells each of them as soon as it observes a change: consensus announces a
-new leader, or gossip announces the endpoints the leader advertises. Leadership is one of
-three states: the serving node leads, a remote node leads, with whichever of its endpoints discovery
-has established, or no leader is known. Selecting a domain with `SelectDomainRequest` opts the
+for all its sessions and tells each of them as soon as it observes a change. Consensus announces a
+leader's election and gossip announces the endpoints the leader advertises. Native sessions hear
+about a new term, even when the same node wins with the same endpoints. Leadership is one of three
+states: the serving node leads, a remote node leads, with whichever of its endpoints discovery has
+established, or no leader is known. Selecting a domain with `SelectDomainRequest` opts the
 session into that domain's observations as well: a `ClusterObserved` summary and a
 `DomainSnapshotObserved` carrying the domain's live graph as a JSON document and its declared
 entities, at once and then at its session snapshot capability, 500 milliseconds by default.
