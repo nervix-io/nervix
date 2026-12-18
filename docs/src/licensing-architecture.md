@@ -84,8 +84,31 @@ from the committed cluster policy.
 The embedded free policy disables every optional capability. It carries no quota or gate for
 base features such as joining a node, creating a domain, taking a backup or restoring data.
 `licensing.dummy` is an observation that exercises verified licensing. The catalog also defines
-`storage.encryption` and its capability removal behavior. The capability owner is responsible
-for enforcing the policy verdict wherever it adds a licensed use.
+`storage.encryption`, its four independent external key provider add-ons
+(`storage.encryption.vault`, `storage.encryption.aws_kms`, `storage.encryption.google_kms` and
+`storage.encryption.azure_key_vault`) and their capability removal behavior. The capability owner
+is responsible for enforcing the policy verdict wherever it adds a licensed use.
+
+A use of storage encryption reads one combined verdict, `LicensingPolicy::storage_encryption`,
+from one published cut rather than combining separate capability reads that could come from two
+cuts. The use names the kind of key provider each of its keys needs: a read the provider that
+protected the state it opens, which may be a historical one no longer selected, a write the
+provider selected now, an update both, and every use the provider of the metadata secret. The
+verdict needs `storage.encryption` and the add-on of each distinct external provider named, once
+however often it is named; the node's local keys need no add-on. It is disabled when one of them
+is disabled, permitted until the earliest grace deadline among them when one is permitted under a
+removal grace, and enabled otherwise, so it applies the storage encryption removal rules at the
+earliest applicable effective deadline: committed grace, a regrant that ends a grace and the firm
+expiry of an ephemeral activation all reach it through the capability verdicts it combines. The
+verdict makes no licensing network call and supplies no key. No storage owner reads it yet. One
+that adds a use checks it before admitting the work, before publishing a result and before each
+disclosure, in-flight results, previously opened keys, materialized copies and continuations
+included. Once the verdict is disabled, the owner refuses encrypted reads in the affected scope;
+whether that scope's new work fails or continues only with explicitly tagged plaintext is the
+scope's own declared choice, never a fallback. An update still needs access to any previous value
+it reads. A provider outage, throttle, denial, invalid material, expired credential or failed
+integrity check never selects plaintext, unrelated scopes keep operating, and no renewal rewrites
+stored data.
 
 ### Refresh, Disconnection And Release
 
@@ -116,7 +139,10 @@ start and deadline travel with the record. An acknowledged transition keeps its 
 later refreshes or leadership changes. A signed service acknowledgement or administrator
 extension is the authority for moving a deadline later. The signed offline deadline bounds an
 unacknowledged grant. A decision that enables the capability again ends its grace. The current
-catalog has capability removal grace for `storage.encryption` and no capability usage quota to reduce.
+catalog has capability removal grace for `storage.encryption` and each of its four external key
+providers, and no capability usage quota to reduce. Capabilities one decision removes share one
+transition and deadline; another decision's removal starts a transition of its own, so each
+capability keeps the deadline its own removal set.
 
 An ephemeral activation has a firm expiry from its activation binding. At that committed
 instant, the stop gate closes and all capabilities end, including grants under grace. The

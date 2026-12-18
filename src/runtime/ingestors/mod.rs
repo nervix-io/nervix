@@ -363,6 +363,7 @@ impl Runtime {
                     shutdown: StdArc::new(shutdown),
                     parametrized: Vec::new(),
                     tasks: Vec::new(),
+                    endpoint_intake: None,
                     domain_offsets: None,
                 },
             );

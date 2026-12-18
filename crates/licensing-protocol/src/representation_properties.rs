@@ -115,6 +115,22 @@ fn bolero_protocol_json_roundtrip() {
                 STORAGE_ENCRYPTION.to_owned(),
                 ConditionValue::Known(capability),
             );
+            // One external key provider in the opposite state: each is granted on its own.
+            let provider = match value % 4 {
+                0 => STORAGE_ENCRYPTION_VAULT,
+                1 => STORAGE_ENCRYPTION_AWS_KMS,
+                2 => STORAGE_ENCRYPTION_GOOGLE_KMS,
+                _ => STORAGE_ENCRYPTION_AZURE_KEY_VAULT,
+            };
+            let provider_state = match capability {
+                Capability::Enabled => Capability::Disabled,
+                Capability::Disabled => Capability::Enabled,
+            };
+            decision
+                .conditions
+                .usage
+                .capabilities
+                .insert(provider.to_owned(), ConditionValue::Known(provider_state));
             decision.transitions = vec![
                 fixture_transition(TransitionTrigger::Decision {
                     decision_id: id(u128::from(value)),

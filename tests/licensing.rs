@@ -442,8 +442,9 @@ fn typed_scope(world: &mut ScenarioWorld) {
         panic!("the completed licensing observation is a page");
     };
     assert_eq!(page.unit_count, 1);
-    // One summary row and one per catalog capability, no transition.
-    assert_eq!(page.counts.rows, 3);
+    // One summary row and one per catalog capability (licensing.dummy, storage.encryption and its
+    // four external key providers), no transition.
+    assert_eq!(page.counts.rows, 7);
     assert_eq!(page.counts.branches, 0);
     let section_names: Vec<&str> = page.units[0]
         .sections
@@ -1347,6 +1348,7 @@ async fn both_clocks_pass_deadline(world: &mut ScenarioWorld, name: String) {
     let field = match name.as_str() {
         "ephemeral" => "ephemeral expires at",
         "refresh_after" => "refresh after",
+        "grants_until" => "grants until",
         _ => panic!("undeclared licensing deadline"),
     };
     let license = current_license(world).await;
@@ -1426,6 +1428,18 @@ async fn pass_deadline(world: &mut ScenarioWorld, name: String) {
     let deadline =
         public_license_timestamp(license.get(field).verified("signed deadline is present"));
     set_licensing_clock_after(world, deadline);
+}
+
+/// Moves the cluster's licensing clock `seconds` further ahead of physical time than it is now.
+#[when(expr = "the cluster licensing clock moves {int} seconds ahead")]
+fn advance_licensing_clock(world: &mut ScenarioWorld, seconds: u64) {
+    world.licensing_clock_offset = world
+        .licensing_clock_offset
+        .checked_add(Duration::from_secs(seconds))
+        .verified("a scenario moves the licensing clock by a bounded amount");
+    world
+        .fault_injection
+        .set_licensing_clock_offset(world.licensing_clock_offset);
 }
 
 #[when(expr = "the cluster licensing clock passes the expiry of saved license {string}")]

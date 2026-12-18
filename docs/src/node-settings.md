@@ -791,8 +791,11 @@ restored from an archive keeps its own UUID and key.
 ## Cluster Licensing
 
 A cluster starts with the embedded free policy, which disables every capability: the catalog's
-`licensing.dummy` and `storage.encryption` are disabled. Licensing never limits base features: it refuses no
-node join, domain creation or restore, so a cluster has only the limits it has without a license.
+`licensing.dummy`, `storage.encryption` and its four external key providers,
+`storage.encryption.vault`, `storage.encryption.aws_kms`, `storage.encryption.google_kms` and
+`storage.encryption.azure_key_vault`, are disabled. Licensing never limits base features: it
+refuses no node join, domain creation or restore, so a cluster has only the limits it has without a
+license.
 Free mode contacts no licensing service, including after restart. [Licensing](licensing.md)
 describes what a license adds and how to obtain one. [Licensing Architecture](licensing-architecture.md)
 explains how the cluster publishes policy, preserves authority through leader changes and
@@ -1037,19 +1040,30 @@ yet. A capability the cluster does not know is left out of the section and count
 `conditions not understood`. `licensing.dummy` changes nothing in Nervix: the free policy disables
 it, and a license whose plan enables it shows that a verified decision reached the cluster.
 `storage.encryption` permits Nervix to protect the state it stores, though no storage feature
-reads it yet; the free policy disables it. A follower marks the leader's incarnation- and
-tenure-bound connectivity observation as reported. Connectivity distinguishes reachable service,
+reads it yet; the free policy disables it. Each of its four external key provider add-ons,
+`storage.encryption.vault`, `storage.encryption.aws_kms`, `storage.encryption.google_kms` and
+`storage.encryption.azure_key_vault`, has a row of its own, granted, removed and kept under a grace
+independently of the others. A use of storage encryption with an external provider needs
+`storage.encryption` and that provider's add-on: `LicensingPolicy::storage_encryption` judges a
+read by the provider that protected the state, a write by the provider selected now, and both also
+by the provider of the metadata secret, all from one published cut. The use is disabled when one of
+them is, permitted until the earliest grace deadline among them when one is permitted only under a
+grace, and enabled otherwise; a provider named twice counts once, and the node's local keys need no
+add-on. A follower marks the leader's incarnation- and tenure-bound connectivity observation as
+reported. Connectivity distinguishes reachable service,
 transport outage and non-retryable service refusal, retaining each outage or refusal's start and
 typed cause. Connectivity grants nothing; a failed request renews no deadline.
 A degraded inspection also reports its decision-verification rejection.
 The command carries the same observation in a typed cluster-license state-inspection envelope
 with one unit and shared Row sections, so applications need not parse display text.
 
-A signed decision that removes `storage.encryption` while the conditions in force enable it starts
-a committed grace period at receipt: the capability stays `permitted` until the start plus the
-signed `transition.capability_removal_grace`, and is disabled from that deadline on; a grace of zero
-disables it at once. A decision that takes it away again while it is still under grace starts no
-second grace. Removing `licensing.dummy`, which nothing uses, takes effect at once. A signed
+A signed decision that removes `storage.encryption` or one of its external key providers while the
+conditions in force enable it starts a committed grace period at receipt: the capability stays
+`permitted` until the start plus the signed `transition.capability_removal_grace`, and is disabled
+from that deadline on; a grace of zero disables it at once. Capabilities one decision removes
+together share one transition and one deadline; a later decision that removes another capability
+starts a transition of its own and moves no running deadline. A decision that takes a capability
+away again while it is still under grace starts no second grace. Removing `licensing.dummy`, which nothing uses, takes effect at once. A signed
 reduction of a cluster quota below existing usage starts a committed grace period at receipt the
 same way, with `transition.quota_reduction_grace`. The current catalog declares no cluster quota, so
 no quota grace starts until a capability's own limit brings one; licensing never limits nodes or

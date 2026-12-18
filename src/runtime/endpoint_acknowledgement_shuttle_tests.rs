@@ -137,7 +137,7 @@ fn ending_a_retained_intake_resolves_its_held_response_and_preserves_replacement
         let (started, is_started) = oneshot::channel();
         let response = spawn(async move {
             held_window
-                .run_until(retained.bindings()[0].ended(), pending(), async {
+                .run_until(retained.bindings()[0].interrupted(), pending(), async {
                     started.send(()).assured("the observer waits for admission");
                     pending::<EndpointRequestOutcome>().await
                 })
@@ -147,6 +147,7 @@ fn ending_a_retained_intake_resolves_its_held_response_and_preserves_replacement
             .await
             .assured("the response is held by the exact source lifetime");
         let replacement = routes.bind(identity, (), std::slice::from_ref(&key));
+        binding.interrupt();
         routes.unbind(&binding, std::slice::from_ref(&key));
         assert_eq!(
             response.await.assured(JOIN),
