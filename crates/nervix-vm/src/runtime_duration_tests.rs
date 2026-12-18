@@ -264,7 +264,7 @@ fn duration_lists_take_the_type_generic_list_functions() {
     let compiled = compile(
         "SET counted = count(input.waits), head = first(input.waits), tail = last(input.waits), \
          second = nth(input.waits, 1), has = contains(input.waits, 1500ms), later = \
-         slice(input.waits, 1, 2), joined = concat(input.waits, vec(3s)), lowest = \
+         list_range(input.waits, 1, 2), joined = concat(input.waits, vec(3s)), lowest = \
          min(input.waits), highest = max(input.waits), longest_at = list_argmax(input.waits), \
          fixed = [1d, 36h]",
         &input,
