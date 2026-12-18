@@ -948,11 +948,12 @@ stopped the operation before its effect. For a non-security or unreachable opera
 call path or build and configuration evidence that justifies the classification. A checksum
 with a documented non-security purpose needs no approved-service indication.
 
-For the optional ONNX engine, exercise the CPU provider and the CUDA provider where the image
-ships it. Observe the native dependencies the providers load as well as the main model library.
-The FIPS server refuses a configured replacement path before it opens the library. A successful
-run must still identify the actual packaged bytes and the provider libraries from the image
-identified by its digest. Mounted replacements for image files fall outside the reviewed
+For the ONNX engine, which every server loads at startup whether or not it runs an inferencer,
+exercise the CPU provider and the CUDA provider where the image ships it. Observe the native
+dependencies the providers load as well as the main model library; the server loads all of them
+before it serves, and none afterwards. The FIPS server refuses a configured replacement path before
+it opens the library, and so refuses to start. A successful run must still identify the actual
+packaged bytes and the provider libraries from the image identified by its digest. Mounted replacements for image files fall outside the reviewed
 deployment. See [Detected node properties](node-settings.md#detected-properties).
 
 The official engine also carries its own HTTPS client, a static libcurl with mbedTLS, for its

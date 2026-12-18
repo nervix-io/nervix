@@ -14,7 +14,8 @@ use meticulous::ResultExt as _;
 use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_models::{
     BinaryOperator, BuiltinFunctionName, ClusterNodeIdentity, CudaProviderRegistration,
-    ExecutionProviders, GpuDevice, GpuDevices, GpuInventory, NodeTags, UndetectedReason,
+    ExecutionProviders, GpuDevice, GpuDevices, GpuInventory, NodeTags, OnnxRuntime,
+    UndetectedReason,
 };
 use nervix_plexus::parse_expression;
 use nonzero_ext::nonzero;
@@ -30,8 +31,11 @@ fn record(name: &ClusterNodeName, tags: &[&str]) -> CommittedNodeRecord {
     record.record.claim.capabilities.memory_bytes = None;
     record.record.properties.cpu_model = Detected::Undetected(UndetectedReason::NotReported);
     record.record.properties.gpus = GpuInventory::NoDevice;
-    record.record.properties.onnx =
-        OnnxRuntimeDetection::Undetected(UndetectedReason::LibraryUnavailable);
+    record.record.properties.onnx = OnnxRuntime {
+        version: Detected::Undetected(UndetectedReason::NotReported),
+        providers: Detected::Undetected(UndetectedReason::QueryFailed),
+        cuda: CudaProviderRegistration::NotInLibrary,
+    };
     record.record.tags =
         NodeTags::from_assignments(tags.iter().copied()).assured("the fixture has valid tags");
     record
@@ -103,7 +107,7 @@ fn selector_reads_detected_gpu_and_runtime_facts() {
         .assured("two GPU records are within the inventory bound"),
         driver: Detected::Value(text("550.54.15")),
     };
-    row.record.properties.onnx = OnnxRuntimeDetection::Loaded(OnnxRuntime {
+    row.record.properties.onnx = OnnxRuntime {
         version: Detected::Value(text("1.30.0")),
         providers: Detected::Value(
             ExecutionProviders::try_from(vec![
@@ -113,7 +117,7 @@ fn selector_reads_detected_gpu_and_runtime_facts() {
             .assured("two providers are within the inventory bound"),
         ),
         cuda: CudaProviderRegistration::Registered,
-    });
+    };
     let evaluation = predicate(
         "node.gpu.count = (2 AS U64) AND node.gpu.memory = (512 AS U64)
         AND node.gpu.driver = '550.54.15' AND first(node.gpu.models) = 'Accelerator A'

@@ -475,6 +475,15 @@ test-node-record *args: build-deps build-test-cli
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/node_record.feature {{ quote(args) }}
 
+# The native libraries a node loads before it serves: a node without ONNX Runtime refuses to start,
+# a FIPS server refuses a replacement library, and a ready server process's dynamic loader opens
+# no library while the node runs an inferencer.
+test-native-libraries *args: build-deps build-test-cli
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/native_libraries.feature {{ quote(args) }}
+
 # Payloads that wait for a data-path permit instead of being refused: every ingestor
 # family, the transports kept connected meanwhile, and the planned stop that waits for them.
 test-unfolding-backpressure *args: build-deps build-plexus-format build-test-cli build-deadlock-report
