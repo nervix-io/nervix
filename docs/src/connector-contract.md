@@ -237,7 +237,7 @@ interface: intake, quiesce, readiness and acknowledgement records stay with `Ing
 which no connector sees. An emitter is opened with its handle and keeps it.
 
 A partition inspector runs outside every ingestor instance. The leader opens one for each Kafka or
-Pulsar source whose partitions it observes, as [Inherited Partitions](./partitioning.md) describes,
+Pulsar source whose partitions it observes, as [Inherited Partitions](./partitioned-branches.md#inherited-partitions) describes,
 keeps it while it watches the source, and opens a new one after an observation fails. The host
 builds the inspector's `PartitionInspectorHost` from the node's bounded executor and committed
 outward TLS policy and hands it to the inspector's constructor: Kafka's
@@ -2143,7 +2143,8 @@ entity whose transport keeps partitions that Nervix observes, KAFKA TOPIC and PU
 `PerTransportPartition`. Grammar, validation, console drafts, inspection and capability exports
 consume that declaration. Transport-partition ingestors bind instance `p` to each constructing
 destination's partition `p` and are dealt transport partition `k` by `k mod n`; Kafka requires
-domain offsets.
+domain offsets. [Instances](./partitioned-branches.md#instances) places both declarations, and the
+emitter's below, in the partition model.
 Before placement materializes fixed instances, the registry refuses a count whose execution-unit
 entry layout is unaddressable on the target. The connector receives only its validated unit plan.
 All constructing routes agree on key fields and partition count. A count change freezes the
