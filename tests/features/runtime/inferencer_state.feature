@@ -26,10 +26,11 @@ Feature: Stateful inferencer tensors
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
+        INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET score = score FLUSH IMMEDIATE;
@@ -87,9 +88,9 @@ Feature: Stateful inferencer tensors
       """
 
     Examples:
-      | cluster_size | replica_count | input_type    | output_type   | tensor_type       |
-      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | cluster_size | replica_count | input_type    | output_type   | tensor_type       | state_type    |
+      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
+      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
 
   @stateful_inferencer
   Scenario: Stateful model diagnostics keep private values out of the server log under trace logging
@@ -113,10 +114,11 @@ Feature: Stateful inferencer tensors
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total ARRAY<F32, 2> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/checked_running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS }
+        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector, 'state_in' DENSE TENSOR<F32>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] }
         OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
         UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION scores TO scored;
@@ -153,9 +155,10 @@ Feature: Stateful inferencer tensors
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE '<model_file>' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = <mapping> }
+        INPUTS { 'features' <tensor_type>[2] = <mapping><state_input> }
         <state_clause>
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE;
@@ -175,11 +178,11 @@ Feature: Stateful inferencer tensors
       """
 
     Examples:
-      | model_file               | state_clause                                                             | mapping                      | sensitivity | expected | vector_type   | score_type    | tensor_type       |
-      | models/simple_score.onnx |                                                                          | input.vector                 | SENSITIVE   | score    | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | models/running_sum.onnx  | STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS } | input.vector                 | SENSITIVE   | score    | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | models/simple_score.onnx |                                                                          | leak_sensitive(input.vector) |             | 2.125    | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | models/running_sum.onnx  | STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS } | leak_sensitive(input.vector) |             | 6        | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | model_file               | state_input                                     | state_clause                                                                                              | mapping                      | sensitivity | expected | vector_type   | score_type    | tensor_type       | state_type    |
+      | models/simple_score.onnx |                                                 |                                                                                                           | input.vector                 | SENSITIVE   | score    | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
+      | models/running_sum.onnx  | , 'state_in' DENSE TENSOR<F32>[2] = state.total | STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] } | input.vector                 | SENSITIVE   | score    | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
+      | models/simple_score.onnx |                                                 |                                                                                                           | leak_sensitive(input.vector) |             | 2.125    | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
+      | models/running_sum.onnx  | , 'state_in' DENSE TENSOR<F32>[2] = state.total | STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] } | leak_sensitive(input.vector) |             | 6        | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
   @inferencer_sensitivity
   Scenario Outline: Inferencer generated results retain the sensitivity of their mapped inputs
     Given a <cluster_size> node nervix cluster is started
@@ -193,12 +196,13 @@ Feature: Stateful inferencer tensors
       CREATE SCHEMA scored ( score <score_type> );
       CREATE RELAY features SCHEMA features UNPARAMETRIZED;
       CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
+      CREATE SCHEMA running_state ( total <state_type> );
       """
     When these Plexus commands fail with "would store sensitive data in a non-sensitive output field"
       """
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE '<model_file>' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = input.vector }
+        INPUTS { 'features' <tensor_type>[2] = input.vector<state_input> }
         <state_clause>
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE;
@@ -206,15 +210,15 @@ Feature: Stateful inferencer tensors
 
     @inferencer_sensitivity_stateless
     Examples: Stateless inference
-      | cluster_size | model_file               | state_clause | vector_type   | score_type    | tensor_type       |
-      | 1            | models/simple_score.onnx |              | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | 3            | models/simple_score.onnx |              | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | cluster_size | model_file               | state_input | state_clause | vector_type   | score_type    | tensor_type       | state_type    |
+      | 1            | models/simple_score.onnx |             |              | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
+      | 3            | models/simple_score.onnx |             |              | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
 
     @stateful_inferencer
     Examples: Stateful inference
-      | cluster_size | model_file              | state_clause                                                             | vector_type   | score_type    | tensor_type       |
-      | 1            | models/running_sum.onnx | STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS } | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | 3            | models/running_sum.onnx | STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS } | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | cluster_size | model_file              | state_input                                     | state_clause                                                                                              | vector_type   | score_type    | tensor_type       | state_type    |
+      | 1            | models/running_sum.onnx | , 'state_in' DENSE TENSOR<F32>[2] = state.total | STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] } | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
+      | 3            | models/running_sum.onnx | , 'state_in' DENSE TENSOR<F32>[2] = state.total | STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] } | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
 
   @stateful_inferencer
   Scenario Outline: Stateful inference carries one ordered sum per branch across independent routes
@@ -245,10 +249,11 @@ Feature: Stateful inferencer tensors
       """
     When these Plexus commands are executed on the leader node
       """
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RETAINED
-        INPUTS { 'features' <tensor_type>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
+        INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET score = score FLUSH IMMEDIATE
@@ -299,9 +304,9 @@ Feature: Stateful inferencer tensors
       """
 
     Examples:
-      | cluster_size | input_type    | output_type   | tensor_type       |
-      | 1            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | 3            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | cluster_size | input_type    | output_type   | tensor_type       | state_type    |
+      | 1            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
+      | 3            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
 
   @stateful_inferencer
   Scenario Outline: Unparametrized inference skips filtered and failed inputs without advancing its constant initial state
@@ -327,11 +332,11 @@ Feature: Stateful inferencer tensors
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER running FROM features FILTER WHERE input.wanted
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = [input.amount AS F32, input.other AS F32] }
-        STATE { 'state_in' FROM 'state_out' <tensor_type>[2]
-          INITIAL [1 AS F32, 10 AS F32] }
+        INPUTS { 'features' <tensor_type>[2] = [input.amount AS F32, input.other AS F32], 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = [1 AS F32, 10 AS F32] } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         UNPARAMETRIZED
         ON EVALUATION ERROR SEND TO rejected
@@ -360,47 +365,9 @@ Feature: Stateful inferencer tensors
     And the relay subscription does not receive a payload within "1s"
 
     Examples:
-      | cluster_size | tensor_type       | score_type    |
-      | 1            | DENSE TENSOR<F32> | ARRAY<F32, 1> |
-      | 3            | DENSE TENSOR<F32> | ARRAY<F32, 1> |
-
-  @stateful_inferencer
-  Scenario Outline: Stateful inference refuses an invalid state declaration before activation
-    Given a 1 node nervix cluster is started
-    And node "node-1" has ONNX fixture resource directory "onnx_model"
-    And the leader node is configured with these Plexus commands
-      """
-      CREATE UNPACED DOMAIN {{domain}};
-      CREATE RESOURCE inference;
-      UPLOAD RESOURCE inference VERSION '{{onnx_model}}';
-      CREATE SCHEMA features ( vector <vector_type> );
-      CREATE SCHEMA scored ( score <score_type> );
-      CREATE RELAY features SCHEMA features UNPARAMETRIZED;
-      CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
-      """
-    When these Plexus commands fail with "<expected_error>"
-      """
-      CREATE INFERENCER running FROM features
-        USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[<input_dimensions>] = input.vector }
-        STATE { '<state_input>' FROM '<state_output>' <tensor_type>[<state_dimensions>]
-          INITIAL <initial> }
-        OUTPUT SCHEMA { 'score' <tensor_type>[1] }
-        UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE;
-      """
-
-    Examples:
-      | input_dimensions | state_input | state_output | state_dimensions | initial                              | expected_error      | tensor_type       | vector_type   | score_type    |
-      | 2                | missing     | state_out    | 2                | ZEROS                                | missing ONNX input  | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 2                | state_in    | missing      | 2                | ZEROS                                | missing ONNX output | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 2                | features    | state_out    | 2                | ZEROS                                | declared twice      | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | BATCH, 2         | state_in    | state_out    | 2                | ZEROS                                | BATCH with STATE    | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 2                | state_in    | state_out    | DYNAMIC          | ZEROS                                | fixed axes          | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 2                | state_in    | state_out    | 2                | [1 AS F32]                           | INITIAL             | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 2                | state_in    | state_out    | 2                | [1.0, 2.0]                           | INITIAL             | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 2                | state_in    | state_out    | 2                | input.vector                         | INITIAL             | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 2                | state_in    | state_out    | 2                | [length(uuid_v4()) AS F32, 0 AS F32] | deterministic       | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 2                | state_in    | state_out    | 3                | ZEROS                                | incompatible shape  | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | cluster_size | tensor_type       | score_type    | state_type    |
+      | 1            | DENSE TENSOR<F32> | ARRAY<F32, 1> | ARRAY<F32, 2> |
+      | 3            | DENSE TENSOR<F32> | ARRAY<F32, 1> | ARRAY<F32, 2> |
 
   @stateful_inferencer
   Scenario Outline: A model refusal preserves the preceding state and routes the original input
@@ -426,10 +393,11 @@ Feature: Stateful inferencer tensors
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/checked_running_sum.onnx' WORKING MEMORY RETAINED
-        INPUTS { 'features' <tensor_type>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
+        INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         UNPARAMETRIZED
         ON REFUSED ERROR SEND TO rejected SET failed_id = input.id
@@ -458,9 +426,9 @@ Feature: Stateful inferencer tensors
     And the relay subscription does not receive a payload within "1s"
 
     Examples:
-      | cluster_size | tensor_type       | vector_type   | score_type    |
-      | 1            | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 3            | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | cluster_size | tensor_type       | vector_type   | score_type    | state_type    |
+      | 1            | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<F32, 2> |
+      | 3            | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<F32, 2> |
 
   @stateful_inferencer
   Scenario: Stateful model ports must all have bindings
@@ -498,11 +466,11 @@ Feature: Stateful inferencer tensors
       CREATE SCHEMA scored ( score ARRAY<F32, 1> );
       CREATE RELAY features SCHEMA features UNPARAMETRIZED;
       CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
+      CREATE SCHEMA running_state ( total ARRAY<F32, 2> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2]
-          INITIAL [1 AS F32, 10 AS F32] }
+        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector, 'state_in' DENSE TENSOR<F32>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = [1 AS F32, 10 AS F32] } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] }
         OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
         UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE;
       """

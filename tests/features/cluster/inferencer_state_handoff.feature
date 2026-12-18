@@ -40,10 +40,11 @@ Feature: Stateful inferencer state follows its branches across owners
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total ARRAY<F32, 2> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS }
+        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector, 'state_in' DENSE TENSOR<F32>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] }
         OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET tenant = branch.tenant, score = score FLUSH IMMEDIATE;
@@ -180,10 +181,11 @@ Feature: Stateful inferencer state follows its branches across owners
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total ARRAY<F32, 2> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS }
+        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector, 'state_in' DENSE TENSOR<F32>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] }
         OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET tenant = branch.tenant, score = score FLUSH IMMEDIATE;
@@ -277,10 +279,11 @@ Feature: Stateful inferencer state follows its branches across owners
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
+        INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET tenant = branch.tenant, score = score FLUSH IMMEDIATE;
@@ -336,12 +339,12 @@ Feature: Stateful inferencer state follows its branches across owners
       """
 
     Examples:
-      | cluster_size | replica_count | input_type    | output_type   | tensor_type       |
-      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | cluster_size | replica_count | input_type    | output_type   | tensor_type       | state_type    |
+      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
+      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
 
   @stateful_inferencer_handoff
-  Scenario: Losing the owner without a replica restarts both branches from INITIAL and reports the lost lifecycle
+  Scenario: Losing the owner without a replica restarts both branches from INITIALIZE and reports the lost lifecycle
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
@@ -366,10 +369,11 @@ Feature: Stateful inferencer state follows its branches across owners
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total ARRAY<F32, 2> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS }
+        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector, 'state_in' DENSE TENSOR<F32>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] }
         OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET tenant = branch.tenant, score = score FLUSH IMMEDIATE;
@@ -472,10 +476,11 @@ Feature: Stateful inferencer state follows its branches across owners
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total ARRAY<F32, 2> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS }
+        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector, 'state_in' DENSE TENSOR<F32>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] }
         OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET tenant = branch.tenant, score = score FLUSH IMMEDIATE;
@@ -615,10 +620,11 @@ Feature: Stateful inferencer state follows its branches across owners
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
+        INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET tenant = branch.tenant, score = score FLUSH IMMEDIATE;
@@ -676,6 +682,6 @@ Feature: Stateful inferencer state follows its branches across owners
       """
 
     Examples:
-      | cluster_size | replica_count | input_type    | output_type   | tensor_type       |
-      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | cluster_size | replica_count | input_type    | output_type   | tensor_type       | state_type    |
+      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
+      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |

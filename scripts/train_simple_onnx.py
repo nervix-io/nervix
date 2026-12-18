@@ -269,6 +269,43 @@ def running_sum_graph(*, score_shape_from_features: bool = False) -> bytes:
     return bytes(out)
 
 
+def paired_running_sum_graph() -> bytes:
+    """Carry two named state values under port names unlike the fields they hold.
+
+    `next_total` adds the features to `carry_total`, and `next-count` adds one to the scalar
+    `carry-count`. `score` sums `next_total` and `seen` repeats the new count, so routes observe
+    both values advance. A first feature of 2 makes Reshape refuse the run after both successors
+    have been computed, so a refused run tests that both values keep their preceding generation.
+    """
+    out = bytearray()
+    out += message_field(
+        1, node("Add", ["carry_total", "features"], ["next_total"], "advance_total")
+    )
+    out += message_field(1, node("Add", ["carry-count", "one"], ["next-count"], "advance_count"))
+    out += message_field(1, node("Identity", ["next-count"], ["seen"], "seen"))
+    out += message_field(
+        1,
+        node("ReduceSum", ["next_total"], ["sum"], "sum", [attribute_int("keepdims", 1)]),
+    )
+    out += message_field(
+        1, node("Split", ["features"], ["requested_size", "unused"], "read_size")
+    )
+    out += message_field(
+        1, node("Cast", ["requested_size"], ["score_shape"], "score_shape", [attribute_int("to", 7)])
+    )
+    out += message_field(1, node("Reshape", ["sum", "score_shape"], ["score"], "check_size"))
+    out += field_string(2, "nervix_paired_running_sum")
+    out += message_field(5, tensor_initializer("one", [], [1.0]))
+    out += message_field(11, value_info("features", [2]))
+    out += message_field(11, value_info("carry_total", [2]))
+    out += message_field(11, value_info("carry-count", []))
+    out += message_field(12, value_info("score", [1]))
+    out += message_field(12, value_info("seen", []))
+    out += message_field(12, value_info("next_total", [2]))
+    out += message_field(12, value_info("next-count", []))
+    return bytes(out)
+
+
 # 256 KiB of F32 state per branch: wide enough that a few branches outgrow a few MiB of memory,
 # well within the one 8 MiB snapshot section a declaration must fit.
 WIDE_STATE_ELEMENTS = 64 * 1024
@@ -410,6 +447,11 @@ def main() -> None:
         help="path to write the running-sum model that can refuse one row's score shape",
     )
     parser.add_argument(
+        "--paired-running-sum-output",
+        default="tests/fixtures/onnx/paired_running_sum.onnx",
+        help="path to write the running-sum model that carries two named state values",
+    )
+    parser.add_argument(
         "--wide-running-sum-output",
         default="tests/fixtures/onnx/wide_running_sum.onnx",
         help="path to write the running-sum model whose state is 256 KiB wide",
@@ -457,6 +499,9 @@ def main() -> None:
     checked_running_sum_output = Path(args.checked_running_sum_output)
     checked_running_sum_output.parent.mkdir(parents=True, exist_ok=True)
     checked_running_sum_output.write_bytes(model_proto(running_sum_graph(score_shape_from_features=True)))
+    paired_running_sum_output = Path(args.paired_running_sum_output)
+    paired_running_sum_output.parent.mkdir(parents=True, exist_ok=True)
+    paired_running_sum_output.write_bytes(model_proto(paired_running_sum_graph()))
     wide_running_sum_output = Path(args.wide_running_sum_output)
     wide_running_sum_output.parent.mkdir(parents=True, exist_ok=True)
     wide_running_sum_output.write_bytes(model_proto(wide_running_sum_graph()))
@@ -474,6 +519,7 @@ def main() -> None:
     print(f"wrote {scalar_output}")
     print(f"wrote {running_sum_output}")
     print(f"wrote {checked_running_sum_output}")
+    print(f"wrote {paired_running_sum_output}")
     print(f"wrote {wide_running_sum_output}")
     print(f"wrote {slow_score_output}")
 

@@ -26,10 +26,11 @@ Feature: Stateful inference state lifetimes
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
+        INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET score = score FLUSH IMMEDIATE;
@@ -84,12 +85,12 @@ Feature: Stateful inference state lifetimes
       """
 
     Examples:
-      | cluster_size | replica_count | input_type    | output_type   | tensor_type       |
-      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | cluster_size | replica_count | input_type    | output_type   | tensor_type       | state_type    |
+      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
+      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
 
   @stateful_inferencer_persistence @deloxide_stress_restore
-  Scenario Outline: Recreating an inferencer starts both branch sums from INITIAL
+  Scenario Outline: Recreating an inferencer starts both branch sums from INITIALIZE
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -114,10 +115,11 @@ Feature: Stateful inference state lifetimes
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
+        INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET score = score FLUSH IMMEDIATE;
@@ -156,8 +158,8 @@ Feature: Stateful inference state lifetimes
       DROP INFERENCER running;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
+        INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET score = score FLUSH IMMEDIATE;
@@ -178,12 +180,12 @@ Feature: Stateful inference state lifetimes
       """
 
     Examples:
-      | cluster_size | replica_count | input_type    | output_type   | tensor_type       |
-      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | cluster_size | replica_count | input_type    | output_type   | tensor_type       | state_type    |
+      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
+      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
 
   @stateful_inferencer_persistence @deloxide_stress_restore
-  Scenario Outline: TTL eviction starts returning inferencer branches from INITIAL
+  Scenario Outline: TTL eviction starts returning inferencer branches from INITIALIZE
     Given branch expiration scan interval is configured as "100ms"
     And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And the production sticky scheduler is configured
@@ -209,10 +211,11 @@ Feature: Stateful inference state lifetimes
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
+        INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET score = score FLUSH IMMEDIATE;
@@ -277,9 +280,9 @@ Feature: Stateful inference state lifetimes
       """
 
     Examples:
-      | cluster_size | replica_count | input_type    | output_type   | tensor_type       |
-      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | cluster_size | replica_count | input_type    | output_type   | tensor_type       | state_type    |
+      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
+      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
 
   @stateful_inferencer_persistence @deloxide_stress_restore
   Scenario Outline: Capacity eviction cannot restore a previous inferencer lifetime after restart
@@ -307,10 +310,11 @@ Feature: Stateful inference state lifetimes
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
+        INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET score = score FLUSH IMMEDIATE;
@@ -381,9 +385,9 @@ Feature: Stateful inference state lifetimes
       """
 
     Examples:
-      | cluster_size | replica_count | input_type    | output_type   | tensor_type       |
-      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | cluster_size | replica_count | input_type    | output_type   | tensor_type       | state_type    |
+      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
+      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
 
   @stateful_inferencer_persistence @deloxide_stress_restore
   Scenario: A promoted inference replica continues both branches from at least their confirmed checkpoints
@@ -411,10 +415,11 @@ Feature: Stateful inference state lifetimes
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total ARRAY<F32, 2> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS }
+        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector, 'state_in' DENSE TENSOR<F32>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] }
         OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET tenant = branch.tenant, score = score FLUSH IMMEDIATE;
@@ -515,10 +520,11 @@ Feature: Stateful inference state lifetimes
       """
     When these Plexus commands fail with "exceeding one configured snapshot section (8388608 bytes)"
       """
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER oversized FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' <tensor_type>[2097152] INITIAL ZEROS }
+        INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2097152] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2097152] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE;
       """
@@ -532,6 +538,6 @@ Feature: Stateful inference state lifetimes
       """
 
     Examples:
-      | cluster_size | input_type    | output_type   | tensor_type       |
-      | 1            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | 3            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | cluster_size | input_type    | output_type   | tensor_type       | state_type          |
+      | 1            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2097152> |
+      | 3            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2097152> |

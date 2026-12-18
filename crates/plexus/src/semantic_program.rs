@@ -99,6 +99,23 @@ fn qualified_name<'src, N: Clone + 'static>(
     })
 }
 
+/// A field written bare where a keyword may also stand, as a `SET` or `DEFAULT` assignment writes
+/// its target: a word the expression grammar does not reserve, or any name between backticks.
+/// `label` names the reference for completion.
+pub(crate) fn bare_field_name<'src>(
+    label: &'static str,
+) -> impl Parser<'src, &'src [Token], FieldName, extra::Err<ParseError<'src>>> + Clone {
+    name(FieldName::parse).labelled(label)
+}
+
+/// A field written after a scope's `.`, where no keyword can stand: any word, or any name between
+/// backticks. `label` names the reference for completion.
+pub(crate) fn qualified_field_name<'src>(
+    label: &'static str,
+) -> impl Parser<'src, &'src [Token], FieldName, extra::Err<ParseError<'src>>> + Clone {
+    qualified_name(FieldName::parse).labelled(label)
+}
+
 fn parse_scope<'src>(name: &str, span: Span) -> Result<FieldScope, ParseError<'src>> {
     match name.to_ascii_lowercase().as_str() {
         "message" => Ok(FieldScope::Message),

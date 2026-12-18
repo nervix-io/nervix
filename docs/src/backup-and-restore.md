@@ -888,13 +888,13 @@ WASM processor's checkpoint facts, each from the owner of its unit, while an arc
 durable copy. See [State Inspection](state-inspection.md). Kafka domain offsets and the branch
 lifecycle are archived but not inspected.
 
-Inferencer `state.bin` concatenates tensors in `STATE` declaration order and each tensor's values
-in row-major order. Each value is its four little-endian IEEE-754 F32 bits. Shapes remain in the
+Inferencer `state.bin` concatenates the state fields in the state schema's field order and each
+field's values in row-major order. Each value is its four little-endian IEEE-754 F32 bits. Shapes remain in the
 descriptor; scalar shape `[]` holds one value. Positive axes and checked products must agree with
 the exact section length. Signed zero, infinities and NaN payloads are preserved without model
 execution or numeric normalization. Restore refuses a different model/schema fingerprint, shape,
 branch key or incarnation before installing state. `WITHOUT STATE` on either side omits restored
-tensors, so new branches use `INITIAL`; both `RESUME` and a normal `START` preserve installed tensors.
+tensors, so new branches use `INITIALIZE`; both `RESUME` and a normal `START` preserve installed tensors.
 
 The `<unit>` path portion is `single`, `partition/<number>`, or `instance/<number>`. The record
 descriptor carries the same typed unit; sections of separate units of one entity have distinct

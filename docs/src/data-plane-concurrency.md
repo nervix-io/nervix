@@ -3954,7 +3954,7 @@ and comes back from, even when the model refuses a message; a job that panics lo
 loads it again for its next batch. The previous tensor generation remains installed until all
 successor state and public output tensors of a message validate; successor tensors move from ONNX
 output handles into the next generation without Arrow decoding. Route timers dispatch the already
-constructed results and never invoke the model. INITIAL tensors are prepared before publication and
+constructed results and never invoke the model. INITIALIZE records are prepared before publication and
 shared immutably by new branches. No tracked lock or shared-map protocol is involved: Deloxide,
 Shuttle, Loom and Turmoil do not observe the opaque native operator. The ordinary public scenarios
 in `inferencer_state.feature` and `inferencer_admission.feature` exercise ordered, interleaved

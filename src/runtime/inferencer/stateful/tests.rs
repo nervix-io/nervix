@@ -237,6 +237,8 @@ fn bolero_native_snapshot_projection_preserves_tensor_shapes_and_float_bits() {
                 bytes_per_branch: u64::try_from(values.len() * size_of::<f32>())
                     .expect("the bounded tensor fits"),
                 bindings: vec![InferencerStatePortPlan {
+                    field: nervix_models::FieldName::parse("total").expect("a fixture field"),
+                    sensitive: false,
                     input: "state_in".into(),
                     output: "state_out".into(),
                     schema: tensor_schema,

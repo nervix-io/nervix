@@ -355,9 +355,10 @@ checks that the processor passed rows on.
 
 Run `just bench-inferencer-state-cluster` on an otherwise idle host. It uses the scenario runner's
 development build and a fresh loopback cluster for each of four cases. All four load the same
-`running_sum.onnx` model and run it once per message. With `STATE`, Nervix passes the successor
-tensor to the next call. Without `STATE`, Plexus supplies a zero tensor on each call and binds the
-successor as an ordinary output.
+`running_sum.onnx` model and run it once per message. With carried state, the model reads the
+named field `total` of `STATE SCHEMA running_state` through `state.total` and Nervix passes the
+output `SAVE` names to the next call. Without it, Plexus supplies a zero tensor on each call and
+binds the successor as an ordinary output.
 The two relays and the inferencer share the HTTP intake's node in every case.
 
 Each case warms up with 200 acknowledged HTTP requests, then times 2,000 requests with up to eight

@@ -26,9 +26,9 @@ use strum::{AsRefStr, EnumString, IntoStaticStr};
 use thiserror::Error;
 
 use crate::{
-    AckMode, CorrelatorName, DeduplicatorName, ErrorArms, InferencerName, JunctionName,
+    AckMode, CorrelatorName, DeduplicatorName, ErrorArms, FieldName, InferencerName, JunctionName,
     NodeParametrization, ParseAsType, ReingestorName, RelayName, ReordererName, ResourceName,
-    WasmProcessorName, WindowProcessorName,
+    SchemaName, WasmProcessorName, WindowProcessorName,
 };
 
 #[derive(
@@ -327,7 +327,9 @@ pub struct CreateInferencer<Version = u64> {
     pub file: String,
     pub working_memory: InferencerWorkingMemory,
     pub inputs: Vec<InferencerTensorMapping>,
-    pub state: Vec<InferencerStateBinding>,
+    /// The carried state `STATE SCHEMA` declares, when the inferencer carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<InferencerStateDeclaration>,
     pub output_schema: Vec<InferencerTensorDeclaration>,
     #[serde(default)]
     pub mode: AckMode,
@@ -352,12 +354,13 @@ impl CreateInferencer {
                     .iter()
                     .map(|declaration| (declaration.tensor.as_str(), &declaration.schema)),
             )
-            .chain(
-                self.state
+            .chain(self.state.iter().flat_map(|state| {
+                state
+                    .save
                     .iter()
-                    .map(|binding| (binding.input.as_str(), &binding.schema)),
-            );
-        InferencerExecutionMode::of_tensors(tensors, !self.state.is_empty())
+                    .map(|save| (save.output.tensor.as_str(), &save.output.schema))
+            }));
+        InferencerExecutionMode::of_tensors(tensors, self.state.is_some())
     }
 }
 
@@ -428,24 +431,58 @@ pub enum InferencerTensorSchemaError {
     ElementCountOverflow { tensor: String },
 }
 
-/// One fixed model state tensor, passed from an output to an input on the next admitted row.
+/// The carried state of an inferencer: the internal schema whose fields name it, the complete
+/// record a fresh branch starts from, and the model output each field's next value comes from.
+/// The model reads a field through an `INPUTS` binding whose source is that field.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
-pub struct InferencerStateBinding {
-    pub input: String,
-    pub output: String,
-    pub schema: InferencerTensorSchema,
-    pub initial: InferencerStateInitial,
+pub struct InferencerStateDeclaration {
+    pub schema: SchemaName,
+    /// `INITIALIZE { <field> = <value>, ... }`, in written order.
+    pub initialize: Vec<InferencerStateInitialization>,
+    /// `SAVE { <field> = '<port>' <tensor>, ... }`, in written order.
+    pub save: Vec<InferencerStateSave>,
 }
 
-/// The initial value of a branch's model-carried state.
+/// The first value of one state field, as `INITIALIZE` writes it.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct InferencerStateInitialization {
+    pub field: FieldName,
+    pub value: InferencerStateInitial,
+}
+
+/// The first value of one carried field: zeros at the field's shape, or a constant expression of
+/// the field's exact type.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub enum InferencerStateInitial {
     Zeros,
     Constant(crate::Expression),
+}
+
+/// Where one state field's next value comes from: the model output `SAVE` names, with the tensor
+/// type it declares for it.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct InferencerStateSave {
+    pub field: FieldName,
+    pub output: InferencerTensorDeclaration,
+}
+
+/// What one model input receives on every call.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub enum InferencerInputSource {
+    /// An expression over the admitted message, which the VM compiles.
+    Expression(crate::Expression),
+    /// The whole carried value of one state field, handed to the model as it is.
+    State(FieldName),
 }
 
 #[derive(
@@ -537,7 +574,26 @@ pub enum WasmRejectedStatePolicy {
 pub struct InferencerTensorMapping {
     pub tensor: String,
     pub schema: InferencerTensorSchema,
-    pub expression: crate::Expression,
+    pub source: InferencerInputSource,
+}
+
+impl InferencerTensorMapping {
+    /// The expression the VM evaluates for this input on every message, unless it reads a state
+    /// field.
+    pub fn expression(&self) -> Option<&crate::Expression> {
+        match &self.source {
+            InferencerInputSource::Expression(expression) => Some(expression),
+            InferencerInputSource::State(_) => None,
+        }
+    }
+
+    /// The state field this input receives whole, if it reads one.
+    pub fn state_field(&self) -> Option<&FieldName> {
+        match &self.source {
+            InferencerInputSource::Expression(_) => None,
+            InferencerInputSource::State(field) => Some(field),
+        }
+    }
 }
 
 #[derive(
@@ -558,6 +614,29 @@ pub struct InferencerTensorSchema {
 }
 
 impl InferencerTensorSchema {
+    /// The tensor a state field of type `field_type` is carried as: dense `F32` with one fixed axis
+    /// per fixed-size `ARRAY` level, outermost first, so `F32` is a scalar and `ARRAY<F32, 2, 3>` is
+    /// `[2, 3]`. `None` for a type carried state cannot hold.
+    pub fn of_state_field(field_type: &ParseAsType) -> Option<Self> {
+        let mut dimensions = Vec::new();
+        let mut current = field_type;
+        loop {
+            match current {
+                ParseAsType::F32 => break,
+                ParseAsType::Array { element, len } => {
+                    dimensions.push(InferencerTensorDimension::Fixed(*len));
+                    current = element;
+                }
+                _ => return None,
+            }
+        }
+        Some(Self {
+            representation: InferencerTensorRepresentation::Dense,
+            element_type: InferencerTensorElementType::F32,
+            dimensions,
+        })
+    }
+
     pub fn batch_axis(&self) -> Option<usize> {
         self.dimensions
             .iter()

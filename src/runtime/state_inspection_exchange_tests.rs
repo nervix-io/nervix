@@ -117,23 +117,21 @@ fn pending_payload() -> Vec<(ProcessorStateSection, Vec<SchemaField>)> {
 }
 
 #[test]
-fn tensor_sections_use_the_declared_layout_and_bound_their_indices_without_a_scan() {
+fn an_inferencer_page_carries_its_header_and_state_sections_and_nothing_else() {
     let mut request = read(6);
     request.processor.kind = ModelKind::Inferencer;
     let mut descriptor = pending_page();
     descriptor.offset = 6;
     descriptor.counts.rows = 6;
     descriptor.more = false;
-    descriptor.sections = vec![section(ProcessorStateSection::Header, 1)];
-    descriptor.runs = vec![run(ProcessorStateSection::Header, 1)];
-    for index in 0..6 {
-        descriptor
-            .sections
-            .push(section(ProcessorStateSection::Tensor(index), 1));
-        descriptor
-            .runs
-            .push(run(ProcessorStateSection::Tensor(index), 1));
-    }
+    descriptor.sections = vec![
+        section(ProcessorStateSection::Header, 6),
+        section(ProcessorStateSection::State, 6),
+    ];
+    descriptor.runs = vec![
+        run(ProcessorStateSection::Header, 6),
+        run(ProcessorStateSection::State, 6),
+    ];
     let payload = descriptor
         .sections
         .iter()
@@ -141,10 +139,11 @@ fn tensor_sections_use_the_declared_layout_and_bound_their_indices_without_a_sca
         .collect::<Vec<_>>();
     assert_eq!(
         processor_page_rows(&descriptor, &request, &payload)
-            .assured("all committed tensor sections are accepted"),
-        vec![1; 7]
+            .assured("a committed header and state section are accepted"),
+        vec![6, 6]
     );
-    descriptor.runs[1].section = ProcessorStateSection::Tensor(u32::MAX);
+    // A run for a section the page does not carry is framing a peer cannot have produced.
+    descriptor.runs[1].section = ProcessorStateSection::Keys;
     assert!(processor_page_rows(&descriptor, &request, &payload).is_err());
 }
 

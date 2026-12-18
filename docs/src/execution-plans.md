@@ -170,8 +170,11 @@ payload through packing and retries.
 An inferencer's specification carries its execution mode, one message at a time or batched, which
 registry validation derived from the tensor declarations, and its optional state specification.
 Every inferencer lowers to one processor template and one branch operation, with or without state.
-The state specification records its validated port pairs, fixed element counts, initial
-expressions and static tensor bytes per branch. Node-local binding prepares each inferencer's
+The state specification records, in the state schema's field order, each field's name and
+sensitivity, the model input that reads it, the model output `SAVE` takes its next value from, its
+fixed shape and element count and its `INITIALIZE` value, and the static bytes per branch. The
+inputs it lists for the VM are the expression bindings only: a `state.<field>` binding is a port of
+the state specification and has no program. Node-local binding prepares each inferencer's
 shared definition before publishing the processor template, materializing the initial tensors of
 one that carries state. Each branch starts with that immutable initial generation and
 exclusively owns its successors. Admission runs the model once per admitted batch before
@@ -183,7 +186,8 @@ each admitted batch through the shared periodic branch-state owner. Its placemen
 schema fingerprint and the typed fingerprint of its resource, pinned version, file and state
 declarations. Restore selects the newest snapshot for that exact identity and branch incarnation;
 eviction publishes an empty final generation. Node-local binding retains the validated snapshot
-footprint and rejects a declaration exceeding the section bound before allocating INITIAL.
+footprint and rejects a declaration exceeding the section bound before preparing the `INITIALIZE`
+record.
 
 Emitter planning reads the destination's own publishing enum. Broker, MQTT and SQS
 alternatives lower into typed vocabulary and parsed policy values. Request-only and unconfirmed-only

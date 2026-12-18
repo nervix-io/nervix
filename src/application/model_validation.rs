@@ -162,16 +162,6 @@ enum InferencerBindingValidationError {
         direction: TensorDirection,
         tensor: String,
     },
-    #[error("inferencer '{node}' missing ONNX input STATE tensor '{tensor}'")]
-    MissingStateInput {
-        node: InferencerName,
-        tensor: String,
-    },
-    #[error("inferencer '{node}' missing ONNX output STATE tensor '{tensor}'")]
-    MissingStateOutput {
-        node: InferencerName,
-        tensor: String,
-    },
     #[error("inferencer '{node}' missing ONNX {direction} tensor '{tensor}'")]
     MissingTensor {
         node: InferencerName,
@@ -243,37 +233,30 @@ enum LookupBindingValidationError {
     },
 }
 
+/// The model outputs `SAVE` takes the next state from, with their declared tensor types.
+fn saved_outputs(
+    processor: &CreateInferencer,
+) -> impl Iterator<Item = &nervix_models::InferencerTensorDeclaration> {
+    processor
+        .state
+        .iter()
+        .flat_map(|state| state.save.iter().map(|save| &save.output))
+}
+
 impl OnnxModelMetadata {
+    /// Every model input is bound once by `INPUTS`, a state field's included, and every model
+    /// output once by `OUTPUT SCHEMA` or `SAVE`.
     fn validate_binding_names(
         &self,
         processor: &CreateInferencer,
     ) -> error_stack::Result<(), InferencerBindingValidationError> {
-        for state in &processor.state {
-            if !self.inputs.contains_key(&state.input) {
-                return Err(Report::new(
-                    InferencerBindingValidationError::MissingStateInput {
-                        node: processor.name.clone(),
-                        tensor: state.input.clone(),
-                    },
-                ));
-            }
-            if !self.outputs.contains_key(&state.output) {
-                return Err(Report::new(
-                    InferencerBindingValidationError::MissingStateOutput {
-                        node: processor.name.clone(),
-                        tensor: state.output.clone(),
-                    },
-                ));
-            }
-        }
         self.validate_direction_binding_names(
             processor,
             TensorDirection::Input,
             processor
                 .inputs
                 .iter()
-                .map(|mapping| mapping.tensor.as_str())
-                .chain(processor.state.iter().map(|state| state.input.as_str())),
+                .map(|mapping| mapping.tensor.as_str()),
             &self.inputs,
         )?;
         self.validate_direction_binding_names(
@@ -282,8 +265,8 @@ impl OnnxModelMetadata {
             processor
                 .output_schema
                 .iter()
-                .map(|declaration| declaration.tensor.as_str())
-                .chain(processor.state.iter().map(|state| state.output.as_str())),
+                .chain(saved_outputs(processor))
+                .map(|declaration| declaration.tensor.as_str()),
             &self.outputs,
         )
     }
@@ -566,15 +549,16 @@ impl SessionServiceImpl {
                 node: processor.name.clone(),
             },
         )?;
-        if !processor.state.is_empty() {
-            let mut shapes = Vec::with_capacity(processor.state.len());
-            for binding in &processor.state {
-                let elements = binding
-                    .schema
-                    .fixed_element_count()
-                    .ok_or_else(|| Report::new(InferencerBindingValidationError::StateSnapshot))?;
+        if let Some(state) = &processor.state {
+            // Registry validation proved every SAVE output carries exactly its field's tensor.
+            let mut shapes = Vec::with_capacity(state.save.len());
+            for save in &state.save {
+                let elements =
+                    save.output.schema.fixed_element_count().ok_or_else(|| {
+                        Report::new(InferencerBindingValidationError::StateSnapshot)
+                    })?;
                 shapes.push((
-                    u64::try_from(binding.schema.dimensions.len())
+                    u64::try_from(save.output.schema.dimensions.len())
                         .change_context(InferencerBindingValidationError::StateSnapshot)?,
                     u64::try_from(elements)
                         .change_context(InferencerBindingValidationError::StateSnapshot)?,
@@ -683,26 +667,11 @@ impl SessionServiceImpl {
             )?;
         }
 
-        for state in &processor.state {
-            for (direction, port, tensors) in [
-                (
-                    TensorDirection::Input,
-                    state.input.as_str(),
-                    &model_metadata.inputs,
-                ),
-                (
-                    TensorDirection::Output,
-                    state.output.as_str(),
-                    &model_metadata.outputs,
-                ),
-            ] {
-                let model_type = tensors
-                    .get(port)
-                    .verified("binding names proved every state port exists");
-                model_type.validate_declared_schema(processor, direction, port, &state.schema)?;
-            }
-        }
-        for declaration in &processor.output_schema {
+        for declaration in processor
+            .output_schema
+            .iter()
+            .chain(saved_outputs(processor))
+        {
             let model_type = model_metadata.outputs.get(&declaration.tensor).verified(
                 "validate_binding_names above rejected any mapping this metadata does not carry",
             );
@@ -1387,9 +1356,11 @@ mod tests {
             inputs: vec![nervix_models::InferencerTensorMapping {
                 tensor: "matrix".to_string(),
                 schema: matrix.clone(),
-                expression: nervix_models::Expression::Literal(nervix_models::Literal::Null),
+                source: nervix_models::InferencerInputSource::Expression(
+                    nervix_models::Expression::Literal(nervix_models::Literal::Null),
+                ),
             }],
-            state: Vec::new(),
+            state: None,
             output_schema: vec![nervix_models::InferencerTensorDeclaration {
                 tensor: "transformed".to_string(),
                 schema: matrix,
@@ -1592,7 +1563,7 @@ mod tests {
             file: "model.onnx".to_string(),
             working_memory: nervix_models::InferencerWorkingMemory::Released,
             inputs: Vec::new(),
-            state: Vec::new(),
+            state: None,
             output_schema: Vec::new(),
             mode: AckMode::Attached,
             filter_where: None,
@@ -1723,9 +1694,11 @@ mod tests {
             inputs: vec![nervix_models::InferencerTensorMapping {
                 tensor: "matrix".to_string(),
                 schema: matrix.clone(),
-                expression: nervix_models::Expression::Literal(nervix_models::Literal::Null),
+                source: nervix_models::InferencerInputSource::Expression(
+                    nervix_models::Expression::Literal(nervix_models::Literal::Null),
+                ),
             }],
-            state: Vec::new(),
+            state: None,
             output_schema: vec![nervix_models::InferencerTensorDeclaration {
                 tensor: "transformed".to_string(),
                 schema: matrix,

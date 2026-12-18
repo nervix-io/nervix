@@ -18,11 +18,12 @@ use ahash::{HashMap, HashSet};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     AckMode, CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy,
-    CreateParametrizer, FlushPolicy, InferencerExecutionMode, InferencerTensorDeclaration,
-    InferencerTensorMapping, Model, ModelKind, ModelName, NodeRef, ParametrizerName,
-    ProcessorInputWhere, ProcessorInputs, ProcessorOutput as ModelProcessorOutput,
-    ProcessorOutputs as ModelProcessorOutputs, RelayName, ResolvedParametrization, ResourceName,
-    ScheduledNodes, SchemaFingerprint, WindowBound,
+    CreateInferencer, CreateParametrizer, CreateSchema, FieldName, FlushPolicy,
+    InferencerExecutionMode, InferencerTensorDeclaration, Model, ModelKind, ModelName, NodeRef,
+    ParametrizerName, ProcessorInputWhere, ProcessorInputs,
+    ProcessorOutput as ModelProcessorOutput, ProcessorOutputs as ModelProcessorOutputs, RelayName,
+    ResolvedParametrization, ResourceName, ScheduledNodes, SchemaFingerprint, SchemaName,
+    WindowBound,
 };
 use nervix_primitives::sync::Arc;
 
@@ -119,7 +120,9 @@ pub(crate) enum ParametrizedProcessorOperationSpec {
         /// What every branch's session keeps of a model run's working memory, as the inferencer
         /// states it.
         working_memory: nervix_models::InferencerWorkingMemory,
-        inputs: Vec<InferencerTensorMapping>,
+        /// The model inputs the VM evaluates for every message, in written order; a model input
+        /// that reads a state field whole is a port of `state`.
+        inputs: Vec<InferencerMessageInputPlan>,
         state: Option<InferencerStatePlan>,
         output_schema: Vec<InferencerTensorDeclaration>,
         /// One message at a time, or one call per group of messages when the tensors declare
@@ -136,9 +139,22 @@ pub(crate) enum ParametrizedProcessorOperationSpec {
     },
 }
 
-/// A validated fixed state port pair. Initial expressions are materialized during node binding.
+/// One model input the VM evaluates for every admitted message.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct InferencerMessageInputPlan {
+    pub(crate) tensor: String,
+    pub(crate) schema: nervix_models::InferencerTensorSchema,
+    pub(crate) expression: nervix_models::Expression,
+}
+
+/// One validated state field: the model input that reads it whole, the model output `SAVE` takes
+/// its next value from, its fixed tensor and its `INITIALIZE` value. Initial expressions are
+/// materialized during node binding.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct InferencerStatePortPlan {
+    pub(crate) field: FieldName,
+    /// Whether the state schema declares the field sensitive.
+    pub(crate) sensitive: bool,
     pub(crate) input: String,
     pub(crate) output: String,
     pub(crate) schema: nervix_models::InferencerTensorSchema,
@@ -146,7 +162,8 @@ pub(crate) struct InferencerStatePortPlan {
     pub(crate) initial: nervix_models::InferencerStateInitial,
 }
 
-/// The static state footprint and ordered port pairs of one concrete inferencer branch.
+/// The static state footprint and the fields of one concrete inferencer branch, in the state
+/// schema's field order.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct InferencerStatePlan {
     pub(crate) bindings: Vec<InferencerStatePortPlan>,
@@ -166,11 +183,14 @@ impl InferencerStatePlan {
         }))
     }
 
-    /// Read the declared footprint without cloning INITIAL expressions or constructing a plan.
-    pub(crate) fn bytes_from_validated(bindings: &[nervix_models::InferencerStateBinding]) -> u64 {
+    /// Read the declared footprint without cloning INITIALIZE expressions or constructing a plan.
+    /// Validation proved every `SAVE` output carries exactly its field's tensor.
+    pub(crate) fn bytes_from_validated(
+        state: Option<&nervix_models::InferencerStateDeclaration>,
+    ) -> u64 {
         let mut bytes_per_branch = 0u64;
-        for binding in bindings {
-            let (_, bytes) = Self::port_layout(&binding.schema);
+        for save in state.iter().flat_map(|state| &state.save) {
+            let (_, bytes) = Self::port_layout(&save.output.schema);
             bytes_per_branch = bytes_per_branch
                 .checked_add(bytes)
                 .verified("registry state validation checked the combined branch state byte count");
@@ -191,24 +211,49 @@ impl InferencerStatePlan {
         (elements, bytes)
     }
 
-    fn from_validated(bindings: &[nervix_models::InferencerStateBinding]) -> Option<Self> {
-        if bindings.is_empty() {
-            return None;
-        }
+    /// The plan of `inferencer`'s validated state, its fields in `schemas`' order of the state
+    /// schema: registry validation proved every field is initialized, saved and read exactly once
+    /// at exactly its tensor type.
+    fn from_validated(
+        inferencer: &CreateInferencer,
+        schemas: &HashMap<SchemaName, CreateSchema>,
+    ) -> Option<Self> {
+        let state = inferencer.state.as_ref()?;
+        let schema = schemas
+            .get(&state.schema)
+            .verified("registry validation requires the state schema an inferencer names");
         let mut bytes_per_branch = 0u64;
-        let bindings = bindings
+        let bindings = schema
+            .fields
             .iter()
-            .map(|binding| {
-                let (elements, bytes) = Self::port_layout(&binding.schema);
+            .map(|field| {
+                let save = state
+                    .save
+                    .iter()
+                    .find(|save| save.field == field.name)
+                    .verified("registry validation proved SAVE sets every state field");
+                let initial = state
+                    .initialize
+                    .iter()
+                    .find(|entry| entry.field == field.name)
+                    .verified("registry validation proved INITIALIZE sets every state field");
+                let input = inferencer
+                    .inputs
+                    .iter()
+                    .find(|input| input.state_field() == Some(&field.name))
+                    .verified("registry validation proved one model input reads every state field");
+                let (elements, bytes) = Self::port_layout(&save.output.schema);
                 bytes_per_branch = bytes_per_branch.checked_add(bytes).verified(
                     "registry state validation checked the combined branch state byte count",
                 );
                 InferencerStatePortPlan {
-                    input: binding.input.clone(),
-                    output: binding.output.clone(),
-                    schema: binding.schema.clone(),
+                    field: field.name.clone(),
+                    sensitive: field.sensitive,
+                    input: input.tensor.clone(),
+                    output: save.output.tensor.clone(),
+                    schema: save.output.schema.clone(),
                     elements,
-                    initial: binding.initial.clone(),
+                    initial: initial.value.clone(),
                 }
             })
             .collect();
@@ -216,6 +261,23 @@ impl InferencerStatePlan {
             bindings,
             bytes_per_branch,
         })
+    }
+}
+
+impl InferencerMessageInputPlan {
+    /// The model inputs of `inferencer` the VM evaluates, in written order.
+    fn of_validated(inferencer: &CreateInferencer) -> Vec<Self> {
+        inferencer
+            .inputs
+            .iter()
+            .filter_map(|input| {
+                input.expression().map(|expression| Self {
+                    tensor: input.tensor.clone(),
+                    schema: input.schema.clone(),
+                    expression: expression.clone(),
+                })
+            })
+            .collect()
     }
 }
 
@@ -265,6 +327,27 @@ impl ParametrizedProcessorSpec {
         }
         relays
     }
+}
+
+/// Every internal schema an inferencer of one set of validated Models names for its state, keyed
+/// by its name.
+fn state_schema_declarations(nodes: &[PlannedModel]) -> HashMap<SchemaName, CreateSchema> {
+    let named = nodes
+        .iter()
+        .filter_map(|planned| match &planned.model {
+            Model::Inferencer(inferencer) => inferencer.state.as_ref().map(|state| &state.schema),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+    let mut schemas = HashMap::default();
+    for planned in nodes {
+        if let Model::Schema(schema) = &planned.model
+            && named.contains(&schema.name)
+        {
+            schemas.insert(schema.name.clone(), schema.clone());
+        }
+    }
+    schemas
 }
 
 /// Every parametrizer one set of validated Models declares, keyed by its name.
@@ -395,6 +478,7 @@ pub(crate) fn parametrized_node_specs_from_models(
 ) -> ParametrizedNodeSpecs {
     let nodes = nodes.collect::<Vec<_>>();
     let parametrizers = parametrizer_declarations(nodes.iter().map(|planned| &planned.model));
+    let schemas = state_schema_declarations(&nodes);
     let mut processors = Vec::new();
 
     for PlannedModel {
@@ -559,8 +643,8 @@ pub(crate) fn parametrized_node_specs_from_models(
                         resource_version: inferencer.resource_version,
                         file: inferencer.file.clone(),
                         working_memory: inferencer.working_memory,
-                        inputs: inferencer.inputs.clone(),
-                        state: InferencerStatePlan::from_validated(&inferencer.state),
+                        inputs: InferencerMessageInputPlan::of_validated(inferencer),
+                        state: InferencerStatePlan::from_validated(inferencer, &schemas),
                         output_schema: inferencer.output_schema.clone(),
                         mode: inferencer.execution_mode().verified(
                             "registry validation refuses an inferencer whose tensors derive no \

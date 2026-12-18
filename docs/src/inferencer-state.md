@@ -2,11 +2,13 @@
 
 *Plexus, the Nervix graph definition language.*
 
-An inferencer that declares `STATE` runs a model whose state lives between invocations: a recurrent
-detector, a forecaster whose residual is the score, a streaming model with a key-value cache. The
-model carries that state as explicit ports. Each `STATE` entry pairs a model input with the output
-that produces its successor, and Nervix carries the tensors from one message of a branch
-to the next. This chapter defines that contract end to end: who owns each piece of the carried
+An inferencer that declares `STATE SCHEMA` runs a model whose state lives between invocations: a
+recurrent detector, a forecaster whose residual is the score, a streaming model with a key-value
+cache. The model carries that state as explicit ports, and the inferencer names it with the fields
+of an internal schema. `INITIALIZE` gives every field of a fresh branch its first value, an
+`INPUTS` binding `state.<field>` hands a field to a model input, and `SAVE` names the model output
+that holds each field's next value. Nervix carries the record from one message of a branch to the
+next. This chapter defines that contract end to end: who owns each piece of the carried
 state, what is durable and what is not, how a published generation becomes a snapshot, a replica
 copy, a handoff transfer and an archive section, which identity fences out every earlier
 declaration, and what each kind of failure leaves behind.
@@ -20,12 +22,13 @@ releases its input acknowledgements once its output is dispatched. The state the
 every input admitted before its last durable copy, and recovery can skip inputs admitted after it.
 A path through an inferencer is at least once.
 
-There is one inferencer implementation, and `STATE` is a variation of it, not a second path. Every
-inferencer runs its model once for each batch it admits, before any route, and `STATE` makes that
-run go one message at a time and carry the tensors from message to message.
+There is one inferencer implementation, and carried state is a variation of it, not a second path.
+Every inferencer runs its model once for each batch it admits, before any route, and a
+`STATE SCHEMA` makes that run go one message at a time and carry the record from message to
+message.
 
 This chapter describes the architecture. [Inferencer](./processors.md#inferencer) owns the Plexus
-statements and the user-facing account of execution, state tensors and inspection; [Shutdown And
+statements and the user-facing account of execution, carried state and inspection; [Shutdown And
 Recovery](./shutdown.md) owns the shutdown phases and what each kind of ending keeps; [Backup And
 Restore](./backup-and-restore.md) owns the archive's statements, sections and limits.
 
@@ -33,13 +36,13 @@ Restore](./backup-and-restore.md) owns the archive's statements, sections and li
 
 | Layer | Owner | What it owns |
 | --- | --- | --- |
-| Vocabulary | Inferencer Models and state facts | The `STATE` declaration: ordered port pairs, fixed dense `F32` shapes and `INITIAL` values; `InferencerModelFingerprint`, the identity of one model binding and its declarations; the typed state summary a description reports; the reset causes a forced recovery records. |
-| Language | Plexus | The `STATE` block of `CREATE INFERENCER`, its canonical text and completion, `SHOW CREATE INFERENCER`, `DESCRIBE INFERENCER` and `SHOW INFERENCER ... STATE`, lowered into Models. |
+| Vocabulary | Inferencer Models and state facts | The state declaration: the state schema's name, the `INITIALIZE` value and the `SAVE` output of every field, and the `INPUTS` bindings that read a field whole; `InferencerModelFingerprint`, the identity of one model binding and its declarations; the typed state summary a description reports; the reset causes a forced recovery records. |
+| Language | Plexus | The `STATE SCHEMA`, `INITIALIZE` and `SAVE` clauses of `CREATE INFERENCER` and its `state.<field>` input bindings, their canonical text and completion, `SHOW CREATE INFERENCER`, `DESCRIBE INFERENCER` and `SHOW INFERENCER ... STATE`, lowered into Models. |
 | Engines and infrastructure | The inferencer snapshot frame (`src/inferencer_state_snapshot.rs`) | The one current frame: its signature, the revision, the branch incarnation, ordered tensor shapes and exact float bits, the conservative footprint every bound is derived from, and typed refusals of a frame it does not recognize. |
 | Engines and infrastructure | The runtime state store | Writing a snapshot under its placement, the durability barrier, the latest-snapshot index, and removing snapshots of a replaced placement. |
 | Engines and infrastructure | The interconnect | The branch-local runtime-state kind tag `6`, its placement envelope, checkpoint descriptions and bulk fetches, unit observation for descriptions and owner pages for state inspection. |
 | Engines and infrastructure | The backup archive | The inferencer state descriptor and the raw `state.bin` section of ordered little-endian `F32` bits. |
-| Decisions | Registry validation and planning | Distinct model ports, fixed state shapes, deterministic exact `INITIAL` types, the derived snapshot bound, the model fingerprint computed once per scheduled revision, the typed state plan and the archive plan a restore must match. |
+| Decisions | Registry validation and planning | The state schema reference and its field types, complete `INITIALIZE` and `SAVE` coverage, exact port shapes, distinct model ports, deterministic `INITIALIZE` values of each field's exact type, the derived snapshot bound, the model fingerprint computed once per scheduled revision, the typed state plan and the archive plan a restore must match. |
 | Data plane | The branch task | The branch's native session and carried tensors, the model run of each admitted batch, installing successors and publishing a generation after each batch that advanced the state. |
 | Data plane | The shared periodic branch-state owner | The published generations of one branch, their revision sequence, replica progress, checkpoint-catalog registration, and persistence through the inferencer snapshot codec. |
 | Data plane | The snapshot task and the replica poll task | Persisting the newest publication on the snapshot interval and once more when the branch stops, announcing it, and fetching newer checkpoints onto replicas. |
@@ -54,15 +57,15 @@ codec and every transfer act on those typed values.
 
 ## Branch Ownership
 
-Every branch of an inferencer has its own native ONNX session and, with `STATE`, its own
-carried tensors. The branch task owns both and is the only task that changes them. The session
+Every branch of an inferencer has its own native ONNX session and, with `STATE SCHEMA`, its own
+carried record. The branch task owns both and is the only task that changes them. The session
 keeps working memory from one model run to the next only under `WORKING MEMORY RETAINED`; see
 [Working memory](./processors.md#working-memory). Carried state never lives there: it enters a
 run as model input and leaves as model output. A session is
 loaded on the branch's first admitted batch from the one resource version the inferencer pins,
 behind the node's data-path semaphore; held permits make the branch wait, because it already holds
 the batch that needs the session. Every branch shares the inferencer's prepared definition: its ports, its
-execution mode and the initial generation of its `STATE`. A model run moves the session into an
+execution mode and the initial generation `INITIALIZE` declares. A model run moves the session into an
 admitted job behind the node's data-path semaphore, and the job hands it back with the run's
 outcome, so no lock guards it; a job withdrawn while it waits for a permit hands it back too. See [Execution](./processors.md#execution) and [Executor Admission And
 Draining](./execution-primitives.md#executor-admission-and-draining).
@@ -102,7 +105,7 @@ Arrow. Route construction never reads a state port.
 ### Initialization
 
 Preparing the inferencer for a processor revision materializes the initial generation once, before
-the plan is published: zeros, or each entry's constant `INITIAL` value, evaluated by the VM as a
+the plan is published: zeros, or each field's constant `INITIALIZE` value, evaluated by the VM as a
 configuration constant and checked against the declared shape. The bound is checked before any
 tensor is allocated. Every new branch starts from that shared generation.
 The node counts this backing once while a branch or snapshot holds it as carried state.
@@ -151,7 +154,7 @@ stored under, and its tensors must have exactly the declared shapes. The branch 
 snapshot's incarnation with its own:
 
 - the same incarnation: the branch continues from the restored generation;
-- another incarnation, or no snapshot: the branch starts from `INITIAL`, and a generation left by an
+- another incarnation, or no snapshot: the branch starts from `INITIALIZE`, and a generation left by an
   earlier incarnation is withdrawn by publishing an empty generation, so a returning key never reads
   its predecessor's tensors.
 
@@ -163,7 +166,7 @@ after a restart.
 
 A branch evicted for its `TTL` or its branch limit discards its tensors and publishes an empty
 final generation before its replication route retires. A returning key therefore starts from
-`INITIAL`, as a window does, and quiet keys never accumulate state. Dropping the inferencer removes
+`INITIALIZE`, as a window does, and quiet keys never accumulate state. Dropping the inferencer removes
 its stored snapshots.
 
 ## Identity
@@ -175,14 +178,16 @@ instance, and the runtime state `Inferencer { schema, model }`.
 - `schema` is the fingerprint of the schemas the inferencer's records are laid out by, as for every
   schema-bound state.
 - `model` is the `InferencerModelFingerprint`: a SHA-256 digest, from the `nervix-crypto` boundary,
-  over the resource, the pinned version, the file and the complete ordered `STATE` declarations,
-  their `INITIAL` expressions included. The decision layer computes it once for the scheduled
+  over the resource, the pinned version, the file, the complete state declaration (the state
+  schema's name, every `INITIALIZE` value and every `SAVE` output) and the `INPUTS` bindings that
+  read state. The decision layer computes it once for the scheduled
   revision. It is a non-security cache and placement identity, recorded in the [classification
   register](./cryptography.md#classification-register).
 
 A stateless inferencer has no model fingerprint and no state placement. A rebinding to another
-version, a different file, a redeclared `STATE` or a change of the inferencer's schemas therefore
-addresses a placement that has no snapshot, and every branch starts from `INITIAL`. Applying the
+version, a different file, a redeclared state, or a change of the inferencer's schemas, the state
+schema included, therefore addresses a placement that has no snapshot, and every branch starts
+from `INITIALIZE`. Applying the
 committed schedule of a running domain removes snapshots under a replaced fingerprint, so a restart
 never reopens them. A node that did not apply that schedule while the domain ran keeps them until it
 does. See [Checkpoint Identity](./shutdown.md#checkpoint-identity).
@@ -195,7 +200,8 @@ next revision of its placement, and a restored branch continues from the revisio
 ### The Frame
 
 A snapshot is the 16-byte signature `INFERENCER STATE` followed by an rkyv archive of the revision
-and, for a branch that has state, its incarnation and one entry per `STATE` declaration in order:
+and, for a branch that has state, its incarnation and one entry per state field, in the state
+schema's field order:
 the tensor's shape and its values, every `F32` bit preserved, signed zeros and NaN payloads
 included. An evicted branch's snapshot carries no branch. A frame with another signature fails with
 an instruction to recreate the stored state; there is no second frame version and no conversion.
@@ -211,7 +217,7 @@ The bytes one branch's state occupies follow from the declared shapes: four byte
 element. The snapshot footprint adds the frame's fixed header and, for each tensor, its shape axes
 and the descriptors encoding and decoding hold. A declaration must fit one runtime snapshot
 section, the executor's `snapshot_section_bytes` operation limit of 8 MiB. `CREATE INFERENCER`
-checks the derived footprint before storing the inferencer, and preparing `INITIAL` checks it again
+checks the derived footprint before storing the inferencer, and preparing `INITIALIZE` checks it again
 before the processor plan is published. The bound derives from that section size; inferencer state
 has no limit or setting of its own. Total memory is the per-branch bytes times the live branches,
 which the parametrizer's `MAX BRANCHES` bounds. See [Capacity Planning](./capacity-planning.md).
@@ -277,10 +283,10 @@ then starts:
 | What survives of a branch | The branch continues from | The unit's transition in `SHOW CLUSTER STATUS` |
 | --- | --- | --- |
 | A valid snapshot on the destination or another assigned node | The newest of them | No inferencer reset for this branch |
-| No snapshot | `INITIAL` | `state_recovery=reset` with `resets=inferencer:missing_checkpoint` |
-| Only snapshots that fail validation | `INITIAL` | `state_recovery=reset` with `resets=inferencer:invalid_checkpoint` |
-| Two different snapshots at the newest revision | `INITIAL` | `state_recovery=reset` with `resets=inferencer:conflicting_checkpoint` |
-| No branch lifecycle either, as after losing an owner without a replica | `INITIAL` for every branch | `state_recovery=reset`, with `resets` naming `branch_lifecycle:missing_checkpoint` and `inferencer:expired_branch_metadata` |
+| No snapshot | `INITIALIZE` | `state_recovery=reset` with `resets=inferencer:missing_checkpoint` |
+| Only snapshots that fail validation | `INITIALIZE` | `state_recovery=reset` with `resets=inferencer:invalid_checkpoint` |
+| Two different snapshots at the newest revision | `INITIALIZE` | `state_recovery=reset` with `resets=inferencer:conflicting_checkpoint` |
+| No branch lifecycle either, as after losing an owner without a replica | `INITIALIZE` for every branch | `state_recovery=reset`, with `resets` naming `branch_lifecycle:missing_checkpoint` and `inferencer:expired_branch_metadata` |
 
 A promoted replica holds at least the generation it last fetched. A former owner that returns is
 fenced by the committed schedule and runs none of the recovered branches. See [When The Former Owner
@@ -298,7 +304,7 @@ A backup carries each branch's tensors as a descriptor and a raw section:
   domain and inferencer names, the scheduled unit, the schema and model fingerprints, the typed
   branch key and its fingerprint, the nonzero branch incarnation, the revision, the ordered shapes
   and the raw section's exact length and digest;
-- `state.bin` beside it concatenates the tensors in `STATE` declaration order, each row-major, as
+- `state.bin` beside it concatenates the fields in the state schema's field order, each row-major, as
   little-endian `F32` bit patterns.
 
 A quiesced cut forces each branch to publish and captures that generation; `WITHOUT PAUSE` captures
@@ -320,13 +326,15 @@ Restored branches start from those tensors at `RESUME` and at a later `START`. S
 
 ## Rebinding And Redeclaration
 
-A tensor-state lifetime belongs to one model binding and one `STATE` declaration. `REBIND RESOURCE`
-to a different version starts every branch from its declared `INITIAL`, even when the new version
+A carried-state lifetime belongs to one model binding and one state declaration. `REBIND RESOURCE`
+to a different version starts every branch from its `INITIALIZE`, even when the new version
 holds identical ONNX bytes, because the version is part of the fingerprint. Uploading a newer
 version alone, rebinding to the version already pinned, and a rebinding the leader rejects because
 the model does not match its declaration leave the existing tensors in place. Dropping and
-recreating the inferencer with another `STATE` declaration starts from that declaration's
-`INITIAL`. A rebinding keeps its `ENTITY_PAUSE` classification. No state is migrated between
+recreating the inferencer with another state declaration starts from that declaration's
+`INITIALIZE`. A change to the state schema is a change of the inferencer's schemas: the schema is a
+dependency of the inferencer, so an alteration that leaves the declaration invalid is refused, and
+a valid one starts every branch from `INITIALIZE`. A rebinding keeps its `ENTITY_PAUSE` classification. No state is migrated between
 bindings. See [Classification And State
 Effects](./resource-versions.md#classification-and-state-effects).
 
@@ -358,8 +366,8 @@ effects need an emitter whose writes are idempotent.
 
 | Signal | What it shows |
 | --- | --- |
-| `DESCRIBE INFERENCER <name>` | The pinned resource version and file, the working memory, the execution mode, the `INPUTS`, `STATE` and `OUTPUT SCHEMA` declarations, the static state bytes per branch, the parametrization and routes, and per unit its owner and replicas, the branches in its published state and their native tensor bytes (also shown as `private state bytes`), and publication, persistence and replica progress, rendered as text; any node serves it by asking the unit owners for their typed facts |
-| `SHOW INFERENCER <name> STATE` | Through the shared state inspection envelope: one `header` row per selected branch with its fingerprint, incarnation, publication and persisted revisions, tensor bytes, replica counts and persistence stage, then one section per `STATE` entry with its ports, shape and values |
+| `DESCRIBE INFERENCER <name>` | The pinned resource version and file, the working memory, the execution mode, the static state bytes per branch, the state schema and each state field's type, `INITIALIZE` value, reading input and `SAVE` output, the complete declaration, the parametrization and routes, and per unit its owner and replicas, the branches in its published state and their native tensor bytes (also shown as `private state bytes`), and publication, persistence and replica progress, rendered as text; any node serves it by asking the unit owners for their typed facts |
+| `SHOW INFERENCER <name> STATE` | Through the shared state inspection envelope: one `header` row per selected branch with its fingerprint, incarnation, publication and persisted revisions, tensor bytes, replica counts and persistence stage, then the `state` section: one row per branch with one typed column per state field |
 | Metrics | `nervix_inferencer_state_bytes`, `nervix_inferencer_snapshot_failures_total`, `nervix_inferencer_restored_branches_total` and `nervix_inferencer_reset_branches_total` per unit |
 | `SHOW CLUSTER STATUS` | A forced recovery's `state_recovery` outcome and the `inferencer` component it reset, with the cause |
 | Server log | A failed snapshot publication or persistence at `warn`, at most once per unit per snapshot interval |
@@ -368,8 +376,9 @@ Both reads are read-only. A description reads published generations and owner ob
 state read pages the immutable generation each selected branch published. Neither takes a branch's
 execution lane, requests publication or advances a snapshot. Revisions are branch-local: a unit's
 revision at a stage is the highest branch revision observed there, not a checkpoint of every
-branch. State values never appear in logs, errors or `DESCRIBE`, and a state read redacts the
-`values` cell when any input or branch-key field is sensitive. See [Inspect inference configuration
+branch. State values never appear in logs, errors or `DESCRIBE`, and a state read redacts a field's
+cell when the field is declared `SENSITIVE`, and every field's cell when any input or branch-key
+field is sensitive. See [Inspect inference configuration
 and state](./processors.md#inspect-inference-configuration-and-state), [Inspect Carried Inference
 State](./processors.md#inspect-carried-inference-state) and [Inferencer
 State](./metrics-and-observability.md#inferencer-state).
@@ -378,11 +387,11 @@ State](./metrics-and-observability.md#inferencer-state).
 
 Nervix guarantees:
 
-1. **One implementation.** An inferencer with `STATE` runs through the same admission-time run as
-   every inferencer; `STATE` adds only one-message-at-a-time execution, the refusal of `BATCH` and
-   the carried tensors.
+1. **One implementation.** An inferencer with `STATE SCHEMA` runs through the same admission-time
+   run as every inferencer; carried state adds only one-message-at-a-time execution, the refusal of
+   `BATCH` and the carried record.
 2. **Arrival order per branch.** Each branch applies its messages to its state in arrival order,
-   one model call per message, and all successors advance together.
+   one model call per message, and every field advances together from the outputs `SAVE` names.
 3. **A failed message changes nothing.** A message the model refuses, that fails alone, or that
    fails because its batch's outputs cannot be joined leaves the state as the preceding accepted
    message left it, and a filtered row never reaches the model.
@@ -391,7 +400,7 @@ Nervix guarantees:
 5. **Bit-exact transport.** Every snapshot, replica copy, handoff transfer, archive section and
    restore preserves each tensor's shape and every `F32` bit.
 6. **No state across identities.** A tensor-state lifetime is never reopened under another model
-   binding, `STATE` declaration, schema or branch incarnation.
+   binding, state declaration, schema or branch incarnation.
 7. **Nothing lost by a planned move or a graceful stop.** A planned handoff carries the state of
    every input the source admitted, and a graceful stop persists the final generation before it
    completes.
@@ -401,13 +410,13 @@ Nervix does not provide, and these limits apply:
 - **Exactly-once state updates.** See [Replay, Skips And Duplicates](#replay-skips-and-duplicates).
 - **Updates after the last durable copy** are skipped after a restart or an owner loss.
 - **Loss of state without a surviving copy.** A branch whose snapshots were only on a lost owner
-  restarts from `INITIAL`, with the reset reported.
-- **State across model versions.** A rebinding to another version always starts from `INITIAL`.
+  restarts from `INITIALIZE`, with the reset reported.
+- **State across model versions.** A rebinding to another version always starts from `INITIALIZE`.
 - **Dense `F32` state with fixed axes**, within one 8 MiB snapshot section per branch.
-- **No batched stateful execution.** A `STATE` inferencer cannot declare `BATCH`.
-- **No reset command.** Rebinding, redeclaration and eviction start fresh state; Nervix has no
-  statement that resets an inferencer's tensors.
-- **Evicted branches lose their state.** A key that returns after eviction starts from `INITIAL`.
+- **No batched stateful execution.** A stateful inferencer cannot declare `BATCH`.
+- **No reset command.** Rebinding, redeclaration, a state schema change and eviction start fresh
+  state; Nervix has no statement that resets an inferencer's record.
+- **Evicted branches lose their state.** A key that returns after eviction starts from `INITIALIZE`.
 - **An enforced stop** keeps the last snapshot taken before it, not the state at the moment of the
   stop.
 
@@ -421,13 +430,14 @@ nodes with interleaved records of two branches, and through checks over the prod
 | One implementation, arrival order and branch isolation | `inferencer_admission.feature` "Routes with different FLUSH policies receive the result of one model run"; `inferencer_state.feature` "Stateful inference carries one ordered sum per branch across independent routes" |
 | A failed message changes nothing | `inferencer_state.feature` "A model refusal preserves the preceding state and routes the original input" and "Unparametrized inference skips filtered and failed inputs without advancing its constant initial state"; `inferencer_admission.feature` "A row the model refuses fails alone while the rows around it are delivered"; the owner test `messages_that_fail_because_their_jobs_outputs_cannot_be_joined_leave_the_carried_state`, for a batch that runs as several jobs whose outputs cannot be joined |
 | Restart and graceful stop | `inferencer_state.feature` "Stateful inferencer snapshots preserve interleaved branch sums across a cluster restart"; `inferencer_state_lifecycle.feature` "Stateful inference resumes both interleaved branch sums after STOP and START"; `inferencer_state_handoff.feature` "A graceful cluster stop writes the final inference generation of both branches" |
-| No state across identities | `inferencer_state_lifecycle.feature` "Recreating an inferencer starts both branch sums from INITIAL", "TTL eviction starts returning inferencer branches from INITIAL" and "Capacity eviction cannot restore a previous inferencer lifetime after restart"; `inferencer_state_rebinding.feature` "Rebinding resets both branches while uploads, unchanged versions and refused models preserve them" |
+| No state across identities | `inferencer_state_lifecycle.feature` "Recreating an inferencer starts both branch sums from INITIALIZE", "TTL eviction starts returning inferencer branches from INITIALIZE" and "Capacity eviction cannot restore a previous inferencer lifetime after restart"; `inferencer_state_rebinding.feature` "Rebinding resets both branches while uploads, unchanged versions and refused models preserve them" |
 | Planned handoff | `inferencer_state_handoff.feature` "Relocating a stateful inferencer moves both branch sums exactly", "A drained owner hands both inferencer branch sums to its successor" and "An entity-paused alteration upstream of a stateful inferencer keeps both branch sums"; the Shuttle check `shuttle_inferencer_publication_keeps_captured_tensors_stable_through_handoff_freeze`; the owner tests `a_handoff_carries_an_inferencer_publication_newer_than_its_stored_snapshot` and `a_handoff_without_a_routed_inferencer_state_carries_the_stored_snapshot` |
-| Owner loss and fencing | `inferencer_state_lifecycle.feature` "A promoted inference replica continues both branches from at least their confirmed checkpoints"; `inferencer_state_handoff.feature` "Losing the owner without a replica restarts both branches from INITIAL and reports the lost lifecycle" and "A returning former owner is fenced and receives its successor's sums when ownership moves back"; the owner test `forced_recovery_resets_an_inferencer_branch_without_surviving_tensors_to_initial`, for a branch whose lifecycle survives without its tensors; the [`stateful` chaos scenarios](./cluster-chaos.md#stateful), whose `chaos_running` count after the fault must hold at least each branch's records before the milestone |
+| Owner loss and fencing | `inferencer_state_lifecycle.feature` "A promoted inference replica continues both branches from at least their confirmed checkpoints"; `inferencer_state_handoff.feature` "Losing the owner without a replica restarts both branches from INITIALIZE and reports the lost lifecycle" and "A returning former owner is fenced and receives its successor's sums when ownership moves back"; the owner test `forced_recovery_resets_an_inferencer_branch_without_surviving_tensors_to_initial`, for a branch whose lifecycle survives without its tensors; the [`stateful` chaos scenarios](./cluster-chaos.md#stateful), whose `chaos_running` count after the fault must hold at least each branch's records before the milestone |
 | Acknowledgements | `inferencer_state_acknowledgement.feature` "A stateful inferencer acknowledges every record of the batches it admits", "Records a promoted inference replica emits are acknowledged to their source" and "A stateful inferencer's source stays unacknowledged until its emitter's broker takes the results" |
 | Replica transfer under partition | The Turmoil scenario `transport::materialized::inferencer_branch_state_transfers_reconnect_to_the_replacement_owner` |
 | Backup and restore | `inferencer_backup.feature`; the Shuttle check `shuttle_a_forced_inferencer_publication_holds_every_row_acknowledged_before_the_cut` |
-| The derived bound | `inferencer_state_lifecycle.feature` "An inferencer whose declared state exceeds a snapshot section is refused before storage"; `inferencer_state.feature` "Stateful inference refuses an invalid state declaration before activation" |
+| The derived bound | `inferencer_state_lifecycle.feature` "An inferencer whose declared state exceeds a snapshot section is refused before storage"; `inferencer_named_state.feature` "An incomplete, non-constant or mistyped named state declaration is refused before activation" and "Model inputs read named state fields whole, exactly once and at their exact shape" |
+| Named fields | `inferencer_named_state.feature`: two branches starting from the same nonzero total and resuming their own totals after a restart; a refused call keeping every field of a two-field record whose ports are named unlike its fields; every refusal of an incomplete, non-constant or mistyped declaration, of a missing, repeated or unknown target, of a `SAVE` value that is not a model output and of a mismatched port shape; `SHOW CREATE` and `DESCRIBE`; the state schema as a dependency changed only together with its inferencer |
 | Inspection and redaction | `inferencer_describe.feature`, `inferencer_state_inspection.feature`, and `inferencer_state.feature` "Stateful model diagnostics keep private values out of the server log under trace logging" |
 | Eviction racing replacement | The Shuttle check `shuttle_inferencer_eviction_racing_replacement_keeps_the_successor_route` |
 | Bit-exact representations | The registered Bolero targets `inferencer-state-snapshots`, `inferencer-state-snapshots-malformed`, `inferencer-native-snapshot-projection`, `backup-inferencer-values`, `inferencer-tensor-columns`, `inferencer-describe-envelope` and `interconnect-processor-state-inspection` |

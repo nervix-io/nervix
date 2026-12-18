@@ -7416,9 +7416,9 @@ coverage = "Inference periodic/final checkpoint persistence, restore, branch ret
 examples = 2
 feature = "tests/features/runtime/inferencer_state_lifecycle.feature"
 id = "scenario.inferencer-recreate"
-invariant = "Recreating an inferencer starts both branch sums from INITIAL."
+invariant = "Recreating an inferencer starts both branch sums from INITIALIZE."
 invocation = "scenarios"
-scenario = "Recreating an inferencer starts both branch sums from INITIAL"
+scenario = "Recreating an inferencer starts both branch sums from INITIALIZE"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -7426,9 +7426,9 @@ coverage = "Under scheduling stress: Inference periodic/final checkpoint persist
 examples = 2
 feature = "tests/features/runtime/inferencer_state_lifecycle.feature"
 id = "stress.inferencer-recreate"
-invariant = "Recreating an inferencer starts both branch sums from INITIAL."
+invariant = "Recreating an inferencer starts both branch sums from INITIALIZE."
 invocation = "stress-restore-scenarios"
-scenario = "Recreating an inferencer starts both branch sums from INITIAL"
+scenario = "Recreating an inferencer starts both branch sums from INITIALIZE"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
@@ -7436,9 +7436,9 @@ coverage = "Inference periodic/final checkpoint persistence, restore, branch ret
 examples = 2
 feature = "tests/features/runtime/inferencer_state_lifecycle.feature"
 id = "scenario.inferencer-ttl"
-invariant = "TTL eviction starts returning inferencer branches from INITIAL."
+invariant = "TTL eviction starts returning inferencer branches from INITIALIZE."
 invocation = "scenarios"
-scenario = "TTL eviction starts returning inferencer branches from INITIAL"
+scenario = "TTL eviction starts returning inferencer branches from INITIALIZE"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -7446,9 +7446,9 @@ coverage = "Under scheduling stress: Inference periodic/final checkpoint persist
 examples = 2
 feature = "tests/features/runtime/inferencer_state_lifecycle.feature"
 id = "stress.inferencer-ttl"
-invariant = "TTL eviction starts returning inferencer branches from INITIAL."
+invariant = "TTL eviction starts returning inferencer branches from INITIALIZE."
 invocation = "stress-restore-scenarios"
-scenario = "TTL eviction starts returning inferencer branches from INITIAL"
+scenario = "TTL eviction starts returning inferencer branches from INITIALIZE"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
@@ -8145,9 +8145,9 @@ coverage = "Inference inspection captures replica confirmations through the chec
 examples = 6
 feature = "tests/features/runtime/inferencer_state_inspection.feature"
 id = "scenario.inferencer-inspection"
-invariant = "Stateful inference publishes typed tensor inspection pages with complete branch headers, exact values or whole-value redaction, bounded paging and stale-cut refusal."
+invariant = "Stateful inference publishes typed named-field inspection pages with complete branch headers, exact values or field redaction, bounded paging and stale-cut refusal."
 invocation = "scenarios"
-scenario = "Stateful inference publishes typed tensor inspection pages"
+scenario = "Stateful inference publishes typed named-field inspection pages"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -8155,9 +8155,9 @@ coverage = "Under scheduling stress: inference inspection captures replica confi
 examples = 6
 feature = "tests/features/runtime/inferencer_state_inspection.feature"
 id = "stress.inferencer-inspection"
-invariant = "Stateful inference publishes typed tensor inspection pages with complete branch headers, exact values or whole-value redaction, bounded paging and stale-cut refusal."
+invariant = "Stateful inference publishes typed named-field inspection pages with complete branch headers, exact values or field redaction, bounded paging and stale-cut refusal."
 invocation = "stress-scenarios"
-scenario = "Stateful inference publishes typed tensor inspection pages"
+scenario = "Stateful inference publishes typed named-field inspection pages"
 selections = ["deloxide-stress"]
 
 [[workload]]

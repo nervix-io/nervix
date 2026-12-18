@@ -379,10 +379,10 @@ Every inferencer runs its model once for each admitted batch, before any route, 
 time or, when its tensors declare `BATCH`, one call per group of equally shaped messages; see
 [Execution](processors.md#execution). Every `CREATE INFERENCER` states its working memory right
 after `FILE`, `WORKING MEMORY RELEASED` or `WORKING MEMORY RETAINED`, with no default; see
-[Working memory](processors.md#working-memory). `CREATE INFERENCER` may declare model-carried
-`STATE` between `INPUTS` and `OUTPUT SCHEMA`. The [Inferencer](processors.md#state-tensors) section defines its
-port pairs, fixed tensor shapes, initial expressions, per-branch invocation order and reset
-behavior.
+[Working memory](processors.md#working-memory). `CREATE INFERENCER` may name model-carried
+state with `STATE SCHEMA` between `INPUTS` and `OUTPUT SCHEMA`. The
+[Inferencer](processors.md#carried-state) section defines its schema fields, `INITIALIZE` values,
+`state.<field>` inputs, `SAVE` outputs, per-branch invocation order and reset behavior.
 
 Named placement rules claim directed corridors or use `DOMAIN WIDE` to cover every eligible hop.
 Ordinary rank precedence selects each hop's policy, and validation checks that policy against its

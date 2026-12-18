@@ -1027,13 +1027,20 @@ fn bind_processor_template_programs(
                 output_routes,
                 inputs,
                 output_schema,
+                state,
                 ..
             } => {
                 let tensors = InferencerFilterMapTensors { output_schema };
                 let source_sensitivity = primary_schema.vm_sensitivity();
-                let sensitive = inputs.iter().any(|input| {
-                    expression_reads_sensitive_source(&input.expression, &source_sensitivity)
-                });
+                // A model output derives from every value the model reads, a carried state field
+                // declared sensitive included.
+                let sensitive = state
+                    .iter()
+                    .flat_map(|state| &state.bindings)
+                    .any(|binding| binding.sensitive)
+                    || inputs.iter().any(|input| {
+                        expression_reads_sensitive_source(&input.expression, &source_sensitivity)
+                    });
                 let generated_sensitivity = nervix_vm::SchemaSensitivity::from_sensitive_fields(
                     output_schema
                         .iter()

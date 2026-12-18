@@ -669,10 +669,7 @@ fn processor_page_rows(
         None => 0,
     };
     let count = descriptor.offset.checked_sub(start).ok_or_else(framing)?;
-    let section_bound = match request.processor.kind {
-        nervix_models::ModelKind::Inferencer => payload.len(),
-        _ => ProcessorStateSection::FIXED_SECTION_COUNT,
-    };
+    let section_bound = ProcessorStateSection::FIXED_SECTION_COUNT;
     if count > request.max_rows
         || (request.max_rows == 0 && !descriptor.runs.is_empty())
         || descriptor.more != (descriptor.offset < descriptor.counts.rows)

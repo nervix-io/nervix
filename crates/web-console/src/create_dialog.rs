@@ -284,6 +284,12 @@ pub(crate) enum ChoiceControl {
     ProcessorResourceVersion,
     /// Inserts a live input field into the inferencer `INPUTS` mapping being edited.
     InferencerInputField,
+    /// The internal schema an inferencer's `STATE SCHEMA` names.
+    InferencerStateSchema,
+    /// Lists a field of the inferencer's state schema in its carried state.
+    InferencerStateField,
+    /// The field of the state schema the inferencer `INPUTS` mapping being edited reads whole.
+    InferencerInputStateField,
     /// Inserts a field of the branch's key into the last output assignment.
     ProcessorBranchKeyField,
     /// Inserts a WASM guest's output field, aligned to the route's relay, into the last output
@@ -362,6 +368,9 @@ impl ChoiceControl {
             | Self::ProcessorResource
             | Self::ProcessorResourceVersion
             | Self::InferencerInputField
+            | Self::InferencerStateSchema
+            | Self::InferencerStateField
+            | Self::InferencerInputStateField
             | Self::ProcessorBranchKeyField
             | Self::WasmGuestField => CreateKind::Model(ModelKind::Junction),
         }
@@ -487,6 +496,9 @@ struct ChoiceControls {
     processor_resource: ChoiceControlSignals,
     processor_resource_version: ChoiceControlSignals,
     inferencer_input_field: ChoiceControlSignals,
+    inferencer_state_schema: ChoiceControlSignals,
+    inferencer_state_field: ChoiceControlSignals,
+    inferencer_input_state_field: ChoiceControlSignals,
     processor_branch_key_field: ChoiceControlSignals,
     wasm_guest_field: ChoiceControlSignals,
 }
@@ -565,6 +577,9 @@ impl ChoiceControls {
             processor_resource: ChoiceControlSignals::new(),
             processor_resource_version: ChoiceControlSignals::new(),
             inferencer_input_field: ChoiceControlSignals::new(),
+            inferencer_state_schema: ChoiceControlSignals::new(),
+            inferencer_state_field: ChoiceControlSignals::new(),
+            inferencer_input_state_field: ChoiceControlSignals::new(),
             processor_branch_key_field: ChoiceControlSignals::new(),
             wasm_guest_field: ChoiceControlSignals::new(),
         }
@@ -643,6 +658,9 @@ impl ChoiceControls {
             ChoiceControl::ProcessorResource => self.processor_resource,
             ChoiceControl::ProcessorResourceVersion => self.processor_resource_version,
             ChoiceControl::InferencerInputField => self.inferencer_input_field,
+            ChoiceControl::InferencerStateSchema => self.inferencer_state_schema,
+            ChoiceControl::InferencerStateField => self.inferencer_state_field,
+            ChoiceControl::InferencerInputStateField => self.inferencer_input_state_field,
             ChoiceControl::ProcessorBranchKeyField => self.processor_branch_key_field,
             ChoiceControl::WasmGuestField => self.wasm_guest_field,
         }
@@ -1985,6 +2003,9 @@ impl CreateSignals {
             | ChoiceControl::ProcessorResource
             | ChoiceControl::ProcessorResourceVersion
             | ChoiceControl::InferencerInputField
+            | ChoiceControl::InferencerStateSchema
+            | ChoiceControl::InferencerStateField
+            | ChoiceControl::InferencerInputStateField
             | ChoiceControl::ProcessorBranchKeyField
             | ChoiceControl::WasmGuestField => self.processor_choice_query(control),
         }

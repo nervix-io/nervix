@@ -129,9 +129,9 @@ Follow those sections for sensitive argument projection, branch selectors, pagin
 between retained rows and window metadata; use each processor's `DESCRIBE` for a count summary.
 For inspections while partitions change, also read [Relay → Changing the partition count](../../../docs/src/relay.md#changing-the-partition-count)
 before interpreting a key's partition or retrying a raced inspection.
-For carried inference tensors, read [Runtime Nodes → Inspect Carried Inference State](../../../docs/src/processors.md#inspect-carried-inference-state)
-before selecting branches, paging STATE entries, interpreting checkpoint progress or deciding
-whether tensor values are visible. Use the shared typed inspection surface in native clients.
+For carried inference state, read [Runtime Nodes → Inspect Carried Inference State](../../../docs/src/processors.md#inspect-carried-inference-state)
+before selecting branches, paging `state` rows, interpreting checkpoint progress or deciding
+whether a state field's values are visible. Use the shared typed inspection surface in native clients.
 
 For sequence preparation, follow the
 [Generators walkthrough](../../../docs/src/quickstart-generators.md#shape-a-sequence-for-a-matrix).
@@ -295,14 +295,20 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   `FILE`; there is no default. Read `Runtime Nodes` → `Inferencer` → `Working memory` before
   choosing: prefer `RELEASED`, and choose `RETAINED` only for a measured model of many small
   operations, since it keeps working memory per branch that no budget counts.
-- For inference with model-carried state, read `Runtime Nodes` → `Inferencer` → `State tensors`
-  and `Shutdown And Recovery` → `What Survives` before choosing port bindings, initialization,
-  branch isolation or recovery guarantees, and `Inferencer State And Recovery` → `Guarantees And
-  Limits` before promising what a restart, an owner loss or a handoff keeps. Check the
+- For inference with model-carried state, read `Runtime Nodes` → `Inferencer` → `Carried state`
+  and `Shutdown And Recovery` → `What Survives` before choosing the state schema, `INITIALIZE`
+  values, `state.<field>` input bindings, `SAVE` outputs, branch isolation or recovery guarantees.
+  Name the state with an internal schema of required `F32` or fixed-size `ARRAY` of `F32` fields;
+  `INITIALIZE` and `SAVE` each set every field exactly once, a `state.<field>` binding is a whole
+  `INPUTS` value, and a `SAVE` output is a quoted model port with its tensor type, never an
+  expression, never listed in `OUTPUT SCHEMA` and never readable by routes. Change the state schema
+  and its inferencer together in one transaction. Read `Inferencer State And Recovery` →
+  `Guarantees And Limits` before promising what a restart, an owner loss or a handoff keeps. Check the
   snapshot-section bound and branch retention; distinguish a completed graceful stop from recovery
   of the last periodic snapshot.
-  Use `DESCRIBE INFERENCER <name>;` to check the pinned model, tensor declarations, static bytes
-  per branch and per-unit state progress. Read `Metrics And Observability` → `Inferencer state`
+  Use `DESCRIBE INFERENCER <name>;` to check the pinned model, tensor declarations, each state
+  field's initialization, reading input and saved output, static bytes per branch and per-unit
+  state progress. Read `Metrics And Observability` → `Inferencer state`
   before interpreting state bytes, initialization counters or branch-local revision summaries.
 - Placement: latency-critical or heavy corridors, colocation enforcement, rule precedence,
   whether ordinary scheduler heuristics should remain neutral, and the cluster nodes, by tag or
@@ -407,14 +413,14 @@ Build configuration in dependency order:
 8. Commit the graph, inspect it, and start the active domain only when prerequisites exist.
 
 For backup recovery, `RESTORE ... FROM '<file>' RESUME` (CLI `--resume`) installs compatible
-materialized relay rows, deduplicator keys, windows and inferencer tensors on owners and replicas,
+materialized relay rows, deduplicator keys, windows and inferencer state on owners and replicas,
 then makes the domain running at its archived start generation and latest start point. Paced recovery retains the
 wall/logical mapping and time rate verbatim and projects downtime under a newly selected clock
 authority. The default restore leaves the domain stopped; a normal `START` advances the generation
 and clears materialized state while preserving compatible WASM state, source offsets, branch
-lifecycle, deduplicator keys, windows and inferencer tensors. For model-carried state and either
+lifecycle, deduplicator keys, windows and inferencer state. For model-carried state and either
 `WITHOUT STATE` option, read `Backup And Restore` → `Archive Format` and `Runtime Nodes` →
-`Inferencer` → `State tensors` before promising recovery. `RESUME` precedes the user policy and
+`Inferencer` → `Carried state` before promising recovery. `RESUME` precedes the user policy and
 `DRY RUN`; the dry run reports the planned status and generation. Read
 [Backup And Restore](https://docs.nervix.io/backup-and-restore.html) for format and memory limits.
 

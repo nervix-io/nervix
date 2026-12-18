@@ -174,9 +174,10 @@ still waits and its `waits` section one per entity an operation waits for, as
 [Ending A Waiting Operation By Hand](domains-and-time.md#ending-a-waiting-operation-by-hand) lists.
 
 `SHOW INFERENCER <name> STATE` uses the same inspection objects. Its `header` section
-identifies each returned branch publication and its persistence/replica progress; `tensor_1`,
-`tensor_2` and subsequent sections carry input/output ports, `VEC<U64>` shape and bit-exact
-`VEC<F32>` values. The whole values cell is redacted when any input or branch-key field is sensitive.
+identifies each returned branch publication and its persistence/replica progress; the `state`
+section carries one row per branch with one column per field of the inferencer's state schema,
+typed as the schema declares it, with bit-exact `F32` values. A field declared sensitive is a
+redacted cell, and every field's cell is redacted when any input or branch-key field is sensitive.
 See [Inspect Carried Inference State](processors.md#inspect-carried-inference-state).
 
 Complete `counts()` cover the selected cut. Units carry their own counts, owner, ordered

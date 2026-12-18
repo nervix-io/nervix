@@ -551,7 +551,7 @@ impl ScheduledNode {
             _ => {}
         }
         if let Model::Inferencer(model) = self.config.as_ref()
-            && !model.state.is_empty()
+            && model.state.is_some()
         {
             components.push(OwnershipStateComponent::Inferencer);
         }

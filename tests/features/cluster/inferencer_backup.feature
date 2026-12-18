@@ -33,10 +33,11 @@ Feature: Inferencer state in backup archives
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
+        INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET score = score FLUSH IMMEDIATE;
@@ -103,19 +104,19 @@ Feature: Inferencer state in backup archives
       """
 
     Examples:
-      | cluster_size | replica_count | input_type    | output_type   | tensor_type       | cut                | resume_mode          | state_mode | cut_command      | backup_flags    | restore_flags            | sections | status  | start_command    | acme | beta   |
-      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | quiesced           | RESUME               | preserve   | DESCRIBE DOMAIN; | --timeout 120s  | --resume                 | 2        | RUNNING | DESCRIBE DOMAIN; | 66.0 | 6600.0 |
-      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | live               | RESUME               | preserve   | DESCRIBE DOMAIN; | --without-pause | --resume                 | 2        | RUNNING | DESCRIBE DOMAIN; | 66.0 | 6600.0 |
-      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | stopped            | START                | preserve   | STOP;            | --timeout 120s  |                          | 2        | STOPPED | START;           | 66.0 | 6600.0 |
-      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | quiesced           | START                | preserve   | DESCRIBE DOMAIN; | --timeout 120s  |                          | 2        | STOPPED | START;           | 66.0 | 6600.0 |
-      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | configuration-only | RESUME               | initialize | DESCRIBE DOMAIN; | --without-state | --resume                 | 0        | RUNNING | DESCRIBE DOMAIN; | 33.0 | 3300.0 |
-      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | quiesced           | RESUME WITHOUT STATE | initialize | DESCRIBE DOMAIN; | --timeout 120s  | --resume --without-state | 2        | RUNNING | DESCRIBE DOMAIN; | 33.0 | 3300.0 |
-      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | quiesced           | RESUME               | preserve   | DESCRIBE DOMAIN; | --timeout 120s  | --resume                 | 2        | RUNNING | DESCRIBE DOMAIN; | 66.0 | 6600.0 |
-      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | live               | RESUME               | preserve   | DESCRIBE DOMAIN; | --without-pause | --resume                 | 2        | RUNNING | DESCRIBE DOMAIN; | 66.0 | 6600.0 |
-      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | stopped            | START                | preserve   | STOP;            | --timeout 120s  |                          | 2        | STOPPED | START;           | 66.0 | 6600.0 |
-      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | quiesced           | START                | preserve   | DESCRIBE DOMAIN; | --timeout 120s  |                          | 2        | STOPPED | START;           | 66.0 | 6600.0 |
-      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | configuration-only | RESUME               | initialize | DESCRIBE DOMAIN; | --without-state | --resume                 | 0        | RUNNING | DESCRIBE DOMAIN; | 33.0 | 3300.0 |
-      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | quiesced           | RESUME WITHOUT STATE | initialize | DESCRIBE DOMAIN; | --timeout 120s  | --resume --without-state | 2        | RUNNING | DESCRIBE DOMAIN; | 33.0 | 3300.0 |
+      | cluster_size | replica_count | input_type    | output_type   | tensor_type       | cut                | resume_mode          | state_mode | cut_command      | backup_flags    | restore_flags            | sections | status  | start_command    | acme | beta   | state_type    |
+      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | quiesced           | RESUME               | preserve   | DESCRIBE DOMAIN; | --timeout 120s  | --resume                 | 2        | RUNNING | DESCRIBE DOMAIN; | 66.0 | 6600.0 | ARRAY<F32, 2> |
+      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | live               | RESUME               | preserve   | DESCRIBE DOMAIN; | --without-pause | --resume                 | 2        | RUNNING | DESCRIBE DOMAIN; | 66.0 | 6600.0 | ARRAY<F32, 2> |
+      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | stopped            | START                | preserve   | STOP;            | --timeout 120s  |                          | 2        | STOPPED | START;           | 66.0 | 6600.0 | ARRAY<F32, 2> |
+      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | quiesced           | START                | preserve   | DESCRIBE DOMAIN; | --timeout 120s  |                          | 2        | STOPPED | START;           | 66.0 | 6600.0 | ARRAY<F32, 2> |
+      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | configuration-only | RESUME               | initialize | DESCRIBE DOMAIN; | --without-state | --resume                 | 0        | RUNNING | DESCRIBE DOMAIN; | 33.0 | 3300.0 | ARRAY<F32, 2> |
+      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | quiesced           | RESUME WITHOUT STATE | initialize | DESCRIBE DOMAIN; | --timeout 120s  | --resume --without-state | 2        | RUNNING | DESCRIBE DOMAIN; | 33.0 | 3300.0 | ARRAY<F32, 2> |
+      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | quiesced           | RESUME               | preserve   | DESCRIBE DOMAIN; | --timeout 120s  | --resume                 | 2        | RUNNING | DESCRIBE DOMAIN; | 66.0 | 6600.0 | ARRAY<F32, 2> |
+      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | live               | RESUME               | preserve   | DESCRIBE DOMAIN; | --without-pause | --resume                 | 2        | RUNNING | DESCRIBE DOMAIN; | 66.0 | 6600.0 | ARRAY<F32, 2> |
+      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | stopped            | START                | preserve   | STOP;            | --timeout 120s  |                          | 2        | STOPPED | START;           | 66.0 | 6600.0 | ARRAY<F32, 2> |
+      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | quiesced           | START                | preserve   | DESCRIBE DOMAIN; | --timeout 120s  |                          | 2        | STOPPED | START;           | 66.0 | 6600.0 | ARRAY<F32, 2> |
+      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | configuration-only | RESUME               | initialize | DESCRIBE DOMAIN; | --without-state | --resume                 | 0        | RUNNING | DESCRIBE DOMAIN; | 33.0 | 3300.0 | ARRAY<F32, 2> |
+      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | quiesced           | RESUME WITHOUT STATE | initialize | DESCRIBE DOMAIN; | --timeout 120s  | --resume --without-state | 2        | RUNNING | DESCRIBE DOMAIN; | 33.0 | 3300.0 | ARRAY<F32, 2> |
 
   @inferencer_backup @restore_installation @deloxide_stress @deloxide_stress_restore
   Scenario Outline: Stopped inferencer restore preserves complete archive values and installs replicas on <cluster_size> nodes
@@ -147,10 +148,11 @@ Feature: Inferencer state in backup archives
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
+        INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET score = score FLUSH IMMEDIATE;
@@ -219,9 +221,9 @@ Feature: Inferencer state in backup archives
       """
 
     Examples:
-      | cluster_size | replica_count | input_type    | output_type   | tensor_type       |
-      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | cluster_size | replica_count | input_type    | output_type   | tensor_type       | state_type    |
+      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
+      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
 
   @inferencer_backup @restore_installation @deloxide_stress @deloxide_stress_restore
   Scenario Outline: An inferencer descriptor with a foreign branch field is refused by parametrizer name on <cluster_size> nodes
@@ -253,10 +255,11 @@ Feature: Inferencer state in backup archives
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
+        INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET score = score FLUSH IMMEDIATE;
@@ -298,6 +301,6 @@ Feature: Inferencer state in backup archives
     Then the CLI restore failed with JSON error code "RESTORE_REFUSED" and a message containing "/descriptor.rkyv' does not belong to the parametrization of inferencer 'running' in domain '{{domain}}': it is not a key of parametrizer 'by_tenant': the key has no field 'tenant'"
 
     Examples:
-      | cluster_size | replica_count | input_type    | output_type   | tensor_type       |
-      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | cluster_size | replica_count | input_type    | output_type   | tensor_type       | state_type    |
+      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
+      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
