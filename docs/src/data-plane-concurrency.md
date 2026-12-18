@@ -2418,7 +2418,8 @@ existing receiver whose `borrow` leaves a subsequent `changed` able to see an in
 
 A committed change of a direct parametrizer's partition count begins the parametrizer's next partition epoch. The
 activation is an entity-level swap of every entity the parametrizer reaches: its relays, the processors
-it divides into units, and every producer into and consumer of its relays. The swap's gate drains
+it divides into units, and every node that reads rows from one of its relays, reads the materialized
+state of one, or writes rows into one, whichever way it writes them. The swap's gate drains
 and force-flushes those entities first, so no unit holds pending work for a key when producers start
 placing keys by the new count. Each relay of the parametrizer gets new boundary services for the new
 unit set; its fan-out, subscriptions and the unit audiences of the units both counts share are kept,
