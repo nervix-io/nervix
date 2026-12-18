@@ -24,6 +24,7 @@ use nervix_models::{
 
 use super::{
     ChoiceControl, CreateDialog, CreateDialogProps, CreateDispatch, CreateKind, CreateSignals,
+    ProcessorFamily,
     client_draft::{ClientConfigDraft, ClientTransport},
     codec_draft::{CodecFormatDraft, CodecFormatKind},
     open_form_controls,
@@ -1870,6 +1871,7 @@ fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() 
             assert!(rendered.contains(form.parametrization_label));
 
             let named = family == ProcessorFamily::Deduplicator;
+            let id_expression = if named { "id = input.id" } else { "input.id" };
             if named {
                 assert!(rendered.contains("create-processor-key-schema"));
                 select_choice(
@@ -1892,8 +1894,7 @@ fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() 
                 keyed.add();
                 *keyed
                     .active_expression_mut()
-                    .assured("the added expression is active") =
-                    if named { "id = input.id" } else { "input.id" }.into();
+                    .assured("the added expression is active") = id_expression.into();
                 keyed.move_active(true);
                 keyed.max_time = "10m".to_string();
                 let route = state.active_route_mut().assured("a route exists");
@@ -1923,7 +1924,7 @@ fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() 
             let keyed = changed.keyed().assured("a keyed form keeps its keys");
             assert_eq!(
                 keyed.active_expression().map(String::as_str),
-                Some("input.id")
+                Some(id_expression)
             );
             assert_eq!(keyed.max_time, "10m");
             assert!(changed.current_first_input().is_none());

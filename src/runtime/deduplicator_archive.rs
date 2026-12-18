@@ -847,10 +847,10 @@ mod tests {
         key_types: &[DataType],
     ) -> (ExpiryMap<DeduplicatorKey, Timestamp>, Vec<ArrayRef>) {
         let rows = entropy.count(8);
-        let mut columns = Vec::with_capacity(key_types.len());
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(key_types.len());
         columns.push(StdArc::new(UInt64Array::from(
             (0..u64::try_from(rows).assured("the generated row count fits")).collect::<Vec<_>>(),
-        )) as ArrayRef);
+        )));
         for data_type in &key_types[1..] {
             columns.push(generated_column(entropy, data_type, rows));
         }
