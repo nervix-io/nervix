@@ -141,6 +141,56 @@ Feature: Restorations that come back when their refusal passes
     Then within "60s" client "subscriber" observes subscription "watching" interrupted
     And client "subscriber" subscription "watching" is active again within "30s" of timestamp placeholder "serving node stopped"
 
+  # The forwarder interrupts the session while all three nodes remain live. The slow node cannot
+  # report the revision that starts another domain ready until released, so the restoration
+  # expires at its readiness deadline. START can wait through it. The client should reopen well
+  # before its own sixty-second restoration backoff.
+  @client_restoration_announcement
+  Scenario: A subscription refused for a slow live node reopens when that node is ready
+    Given the production sticky scheduler is configured
+    And node-1 starts with runtime-readiness-propagation-bound = 1s
+    And a 3 node nervix cluster is started
+    And node "node-1" eventually reports leader "node-1"
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA watched_record (value STRING);
+      CREATE RELAY watched SCHEMA watched_record UNPARAMETRIZED;
+      START;
+      """
+    And client "operator" is connected to node "node-1"
+    And the gRPC endpoint of node "node-1" is forwarded from fixture address "127.0.0.1"
+    And client "subscriber" is connected to "{{forwarded_grpc}}" with cluster seeds and a restoration backoff of "60s" up to "60s"
+    When client "subscriber" executes these Plexus commands
+      """
+      CREATE SUBSCRIPTION watching TO watched;
+      """
+    And client "operator" executes these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}}_slow;
+      USE {{domain}}_slow;
+      CREATE SCHEMA slow_record (value STRING);
+      CREATE RELAY slow_relay SCHEMA slow_record UNPARAMETRIZED;
+      """
+    And runtime readiness for domain "{{domain}}_slow" on node "node-3" is paused
+    And client "operator" begins executing these Plexus commands in the background
+      """
+      START;
+      """
+    Then within "60s" node "node-3" reaches its runtime readiness pause for domain "{{domain}}_slow"
+    When the TCP forwarder at "127.0.0.1" stops
+    Then within "60s" client "subscriber" observes subscription "watching" interrupted
+    When client "subscriber" executes these Plexus commands
+      """
+      DESCRIBE DOMAIN;
+      """
+    Then within "60s" client "subscriber" observes subscription "watching" refused waiting for runtime readiness on node "node-3"
+    When the current time is saved as timestamp placeholder "slow node released"
+    And runtime readiness for domain "{{domain}}_slow" on node "node-3" is released
+    Then client "subscriber" subscription "watching" is active again within "15s" of timestamp placeholder "slow node released"
+    And within "60s" the background Plexus execution reaches a successful outcome
+
   # The first reopening after the session moves is refused for now, and the client attaches its
   # open transaction to the new session, so the next one is refused because the session holds a
   # transaction. Ending the transaction is the moment that cause passes.

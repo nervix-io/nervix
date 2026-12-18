@@ -136,7 +136,7 @@ pub use request::{
     StreamingResponse,
 };
 use request::{RequestEnvelope, RequestState, ResponseEnvelope};
-pub use retry::{LinkState, PeerRetry, RetryEnd, Undelivered};
+pub use retry::{LinkState, PeerRetry, PeerRunChanges, RetryEnd, Undelivered};
 pub use runtime_state::{
     BranchCheckpointCursor, BranchCheckpointListing, BranchCheckpointListingRequest,
     BranchCheckpointListingResponse, BranchCheckpointPage, BranchCheckpointRevision,

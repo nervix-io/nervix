@@ -276,7 +276,7 @@ fn deduplicator_key_and_index_memory_follows_both_branches_and_held_publications
             ReplicatedDeduplicatorState::counted(placement, None, &runtime)
                 .assured("the fixture starts with an empty keyspace"),
         );
-        let keys = ReplicatedDeduplicatorState::keyspace(&state);
+        let keys = ReplicatedDeduplicatorState::keyspace(&state, 1);
         (state, keys)
     });
     let horizon = Duration::from_nanos(10);

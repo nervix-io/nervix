@@ -1031,6 +1031,7 @@ fn unsupported_deduplicator_and_window_descriptors_skip_their_groups_together() 
         branch_fingerprint: None,
         branch: nervix_models::BranchKeyFields::Unparametrized,
         revision: 5,
+        incarnation: None,
         keys: 1,
         groups: 1,
     };

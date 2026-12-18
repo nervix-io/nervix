@@ -124,6 +124,11 @@ impl SessionServiceImpl {
             _ => return Ok(Vec::new()),
         };
         let branch = captured.branch_fingerprint;
+        let incarnation = keyspace.incarnation();
+        // A branch that never published a key has no lifetime to name and restores empty.
+        if branch.is_some() && incarnation.is_none() {
+            return Ok(Vec::new());
+        }
         let groups = keyspace.groups(BRANCH_STATE_GROUP_BYTES / 2);
         let descriptor = DeduplicatorStateDescriptor {
             domain: domain.clone(),
@@ -133,6 +138,7 @@ impl SessionServiceImpl {
             branch_fingerprint: branch,
             branch: archive_branch(captured.placement.branch_key),
             revision: keyspace.revision(),
+            incarnation,
             keys: u64::try_from(keyspace.key_count()).verified("an addressable key count fits"),
             groups: u32::try_from(groups.len())
                 .map_err(|_| failed(domain, "too many deduplicator key groups"))?,

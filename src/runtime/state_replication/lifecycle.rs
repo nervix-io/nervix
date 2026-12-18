@@ -76,37 +76,96 @@ impl Runtime {
         }
     }
 
-    /// Drop the published generation of a concrete window branch after its empty eviction
-    /// checkpoint has been flushed. The checkpoint remains available to a later appearance of the
-    /// same key, but evicted branches no longer occupy the owner's in-memory state map.
+    /// Drop the published state of a deduplicator, inferencer or window branch that has left its unit:
+    /// its entry on this node, its replication route and its registration in the checkpoint catalog.
+    /// The branch's task wrote an empty last checkpoint before it ended. That checkpoint stays, so a
+    /// later appearance of the same key publishes after it, but a branch that left no longer occupies
+    /// the owner's in-memory state map. An inferencer branch has no entry, and its task retired its
+    /// route. Guest state stays for the branch key's return.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "branch eviction withdraws its exact window placement"
+            reason = "a branch leaving its unit withdraws its exact state placement"
         )
     )]
-    pub(in crate::runtime) fn release_evicted_window_state(
+    pub(in crate::runtime) fn release_departed_branch_state(
         &self,
-        domain: &DomainName,
-        processor: &ModelName,
-        unit: nervix_models::Unit,
-        branch: &Option<BranchKey>,
-    ) -> error_stack::Result<(), StateIdentityError> {
-        // A partitioned window processor keeps each branch under the unit that owns it.
-        let placement = self.state_placement_for_unit(
-            domain,
-            RuntimeStateKind::WindowProcessor,
-            ModelKind::WindowProcessor,
-            processor,
-            unit,
-            branch.clone(),
-        )?;
-        self.inner.state_replication_routing.retire(&placement);
-        self.inner
-            .replicated_window_processor_states
-            .remove(&placement);
-        Ok(())
+        placement: &RuntimeStatePlacement,
+    ) {
+        match placement.kind {
+            ModelKind::Deduplicator => {
+                self.inner.replicated_deduplicator_states.remove(placement);
+            }
+            ModelKind::WindowProcessor => {
+                self.inner
+                    .replicated_window_processor_states
+                    .remove(placement);
+            }
+            ModelKind::Inferencer => {}
+            _ => return,
+        }
+        self.inner.state_replication_routing.retire(placement);
+    }
+
+    /// Withdraw the state this unit kept for a branch a key's claimant had released, now that the
+    /// branch's partition has removed it. The branch stopped at its release, so no task of it empties
+    /// its last checkpoint as a removed branch's does.
+    ///
+    /// The entry and the route go at once, so the next lifetime of the branch key opens a state of
+    /// its own. The empty checkpoint follows on a task the domain's stop waits for, as the last
+    /// write of every branch does.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a released key leaving its unit withdraws its exact retained state"
+        )
+    )]
+    pub(in crate::runtime) fn withdraw_released_branch_state(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) {
+        let kept = match placement.kind {
+            ModelKind::Deduplicator => self
+                .inner
+                .replicated_deduplicator_states
+                .get(placement)
+                .map(|state| PublishedBranchState::Deduplicator(state.clone())),
+            ModelKind::Inferencer => self
+                .inner
+                .state_replication_routing
+                .inferencer(placement)
+                .map(PublishedBranchState::Inferencer),
+            ModelKind::WindowProcessor => self
+                .inner
+                .replicated_window_processor_states
+                .get(placement)
+                .map(|state| PublishedBranchState::WindowProcessor(state.clone())),
+            _ => None,
+        };
+        self.release_departed_branch_state(placement);
+        let Some(state) = kept else {
+            return;
+        };
+        if !state.withdraw() {
+            return;
+        }
+        let Some(store) = self.inner.state_store.as_ref() else {
+            return;
+        };
+        let store = store.clone();
+        let runtime = self.clone();
+        let written = self
+            .inner
+            .state_snapshot_tasks
+            .spawn(&placement.domain, async move {
+                runtime
+                    .persist_stopped_branch_state(&state, &store, &())
+                    .await;
+            });
+        // The snapshot tasks' owner keeps the write, and nothing here waits for it.
+        drop(written);
     }
 
     #[cfg_attr(

@@ -345,7 +345,7 @@ impl PublishedPage {
     fn count_keys<'a>(
         &mut self,
         branch: &'a Option<BranchKey>,
-        generation: &'a Generation<Vec<PublishedDeduplicatorKey>>,
+        generation: &'a Generation<PublishedKeys>,
         max_time: std::time::Duration,
         now: Timestamp,
         cancellation: &Cancellation,
@@ -353,7 +353,7 @@ impl PublishedPage {
         // The publication is oldest first. Expiry changes what can suppress a duplicate even when
         // no new input caused the owning task to prune its expired prefix yet.
         let mut expired = 0_usize;
-        for key in &generation.value {
+        for key in &generation.value.keys {
             cancellation
                 .check()
                 .change_context(ProcessorStatePageError::Admission)?;
@@ -371,16 +371,16 @@ impl PublishedPage {
         );
         self.resident
             .add_private(state_slots::<PublishedDeduplicatorKey>(
-                generation.value.capacity(),
+                generation.value.keys.capacity(),
             ));
-        for key in &generation.value {
+        for key in &generation.value.keys {
             cancellation
                 .check()
                 .change_context(ProcessorStatePageError::Admission)?;
             self.resident.add_private(key.key.state_allocation_bytes());
         }
         self.resident.add_private(generation.owner_bytes);
-        let active = &generation.value[expired..];
+        let active = &generation.value.keys[expired..];
         let skipped = self.skip_branch(branch, active.len())?;
         for key in active {
             cancellation
