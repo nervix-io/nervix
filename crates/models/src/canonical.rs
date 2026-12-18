@@ -5726,8 +5726,7 @@ mod tests {
                     }),
                 ),
                 "CREATE HTTP REQUEST INGESTOR http_ingestor\n  FROM http_main METHOD 'GET' ON \
-                 RESPONSE ANY RETRY ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 30s MODE NO \
-                 ACK ON QUIESCE SUSPEND",
+                 RESPONSE ANY RETRY EVERY 30s MODE NO ACK ON QUIESCE SUSPEND",
             ),
             (
                 orders_ingestor(
