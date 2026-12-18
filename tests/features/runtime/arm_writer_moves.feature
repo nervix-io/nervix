@@ -96,6 +96,7 @@ Feature: Planned moves and repartitions count every relay a graph node writes in
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA rec ( k STRING, v I64 );
+      CREATE SCHEMA rec_key ( k STRING );
       CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( k string, v integer );
       CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
       CREATE RELAY incoming SCHEMA rec UNPARAMETRIZED;
@@ -109,8 +110,8 @@ Feature: Planned moves and repartitions count every relay a graph node writes in
         TO incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE JUNCTION writer FROM incoming
         <body>;
-      CREATE DEDUPLICATOR reader FROM aside DEDUPLICATE ON input.k MAX TIME 10m UNPARAMETRIZED
-        TO result INHERIT ALL FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR reader FROM aside DEDUPLICATE ON SCHEMA rec_key INHERIT k MAX TIME 10m
+        UNPARAMETRIZED TO result INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed on the leader node
@@ -306,6 +307,7 @@ Feature: Planned moves and repartitions count every relay a graph node writes in
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA rec ( k STRING, v I64 );
+      CREATE SCHEMA rec_key ( k STRING );
       CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( k string, v integer );
       CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
       CREATE RELAY orders SCHEMA rec UNPARAMETRIZED;
@@ -331,8 +333,8 @@ Feature: Planned moves and repartitions count every relay a graph node writes in
         ON CORRELATION TIMEOUT SEND TO aside, DROP
         UNPARAMETRIZED
         TO paired SET k = left.k, v = right.v FLUSH IMMEDIATE;
-      CREATE DEDUPLICATOR reader FROM aside DEDUPLICATE ON input.k MAX TIME 10m UNPARAMETRIZED
-        TO result INHERIT ALL FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR reader FROM aside DEDUPLICATE ON SCHEMA rec_key INHERIT k MAX TIME 10m
+        UNPARAMETRIZED TO result INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed on the leader node
