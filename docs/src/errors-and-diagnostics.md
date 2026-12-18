@@ -4790,8 +4790,10 @@ the previous and target quota and the affected usage, and explains that growth f
 and that remediation means reducing usage, restoring the plan or contacting the organization
 administrator. A removed capability's notice, such as one for `storage.encryption`, explains that
 its existing uses stay permitted until the deadline, that the capability is disabled from then on,
-and that remediation means restoring the plan or contacting the organization administrator.
-Licensing does not remove existing work at the deadline. The current catalog declares no cluster
+and that remediation means restoring the plan or contacting the organization administrator. A
+transition that removes several capabilities at once, such as two of `storage.encryption`'s
+external key providers, gives one notice for each of them, all with the same transition identity
+and deadline. Licensing does not remove existing work at the deadline. The current catalog declares no cluster
 quota, so no quota transition starts until a capability's own limit brings one.
 
 An unacknowledged grant also ends at its original signed offline deadline, even if a later refresh renews the

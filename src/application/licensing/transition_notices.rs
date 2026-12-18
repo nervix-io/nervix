@@ -263,6 +263,44 @@ mod tests {
     }
 
     #[test]
+    fn a_transition_that_removes_several_providers_gives_one_notice_naming_each() {
+        let providers = [
+            "storage.encryption.google_kms",
+            "storage.encryption.azure_key_vault",
+        ];
+        let changes = condition_changes(AffectedConditions::Capabilities(
+            providers
+                .iter()
+                .map(|name| AffectedCapability {
+                    condition: (*name).to_owned(),
+                })
+                .collect(),
+        ));
+        assert_eq!(
+            changes.len(),
+            providers.len(),
+            "one condition change per removed provider"
+        );
+        for (affected, provider) in changes.iter().zip(providers) {
+            assert_eq!(affected.condition, provider);
+            let text = started(&affected.condition, affected.change);
+            assert!(
+                text.contains(&format!("removed the capability {provider}; deadline ")),
+                "{text}"
+            );
+            for other in providers {
+                if other == provider {
+                    continue;
+                }
+                assert!(
+                    !text.contains(other),
+                    "the notice for {provider} names no other provider: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_reduced_quota_notice_keeps_its_bounds_and_the_affected_usage() {
         let changes = condition_changes(AffectedConditions::Quotas(vec![AffectedQuota {
             condition: "fixture.quota".to_owned(),

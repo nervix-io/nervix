@@ -196,6 +196,9 @@ For grace periods, also read
 [Licensing Transition Warnings](../../../docs/src/errors-and-diagnostics.md#licensing-transition-warnings).
 A removed capability such as `storage.encryption` stays permitted until its removal grace ends,
 which `DESCRIBE LICENSE` shows on every node; a lost connection to the service never removes one.
+The external key providers `storage.encryption.vault`, `storage.encryption.aws_kms`,
+`storage.encryption.google_kms` and `storage.encryption.azure_key_vault` are separate add-ons to
+`storage.encryption`, each with its own row, grant and grace.
 For notification freshness, reconnects and polling fallback, use that chapter’s event-stream contract.
 Treat notification hints as requests to obtain a verified decision, never as permissions.
 Keep licensing commands cluster-scoped and obtain credentials and trust provisioning externally;
