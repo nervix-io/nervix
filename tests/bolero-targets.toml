@@ -4436,6 +4436,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/__fuzz__/runtime__list_range_tests__bolero_list_range_selects_what_a_reference_selection_selects/corpus"
+domain_version = 1
+features = []
+id = "vm-list-range"
+invariant = "A compiled list_range call over generated lists, F64 items of every bit pattern or ARRAY<I64, 2> pairs, fixed and ragged, sliced to a non-zero offset and with null rows hiding items, and over bounds read per row from columns of every integer width with their extremes or shared as literals, returns in every row exactly the items an independent reference selection takes, counting the start from zero and clipping each bound to zero and to the end, by value and by bits, as a VEC of the list's own item type; a null list or a null bound gives a null row, and no row fails."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/runtime_list_range_tests.rs"
+test = "runtime::list_range_tests::bolero_list_range_selects_what_a_reference_selection_selects"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/approx-into/src/__fuzz__/properties__bolero_conversions_round_to_the_nearest_value_or_name_no_integer/corpus"
 domain_version = 1
 features = []

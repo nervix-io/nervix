@@ -720,7 +720,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   - equality and membership return required `BOOL`. Two `NULL` values compare equal, a simple
     `CASE` can match `WHEN NULL`, and `IN` sets can contain `NULL` alongside constants of the
     operand's exact type. See [Comparison And Equality](../../../docs/src/filter-map-functions.md#comparison-and-equality);
-  - string positions count from 1 while `nth`, `slice`, and JSON path indexes count from 0;
+  - string positions count from 1 while `nth`, `list_range`, and JSON path indexes count from 0;
   - check the full target list type and its nesting depth against the operand. Use [Lists](../../../docs/src/filter-map-functions.md#lists) for accepted conversions
     and failure handling;
   - before shaping an inferencer input or reading a nested list, read `Expression Functions` →

@@ -514,6 +514,7 @@ class InventoryTests(unittest.TestCase):
             "vm-conversion-written-text",
             "vm-conversion-withheld-values",
             "vm-list-statistics",
+            "vm-list-range",
             "vm-list-arithmetic",
             "approx-into-rounding",
             "approx-into-exact",
