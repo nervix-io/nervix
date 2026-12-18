@@ -21,6 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use error_stack::Report;
+use meticulous::ResultExt as _;
 use nervix_consensus::{LeaderTenure, Observer};
 use nervix_interconnect::{
     ApplicationCompletionPeersRequest, ApplicationCompletionPeersResponse, ApplicationProgress,
@@ -49,6 +50,8 @@ mod shuttle_tests;
 
 use exchanges::Followed;
 pub(in crate::application) use exchanges::{CompletionExchanges, TransportWire};
+#[cfg(all(test, feature = "shuttle"))]
+pub(in crate::application) use model::wait_for_model_runtime_revision_ready;
 use observation::{
     AddressedTerm, AvailabilityWatch as _, LeadershipWatch as _, ObservedAvailability,
     ObservedLeadership,
@@ -375,6 +378,7 @@ impl ApplicationRevisionParticipants<'_> {
 
 /// Why a revision barrier ended before every participant did its revision. A runtime barrier's
 /// failure is the runtime revision a participant failed to prepare, the default.
+#[derive(Debug)]
 pub(in crate::application) enum ApplicationRevisionIncomplete<F = RuntimeApplicationFailure> {
     /// The deadline passed while these nodes had not done the revision.
     Timeout { pending_nodes: Vec<ClusterNodeName> },
@@ -462,6 +466,16 @@ struct RevisionTarget<'a, T> {
     participants: ApplicationRevisionParticipants<'a>,
 }
 
+enum RevisionWait<'a> {
+    /// Reports why a participant cannot do the revision, or the nodes still pending when the
+    /// caller's deadline passes.
+    ReportIncomplete {
+        pending_nodes: &'a mut Vec<ClusterNodeName>,
+    },
+    /// Observes readiness for a session's availability notice, through application failures.
+    UntilReady,
+}
+
 /// What the records a barrier followed answered about its revision: the incarnations that did it,
 /// and those that cannot. An incarnation that did the revision stays complete after the barrier
 /// stops following its record: a phase only advances, and an HTTPS listener that installed the
@@ -482,15 +496,17 @@ impl<F> Default for FollowedOutcomes<F> {
 
 impl<T: RecordTarget> RevisionTarget<'_, T> {
     /// Evaluates one pass over the participants a leader view named: the incarnations that have not
-    /// done the revision, empty once every participant has, or the failure of one that cannot. A
-    /// participant completes through `local`, this node's own record, through the progress the
-    /// leader held for it, or through its `followed` record.
+    /// done the revision, empty once every participant has. A participant completes through
+    /// `local`, this node's own record, through the progress the leader held for it, or through its
+    /// `followed` record. A bounded request also reports the failure of a pending participant that
+    /// cannot do the revision.
     fn evaluate(
         &self,
         participants: CompletionParticipants,
         local: &ApplicationProgress,
         followed: &BTreeMap<ClusterNodeIdentity, ApplicationProgress>,
         outcomes: &mut FollowedOutcomes<T::Failure>,
+        wait: &RevisionWait<'_>,
     ) -> Result<BTreeSet<ClusterNodeIdentity>, ApplicationRevisionIncomplete<T::Failure>> {
         let CompletionParticipants {
             peers: mut expected,
@@ -511,7 +527,9 @@ impl<T: RecordTarget> RevisionTarget<'_, T> {
                 outcomes.completed.insert(identity.clone());
                 continue;
             }
-            if let Some(failure) = self.reads.failure(record, self.revision) {
+            if let RevisionWait::ReportIncomplete { .. } = wait
+                && let Some(failure) = self.reads.failure(record, self.revision)
+            {
                 outcomes.failed.insert(identity.clone(), failure);
             }
         }
@@ -538,8 +556,11 @@ impl<T: RecordTarget> RevisionTarget<'_, T> {
             }
         }
 
-        // A pending participant that cannot do the revision ends the wait with that failure: it
-        // retries on its own cadence, and the barrier answers why it is not done.
+        if let RevisionWait::UntilReady = wait {
+            return Ok(pending);
+        }
+        // A bounded request reports why a pending participant cannot do the revision. A participant
+        // retries on its own.
         for identity in &pending {
             let failure = if identity == &local.identity {
                 self.reads.failure(local, self.revision)
@@ -610,7 +631,12 @@ where
         "Bounds the wait by the operation's deadline",
         nervix_primitives::time::timeout_at(
             deadline,
-            barrier_node.wait(target, &mut pending_nodes)
+            barrier_node.wait(
+                target,
+                RevisionWait::ReportIncomplete {
+                    pending_nodes: &mut pending_nodes,
+                }
+            )
         )
     )
     .await;
@@ -621,14 +647,26 @@ where
 }
 
 impl<L: ObservedLeadership, A: ObservedAvailability> BarrierNode<'_, L, A> {
-    /// The barrier's passes until every participant did the target's revision or one cannot. Each
-    /// pass writes the nodes it still waits for to `pending_nodes`, which the deadline reports: the
-    /// participants that have not done it, or the leader, or this node while it knows none, while
-    /// no leader view names them.
+    /// Waits for every live participant to make `revision` or a newer revision ready. A failed
+    /// participant stays pending until its progress advances or it leaves the live set.
+    pub(in crate::application) async fn wait_until_runtime_revision_ready(self, revision: u64) {
+        let target = RevisionTarget {
+            revision,
+            reads: ApplicationRevisionPhase::RuntimeReady,
+            participants: ApplicationRevisionParticipants::EveryLiveNode,
+        };
+        self.wait(target, RevisionWait::UntilReady)
+            .await
+            .assured("the readiness watch returns only once every live participant is ready");
+    }
+
+    /// Follows the participants' records to the target's revision. A bounded request records its
+    /// pending nodes for the deadline to report, or the leader or local node while their view is
+    /// unavailable, and ends at once when a pending participant cannot do the revision.
     async fn wait<T: RecordTarget>(
         self,
         target: RevisionTarget<'_, T>,
-        pending_nodes: &mut Vec<ClusterNodeName>,
+        mut wait: RevisionWait<'_>,
     ) -> Result<(), ApplicationRevisionIncomplete<T::Failure>> {
         let local_identity = self.progress.identity();
         let mut observer = self.progress.observer();
@@ -651,6 +689,7 @@ impl<L: ObservedLeadership, A: ObservedAvailability> BarrierNode<'_, L, A> {
                         &local_progress,
                         &followed.records,
                         &mut outcomes,
+                        &wait,
                     )?;
                     if pending.is_empty() {
                         if leadership.tenure().as_ref() == Some(&tenure) {
@@ -658,10 +697,12 @@ impl<L: ObservedLeadership, A: ObservedAvailability> BarrierNode<'_, L, A> {
                         }
                         // The tenure the pass read ended meanwhile: its change ends the wait below.
                     } else {
-                        *pending_nodes = pending
-                            .iter()
-                            .map(|identity| identity.node_id().clone())
-                            .collect();
+                        if let RevisionWait::ReportIncomplete { pending_nodes } = &mut wait {
+                            **pending_nodes = pending
+                                .iter()
+                                .map(|identity| identity.node_id().clone())
+                                .collect();
+                        }
                         // The leader's view carries the leader's own record and answers each
                         // change of it, over the link a record exchange with the leader would
                         // take, so the leader's record is followed through the view alone.
@@ -671,11 +712,13 @@ impl<L: ObservedLeadership, A: ObservedAvailability> BarrierNode<'_, L, A> {
                     }
                 }
                 None => {
-                    let waiting_on = match leadership.tenure() {
-                        Some(tenure) => tenure.leader_id().clone(),
-                        None => local_identity.node_id().clone(),
-                    };
-                    *pending_nodes = vec![waiting_on];
+                    if let RevisionWait::ReportIncomplete { pending_nodes } = &mut wait {
+                        let waiting_on = match leadership.tenure() {
+                            Some(tenure) => tenure.leader_id().clone(),
+                            None => local_identity.node_id().clone(),
+                        };
+                        **pending_nodes = vec![waiting_on];
+                    }
                 }
             }
             nervix_primitives::select! {

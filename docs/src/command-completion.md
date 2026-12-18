@@ -282,8 +282,8 @@ answers once its record advances or records a failure, so a participant complete
 whichever of its report and its own answer arrives first.
 While nothing changes, a waiting barrier sends nothing. A barrier that knows no leader, or whose
 leader changes while it waits, wakes on the election and moves to the new leader's view. Its
-deadline is its only timer. Every wake still checks the current leader tenure, required process
-incarnations, fixed revision and deadline. [Application
+deadline is the only timer for a bounded request. Every wake checks the current leader tenure,
+required process incarnations and fixed revision. [Application
 Progress](./interconnect.md#application-progress) describes the exchanges and the progress slots
 they hold.
 
@@ -295,6 +295,12 @@ An authoritative barrier reads no runtime failure. The HTTPS listener barrier of
 each incarnation's latest listener installation instead: one made for the barrier's revision, or a
 later one, completes the incarnation when it installed and ends the barrier at once with that node
 and its reason when it failed, and an earlier one, or none, leaves the incarnation pending.
+
+A subscription refused for incomplete runtime readiness uses the same barrier to watch for
+readiness of the revision it checked. A reported failure keeps that node pending until it reaches
+readiness or leaves the live set. The watch follows progress and membership events. It ends when
+the notice is sent, the registration is replaced, the subscription opens, or the session ends. See
+[Refused Opens And Their Announcements](client-session-protocol.md#refused-opens-and-their-announcements).
 
 Runtime activation has two explicit phases. First, every required node applies the authoritative
 models, schedules, clocks, resource bindings, and stopped or running lifecycle state and reports

@@ -183,6 +183,7 @@ checks = [
   "application::session::producers::shuttle_tests::shuttle_a_credit_waiting_for_room_racing_its_producers_release_hands_its_pump_one_outcome",
   "application::session::producers::shuttle_tests::shuttle_a_credit_whose_pump_stops_returns_its_memory_whichever_comes_first",
   "application::session::refused_opens::shuttle_tests::shuttle_a_refused_open_whose_cause_passes_while_it_is_judged_is_announced_once_after_its_refusal",
+  "application::session::refused_opens::shuttle_tests::shuttle_subscription_readiness_racing_registration_is_announced_once_after_refusal",
   "application::session::refused_opens::shuttle_tests::shuttle_a_session_that_ends_while_its_refused_open_waits_is_never_told_after_its_end",
   "application::session::refused_opens::shuttle_tests::shuttle_registrations_racing_for_the_last_place_of_the_bound_take_exactly_one",
   "application::listener_input::shuttle_checks::shuttle_read_allocation_racing_input_cancellation_returns_its_entire_charge",

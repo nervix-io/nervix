@@ -38065,10 +38065,6 @@ async fn then_named_client_observes_refused_restoration(
     subscription_name: String,
     cause: String,
 ) {
-    let duration =
-        parse_duration_text(&duration).assured("the restoration deadline is a valid duration");
-    let client_name = expand_placeholders(world, &client_name);
-    let subscription_name = expand_placeholders(world, &subscription_name);
     let expected_cause = match cause.as_str() {
         "InTransaction" => nervix_client_core::SubscriptionRestorationCause::InTransaction,
         "InvalidStatement" => nervix_client_core::SubscriptionRestorationCause::InvalidStatement,
@@ -38077,6 +38073,54 @@ async fn then_named_client_observes_refused_restoration(
         "Unavailable" => nervix_client_core::SubscriptionRestorationCause::Unavailable,
         other => panic!("the scenario names a restoration cause the client does not have: {other}"),
     };
+    let failure =
+        named_client_restoration_failure(world, &duration, &client_name, &subscription_name).await;
+    assert_eq!(
+        failure.cause, expected_cause,
+        "client '{client_name}' reported the restoration failure {:?}",
+        failure.message
+    );
+}
+
+#[then(
+    expr = "within {string} client {string} observes subscription {string} refused waiting for \
+            runtime readiness on node {string}"
+)]
+async fn then_named_client_observes_refused_runtime_readiness(
+    world: &mut ScenarioWorld,
+    duration: String,
+    client_name: String,
+    subscription_name: String,
+    node_id: String,
+) {
+    let failure =
+        named_client_restoration_failure(world, &duration, &client_name, &subscription_name).await;
+    let node_id = expand_placeholders(world, &node_id);
+    assert_eq!(
+        failure.cause,
+        nervix_client_core::SubscriptionRestorationCause::Unavailable
+    );
+    assert!(
+        failure
+            .message
+            .contains("timed out waiting for runtime revision")
+            && failure.message.contains(&node_id),
+        "expected a runtime readiness timeout naming '{node_id}', got {:?}",
+        failure.message
+    );
+}
+
+/// Reads the refusal of a named restoration from the client's subscription event stream.
+async fn named_client_restoration_failure(
+    world: &ScenarioWorld,
+    duration: &str,
+    client_name: &str,
+    subscription_name: &str,
+) -> nervix_client_core::SubscriptionRestorationFailure {
+    let duration =
+        parse_duration_text(duration).assured("the restoration deadline is a valid duration");
+    let client_name = expand_placeholders(world, client_name);
+    let subscription_name = expand_placeholders(world, subscription_name);
     let client = world
         .transaction_clients
         .get(&client_name)
@@ -38092,11 +38136,7 @@ async fn then_named_client_observes_refused_restoration(
         panic!("client '{client_name}' did not report a failed restoration: {event:?}");
     };
     assert_eq!(failure.subscription.name.as_str(), subscription_name);
-    assert_eq!(
-        failure.cause, expected_cause,
-        "client '{client_name}' reported the restoration failure {:?}",
-        failure.message
-    );
+    failure
 }
 
 #[then(expr = "client {string} subscription {string} is interrupted")]
