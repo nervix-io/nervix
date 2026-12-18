@@ -5,7 +5,7 @@
   "functions_over_complexity_30": 106,
   "non_aws_lc_crypto": 60,
   "testing_feature_struct_fields": 0,
-  "timer_expectations": 55,
+  "timer_expectations": 53,
   "branch_inversion_sites": [
     "nervix_interconnect::runtime_state::BranchCheckpointPage::removed",
     "nervix_interconnect::state_inspection::MaterializedPartitionFilter::excluded",
@@ -154,8 +154,6 @@
     "src/application.rs | nervix_server::application::{impl}::run_with_tracing | async::sleep | Startup polls gossip (or consensus) for a cluster parameter record. https://app.clickup.com/t/86bd9guqu",
     "src/application.rs | nervix_server::application::{impl}::run_with_tracing | async::sleep | Startup polls until applied parameters catch up with the construction record. https://app.clickup.com/t/86bd9guqu",
     "src/application.rs | nervix_server::application::{impl}::run_with_tracing | async::sleep | The scheduling pass delays its first read by a gossip interval. https://app.clickup.com/t/86bd9guau",
-    "src/application/completion.rs | nervix_server::application::completion::{impl}::wait_for_https_listener_installation | async::sleep | Asks each live node again on every heartbeat for confirmation of the HTTPS installation. https://app.clickup.com/t/86bd9grhd",
-    "src/application/completion.rs | nervix_server::application::completion::{impl}::wait_for_https_listener_installation | async::sleep | HTTPS installation wait has no leader view. plain sleep, no other wake. https://app.clickup.com/t/86bd9grhd",
     "src/application/entity_gate.rs | nervix_server::application::entity_gate::{impl}::engage_entity_gate_on_node | async::sleep | Resends a handoff gate engagement after a broken stream. https://app.clickup.com/t/86bd9gtwp",
     "src/application/entity_gate.rs | nervix_server::application::entity_gate::{impl}::release_cluster_entity_gates_and_wait | async::sleep | The caller's wait for every gate release. https://app.clickup.com/t/86bd9gtwp",
     "src/application/entity_gate.rs | nervix_server::application::entity_gate::{impl}::retry_cluster_entity_gate_release | async::sleep | Background resend of gate releases a node did not confirm. https://app.clickup.com/t/86bd9gtwp",

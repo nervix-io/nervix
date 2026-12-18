@@ -392,6 +392,38 @@ fn whole_nodes_complete_waiting_barriers_through_held_progress_exchanges() {
     }
 }
 
+#[test]
+fn whole_nodes_confirm_https_listeners_through_their_progress_records() {
+    for (fault, plan) in [
+        (
+            ListenerFault::LostLink,
+            "restart a peer after a VHOST creation's readiness, then break its link to the leader \
+             under the report of its listener's installation",
+        ),
+        (
+            ListenerFault::LeaderChange,
+            "move leadership to a follower while the leader's VHOST creation waits for a \
+             restarted peer's listener, then let the peer record its installation",
+        ),
+        (
+            ListenerFault::Restart,
+            "restart a peer again while a VHOST creation waits for its listener, then let its \
+             newest run record its installation",
+        ),
+    ] {
+        Scenario {
+            name: plan,
+            fault_plan: plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::Listener(fault))
+        });
+    }
+}
+
 fn configuration(seed: u64) -> SimulationConfig {
     SimulationConfig {
         seed,
@@ -430,7 +462,23 @@ enum Check {
     BackupOwnerDeparture,
     Barrier(BarrierFault),
     BranchFollowing,
+    Listener(ListenerFault),
     ClockAttachment(AttachmentFault),
+}
+
+/// What a VHOST creation's HTTPS listener confirmation waits through, on the leader that runs the
+/// creation, while a peer that restarted after the creation's readiness has not yet recorded its
+/// listener's installation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListenerFault {
+    /// The peer's link to the leader breaks under the report of its installation, and the
+    /// confirmation completes once the link returns and the report owed is sent again.
+    LostLink,
+    /// Leadership moves to a follower while the confirmation waits on the former leader.
+    LeaderChange,
+    /// The peer restarts again while the confirmation waits, and counts only once its newest run
+    /// recorded its installation.
+    Restart,
 }
 
 /// What a receiver meets while its clock authority keeps its attachment until it installs the clock.
@@ -645,6 +693,7 @@ impl Fixture {
             | Check::OneWayLoss
             | Check::Barrier(_)
             | Check::BranchFollowing
+            | Check::Listener(_)
             | Check::ClockAttachment(_) => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                     fault.apply(simulation, &controls);
@@ -716,7 +765,7 @@ impl Fixture {
             )
             .map_err(|report| io::Error::other(format!("{report:#}")))?;
         }
-        if let Check::Barrier(_) = check {
+        if let Check::Barrier(_) | Check::Listener(_) = check {
             // Both are longer than a barrier's whole deadline, so a barrier that waited on either
             // would miss the bounds the plan measures, and a cut link starts no election.
             settings.raft = nervix_consensus::RaftTimings::resolve(Some(BARRIER_PACE))
@@ -828,6 +877,17 @@ async fn exercise(
         }
         Check::Barrier(fault) => {
             return barrier_fault_plan(
+                trace,
+                [&first, &second, &third],
+                faults,
+                pauses,
+                leader,
+                fault,
+            )
+            .await;
+        }
+        Check::Listener(fault) => {
+            return listener_fault_plan(
                 trace,
                 [&first, &second, &third],
                 faults,
@@ -1580,6 +1640,185 @@ async fn barrier_fault_plan(
             trace.record("observer", "the retired peer returned");
         }
     }
+    Ok(())
+}
+
+/// The creation of a VHOST without TLS: every node's HTTPS listener installs the revision that
+/// changes the VHOSTs, and the creation confirms each installation before it answers.
+fn vhost_creation(vhost: &str, host: &str) -> String {
+    format!("CREATE VHOST {vhost} {host}.example.com;")
+}
+
+/// Starts `statement` through `session` and returns its task.
+fn begin_command(session: &Client, statement: String) -> AbortOnDropHandle<io::Result<()>> {
+    let session = session.clone();
+    AbortOnDropHandle::new(spawn(async move {
+        command(&session, &statement).await?;
+        Ok(())
+    }))
+}
+
+/// Restarts `host` with its next runtime preparation held, so its new run has installed its
+/// listener's certificates but recorded nothing yet, and waits until that run holds the pause and
+/// `observer` serves it live.
+async fn restart_holding_preparation(
+    faults: &mpsc::Sender<FaultRequest>,
+    controls: &ConfiguredFaultInjection,
+    observer: &Client,
+    host: &'static str,
+    node: &ClusterNodeName,
+) -> io::Result<()> {
+    request(faults, Fault::Crash(host)).await?;
+    controls.pause_runtime_preparation_on(node.clone());
+    request(faults, Fault::Restart(host)).await?;
+    timeout(READY, controls.wait_for_runtime_preparation_pause(node))
+        .await
+        .map_err(|_| io::Error::other(format!("{node}'s new run never held its preparation")))?;
+    wait_for_node_live(observer, host).await
+}
+
+async fn listener_fault_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; NODES.len()],
+    faults: mpsc::Sender<FaultRequest>,
+    controls: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+    fault: ListenerFault,
+) -> io::Result<()> {
+    let leader_host = host_name(&leader)?;
+    let mut followers = NODES.into_iter().filter(|name| *name != leader_host);
+    let follower_host = followers.next().assured("three nodes leave two followers");
+    let peer_host = followers.next().assured("three nodes leave two followers");
+    let follower: ClusterNodeName = follower_host.parse().assured("the follower is named");
+    let peer: ClusterNodeName = peer_host.parse().assured("the peer is named");
+    let mut by_host = BTreeMap::new();
+    for (name, session) in NODES.into_iter().zip(sessions) {
+        by_host.insert(name, session);
+    }
+    let leader_session = *by_host
+        .get(leader_host)
+        .assured("the fixture opened one client session on every host");
+    let follower_session = *by_host
+        .get(follower_host)
+        .assured("the fixture opened one client session on every host");
+    command(leader_session, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    for session in sessions {
+        session.set_domain(Some(domain())).await;
+    }
+    trace.record(
+        "observer",
+        format!("leader {leader}, follower {follower}, peer {peer}"),
+    );
+
+    // A model change runs on the leader, whichever node its client reaches, so the creation, sent
+    // through the follower, holds on the leader before its confirmation, once every node prepared
+    // its revision. The peer then restarts, so its new run is live, has installed its listener's
+    // certificates, and has recorded no installation the confirmation can read.
+    controls.pause_https_listener_confirmation_on(leader.clone());
+    let creating = begin_command(
+        follower_session,
+        vhost_creation("confirmed_edge", "confirmed"),
+    );
+    timeout(
+        READY,
+        controls.wait_for_https_listener_confirmation_pause(&leader),
+    )
+    .await
+    .map_err(|_| io::Error::other("the creation never reached its listener confirmation"))?;
+    restart_holding_preparation(&faults, &controls, leader_session, peer_host, &peer).await?;
+    controls.release_https_listener_confirmation_pause(&leader);
+    trace.record(
+        "observer",
+        format!("{leader}'s confirmation waits for {peer}'s new run"),
+    );
+
+    let (completed_by, event) = match fault {
+        ListenerFault::LostLink => {
+            // The peer's answers to the leader's record exchange are held, so only its report can
+            // tell the confirmation that it installed. Its link to the leader breaks under that
+            // report, and the report owed is sent again once the link returns.
+            controls.pause_application_progress_reports_from(peer.clone());
+            controls.pause_application_revision_responses_from(peer.clone());
+            controls.release_runtime_preparation_pause(&peer);
+            timeout(
+                READY,
+                controls.wait_for_application_progress_report_pause(&peer),
+            )
+            .await
+            .map_err(|_| io::Error::other("the peer never held its report"))?;
+            controls
+                .break_link_under_next(leader.clone(), LinkBreakRequest::ApplicationProgressReport);
+            controls.release_application_progress_reports_from(&peer);
+            wait_for_link_break(&controls, &leader).await?;
+            trace.record(
+                "observer",
+                format!("{peer}'s link to {leader} broke under its report"),
+            );
+            (Instant::now(), "the link broke under the peer's report")
+        }
+        ListenerFault::LeaderChange => {
+            controls.request_leadership_transfer(leader.clone(), follower.clone());
+            let observer = controls.consensus_observer(&peer);
+            timeout(READY, async {
+                loop {
+                    consume_budget().await;
+                    if let Some(tenure) = observer.current_leader_tenure()
+                        && tenure.leader_id() == &follower
+                    {
+                        return;
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .map_err(|_| io::Error::other("leadership never moved to the follower"))?;
+            trace.record(
+                "observer",
+                format!("leadership moved to {follower} while {leader}'s confirmation waits"),
+            );
+            controls.release_runtime_preparation_pause(&peer);
+            (Instant::now(), "the peer recorded its installation")
+        }
+        ListenerFault::Restart => {
+            restart_holding_preparation(&faults, &controls, leader_session, peer_host, &peer)
+                .await?;
+            trace.record(
+                "observer",
+                format!("{peer} restarted again while the confirmation waits"),
+            );
+            if creating.is_finished() {
+                return Err(io::Error::other(
+                    "the creation completed before the peer's newest run installed",
+                ));
+            }
+            controls.release_runtime_preparation_pause(&peer);
+            (
+                Instant::now(),
+                "the peer's newest run recorded its installation",
+            )
+        }
+    };
+    let deadline = completed_by
+        .checked_add(BARRIER_BOUND)
+        .assured("the bound after a simulated instant is representable");
+    let answered = nervix_primitives::time::timeout_at(deadline, creating)
+        .await
+        .map_err(|_| {
+            io::Error::other(format!(
+                "the VHOST creation was not confirmed within {BARRIER_BOUND:?} after {event}"
+            ))
+        })?;
+    answered.map_err(io::Error::other)??;
+    if fault == ListenerFault::LostLink {
+        controls.release_application_revision_responses_from(&peer);
+    }
+    trace.record(
+        "observer",
+        format!(
+            "the confirmation completed {:?} after {event}",
+            completed_by.elapsed()
+        ),
+    );
     Ok(())
 }
 
