@@ -98,8 +98,8 @@ CREATE INFERENCER scoring
   FILE 'models/running_sum.onnx'
   WORKING MEMORY RELEASED
   INPUTS {
-    'features' DENSE TENSOR<F32>[2] = [input.amount AS F32, input.other],
-    'state_in' DENSE TENSOR<F32>[2] = [0 AS F32, 0 AS F32]
+    'features' DENSE TENSOR<F32>[2] = [PARSE::<F32>(input.amount), input.other],
+    'state_in' DENSE TENSOR<F32>[2] = [CAST::<F32>(0), CAST::<F32>(0)]
   }
   OUTPUT SCHEMA {
     'score' DENSE TENSOR<F32>[1],

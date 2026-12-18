@@ -35,12 +35,12 @@ use nervix_dns::{DnsResolver, DnsSettings};
 use nervix_interconnect::TransportEntropy;
 use nervix_model_harness::turmoil;
 use nervix_models::{
-    ClientConsumerLimits, ClientProducerLimits, ClusterNodeName, DomainName, NodeEndpoint,
-    ParseAsType, SchemaField,
+    AdmissionVerdict, ClientConsumerLimits, ClientProducerLimits, ClusterNodeName, DomainName,
+    NodeEndpoint, ParseAsType, SchemaField,
 };
 use nervix_primitives::{
     net::TcpStream,
-    sync::{StdArc, mpsc, oneshot},
+    sync::{Notify, StdArc, mpsc, oneshot},
     task::{AbortOnDropHandle, consume_budget, spawn},
     time::{Instant, sleep, sleep_until, system_time, timeout},
 };
@@ -86,6 +86,36 @@ fn whole_nodes_run_the_graph_through_client_sessions() {
         Fixture::new()
             .assured("the simulation provisions node directories and certificates")
             .run(run, Check::Start)
+    });
+}
+
+#[test]
+fn whole_nodes_admit_a_learner_when_its_replication_link_returns() {
+    Scenario {
+        name: "admission resumes when a learner can replicate",
+        fault_plan: "start a newcomer through an established voter while its replication link to \
+                     the leader is cut, then repair the link after the first attempt times out",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::Admission(AdmissionFault::LearnerTimeout))
+    });
+}
+
+#[test]
+fn whole_nodes_replace_admission_verdicts_when_leadership_moves() {
+    Scenario {
+        name: "a joining node receives the new leader's verdict",
+        fault_plan: "transfer leadership while the old leader waits for a learner, then cut and \
+                     restore the joiner's link to the successor",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::Admission(AdmissionFault::LeaderChange))
     });
 }
 
@@ -337,7 +367,24 @@ fn whole_nodes_commit_statements_while_the_leader_cannot_reach_a_relay_owner() {
     .check(configuration, |run| {
         Fixture::new()
             .assured("the simulation provisions node directories and certificates")
-            .run(run, Check::OneWayLoss)
+            .run(run, Check::OneWayLoss(OneWayLossTarget::RelayOwner))
+    });
+}
+
+#[test]
+fn whole_nodes_commit_statements_when_a_moved_emitter_cannot_answer_its_relay() {
+    Scenario {
+        name: "a quorum keeps committing statements when a moved emitter cannot answer its relay",
+        fault_plan: "put the ingestor and relay on the leader and the emitter on a follower, hold \
+                     an arriving batch before admission, then drop the follower's packets to the \
+                     leader and let it admit the batch; commit statements through the third node \
+                     while the former emitter cannot answer",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::OneWayLoss(OneWayLossTarget::Emitter))
     });
 }
 
@@ -446,6 +493,7 @@ struct Fixture {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Check {
     Start,
+    Admission(AdmissionFault),
     Disrupt,
     Drain(DrainFault),
     DomainDrain(DomainDrainFault),
@@ -454,7 +502,7 @@ enum Check {
     ResourceJoin,
     ForwardedConsumers,
     Placement,
-    OneWayLoss,
+    OneWayLoss(OneWayLossTarget),
     BackupOwnerDeparture,
     Barrier(BarrierFault),
     BranchFollowing,
@@ -501,6 +549,18 @@ enum AttachmentFault {
     Reassignment,
     /// The receiver restarts as a new run while the authority keeps its predecessor's attachment.
     ReceiverRestart,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OneWayLossTarget {
+    RelayOwner,
+    Emitter,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdmissionFault {
+    LearnerTimeout,
+    LeaderChange,
 }
 
 /// What a barrier waits through while a relay creation applies on every node.
@@ -623,10 +683,14 @@ impl Fixture {
     fn run(self, run: ScenarioRun, check: Check) -> Result<(), SimulationError> {
         let seed = run.seed();
         let trace = run.trace();
-        let nodes = NODES.map(|name| {
+        let mut nodes = NODES.map(|name| {
             self.provision(name)
                 .assured("the fixture can provision its declared node")
         });
+        let launch_newcomer = StdArc::new(Notify::new());
+        if matches!(check, Check::Admission(_)) {
+            nodes[2].cluster_bootstrap_host = Some(format!("{}:{INTERCONNECT_PORT}", NODES[1]));
+        }
         let resource_dir = self.root.path().join("resource-fixture");
         if matches!(check, Check::Resources | Check::ResourceJoin) {
             fs::create_dir(&resource_dir).assured("the resource fixture directory is created");
@@ -649,10 +713,12 @@ impl Fixture {
                 let started = Cell::new(false);
                 let fault = host_faults.clone();
                 let host_trace = trace.clone();
+                let launch_newcomer = launch_newcomer.clone();
                 simulation.host(name, move || {
                     let identity = identity.clone();
                     let fault = fault.clone();
                     let trace = host_trace.clone();
+                    let launch_newcomer = launch_newcomer.clone();
                     let first_start = !started.replace(true);
                     let transport_seed = stream.next_u64();
                     let entropy = SimulatedEntropy::new(transport_seed, "interconnect");
@@ -662,6 +728,9 @@ impl Fixture {
                         gossip: stream.next_u64(),
                     };
                     HostSupervisor::run(async move {
+                        if matches!(check, Check::Admission(_)) && name == NODES[2] && first_start {
+                            launch_newcomer.notified().await;
+                        }
                         if first_start {
                             trace.record(name, "starting the node");
                         } else {
@@ -676,6 +745,10 @@ impl Fixture {
             }
             simulation.client("observer", async move {
                 HostSupervisor::run(async move {
+                    if let Check::Admission(fault) = check {
+                        return admission_fault_plan(trace, faults, pauses, launch_newcomer, fault)
+                            .await;
+                    }
                     exercise(trace, check, faults, pauses, resource_dir).await
                 })
                 .await
@@ -683,7 +756,8 @@ impl Fixture {
         };
         match check {
             Check::Start | Check::ForwardedConsumers => run.simulate(setup),
-            Check::Disrupt
+            Check::Admission(_)
+            | Check::Disrupt
             | Check::Drain(_)
             | Check::DomainDrain(_)
             | Check::ClockWrite
@@ -691,7 +765,7 @@ impl Fixture {
             | Check::ResourceJoin
             | Check::BackupOwnerDeparture
             | Check::Placement
-            | Check::OneWayLoss
+            | Check::OneWayLoss(_)
             | Check::Barrier(_)
             | Check::BranchFollowing
             | Check::Retirement(_)
@@ -843,7 +917,7 @@ async fn exercise(
     let first = ready(NODES[0]).await?;
     let second = ready(NODES[1]).await?;
     let third = ready(NODES[2]).await?;
-    wait_for_voters(&first).await?;
+    wait_for_voters(&first, &NODES).await?;
     let leader = observe_leader(&first, None).await?;
     trace.record("observer", format!("three nodes ready, leader {leader}"));
     match check {
@@ -875,8 +949,16 @@ async fn exercise(
             return forwarded_consumers_plan(trace, &first, &second).await;
         }
         Check::Placement => return placement_fault_plan(trace, faults, pauses, leader).await,
-        Check::OneWayLoss => {
-            return one_way_loss_plan(trace, [&first, &second, &third], faults, leader).await;
+        Check::OneWayLoss(target) => {
+            return one_way_loss_plan(
+                trace,
+                [&first, &second, &third],
+                faults,
+                pauses,
+                leader,
+                target,
+            )
+            .await;
         }
         Check::BranchFollowing => {
             return branch_following_plan(trace, [&first, &second, &third], &faults, &leader).await;
@@ -884,6 +966,7 @@ async fn exercise(
         Check::Retirement(fault) => {
             return retirement_fault_plan(trace, faults, pauses, leader, fault).await;
         }
+        Check::Admission(_) => unreachable!("admission starts the newcomer after the fault"),
         Check::Barrier(fault) => {
             return barrier_fault_plan(
                 trace,
@@ -1326,6 +1409,124 @@ async fn wait_for_clock_lease_to_lapse(
     .map_err(|_| io::Error::other("the cut-off leader never lost its writable lease"))
 }
 
+async fn admission_fault_plan(
+    trace: SemanticTrace,
+    faults: mpsc::Sender<FaultRequest>,
+    controls: ConfiguredFaultInjection,
+    launch_newcomer: StdArc<Notify>,
+    fault: AdmissionFault,
+) -> io::Result<()> {
+    let first = ready(NODES[0]).await?;
+    wait_for_voters(&first, &NODES[..2]).await?;
+    let leader = observe_leader(&first, None).await?;
+    if leader.as_str() != NODES[0] {
+        return Err(io::Error::other(
+            "the bootstrap node should still be leader",
+        ));
+    }
+    let observer = controls.consensus_observer(&leader);
+    let mut events = observer.subscribe_events();
+    request(&faults, Fault::Sever(NODES[0], NODES[2])).await?;
+    launch_newcomer.notify_one();
+    let expected = match fault {
+        AdmissionFault::LearnerTimeout => "raft membership wait timed out",
+        AdmissionFault::LeaderChange => "raft add learner",
+    };
+    timeout(READY, async {
+        loop {
+            let event = events.recv().await.map_err(io::Error::other)?;
+            if event.starts_with(expected) && event.contains("learner 'node-3'") {
+                return Ok::<_, io::Error>(());
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other(format!(
+            "the old leader never reported {expected} for the newcomer"
+        ))
+    })??;
+    trace.record("observer", expected);
+
+    match fault {
+        AdmissionFault::LearnerTimeout => request(&faults, Fault::Mend(NODES[0], NODES[2])).await?,
+        AdmissionFault::LeaderChange => {
+            admission_leadership_change(&trace, &faults, &controls, leader).await?
+        }
+    }
+    let newcomer = ready(NODES[2]).await?;
+    wait_for_voters(&newcomer, &NODES).await?;
+    trace.record(
+        "observer",
+        "the repaired link let the newcomer become a voter",
+    );
+    Ok(())
+}
+
+async fn admission_leadership_change(
+    trace: &SemanticTrace,
+    faults: &mpsc::Sender<FaultRequest>,
+    controls: &ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+) -> io::Result<()> {
+    let successor: ClusterNodeName = NODES[1].parse().assured("the second voter is named");
+    let newcomer = NODES[2].parse().assured("the simulated newcomer is named");
+    let original = controls
+        .gossiped_admission_verdicts(&leader, &leader)
+        .await
+        .ok_or_else(|| io::Error::other("the original leader has no published verdicts"))?;
+    controls.request_leadership_transfer(leader.clone(), successor.clone());
+    timeout(READY, async {
+        loop {
+            let old = controls.gossiped_admission_verdicts(&leader, &leader).await;
+            let new = controls
+                .gossiped_admission_verdicts(&successor, &successor)
+                .await;
+            if old.is_none()
+                && new.is_some_and(|verdicts| verdicts.leader_term() > original.leader_term())
+            {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other("leadership changed without replacing its verdict publication")
+    })?;
+    trace.record(
+        "observer",
+        "the old leader withdrew its verdicts and the successor published its own",
+    );
+
+    request(faults, Fault::Sever(NODES[1], NODES[2])).await?;
+    request(faults, Fault::Mend(NODES[0], NODES[2])).await?;
+    request(faults, Fault::Mend(NODES[1], NODES[2])).await?;
+    timeout(READY, async {
+        loop {
+            let received = controls
+                .gossiped_admission_verdicts(&newcomer, &successor)
+                .await;
+            if received.is_some_and(|verdicts| {
+                verdicts.leader_term() > original.leader_term()
+                    && verdicts.verdicts().iter().any(|(run, verdict)| {
+                        run.node_id() == &newcomer && *verdict == AdmissionVerdict::Accepted
+                    })
+            }) {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other("the newcomer did not receive its verdict from the successor"))?;
+    trace.record(
+        "observer",
+        "the newcomer received the successor's verdict after the link recovered",
+    );
+    Ok(())
+}
+
 async fn placement_fault_plan(
     trace: SemanticTrace,
     faults: mpsc::Sender<FaultRequest>,
@@ -1382,6 +1583,12 @@ async fn placement_fault_plan(
         "the repaired link carried the run's record and strict read",
     );
 
+    let leader = placement_loss_leader(&observer, &leader, &controls).await?;
+    let leader_observer = controls.consensus_observer(&leader);
+    trace.record(
+        "observer",
+        format!("{leader} leads the repaired cluster before the health fault"),
+    );
     let successor = NODES
         .into_iter()
         .find(|name| *name != NODES[2] && *name != leader.as_str())
@@ -1389,8 +1596,16 @@ async fn placement_fault_plan(
     let successor = successor.parse().assured("the surviving voter is named");
     controls.fail_health_responses_between(leader.clone(), joiner.clone());
     wait_for_simulated_loss(&leader_observer, &joiner, true, READY).await?;
+    trace.record(
+        "observer",
+        format!("{leader} recorded the loss of {joiner}"),
+    );
     let observer = controls.consensus_observer(&successor);
     wait_for_simulated_loss(&observer, &joiner, true, READY).await?;
+    trace.record(
+        "observer",
+        format!("{successor} also applied the loss of {joiner}"),
+    );
     controls.hold_health_round(successor.clone());
     timeout(
         Duration::from_secs(5),
@@ -1398,6 +1613,10 @@ async fn placement_fault_plan(
     )
     .await
     .map_err(|_| io::Error::other("the successor did not pause its health rounds"))?;
+    trace.record(
+        "observer",
+        format!("{successor} held its next health round before the transfer"),
+    );
     controls.request_leadership_transfer(leader, successor.clone());
     wait_for_simulated_loss(&observer, &joiner, false, Duration::from_secs(5)).await?;
     trace.record(
@@ -1406,6 +1625,36 @@ async fn placement_fault_plan(
     );
     controls.release_health_round(&successor);
     Ok(())
+}
+
+/// Finds the leader after both network cuts. If the repaired joiner won an election, hands
+/// leadership back to an established voter so the test can fault just that leader's probes
+/// of the joiner and leave the other voter's probes intact.
+async fn placement_loss_leader(
+    joiner: &nervix_consensus::Observer,
+    initial_leader: &ClusterNodeName,
+    controls: &ConfiguredFaultInjection,
+) -> io::Result<ClusterNodeName> {
+    let node = joiner.local_node_id();
+    let mut topology = joiner.subscribe_topology();
+    timeout(READY, async {
+        loop {
+            let tenure = topology.leader_tenure();
+            if let Some(tenure) = &tenure {
+                if tenure.leader_id() != node {
+                    return Ok(tenure.leader_id().clone());
+                }
+                controls.request_leadership_transfer(node.clone(), initial_leader.clone());
+            }
+            if !topology.changed_tenure(tenure.as_ref()).await {
+                return Err(io::Error::other(
+                    "consensus stopped before the health fault",
+                ));
+            }
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other("no established voter led the repaired cluster"))?
 }
 
 /// The Raft heartbeat and runtime-state retry interval of the barrier checks: longer than a
@@ -1847,7 +2096,19 @@ async fn wait_for_simulated_loss(
         }
     })
     .await
-    .map_err(|_| io::Error::other(format!("the expected loss state of {node} did not commit")))
+    .map_err(|_| {
+        let expected = if lost {
+            "recorded lost"
+        } else {
+            "recorded available"
+        };
+        io::Error::other(format!(
+            "{} did not observe {node} {expected}. Leadership: {:?}. Recorded member: {:?}",
+            observer.local_node_id(),
+            observer.current_leader_tenure(),
+            observer.recorded_members().get(node),
+        ))
+    })
 }
 
 async fn check_session_response_date(node: &str) -> io::Result<()> {
@@ -2181,7 +2442,7 @@ async fn resource_join_plan(
     request(&faults, Fault::Restart(joiner)).await?;
     let returned = ready(joiner).await?;
     returned.set_domain(Some(domain())).await;
-    wait_for_voters(observer).await?;
+    wait_for_voters(observer, &NODES).await?;
     wait_for_resource_ready(&returned, joiner).await?;
     trace.record(
         "observer",
@@ -2296,7 +2557,7 @@ async fn resource_fault_plan(
     request(&faults, Fault::Restart(leader_name)).await?;
     let returned = ready(leader_name).await?;
     returned.set_domain(Some(domain())).await;
-    wait_for_voters(survivor).await?;
+    wait_for_voters(survivor, &NODES).await?;
     wait_for_resource_ready(&returned, leader_name).await?;
     trace.record(
         "observer",
@@ -2675,7 +2936,7 @@ async fn fault_plan(
     let returned = ready(destination).await?;
     returned.set_domain(Some(domain())).await;
     wait_for_state(&returned, Some(&owner)).await?;
-    wait_for_voters(observer).await?;
+    wait_for_voters(observer, &NODES).await?;
     trace.record(
         "observer",
         format!("{destination} reopened its stores and served the graph"),
@@ -2753,16 +3014,17 @@ const ONE_WAY_LOSS_WINDOW: Duration = Duration::from_secs(45);
 /// The pause between two statements of that window.
 const ONE_WAY_LOSS_STATEMENT_INTERVAL: Duration = Duration::from_secs(1);
 
-/// The chaos `partition-asymmetric` case under the simulated network: the leader loses every
-/// packet it sends to the follower that owns the relay its ingestor feeds, while every other
-/// direction works. The two nodes that can communicate keep a quorum, so a statement through the
-/// third node must commit within its bound for the whole window after the follower is reported
-/// lost.
+/// A one-way loss separates the leader from the follower it delivers to: either the relay that
+/// its ingestor feeds or the emitter that its relay feeds. The two nodes that can communicate
+/// keep a quorum, so statements through the third node must commit within their bound for the
+/// whole window after the follower is reported lost.
 async fn one_way_loss_plan(
     trace: SemanticTrace,
     sessions: [&Client; NODES.len()],
     faults: mpsc::Sender<FaultRequest>,
+    pauses: ConfiguredFaultInjection,
     leader: ClusterNodeName,
+    target: OneWayLossTarget,
 ) -> io::Result<()> {
     let sender = host_name(&leader)?;
     let mut followers = NODES
@@ -2787,6 +3049,15 @@ async fn one_way_loss_plan(
     }
     command(sender_session, "BEGIN;").await?;
     command(sender_session, GRAPH).await?;
+    if target == OneWayLossTarget::Emitter {
+        command(
+            sender_session,
+            "CREATE CLIENT CONSUMER EMITTER output FROM inbound TO SCHEMA event
+             MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+             INHERIT ALL BATCH MAX MESSAGES 1 MAX SIZE 4MiB FLUSH IMMEDIATE;",
+        )
+        .await?;
+    }
     command(sender_session, "COMMIT;").await?;
     command(sender_session, "START;").await?;
     command(
@@ -2794,30 +3065,56 @@ async fn one_way_loss_plan(
         &format!("RELOCATE INGESTOR ingest ONTO NODE {sender} IGNORE PREFERENCES;"),
     )
     .await?;
-    command(
-        sender_session,
-        &format!("RELOCATE RELAY inbound ONTO NODE {receiver} IGNORE PREFERENCES;"),
-    )
-    .await?;
-    publish(sender_session, EVENT_KEY).await?;
-    wait_for_state(sender_session, None).await?;
-    trace.record(
-        "observer",
-        format!("ingestor ingest on {sender} feeds relay inbound on {receiver}"),
-    );
+    let (from, to) = match target {
+        OneWayLossTarget::RelayOwner => {
+            command(
+                sender_session,
+                &format!("RELOCATE RELAY inbound ONTO NODE {receiver} IGNORE PREFERENCES;"),
+            )
+            .await?;
+            publish(sender_session, EVENT_KEY).await?;
+            wait_for_state(sender_session, None).await?;
+            trace.record(
+                "observer",
+                format!("ingestor ingest on {sender} feeds relay inbound on {receiver}"),
+            );
+            (sender, receiver)
+        }
+        OneWayLossTarget::Emitter => {
+            for entity in ["RELAY inbound", "RELAY deduped", "DEDUPLICATOR dedupe"] {
+                command(
+                    sender_session,
+                    &format!("RELOCATE {entity} ONTO NODE {sender} IGNORE PREFERENCES;"),
+                )
+                .await?;
+            }
+            command(
+                sender_session,
+                &format!("RELOCATE EMITTER output ONTO NODE {receiver} IGNORE PREFERENCES;"),
+            )
+            .await?;
+            pauses.pause_remote_relay_admission(DOMAIN);
+            trace.record(
+                "observer",
+                format!("relay inbound on {sender} feeds emitter output on {receiver}"),
+            );
+            (receiver, sender)
+        }
+    };
     let sending = AbortOnDropHandle::new(spawn(keep_sending(sender_session.clone())));
-    request(
-        &faults,
-        Fault::OneWayLoss {
-            from: sender,
-            to: receiver,
-        },
-    )
-    .await?;
+    if target == OneWayLossTarget::Emitter {
+        timeout(READY, pauses.wait_for_remote_relay_admission_pause(DOMAIN))
+            .await
+            .map_err(|_| io::Error::other("the batch never reached the emitter's node"))?;
+    }
+    request(&faults, Fault::OneWayLoss { from, to }).await?;
     trace.record(
         "observer",
-        format!("{sender} loses every packet it sends to {receiver}"),
+        format!("{from} loses every packet it sends to {to}"),
     );
+    if target == OneWayLossTarget::Emitter {
+        pauses.release_remote_relay_admission_pause(DOMAIN);
+    }
     wait_for_node_recorded_lost(bystander_session, receiver).await?;
     trace.record(
         "observer",
@@ -3507,7 +3804,7 @@ const GRAPH: &str = "
         ON QUIESCE SUSPEND
         TIMESTAMP NOW TO inbound INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
     CREATE DEDUPLICATOR dedupe FROM inbound
-        DEDUPLICATE ON input.event_id MAX TIME 10m UNPARAMETRIZED
+        DEDUPLICATE ON SCHEMA event INHERIT ALL MAX TIME 10m UNPARAMETRIZED
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
 ";
 
@@ -3533,17 +3830,17 @@ async fn ready(name: &str) -> io::Result<Client> {
     .map_err(|_| io::Error::other(format!("{name} never served cluster status")))
 }
 
-async fn wait_for_voters(client: &Client) -> io::Result<()> {
+async fn wait_for_voters(client: &Client, nodes: &[&str]) -> io::Result<()> {
     timeout(READY, async {
         loop {
             consume_budget().await;
             if let Ok(outcome) = command(client, "SHOW NODES;").await
                 && let Some(inspection) = outcome.node_inspection
-                && NODES.into_iter().all(|name| {
+                && nodes.iter().all(|name| {
                     inspection
                         .nodes
                         .iter()
-                        .any(|row| row.name.as_str() == name && row.live && row.voter)
+                        .any(|row| row.name.as_str() == *name && row.live && row.voter)
                 })
             {
                 return;
@@ -3552,7 +3849,11 @@ async fn wait_for_voters(client: &Client) -> io::Result<()> {
         }
     })
     .await
-    .map_err(|_| io::Error::other("the three simulated hosts never became live voters"))
+    .map_err(|_| {
+        io::Error::other(format!(
+            "the simulated hosts {nodes:?} never became live voters"
+        ))
+    })
 }
 
 async fn observe_leader(

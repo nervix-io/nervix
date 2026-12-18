@@ -103,8 +103,9 @@ Feature: Keyed branch behavior
         PARAMETRIZED BY by_source_txns
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+        CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
         CREATE DEDUPLICATOR dedup_txns FROM ss1
-        DEDUPLICATE ON input.transaction_id
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id
         MAX TIME 10m
         PARAMETRIZED BY by_source_txns
         TO ss2

@@ -224,6 +224,36 @@ Feature: Parametrizers inherit their external producers' partitions
       | {"tenant":"alpha","seq":1} | none       | 3         |
       | {"tenant":"beta","seq":2}  | none       | 7         |
 
+    # The benchmark uses a counted emitter to put one branch across a server-to-server link
+    # while keeping its reader and relay together. Check that layout and its Kafka output.
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER KAFKA TOPIC EMITTER inherited_writer SET INSTANCES 12;
+      RELOCATE EMITTER inherited_writer INSTANCE 3 ONTO NODE {{before_3}} IGNORE PREFERENCES;
+      RELOCATE EMITTER inherited_writer INSTANCE 7 ONTO NODE {{destination}} IGNORE PREFERENCES;
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status colocates every instance of ingestor "inherited_reader" with the corresponding partition of relay "events"
+    And the owner of every partition of relay "events" is saved with placeholder prefix "relay_owner"
+    And the owner of every instance of emitter "inherited_writer" is saved with placeholder prefix "writer_owner"
+    And placeholder "relay_owner_3" equals placeholder "destination"
+    And placeholder "writer_owner_3" equals placeholder "before_3"
+    And placeholder "relay_owner_7" equals placeholder "destination"
+    And placeholder "writer_owner_7" equals placeholder "destination"
+    And within "60s" every instance of emitter "inherited_writer" reports running on its scheduled owner
+    When Kafka message is published to topic "inherited_input_{{test_id}}" partition 3
+      """
+      {"tenant":"alpha","seq":2}
+      """
+    And Kafka message is published to topic "inherited_input_{{test_id}}" partition 7
+      """
+      {"tenant":"beta","seq":3}
+      """
+    Then within "30s" the observed broker receives exactly these partitioned messages
+      | payload                    | key base64 | partition |
+      | {"tenant":"alpha","seq":2} | none       | 3         |
+      | {"tenant":"beta","seq":3}  | none       | 7         |
+
   Scenario Outline: An HTTP producer cannot parametrize rows by an inherited parametrizer
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -361,8 +391,9 @@ Feature: Parametrizers inherit their external producers' partitions
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA distinct_events_key (seq I64);
       CREATE DEDUPLICATOR distinct_events FROM events
-        DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY by_tenant
+        DEDUPLICATE ON SCHEMA distinct_events_key INHERIT seq MAX TIME 10m PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER inherited_writer FROM unique_events INSTANCES PER PARTITION
         TO broker TOPIC 'growing_output_{{test_id}}'
@@ -481,8 +512,9 @@ Feature: Parametrizers inherit their external producers' partitions
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA distinct_events_key (seq I64);
       CREATE DEDUPLICATOR distinct_events FROM events
-        DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY by_tenant
+        DEDUPLICATE ON SCHEMA distinct_events_key INHERIT seq MAX TIME 10m PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER inherited_writer FROM unique_events INSTANCES PER PARTITION
         TO broker TOPIC 'growing_output_{{test_id}}'

@@ -16,13 +16,13 @@ pub(crate) mod metrics;
 pub mod policy;
 
 use nervix_consensus::Observer;
-pub use nervix_licensing_vocabulary::CapabilityName;
+pub use nervix_licensing_vocabulary::{CapabilityName, ExternalKeyProvider};
 pub use nervix_models::LicensingStopReason;
 use nervix_primitives::{
     publication::{ArcSwap, Guard},
     sync::{Arc, CancellationToken, StdArc},
 };
-pub use policy::{CapabilityVerdict, LicensingPolicy};
+pub use policy::{CapabilityVerdict, KeyProviderKind, LicensingPolicy, StorageEncryptionUse};
 
 struct PolicyPublication {
     policy: ArcSwap<LicensingPolicy>,
@@ -105,6 +105,10 @@ impl PolicyHandle {
     }
     pub fn capability(&self, name: CapabilityName) -> CapabilityVerdict {
         self.current().capability(name)
+    }
+    /// The verdict of one storage encryption use, from the one policy published now.
+    pub fn storage_encryption(&self, used: StorageEncryptionUse) -> CapabilityVerdict {
+        self.current().storage_encryption(used)
     }
     pub fn processing_stop(&self) -> Option<LicensingStopReason> {
         self.current().processing_stop()

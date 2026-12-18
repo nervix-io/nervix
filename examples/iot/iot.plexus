@@ -99,10 +99,28 @@ CREATE MQTT TOPIC INGESTOR mqtt_telemetry
     PARAMETRIZED BY by_site SET site = message.site
     FLUSH EACH 250ms MAX BATCH SIZE 10kb;
 
+CREATE SCHEMA telemetry_key (
+  site STRING,
+  device_id STRING,
+  sensor STRING,
+  ts DATETIME,
+  seq U64
+);
+
+CREATE SCHEMA telemetry_line_key (
+  site STRING,
+  line STRING,
+  device_id STRING,
+  sensor STRING,
+  ts DATETIME,
+  seq U64
+);
+
 CREATE DEDUPLICATOR quality_gate
   FROM telemetry_by_site
   ATTACHED
-  DEDUPLICATE ON input.site, input.device_id, input.sensor, input.ts, input.seq
+  DEDUPLICATE ON SCHEMA telemetry_key
+  INHERIT site, device_id, sensor, ts, seq
   MAX TIME 5m
   PARAMETRIZED BY by_site
   TO telemetry_rejected
@@ -138,7 +156,8 @@ CREATE REORDERER device_event_reorderer
 CREATE DEDUPLICATOR anomaly_splitter
   FROM telemetry_ordered
   ATTACHED
-  DEDUPLICATE ON input.site, input.line, input.device_id, input.sensor, input.ts, input.seq
+  DEDUPLICATE ON SCHEMA telemetry_line_key
+  INHERIT site, line, device_id, sensor, ts, seq
   MAX TIME 5m
   PARAMETRIZED BY by_device
   TO critical_alerts

@@ -42,16 +42,11 @@ pub const BRANCH_STATE_GROUP_BYTES: u64 = 8 * 1024 * 1024;
 /// The last column of every deduplicator key group: when each key was seen, in UTC nanoseconds.
 pub const DEDUPLICATOR_SEEN_AT_COLUMN: &str = "seen_at";
 
-/// The name of the key column holding the value of `DEDUPLICATE ON` expression `index`.
-pub fn deduplicator_key_column(index: usize) -> String {
-    format!("key_{index}")
-}
-
 /// One branch's deduplicator keyspace at the revision its owner published.
 ///
-/// Each group is an Arrow IPC stream with one column per `DEDUPLICATE ON` expression, `key_0`
-/// onwards, typed as the expression produces it, followed by the `seen_at` timestamp. Keys are in
-/// the order they expire, oldest first.
+/// Each group is an Arrow IPC stream with the declared key schema fields in order, followed
+/// by the time each key was seen. The timestamp uses the first free name starting with
+/// `seen_at`. Keys are in the order they expire, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeduplicatorStateDescriptor {
     pub domain: DomainName,
@@ -197,7 +192,7 @@ impl ArchiveRecord for DeduplicatorStateDescriptor {
                       shape"
         )
     )]
-    const VERSION: u16 = 6;
+    const VERSION: u16 = 7;
 
     fn encode(&self) -> Result<Vec<u8>, Report<ArchiveWriteError>> {
         encode_record(

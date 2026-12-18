@@ -63,8 +63,8 @@ use super::{
 };
 use crate::runtime::{
     EndpointDispatchOutcome, EndpointFramePause, EndpointPayload, EndpointRequestOutcome,
-    EndpointResolution, HttpEndpointRequestMetadata, ResolvedEndpointRoute, Runtime,
-    WebsocketsEndpointFrameMetadata,
+    EndpointRequestReply, EndpointResolution, HttpEndpointRequestMetadata, ResolvedEndpointRoute,
+    Runtime, WebsocketsEndpointFrameMetadata,
 };
 
 type EndpointResponseBody = Either<Empty<Bytes>, Full<Bytes>>;
@@ -104,13 +104,22 @@ fn endpoint_rejection_response(retry_after: Option<Duration>) -> HyperResponse<E
 fn endpoint_dispatch_response(
     outcome: EndpointDispatchOutcome,
 ) -> HyperResponse<EndpointResponseBody> {
-    let Some(reply) = outcome.acknowledgement() else {
-        let response = if outcome.is_accepted() {
-            response_with_status(StatusCode::ACCEPTED)
-        } else {
-            endpoint_rejection_response(outcome.retry_after())
-        };
-        return response.map(Either::Left);
+    let reply = match outcome {
+        EndpointDispatchOutcome::Ack(reply) => reply,
+        EndpointDispatchOutcome::NoAck(admission) if admission.interrupted => {
+            EndpointRequestReply {
+                outcome: EndpointRequestOutcome::Interrupted,
+                retry_after: None,
+            }
+        }
+        EndpointDispatchOutcome::NoAck(admission) => {
+            let response = if admission.is_accepted() {
+                response_with_status(StatusCode::ACCEPTED)
+            } else {
+                endpoint_rejection_response(admission.retry_after)
+            };
+            return response.map(Either::Left);
+        }
     };
     let status = match reply.outcome {
         EndpointRequestOutcome::Completed => StatusCode::OK,

@@ -75,11 +75,13 @@ Feature: One decision for the branches of a parametrizer partition
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
         FLUSH IMMEDIATE ON ANY ERROR LOG;
+      CREATE IF NOT EXISTS SCHEMA first_filter_key (seq I64);
       CREATE DEDUPLICATOR first_filter FROM events
-        DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY tenants
+        DEDUPLICATE ON SCHEMA first_filter_key INHERIT seq MAX TIME 10m PARAMETRIZED BY tenants
         TO first_events INHERIT ALL FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA second_filter_key (seq I64);
       CREATE DEDUPLICATOR second_filter FROM first_events
-        DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY tenants
+        DEDUPLICATE ON SCHEMA second_filter_key INHERIT seq MAX TIME 10m PARAMETRIZED BY tenants
         TO second_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observed TO second_events;
       START;
@@ -166,8 +168,9 @@ Feature: One decision for the branches of a parametrizer partition
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
         FLUSH IMMEDIATE ON ANY ERROR LOG;
+      CREATE IF NOT EXISTS SCHEMA first_seen_key (seq I64);
       CREATE DEDUPLICATOR first_seen FROM events
-        DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY tenants
+        DEDUPLICATE ON SCHEMA first_seen_key INHERIT seq MAX TIME 10m PARAMETRIZED BY tenants
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observed TO unique_events;
       START;
@@ -264,11 +267,13 @@ Feature: One decision for the branches of a parametrizer partition
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
         FLUSH IMMEDIATE ON ANY ERROR LOG;
+      CREATE IF NOT EXISTS SCHEMA first_filter_key (seq I64);
       CREATE DEDUPLICATOR first_filter FROM events
-        DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY tenants
+        DEDUPLICATE ON SCHEMA first_filter_key INHERIT seq MAX TIME 10m PARAMETRIZED BY tenants
         TO first_events INHERIT ALL FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA second_filter_key (seq I64);
       CREATE DEDUPLICATOR second_filter FROM first_events
-        DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY tenants
+        DEDUPLICATE ON SCHEMA second_filter_key INHERIT seq MAX TIME 10m PARAMETRIZED BY tenants
         TO filtered_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observed TO filtered_events;
       START;

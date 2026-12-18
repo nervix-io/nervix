@@ -25,7 +25,7 @@ use super::{
     super::*,
     IngestorConnectorStartError, IngestorStartError,
     composition::{ComposedUnit, IngestorComposition, NoClient, RequestLoop},
-    connector::{IngestorInstance, RuntimeIngestorHost, run_request_ingestor},
+    connector::{IngestorInstance, RuntimeIngestorHost, StartedIngestor, run_request_ingestor},
 };
 
 /// The routes one endpoint ingestor receives requests on.
@@ -72,7 +72,7 @@ macro_rules! endpoint_entity {
                 }
             }
             async fn close(&mut self) -> IngestorResult<()> {
-                self.0.unbind();
+                drop(self.0.unbind());
                 Ok(())
             }
         }
@@ -81,14 +81,17 @@ macro_rules! endpoint_entity {
                 mut self: Box<Self>,
                 host: RuntimeIngestorHost,
                 shutdown: watch::Receiver<bool>,
-            ) -> BoxFuture<'static, ()> {
-                self.0.bind(host.request_intake(&self.0.mode));
+            ) -> StartedIngestor {
+                let endpoint = self.0.bind(host.request_intake(&self.0.mode));
                 host.mark_ready();
-                Box::pin(run_request_ingestor(
-                    *self,
-                    IngestorLoopHost::new(host),
-                    shutdown,
-                ))
+                StartedIngestor {
+                    run: Box::pin(run_request_ingestor(
+                        *self,
+                        IngestorLoopHost::new(host),
+                        shutdown,
+                    )),
+                    endpoint_intake: Some(endpoint),
+                }
             }
         }
     };
@@ -112,33 +115,36 @@ const _: () = assert!(matches!(
 
 impl EndpointIntake {
     /// Binds every route to `intake`, so the requests arriving on it enter the host.
-    fn bind(&mut self, intake: EndpointIngestBinding) {
+    fn bind(&mut self, intake: EndpointIngestBinding) -> EndpointBinding<EndpointIngestBinding> {
         let identity = DomainNodeRef::node_in(
             intake.domain.clone(),
             ModelKind::Ingestor,
             intake.ingestor.clone(),
         );
-        self.bound = Some(self.runtime.inner.endpoint_intake_routes.bind(
-            identity,
-            intake,
-            &self.routes,
-        ));
+        let binding =
+            self.runtime
+                .inner
+                .endpoint_intake_routes
+                .bind(identity, intake, &self.routes);
+        self.bound = Some(binding.clone());
+        binding
     }
 
-    fn unbind(&mut self) {
-        let Some(binding) = self.bound.take() else {
-            return;
-        };
+    fn unbind(&mut self) -> Option<EndpointBinding<EndpointIngestBinding>> {
+        let binding = self.bound.take()?;
         self.runtime
             .inner
             .endpoint_intake_routes
             .unbind(&binding, &self.routes);
+        Some(binding)
     }
 }
 
 impl Drop for EndpointIntake {
     fn drop(&mut self) {
-        self.unbind();
+        if let Some(binding) = self.unbind() {
+            binding.interrupt();
+        }
     }
 }
 
@@ -774,10 +780,8 @@ pub(super) mod tests {
         assert_eq!(
             route.refusal(),
             Some(EndpointDispatchOutcome::NoAck(EndpointAdmission {
-                accepted: 0,
                 rejected: 1,
-                retry_after: None,
-                pause_buffer_full: false,
+                ..EndpointAdmission::default()
             })),
             "a retained route refuses a request its only intake can no longer take"
         );
@@ -806,6 +810,103 @@ pub(super) mod tests {
                 on_emitting_batch: None,
             },
         }
+    }
+
+    #[nervix_primitives::test]
+    async fn stopping_an_endpoint_ingestor_finishes_its_admitted_request() {
+        let domain = domain("default");
+        let ingestor = named::<IngestorName>("event_ingestor");
+        let executor = single_worker_executor();
+        let runtime = Runtime::with_executor(executor.clone());
+        attach_loopback_cluster(
+            &runtime,
+            &ClusterNodeName::parse("node-1").expect("valid node name"),
+        )
+        .await;
+        let runtime =
+            start_endpoint_ingestor(runtime, &domain, &ingestor, unfolding_wire_format()).await;
+        let subscriber = RelaySubscriptionDefinition::new(
+            Arc::new(compile_schema(&CreateSchema {
+                labels: Default::default(),
+                name: named("event"),
+                fields: vec![SchemaField {
+                    name: named("user_id"),
+                    ty: ParseAsType::I64,
+                    optional: false,
+                    sensitive: false,
+                }],
+            })),
+            ResolvedParametrization::unparametrized(),
+        );
+        let mut delivered = runtime
+            .subscribe_stream(&domain, &named("events"), &subscriber)
+            .await
+            .expect("the relay accepts its subscriber");
+        let route = runtime
+            .resolve_endpoint("edge.example.com", "/events")
+            .into_route()
+            .expect("the endpoint is installed");
+        let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::DataPath).await;
+        let cancellation = CancellationToken::new();
+        let mut request = std::pin::pin!(route.dispatch(
+            &runtime,
+            br#"{"user_id":7}"#,
+            IngestMetadataRow::headers(&NoIngestHeaders, &nervix_connector::NoIngestMetadata(0)),
+            &cancellation,
+        ));
+        nervix_primitives::time::timeout(Duration::from_secs(10), async {
+            loop {
+                assert!(futures_util::poll!(request.as_mut()).is_pending());
+                if executor
+                    .snapshot()
+                    .semaphore(CpuSemaphore::DataPath)
+                    .waiting
+                    > 1
+                {
+                    break;
+                }
+                nervix_primitives::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the request borrows the intake and queues behind the fixture's job");
+
+        let stop = {
+            let runtime = runtime.clone();
+            let domain = domain.clone();
+            nervix_primitives::task::spawn(async move {
+                runtime
+                    .stop_ingestor_unit(&domain, &ingestor, Unit::SINGLE, RouteStop::Finish)
+                    .await
+                    .expect("the ingestor stops");
+            })
+        };
+        nervix_primitives::time::timeout(Duration::from_secs(10), async {
+            while route.bindings()[0].intake().is_some() {
+                nervix_primitives::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the stop closes the intake to new requests");
+        let premature_reply = request.as_mut().now_or_never();
+        filled.release().await;
+        assert!(
+            premature_reply.is_none(),
+            "the admitted request must keep its place after admission closes: {premature_reply:?}"
+        );
+        assert!(request.await.is_accepted());
+        stop.await.expect("the stop finishes after handoff");
+        let row = nervix_primitives::time::timeout(Duration::from_secs(10), delivered.recv())
+            .await
+            .expect("the admitted request reaches the relay")
+            .expect("the subscription remains open");
+        assert_eq!(
+            row.batch
+                .value(0, "user_id")
+                .expect("the relay has the user_id field"),
+            Some(RuntimeValue::I64(7))
+        );
+        runtime.shutdown().await;
     }
 
     /// A body whose unfolding finds every data-path permit held waits for one while its request
@@ -849,9 +950,7 @@ pub(super) mod tests {
             accepted,
             EndpointDispatchOutcome::NoAck(EndpointAdmission {
                 accepted: 1,
-                rejected: 0,
-                retry_after: None,
-                pause_buffer_full: false,
+                ..EndpointAdmission::default()
             })
         );
         let requests = endpoint_requests(&runtime, &domain, &ingestor);
@@ -1050,8 +1149,7 @@ pub(super) mod tests {
             EndpointDispatchOutcome::NoAck(EndpointAdmission {
                 accepted: 1,
                 rejected: 1,
-                retry_after: None,
-                pause_buffer_full: false,
+                ..EndpointAdmission::default()
             })
         );
         assert_eq!(
@@ -1074,10 +1172,9 @@ pub(super) mod tests {
         assert_eq!(
             route.refusal(),
             Some(EndpointDispatchOutcome::NoAck(EndpointAdmission {
-                accepted: 0,
                 rejected: 2,
                 retry_after: Some(Duration::from_secs(1)),
-                pause_buffer_full: false,
+                ..EndpointAdmission::default()
             }))
         );
         assert_eq!(

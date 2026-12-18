@@ -620,7 +620,7 @@ Feature: Window processor runtime behavior
         STEP 3 MESSAGES
         PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
-        SET tenant = FIRST(input.tenant), first_latency = FIRST(input.latency), last_latency = LAST(input.latency), min_latency = MIN(input.latency), max_latency = MAX(input.latency), latency_p50 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 50, 10, 0, 100, '2s'), latency_p90 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 90, 10, 0, 100, '2s'), sample_count = COUNT(input.latency), total_latency = SUM(input.latency);
+        SET tenant = FIRST(input.tenant), first_latency = FIRST(input.latency), last_latency = LAST(input.latency), min_latency = MIN(input.latency), max_latency = MAX(input.latency), latency_p50 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 50, 10, 0, 100, '2s'), latency_p90 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 90, 10, 0, 100, '2s'), sample_count = COUNT(input.latency), total_latency = CAST(SUM(input.latency));
         DESCRIBE WINDOW PROCESSOR described_latency;
       """
     Then the last command output contains
@@ -1134,7 +1134,7 @@ Feature: Window processor runtime behavior
         STEP 3 MESSAGES
         PARAMETRIZED BY by_metric_ingestor
         TO metric_totals
-        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), first_latency = FIRST(input.latency), total_latency = SUM(input.latency)
+        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), first_latency = FIRST(input.latency), total_latency = CAST(SUM(input.latency))
         TO metric_extremes
         SET tenant = LAST(input.tenant), max_latency = MAX(input.latency), min_latency = MIN(input.latency);
         DESCRIBE WINDOW PROCESSOR route_scoped_latency;

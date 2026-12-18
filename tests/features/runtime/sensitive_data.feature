@@ -112,8 +112,9 @@ Feature: Sensitive data
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
 
+      CREATE IF NOT EXISTS SCHEMA reveal_notifications_key (user_id I64);
       CREATE DEDUPLICATOR reveal_notifications FROM notifications
-        DEDUPLICATE ON input.user_id
+        DEDUPLICATE ON SCHEMA reveal_notifications_key INHERIT user_id
         MAX TIME 10m
         UNPARAMETRIZED
         TO public_notifications
@@ -162,8 +163,9 @@ Feature: Sensitive data
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RELAY public_notifications SCHEMA public_notification UNPARAMETRIZED;
 
+      CREATE IF NOT EXISTS SCHEMA leak_notifications_key (user_id I64);
       CREATE DEDUPLICATOR leak_notifications FROM notifications
-        DEDUPLICATE ON input.user_id
+        DEDUPLICATE ON SCHEMA leak_notifications_key INHERIT user_id
         MAX TIME 10m
         UNPARAMETRIZED
         TO public_notifications

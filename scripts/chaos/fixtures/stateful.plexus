@@ -34,10 +34,15 @@ CREATE KAFKA TOPIC INGESTOR chaos_state_ingestor
 
 CREATE RELAY chaos_unique SCHEMA chaos_state_record PARAMETRIZED BY chaos_state_branch CAPACITY 1;
 
+CREATE SCHEMA chaos_state_key (
+  dedup_key STRING
+);
+
 CREATE DEDUPLICATOR chaos_dedup
   FROM chaos_state_records
   ATTACHED
-  DEDUPLICATE ON input.dedup_key
+  DEDUPLICATE ON SCHEMA chaos_state_key
+  INHERIT dedup_key
   MAX TIME 1h
   PARAMETRIZED BY chaos_state_branch
   TO chaos_unique

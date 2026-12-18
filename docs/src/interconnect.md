@@ -693,7 +693,7 @@ Emitter statements exchanged through the control plane use explicit `KEY` expres
 `WIRE_CONTRACT` fingerprint identifies the replicated changes of a domain's schedule, each with
 [what it depends on and the Models and unit records it
 writes](./consensus-storage-and-replication.md#domain-schedule-records), and that archived Model
-layout, including the `parametrizer` Model with a required positive branch maximum, rate-limit clauses on NATS subject, Redis pub/sub and WebSocket connection ingestors, the error arms of each route and emitter with the changes an `ALTER` makes to them, an
+layout, including the structured conversion function and its optional written result type, the `parametrizer` Model with a required positive branch maximum, rate-limit clauses on NATS subject, Redis pub/sub and WebSocket connection ingestors, the error arms of each route and emitter with the changes an `ALTER` makes to them, an
 inferencer's required `WORKING MEMORY` policy, a WASM processor's required `MAX TABLE ELEMENTS`, a
 codec's `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` rules with their rounding words, the
 typed `payload` expression scope,
@@ -1990,7 +1990,13 @@ waits until the installation retires its channel, until membership lists the for
 again, as a voter that returns within the failover grace keeps its work, or until its admission
 bound passes. Its producer then delivers the rows to the unit's owner on the current route, which is
 the returned owner when the route never changed, and only the admission bound or this node's own stop
-fails them. A node that stops awaits no such route: when every node stops, failover publishes none,
+fails them. Each node installs the replacement route independently. When an ingress batch reaches
+the replacement before its installation and the local route still names a member the transport has
+removed, the receiver holds the batch under its existing grant while the replacement installs. It
+admits the batch once it owns the unit, within the delivery's admission bound and while the sender
+keeps the delivery open. A route that names a different live owner is refused.
+
+A node that stops awaits no such route: when every node stops, failover publishes none,
 and the node's save holds its installation turn, so none would reach it while it saves. Once the
 node's intake closes, a delivery that finds its owner gone, or already waits because of that, fails
 its rows at once, as work that reaches a peer after that peer saved is negatively acknowledged; see
@@ -2041,6 +2047,14 @@ between admission and dispatch can be long: the receiver sends the terminal admi
 the owner before it dispatches the batch, and that send waits, and is sent again, until it reaches
 the owner or membership removes the owner.
 
+When a relay keeps its owner during forced recovery, the swap withdraws its removed remote
+consumer routes before waiting for fan-out to finish. If the owner's probes cannot reach the old destination,
+an already-started delivery stops waiting for its admission answer and gives back its dispatch
+permits. Cancellation continues in the background. An indeterminate admission fails the held
+record acknowledgements so the ingestor can send the records again. A destination still serving
+the unit keeps its settlement obligation, including when its acknowledgement mode changes. A
+reachable former destination can still settle deliveries it had begun receiving.
+
 A routed batch that carries record acknowledgements and finds no attached consumer of its relay on
 the receiving node fails those acknowledgements. Its admission stands, so the transport does not
 send it again, but the owner receives a failed record acknowledgement and fails its ingestor attempt.
@@ -2076,6 +2090,12 @@ verdicts, committed cluster parameters, termination and subscription interest. A
 state can change while its incarnation stays live. Application readiness travels through
 [progress reports and queries](#application-progress), and clock installation through
 [receiver attachments](#domain-clock-progress). Neither becomes a per-revision gossip key.
+
+Membership reconciliation checks the live runs, interconnect addresses and prerequisite records
+that can change an admission. A subscription-interest update leaves those inputs unchanged and
+does no consensus work. The leader publishes its verdicts into gossip when it judges the runs,
+even while it is waiting for a learner's replication. A node withdraws its verdicts when it
+stops leading. Gossip carries a verdict or withdrawal to the joiner on its regular rounds.
 
 Cluster membership gossip uses management discovery capacity. It discovers topology and incarnations
 but does not replace application health checks. Chitchat decides what each gossip message carries,
@@ -3121,9 +3141,11 @@ duplicates outside a read, send no redundant notification.
 A progress request that fails on the way is sent again with the newest frontier, as [Sending A
 Request Again](#sending-a-request-again) describes: as soon as a connection to its receiver can
 carry it, or after the retry back-off while the connection that carried the failure stays, and the
-end of the receiver's run ends it. An attachment that fails on the way is sent again the same way,
-and nothing else sends it again: an attachment the authority cannot accept yet is registered, not
-asked again. Replacement and authority shutdown cancel both active requests and their waits.
+end of the receiver's run ends it. An attachment that fails on the way is sent again the same way.
+If the transport withdraws the authority before a receipt, the sender waits for the authority to
+return while the request still names the installed clock. A typed receipt ends the request,
+including registration, which the authority settles itself. Installing a different request or
+stopping the receiver cancels the pending request and its waits.
 Revision installation reaches the authority directly through attachment.
 
 The authority retains the authenticated receiver transport's process epoch with its attachment.

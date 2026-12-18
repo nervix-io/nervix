@@ -62,8 +62,9 @@ Feature: Multi-source DAG routing
         PARAMETRIZED BY by_rabbit_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+        CREATE IF NOT EXISTS SCHEMA kafka_branch_key (user_id I64);
         CREATE DEDUPLICATOR kafka_branch FROM kafka_ingress
-        DEDUPLICATE ON input.user_id
+        DEDUPLICATE ON SCHEMA kafka_branch_key INHERIT user_id
         MAX TIME 10m
         PARAMETRIZED BY by_kafka_notifications
         TO kafka_projected
@@ -75,15 +76,17 @@ Feature: Multi-source DAG routing
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+        CREATE IF NOT EXISTS SCHEMA kafka_shared_key (user_id I64);
         CREATE DEDUPLICATOR kafka_shared FROM kafka_projected
-        DEDUPLICATE ON input.user_id
+        DEDUPLICATE ON SCHEMA kafka_shared_key INHERIT user_id
         MAX TIME 10m
         PARAMETRIZED BY by_kafka_notifications
         TO shared_dispatch
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+        CREATE IF NOT EXISTS SCHEMA rabbit_shared_key (user_id I64);
         CREATE DEDUPLICATOR rabbit_shared FROM rabbit_projected
-        DEDUPLICATE ON input.user_id
+        DEDUPLICATE ON SCHEMA rabbit_shared_key INHERIT user_id
         MAX TIME 10m
         PARAMETRIZED BY by_kafka_notifications
         TO shared_dispatch
