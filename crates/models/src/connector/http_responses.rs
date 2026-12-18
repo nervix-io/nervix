@@ -21,7 +21,7 @@
 
 use std::fmt;
 
-use error_stack::Report;
+use error_stack::{Report, ResultExt as _};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -30,10 +30,18 @@ use thiserror::Error;
 pub const HTTP_RESPONSE_ARM_CLAUSE: &str = "ON RESPONSE";
 
 /// The lowest final status an arm can name.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(fixed, reason = "RFC 9110 section 15 starts the status codes at 100")
+)]
 pub const HTTP_LOWEST_STATUS: u16 = 100;
 
 /// The highest final status an arm can name. The HTTP client refuses any other answer before it is
 /// classified.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(fixed, reason = "RFC 9110 section 15 ends the status codes at 599")
+)]
 pub const HTTP_HIGHEST_STATUS: u16 = 599;
 
 /// The statuses one written pattern names: one status, or every status of one hundred.
@@ -128,7 +136,11 @@ impl std::str::FromStr for HttpStatusPattern {
             return Ok(Self::Hundred(value));
         }
         if text.len() == 3 && all_digits(text) {
-            let status = text.parse::<u16>().map_err(|_| refused())?;
+            let status = text
+                .parse::<u16>()
+                .change_context_lazy(|| HttpStatusPatternError {
+                    text: text.to_string(),
+                })?;
             return Ok(Self::Status(status));
         }
         Err(refused())

@@ -195,25 +195,25 @@ Feature: HTTP REQUEST emitter response classification
       """
 
     Examples:
-      | cluster_size | status | error_field     | failure                                | retry_gap | retry_backoff | attempt_outcome |
-      | 1            | 401    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
-      | 3            | 401    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
-      | 1            | 403    | misconfigured   | misconfigured status                   | 200ms     | 250ms         | misconfigured   |
-      | 3            | 403    | misconfigured   | misconfigured status                   | 200ms     | 250ms         | misconfigured   |
-      | 1            | 407    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
-      | 3            | 407    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
-      | 1            | 408    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
-      | 3            | 408    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
-      | 1            | 425    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
-      | 3            | 425    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
-      | 1            | 429    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
-      | 3            | 429    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
-      | 1            | 500    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
-      | 3            | 500    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
-      | 1            | 503    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
-      | 3            | 503    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
-      | 1            | 599    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
-      | 3            | 599    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
+      | cluster_size | status | error_field     | failure              | retry_gap | retry_backoff | attempt_outcome |
+      | 1            | 401    | transient error | retryable status     | 200ms     | 250ms         | transient       |
+      | 3            | 401    | transient error | retryable status     | 200ms     | 250ms         | transient       |
+      | 1            | 403    | misconfigured   | misconfigured status | 200ms     | 250ms         | misconfigured   |
+      | 3            | 403    | misconfigured   | misconfigured status | 200ms     | 250ms         | misconfigured   |
+      | 1            | 407    | transient error | retryable status     | 200ms     | 250ms         | transient       |
+      | 3            | 407    | transient error | retryable status     | 200ms     | 250ms         | transient       |
+      | 1            | 408    | transient error | retryable status     | 200ms     | 250ms         | transient       |
+      | 3            | 408    | transient error | retryable status     | 200ms     | 250ms         | transient       |
+      | 1            | 425    | transient error | retryable status     | 200ms     | 250ms         | transient       |
+      | 3            | 425    | transient error | retryable status     | 200ms     | 250ms         | transient       |
+      | 1            | 429    | transient error | retryable status     | 200ms     | 250ms         | transient       |
+      | 3            | 429    | transient error | retryable status     | 200ms     | 250ms         | transient       |
+      | 1            | 500    | transient error | retryable status     | 200ms     | 250ms         | transient       |
+      | 3            | 500    | transient error | retryable status     | 200ms     | 250ms         | transient       |
+      | 1            | 503    | transient error | retryable status     | 200ms     | 250ms         | transient       |
+      | 3            | 503    | transient error | retryable status     | 200ms     | 250ms         | transient       |
+      | 1            | 599    | transient error | retryable status     | 200ms     | 250ms         | transient       |
+      | 3            | 599    | transient error | retryable status     | 200ms     | 250ms         | transient       |
 
   @http_emitter_responses
   Scenario Outline: Valid HTTP response headers <case> deliver without reading a body
