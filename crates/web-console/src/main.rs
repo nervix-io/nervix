@@ -3984,6 +3984,7 @@ fn apply_event(
             }
             SessionStep::Continue
         }
+        ServerEvent::LeaderWriteReady => SessionStep::Continue,
         ServerEvent::SessionEnding(ending) => match ending.reason {
             SessionEndReason::ServerShuttingDown => {
                 signals.terminal_lines.update(|lines| {

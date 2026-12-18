@@ -28,14 +28,15 @@ use error_stack::ResultExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
     ClusterObserved, DomainEntity, DomainInfo, DomainSnapshotObserved, DomainsObserved,
-    EncodedFrame, LeaderRedirect as WireLeaderRedirect, Leadership, LeadershipObserved, NoticeKind,
-    NoticeLevel, ServerFrame, ServerNotice, SessionEndReason, SessionLimits,
+    EncodedFrame, LeaderRedirect as WireLeaderRedirect, LeaderWriteReady, Leadership,
+    LeadershipObserved, NoticeKind, NoticeLevel, ServerFrame, ServerNotice, SessionEndReason,
+    SessionLimits,
 };
 use nervix_dataflow_graph::DataflowGraph;
 use nervix_execution::{CpuForm, CpuSemaphore, MemoryClass};
 use nervix_models::{DomainName, DomainStatus, RelayName, RequestedResourceVersion};
 use nervix_primitives::{
-    sync::{Arc, broadcast::error::RecvError},
+    sync::{Arc, broadcast::error::RecvError, watch},
     time::{MissedTickBehavior, interval},
 };
 use tracing::{debug, warn};
@@ -47,13 +48,17 @@ use crate::{
 };
 
 /// Sends a session its unsolicited events until the session ends.
-pub(super) async fn run_session_events(shared: Arc<SessionShared>) {
+pub(super) async fn run_session_events(
+    shared: Arc<SessionShared>,
+    mut write_ready: watch::Receiver<()>,
+) {
     let service = shared.service.clone();
     let mut notices = service.inner.events.subscribe();
     let mut runtime_events = service.inner.runtime.subscribe_events();
     let mut domains = service.inner.consensus.subscribe_domains();
     let mut selection = shared.selection.subscribe();
     let mut leadership = service.inner.leadership.follow();
+    let native = shared.transport == SessionTransport::Grpc;
     let mut told = ToldLeadership::new(shared.transport);
     let mut snapshots = nervix_primitives::declare_timer!(
         measurement,
@@ -83,6 +88,11 @@ pub(super) async fn run_session_events(shared: Arc<SessionShared>) {
         nervix_primitives::select! {
             biased;
             _ = shared.ended() => return,
+            ready = write_ready.changed(), if native => {
+                if ready.is_err() || !shared.announce_write_readiness().await {
+                    return;
+                }
+            }
             notice = notices.recv() => match notice {
                 Ok(notice) => {
                     if !shared.send_notice(notice).await {
@@ -165,6 +175,16 @@ impl SessionShared {
             Ok(frame) => self.send_event(frame).await,
             Err(error) => {
                 warn!(error = %format_args!("{error:#}"), "a server notice does not fit a session frame");
+                true
+            }
+        }
+    }
+
+    async fn announce_write_readiness(&self) -> bool {
+        match LeaderWriteReady.encode(self.limits()) {
+            Ok(frame) => self.send_event(frame).await,
+            Err(error) => {
+                warn!(error = %format_args!("{error:#}"), "a write readiness notice does not fit a session frame");
                 true
             }
         }

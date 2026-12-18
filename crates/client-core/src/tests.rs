@@ -1240,13 +1240,14 @@ fn transport_failure_classification_preserves_uncertainty_and_authentication() {
 
 #[nervix_primitives::test]
 async fn an_exchange_that_used_every_identity_takes_no_further_requests() {
-    let mut pending = PendingReplies::Open {
-        next_request_id: Some(RequestId::new(NonZeroU64::MAX)),
-        waiters: ahash::HashMap::default(),
-        reader_ending: nervix_primitives::sync::watch::channel(()).0,
-        answered: nervix_primitives::sync::watch::channel(0).0,
-        refused: crate::refused_opens::RefusedOpenWaiters::default(),
+    let mut pending = PendingReplies::new();
+    let PendingReplies::Open {
+        next_request_id, ..
+    } = &mut pending
+    else {
+        panic!("a new exchange is open");
     };
+    *next_request_id = Some(RequestId::new(NonZeroU64::MAX));
     let last = pending
         .register(listing())
         .assured("the last identity is still free");
@@ -1667,7 +1668,10 @@ fn upload_replies_keep_an_absent_version_absent() {
         redirected.disposition,
         CommandDisposition::NotLeader(LeaderRedirect { leader: None })
     );
-    assert_eq!(redirected.routing(), Routing::AwaitElection);
+    assert_eq!(
+        redirected.routing(),
+        Routing::AwaitLeader(crate::outcome::LeaderRetryCause::Election)
+    );
     assert_eq!(
         redirected.resource_upload,
         Some(ResourceUploadOutcome {
@@ -1721,9 +1725,14 @@ fn replies_ask_for_the_routing_their_disposition_needs() {
         match outcome.routing() {
             Routing::Complete => "complete".to_string(),
             Routing::Redirect(leader) => format!("redirect {leader}"),
-            Routing::AwaitElection => "await election".to_string(),
+            Routing::AwaitLeader(crate::outcome::LeaderRetryCause::Election) => {
+                "await election".to_string()
+            }
             Routing::Detached => "detached".to_string(),
             Routing::AwaitOutcome => "await outcome".to_string(),
+            Routing::AwaitLeader(crate::outcome::LeaderRetryCause::UnknownOutcome) => {
+                "await leader outcome".to_string()
+            }
         }
     };
 
@@ -1763,6 +1772,12 @@ fn replies_ask_for_the_routing_their_disposition_needs() {
     assert_eq!(
         routing_of(CommandDisposition::OutcomeUnknown(
             UnknownOutcomeCause::LeadershipLost
+        )),
+        "await leader outcome"
+    );
+    assert_eq!(
+        routing_of(CommandDisposition::OutcomeUnknown(
+            UnknownOutcomeCause::StillApplying
         )),
         "await outcome"
     );

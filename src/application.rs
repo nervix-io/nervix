@@ -1137,7 +1137,7 @@ impl Application {
             .service_tasks
             .spawn(session::leadership::observe_leadership(
                 service.inner.leadership.clone(),
-                consensus.observer(),
+                consensus.proposer(),
                 cluster.clone(),
             ));
         info!(

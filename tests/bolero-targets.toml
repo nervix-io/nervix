@@ -2382,10 +2382,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__events__bolero_events_keep_complete_values_and_owned_views/corpus"
-domain_version = 39
+domain_version = 40
 features = ["grpc"]
 id = "client-events"
-invariant = "Every unsolicited event preserves complete values, including every notice's typed error class and node, a refused open's availability of every kind with its request identity, all five checked opening bounds and the complete pacing, with and without a retry validity, through fixed frames, gRPC metadata and pre-admission offer refusals; borrowed graph views retain exact bytes after their original frame is dropped."
+invariant = "Every unsolicited event preserves complete values, including a leader's write readiness, every notice's typed error class and node, a refused open's availability of every kind with its request identity, all five checked opening bounds and the complete pacing, with and without a retry validity, through fixed frames, gRPC metadata and pre-admission offer refusals; borrowed graph views retain exact bytes after their original frame is dropped."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-client-wire"

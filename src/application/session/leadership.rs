@@ -22,7 +22,7 @@
 use std::future::Future;
 
 use nervix_client_wire::{Leadership, NodeEndpoints};
-use nervix_consensus::{Observer, RaftTopologyWatcher};
+use nervix_consensus::{Observer, Proposer, RaftTopologyWatcher};
 use nervix_models::ClusterNodeName;
 use nervix_primitives::sync::{Arc, watch};
 use tracing::debug;
@@ -38,12 +38,67 @@ use crate::{
 #[derive(Clone)]
 pub(in crate::application) struct LeadershipPublication {
     sender: watch::Sender<Option<Leadership>>,
+    refused_term: watch::Sender<Option<u64>>,
+    write_ready: watch::Sender<()>,
 }
 
 impl LeadershipPublication {
     pub(in crate::application) fn new() -> Self {
         Self {
             sender: watch::channel(None).0,
+            refused_term: watch::channel(None).0,
+            write_ready: watch::channel(()).0,
+        }
+    }
+
+    /// Records that a reply can leave a client waiting for this leader's write lease. One wait
+    /// serves all the refusals in the same term.
+    pub(in crate::application) fn write_refused(&self, term: u64) {
+        self.refused_term.send_if_modified(|pending| {
+            if pending.is_some_and(|pending| pending >= term) {
+                return false;
+            }
+            *pending = Some(term);
+            true
+        });
+    }
+
+    pub(super) fn follow_write_readiness(&self) -> watch::Receiver<()> {
+        self.write_ready.subscribe()
+    }
+
+    /// Announces the local leader's next usable lease while clients have a reason to wait for it.
+    /// A lost tenure ends the wait. The leadership publication independently reports its successor.
+    async fn announce_write_readiness(&self, consensus: &Proposer) {
+        let mut refusals = self.refused_term.subscribe();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let term = *refusals.borrow_and_update();
+            let Some(term) = term else {
+                if refusals.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            };
+            let ready = nervix_primitives::select! {
+                changed = refusals.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                ready = consensus.wait_for_write_after_refusal(term, None) => ready.is_ok(),
+            };
+            let cleared = self.refused_term.send_if_modified(|pending| {
+                if *pending != Some(term) {
+                    return false;
+                }
+                *pending = None;
+                true
+            });
+            if ready && cleared {
+                self.write_ready.send_replace(());
+            }
         }
     }
 
@@ -206,12 +261,16 @@ impl LeadershipInputs for NodeLeadershipInputs {
 /// Publishes this node's leadership into `publication` until consensus stops.
 pub(in crate::application) async fn observe_leadership(
     publication: LeadershipPublication,
-    consensus: Observer,
+    consensus: Proposer,
     cluster: Arc<ClusterHandle>,
 ) {
-    let inputs = NodeLeadershipInputs::subscribe(&consensus, cluster).await;
+    let inputs = NodeLeadershipInputs::subscribe(&consensus.observer(), cluster).await;
     let local = consensus.local_node_id().clone();
-    LeadershipOwner::new(inputs, local, publication).run().await;
+    let leadership = LeadershipOwner::new(inputs, local, publication.clone());
+    nervix_primitives::select! {
+        () = leadership.run() => {}
+        () = publication.announce_write_readiness(&consensus) => {}
+    }
 }
 
 #[cfg(test)]

@@ -56,6 +56,7 @@ use crate::{
     domain_clock::DomainClockAttachments,
     error::{ClientError, RequestKind},
     events::{ServerEvent, SubscriptionEvent, SubscriptionRowsEvent},
+    leader_retry::LeaderRetry,
     producer::ProducerRegistry,
     refused_opens::RefusedOpenWaiters,
     subscriptions::DesiredSubscriptions,
@@ -885,6 +886,9 @@ pub(crate) enum PendingReplies {
         /// The open state alone keeps the frame reader waiting. Dropping it ends that wait even
         /// when the transport never sends another frame.
         reader_ending: watch::Sender<()>,
+        /// Routing observations belong to the exchange that received them.
+        leadership: watch::Sender<Option<Leadership>>,
+        write_ready: watch::Sender<()>,
         /// How many terminal replies the exchange received while someone watched, wrapping. Each
         /// frees the place its request held among the session's requests in flight. Dropping it
         /// with the open state tells every subscriber that the exchange ended.
@@ -1092,6 +1096,8 @@ impl PendingReplies {
             next_request_id: Some(RequestId::new(NonZeroU64::MIN)),
             waiters: HashMap::default(),
             reader_ending: watch::channel(()).0,
+            leadership: watch::channel(None).0,
+            write_ready: watch::channel(()).0,
             answered: watch::channel(0).0,
             refused: RefusedOpenWaiters::default(),
         }
@@ -1103,6 +1109,34 @@ impl PendingReplies {
         match self {
             Self::Open { reader_ending, .. } => Some(reader_ending.subscribe()),
             Self::Closed(_) => None,
+        }
+    }
+
+    pub(crate) fn observe_leader_retry(&self) -> LeaderRetry {
+        match self {
+            Self::Open {
+                leadership,
+                write_ready,
+                reader_ending,
+                ..
+            } => LeaderRetry::Observing {
+                leadership: leadership.subscribe(),
+                write_ready: write_ready.subscribe(),
+                ending: reader_ending.subscribe(),
+            },
+            Self::Closed(_) => LeaderRetry::ExchangeEnded,
+        }
+    }
+
+    pub(crate) fn announce_leadership(&self, observed: Leadership) {
+        if let Self::Open { leadership, .. } = self {
+            leadership.send_replace(Some(observed));
+        }
+    }
+
+    pub(crate) fn announce_leader_write_ready(&self) {
+        if let Self::Open { write_ready, .. } = self {
+            write_ready.send_replace(());
         }
     }
 
@@ -1622,9 +1656,16 @@ impl ExchangeReader {
             ),
             wire::ServerEvent::Notice(notice) => self.notify(ServerEvent::from(notice)),
             wire::ServerEvent::Leadership(observed) => {
+                self.pending
+                    .lock()
+                    .announce_leadership(observed.leadership.clone());
                 self.emitters
                     .leadership
                     .send_replace(Some(observed.leadership));
+                ReaderFlow::Continue
+            }
+            wire::ServerEvent::LeaderWriteReady => {
+                self.pending.lock().announce_leader_write_ready();
                 ReaderFlow::Continue
             }
             wire::ServerEvent::Domains(observed) => {

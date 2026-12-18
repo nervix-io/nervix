@@ -14,7 +14,7 @@ use std::{
 
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_client_wire::{
     RequestId, SessionLimits, UploadChunk, UploadDisposition, UploadFrame, UploadReply,
     UploadReplyFrame, UploadStart, VerifiedFrame, WireEncodeError, grpc::UPLOAD_RESOURCE_PATH,
@@ -118,11 +118,17 @@ impl Client {
             nervix_primitives::time::timeout(self.inner.connector.retry_timeout(), async {
                 // How many calls the upload opened, the one under way included.
                 let mut calls = NonZeroU32::MIN;
+                let mut next_call = Some(calls);
                 let mut next_limits = None;
                 let routing_attempts = self.inner.connector.capabilities().routing_attempts();
-                for attempt in 0..routing_attempts.get() {
+                let mut attempts = 0..routing_attempts.get();
+                while let Some(attempt) = attempts.next() {
                     nervix_primitives::task::consume_budget().await;
-                    calls = Self::upload_calls_opened(attempt);
+                    let Some(opening) = next_call else {
+                        return Err(Report::new(ClientError::RetryDeadline));
+                    };
+                    calls = opening;
+                    next_call = calls.checked_add(1);
                     let start = UploadStart {
                         request_id: UPLOAD_REQUEST_ID,
                         domain: domain.clone(),
@@ -133,9 +139,14 @@ impl Client {
                     let reader = ArchiveReader::open(archive.path.to_path_buf())
                         .await
                         .change_context(ClientError::BuildUploadArchive)?;
-                    let (channel, session_limits) = {
+                    let (channel, session_limits, mut leadership) = {
                         let exchange = self.inner.exchange.lock().await;
-                        (exchange.channel.clone(), exchange.requests.limits)
+                        let leadership = exchange.requests.pending.lock().observe_leader_retry();
+                        (
+                            exchange.channel.clone(),
+                            exchange.requests.limits,
+                            leadership,
+                        )
                     };
                     let stream = UploadAttempt {
                         channel,
@@ -213,9 +224,17 @@ impl Client {
                             self.follow_leader(leader, RecoveryDeadline::RetryBudget)
                                 .await?;
                         }
-                        Routing::AwaitElection
-                            if self.await_retry(attempt, routing_attempts).await =>
+                        Routing::AwaitLeader(cause)
+                            if leadership
+                                .resume(
+                                    self,
+                                    RecoveryDeadline::RetryBudget,
+                                    RecoveryMode::IfClosed,
+                                    cause,
+                                )
+                                .await? =>
                         {
+                            attempts.start = attempt;
                             debug!(
                                 upload_identity = %upload_identity,
                                 calls = calls.get(),
@@ -298,14 +317,6 @@ impl Client {
             upload_identity.clone(),
             calls,
         ))
-    }
-
-    /// How many calls an upload has opened once it opened the call of its zero-based `attempt`.
-    fn upload_calls_opened(attempt: u32) -> NonZeroU32 {
-        NonZeroU32::MIN.checked_add(attempt).assured(
-            "an upload numbers its attempts below its routing attempts, a `NonZeroU32`, so \
-             counting this one as well stays within u32",
-        )
     }
 }
 

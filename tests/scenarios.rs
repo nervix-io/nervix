@@ -564,6 +564,8 @@ struct ScenarioWorld {
     kafka_producers: kafka_producers::KafkaProducers,
     /// The sessions the scenario watches leadership through.
     session_leadership: session_leadership::LeadershipWatchers,
+    /// How long the native client took to receive the last command's outcome.
+    native_command_elapsed: Option<Duration>,
     pulsar_producers: pulsar_producers::PulsarProducers,
     mqtt_fixture_publication: Option<mqtt_fixtures::Publication>,
     postgres_fixture_locks: Option<postgres_fixtures::HeldLocks>,

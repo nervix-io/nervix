@@ -6,7 +6,8 @@
 //! - **Must not know.** Server restore admission, execution, or persistence.
 
 use nervix_client_wire::{
-    CommandDisposition, LeaderRedirect, NodeEndpoints, OutcomeOrigin, UnknownOutcomeCause,
+    CommandDisposition, LeaderRedirect, Leadership, LeadershipObserved, NodeEndpoints,
+    OutcomeOrigin, UnknownOutcomeCause,
 };
 use url::Url;
 
@@ -21,6 +22,18 @@ enum PriorAttempt {
 }
 
 impl PriorAttempt {
+    async fn announce_if_elected(self, exchange: &mut ServerExchange) {
+        if let Self::AwaitElection = self {
+            let observation = LeadershipObserved {
+                leadership: Leadership::ServingNode(super::super::node("restore-leader")),
+            };
+            let frame = observation
+                .encode(&limits())
+                .assured("a leadership observation fits a frame");
+            exchange.send(frame).await;
+        }
+    }
+
     fn answer(self, start: &RestoreStart, server: &TestServer) -> ScriptedReply {
         match self {
             Self::TransportFailure => {
@@ -136,7 +149,7 @@ fn outcome_reply_with_origin(
 async fn assert_later_failure_stays_uncertain(first: PriorAttempt, later: LaterFailure) {
     let (mut server, mut restores) = TestServer::with_restore_codec().await;
     let client = server.connect_with(ConnectOptions::default()).await;
-    let _original = server.next_exchange().await;
+    let mut original = server.next_exchange().await;
     let (_directory, restore, _) = restore_request().await;
     let archive = vec![0x7a; 800_017];
     tokio::fs::write(&restore.source, &archive)
@@ -168,6 +181,7 @@ async fn assert_later_failure_stays_uncertain(first: PriorAttempt, later: LaterF
         .answer
         .send(answer)
         .assured("the first attempt still awaits its scripted answer");
+    first.announce_if_elected(&mut original).await;
     let _replacement = match first {
         PriorAttempt::TransportFailure | PriorAttempt::Redirect => {
             Some(server.next_exchange().await)
@@ -351,7 +365,7 @@ async fn assert_prefix_then_missing_archive(first: PriorAttempt) {
 
     let (mut server, mut restores) = TestServer::with_restore_reading(ArchiveRead::StartOnly).await;
     let client = server.connect_with(ConnectOptions::default()).await;
-    let _original = server.next_exchange().await;
+    let mut original = server.next_exchange().await;
     let (_directory, restore, _) = restore_request().await;
     // The peer holds the body after its start, so transport flow control and the existing
     // eight-frame queue cannot take this whole bounded archive before the peer answers.
@@ -386,6 +400,7 @@ async fn assert_prefix_then_missing_archive(first: PriorAttempt) {
         .answer
         .send(first.answer(&received.start, &server))
         .assured("the peer holds the incomplete upload until this answer");
+    first.announce_if_elected(&mut original).await;
     let _replacement = match first {
         PriorAttempt::TransportFailure | PriorAttempt::Redirect => {
             Some(server.next_exchange().await)

@@ -5,7 +5,7 @@
   "functions_over_complexity_30": 106,
   "non_aws_lc_crypto": 60,
   "testing_feature_struct_fields": 0,
-  "timer_expectations": 64,
+  "timer_expectations": 63,
   "branch_inversion_sites": [
     "nervix_interconnect::runtime_state::BranchCheckpointPage::removed",
     "nervix_interconnect::state_inspection::MaterializedPartitionFilter::excluded",
@@ -145,7 +145,6 @@
     "nervix_server::runtime::wasm_state_recovery::RaisedWasmStateRecoveries::raised"
   ],
   "timer_expectation_sites": [
-    "crates/client-core/src/client.rs | nervix_client_core::client::{impl}::await_retry | async::sleep | Pause before a routed request is sent again. no leader known, outcome unknown, or a transfer call failed. https://app.clickup.com/t/86bd9gnkj",
     "crates/connector/src/pool_minimum.rs | nervix_connector::pool_minimum::{impl}::run | async::sleep | Re-reads the driver pool's connection count on a timer and tops it up to POOL SIZE MIN. https://app.clickup.com/t/86bd9gmn5",
     "crates/connectors/kafka/src/topic/mod.rs | nervix_connector_kafka::topic::{impl}::hand_over_confirmed | async::sleep | Retries a QueueFull enqueue every millisecond because librdkafka frees the place after its callback. https://app.clickup.com/t/86bd9gmv4",
     "crates/connectors/kafka/src/topic/mod.rs | nervix_connector_kafka::topic::{impl}::hand_over_confirmed | async::timeout_at | Retries a QueueFull enqueue every millisecond because librdkafka frees the place after its callback. https://app.clickup.com/t/86bd9gmv4",

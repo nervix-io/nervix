@@ -86,6 +86,8 @@ checks = [
   "exchange::shuttle_tests::shuttle_a_closed_request_registry_ends_its_silent_reader",
   "exchange::shuttle_tests::shuttle_a_foreign_reply_racing_registration_interrupts_every_waiter",
   "exchange::shuttle_tests::shuttle_a_reply_of_another_kind_racing_registration_interrupts_every_waiter",
+  "leader_retry::shuttle_tests::shuttle_a_leader_announced_during_refusal_wakes_the_attempt_once",
+  "leader_retry::shuttle_tests::shuttle_cancellation_racing_write_readiness_releases_the_wait",
   "producer::shuttle_tests::shuttle_a_submission_racing_its_producers_end_observes_the_end",
   "producer::shuttle_tests::shuttle_close_fences_a_producer_restore_interrupted_by_another_loss",
   "producer::shuttle_tests::shuttle_close_fences_a_producer_restore_started_on_the_same_exchange",

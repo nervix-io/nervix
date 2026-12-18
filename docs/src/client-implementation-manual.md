@@ -76,6 +76,7 @@ Unsolicited `ServerMessage` bodies carry no request identity:
 | --- | --- |
 | `SessionOpened` | The five checked session limits and the node's session and web console pacing, first on a WebSocket session |
 | `LeadershipObserved` | Which node leads, first after the limits are announced and again on every change |
+| `LeaderWriteReady` | The leader serving a native session confirmed its lease after refusing a write |
 | `DomainsObserved` | The domain list, after leadership and again on every change |
 | `DomainSnapshotObserved`, `ClusterObserved` | The selected domain's live graph and entities, and the cluster summary, after `SelectDomainRequest` |
 | `ServerNotice` | Text for display at `Info`, `Warning`, or `Error`, of one kind: `Membership`, `Leadership`, `ClusterParameters`, `Runtime`, `ControlPlane`, or `Licensing`; a `Runtime` notice about an error of a graph node also carries that error's class and producing node in `error` |
@@ -431,7 +432,7 @@ configuration export. The backup contract carries complete configuration.
 | `LeaderRedirect` | Nothing was admitted. Follow [Leader Redirect And Reconnect](#leader-redirect-and-reconnect), then repeat under the same reference. |
 | `TransactionDetached` | Attach the named transaction again, then repeat under the same reference. |
 | `TransactionTakenOver` | Report it. The client MUST NOT attach the transaction back automatically. |
-| `OutcomeUnknown` | Back off and repeat under the same reference until another disposition arrives. The client MUST NOT report success or failure from it. |
+| `OutcomeUnknown` | Repeat under the same reference according to the cause until a terminal disposition arrives. The client MUST NOT report success or failure from it. |
 | `ExecutionReferenceConflict` | Report a defect in the client's use of references. The client MUST NOT repeat the request. |
 | `ExecutionReferenceExpired` | Report the original command's outcome as unknown. |
 | `PreviewStale` | Nothing was applied, and the transaction stays open. The client MUST NOT commit again against the current preview without the user's decision. |
@@ -446,13 +447,13 @@ An unknown outcome from an interrupted finalization is subject to E-3 and E-6. I
 describe effects that already applied; the typed disposition still requires recovery under the
 retained reference, query and transaction expectations.
 
-An `OutcomeUnknown` reply alone does not require a new connection, including when its cause is
-`LeadershipLost`: the serving node may still lead with an unconfirmed lease. Keep the open session
-and its attachments while backing off and repeating the command in issue order. Follow a later
-leader redirect or session ending, and recover the session when its transport ends. The Rust client
-uses this distinction, and the console uses its existing 250-millisecond to five-second reconnect
-delay range independently for each uncertain command; unrelated replies and events continue to be
-processed during that wait.
+For `OutcomeUnknown` with cause `LeadershipLost`, a native client MUST wait as in D-2. It sends
+the command under the same reference and in issue order when leadership is usable again. An
+unconfirmed lease can pass on the same node. The native client can keep the session and its
+attachments when it receives `LeaderWriteReady` from that node. For `StillApplying` or
+`NotYetAuthoritative`, the client uses a bounded retry delay for the existing execution. The
+console uses its 250-millisecond to five-second delay range for uncertain commands and continues
+to process unrelated replies and events while it waits.
 
 This includes a WASM state reset interrupted while publishing its generation. Recovery uses the
 same reference and can finish the existing reset; creating a fresh reference would request another
@@ -465,8 +466,12 @@ reset. A genuine reset failure arrives as `RequestFailed` and follows the failur
   it repeats a request that belongs to a transaction, it MUST attach that transaction on the new
   session.
 - **D-2.** On a `LeaderRedirect` that names no leader, or a leader without the endpoint the client
-  needs, a client MUST back off and try again. It MUST NOT construct an address the redirect did not
-  name.
+  needs, a native client MUST wait for `LeadershipObserved` to name a usable leader or for the
+  serving node to send `LeaderWriteReady`. It MUST start observing before sending the request,
+  keep the original identity, and apply the call's deadline and cancellation. When the session
+  ends, it follows D-5. An endpoint received from either a redirect or leadership observation is
+  eligible for D-1. The console waits for its node to announce leadership or end the session with
+  a redirect.
 - **D-3.** A client SHOULD remember a bounded set of endpoints it learned from redirects and
   `LeadershipObserved`, and try them, and its configured seeds, when its session is lost.
 - **D-4.** A client MUST bound every call with a deadline of its own. A client that asked for
