@@ -1113,6 +1113,11 @@ fn fingerprint_order(left: &Option<BranchKey>, right: &Option<BranchKey>) -> std
 /// `order` must find any two rows that are `same` equal. Sorting by it brings each group's rows
 /// together, and `same` then separates the rows it finds equal but that are not the same, such as
 /// two different keys with one fingerprint.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(reason = "the caller's order and sameness callbacks compare two rows of the \
+                               caller's own input by position and acquire nothing")
+)]
 fn group_rows(
     count: usize,
     order: impl Fn(usize, usize) -> std::cmp::Ordering,

@@ -1,6 +1,6 @@
 {
   "as_casts": 3,
-  "branch_inversions": 136,
+  "branch_inversions": 133,
   "files_over_3000_lines": 8,
   "functions_over_complexity_30": 106,
   "non_aws_lc_crypto": 60,
@@ -62,9 +62,6 @@
     "nervix_server::runtime::generator::{impl#8}::spawn_generator_task::branch_states",
     "nervix_server::runtime::generator::{impl#8}::spawn_generator_task::latest_state",
     "nervix_server::runtime::generator::{impl#8}::spawn_generator_task::source_state_by_branch",
-    "nervix_server::runtime::ingest_group::IngestRouteCollector::routed",
-    "nervix_server::runtime::ingest_group::{impl#13}::branch_selections::positions",
-    "nervix_server::runtime::ingest_group::{impl#7}::drain_groups::routed",
     "nervix_server::runtime::materialized_snapshot::{impl#8}::open_relay::branches",
     "nervix_server::runtime::materialized_state::MaterializedPublications::entries",
     "nervix_server::runtime::materialized_state::MaterializedRelayStateOriginator::branches",
