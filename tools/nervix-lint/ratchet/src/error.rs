@@ -147,4 +147,9 @@ pub enum Issue {
     TurmoilEvidence,
     #[error("a positive number of concurrent configurations is required")]
     Jobs,
+    #[error(
+        "the CPUs the sizing owner granted are missing or not a positive count; start the ratchet \
+         through its recipe, which asks the owner, or set --jobs or NERVIX_TYPED_RATCHET_JOBS"
+    )]
+    GrantedCpus,
 }

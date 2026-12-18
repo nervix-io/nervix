@@ -706,6 +706,12 @@
           "run": ["stateful", "--nodes", "3", "--fault", "owner-crash", "--inspect-state"]
         },
         {
+          "id": "repartition-sequential-holder-crash",
+          "shard": 17,
+          "budget_minutes": 22,
+          "run": ["repartition", "--partitioning", "inherited", "--growth", "sequential", "--fault", "holder-crash"]
+        },
+        {
           "id": "capability-roll",
           "shard": 18,
           "budget_minutes": 10,

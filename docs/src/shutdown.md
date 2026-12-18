@@ -1725,7 +1725,9 @@ holds, else the one its storage keeps, and each branch resumes the incarnation t
 records. A window branch therefore reopens the window its retained rows hold, and a deduplicator or
 WASM branch resumes the state it checkpointed. One restore reports once, at `info`, the window
 branches that reopened a running copy rather than a final one, as [What Survives](#what-survives)
-describes. The restore reads only the node's state and the
+describes. A deduplicator checkpoint names the incarnation its keys belong to, and a branch resumes
+only its own: [Deduplicator keys](data-plane-concurrency.md#deduplicator-keys) describes what becomes
+of keys from another lifetime of the branch key. The restore reads only the node's state and the
 processor's execution plan, which carries the schema a window's retained rows are read under, so it
 does not wait for the domain's routing, which installation publishes after it starts the tasks.
 
