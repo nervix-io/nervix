@@ -597,6 +597,7 @@ class InventoryTests(unittest.TestCase):
             "console-emitter-drafts",
             "console-processor-drafts",
             "console-placement-drafts",
+            "console-parametrizer-drafts",
             "runtime-window-sketch-panes",
             "kafka-partition-offsets",
             "kafka-destination-partitions",
