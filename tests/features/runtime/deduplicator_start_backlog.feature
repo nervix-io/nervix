@@ -51,9 +51,10 @@ Feature: START delivers a backlog of thousands of waiting branches exactly once
         TO backlog_incoming INHERIT ALL
           PARAMETRIZED BY backlog_branch SET tenant = message.tenant, seq = message.seq
           FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA backlog_dedup_key (tenant STRING);
       CREATE DEDUPLICATOR backlog_dedup
         FROM backlog_incoming ATTACHED
-        DEDUPLICATE ON input.tenant MAX TIME 10m
+        DEDUPLICATE ON SCHEMA backlog_dedup_key INHERIT tenant MAX TIME 10m
         PARAMETRIZED BY backlog_branch
         TO backlog_unique INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER backlog_output

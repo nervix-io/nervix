@@ -989,6 +989,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/correctness-harness-self-test.sh"
 "${script_dir}/graceful-stop-self-test.sh"
 "${script_dir}/alteration-handover-self-test.sh"
+"${script_dir}/acknowledgements-self-test.sh"
 "${script_dir}/key-failures-self-test.sh"
 "${script_dir}/correlator-comparison-self-test.sh"
 "${script_dir}/window-terminal-self-test.sh"

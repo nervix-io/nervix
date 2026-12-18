@@ -23,7 +23,6 @@ use std::{
     env,
     ffi::OsString,
     fmt, fs, io,
-    num::NonZeroUsize,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -50,6 +49,7 @@ use testcontainers::{
 };
 use thiserror::Error;
 
+pub mod azure_key_vault;
 pub mod collector_exports;
 pub mod collector_output;
 pub mod counting_redis;
@@ -57,6 +57,7 @@ pub mod dns_authority;
 mod http_readiness;
 mod kafka_broker;
 mod kafka_token_server;
+mod parallelism;
 mod postgres_clients;
 mod pulsar_auth;
 mod reaper;
@@ -68,12 +69,12 @@ pub mod restartable_rabbitmq;
 use collector_output::{CollectorFollower, CollectorOutput};
 use http_readiness::HttpReadiness;
 use kafka_broker::KafkaImage;
+pub use parallelism::{SizingError, SizingQuestion, TestParallelism};
 pub use postgres_clients::PostgresClients;
 use reaper::ResourceReaper;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 const REUSABLE_READY_TIMEOUT: Duration = Duration::from_secs(30);
-const TEST_CONCURRENCY_FACTOR_ENV: &str = "NERVIX_TEST_CONCURRENCY_FACTOR";
 const TESTCONTAINERS_MODE_ENV: &str = "NERVIX_TESTCONTAINERS_MODE";
 const TESTCONTAINERS_COMMAND_ENV: &str = "TESTCONTAINERS_COMMAND";
 const TESTCONTAINERS_CONFIG_LABEL: &str = "com.nervix.testcontainers.config-hash";
@@ -84,6 +85,7 @@ const OTEL_COLLECTOR_CONFIG: &[u8] =
     include_bytes!("../../../docker/opentelemetry-collector/config.yaml");
 const DEPENDENCY_CONFIGURATION_SOURCE: &[u8] = include_bytes!("lib.rs");
 const DEPENDENCY_CONFIGURATION_FILES: &[&[u8]] = &[
+    include_bytes!("azure_key_vault.rs"),
     include_bytes!("http_readiness.rs"),
     include_bytes!("kafka_broker.rs"),
     include_bytes!("kafka_token_server.rs"),
@@ -103,56 +105,6 @@ const DEPENDENCY_CONFIGURATION_FILES: &[&[u8]] = &[
     include_bytes!("../../../docker/rabbitmq/rabbitmq.conf"),
     include_bytes!("../../../docker/redis/redis.conf"),
 ];
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TestParallelism {
-    available_cpus: NonZeroUsize,
-}
-
-#[derive(Clone, Copy, Debug, clap::Args)]
-pub struct TestParallelismArgs {
-    /// Multiplier applied to the detected CPU count for default scenario concurrency.
-    /// The absolute `--concurrency` option takes precedence when both are set.
-    #[arg(
-        long,
-        env = TEST_CONCURRENCY_FACTOR_ENV,
-        default_value = "1",
-        value_name = "FACTOR"
-    )]
-    concurrency_factor: NonZeroUsize,
-}
-
-impl TestParallelismArgs {
-    pub const fn concurrency_factor(self) -> NonZeroUsize {
-        self.concurrency_factor
-    }
-}
-
-impl TestParallelism {
-    pub fn detect() -> Self {
-        Self::from_available_cpus(
-            nervix_primitives::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
-        )
-    }
-
-    const fn from_available_cpus(available_cpus: NonZeroUsize) -> Self {
-        Self { available_cpus }
-    }
-
-    pub fn max_concurrent_scenarios(self, concurrency_factor: NonZeroUsize) -> usize {
-        self.available_cpus
-            .get()
-            .checked_mul(concurrency_factor.get())
-            .assured(
-                "the test command line supplies a small scenario multiplier, not a value near \
-                 usize::MAX",
-            )
-    }
-
-    pub const fn tokio_worker_threads(self) -> usize {
-        self.available_cpus.get()
-    }
-}
 
 /// The root of the workspace this crate was built in, which holds the fixtures, tools and scripts
 /// a test reads.
@@ -2763,22 +2715,12 @@ fn testcontainers_error(operation: &'static str) -> impl FnOnce(TestcontainersEr
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::OsStr, num::NonZeroUsize};
-
-    use clap::{CommandFactory as _, Parser as _};
     use error_stack::Report;
 
     use super::{
-        ClientError, ContainerTeardownError, DockerError, TEST_CONCURRENCY_FACTOR_ENV,
-        TeardownFailures, TestParallelism, TestParallelismArgs, TestcontainersError,
+        ClientError, ContainerTeardownError, DockerError, TeardownFailures, TestcontainersError,
         host_port_bind_conflict,
     };
-
-    #[derive(clap::Parser)]
-    struct TestCli {
-        #[command(flatten)]
-        parallelism: TestParallelismArgs,
-    }
 
     #[test]
     fn a_teardown_reports_every_failure_with_its_cause_on_one_line() {
@@ -2814,49 +2756,6 @@ mod tests {
             "failed to stop test container kafka: stop timed out: failed to remove test container \
              kafka: container is running; failed to remove Ryuk container ryuk: no such container"
         );
-    }
-
-    #[test]
-    fn test_parallelism_args_declare_default_and_accept_a_positive_factor() {
-        let command = TestCli::command();
-        let factor = command
-            .get_arguments()
-            .find(|argument| argument.get_id() == "concurrency_factor")
-            .expect("concurrency factor argument should exist");
-        let configured = TestCli::try_parse_from(["test", "--concurrency-factor", "3"])
-            .expect("positive concurrency factor should parse");
-
-        assert_eq!(factor.get_default_values(), [OsStr::new("1")]);
-        assert_eq!(configured.parallelism.concurrency_factor().get(), 3);
-        assert!(TestCli::try_parse_from(["test", "--concurrency-factor", "0"]).is_err());
-    }
-
-    #[test]
-    fn test_parallelism_args_declare_the_environment_override() {
-        let command = TestCli::command();
-        let factor = command
-            .get_arguments()
-            .find(|argument| argument.get_id() == "concurrency_factor")
-            .expect("concurrency factor argument should exist");
-
-        assert_eq!(
-            factor.get_env(),
-            Some(OsStr::new(TEST_CONCURRENCY_FACTOR_ENV))
-        );
-    }
-
-    #[test]
-    fn test_parallelism_scales_from_available_cpus() {
-        let parallelism = TestParallelism::from_available_cpus(
-            NonZeroUsize::new(12).expect("test CPU count is non-zero"),
-        );
-
-        assert_eq!(
-            parallelism
-                .max_concurrent_scenarios(NonZeroUsize::new(3).expect("test factor is non-zero")),
-            36
-        );
-        assert_eq!(parallelism.tokio_worker_threads(), 12);
     }
 
     #[test]

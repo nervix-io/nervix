@@ -65,7 +65,9 @@ use crate::{
     application::{
         session_service::SessionServiceImpl, transaction::restored::RestoredDomainInputs,
     },
-    registry::{ArchiveToRestore, ExistingState, PlannedDomain, RestorePlan},
+    registry::{
+        ArchiveToRestore, ExistingState, PlannedDomain, RestorePlan, deduplicator_skip_reason,
+    },
     runtime::{
         Runtime, SnapshotStagingError, StagedArtifact, StagedSnapshotWriter,
         restored_keyspace_bytes,
@@ -205,15 +207,9 @@ impl VerifiedArchive {
                 else {
                     continue;
                 };
-                // The key columns are followed by the time each key was seen.
-                let parts = schema
-                    .fields()
-                    .len()
-                    .checked_sub(1)
-                    .verified("every key schema ends with its seen-at column");
                 let keyspace = restored_keyspace_bytes(
                     descriptor.keys,
-                    parts,
+                    schema,
                     groups.iter().map(|group| group.length),
                 );
                 let keyspace = match keyspace {
@@ -853,6 +849,9 @@ impl SessionServiceImpl {
                     else {
                         continue;
                     };
+                    if deduplicator_skip_reason(descriptor, lifecycles.iter().copied()).is_some() {
+                        continue;
+                    }
                     super::branch_state::prepare_deduplicator_checkpoint(
                         &self.inner.runtime,
                         archive,

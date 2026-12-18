@@ -75,7 +75,8 @@ Unsolicited `ServerMessage` bodies carry no request identity:
 | Body | Meaning |
 | --- | --- |
 | `SessionOpened` | The five checked session limits and the node's session and web console pacing, first on a WebSocket session |
-| `LeadershipObserved` | Which node leads, first after the limits are announced and again on every change |
+| `LeadershipObserved` | Which node leads, first after the limits and again when leadership or the leader's endpoints change |
+| `LeaderWriteReady` | The leader serving a native session confirmed its lease after refusing a write |
 | `DomainsObserved` | The domain list, after leadership and again on every change |
 | `DomainSnapshotObserved`, `ClusterObserved` | The selected domain's live graph and entities, and the cluster summary, after `SelectDomainRequest` |
 | `ServerNotice` | Text for display at `Info`, `Warning`, or `Error`, of one kind: `Membership`, `Leadership`, `ClusterParameters`, `Runtime`, `ControlPlane`, or `Licensing`; a `Runtime` notice about an error of a graph node also carries that error's class and producing node in `error` |
@@ -223,11 +224,12 @@ archive; see [Restore Streams](#restore-streams).
 - **T-6.** A client MUST NOT resend a frame that ended its call with `OUT_OF_RANGE` or `INTERNAL`,
   because the server found the frame oversized or malformed.
 - **T-7.** A WebSocket client MUST expect its session to end with a `SessionEnding` whose reason is
-  a `LeaderRedirect` when it opens on a node that does not lead, and when its node observes that
-  another node leads. It then reconnects to the named leader's `web_console_uri` with the path
-  `/console/ws`, or backs off and retries when the redirect names no endpoint. While its node knows
-  no leader, during an election, the session stays open, and a request that needs the leader is
-  answered with a `LeaderRedirect`.
+  a `LeaderRedirect` when its node observes that another node leads, at once when it opens on such a
+  node. It then reconnects to the named leader's `web_console_uri` with the path `/console/ws`. While
+  its node knows no leader, or no console endpoint of the leader, the session stays open, also when it
+  opened then: `LeadershipObserved` tells the client so, and a request that needs the leader is
+  answered with a `LeaderRedirect` that names no console. The client then waits for the observation
+  that its node leads, or for the redirect.
 - **T-8.** A client MUST bound every application wait with a deadline of its own. The node's
   [listener bounds](node-settings.md#listener-bounds), HTTP/2 keepalive and idle expiry detect
   transport liveness; they do not establish an application request deadline. A close caused by
@@ -431,7 +433,7 @@ configuration export. The backup contract carries complete configuration.
 | `LeaderRedirect` | Nothing was admitted. Follow [Leader Redirect And Reconnect](#leader-redirect-and-reconnect), then repeat under the same reference. |
 | `TransactionDetached` | Attach the named transaction again, then repeat under the same reference. |
 | `TransactionTakenOver` | Report it. The client MUST NOT attach the transaction back automatically. |
-| `OutcomeUnknown` | Back off and repeat under the same reference until another disposition arrives. The client MUST NOT report success or failure from it. |
+| `OutcomeUnknown` | Repeat under the same reference according to the cause until a terminal disposition arrives. The client MUST NOT report success or failure from it. |
 | `ExecutionReferenceConflict` | Report a defect in the client's use of references. The client MUST NOT repeat the request. |
 | `ExecutionReferenceExpired` | Report the original command's outcome as unknown. |
 | `PreviewStale` | Nothing was applied, and the transaction stays open. The client MUST NOT commit again against the current preview without the user's decision. |
@@ -446,13 +448,13 @@ An unknown outcome from an interrupted finalization is subject to E-3 and E-6. I
 describe effects that already applied; the typed disposition still requires recovery under the
 retained reference, query and transaction expectations.
 
-An `OutcomeUnknown` reply alone does not require a new connection, including when its cause is
-`LeadershipLost`: the serving node may still lead with an unconfirmed lease. Keep the open session
-and its attachments while backing off and repeating the command in issue order. Follow a later
-leader redirect or session ending, and recover the session when its transport ends. The Rust client
-uses this distinction, and the console uses its existing 250-millisecond to five-second reconnect
-delay range independently for each uncertain command; unrelated replies and events continue to be
-processed during that wait.
+For `OutcomeUnknown` with cause `LeadershipLost`, a native client MUST wait as in D-2. It sends
+the command under the same reference and in issue order when leadership is usable again. An
+unconfirmed lease can pass on the same node. The native client can keep the session and its
+attachments when it receives `LeaderWriteReady` from that node. For `StillApplying` or
+`NotYetAuthoritative`, the client uses a bounded retry delay for the existing execution. The
+console uses its 250-millisecond to five-second delay range for uncertain commands and continues
+to process unrelated replies and events while it waits.
 
 This includes a WASM state reset interrupted while publishing its generation. Recovery uses the
 same reference and can finish the existing reset; creating a fresh reference would request another
@@ -465,8 +467,13 @@ reset. A genuine reset failure arrives as `RequestFailed` and follows the failur
   it repeats a request that belongs to a transaction, it MUST attach that transaction on the new
   session.
 - **D-2.** On a `LeaderRedirect` that names no leader, or a leader without the endpoint the client
-  needs, a client MUST back off and try again. It MUST NOT construct an address the redirect did not
-  name.
+  needs, a native client MUST wait for `LeadershipObserved` to name a usable leader or for the
+  serving node to send `LeaderWriteReady`. It MUST start observing before sending the request,
+  keep the original identity, and apply the call's deadline and cancellation. When the session
+  ends, it follows D-5. An endpoint received from either a redirect or leadership observation is
+  eligible for D-1. After another election the announcement can carry the same leader and
+  endpoints. The console waits for its node to announce leadership or end the session with a
+  redirect.
 - **D-3.** A client SHOULD remember a bounded set of endpoints it learned from redirects and
   `LeadershipObserved`, and try them, and its configured seeds, when its session is lost.
 - **D-4.** A client MUST bound every call with a deadline of its own. A client that asked for
@@ -1378,7 +1385,7 @@ beside the probes and the representation properties.
 | F-3, F-4, F-7, F-8, D-6, E-3 (console) | `an_unreadable_reply_preserves_the_whole_command_and_issue_order`, `an_unreadable_split_reply_preserves_the_whole_command_and_issue_order`, `an_unreadable_joined_reply_keeps_its_command`, `an_unreadable_visual_create_keeps_waiting_for_its_own_outcome` and `an_unreadable_split_visual_create_keeps_waiting_for_its_own_outcome` in `nervix-web-console`; `An unreadable REPL reply interrupts the session and recovers its command once` and `An unreadable visual Create reply interrupts the session and recovers its command once` in `unreadable_replies.feature`, each for decoder refusal and split-transfer failure on one and three nodes |
 | T-1 to T-6 | `Authentication, framing and protocol failures end a native session with their status` and `The console WebSocket closes a connection that sends something other than a session frame` in `session_protocol.feature`; `Repeated refused credentials are paced for <username> on <cluster_size> nodes` in `client_traffic.feature`; `non_frame_messages_end_the_connection_with_a_close_code` |
 | T-3a | Every scenario of `backup_restore.feature` in the web console suite; `a_console_download_answers_its_request_and_closes_normally`, `a_console_restore_is_answered_once_its_declared_bytes_arrived`, `a_console_restore_whose_client_leaves_early_is_not_answered`, `a_second_request_on_a_console_download_breaks_the_call`, `a_console_download_stops_at_its_client_close_while_frames_remain`, and the shutdown cases in `nervix-server`; `each_console_websocket_refuses_the_frames_of_another_call` in `nervix-client-wire` |
-| T-7 | `Web console opened on a follower connects to the leader` and `Web console reconnects after leader switchover` in `connection_status.feature` |
+| T-7 | `Web console opened on a follower connects to the leader`, `Web console reconnects after leader switchover` and `Web console reports an unknown leader once and keeps its session while it waits` in `connection_status.feature`; `The console continues at the leader a redirect names without pausing` and `A command, an upload and a restore left without a leader continue at the next one` in `event_driven_waits.feature` |
 | T-9 | `Graceful shutdown cancels an accepted resource upload <progress>` in `shutdown_deadline.feature`; `a_call_its_stopping_node_ended_is_sent_again_under_its_identity` in `nervix-client-core` |
 | C-1 to C-7 | `request_identities_start_at_one_and_are_never_reused`, `response_reordering_cannot_take_another_requests_waiter`, `a_reply_no_request_waits_for_is_dropped`, `saturated_event_consumer_cannot_block_a_command_reply`, and `replies_reach_their_requests_in_whatever_order_they_arrive` in `nervix-client-core`; `untracked_domain_push_cannot_discard_a_pending_websocket_request`, `every_control_waits_for_a_place_in_the_session_request_window`, `superseding_a_lookup_does_not_release_its_server_request_place`, `a_waiting_transaction_attach_precedes_held_commands_and_releases_them`, and `ordered_requests_beyond_the_in_flight_limit_wait_in_order_for_earlier_replies` in the console; `Web console refuses a command past its outstanding requests and recovers once they complete` and `Web console completes its latest input after a full command request window drains` in `plexus_repl.feature` |
 | C-8 | `A malformed request is refused with a typed rejection and the session keeps serving` in `session_protocol.feature`; `a_rejected_request_surfaces_as_a_typed_error` |

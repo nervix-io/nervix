@@ -19,7 +19,7 @@
     )
 )]
 
-use std::{path::Path, str::FromStr};
+use std::{cell::OnceCell, path::Path, str::FromStr};
 
 use ahash::{HashMap, HashSet};
 use error_stack::{Report, ResultExt};
@@ -28,25 +28,28 @@ use meticulous::OptionExt;
 #[cfg(test)]
 use nervix_models::{AlterRelay, DropModel};
 use nervix_models::{
-    ClusterSchedule, CreateAvroWireSchema, CreateCodec, CreateCorrelator, CreateDeduplicator,
-    CreateEmitter, CreateGenerator, CreateInferencer, CreateIngestor, CreateJunction,
-    CreateParametrizer, CreatePlacement, CreateReingestor, CreateRelay, CreateReorderer,
-    CreateSchema, CreateWasmProcessor, CreateWindowProcessor, DomainName,
-    EmitterPayloadPresentation, Model, ModelIndex, ModelKind, ModelName, NodeRef,
-    RequestedResourceVersion, TransactionModelTransition, UniquelyKindedModel,
+    ClusterSchedule, CreateCodec, CreateEmitter, CreateRelay, CreateSchema, CreateWindowProcessor,
+    DomainName, EmitterPayloadPresentation, FieldName, Model, ModelIndex, ModelKind, ModelName,
+    NodeRef, RelayName, RequestedResourceVersion, SchemaField, TransactionModelTransition,
+    UniquelyKindedModel,
 };
 use nervix_primitives::sync::{
     Arc,
     blocking::{Mutex, RwLock},
 };
-use nervix_recovery::Discarded;
+use nervix_vm::{
+    AssignmentTypes, FrontendError, FrontendErrorKind, FrontendResult,
+    program::Span,
+    window::{WindowAggregateProgram, lower_window_assignments},
+};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::registry::{
-    domain_state::{DomainState, RegistryState},
+    domain_state::{DomainState, RegistryState, in_node_order},
     error::RegistryError,
-    graph::{ActiveGraph, ensure_drop_targets_are_not_in_use},
+    graph::ActiveGraph,
+    model_run::AppliedModelRun,
     mutation::{
         PlannedMutations, RegistryMutation, RegistryPersistMutation, TransactionMutationPreflight,
         classify_quiesce,
@@ -81,6 +84,11 @@ pub(crate) struct Registry {
     storage: ModelStorage,
     state: RwLock<Arc<RegistryState>>,
     commit_lock: Mutex<()>,
+}
+
+pub(crate) struct WindowConfiguration {
+    pub(crate) processor: CreateWindowProcessor,
+    pub(crate) aggregate: WindowAggregateProgram,
 }
 
 /// The execution graph one registry state gives a domain. It is `None` when the domain has nothing
@@ -446,489 +454,14 @@ impl Registry {
         );
 
         let current_state = DomainState::build(domain, &current_models)?;
-        let mut candidate = current_models.clone();
-
-        for (mutation_index, mutation) in mutations.iter().enumerate() {
-            match mutation {
-                RegistryMutation::Create(model) => {
-                    let identifier = model.name();
-                    let key = model.node_ref();
-
-                    info!(
-                        domain = domain.as_str(),
-                        model = identifier.as_str(),
-                        kind = model.kind().as_str(),
-                        "staging model create from batch"
-                    );
-
-                    if candidate.contains(&key) {
-                        warn!(
-                            domain = domain.as_str(),
-                            model = identifier.as_str(),
-                            kind = model.kind().as_str(),
-                            "rejecting batch because model already exists"
-                        );
-                        return Err(Report::new(RegistryError::AlreadyExists {
-                            domain: domain.as_str().to_string(),
-                            identifier: identifier.as_str().to_string(),
-                        }));
-                    }
-
-                    candidate.insert(model.as_ref().clone());
-                }
-                RegistryMutation::Labels { entity, mutation } => {
-                    let Some(mut model) = candidate.remove(entity) else {
-                        return Err(Report::new(RegistryError::NotFound {
-                            domain: domain.as_str().to_owned(),
-                            identifier: entity.identifier.as_str().to_owned(),
-                        }));
-                    };
-                    model.labels_mut().apply(mutation);
-                    candidate.insert(model);
-                }
-                RegistryMutation::AlterClient(alter) => {
-                    let key = mutation.target_key();
-                    let Some(mut client) = candidate.remove(&key) else {
-                        return Err(Report::new(RegistryError::NotFound {
-                            domain: domain.as_str().to_owned(),
-                            identifier: alter.client.as_str().to_owned(),
-                        }));
-                    };
-                    client.apply_client_alter(alter).map_err(|rejection| {
-                        RegistryError::invalid_model(domain, alter.client.as_str(), rejection)
-                    })?;
-                    candidate.insert(client);
-                }
-                RegistryMutation::AlterSchema(alter) => {
-                    info!(
-                        domain = domain.as_str(),
-                        model = alter.schema.as_str(),
-                        kind = ModelKind::Schema.as_str(),
-                        "staging schema alter from batch"
-                    );
-
-                    let Some(schema) =
-                        candidate.configured_mut::<CreateSchema>(alter.schema.clone())
-                    else {
-                        return Err(Report::new(RegistryError::NotFound {
-                            domain: domain.as_str().to_string(),
-                            identifier: alter.schema.as_str().to_string(),
-                        }));
-                    };
-                    schema.apply_alter(alter).map_err(|rejection| {
-                        RegistryError::invalid_model(domain, alter.schema.as_str(), rejection)
-                    })?;
-                }
-                RegistryMutation::AlterWireJsonSchema(alter) => {
-                    info!(
-                        domain = domain.as_str(),
-                        model = alter.schema.as_str(),
-                        kind = ModelKind::WireJsonSchema.as_str(),
-                        "staging JSON wire schema alter from batch"
-                    );
-
-                    let Some(schema) = candidate.narrowed_mut(
-                        ModelKind::WireJsonSchema,
-                        alter.schema.clone(),
-                        |model| {
-                            if let Model::WireJsonSchema(schema) = model {
-                                Some(schema)
-                            } else {
-                                None
-                            }
-                        },
-                    ) else {
-                        return Err(Report::new(RegistryError::NotFound {
-                            domain: domain.as_str().to_string(),
-                            identifier: alter.schema.as_str().to_string(),
-                        }));
-                    };
-                    schema.apply_alter(alter).map_err(|rejection| {
-                        RegistryError::invalid_model(domain, alter.schema.as_str(), rejection)
-                    })?;
-                }
-                RegistryMutation::AlterWireCborSchema(alter) => {
-                    let Some(schema) = candidate.narrowed_mut(
-                        ModelKind::WireCborSchema,
-                        alter.schema.clone(),
-                        |model| {
-                            if let Model::WireCborSchema(schema) = model {
-                                Some(schema)
-                            } else {
-                                None
-                            }
-                        },
-                    ) else {
-                        return Err(Report::new(RegistryError::NotFound {
-                            domain: domain.as_str().to_string(),
-                            identifier: alter.schema.as_str().to_string(),
-                        }));
-                    };
-                    schema.apply_alter(alter).map_err(|rejection| {
-                        RegistryError::invalid_model(domain, alter.schema.as_str(), rejection)
-                    })?;
-                }
-                RegistryMutation::AlterWireAvroSchema(alter) => {
-                    let Some(schema) =
-                        candidate.configured_mut::<CreateAvroWireSchema>(alter.schema.clone())
-                    else {
-                        return Err(Report::new(RegistryError::NotFound {
-                            domain: domain.as_str().to_string(),
-                            identifier: alter.schema.as_str().to_string(),
-                        }));
-                    };
-                    schema.apply_alter(alter).map_err(|rejection| {
-                        RegistryError::invalid_model(domain, alter.schema.as_str(), rejection)
-                    })?;
-                }
-                RegistryMutation::AlterRelay(alter) => {
-                    info!(
-                        domain = domain.as_str(),
-                        model = alter.relay.as_str(),
-                        kind = ModelKind::Relay.as_str(),
-                        "staging relay alter from batch"
-                    );
-
-                    let Some(relay) = candidate.configured_mut::<CreateRelay>(alter.relay.clone())
-                    else {
-                        return Err(Report::new(RegistryError::NotFound {
-                            domain: domain.as_str().to_string(),
-                            identifier: alter.relay.as_str().to_string(),
-                        }));
-                    };
-                    relay.apply_alter(alter).map_err(|rejection| {
-                        RegistryError::invalid_model(domain, alter.relay.as_str(), rejection)
-                    })?;
-                }
-                RegistryMutation::AlterParametrizer(alter) => {
-                    info!(
-                        domain = domain.as_str(),
-                        model = alter.parametrizer.as_str(),
-                        kind = ModelKind::Parametrizer.as_str(),
-                        "staging parametrizer alter from batch"
-                    );
-
-                    let Some(parametrizer) =
-                        candidate.configured_mut::<CreateParametrizer>(alter.parametrizer.clone())
-                    else {
-                        return Err(Report::new(RegistryError::NotFound {
-                            domain: domain.as_str().to_string(),
-                            identifier: alter.parametrizer.as_str().to_string(),
-                        }));
-                    };
-                    parametrizer.apply_alter(alter).map_err(|rejection| {
-                        RegistryError::invalid_model(domain, alter.parametrizer.as_str(), rejection)
-                    })?;
-                }
-                RegistryMutation::AlterJunction(alter) => {
-                    info!(
-                        domain = domain.as_str(),
-                        model = alter.junction.as_str(),
-                        kind = ModelKind::Junction.as_str(),
-                        "staging junction alter from batch"
-                    );
-
-                    let Some(junction) =
-                        candidate.configured_mut::<CreateJunction>(alter.junction.clone())
-                    else {
-                        return Err(Report::new(RegistryError::NotFound {
-                            domain: domain.as_str().to_string(),
-                            identifier: alter.junction.as_str().to_string(),
-                        }));
-                    };
-                    junction.apply_alter(alter).map_err(|rejection| {
-                        RegistryError::invalid_model(domain, alter.junction.as_str(), rejection)
-                    })?;
-                }
-                RegistryMutation::AlterDeduplicator(alter) => {
-                    info!(
-                        domain = domain.as_str(),
-                        model = alter.deduplicator.as_str(),
-                        kind = ModelKind::Deduplicator.as_str(),
-                        "staging deduplicator alter from batch"
-                    );
-
-                    let Some(deduplicator) =
-                        candidate.configured_mut::<CreateDeduplicator>(alter.deduplicator.clone())
-                    else {
-                        return Err(Report::new(RegistryError::NotFound {
-                            domain: domain.as_str().to_string(),
-                            identifier: alter.deduplicator.as_str().to_string(),
-                        }));
-                    };
-                    deduplicator.apply_alter(alter).map_err(|rejection| {
-                        RegistryError::invalid_model(domain, alter.deduplicator.as_str(), rejection)
-                    })?;
-                }
-                RegistryMutation::AlterReorderer(alter) => {
-                    info!(
-                        domain = domain.as_str(),
-                        model = alter.reorderer.as_str(),
-                        kind = ModelKind::Reorderer.as_str(),
-                        "staging reorderer alter from batch"
-                    );
-
-                    let Some(reorderer) =
-                        candidate.configured_mut::<CreateReorderer>(alter.reorderer.clone())
-                    else {
-                        return Err(Report::new(RegistryError::NotFound {
-                            domain: domain.as_str().to_string(),
-                            identifier: alter.reorderer.as_str().to_string(),
-                        }));
-                    };
-                    reorderer.apply_alter(alter).map_err(|rejection| {
-                        RegistryError::invalid_model(domain, alter.reorderer.as_str(), rejection)
-                    })?;
-                }
-                RegistryMutation::AlterWindowProcessor(alter) => {
-                    info!(
-                        domain = domain.as_str(),
-                        model = alter.window_processor.as_str(),
-                        kind = ModelKind::WindowProcessor.as_str(),
-                        "staging window processor alter from batch"
-                    );
-
-                    let Some(window_processor) = candidate
-                        .configured_mut::<CreateWindowProcessor>(alter.window_processor.clone())
-                    else {
-                        return Err(Report::new(RegistryError::NotFound {
-                            domain: domain.as_str().to_string(),
-                            identifier: alter.window_processor.as_str().to_string(),
-                        }));
-                    };
-                    window_processor.apply_alter(alter).map_err(|rejection| {
-                        RegistryError::invalid_model(
-                            domain,
-                            alter.window_processor.as_str(),
-                            rejection,
-                        )
-                    })?;
-                }
-                RegistryMutation::AlterCorrelator(alter) => {
-                    info!(
-                        domain = domain.as_str(),
-                        model = alter.correlator.as_str(),
-                        kind = ModelKind::Correlator.as_str(),
-                        "staging correlator alter from batch"
-                    );
-
-                    let Some(correlator) =
-                        candidate.configured_mut::<CreateCorrelator>(alter.correlator.clone())
-                    else {
-                        return Err(Report::new(RegistryError::NotFound {
-                            domain: domain.as_str().to_string(),
-                            identifier: alter.correlator.as_str().to_string(),
-                        }));
-                    };
-                    correlator.apply_alter(alter).map_err(|rejection| {
-                        RegistryError::invalid_model(domain, alter.correlator.as_str(), rejection)
-                    })?;
-                }
-                RegistryMutation::AlterInferencer(alter) => {
-                    info!(
-                        domain = domain.as_str(),
-                        model = alter.inferencer.as_str(),
-                        kind = ModelKind::Inferencer.as_str(),
-                        "staging inferencer alter from batch"
-                    );
-
-                    let Some(inferencer) =
-                        candidate.configured_mut::<CreateInferencer>(alter.inferencer.clone())
-                    else {
-                        return Err(Report::new(RegistryError::NotFound {
-                            domain: domain.as_str().to_string(),
-                            identifier: alter.inferencer.as_str().to_string(),
-                        }));
-                    };
-                    inferencer.apply_alter(alter).map_err(|rejection| {
-                        RegistryError::invalid_model(domain, alter.inferencer.as_str(), rejection)
-                    })?;
-                }
-                RegistryMutation::AlterWasmProcessor(alter) => {
-                    info!(
-                        domain = domain.as_str(),
-                        model = alter.wasm_processor.as_str(),
-                        kind = ModelKind::WasmProcessor.as_str(),
-                        "staging WASM processor alter from batch"
-                    );
-
-                    let Some(wasm_processor) = candidate
-                        .configured_mut::<CreateWasmProcessor>(alter.wasm_processor.clone())
-                    else {
-                        return Err(Report::new(RegistryError::NotFound {
-                            domain: domain.as_str().to_string(),
-                            identifier: alter.wasm_processor.as_str().to_string(),
-                        }));
-                    };
-                    wasm_processor.apply_alter(alter).map_err(|rejection| {
-                        RegistryError::invalid_model(
-                            domain,
-                            alter.wasm_processor.as_str(),
-                            rejection,
-                        )
-                    })?;
-                }
-                RegistryMutation::AlterEmitter(alter) => {
-                    info!(
-                        domain = domain.as_str(),
-                        model = alter.emitter.as_str(),
-                        kind = ModelKind::Emitter.as_str(),
-                        "staging emitter alter from batch"
-                    );
-
-                    let Some(emitter) =
-                        candidate.configured_mut::<CreateEmitter>(alter.emitter.clone())
-                    else {
-                        return Err(Report::new(RegistryError::NotFound {
-                            domain: domain.as_str().to_string(),
-                            identifier: alter.emitter.as_str().to_string(),
-                        }));
-                    };
-                    emitter.apply_alter(alter).map_err(|rejection| {
-                        RegistryError::invalid_model(domain, alter.emitter.as_str(), rejection)
-                    })?;
-                }
-                RegistryMutation::AlterIngestor(alter) => {
-                    info!(
-                        domain = domain.as_str(),
-                        model = alter.ingestor.as_str(),
-                        kind = ModelKind::Ingestor.as_str(),
-                        "staging ingestor alter from batch"
-                    );
-
-                    let Some(ingestor) =
-                        candidate.configured_mut::<CreateIngestor>(alter.ingestor.clone())
-                    else {
-                        return Err(Report::new(RegistryError::NotFound {
-                            domain: domain.as_str().to_string(),
-                            identifier: alter.ingestor.as_str().to_string(),
-                        }));
-                    };
-                    ingestor.apply_alter(alter).map_err(|rejection| {
-                        RegistryError::invalid_model(domain, alter.ingestor.as_str(), rejection)
-                    })?;
-                }
-                RegistryMutation::AlterReingestor(alter) => {
-                    info!(
-                        domain = domain.as_str(),
-                        model = alter.reingestor.as_str(),
-                        kind = ModelKind::Reingestor.as_str(),
-                        "staging reingestor alter from batch"
-                    );
-
-                    let Some(reingestor) =
-                        candidate.configured_mut::<CreateReingestor>(alter.reingestor.clone())
-                    else {
-                        return Err(Report::new(RegistryError::NotFound {
-                            domain: domain.as_str().to_string(),
-                            identifier: alter.reingestor.as_str().to_string(),
-                        }));
-                    };
-                    reingestor.apply_alter(alter).map_err(|rejection| {
-                        RegistryError::invalid_model(domain, alter.reingestor.as_str(), rejection)
-                    })?;
-                }
-                RegistryMutation::AlterGenerator(alter) => {
-                    info!(
-                        domain = domain.as_str(),
-                        model = alter.generator.as_str(),
-                        kind = ModelKind::Generator.as_str(),
-                        "staging generator alter from batch"
-                    );
-
-                    let Some(generator) =
-                        candidate.configured_mut::<CreateGenerator>(alter.generator.clone())
-                    else {
-                        return Err(Report::new(RegistryError::NotFound {
-                            domain: domain.as_str().to_string(),
-                            identifier: alter.generator.as_str().to_string(),
-                        }));
-                    };
-                    generator.apply_alter(alter).map_err(|rejection| {
-                        RegistryError::invalid_model(domain, alter.generator.as_str(), rejection)
-                    })?;
-                }
-                RegistryMutation::AlterPlacement(alter) => {
-                    let key = NodeRef::new(ModelKind::Placement, alter.placement.clone());
-                    info!(
-                        domain = domain.as_str(),
-                        model = alter.placement.as_str(),
-                        kind = ModelKind::Placement.as_str(),
-                        "staging placement alter from batch"
-                    );
-                    // A placement alteration may rename it, and the index keys a model by its own
-                    // name, so the entry leaves the index and re-enters under the resulting name.
-                    let Some(placement) =
-                        candidate.configured_mut::<CreatePlacement>(key.identifier.clone())
-                    else {
-                        return Err(Report::new(RegistryError::NotFound {
-                            domain: domain.as_str().to_string(),
-                            identifier: alter.placement.as_str().to_string(),
-                        }));
-                    };
-                    let mut altered = placement.clone();
-                    altered.apply_alter(alter).map_err(|rejection| {
-                        RegistryError::invalid_model(domain, alter.placement.as_str(), rejection)
-                    })?;
-                    let model = Model::Placement(altered);
-                    let next_key = model.node_ref();
-                    if next_key != key && candidate.contains(&next_key) {
-                        return Err(Report::new(RegistryError::AlreadyExists {
-                            domain: domain.as_str().to_string(),
-                            identifier: model.name().as_str().to_string(),
-                        }));
-                    }
-                    candidate.remove(&key).verified(
-                        "the placement being altered was resolved from this same index by this \
-                         key above",
-                    );
-                    candidate.insert(model);
-                }
-                RegistryMutation::Drop(drop) => {
-                    let key = NodeRef::new(drop.kind, drop.name.clone());
-                    info!(
-                        domain = domain.as_str(),
-                        model = drop.name.as_str(),
-                        kind = drop.kind.as_str(),
-                        "staging model drop from batch"
-                    );
-
-                    if !candidate.contains(&key) {
-                        return Err(Report::new(RegistryError::NotFound {
-                            domain: domain.as_str().to_string(),
-                            identifier: drop.name.as_str().to_string(),
-                        }));
-                    }
-                    let recreated_later = mutations[mutation_index + 1..].iter().any(|mutation| {
-                        let RegistryMutation::Create(model) = mutation else {
-                            return false;
-                        };
-                        model.node_ref() == key
-                    });
-                    if !allow_incomplete_candidate && !recreated_later {
-                        let candidate_state = DomainState::build(domain, &candidate)?;
-                        ensure_drop_targets_are_not_in_use(
-                            domain,
-                            &candidate_state.graph,
-                            &HashSet::from_iter([key.clone()]),
-                        )?;
-                    }
-                    candidate.remove(&key).discarded(
-                        "a candidate that never held the dropped entity is already in the state \
-                         this removal wants",
-                    );
-                }
-            }
-        }
-
-        let drops_in_batch = current_models
-            .nodes()
-            .filter(|key| !candidate.contains(key))
-            .cloned()
-            .collect::<HashSet<_>>();
-
-        super::validate_model_parameters(domain, candidate.models(), parameters)?;
-        let domain_state = match DomainState::build(domain, &candidate) {
+        let run = AppliedModelRun::apply(domain, current_models, mutations)?;
+        let ordered = in_node_order(run.result());
+        super::validate_model_parameters(
+            domain,
+            ordered.iter().map(|(_, model)| *model),
+            parameters,
+        )?;
+        let domain_state = match Self::build_run_result(domain, &run) {
             Ok(state) => state,
             // A caller that allows an incomplete candidate is queuing a step of a transaction that
             // later steps complete, so a candidate that does not yet build has no plan to offer
@@ -937,7 +470,7 @@ impl Registry {
             Err(error) if allow_incomplete_candidate => {
                 return Ok(TransactionMutationPreflight {
                     planned: None,
-                    candidate_models: candidate,
+                    candidate_models: run.into_result(),
                     incomplete_reason: Some(error.to_string()),
                 });
             }
@@ -954,98 +487,43 @@ impl Registry {
                 return Err(err);
             }
         };
-        let models_to_persist = candidate
-            .iter()
-            .filter_map(|(key, model)| match current_models.get(key) {
-                None => Some((key.clone(), RegistryPersistMutation::Create(model.clone()))),
-                Some(current) if current != model => {
-                    Some((key.clone(), RegistryPersistMutation::Replace(model.clone())))
-                }
-                Some(_) => None,
-            })
-            .collect::<HashMap<_, _>>();
-        let quiesce = classify_quiesce(
-            &current_models,
-            &candidate,
-            &current_state.graph,
-            &domain_state.graph,
-        );
-        let is_noop = models_to_persist.is_empty() && drops_in_batch.is_empty();
-        let graph = if is_noop || domain_state.graph.node_count() == 0 {
-            None
-        } else {
-            Some(domain_state.graph.clone())
-        };
-        let runtime_changes = RuntimeChanges { graph };
-
         let candidate_models = domain_state.models.clone();
         Ok(TransactionMutationPreflight {
-            planned: Some(PlannedMutations {
-                domain: domain.clone(),
+            planned: Some(Self::planned_run(
+                domain,
+                run,
                 batch_size,
-                operation_name: operation_name.to_string(),
-                base_models: current_models,
-                base_graph: current_state.graph.clone(),
+                operation_name,
+                current_state,
                 domain_state,
-                models_to_persist,
-                drops_in_batch,
-                runtime_changes,
-                quiesce,
-            }),
+            )),
             candidate_models,
             incomplete_reason: None,
         })
     }
 
-    /// Restores the exact Model decision stored at commit admission against its captured base.
-    pub(crate) fn restore_transaction_model_plan(
+    /// Builds the one graph a model run is judged by, from the Models the whole run leaves. A run
+    /// that drops an entity its result still uses is refused first, naming every user, since the
+    /// build would stop at the first reference it cannot resolve.
+    fn build_run_result(
         domain: &DomainName,
-        current_models: ModelIndex,
-        transitions: &[TransactionModelTransition],
-        operation_count: usize,
-    ) -> Result<PlannedMutations, Report<RegistryError>> {
-        let current_state = DomainState::build(domain, &current_models)?;
-        let mut candidate = current_models.clone();
-        for transition in transitions {
-            match transition {
-                TransactionModelTransition::Create { model } => {
-                    let key = model.node_ref();
-                    if candidate.contains(&key) {
-                        return Err(Report::new(RegistryError::ConcurrentMutation {
-                            domain: domain.as_str().to_string(),
-                        }));
-                    }
-                    candidate.insert(model.as_ref().clone());
-                }
-                TransactionModelTransition::Replace { before, after } => {
-                    let key = before.node_ref();
-                    if after.node_ref() != key {
-                        return Err(Report::new(RegistryError::InvalidTransactionPlan {
-                            domain: domain.as_str().to_string(),
-                        }));
-                    }
-                    if candidate.get(&key) != Some(before.as_ref()) {
-                        return Err(Report::new(RegistryError::ConcurrentMutation {
-                            domain: domain.as_str().to_string(),
-                        }));
-                    }
-                    candidate.insert(after.as_ref().clone());
-                }
-                TransactionModelTransition::Drop { model } => {
-                    let key = model.node_ref();
-                    if candidate.get(&key) != Some(model.as_ref()) {
-                        return Err(Report::new(RegistryError::ConcurrentMutation {
-                            domain: domain.as_str().to_string(),
-                        }));
-                    }
-                    candidate.remove(&key).verified(
-                        "the admitted drop matched the Model in this same candidate index",
-                    );
-                }
-            }
-        }
+        run: &AppliedModelRun,
+    ) -> Result<DomainState, Report<RegistryError>> {
+        run.ensure_dropped_entities_are_unused(domain)?;
+        DomainState::build(domain, run.result())
+    }
 
-        let domain_state = DomainState::build(domain, &candidate)?;
+    /// The plan that takes the domain from the Models `run` started from to the ones it leaves.
+    fn planned_run(
+        domain: &DomainName,
+        run: AppliedModelRun,
+        batch_size: usize,
+        operation_name: &str,
+        current_state: DomainState,
+        domain_state: DomainState,
+    ) -> PlannedMutations {
+        let current_models = run.base();
+        let candidate = run.result();
         let drops_in_batch = current_models
             .nodes()
             .filter(|key| !candidate.contains(key))
@@ -1062,8 +540,8 @@ impl Registry {
             })
             .collect::<HashMap<_, _>>();
         let quiesce = classify_quiesce(
-            &current_models,
-            &candidate,
+            current_models,
+            candidate,
             &current_state.graph,
             &domain_state.graph,
         );
@@ -1073,19 +551,38 @@ impl Registry {
         } else {
             Some(domain_state.graph.clone())
         };
-        let runtime_changes = RuntimeChanges { graph };
-        Ok(PlannedMutations {
+        PlannedMutations {
             domain: domain.clone(),
-            batch_size: operation_count,
-            operation_name: "admitted transaction model step".to_string(),
-            base_models: current_models,
-            base_graph: current_state.graph.clone(),
+            batch_size,
+            operation_name: operation_name.to_string(),
+            base_models: run.into_base(),
+            base_graph: current_state.graph,
             domain_state,
             models_to_persist,
             drops_in_batch,
-            runtime_changes,
+            runtime_changes: RuntimeChanges { graph },
             quiesce,
-        })
+        }
+    }
+
+    /// Restores the exact Model decision stored at commit admission against its captured base.
+    pub(crate) fn restore_transaction_model_plan(
+        domain: &DomainName,
+        current_models: ModelIndex,
+        transitions: &[TransactionModelTransition],
+        operation_count: usize,
+    ) -> Result<PlannedMutations, Report<RegistryError>> {
+        let current_state = DomainState::build(domain, &current_models)?;
+        let run = AppliedModelRun::restore(domain, current_models, transitions)?;
+        let domain_state = DomainState::build(domain, run.result())?;
+        Ok(Self::planned_run(
+            domain,
+            run,
+            operation_count,
+            "admitted transaction model step",
+            current_state,
+            domain_state,
+        ))
     }
 
     pub(crate) fn commit_planned(
@@ -1325,6 +822,44 @@ impl Registry {
         }
     }
 
+    /// Reads the configured window and any types its aggregate description needs from one cut.
+    pub(crate) fn window_configuration(
+        &self,
+        domain: &DomainName,
+        identifier: &ModelName,
+    ) -> Result<Option<WindowConfiguration>, Report<RegistryError>> {
+        let snapshot = self.storage.db.snapshot();
+        let Some(processor) = self
+            .storage
+            .get_at::<CreateWindowProcessor>(&snapshot, domain, identifier)
+            .change_context(RegistryError::LoadStoredModels)?
+        else {
+            return Ok(None);
+        };
+        let mut routes = Vec::with_capacity(processor.output_routes.routes.len());
+        for output in processor.output_routes.outputs() {
+            let types = WindowRouteTypes {
+                storage: &self.storage,
+                snapshot: &snapshot,
+                domain,
+                processor: identifier,
+                relay: &output.relay,
+                schema: OnceCell::new(),
+            };
+            let route = lower_window_assignments(&output.construction, &types)
+                .change_context_lazy(|| RegistryError::WindowRouteLower {
+                    domain: domain.clone(),
+                    processor: identifier.clone(),
+                    route: output.relay.clone(),
+                })?;
+            routes.push(route.inner);
+        }
+        Ok(Some(WindowConfiguration {
+            processor,
+            aggregate: WindowAggregateProgram::combine_route_programs(&routes),
+        }))
+    }
+
     /// Reads an emitter and its effective payload from one short-lived storage snapshot.
     /// Both reads retain storage/decode failures, without cloning the domain's model index.
     pub(crate) fn emitter_configuration(
@@ -1430,6 +965,54 @@ fn log_registry_state(message: &str, state: &RegistryState) {
 struct ModelStorage {
     db: Database,
     index: Keyspace,
+}
+
+/// The output schema of a window route is read only when an omitted type needs it.
+struct WindowRouteTypes<'a> {
+    storage: &'a ModelStorage,
+    snapshot: &'a Snapshot,
+    domain: &'a DomainName,
+    processor: &'a ModelName,
+    relay: &'a RelayName,
+    schema: OnceCell<arrow_schema::Schema>,
+}
+
+impl WindowRouteTypes<'_> {
+    fn read_schema(&self) -> error_stack::Result<arrow_schema::Schema, RegistryError> {
+        let missing = |kind: ModelKind, reference: &str| RegistryError::MissingReference {
+            domain: self.domain.as_str().to_owned(),
+            identifier: self.processor.as_str().to_owned(),
+            expected_kind: kind.as_str(),
+            reference: reference.to_owned(),
+        };
+        let relay = self
+            .storage
+            .get_at::<CreateRelay>(self.snapshot, self.domain, &ModelName::from(self.relay))?
+            .ok_or_else(|| Report::new(missing(ModelKind::Relay, self.relay.as_str())))?;
+        let schema = self
+            .storage
+            .get_at::<CreateSchema>(self.snapshot, self.domain, &ModelName::from(&relay.schema))?
+            .ok_or_else(|| Report::new(missing(ModelKind::Schema, relay.schema.as_str())))?;
+        Ok(SchemaField::arrow_schema(&schema.fields))
+    }
+}
+
+impl AssignmentTypes for WindowRouteTypes<'_> {
+    fn field_type(&self, field: &FieldName, span: Span) -> FrontendResult<arrow_schema::DataType> {
+        let schema = match self.schema.get() {
+            Some(schema) => schema,
+            None => {
+                let schema = self.read_schema().change_context_lazy(|| FrontendError {
+                    span,
+                    kind: FrontendErrorKind::DeclaredTypeUnavailable {
+                        field: field.clone(),
+                    },
+                })?;
+                self.schema.get_or_init(|| schema)
+            }
+        };
+        schema.field_type(field, span)
+    }
 }
 
 /// The options a keyspace of this store is created with. The engine records them on creation
@@ -1775,7 +1358,7 @@ fn deserialize_value(bytes: &[u8]) -> Result<Model, Report<RegistryError>> {
 }
 
 // The header identifies the current persisted Model shape before archive decoding.
-const MODEL_ARCHIVE_HEADER: &[u8; 16] = b"NERVIX SAVE CCFG";
+const MODEL_ARCHIVE_HEADER: &[u8; 16] = b"NERVIX SAVE KEYS";
 #[cfg_attr(
     nervix_lint,
     nervix::constant(

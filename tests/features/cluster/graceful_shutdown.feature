@@ -119,6 +119,49 @@ Feature: Graceful shutdown
       kind=junction name=bystander_echo owner=node-1 replicas=- transition_from=node-3 state_recovery=complete
       """
 
+  @shutdown_handoff_busy_gossip
+  Scenario: A stopping owner hands its work over within its drain budget while another task keeps taking the leader's gossip state
+    Given graceful shutdown drain is enabled
+    And shutdown timeout is configured as "30s"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    When leadership is transferred to node "node-1"
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA busy_gossip_event ( id I64 );
+      CREATE RELAY busy_gossip_input SCHEMA busy_gossip_event UNPARAMETRIZED;
+      CREATE RELAY busy_gossip_output SCHEMA busy_gossip_event UNPARAMETRIZED;
+      CREATE JUNCTION busy_gossip_route FROM busy_gossip_input UNPARAMETRIZED
+        TO busy_gossip_output INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION busy_gossip_echo FROM busy_gossip_input UNPARAMETRIZED
+        TO busy_gossip_output INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      RELOCATE RELAY busy_gossip_input ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY busy_gossip_output ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE JUNCTION busy_gossip_route ONTO NODE node-3 IGNORE PREFERENCES;
+      RELOCATE JUNCTION busy_gossip_echo ONTO NODE node-3 IGNORE PREFERENCES;
+      CORDON NODE node-2;
+      """
+    Then node "node-1" eventually reports status containing "kind=junction name=busy_gossip_route owner=node-3"
+    And node "node-1" eventually reports status containing "kind=junction name=busy_gossip_echo owner=node-3"
+    When another task holds the gossip state of node "node-1" for "100ms" at a time
+    And node "node-3" is gracefully stopped
+    Then the last shutdown of node "node-3" reports its moves "Moved"
+    When the gossip state of node "node-1" is left free
+    And these Plexus commands are executed through the client on node "node-1"
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last command output contains
+      """
+      kind=junction name=busy_gossip_route owner=node-1 replicas=- transition_from=node-3 state_recovery=complete
+      """
+    And the last command output contains
+      """
+      kind=junction name=busy_gossip_echo owner=node-1 replicas=- transition_from=node-3 state_recovery=complete
+      """
+
   Scenario: Graceful shutdown preserves an operator cordon across restart
     Given graceful shutdown drain is enabled
     And the production sticky scheduler is configured
@@ -351,8 +394,9 @@ Feature: Graceful shutdown
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id MAX TIME 10m
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
@@ -736,8 +780,9 @@ Feature: Graceful shutdown
           PARAMETRIZED BY by_shutdown_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA shutdown_order_dedup_key (order_id I64);
       CREATE DEDUPLICATOR shutdown_order_dedup FROM shutdown_orders
-        DEDUPLICATE ON input.order_id
+        DEDUPLICATE ON SCHEMA shutdown_order_dedup_key INHERIT order_id
         MAX TIME 10m
         PARAMETRIZED BY by_shutdown_tenant
         TO shutdown_unique_orders
@@ -1683,8 +1728,9 @@ Feature: Graceful shutdown
         SET transaction_id = message.transaction_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id
         MAX TIME 10m
         PARAMETRIZED BY by_source_txns
         TO deduped

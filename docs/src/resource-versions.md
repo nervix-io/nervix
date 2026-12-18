@@ -569,10 +569,9 @@ sequenceDiagram
     L->>L: resolve LATEST to 2, rebuild the VHOST, load its bundle
     L->>R: commit the rebuilt VHOST and schedule (DYNAMIC)
     R-->>N: runtime revision
-    L->>L: install listener certificates, report prepared
-    N->>N: install listener certificates, report prepared
-    L->>N: https_listener_installation(revision)
-    N-->>L: installed
+    L->>L: install listener certificates, record them installed with the revision prepared
+    N->>N: install listener certificates, record them installed with the revision prepared
+    N->>L: progress report: revision prepared, listener installed
     L-->>C: rebound 1 of 1 usage(s) ... quiesce level: DYNAMIC
     Note over L,N: new handshakes present version 2, established connections continue
 ```
@@ -622,11 +621,12 @@ with:
 - Each revision is attempted once. A failed installation leaves the previous certificates in place,
   is recorded with its reason for that revision, and is attempted again at the next revision.
 
-A command that creates, changes, or drops a VHOST confirms the installation on every live process
-incarnation through the `https_listener_installation` management request described in
-[Cluster Interconnect](./interconnect.md#https-listener-installation). A failed installation on
-any node fails the command with
-`failed to install the HTTPS listener TLS configuration on node '<node>'`. When the step did not
+Each node records its listener's latest installation in its application progress, in the same
+change as the revision it prepared. A command that creates, changes, or drops a VHOST confirms the
+installation on every live process incarnation through a barrier over those records, described in
+[Cluster Interconnect](./interconnect.md#https-listener-installation): it is told as each node's
+installation arrives and asks no node again. A failed installation on any node fails the command
+with `failed to install the HTTPS listener TLS configuration on node '<node>'`. When the step did not
 pause, as for a version-only change, the creation or removal of a VHOST, or any VHOST change in a
 stopped domain, that failure rolls the step back as described above: the error states that the model
 batch was rolled back, and every listener presents the restored certificates before the command

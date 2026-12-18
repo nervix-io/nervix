@@ -183,7 +183,7 @@ ALTER JUNCTION <name>
   [, ...];
 
 ALTER DEDUPLICATOR <name>
-  SET DEDUPLICATE ON <expr> [, <expr> ...] |
+  SET DEDUPLICATE ON SCHEMA <schema> [INHERIT ...] [SET ...] |
   SET MAX TIME <duration> |
   ADD|DROP|ALTER FROM ... |
   SET|DROP COLLECT ... |
@@ -675,9 +675,8 @@ Supported expression surface:
   `CASE WHEN condition THEN value ... [ELSE value] END`, and simple
   `CASE operand WHEN match THEN value ... [ELSE value] END`
 - parentheses for nesting and [precedence](filter-map-functions.md#operator-precedence) control
-- [explicit conversions](filter-map-functions.md#conversions) only: `expr AS TYPE`, which fails a
-  message whose value does not convert, and `TRY_CAST(expr AS TYPE)`, which yields a typed null
-  for it instead
+- `CAST` converts a value and `PARSE` reads a value from text. Their `TRY_` forms yield a typed
+  null on conversion failure. See [Conversions](filter-map-functions.md#conversions).
 - [JSON extraction](filter-map-functions.md#json-documents) from `STRING` values holding JSON:
   `JSON_VALUE(doc, '$.path' AS TYPE)`, which fails a message whose document or value does not read
   as `TYPE`, `TRY_JSON_VALUE(doc, '$.path' AS TYPE)`, which yields a typed null for it instead, and
@@ -694,10 +693,11 @@ Expression types match the full Nervix internal schema type set:
 - other scalars: `BOOL`, `STRING`, `BYTES`, `DATETIME`, `DURATION`
 - lists: `ARRAY<...>` and `VEC<...>`
 
-`AS` and `TRY_CAST(expr AS TYPE)` convert between scalar types and accept long and short spellings,
-such as `AS UINT8` or `AS U8`; see [Conversions](filter-map-functions.md#conversions) for every
-spelling and the values each conversion rejects. A `DURATION` converts to and from no other type
-that way; the functions below count its units.
+A conversion that is the whole value assigned to a declared field can use the field's type. For
+example, `SET code = PARSE(input.code_text)` reads a value of the type declared for `code`.
+Elsewhere, write a type in the function's type argument, as in `PARSE::<U8>(input.code_text)`.
+[Conversions](filter-map-functions.md#conversions) lists the accepted spellings and pairs.
+The duration functions below convert a duration to or from counts of its units.
 
 Supported built-ins include string, null-handling, numeric, regex, and contextual functions such as:
 
@@ -725,8 +725,7 @@ General expression rules:
 
 - builtin calls may be nested or chained, for example `lower(trim(raw))`
 - arithmetic and predicate expressions may also be nested with parentheses
-- there is no implicit cast insertion; type mismatches must be resolved with an explicit `AS ...` or
-  `TRY_CAST(... AS ...)`
+- use an explicit conversion to resolve a type mismatch
 - relay names are graph references, never expression qualifiers
 - language scopes are `message`, `input`, `output`, `branch`, `left`, `right`,
   `relay_state.<relay>`, `metadata`, `partial_output`, and `error`; availability depends on context
@@ -1138,7 +1137,9 @@ DROP HASH MAP zip_codes;
 `WASM PROCESSOR`, `RELAY`, `HASH MAP`, `JUNCTION`, `DEDUPLICATOR`, `CORRELATOR`,
 `WINDOW PROCESSOR`, `EMITTER`, `PLACEMENT` or `UDF`. A drop that would leave a reference behind is
 refused: a relay a processor still reads, a parametrizer a relay or route still names, a signaling
-protocol an endpoint still binds or a hash map an expression still reads.
+protocol an endpoint still binds or a hash map an expression still reads. The refusal names every
+remaining user. Inside a transaction the reference counts only if the whole model run leaves it
+behind, so an entity may be dropped before or after the statements that release it.
 
 A drop is a hard operation: it waits for nothing and takes no clause. Every node that runs the
 entity first disconnects it from the relays it reads, so no further message reaches it and the

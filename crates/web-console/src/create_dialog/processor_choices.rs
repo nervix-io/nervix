@@ -609,6 +609,9 @@ impl CreateSignals {
         };
         let draft = processor.get_untracked();
         let mut controls = Vec::new();
+        if draft.family() == ProcessorFamily::Deduplicator {
+            controls.push(ChoiceControl::DeduplicatorKeySchema);
+        }
         if draft.family().reads_inputs() {
             controls.push(ChoiceControl::ProcessorInputRelay);
         }

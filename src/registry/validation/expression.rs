@@ -12,7 +12,9 @@
     nervix::layer(decisions, reason = "owns the decisions boundary declared above")
 )]
 
-use ahash::{HashMap, HashSet};
+use std::collections::BTreeSet;
+
+use ahash::HashMap;
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 use error_stack::{Report, ResultExt};
 use nervix_models::{
@@ -137,8 +139,8 @@ pub(in crate::registry) fn visit_model_expressions(
         Model::Deduplicator(model) => {
             visit_inputs(&model.from, visitor);
             visit_filter(&model.filter_where, visitor);
-            for expression in &model.deduplicate_on {
-                visitor(expression);
+            for assignment in &model.deduplicate_on.assignments {
+                visitor(&assignment.value);
             }
             visit_outputs(&model.output_routes, visitor);
         }
@@ -177,9 +179,11 @@ pub(in crate::registry) fn visit_model_expressions(
             for value in model.connector.direct_value_mappings() {
                 visitor(&value.expression);
             }
-            visit_error_arms(&model.error_arms, visitor);
         }
         _ => {}
+    }
+    if let Some(arms) = model.node_error_arms() {
+        visit_error_arms(arms, visitor);
     }
     for dependency in model_materialized_state_dependencies(model) {
         if let MaterializedStatePolicy::Default(assignments) = &dependency.policy {
@@ -334,12 +338,14 @@ fn rewrite_lookup_hash_map_expr(
         Expr::Cast {
             expr: inner,
             data_type,
+            kind,
             on_failure,
         } => Expr::Cast {
             expr: Box::new(rewrite_lookup_hash_map_expr(
                 domain, identifier, models, inner, calls, next_field,
             )?),
             data_type: data_type.clone(),
+            kind: *kind,
             on_failure: *on_failure,
         },
         Expr::Json {
@@ -631,7 +637,7 @@ pub(in crate::registry) fn add_udf_dependency_edges(
     graph: &mut DiGraph<ActiveNode, EdgeKind>,
     consumer: NodeIndex,
 ) -> Result<(), Report<RegistryError>> {
-    let mut dependencies = HashSet::default();
+    let mut dependencies = BTreeSet::new();
     visit_model_expressions(model, &mut |expression| {
         expression.visit_udf_calls(&mut |function, _| {
             dependencies.insert(function.clone());
@@ -727,12 +733,13 @@ mod tests {
                       city STRING OPTIONAL
                     );
 
+                    CREATE SCHEMA metric_key (source STRING);
                     CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
                     CREATE RELAY located_metrics SCHEMA located_metric UNPARAMETRIZED;
 
                     CREATE DEDUPLICATOR locate_metrics
                       FROM raw_metrics
-                      DEDUPLICATE ON input.source
+                      DEDUPLICATE ON SCHEMA metric_key INHERIT source
                       MAX TIME 10m
                       UNPARAMETRIZED
                       TO located_metrics

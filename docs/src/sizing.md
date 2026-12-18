@@ -15,6 +15,10 @@ every option `nervix-server` accepts. Every setting option has an environment va
 `NERVIX_NODE_CPU_COUNT` for `--node-cpu-count`. Each name starts with the service or operation it
 configures, as [Option Names](node-settings.md#option-names) describes.
 
+Membership reconciliation runs when an admission input changes, so there is no periodic membership
+work to size on an idle cluster. Gossip keeps its own configured round for peer discovery and for
+carrying admission verdicts and cluster parameters.
+
 Resource replication has no idle polling rate to size. A node checks for a missing copy when the
 catalog, source availability or leadership changes. Only a copy whose fetch or local installation
 failed is retried on `--control-plane-resource-replication-retry-interval`, which defaults to one
@@ -172,10 +176,14 @@ budgets come to a little under half of its memory:
 Client producers and consumers add nothing to these budgets. A producer's credit is held in the
 `intake` pool for each batch it is about to send, and a consumer's deliveries in the `bulk` pool
 until the application settles them, so they wait for room there rather than being refused
-([Client Session Protocol](client-session-protocol.md)). A consumer attached through another node
-holds no window on that node: the node holds at most one delivery the client has not read, at most
-the emitter's batch maximum (`BATCH … MAX SIZE`), outside every pool, so it serves any number of
-such consumers, and their deliveries wait on the emitter's node until each client reads.
+([Client Session Protocol](client-session-protocol.md)). Both show in the node's held memory. A
+credit counts in the `ingest` line of the node serving the producer, and of the node running its
+ingestor when that is another node, until its batch's outcome. A delivery counts once in the
+`emitters` line of the emitter's node until the application settles it. A consumer attached
+through another node holds no window on that node: the node holds at most one delivery the client
+has not read, at most the emitter's batch maximum (`BATCH … MAX SIZE`), outside every pool, so it
+serves any number of such consumers, and their deliveries wait on the emitter's node until each
+client reads.
 
 These are ceilings that admission charges work against, not memory allocated at startup. Graph
 state, engines and thread stacks need memory beside them; the 8 MiB `--execution-thread-stack-bytes`

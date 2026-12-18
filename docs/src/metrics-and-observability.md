@@ -487,19 +487,23 @@ lifetimes when a broker stops answering.
 - `nervix_held_memory_bytes`: the bytes this node's graphs hold, in motion and at rest, with
   every Arrow buffer that batches share counted once: the batches in relays, route and collect
   buffers, ingest groups and their payloads before decoding (for an answer read as it arrives,
-  the bytes it has not decoded yet), batches waiting for room in a relay
-  and a forwarder's pending batch, deliveries between nodes (the sender's encoded body, and on the
-  receiver the body, the room to decode it and the decoded batch), emitters' buffered records and
-  what they prepared from them, and generators' output. A buffer counts from the moment its batch
-  is made or reaches its first counted holder until the buffer is freed, so memory that work
-  outside these holders still keeps alive, such as a processor working on a batch, stays in it.
+  the bytes it has not decoded yet), the credit of each batch a client producer sends, on the node
+  serving the producer and on the node running its ingestor, until the batch's outcome, batches
+  waiting for room in a relay and a forwarder's pending batch, deliveries between nodes (the
+  sender's encoded body, and on the receiver the body, the room to decode it and the decoded
+  batch), emitters' buffered records and what they prepared from them, a client consumer's
+  deliveries included until its application settles them, and generators' output. A buffer counts
+  from the moment its batch is made or reaches its first counted holder until the buffer is freed,
+  so memory that work outside these holders still keeps alive, such as a processor working on a
+  batch, stays in it.
   The total also covers resident state and the temporary reservation for a lookup's long line.
 - `nervix_held_memory_by_holder_bytes`: what the holders of one kind hold now, by `holder`
   (`ingest`, `buffers`, `relays`, `waiting_for_room`, `deliveries`, `emitters`, `generators`,
   `state`). A line counts the bytes a batch's columns carry, the visible part of each column and its
-  watermark columns; a delivery counts the memory charge it holds. A batch that two kinds hold
-  counts in both lines, and memory only other work keeps alive counts in none, so the lines need
-  not add up to `nervix_held_memory_bytes`. No label names a branch.
+  watermark columns; a delivery counts the memory charge it holds, and a client producer's batch
+  the credit it holds. A batch that two kinds hold counts in both lines, and memory only other work
+  keeps alive counts in none, so the lines need not add up to `nervix_held_memory_bytes`. No label
+  names a branch.
   The `state` holder covers stateful processors, materialized relay records, retained
   publications and loaded lookup tables. It includes distinct Arrow backing allocations held by
   state on this server and a lookup reader's long-line reservation while the reader holds it.
@@ -549,21 +553,22 @@ Control-plane configuration:
 
 - `nervix_control_plane_cadence_seconds{operation="..."}` is a gauge of the scraped node's
   configured reconcile cadence or failure retry delay. Its fixed `operation` values are
-  `membership`, `scheduling`, `health`, `leadership_sync_retry`, `runtime_state_retry` and
-  `restore_staging_memory_retry`. The default values are respectively 1, 1, 1, 0.25, 0.5 and 1
-  seconds. Resource replication, the leader's maintenance, archive retention and restore staging
-  maintenance follow committed changes and due instants rather than a cadence. Their failure retry
-  delays, resource replication's separate setting included, schedule no idle pass: each is armed
-  only while a retry is owed.
+  `scheduling`, `health`, `leadership_sync_retry`, `runtime_state_retry` and
+  `restore_staging_memory_retry`. The default values are respectively 1, 1, 0.25, 0.5 and 1
+  seconds. Membership reconciliation, resource replication, leader maintenance, archive retention
+  and restore staging maintenance follow changes and due instants. When an operation has a failure
+  retry delay, it arms that delay only while a retry is owed. Resource replication has a separate
+  setting for its retry delay.
   These immutable local capabilities
   change on restart; they do not describe the duration of a pass or its observed frequency. A post-work delay starts after the
   pass completes. [Node Settings](node-settings.md#control-plane-and-session-capabilities)
   lists the options and the matching incarnation claim in `DESCRIBE CLUSTER`.
 - `nervix_control_plane_maintenance_passes_total{loop="..."}` counts the passes each of the scraped
   node's control-plane maintenance loops ran since it started. Its fixed `loop` values are `leader`
-  (leadership, registry synchronization, resumption, recovery and expiry), `archive_retention` and
-  `restore_staging`. A loop runs a pass only when an event changed what it would do or something it
-  keeps became due, so on an idle node none of the three counts rises.
+  (leadership, registry synchronization, resumption, recovery and expiry), `membership`,
+  `archive_retention` and `restore_staging`. A loop runs a pass only when an event changed what
+  it would do or something it keeps became due. Once an idle node has settled, the counts stay
+  steady.
 - `nervix_control_plane_node_loss_proposals_total{ruling="...",outcome="..."}` counts the changes
   to the recorded node loss verdicts that the scraped node's loss judge proposed while it led, since
   it started. `ruling` is `record` (a member's recorded run is lost) or `withdraw` (that verdict),

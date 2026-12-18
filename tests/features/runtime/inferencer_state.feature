@@ -335,8 +335,8 @@ Feature: Stateful inferencer tensors
       CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER running FROM features FILTER WHERE input.wanted
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = [input.amount AS F32, input.other AS F32], 'state_in' <tensor_type>[2] = state.total }
-        STATE SCHEMA running_state INITIALIZE { total = [1 AS F32, 10 AS F32] } SAVE { total = 'state_out' <tensor_type>[2] }
+        INPUTS { 'features' <tensor_type>[2] = [PARSE::< F32 >(input.amount), PARSE::< F32 >(input.other)], 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = CAST([1, 10]) } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         UNPARAMETRIZED
         ON EVALUATION ERROR SEND TO rejected
@@ -470,7 +470,7 @@ Feature: Stateful inferencer tensors
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector, 'state_in' DENSE TENSOR<F32>[2] = state.total }
-        STATE SCHEMA running_state INITIALIZE { total = [1 AS F32, 10 AS F32] } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] }
+        STATE SCHEMA running_state INITIALIZE { total = [CAST::<F32>(1), CAST::<F32>(10)] } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] }
         OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
         UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE;
       """

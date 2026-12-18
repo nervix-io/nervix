@@ -365,13 +365,14 @@ address, the HTTPS listener's address is preferred. The certificate and key are 
 startup; rotation requires a restart. Console HTTPS configuration is independent of native gRPC
 TLS configuration.
 
-The console session is served only by the leader. A console session on any other node is ended at
-once with a `SessionEnding` whose reason is a `LeaderRedirect` naming the leader, or naming none
-while that node knows no leader, and the console reconnects to the leader's advertised console
-endpoint. A console session also ends this way as soon as its node observes that another node
-leads. While the node serving a console session knows no leader, during an election, the session
-stays open and is told nothing, so the election ends it with one redirect, straight to the node
-that won, or leaves it open when its node leads again.
+The console session is served only by the leader. A console session whose node observes that another
+node leads is ended with a `SessionEnding` whose reason is a `LeaderRedirect` naming the leader's
+advertised console endpoint, at once when the session opens on such a node, and the console
+reconnects there. While its node knows no leader, during an election, or while discovery has not
+established the leader's console endpoint, the session stays open, also when it opened then, and
+`LeadershipObserved` tells the console so. It is told again when its own node leads. An election
+therefore ends a console session with one redirect, straight to the node that won, or leaves it open
+when its node leads again.
 
 The console listener serves three WebSockets, each carrying one kind of call with exactly the
 frames its gRPC method carries:
@@ -818,12 +819,15 @@ because a client recovers from both the same way.
 from the durable record of an earlier attempt with the same reference, `Recovered`. A recovered
 failure is the same failure: its message and diagnostics are the ones retained when it happened.
 
-Every `OutcomeUnknown` cause permits a repeat on the existing open session. `LeadershipLost` can
-mean an unconfirmed lease on the node that still leads; it does not by itself identify another
-endpoint. The Rust client and web console back off and repeat there under the same execution
-reference. A subsequent redirect, a session-ending event, or a transport ending supplies the reason
-to reconnect. The console starts its per-command wait at 250 milliseconds, doubles it up to five
-seconds while the answer remains unknown, and keeps processing session messages during the wait.
+Every `OutcomeUnknown` cause permits a repeat under the same execution reference. For
+`LeadershipLost`, the Rust client waits until the session names a usable leader or sends
+`LeaderWriteReady` for the node already serving the session. If the session ends first, the
+client recovers it before repeating the command. `StillApplying` and `NotYetAuthoritative` use
+the configured retry delay because their resolution has no session announcement.
+
+The console starts its per-command wait at 250 milliseconds and doubles it up to five seconds
+while the answer remains unknown. An observation that its node leads and the end of the session
+each end that wait at once. The console keeps processing session messages meanwhile.
 Held commands retain their issue order, and the selected domain, clock and subscription tabs keep
 their existing attachments. Only a terminal disposition is rendered as the command's outcome.
 
@@ -1245,10 +1249,11 @@ owns their units and retry counting.
 
 After its limits announcement, every session receives `LeadershipObserved` and then
 `DomainsObserved`, and each again whenever it changes. The serving node observes leadership once
-for all its sessions and tells each of them as soon as it observes a change: consensus announces a
-new leader, or gossip announces the endpoints the leader advertises. Leadership is one of
-three states: the serving node leads, a remote node leads, with whichever of its endpoints discovery
-has established, or no leader is known. Selecting a domain with `SelectDomainRequest` opts the
+for all its sessions and tells each of them as soon as it observes a change. Consensus announces a
+leader's election and gossip announces the endpoints the leader advertises. Native sessions hear
+about a new term, even when the same node wins with the same endpoints. Leadership is one of three
+states: the serving node leads, a remote node leads, with whichever of its endpoints discovery has
+established, or no leader is known. Selecting a domain with `SelectDomainRequest` opts the
 session into that domain's observations as well: a `ClusterObserved` summary and a
 `DomainSnapshotObserved` carrying the domain's live graph as a JSON document and its declared
 entities, at once and then at its session snapshot capability, 500 milliseconds by default.
@@ -1264,6 +1269,11 @@ reports, so a client routes notices by kind and never by their text:
 | `Runtime` | A failure the runtime of the serving node, or of another node, recovered from | `Error` |
 | `ControlPlane` | A control-plane failure the serving node recovered from | `Error` |
 | `Licensing` | A licensing lifecycle observation, a refresh/policy warning, or the licensing stop gate closing (`Error`) and lifting (`Info`) | `Info`, `Warning`, `Error` |
+
+If the serving leader refuses a write because it cannot confirm its lease, it starts one wait for
+that term. When it can write again, it sends `LeaderWriteReady` to its native sessions. A leader
+whose tenure ends instead reports its successor through `LeadershipObserved`. The notice carries
+no request identity. Several requests can use the same notice and repeat their own references.
 
 A `Runtime` notice that reports an error of a graph node also carries that error as typed fields:
 `ServerNotice.error` is a `NoticeError` table holding the error's `ErrorClass` (one of the eleven
@@ -1326,11 +1336,11 @@ client reconnects to the leader and repeats the request. Because persistent comm
 transactions only ever run on the leader, a follower holds no execution state a client could lose.
 
 The console session is the exception: the web console is served only by the leader. A console
-session on any other node, and a console session whose node observes that another node leads, is
-ended with a `SessionEnding` that names the leader, and the console reconnects to the leader's
-console endpoint. A console session whose node knows no leader during an election stays open until
-the node knows the election's outcome, and meanwhile a request of it that needs the leader is
-answered with `LeaderRedirect` as on any node that does not lead.
+session whose node observes that another node leads is ended with a `SessionEnding` that names the
+leader's console endpoint, and the console reconnects there. A console session whose node knows no
+leader, or no console endpoint of the leader, stays open and is told so, and meanwhile a request of
+it that needs the leader is answered with `LeaderRedirect` as on any node that does not lead. The web
+console holds such requests until it is told that its node leads, or is redirected.
 
 ### Deadlines And Cancellation
 
@@ -1360,10 +1370,11 @@ once neither the answer nor a report arrived within it. A request that goes sile
 `request_timeout` causes the client to end every request still waiting on that session, and the
 next request opens a new one. The deadline bounds silence only: a request the server still serves
 is reported however long it waits, so a wait ends on a node that stopped answering, not on one that
-is slow to answer. While an election converges it retries with a delay that starts at
-`retry_backoff` and doubles up to `retry_max_backoff`, 100 milliseconds and one second by default,
-until the call's deadline passes: a call makes at most as many attempts as its budget holds waits of
-`retry_backoff`, so the attempts never run out first. When a call's deadline passes before a
+is slow to answer. While leadership is unavailable the client listens for a usable leader or
+write readiness on the session. It subscribes before each request, so a notice arriving before
+a refusal arrives still makes the request eligible to retry. Timed retries for reconnection,
+unannounced outcomes and failed transfers start at `retry_backoff` and double up to
+`retry_max_backoff`, 100 milliseconds and one second by default. When a call's deadline passes before a
 command's outcome is known, and the command may have been admitted, the call fails as uncertain and
 names the execution reference. When a nonterminal
 server answer arrived before the deadline, the Rust client's report also retains the last such
@@ -1406,7 +1417,7 @@ belongs to it:
 
 1. It opens a new session against the servers it knows: its configured seeds, then at most 32
    endpoints it learned from redirects and leadership observations, oldest first, then the server it
-   was using, with the same backoff as an election.
+   was using. It uses the configured reconnect backoff while those servers cannot be reached.
 2. It attaches every domain clock it followed.
 3. It publishes the new session to its callers and ends the old one. When the old session was still
    open, as after a leader redirect, ending it reports an interruption for every subscription and
@@ -2280,7 +2291,7 @@ A subscription is refused, and waits, as follows:
 | `Unavailable` | The relay's target could not be read from the committed schedule, or its rows could not be described or framed | `Announced` | The next committed schedule change |
 | `Unavailable` | The serving node has not installed the relay yet | `Announced` | The serving node's own application progress advancing |
 | `Unavailable` | Every live node that did not confirm the interest left the membership, or the relay was redefined while the subscription opened | `Announced` | Nothing more: it is announced at once |
-| `Unavailable` | The live nodes did not all report the current runtime revision ready within the readiness bound | `Retry` | A declared retry; nothing announces it yet ([Event Waits 32](https://app.clickup.com/t/1k5v1m772af) converts it) |
+| `Unavailable` | A live node had yet to report the current runtime revision ready at the deadline, or reported a failure applying it | `Announced` | Every live node reporting that revision or a newer one ready through the [all-live-node barrier](command-completion.md#all-live-node-barriers) |
 | `Unavailable` | A node that stays did not confirm the interest, or the serving node met another failure | `Retry` | A declared retry: nothing can say when such a failure passes |
 | `InTransaction` | The session holds a transaction | `Retry` | The client's own transaction ending |
 | `NameInUse` | The session holds a subscription of that name | `Retry` | The name becoming free, which the client decides itself |
@@ -2297,6 +2308,11 @@ The client waits for exactly what its refusal names: the announcement, its own t
 one of its requests being answered, or a declared retry, and a detach, a deletion or the end of the
 session ends any of these waits. The announcement means ask again and nothing more. A client that no
 longer wants the open ignores it, and an announcement whose session ended is never sent.
+
+For example, a node can take several seconds to finish a graph change. If it is still applying the
+change when a subscription reopen reaches its deadline, Nervix refuses the attempt and keeps
+watching the progress of that revision. Once every live node is ready at that revision or a later
+one, the serving node sends the availability notice. The client can reopen as soon as it arrives.
 
 ## Resource Uploads
 
@@ -2330,10 +2346,13 @@ The console posts the selected files to its own HTTP path, `/console/resources/u
 upload identity it chooses once per upload. A node that cannot propose for the upload as the
 leader, because another node leads, none is known, or it could not confirm its lease, answers
 `409 Conflict`. That refusal decided nothing, so the console sends the same files under the same
-upload identity again, to the leader it knows by then, after the wait it takes before reconnecting,
-which doubles from 250 ms up to five seconds, for as long as its upload dialog stays open, as the
-Rust client opens another call after a redirect or a reply without a leader. A success names the
-installed version, and every other answer is final.
+upload identity again as soon as its session names a leader, for as long as its upload dialog stays
+open, as the Rust client opens another call after a redirect or a reply without a leader. The status
+does not say which cause refused the upload, and nothing announces that a leader can confirm its
+lease again, so while its session knows of a leader the console also repeats after the wait it takes
+before reconnecting, which doubles from 250 ms up to five seconds. While its session was told that no
+leader is known, it repeats nothing. A success names the installed version, and every other answer is
+final.
 
 The Rust client builds one deterministic archive in a temporary file before opening an upload
 call. Archive construction uses bounded 1 MiB read and write buffers. Only a successfully
@@ -2623,8 +2642,9 @@ leader its session follows. It reads the archive file the operator chose once to
 it before the start, and again as it streams. The stream ends with the chunk that completes the
 declared size instead of a half-close, and the console watches for a reply that arrives before
 every chunk was sent. It repeats a redirected, interrupted, or still-applying restore under the
-same reference, statement and archive, and reports the outcome as unknown, naming the reference,
-when ten minutes of repetitions leave it unknown. It reports the outcome as unknown as well when
+same reference, statement and archive, and one that was answered without a leader as soon as its
+session names one. It reports the outcome as unknown, naming the reference, when the reference's
+retry validity ends without it. It reports the outcome as unknown as well when
 the restore ends without it after an attempt may have had the restore admitted, by sending the
 whole archive without learning the outcome or by an `OutcomeUnknown` answer: when the file can no
 longer be read, a reply cannot be accepted, the leader refuses a later stream, or the leader no
@@ -2677,9 +2697,9 @@ with origin `Recovered`; if it was not, the repetition admits it for the first t
 **Leadership change.** A gRPC session on the former leader receives `LeadershipObserved` naming the
 new leader, or no leader during an election, and its next leader operation is redirected. A command
 that leadership moved under returns `OutcomeUnknown` with cause `LeadershipLost`, and repeating it
-on the new leader recovers its outcome. A console session on the former leader stays open through
-the election, then ends with a `SessionEnding` that names the new leader, and the console
-reconnects there.
+on the new leader recovers its outcome. A console session on the former leader is told that no leader
+is known and stays open through the election, then ends with a `SessionEnding` that names the new
+leader, and the console reconnects there at once.
 
 **Full restart.** When every node stops and restarts from its own storage, the cluster reopens its
 committed state, including every retained execution record, transaction, and upload record.
@@ -2911,15 +2931,16 @@ The protocol makes a client's view of its own work explicit rather than inferred
   server ended. The web console shows each tab's state on the tab: pending, active, interrupted,
   restoring, ended, resubscribing, or closing. Console restoration carries the acknowledged
   schema and ends a tab on `DomainNotFound`, `RelayNotFound` or `RelayChanged`. Other failures
-  report their typed cause, diagnostics and bounded retry wait only in that tab, leaving REPL
+  report their typed cause, diagnostics and what the tab waits for only in that tab, leaving REPL
   history intact; see [Web Console](./client-tools-web-console.md). Each node exports `nervix_session_subscriptions`, the
   number of subscription leases it holds per relay, and
   `nervix_session_subscription_dropped_rows_total`, the rows its `DROPPING` subscriptions discarded,
   both labeled by `domain` and `relay`; see [Metrics And
   Observability](./metrics-and-observability.md#raw-metrics). Skipped rows are reported only to the
   client.
-- **Leadership.** `LeadershipObserved` tells every session which node leads and where to reach it,
-  and `SHOW CLUSTER STATUS` shows each node's availability.
+- **Leadership.** `LeadershipObserved` tells every session which node leads and where to reach it.
+  `LeaderWriteReady` tells native sessions when their serving leader can write again after
+  refusing a write. `SHOW CLUSTER STATUS` shows each node's availability.
 - **Producers.** A client learns every batch's outcome and every admission change and end of its
   producers. `SHOW INGESTORS` and `DESCRIBE INGESTOR` show each client ingestor's attached and
   forwarded producers, its outstanding batches and bytes, and the batches holding its window, and

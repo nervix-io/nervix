@@ -384,7 +384,7 @@ Feature: Inferencer resources
         FILE 'models/scalar_identity.onnx' WORKING MEMORY RELEASED
         INPUTS {
           "value" <tensor_type>[] = CASE
-            WHEN now() < ('2001-01-01T00:00:00Z' AS DATETIME) THEN input.value
+            WHEN now() < (PARSE::< DATETIME >('2001-01-01T00:00:00Z')) THEN input.value
             ELSE input.fallback
           END
         }

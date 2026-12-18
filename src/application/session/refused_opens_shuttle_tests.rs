@@ -13,13 +13,18 @@
 use futures_util::FutureExt as _;
 use meticulous::ResultExt as _;
 use nervix_client_wire::RefusedOpenKind;
+use nervix_interconnect::ApplicationProgressPhase;
 use nervix_model_harness::shuttle::check_random_and_pct;
+use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation};
 use nervix_primitives::sync::{
     atomic::{AtomicBool, Ordering as AtomicOrdering},
     blocking::Mutex,
 };
 
 use super::*;
+use crate::application::completion::{
+    ApplicationProgressState, wait_for_model_runtime_revision_ready,
+};
 
 /// What the session's ordered control lane took, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +97,7 @@ impl AnnouncementLane for ModelLane {
 #[derive(Clone)]
 struct ModelSources {
     ready: Arc<AtomicBool>,
+    runtime_progress: ApplicationProgressState,
 }
 
 impl RefusalSources for ModelSources {
@@ -110,6 +116,10 @@ impl RefusalSources for ModelSources {
     fn owner_left(&self, _owner: ClusterNodeName) -> impl Future<Output = ()> + Send + 'static {
         std::future::pending()
     }
+
+    fn runtime_revision_ready(&self, revision: u64) -> impl Future<Output = ()> + Send {
+        wait_for_model_runtime_revision_ready(self.runtime_progress.clone(), revision)
+    }
 }
 
 /// The node's publications, which the readiness of a check's node follows.
@@ -124,9 +134,14 @@ struct ModelNode {
 
 impl ModelNode {
     fn unready() -> Self {
+        let identity = ClusterNodeIdentity::new(
+            ClusterNodeName::parse("node-1").assured("the model's literal node name is valid"),
+            ClusterNodeIncarnation::new(1),
+        );
         Self {
             sources: ModelSources {
                 ready: Arc::new(AtomicBool::new(false)),
+                runtime_progress: ApplicationProgressState::new(identity),
             },
             schedule: watch::channel(1).0,
             admitted: watch::channel(false).0,
@@ -136,16 +151,27 @@ impl ModelNode {
         }
     }
 
+    fn common_inputs(&self) -> CommonRefusalInputs {
+        CommonRefusalInputs {
+            schedule: self.schedule.subscribe(),
+            admitted: self.admitted.subscribe(),
+            initialized: self.initialized.subscribe(),
+            applied: self.applied.subscribe(),
+        }
+    }
+
     /// The inputs an open handler subscribes to before it judges the open.
     fn inputs(&self) -> EndpointRefusalInputs {
         EndpointRefusalInputs {
-            common: CommonRefusalInputs {
-                schedule: self.schedule.subscribe(),
-                admitted: self.admitted.subscribe(),
-                initialized: self.initialized.subscribe(),
-                applied: self.applied.subscribe(),
-            },
+            common: self.common_inputs(),
             released: self.released.subscribe(),
+        }
+    }
+
+    fn subscription_inputs(&self) -> SubscriptionRefusalInputs {
+        SubscriptionRefusalInputs {
+            common: self.common_inputs(),
+            local_progress: self.sources.runtime_progress.subscribe_local(),
         }
     }
 
@@ -220,6 +246,80 @@ fn shuttle_a_refused_open_whose_cause_passes_while_it_is_judged_is_announced_onc
                 );
             }
             assert_eq!(opens.registered(RefusedOpenKind::Producer), 0);
+        });
+    });
+}
+
+/// A readiness advance racing registration or the first read still queues one notice after the
+/// refusal. A failed attempt and a ready revision earlier than the one the refusal judged leave
+/// the subscription waiting.
+#[test]
+fn shuttle_subscription_readiness_racing_registration_is_announced_once_after_refusal() {
+    const INSTALLED_REVISION: u64 = 8;
+    const REFUSED_REVISION: u64 = INSTALLED_REVISION - 1;
+    check_random_and_pct(|| {
+        shuttle::future::block_on(async {
+            let node = ModelNode::unready();
+            let lane = ModelLane::new();
+            let opens = RefusedOpens::default();
+            let inputs = node.subscription_inputs();
+            let progress = node.sources.runtime_progress.clone();
+            progress.advance(ApplicationProgressPhase::RuntimeReady, REFUSED_REVISION - 1);
+            progress.fail_runtime(
+                REFUSED_REVISION,
+                "an application attempt failed".to_string(),
+                None,
+            );
+            let installing = {
+                let progress = progress.clone();
+                nervix_primitives::task::spawn(async move {
+                    progress.advance(
+                        ApplicationProgressPhase::RuntimePrepared,
+                        INSTALLED_REVISION,
+                    );
+                    progress.advance(ApplicationProgressPhase::RuntimeReady, INSTALLED_REVISION);
+                })
+            };
+            let available = RefusedOpenAvailable {
+                kind: RefusedOpenKind::Subscription,
+                request_id: request(),
+            };
+            let passed = async move {
+                let cause = SubscriptionRefusalCause::RuntimeRevision {
+                    revision: REFUSED_REVISION,
+                };
+                inputs.passed(cause, node.sources).await;
+                let ready = progress
+                    .local()
+                    .reached(ApplicationProgressPhase::RuntimeReady);
+                assert!(
+                    ready.is_some_and(|revision| revision >= REFUSED_REVISION),
+                    "the announcement waits for the refused revision or a newer one"
+                );
+            };
+            let name = SubscriptionName::parse("watching")
+                .assured("the model's literal subscription name is valid");
+            let watch = opens
+                .register(
+                    RegisteredOpen::Subscription(name),
+                    available,
+                    passed.boxed(),
+                )
+                .assured("the subscription's name had no registration");
+            assert_eq!(
+                RefusalWatch::recovery(Some(&watch)),
+                RefusalRecovery::Announced
+            );
+            lane.refuse(request());
+            watch.announce(lane.clone()).await;
+            installing
+                .await
+                .assured("the readiness publication completes");
+            assert_eq!(
+                lane.queued(),
+                vec![Queued::Refusal(request()), Queued::Available(available)]
+            );
+            assert_eq!(opens.registered(RefusedOpenKind::Subscription), 0);
         });
     });
 }

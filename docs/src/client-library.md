@@ -139,11 +139,10 @@ record/frame retention and aggregate retention multipliers, upload, restore and 
 capacities, and the server notice bounds `notice_capacity` and `notice_bytes`. These are local to
 the client process and never sent to the server. The native client's
 `ClientCapabilities::from_options` validates these values and all derived byte bounds once. Retry
-and restoration delays each double within the selected ceiling; neither base can exceed its
-ceiling. A call that is redirected or waits for an election makes at most as many attempts as its
-budget (`retry_timeout`, or `backup_wait_timeout` for a `BACKUP` command) holds waits of
-`retry_backoff`, 1,200 by default for any call other than a `BACKUP`; every wait lasts at least
-`retry_backoff`, so a shorter backoff schedule never runs out of attempts before the call's deadline.
+and restoration delays each double within the selected ceiling. Retry delays pace reconnection,
+transport failures and outcomes for which the server provides no announcement. A request waiting
+for leadership or write readiness resumes as soon as its session announces it, within
+`retry_timeout` or `backup_wait_timeout` for the `BACKUP` command.
 Subscription defaults retain 32 events and one frame per subscription, with four times those bounds
 in total. Upload and restore each queue eight frames by default, and each session's requests queue
 32 frames. The client retains at most 128 unread server notices and 1 MiB of them by default, each
@@ -813,11 +812,11 @@ from that exact terminal outcome rather than from a coincidental progress count,
 as uncertain if `retry_timeout` passes first. A recovered committed operation returns a successful
 `CommandOutcome` containing the retained aggregate quiesce output. A direct `COMMIT` outcome has no
 per-statement `statements`; its message contains only the maximum quiesce level actually executed.
-If a peer briefly has no leader address while an election converges, the client waits and retries
-within `retry_timeout` instead of returning the transient `NotLeader` outcome. An `OutcomeUnknown`
-outcome means the command may have been admitted and its result is not known yet, for example
-because leadership moved while it applied; the client retries it with the same execution reference
-within the same deadline, which recovers the recorded outcome.
+If an election leaves a peer without a usable leader address, the client sends the command again
+when its session announces a usable leader. A leader that regains confirmation it can accept
+writes announces its readiness on the open session. For an `OutcomeUnknown` after a leadership
+loss, the client uses the same notices and execution reference to recover the recorded outcome.
+These waits use the call's deadline.
 
 An explicit attach by another session takes over the binding. Attach to a retained tombstone
 returns an unsuccessful command outcome whose transaction status names `Committed`, `Failed`,

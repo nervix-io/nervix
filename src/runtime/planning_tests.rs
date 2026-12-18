@@ -39,6 +39,24 @@ where
     N::try_from(raw).assured("the test uses valid model names")
 }
 
+fn planned_key_schema(field: &str, ty: ParseAsType) -> PlannedModel {
+    let schema = named::<nervix_models::SchemaName>(&format!("{field}_key"));
+    PlannedModel {
+        kind: ModelKind::Schema,
+        identifier: ModelName::from(&schema),
+        model: Model::Schema(CreateSchema {
+            labels: Default::default(),
+            name: schema,
+            fields: vec![SchemaField {
+                name: named(field),
+                ty,
+                optional: false,
+                sensitive: false,
+            }],
+        }),
+    }
+}
+
 fn inferencer_tensor_schema(size: NonZeroU32) -> InferencerTensorSchema {
     InferencerTensorSchema {
         representation: InferencerTensorRepresentation::Dense,
@@ -215,7 +233,7 @@ fn eager_binding_prepares_every_processor_family_before_publication() {
         vec![input.clone()],
         ParametrizedProcessorOperationSpec::Deduplicator {
             output_routes: generic_output("unique_events"),
-            deduplicate_on: vec![expression("input.key")],
+            deduplicate_on: test_inherited_key_plan("key", ParseAsType::String),
             max_time: "1m".to_string(),
         },
     );
@@ -1217,6 +1235,7 @@ fn invalid_flush_interval_identifies_the_node_and_route() {
 fn parametrized_node_specs_capture_downstream_processing_tree() {
     let specs = parametrized_node_specs_from_models(
         [
+            planned_key_schema("order_id", ParseAsType::I64),
             parametrizer_model("tenant", "orders", &["tenant"]),
             parametrizer_model("tenant", "projected_orders", &["tenant"]),
             PlannedModel {
@@ -1263,7 +1282,7 @@ fn parametrized_node_specs_capture_downstream_processing_tree() {
                             max_batch_size: "1MiB".to_string(),
                         }),
                     parametrized_by: processor_parametrized_by("orders", &["tenant"]),
-                    deduplicate_on: vec![expression("input.order_id")],
+                    deduplicate_on: test_key_declaration("order_id_key", "INHERIT ALL"),
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
                     filter_where: None,
@@ -1284,7 +1303,7 @@ fn parametrized_node_specs_capture_downstream_processing_tree() {
                             max_batch_size: "1MiB".to_string(),
                         }),
                     parametrized_by: processor_parametrized_by("projected_orders", &["tenant"]),
-                    deduplicate_on: vec![expression("input.order_id")],
+                    deduplicate_on: test_key_declaration("order_id_key", "INHERIT ALL"),
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
                     filter_where: None,
@@ -1382,6 +1401,7 @@ fn parametrized_node_specs_capture_downstream_processing_tree() {
 fn parametrized_node_specs_capture_window_processor_as_branch_node() {
     let specs = parametrized_node_specs_from_models(
         [
+            planned_key_schema("count", ParseAsType::I64),
             parametrizer_model("host", "metrics", &["host"]),
             parametrizer_model("host", "metric_summary", &["host"]),
             PlannedModel {
@@ -1454,7 +1474,7 @@ fn parametrized_node_specs_capture_window_processor_as_branch_node() {
                             max_batch_size: "1MiB".to_string(),
                         }),
                     parametrized_by: processor_parametrized_by("metric_summary", &["host"]),
-                    deduplicate_on: vec![expression("input.count")],
+                    deduplicate_on: test_key_declaration("count_key", "INHERIT ALL"),
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
                     filter_where: None,
@@ -1502,6 +1522,7 @@ fn parametrized_node_specs_capture_window_processor_as_branch_node() {
 fn parametrized_node_specs_capture_inferencer_as_branch_node() {
     let specs = parametrized_node_specs_from_models(
         [
+            planned_key_schema("score", ParseAsType::F32),
             parametrizer_model("tenant", "features", &["tenant"]),
             parametrizer_model("tenant", "scores", &["tenant"]),
             PlannedModel {
@@ -1579,7 +1600,7 @@ fn parametrized_node_specs_capture_inferencer_as_branch_node() {
                             max_batch_size: "1MiB".to_string(),
                         }),
                     parametrized_by: processor_parametrized_by("scores", &["tenant"]),
-                    deduplicate_on: vec![expression("input.score")],
+                    deduplicate_on: test_key_declaration("score_key", "INHERIT ALL"),
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
                     filter_where: None,
@@ -1639,6 +1660,7 @@ fn parametrized_node_specs_capture_inferencer_as_branch_node() {
 fn parametrized_node_specs_capture_the_processor_behind_a_reingestor() {
     let specs = parametrized_node_specs_from_models(
         [
+            planned_key_schema("order_id", ParseAsType::I64),
             parametrizer_model("tenant", "tenant_orders", &["tenant"]),
             PlannedModel {
                 kind: ModelKind::Reingestor,
@@ -1674,7 +1696,7 @@ fn parametrized_node_specs_capture_the_processor_behind_a_reingestor() {
                             max_batch_size: "1MiB".to_string(),
                         }),
                     parametrized_by: processor_parametrized_by("tenant_orders", &["tenant"]),
-                    deduplicate_on: vec![expression("input.order_id")],
+                    deduplicate_on: test_key_declaration("order_id_key", "INHERIT ALL"),
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
                     filter_where: None,
@@ -1704,6 +1726,7 @@ fn parametrized_node_specs_capture_the_processor_behind_a_reingestor() {
 fn parametrized_node_specs_capture_processor_output_route_tree() {
     let specs = parametrized_node_specs_from_models(
         [
+            planned_key_schema("order_id", ParseAsType::I64),
             parametrizer_model("tenant", "orders", &["tenant"]),
             parametrizer_model("tenant", "urgent_orders", &["tenant"]),
             parametrizer_model("tenant", "default_orders", &["tenant"]),
@@ -1768,7 +1791,7 @@ fn parametrized_node_specs_capture_processor_output_route_tree() {
                         max_batch_size: "1MiB".to_string(),
                     }),
                     parametrized_by: processor_parametrized_by("orders", &["tenant"]),
-                    deduplicate_on: vec![expression("input.order_id")],
+                    deduplicate_on: test_key_declaration("order_id_key", "INHERIT ALL"),
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
                     filter_where: Some(expression("input.active")),
@@ -1789,7 +1812,7 @@ fn parametrized_node_specs_capture_processor_output_route_tree() {
                             max_batch_size: "1MiB".to_string(),
                         }),
                     parametrized_by: processor_parametrized_by("urgent_orders", &["tenant"]),
-                    deduplicate_on: vec![expression("input.order_id")],
+                    deduplicate_on: test_key_declaration("order_id_key", "INHERIT ALL"),
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
                     filter_where: None,
@@ -1810,7 +1833,7 @@ fn parametrized_node_specs_capture_processor_output_route_tree() {
                             max_batch_size: "1MiB".to_string(),
                         }),
                     parametrized_by: processor_parametrized_by("default_orders", &["tenant"]),
-                    deduplicate_on: vec![expression("input.order_id")],
+                    deduplicate_on: test_key_declaration("order_id_key", "INHERIT ALL"),
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
                     filter_where: None,
@@ -1861,6 +1884,7 @@ fn parametrized_node_specs_capture_processor_output_route_tree() {
 fn parametrized_node_specs_capture_junction_as_single_branch_processor() {
     let specs = parametrized_node_specs_from_models(
         [
+            planned_key_schema("tenant", ParseAsType::String),
             parametrizer_model("tenant", "left_stream", &["tenant"]),
             parametrizer_model("tenant", "right_stream", &["tenant"]),
             parametrizer_model("tenant", "joined_stream", &["tenant"]),
@@ -1961,7 +1985,7 @@ fn parametrized_node_specs_capture_junction_as_single_branch_processor() {
                             max_batch_size: "1MiB".to_string(),
                         }),
                     parametrized_by: processor_parametrized_by("joined_stream", &["tenant"]),
-                    deduplicate_on: vec![expression("input.tenant")],
+                    deduplicate_on: test_key_declaration("tenant_key", "INHERIT ALL"),
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
                     filter_where: None,
@@ -2012,6 +2036,7 @@ fn parametrized_node_specs_capture_junction_as_single_branch_processor() {
 fn parametrized_node_specs_capture_single_processor_output_route_tree() {
     let specs = parametrized_node_specs_from_models(
         [
+            planned_key_schema("order_id", ParseAsType::I64),
             parametrizer_model("tenant", "orders", &["tenant"]),
             parametrizer_model("tenant", "projected_orders", &["tenant"]),
             PlannedModel {
@@ -2064,7 +2089,7 @@ fn parametrized_node_specs_capture_single_processor_output_route_tree() {
                             max_batch_size: "1MiB".to_string(),
                         }),
                     parametrized_by: processor_parametrized_by("orders", &["tenant"]),
-                    deduplicate_on: vec![expression("input.order_id")],
+                    deduplicate_on: test_key_declaration("order_id_key", "INHERIT ALL"),
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
                     filter_where: Some(expression("input.active")),
@@ -2085,7 +2110,7 @@ fn parametrized_node_specs_capture_single_processor_output_route_tree() {
                             max_batch_size: "1MiB".to_string(),
                         }),
                     parametrized_by: processor_parametrized_by("projected_orders", &["tenant"]),
-                    deduplicate_on: vec![expression("input.order_id")],
+                    deduplicate_on: test_key_declaration("order_id_key", "INHERIT ALL"),
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
                     filter_where: None,
@@ -2133,6 +2158,7 @@ fn parametrized_node_specs_capture_single_processor_output_route_tree() {
 fn parametrized_node_specs_include_singleton_branch_for_empty_parametrization() {
     let specs = parametrized_node_specs_from_models(
         [
+            planned_key_schema("order_id", ParseAsType::I64),
             PlannedModel {
                 kind: ModelKind::Ingestor,
                 identifier: named("orders_ingestor"),
@@ -2177,7 +2203,7 @@ fn parametrized_node_specs_include_singleton_branch_for_empty_parametrization() 
                             max_batch_size: "1MiB".to_string(),
                         }),
                     parametrized_by: processor_parametrized_by("orders", &[]),
-                    deduplicate_on: vec![expression("input.order_id")],
+                    deduplicate_on: test_key_declaration("order_id_key", "INHERIT ALL"),
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
                     filter_where: None,
@@ -2198,6 +2224,7 @@ fn parametrized_node_specs_include_singleton_branch_for_empty_parametrization() 
 fn parametrized_processor_specs_do_not_require_an_entrypoint() {
     let specs = parametrized_node_specs_from_models(
         [
+            planned_key_schema("order_id", ParseAsType::I64),
             PlannedModel {
                 kind: ModelKind::Relay,
                 identifier: named("orders"),
@@ -2223,7 +2250,7 @@ fn parametrized_processor_specs_do_not_require_an_entrypoint() {
                             max_batch_size: "1MiB".to_string(),
                         }),
                     parametrized_by: NodeParametrization::unparametrized(),
-                    deduplicate_on: vec![expression("input.order_id")],
+                    deduplicate_on: test_key_declaration("order_id_key", "INHERIT ALL"),
                     max_time: "10m".to_string(),
                     mode: AckMode::Attached,
                     filter_where: None,

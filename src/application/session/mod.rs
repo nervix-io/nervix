@@ -868,6 +868,7 @@ impl SessionServiceImpl {
         limits: SessionLimits,
         mut inbound: S,
         outbound: SessionOutbound,
+        write_ready: watch::Receiver<()>,
     ) where
         S: Stream<Item = InboundFrame> + Unpin + Send,
     {
@@ -913,7 +914,7 @@ impl SessionServiceImpl {
         let events = self
             .inner
             .service_tasks
-            .spawn(events::run_session_events(shared.clone()));
+            .spawn(events::run_session_events(shared.clone(), write_ready));
         let progress = self
             .inner
             .service_tasks
@@ -1487,7 +1488,8 @@ async fn serve_subscribe(
     subscribe: SubscribeRequest,
     subscriptions: &mut SessionSubscriptions,
 ) {
-    // Every input a refusal's cause can read is subscribed to before the open is judged.
+    // Waits for a change since this attempt subscribe before the open is judged. The revision
+    // barrier reads the current progress records afresh when an availability wait starts.
     let inputs = shared.subscription_refusal_inputs();
     #[cfg(feature = "testing")]
     if shared

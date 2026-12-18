@@ -34,7 +34,7 @@ use crate::{
     InferencerTensorElementType, InferencerTensorMapping, InferencerTensorRepresentation,
     InferencerTensorSchema, InferencerTensorSchemaError, InferencerWorkingMemory, Literal,
     MaterializedStateDependency, MaterializedStatePolicy, NodeParametrization, ParseAsType,
-    ProcessorInputs, ProcessorOutput, ProcessorOutputs,
+    ProcessorInputs, ProcessorOutput, ProcessorOutputs, SchemaField, processor_key_metadata_field,
 };
 
 fn named<N>(raw: &str) -> N
@@ -43,6 +43,30 @@ where
     for<'a> <N as TryFrom<&'a str>>::Error: std::fmt::Debug,
 {
     N::try_from(raw).expect("valid name")
+}
+
+#[test]
+fn deduplicator_metadata_uses_the_first_free_name() {
+    let declared = ["seen_at_1", "seen_at", "seen_at_3"].map(|name| SchemaField {
+        name: named(name),
+        ty: ParseAsType::I16,
+        optional: true,
+        sensitive: true,
+    });
+    let metadata = processor_key_metadata_field(&declared, "seen_at", ParseAsType::Datetime);
+    assert_eq!(
+        metadata,
+        SchemaField {
+            name: named("seen_at_2"),
+            ty: ParseAsType::Datetime,
+            optional: false,
+            sensitive: false,
+        }
+    );
+    assert_eq!(
+        processor_key_metadata_field(&[], "seen_at", ParseAsType::Datetime).name,
+        named("seen_at")
+    );
 }
 
 #[test]
@@ -386,6 +410,17 @@ fn junction_alter_reports_each_typed_lookup_and_last_element_error() {
         .expect("set WHERE should succeed");
 }
 
+fn key_with_id(value: i64) -> crate::ProcessorKey {
+    crate::ProcessorKey {
+        schema: named("event_key"),
+        inherit: None,
+        assignments: vec![crate::Assignment {
+            target: crate::AssignmentTarget::bare(named("id")),
+            value: Expression::Literal(Literal::I64(value)),
+        }],
+    }
+}
+
 fn deduplicator() -> CreateDeduplicator {
     CreateDeduplicator {
         labels: Default::default(),
@@ -393,7 +428,7 @@ fn deduplicator() -> CreateDeduplicator {
         from: ProcessorInputs::single(named("incoming")),
         output_routes: ProcessorOutputs::new(vec![ProcessorOutput::new(named("outgoing"))]),
         parametrized_by: NodeParametrization::unparametrized(),
-        deduplicate_on: vec![Expression::Literal(Literal::I64(1))],
+        deduplicate_on: key_with_id(1),
         max_time: "10m".to_string(),
         mode: AckMode::Attached,
         filter_where: None,
@@ -430,10 +465,10 @@ fn deduplicator_alter_applies_common_and_specific_operations_in_written_order() 
                     where_clause: Some(Expression::Literal(Literal::Bool(true))),
                 })),
                 AlterDeduplicatorOperation::SetDeduplicateOn {
-                    expressions: vec![Expression::Literal(Literal::I64(2))],
+                    key: key_with_id(2),
                 },
                 AlterDeduplicatorOperation::SetDeduplicateOn {
-                    expressions: vec![Expression::Literal(Literal::I64(3))],
+                    key: key_with_id(3),
                 },
                 AlterDeduplicatorOperation::SetMaxTime {
                     max_time: "1m".to_string(),
@@ -452,10 +487,7 @@ fn deduplicator_alter_applies_common_and_specific_operations_in_written_order() 
         candidate.from.from,
         vec![named("incoming"), named("secondary")]
     );
-    assert_eq!(
-        candidate.deduplicate_on,
-        vec![Expression::Literal(Literal::I64(3))]
-    );
+    assert_eq!(candidate.deduplicate_on, key_with_id(3));
     assert_eq!(candidate.max_time, "2m");
     assert_eq!(candidate.mode, AckMode::Detached);
 }
@@ -799,9 +831,10 @@ fn stateful_inferencer_serialization_preserves_both_initial_forms_and_every_bind
     let one = InferencerTensorDimension::Fixed(nonzero!(1u32));
     for initial in [
         InferencerStateInitial::Zeros,
-        InferencerStateInitial::Constant(Expression::Array(vec![Expression::Cast {
+        InferencerStateInitial::Constant(Expression::Array(vec![Expression::Conversion {
             expression: Box::new(Expression::Literal(Literal::I64(3))),
-            target: ParseAsType::F32,
+            function: crate::ConversionFunction::Cast,
+            target: Some(ParseAsType::F32),
         }])),
     ] {
         let processor = with_state(inferencer(vec![one], vec![one]), vec![one], initial);

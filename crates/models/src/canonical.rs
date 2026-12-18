@@ -268,20 +268,11 @@ const PRECEDENCE_UNARY: u8 = 5;
     nervix::constant(
         fixed,
         reason = "the renderer ranks the Expression Functions precedence levels loosest first \
-                  from zero, and AS binds one level tighter than unary - and NOT"
-    )
-)]
-const PRECEDENCE_CAST: u8 = 6;
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the renderer ranks the Expression Functions precedence levels loosest first \
                   from zero, and literals, fields, calls and parentheses bind tightest, one level \
-                  tighter than AS"
+                  tighter than unary - and NOT"
     )
 )]
-const PRECEDENCE_ATOM: u8 = 7;
+const PRECEDENCE_ATOM: u8 = 6;
 
 fn binary_precedence(operator: &BinaryOperator) -> u8 {
     match operator {
@@ -308,7 +299,6 @@ fn precedence(expression: &Expression) -> u8 {
         Expression::Binary { operator, .. } => binary_precedence(operator),
         Expression::Membership { .. } | Expression::Range { .. } => PRECEDENCE_COMPARISON,
         Expression::Unary { .. } => PRECEDENCE_UNARY,
-        Expression::Cast { .. } => PRECEDENCE_CAST,
         _ => PRECEDENCE_ATOM,
     }
 }
@@ -395,7 +385,7 @@ pub fn expression_to_plexus(
                 UnaryOperator::Negate => "-",
                 UnaryOperator::Not => "NOT ",
             },
-            operand_to_plexus(expression, PRECEDENCE_CAST)?
+            operand_to_plexus(expression, PRECEDENCE_ATOM)?
         )),
         Expression::Binary {
             operator,
@@ -456,17 +446,20 @@ pub fn expression_to_plexus(
             operand_to_plexus(low, PRECEDENCE_ADDITIVE)?,
             operand_to_plexus(high, PRECEDENCE_ADDITIVE)?
         )),
-        Expression::Cast { expression, target } => Ok(format!(
-            "{} AS {}",
-            operand_to_plexus(expression, PRECEDENCE_CAST)?,
-            parse_as_to_keyword(target)
-        )),
-        // The operand is the whole expression before the final `AS`, so it needs no parentheses.
-        Expression::TryCast { expression, target } => Ok(format!(
-            "TRY_CAST({} AS {})",
-            expression_to_plexus(expression)?,
-            parse_as_to_keyword(target)
-        )),
+        Expression::Conversion {
+            expression,
+            function,
+            target,
+        } => {
+            let operand = expression_to_plexus(expression)?;
+            match target {
+                Some(target) => Ok(format!(
+                    "{function}::<{}>({operand})",
+                    parse_as_to_keyword(target)
+                )),
+                None => Ok(format!("{function}({operand})")),
+            }
+        }
         Expression::JsonValue {
             document,
             path,
@@ -2437,6 +2430,14 @@ impl CreateJunction {
     }
 }
 
+impl crate::ProcessorKey {
+    pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
+        let name = NamePosition::Bare.spell(self.schema.as_str());
+        let construction = route_construction_to_plexus(&self.construction())?;
+        Ok(format!("SCHEMA {name} {construction}"))
+    }
+}
+
 impl CreateDeduplicator {
     pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
         Ok(entity_labels::append_labels(
@@ -2451,13 +2452,12 @@ impl CreateDeduplicator {
         let mut clauses = processor_input_clauses(&self.from, self.mode)?;
         clauses.extend(filter_where_clause(&self.filter_where)?);
         clauses.push(Clause::line(format!(
-            "DEDUPLICATE ON {}",
-            self.deduplicate_on
-                .iter()
-                .map(expression_to_plexus)
-                .collect::<Result<Vec<_>, _>>()?
-                .join(", ")
+            "DEDUPLICATE ON SCHEMA {}",
+            NamePosition::Bare.spell(self.deduplicate_on.schema.as_str())
         )));
+        clauses.extend(route_construction_clauses(
+            &self.deduplicate_on.construction(),
+        )?);
         clauses.push(Clause::line(format!("MAX TIME {}", self.max_time)));
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
@@ -3056,14 +3056,9 @@ fn alter_deduplicator_operation_to_plexus(
         AlterDeduplicatorOperation::Processor(operation) => {
             alter_processor_operation_to_plexus(operation)
         }
-        AlterDeduplicatorOperation::SetDeduplicateOn { expressions } => Ok(format!(
-            "SET DEDUPLICATE ON {}",
-            expressions
-                .iter()
-                .map(expression_to_plexus)
-                .collect::<Result<Vec<_>, _>>()?
-                .join(", ")
-        )),
+        AlterDeduplicatorOperation::SetDeduplicateOn { key } => {
+            Ok(format!("SET DEDUPLICATE ON {}", key.to_canonical_plexus()?))
+        }
         AlterDeduplicatorOperation::SetMaxTime { max_time } => {
             Ok(format!("SET MAX TIME {max_time}"))
         }
@@ -5025,7 +5020,14 @@ mod tests {
             from: ProcessorInputs::single(named("orders_in")),
             output_routes: flushed_outputs("orders_out"),
             parametrized_by: processor_parametrized_by("tenant_branch"),
-            deduplicate_on: vec![scoped_field(FieldScope::Input, "transaction_id")],
+            deduplicate_on: crate::ProcessorKey {
+                schema: named("order_key"),
+                inherit: None,
+                assignments: vec![crate::Assignment {
+                    target: crate::AssignmentTarget::bare(named("transaction_id")),
+                    value: scoped_field(FieldScope::Input, "transaction_id"),
+                }],
+            },
             max_time: "10m".to_string(),
             mode: AckMode::Detached,
             filter_where: None,
@@ -5035,8 +5037,9 @@ mod tests {
         assert_eq!(
             deduplicator.to_canonical_plexus().expect("must render"),
             "CREATE DEDUPLICATOR orders_dedup\n  FROM orders_in\n  DETACHED\n  DEDUPLICATE ON \
-             input.transaction_id\n  MAX TIME 10m\n  PARAMETRIZED BY by_tenant_branch\n  TO \
-             orders_out\n    FLUSH EACH 100ms MAX BATCH SIZE 1MiB;"
+             SCHEMA order_key\n  SET transaction_id = input.transaction_id\n  MAX TIME 10m\n  \
+             PARAMETRIZED BY by_tenant_branch\n  TO orders_out\n    FLUSH EACH 100ms MAX BATCH \
+             SIZE 1MiB;"
         );
 
         let correlator = CreateCorrelator {
@@ -6380,37 +6383,42 @@ mod tests {
             left: Box::new(scoped_field(FieldScope::Input, "low")),
             right: Box::new(scoped_field(FieldScope::Input, "high")),
         };
-        let converted_sum = Expression::TryCast {
+        let converted_sum = Expression::Conversion {
             expression: Box::new(sum),
-            target: ParseAsType::String,
+            function: crate::ConversionFunction::TryCast,
+            target: None,
         };
         assert_eq!(
             expression_to_plexus(&converted_sum).expect("must render"),
-            "TRY_CAST(input.low + input.high AS STRING)"
+            "TRY_CAST(input.low + input.high)"
         );
 
-        let reparsed = Expression::TryCast {
-            expression: Box::new(Expression::Cast {
+        let reparsed = Expression::Conversion {
+            expression: Box::new(Expression::Conversion {
                 expression: Box::new(scoped_field(FieldScope::Input, "raw")),
-                target: ParseAsType::I64,
+                function: crate::ConversionFunction::Parse,
+                target: Some(ParseAsType::I64),
             }),
-            target: ParseAsType::String,
+            function: crate::ConversionFunction::TryCast,
+            target: Some(ParseAsType::String),
         };
         assert_eq!(
             expression_to_plexus(&reparsed).expect("must render"),
-            "TRY_CAST(input.raw AS I64 AS STRING)"
+            "TRY_CAST::<STRING>(PARSE::<I64>(input.raw))"
         );
 
-        let narrowed = Expression::Cast {
-            expression: Box::new(Expression::TryCast {
+        let narrowed = Expression::Conversion {
+            expression: Box::new(Expression::Conversion {
                 expression: Box::new(scoped_field(FieldScope::Input, "raw")),
-                target: ParseAsType::I64,
+                function: crate::ConversionFunction::TryParse,
+                target: Some(ParseAsType::I64),
             }),
-            target: ParseAsType::U8,
+            function: crate::ConversionFunction::Cast,
+            target: Some(ParseAsType::U8),
         };
         assert_eq!(
             expression_to_plexus(&narrowed).expect("must render"),
-            "TRY_CAST(input.raw AS I64) AS U8"
+            "CAST::<U8>(TRY_PARSE::<I64>(input.raw))"
         );
     }
 }

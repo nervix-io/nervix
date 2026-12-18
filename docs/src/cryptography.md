@@ -482,6 +482,21 @@ secret, an unwrapped key and every secret the provider reads are `SecretBytes`; 
 encoded secrets are cleared after decoding, which leaves the copies the operating system, a file
 cache, an environment block or a command line keep outside Nervix's control.
 
+The offline `storage-keys metadata` commands of `nervix-cli` use the same operations. A local
+wrapping key wraps the 32-byte metadata secret with key wrapping, a fresh secret and the random name
+of the file a document is staged in come from AWS-LC's random generator, and each wrapped document's
+binding is a 256-bit derivation from the secret under the storage keys' purpose 5, over the scope
+and the authority that wrapped it. [Storage Keys](storage-keys.md#protecting-the-metadata-secret)
+owns the document, its binding and the authorities' contract; an authority that a key service
+provides wraps through its own service, and the binding authenticates the scope and the authority
+whatever the service binds itself.
+
+Azure Key Vault wrapping uses RSA-OAEP-256 at that service. Nervix generates the metadata secret
+through AWS-LC and sends it to the trusted vault over TLS. The Azure Identity SDK obtains the
+credential, and its transport and the vault connection use the Nervix outbound TLS policy.
+The wrapped document's binding authenticates the exact vault key version and tenant. The
+offline CLI never uses the key identifier in a document as a network destination.
+
 ## Classification Register
 
 A site that uses a non-approved hash records its non-security purpose where it is written, and this
@@ -970,6 +985,10 @@ in the storage sealer differs from the approved non-TLS encryption path describe
 2.7 of the [AWS-LC 4 security policy](https://csrc.nist.gov/CSRC/media/projects/cryptographic-module-validation-program/documents/security-policies/140sp5596.pdf#page=20).
 When a production caller makes that operation reachable, the release review needs evidence of
 an approved service or an exercised refusal before it can take effect.
+
+For offline Azure metadata provisioning, exercise the vault and Microsoft Entra HTTPS
+connections from the packaged CLI and record the negotiated TLS parameters. The deployment
+qualifies the configured Azure Key Vault service and key for its RSA-OAEP-256 operations.
 
 For state inspection continuations, follow a paged `SHOW ... STATE` read through the continuation
 key's derivation and its sealing, an opening on another node, and `ROTATE CONTINUATION SECRET`. The

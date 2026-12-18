@@ -70,6 +70,7 @@ mod operation_wait;
 mod restore;
 mod statement;
 mod status;
+mod storage_keys;
 
 use self::{
     backup::{BackupRequest, CliBackupScope, CliReportFormat},
@@ -134,7 +135,7 @@ struct Args {
     /// PEM certificate authority used to verify the server certificate
     #[arg(long)]
     tls_ca_cert: Option<PathBuf>,
-    /// Resolv.conf-format file used by native session hostname resolution
+    /// Resolv.conf-format file used for hostname resolution
     #[arg(long, env = "NERVIX_DNS_RESOLVER_CONFIG", default_value = nervix_dns::SYSTEM_RESOLVER_CONFIGURATION)]
     dns_resolver_config: PathBuf,
     /// Hosts-format file consulted before DNS
@@ -259,6 +260,11 @@ enum Command {
         /// How the backup's report is printed
         #[arg(long, value_enum, default_value_t = CliReportFormat::Text)]
         format: CliReportFormat,
+    },
+    /// Prepare storage keys offline, without a node, a session or a license
+    StorageKeys {
+        #[command(subcommand)]
+        command: storage_keys::StorageKeysCommand,
     },
     /// Restore configuration, users and resources from an archive file
     Restore {
@@ -516,6 +522,9 @@ async fn main() -> Result<RunEnd, StackReport<ClientError>> {
             return Ok(RunEnd::Completed);
         }
         Some(Command::CryptoModule) => return crypto_module::report(),
+        Some(Command::StorageKeys { command }) => {
+            return Ok(storage_keys::run(command, dns_configuration(&args)).await);
+        }
         Some(Command::Subscribe {
             name,
             relay,
@@ -1362,15 +1371,7 @@ fn connect_options_from_args(args: &Args) -> Result<ConnectOptions, StackReport<
             .map_err(|cause| StackReport::new(cause).change_context(ClientError::ReadPassword))?,
     };
     options = ConnectOptions {
-        dns: ConnectDns::Configuration(DnsConfiguration {
-            resolver_configuration: args.dns_resolver_config.clone(),
-            hosts_file: args.dns_hosts_file.clone(),
-            name_servers: if args.dns_name_servers.is_empty() {
-                NameServers::ResolverConfiguration
-            } else {
-                NameServers::Explicit(args.dns_name_servers.clone())
-            },
-        }),
+        dns: ConnectDns::Configuration(dns_configuration(args)),
         tls_requirement: Some(match args.tls {
             CliTlsRequirement::Preferred => TlsRequirement::Preferred,
             CliTlsRequirement::Required => TlsRequirement::Required,
@@ -1381,6 +1382,18 @@ fn connect_options_from_args(args: &Args) -> Result<ConnectOptions, StackReport<
         ..options
     };
     Ok(options)
+}
+
+fn dns_configuration(args: &Args) -> DnsConfiguration {
+    DnsConfiguration {
+        resolver_configuration: args.dns_resolver_config.clone(),
+        hosts_file: args.dns_hosts_file.clone(),
+        name_servers: if args.dns_name_servers.is_empty() {
+            NameServers::ResolverConfiguration
+        } else {
+            NameServers::Explicit(args.dns_name_servers.clone())
+        },
+    }
 }
 
 #[derive(Clone)]

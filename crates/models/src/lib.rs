@@ -84,6 +84,7 @@ mod mqtt_session_retirement;
 mod processor;
 mod quiesce;
 mod rebind_resource;
+mod relay_access;
 mod remote;
 mod remote_branch_key;
 mod reset_wasm_state;
@@ -96,7 +97,7 @@ pub use mqtt_session_retirement::OwedSessionRetirements;
 mod schema;
 mod schema_definition;
 mod schema_fingerprint;
-pub use schema_definition::{SchemaDefinition, SchemaRef};
+pub use schema_definition::{SchemaDefinition, SchemaRef, processor_key_metadata_field};
 mod settings;
 mod shutdown_settings;
 pub use shutdown_settings::*;
@@ -350,10 +351,11 @@ pub use error_arm::{
 };
 pub use execution_unit::{Unit, UnitIndexError, UnitKind};
 pub use expression::{
-    Assignment, AssignmentTarget, AssignmentTargetScope, BinaryOperator, CaseBranch, Expression,
-    ExternalValue, FieldReference, FieldScope, Float64Literal, Inheritance, InheritedField,
-    Invocation, Literal, MaterializedStateDependency, MaterializedStatePolicy, MembershipOperator,
-    RangeOperator, RouteConstruction, RouteParametrization, UnaryOperator,
+    Assignment, AssignmentTarget, AssignmentTargetScope, BinaryOperator, CaseBranch,
+    ConversionFunction, Expression, ExternalValue, FieldReference, FieldScope, Float64Literal,
+    Inheritance, InheritedField, Invocation, Literal, MaterializedStateDependency,
+    MaterializedStatePolicy, MembershipOperator, RangeOperator, RouteConstruction,
+    RouteParametrization, UnaryOperator,
 };
 pub use held_memory::{HeldMemoryHolder, HeldMemoryLine, HeldMemoryReport, NodeHeldMemory};
 pub use http_request::{
@@ -434,8 +436,8 @@ pub use processor::{
     InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
     InferencerTensorRepresentation, InferencerTensorSchema, InferencerTensorSchemaError,
     InferencerWorkingMemory, InputCollectPolicy, ProcessorInputWhere, ProcessorInputs,
-    ProcessorOutput, ProcessorOutputs, WasmProcessorLimits, WasmRejectedStatePolicy, WindowBound,
-    WindowStateLimit,
+    ProcessorKey, ProcessorOutput, ProcessorOutputs, WasmProcessorLimits, WasmRejectedStatePolicy,
+    WindowBound, WindowStateLimit,
 };
 pub use quiesce::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,
@@ -458,6 +460,7 @@ pub use quiesce::{
     WaitLimit,
 };
 pub use rebind_resource::{RebindResource, RebindResourceMembers, RebindResourceSelection};
+pub use relay_access::{RelayAccess, RelayStateRead, RelayStateReadWay, RelayWrite, RelayWriteWay};
 pub use remote::{
     RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeElementValue,
     RemoteRuntimeField, RemoteRuntimeRecordMetadata, RemoteRuntimeValue,

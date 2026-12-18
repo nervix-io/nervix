@@ -18,12 +18,11 @@ use ahash::{HashMap, HashSet};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     AckMode, CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy,
-    CreateInferencer, CreateParametrizer, CreateSchema, FieldName, FlushPolicy,
-    InferencerExecutionMode, InferencerTensorDeclaration, Model, ModelKind, ModelName, NodeRef,
-    ParametrizerName, ProcessorInputWhere, ProcessorInputs,
-    ProcessorOutput as ModelProcessorOutput, ProcessorOutputs as ModelProcessorOutputs, RelayName,
-    ResolvedParametrization, ResourceName, ScheduledNodes, SchemaFingerprint, SchemaName,
-    WindowBound,
+    CreateInferencer, CreateParametrizer, FieldName, FlushPolicy, InferencerExecutionMode,
+    InferencerTensorDeclaration, Model, ModelKind, ModelName, NodeRef, ParametrizerName,
+    ProcessorInputWhere, ProcessorInputs, ProcessorKey, ProcessorOutput as ModelProcessorOutput,
+    ProcessorOutputs as ModelProcessorOutputs, RelayName, ResolvedParametrization, ResourceName,
+    ScheduledNodes, SchemaDefinition, SchemaFingerprint, SchemaName, WindowBound,
 };
 use nervix_primitives::sync::Arc;
 
@@ -67,6 +66,28 @@ impl ParametrizedNodeSpecs {
             .iter()
             .find(|node| node.spec.kind == kind && &node.spec.processor == identifier)
     }
+
+    pub(crate) fn changed_deduplicator_keys<'a>(
+        &'a self,
+        candidate: &'a Self,
+    ) -> impl Iterator<Item = &'a ModelName> {
+        self.processors.iter().filter_map(move |node| {
+            let ParametrizedProcessorOperationSpec::Deduplicator { deduplicate_on, .. } =
+                &node.spec.operation
+            else {
+                return None;
+            };
+            let after = candidate.processor(ModelKind::Deduplicator, &node.spec.processor)?;
+            let ParametrizedProcessorOperationSpec::Deduplicator {
+                deduplicate_on: changed,
+                ..
+            } = &after.spec.operation
+            else {
+                return None;
+            };
+            (deduplicate_on != changed).then_some(&node.spec.processor)
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -86,7 +107,7 @@ pub(crate) struct ParametrizedProcessorSpec {
 pub(crate) enum ParametrizedProcessorOperationSpec {
     Deduplicator {
         output_routes: ParametrizedProcessorOutputsSpec,
-        deduplicate_on: Vec<nervix_models::Expression>,
+        deduplicate_on: ProcessorKeyPlan,
         max_time: String,
     },
     WindowProcessor {
@@ -145,6 +166,13 @@ pub(crate) struct InferencerMessageInputPlan {
     pub(crate) tensor: String,
     pub(crate) schema: nervix_models::InferencerTensorSchema,
     pub(crate) expression: nervix_models::Expression,
+}
+
+/// A processor's key construction with its resolved schema definition and no entity labels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProcessorKeyPlan {
+    pub(crate) declaration: ProcessorKey,
+    pub(crate) schema: Arc<SchemaDefinition>,
 }
 
 /// One validated state field: the model input that reads it whole, the model output `SAVE` takes
@@ -211,36 +239,45 @@ impl InferencerStatePlan {
         (elements, bytes)
     }
 
-    /// The plan of `inferencer`'s validated state, its fields in `schemas`' order of the state
-    /// schema: registry validation proved every field is initialized, saved and read exactly once
-    /// at exactly its tensor type.
+    /// The plan of `inferencer`'s validated state, its fields in the declared order of the state
+    /// schema among `schemas`: registry validation proved every field is initialized, saved and
+    /// read exactly once at exactly its tensor type.
     fn from_validated(
         inferencer: &CreateInferencer,
-        schemas: &HashMap<SchemaName, CreateSchema>,
+        schemas: &HashMap<SchemaName, Arc<SchemaDefinition>>,
     ) -> Option<Self> {
         let state = inferencer.state.as_ref()?;
         let schema = schemas
             .get(&state.schema)
             .verified("registry validation requires the state schema an inferencer names");
+        let saves = state
+            .save
+            .iter()
+            .map(|save| (&save.field, save))
+            .collect::<HashMap<_, _>>();
+        let initials = state
+            .initialize
+            .iter()
+            .map(|entry| (&entry.field, entry))
+            .collect::<HashMap<_, _>>();
+        let readers = inferencer
+            .inputs
+            .iter()
+            .filter_map(|input| input.state_field().map(|field| (field, input)))
+            .collect::<HashMap<_, _>>();
         let mut bytes_per_branch = 0u64;
         let bindings = schema
             .fields
             .iter()
             .map(|field| {
-                let save = state
-                    .save
-                    .iter()
-                    .find(|save| save.field == field.name)
+                let save = saves
+                    .get(&field.name)
                     .verified("registry validation proved SAVE sets every state field");
-                let initial = state
-                    .initialize
-                    .iter()
-                    .find(|entry| entry.field == field.name)
+                let initial = initials
+                    .get(&field.name)
                     .verified("registry validation proved INITIALIZE sets every state field");
-                let input = inferencer
-                    .inputs
-                    .iter()
-                    .find(|input| input.state_field() == Some(&field.name))
+                let input = readers
+                    .get(&field.name)
                     .verified("registry validation proved one model input reads every state field");
                 let (elements, bytes) = Self::port_layout(&save.output.schema);
                 bytes_per_branch = bytes_per_branch.checked_add(bytes).verified(
@@ -327,27 +364,6 @@ impl ParametrizedProcessorSpec {
         }
         relays
     }
-}
-
-/// Every internal schema an inferencer of one set of validated Models names for its state, keyed
-/// by its name.
-fn state_schema_declarations(nodes: &[PlannedModel]) -> HashMap<SchemaName, CreateSchema> {
-    let named = nodes
-        .iter()
-        .filter_map(|planned| match &planned.model {
-            Model::Inferencer(inferencer) => inferencer.state.as_ref().map(|state| &state.schema),
-            _ => None,
-        })
-        .collect::<HashSet<_>>();
-    let mut schemas = HashMap::default();
-    for planned in nodes {
-        if let Model::Schema(schema) = &planned.model
-            && named.contains(&schema.name)
-        {
-            schemas.insert(schema.name.clone(), schema.clone());
-        }
-    }
-    schemas
 }
 
 /// Every parametrizer one set of validated Models declares, keyed by its name.
@@ -478,7 +494,16 @@ pub(crate) fn parametrized_node_specs_from_models(
 ) -> ParametrizedNodeSpecs {
     let nodes = nodes.collect::<Vec<_>>();
     let parametrizers = parametrizer_declarations(nodes.iter().map(|planned| &planned.model));
-    let schemas = state_schema_declarations(&nodes);
+    let schemas = nodes
+        .iter()
+        .filter_map(|node| match &node.model {
+            Model::Schema(schema) => Some((
+                schema.name.clone(),
+                Arc::new(schema.definition().to_owned()),
+            )),
+            _ => None,
+        })
+        .collect::<HashMap<_, _>>();
     let mut processors = Vec::new();
 
     for PlannedModel {
@@ -503,7 +528,15 @@ pub(crate) fn parametrized_node_specs_from_models(
                     materialized_state: deduplicator.materialized_state.clone(),
                     operation: ParametrizedProcessorOperationSpec::Deduplicator {
                         output_routes: parametrized_outputs(&deduplicator.output_routes),
-                        deduplicate_on: deduplicator.deduplicate_on.clone(),
+                        deduplicate_on: ProcessorKeyPlan {
+                            declaration: deduplicator.deduplicate_on.clone(),
+                            schema: schemas
+                                .get(&deduplicator.deduplicate_on.schema)
+                                .verified(
+                                    "deduplicator key schemas were resolved during validation",
+                                )
+                                .clone(),
+                        },
                         max_time: deduplicator.max_time.clone(),
                     },
                 };

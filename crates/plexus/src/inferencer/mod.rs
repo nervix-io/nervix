@@ -498,9 +498,9 @@ mod tests {
         let parsed = parse_create_inferencer(&stateful_statement(
             "'carry-count' DENSE TENSOR<F32>[] = state.count, 'carry_total' DENSE TENSOR<F32>[2] \
              = STATE.total",
-            "STATE SCHEMA paired_state INITIALIZE { total = [1 AS F32, 10 AS F32], count = ZEROS, \
-             } SAVE { total = 'next_total' DENSE TENSOR<F32>[2], count = 'next-count' DENSE \
-             TENSOR<F32>[] }",
+            "STATE SCHEMA paired_state INITIALIZE { total = [CAST::<F32>(1), CAST::<F32>(10)], \
+             count = ZEROS, } SAVE { total = 'next_total' DENSE TENSOR<F32>[2], count = \
+             'next-count' DENSE TENSOR<F32>[] }",
         ))
         .expect("a named state declaration parses");
         let state = parsed
@@ -540,9 +540,10 @@ mod tests {
             .expect("the current inferencer renders");
         assert!(
             canonical.contains(
-                "  STATE SCHEMA paired_state\n    INITIALIZE {\n      total = [1 AS F32, 10 AS \
-                 F32],\n      count = ZEROS\n    }\n    SAVE {\n      total = 'next_total' DENSE \
-                 TENSOR<F32>[2],\n      count = 'next-count' DENSE TENSOR<F32>[]\n    }\n"
+                "  STATE SCHEMA paired_state\n    INITIALIZE {\n      total = [CAST::<F32>(1), \
+                 CAST::<F32>(10)],\n      count = ZEROS\n    }\n    SAVE {\n      total = \
+                 'next_total' DENSE TENSOR<F32>[2],\n      count = 'next-count' DENSE \
+                 TENSOR<F32>[]\n    }\n"
             ),
             "{canonical}"
         );
@@ -568,7 +569,7 @@ mod tests {
         for (initial, zeros) in [
             ("ZEROS", true),
             ("zeros", true),
-            ("[1 AS F32, 2 AS F32]", false),
+            ("[CAST::<F32>(1), CAST::<F32>(2)]", false),
             ("(zeros)", false),
             ("zeros()", false),
             ("zeros + 1", false),
@@ -691,8 +692,8 @@ mod tests {
             "STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' }",
             "STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = \
              greatest(score_a, score_b) }",
-            "STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' \
-             AS F32 }",
+            "STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = \
+             CAST::<F32>('state_out') }",
             "STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = state_out \
              DENSE TENSOR<F32>[2] }",
             "STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' \
@@ -713,7 +714,7 @@ mod tests {
             "'state_in' DENSE TENSOR<F32>[2] = state.total * 2",
             "'state_in' DENSE TENSOR<F32>[2] = state.",
             "'state_in' DENSE TENSOR<F32>[2] = abs(state.total)",
-            "'state_in' DENSE TENSOR<F32>[2] = state.total AS F32",
+            "'state_in' DENSE TENSOR<F32>[2] = CAST::<F32>(state.total)",
         ] {
             let input = stateful_statement(state_input, complete);
             assert!(parse_create_inferencer(&input).is_err(), "{input}");

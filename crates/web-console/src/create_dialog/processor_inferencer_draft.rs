@@ -1385,7 +1385,7 @@ mod tests {
             }
         );
         active_state_field(&mut draft).initial =
-            StateInitialDraft::Constant("[1 AS F32, 10 AS F32]".into());
+            StateInitialDraft::Constant("[CAST::<F32>(1), CAST::<F32>(10)]".into());
         assert_eq!(
             refusal(&draft),
             ProcessorDraftError::StateSave {

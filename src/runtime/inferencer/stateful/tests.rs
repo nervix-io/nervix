@@ -13,16 +13,25 @@
     )
 )]
 
-use std::num::NonZeroU32;
+use std::{num::NonZeroU32, time::Duration};
 
 #[cfg(feature = "shuttle")]
 use meticulous::ResultExt as _;
 use nervix_models::{
     InferencerTensorElementType, InferencerTensorRepresentation, InferencerTensorSchema,
 };
+use nervix_primitives::time::{sleep, timeout};
 
 use super::*;
-use crate::registry::InferencerStatePortPlan;
+use crate::{
+    registry::InferencerStatePortPlan,
+    runtime::{
+        PersistedRuntimeStateEntry, Runtime, RuntimeState, RuntimeStatePlacement,
+        ScheduledStateAssignment, ScheduledStateIdentity,
+        published_generation::PublishedGenerations, state_replication::routing::ReplicatedState,
+        test_fixtures::string_branch_key,
+    },
+};
 
 /// The metrics a carried state of the Shuttle checks tracks its bytes in.
 #[cfg(feature = "shuttle")]
@@ -58,10 +67,7 @@ fn shuttle_a_forced_inferencer_publication_holds_every_row_acknowledged_before_t
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_primitives::sync::{mpsc, oneshot, watch};
 
-    use crate::runtime::{
-        CapturedInferencer, RuntimeState, RuntimeStatePlacement,
-        inferencer_state::ReplicatedInferencerState, published_generation::PublishedGenerations,
-    };
+    use crate::runtime::{CapturedInferencer, inferencer_state::ReplicatedInferencerState};
 
     let tensors = [vec![1.0, 10.0], vec![3.0, 30.0]].map(|values| {
         Arc::new(NativeGeneration::from_successors(vec![
@@ -403,6 +409,164 @@ fn shuttle_inferencer_publication_keeps_captured_tensors_stable_through_handoff_
             branch.await.expect("the modeled branch finishes");
         });
     });
+}
+
+/// The lifetime whose tensors `saved` restores, or nothing when the copy says that none is left.
+async fn restored_lifetime(
+    saved: PersistedRuntimeStateEntry,
+    placement: &RuntimeStatePlacement,
+    plan: &InferencerStatePlan,
+    executor: &Executor,
+) -> Option<u64> {
+    let reservation = executor
+        .reserve(MemoryClass::Bulk, 64 * 1024)
+        .await
+        .expect("a copy of two values fits its grant");
+    let restored = ReplicatedInferencerState::new(
+        placement.clone(),
+        Some((saved, reservation)),
+        plan,
+        executor,
+    )
+    .await
+    .expect("the saved copy restores");
+    let published = restored.generations.load();
+    published.value.as_ref().map(|carried| carried.incarnation)
+}
+
+/// A key's claimant had acme's branch released, and the branch's partition then removed it. The
+/// branch's task ended at its release, so its former unit empties the tensors it kept for the
+/// claimant: they leave the node's replication route and its state store, and beta keeps its own.
+#[nervix_primitives::test]
+async fn a_released_branch_its_partition_removes_leaves_no_tensors() {
+    const LIFETIME: u64 = 3;
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let database = fjall::Database::builder(directory.path())
+        .open()
+        .expect("a new state directory opens");
+    let runtime = Runtime::with_persistence(Some(database), Duration::from_secs(3_600))
+        .expect("a runtime opens an empty state store");
+    let store = runtime
+        .inner
+        .state_store
+        .clone()
+        .expect("the runtime has a state store");
+    let plan = InferencerStatePlan {
+        bytes_per_branch: 8,
+        bindings: vec![InferencerStatePortPlan {
+            field: nervix_models::FieldName::parse("total").expect("a fixture field"),
+            sensitive: false,
+            input: "state_in".into(),
+            output: "state_out".into(),
+            schema: schema(&[2]),
+            elements: 2,
+            initial: InferencerStateInitial::Zeros,
+        }],
+    };
+    let domain = nervix_models::DomainName::parse("inference").expect("a valid domain");
+    let processor = nervix_models::ModelName::parse("running").expect("a valid model name");
+    let unit = nervix_models::Unit::partition(3);
+    let schema = nervix_models::SchemaFingerprint::from_digest([7; 32]);
+    let model = nervix_models::InferencerModelFingerprint::from_digest([9; 32]);
+    // A route is installed only for a unit whose state assignment this node holds.
+    runtime.publish_unit_state_assignment(
+        nervix_models::DomainNodeUnitRef::new(
+            nervix_models::DomainNodeRef::node_in(
+                domain.clone(),
+                nervix_models::ModelKind::Inferencer,
+                processor.clone(),
+            ),
+            unit,
+        ),
+        ScheduledStateAssignment {
+            identity: ScheduledStateIdentity {
+                schema_fingerprint: schema,
+                inferencer_model: Some(model),
+                wasm_state_generations: None,
+            },
+            checkpoint_owners: None,
+        },
+    );
+    let placed = |key: &str| RuntimeStatePlacement {
+        domain: domain.clone(),
+        state: RuntimeState::Inferencer { schema, model },
+        kind: nervix_models::ModelKind::Inferencer,
+        identifier: processor.clone(),
+        unit,
+        branch_key: string_branch_key("tenant", key),
+    };
+    let released = placed("acme");
+    let living = placed("beta");
+    for placement in [&released, &living] {
+        let tensors = NativeGeneration::from_successors(vec![
+            Tensor::<f32>::from_array(([2], vec![1.0, 10.0]))
+                .expect("the bounded native tensor builds")
+                .into_dyn(),
+        ]);
+        let state = Arc::new(ReplicatedInferencerState::from_generations(
+            placement.clone(),
+            PublishedGenerations::restored(0, None),
+        ));
+        state.publish(Some(InferencerGeneration::new(
+            LIFETIME,
+            Arc::new(tensors),
+            plan.snapshot_bytes()
+                .expect("the bounded plan has a snapshot size"),
+        )));
+        state
+            .persist_published(&store, runtime.executor(), &runtime.inner.snapshot_staging)
+            .await
+            .expect("a branch saves its tensors");
+        runtime.publish_state_replication_route(placement, ReplicatedState::Inferencer(state));
+    }
+    let saved = |placement: &RuntimeStatePlacement| {
+        store
+            .latest_snapshot(placement)
+            .expect("the store reads its own copy")
+            .expect("every branch of the test saved a copy")
+    };
+    let kept = saved(&released);
+    let kept_revision = kept.lsm;
+    assert_eq!(
+        restored_lifetime(kept, &released, &plan, runtime.executor()).await,
+        Some(LIFETIME)
+    );
+
+    let routing = &runtime.inner.state_replication_routing;
+    assert!(
+        routing.inferencer(&released).is_some() && routing.inferencer(&living).is_some(),
+        "both branches' tensors are routed before the removal"
+    );
+
+    runtime.withdraw_released_branch_state(&released);
+
+    assert!(
+        routing.inferencer(&released).is_none(),
+        "the node still answers for a removed branch's tensors"
+    );
+    assert!(routing.inferencer(&living).is_some());
+    let left = timeout(Duration::from_secs(30), async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let left = saved(&released);
+            if left.lsm > kept_revision {
+                return left;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the empty copy follows the removal");
+    assert_eq!(
+        restored_lifetime(left, &released, &plan, runtime.executor()).await,
+        None,
+        "the state store keeps a removed branch's tensors"
+    );
+    assert_eq!(
+        restored_lifetime(saved(&living), &living, &plan, runtime.executor()).await,
+        Some(LIFETIME),
+        "a branch that lives on keeps its tensors"
+    );
 }
 
 #[test]

@@ -38,7 +38,7 @@ Feature: Named inferencer state fields
           'state_in' <tensor_type>[2] = state.total
         }
         STATE SCHEMA running_state
-          INITIALIZE { total = [1 AS F32, 10 AS F32] }
+          INITIALIZE { total = [CAST::< F32 >(1), CAST::< F32 >(10)] }
           SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
@@ -141,7 +141,7 @@ Feature: Named inferencer state fields
           'carry-count' <tensor_type>[] = state.count
         }
         STATE SCHEMA paired_state
-          INITIALIZE { total = [1 AS F32, 10 AS F32], count = ZEROS }
+          INITIALIZE { total = [CAST::< F32 >(1), CAST::< F32 >(10)], count = ZEROS }
           SAVE {
             total = 'next_total' <tensor_type>[2],
             count = 'next-count' <tensor_type>[]
@@ -216,24 +216,24 @@ Feature: Named inferencer state fields
       """
 
     Examples:
-      | schema         | initialize                                   | save                                                                               | expected_error                                                                                     | pair_type     | score_type    | integer_pair_type | tensor_type       |
-      | wide_state     | total = ZEROS                                | total = 'state_out' DENSE TENSOR<F32>[2]                                           | INITIALIZE does not set state field 'scale'                                                        | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
-      | running_state  | total = ZEROS, total = ZEROS                 | total = 'state_out' DENSE TENSOR<F32>[2]                                           | INITIALIZE sets state field 'total' more than once                                                 | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
-      | running_state  | total = ZEROS, other = ZEROS                 | total = 'state_out' DENSE TENSOR<F32>[2]                                           | INITIALIZE sets 'other', which STATE SCHEMA 'running_state' does not declare                       | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
-      | running_state  | total = input.vector                         | total = 'state_out' DENSE TENSOR<F32>[2]                                           | INITIALIZE must be constant and read no fields                                                     | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
-      | running_state  | total = [1 AS F32]                           | total = 'state_out' DENSE TENSOR<F32>[2]                                           | INITIALIZE gives state field 'total'                                                               | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
-      | running_state  | total = [1.0, 2.0]                           | total = 'state_out' DENSE TENSOR<F32>[2]                                           | INITIALIZE gives state field 'total'                                                               | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
-      | running_state  | total = [length(uuid_v4()) AS F32, 0 AS F32] | total = 'state_out' DENSE TENSOR<F32>[2]                                           | INITIALIZE must be deterministic and side-effect-free                                              | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
-      | wide_state     | total = ZEROS, scale = 1 AS F32              | total = 'state_out' DENSE TENSOR<F32>[2]                                           | SAVE does not set state field 'scale'                                                              | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
-      | running_state  | total = ZEROS                                | total = 'state_out' DENSE TENSOR<F32>[2], total = 'state_out' DENSE TENSOR<F32>[2] | SAVE sets state field 'total' more than once                                                       | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
-      | running_state  | total = ZEROS                                | total = 'state_out' DENSE TENSOR<F32>[2], other = 'score' DENSE TENSOR<F32>[1]     | SAVE sets 'other', which STATE SCHEMA 'running_state' does not declare                             | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
-      | running_state  | total = ZEROS                                | total = greatest(score, state_out)                                                 | expected string_literal                                                                            | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
-      | running_state  | total = ZEROS                                | total = 'state_out' AS F32                                                         | expected DENSE                                                                                     | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
-      | running_state  | total = ZEROS                                | total = 'missing' DENSE TENSOR<F32>[2]                                             | missing ONNX output tensor 'missing'                                                               | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
-      | running_state  | total = ZEROS                                | total = 'state_out' DENSE TENSOR<F32>[3]                                           | SAVE declares 'state_out' as DENSE TENSOR<F32>[3], but state field 'total' is DENSE TENSOR<F32>[2] | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
-      | missing_state  | total = ZEROS                                | total = 'state_out' DENSE TENSOR<F32>[2]                                           | requires missing schema 'missing_state'                                                            | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
-      | optional_state | total = ZEROS                                | total = 'state_out' DENSE TENSOR<F32>[2]                                           | state field 'total' cannot be OPTIONAL                                                             | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
-      | integer_state  | total = ZEROS                                | total = 'state_out' DENSE TENSOR<F32>[2]                                           | state field 'total' must be F32 or a fixed-size ARRAY of F32                                       | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
+      | schema         | initialize                                               | save                                                                               | expected_error                                                                                     | pair_type     | score_type    | integer_pair_type | tensor_type       |
+      | wide_state     | total = ZEROS                                            | total = 'state_out' DENSE TENSOR<F32>[2]                                           | INITIALIZE does not set state field 'scale'                                                        | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
+      | running_state  | total = ZEROS, total = ZEROS                             | total = 'state_out' DENSE TENSOR<F32>[2]                                           | INITIALIZE sets state field 'total' more than once                                                 | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
+      | running_state  | total = ZEROS, other = ZEROS                             | total = 'state_out' DENSE TENSOR<F32>[2]                                           | INITIALIZE sets 'other', which STATE SCHEMA 'running_state' does not declare                       | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
+      | running_state  | total = input.vector                                     | total = 'state_out' DENSE TENSOR<F32>[2]                                           | INITIALIZE must be constant and read no fields                                                     | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
+      | running_state  | total = [CAST::<F32>(1)]                                 | total = 'state_out' DENSE TENSOR<F32>[2]                                           | INITIALIZE gives state field 'total'                                                               | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
+      | running_state  | total = [1.0, 2.0]                                       | total = 'state_out' DENSE TENSOR<F32>[2]                                           | INITIALIZE gives state field 'total'                                                               | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
+      | running_state  | total = [CAST::<F32>(length(uuid_v4())), CAST::<F32>(0)] | total = 'state_out' DENSE TENSOR<F32>[2]                                           | INITIALIZE must be deterministic and side-effect-free                                              | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
+      | wide_state     | total = ZEROS, scale = CAST::<F32>(1)                    | total = 'state_out' DENSE TENSOR<F32>[2]                                           | SAVE does not set state field 'scale'                                                              | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
+      | running_state  | total = ZEROS                                            | total = 'state_out' DENSE TENSOR<F32>[2], total = 'state_out' DENSE TENSOR<F32>[2] | SAVE sets state field 'total' more than once                                                       | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
+      | running_state  | total = ZEROS                                            | total = 'state_out' DENSE TENSOR<F32>[2], other = 'score' DENSE TENSOR<F32>[1]     | SAVE sets 'other', which STATE SCHEMA 'running_state' does not declare                             | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
+      | running_state  | total = ZEROS                                            | total = greatest(score, state_out)                                                 | expected string_literal                                                                            | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
+      | running_state  | total = ZEROS                                            | total = CAST::<F32>('state_out')                                                   | expected string_literal                                                                            | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
+      | running_state  | total = ZEROS                                            | total = 'missing' DENSE TENSOR<F32>[2]                                             | missing ONNX output tensor 'missing'                                                               | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
+      | running_state  | total = ZEROS                                            | total = 'state_out' DENSE TENSOR<F32>[3]                                           | SAVE declares 'state_out' as DENSE TENSOR<F32>[3], but state field 'total' is DENSE TENSOR<F32>[2] | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
+      | missing_state  | total = ZEROS                                            | total = 'state_out' DENSE TENSOR<F32>[2]                                           | requires missing schema 'missing_state'                                                            | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
+      | optional_state | total = ZEROS                                            | total = 'state_out' DENSE TENSOR<F32>[2]                                           | state field 'total' cannot be OPTIONAL                                                             | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
+      | integer_state  | total = ZEROS                                            | total = 'state_out' DENSE TENSOR<F32>[2]                                           | state field 'total' must be F32 or a fixed-size ARRAY of F32                                       | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<I64, 2>     | DENSE TENSOR<F32> |
 
   @stateful_inferencer @inferencer_named_state
   Scenario Outline: Model inputs read named state fields whole, exactly once and at their exact shape
@@ -321,7 +321,7 @@ Feature: Named inferencer state fields
           'carry-count' DENSE TENSOR<F32>[] = state.count
         }
         STATE SCHEMA paired_state
-          INITIALIZE { total = [1 AS F32, 10 AS F32], count = ZEROS }
+          INITIALIZE { total = [CAST::<F32>(1), CAST::<F32>(10)], count = ZEROS }
           SAVE {
             total = 'next_total' DENSE TENSOR<F32>[2],
             count = 'next-count' DENSE TENSOR<F32>[]
@@ -343,7 +343,7 @@ Feature: Named inferencer state fields
         }
         STATE SCHEMA paired_state
           INITIALIZE {
-            total = [1 AS F32, 10 AS F32],
+            total = [CAST::<F32>(1), CAST::<F32>(10)],
             count = ZEROS
           }
           SAVE {
@@ -360,7 +360,7 @@ Feature: Named inferencer state fields
       """
       state bytes per branch: 12
       state schema: paired_state
-      state field total: ARRAY<F32, 2>, initialized to [1 AS F32, 10 AS F32], read by 'carry_total', saved from 'next_total'
+      state field total: ARRAY<F32, 2>, initialized to [CAST::<F32>(1), CAST::<F32>(10)], read by 'carry_total', saved from 'next_total'
       state field count: F32, initialized to ZEROS, read by 'carry-count', saved from 'next-count'
       """
 
@@ -394,7 +394,7 @@ Feature: Named inferencer state fields
           'state_in' <tensor_type>[2] = state.total
         }
         STATE SCHEMA running_state
-          INITIALIZE { total = [1 AS F32, 10 AS F32] }
+          INITIALIZE { total = [CAST::< F32 >(1), CAST::< F32 >(10)] }
           SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE;
@@ -432,7 +432,7 @@ Feature: Named inferencer state fields
           'state_in' <tensor_type>[2] = state.sum
         }
         STATE SCHEMA running_state
-          INITIALIZE { sum = [5 AS F32, 50 AS F32] }
+          INITIALIZE { sum = [CAST::< F32 >(5), CAST::< F32 >(50)] }
           SAVE { sum = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE;

@@ -1,5 +1,12 @@
 Feature: NATS ingestion
-  Scenario Outline: The Nervix client receive limit stops a NATS ingestor after reconnect
+  # A NATS client receives at most its own max_message_size, the whole protocol frame of one
+  # message. A server announcing a max_payload up to that size is accepted at every connection, as
+  # here after a reconnect to a server announcing less than the client's 1024 bytes, or exactly
+  # 1024. Because max_payload counts a message's headers and payload but not its protocol line, a
+  # frame above the client's limit can still arrive, and it stops the ingestor using the client
+  # with a client error.
+  @nats_receive_limit
+  Scenario Outline: The Nervix client receive limit stops a NATS ingestor on a frame above it after a reconnect to a server announcing <server_max> bytes
     Given NATS is running
     And a NATS endpoint the scenario controls is configured
     And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
@@ -72,8 +79,202 @@ Feature: NATS ingestion
       | cluster_size | replica_count | server_max |
       | 1            | 0             | 512        |
       | 3            | 1             | 512        |
-      | 1            | 0             | 8192       |
-      | 3            | 1             | 8192       |
+      | 1            | 0             | 1024       |
+      | 3            | 1             | 1024       |
+
+  # A server whose greeting announces a larger max_payload than the client's max_message_size, as
+  # one whose limit was raised, is refused as soon as it greets the client, before the client logs
+  # in. The ingestor using the client stops at once with a client error naming both sizes. It
+  # opens no further connection and reads nothing.
+  @nats_receive_limit
+  Scenario Outline: A NATS ingestor stops with a client error when its server announces a larger max_payload than its client allows at connect
+    Given NATS is running
+    And a NATS endpoint the scenario controls is configured
+    And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And client "observer" is connected to the leader node
+    When the controlled NATS endpoint forwards with an advertised maximum of 8192 bytes
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT receive_client
+        CONFIG { 'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1024 };
+      CREATE NATS SUBJECT INGESTOR intake
+        FROM receive_client SUBJECT 'announced_connect_{{test_id}}'
+        QUEUE GROUP 'reader_{{test_id}}' INSTANCES 1 MODE NO ACK
+        ON QUIESCE DROP DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION events_subscription TO events;
+      START;
+      """
+    Then within "20s" client "observer" receives a runtime error containing "announced a maximum message size of 8192 bytes, configured maximum is 1024 bytes"
+    And the controlled NATS endpoint accepts no further connection within "5s"
+    When NATS message is published to subject "announced_connect_{{test_id}}"
+      """
+      {"seq":1}
+      """
+    Then the relay subscription does not receive a payload containing fragments within "3s"
+      """
+      "seq":1
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
+  # A server that comes back announcing a larger max_payload than the client's max_message_size, as
+  # after a restart with a larger limit, is refused as soon as it greets the reconnecting client.
+  # The first server announced exactly the client's limit, which the client accepted. The ingestor
+  # stops at once with a client error naming both sizes, opens no further connection and reads
+  # nothing more.
+  @nats_receive_limit
+  Scenario Outline: A NATS ingestor stops with a client error when its server announces a larger max_payload than its client allows on reconnect
+    Given NATS is running
+    And a NATS endpoint the scenario controls is configured
+    And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And client "observer" is connected to the leader node
+    When the controlled NATS endpoint forwards with an advertised maximum of 1024 bytes
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT receive_client
+        CONFIG { 'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1024 };
+      CREATE NATS SUBJECT INGESTOR intake
+        FROM receive_client SUBJECT 'announced_reconnect_{{test_id}}'
+        QUEUE GROUP 'reader_{{test_id}}' INSTANCES 1 MODE NO ACK
+        ON QUIESCE DROP DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION events_subscription TO events;
+      START;
+      """
+    Then within "20s" DESCRIBE INGESTOR "intake" on the leader node contains
+      """
+      ready: true
+      """
+    When NATS message is published to subject "announced_reconnect_{{test_id}}"
+      """
+      {"seq":1}
+      """
+    Then within "20s" the relay subscription receives payloads
+      """
+      "seq":1
+      """
+    When the controlled NATS endpoint goes down
+    Then the controlled NATS endpoint refuses a client that reconnects
+    When the controlled NATS endpoint forwards with an advertised maximum of 8192 bytes
+    Then within "20s" client "observer" receives a runtime error containing "announced a maximum message size of 8192 bytes, configured maximum is 1024 bytes"
+    And the controlled NATS endpoint accepts no further connection within "5s"
+    When NATS message is published to subject "announced_reconnect_{{test_id}}"
+      """
+      {"seq":2}
+      """
+    Then the relay subscription does not receive a payload containing fragments within "3s"
+      """
+      "seq":2
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
+  # A server can announce a new max_payload on an open connection, in an updated INFO. One that
+  # announces exactly the client's max_message_size changes nothing. One that announces more is
+  # refused at once: the ingestor using the client stops with a client error naming both sizes,
+  # opens no further connection and reads nothing more.
+  @nats_receive_limit
+  Scenario Outline: A NATS ingestor stops with a client error when its server announces a larger max_payload than its client allows in an updated INFO
+    Given NATS is running
+    And a NATS endpoint the scenario controls is configured
+    And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And client "observer" is connected to the leader node
+    When the controlled NATS endpoint forwards with an advertised maximum of 512 bytes
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT receive_client
+        CONFIG { 'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1024 };
+      CREATE NATS SUBJECT INGESTOR intake
+        FROM receive_client SUBJECT 'announced_info_{{test_id}}'
+        QUEUE GROUP 'reader_{{test_id}}' INSTANCES 1 MODE NO ACK
+        ON QUIESCE DROP DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION events_subscription TO events;
+      START;
+      """
+    Then within "20s" DESCRIBE INGESTOR "intake" on the leader node contains
+      """
+      ready: true
+      """
+    When NATS message is published to subject "announced_info_{{test_id}}"
+      """
+      {"seq":1}
+      """
+    Then within "20s" the relay subscription receives payloads
+      """
+      "seq":1
+      """
+    When the controlled NATS endpoint sends each connected client an updated INFO announcing a maximum of 1024 bytes
+    And NATS message is published to subject "announced_info_{{test_id}}"
+      """
+      {"seq":2}
+      """
+    Then within "20s" the relay subscription receives payloads
+      """
+      "seq":2
+      """
+    When the controlled NATS endpoint sends each connected client an updated INFO announcing a maximum of 8192 bytes
+    Then within "20s" client "observer" receives a runtime error containing "announced a maximum message size of 8192 bytes, configured maximum is 1024 bytes"
+    And the controlled NATS endpoint accepts no further connection within "5s"
+    When NATS message is published to subject "announced_info_{{test_id}}"
+      """
+      {"seq":3}
+      """
+    Then the relay subscription does not receive a payload containing fragments within "3s"
+      """
+      "seq":3
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
 
   Scenario Outline: NATS ingestor delivers JSON payloads to a subscribed relay
     Given NATS is running
@@ -104,7 +305,7 @@ Feature: NATS ingestion
         CREATE NATS SUBJECT INGESTOR nats_notifications
         FROM nats_main SUBJECT '<subscribe_subject>' QUEUE GROUP 'nats_notifications_group_{{test_id}}' INSTANCES <instances> MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
-        FILTER WHERE payload.bytes > (0 AS U64)
+        FILTER WHERE payload.bytes > (CAST::< U64 >(0))
         TO notifications
         INHERIT ALL
         PARAMETRIZED BY by_nats_notifications
@@ -313,7 +514,7 @@ Feature: NATS ingestion
         FROM nats_main STREAM 'orders_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
           MODE <mode>
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        FILTER WHERE payload.bytes > (0 AS U64)
+        FILTER WHERE payload.bytes > (CAST::< U64 >(0))
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED

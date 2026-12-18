@@ -68,8 +68,8 @@ const PROGRESS: Duration = Duration::from_secs(20);
 const MODELS: &str = "CREATE SCHEMA payment ( transaction_id STRING, amount I64 );\nCREATE RELAY \
                       payments SCHEMA payment UNPARAMETRIZED;\nCREATE RELAY unique_payments \
                       SCHEMA payment UNPARAMETRIZED;\nCREATE DEDUPLICATOR unique_payment_filter \
-                      FROM payments DEDUPLICATE ON input.transaction_id, input.amount MAX TIME \
-                      30m UNPARAMETRIZED TO unique_payments INHERIT ALL FLUSH IMMEDIATE;\n";
+                      FROM payments DEDUPLICATE ON SCHEMA payment INHERIT ALL MAX TIME 30m \
+                      UNPARAMETRIZED TO unique_payments INHERIT ALL FLUSH IMMEDIATE;\n";
 
 fn domain() -> DomainName {
     DomainName::parse("prod").assured("the test domain is a valid literal name")
@@ -82,16 +82,8 @@ fn deduplicator() -> ModelName {
 /// The archived key columns of the deduplicator and the time each key was seen.
 fn key_schema() -> StdArc<ArrowSchema> {
     StdArc::new(ArrowSchema::new(vec![
-        Field::new(
-            nervix_backup::deduplicator_key_column(0),
-            DataType::Utf8,
-            true,
-        ),
-        Field::new(
-            nervix_backup::deduplicator_key_column(1),
-            DataType::Int64,
-            true,
-        ),
+        Field::new("transaction_id", DataType::Utf8, false),
+        Field::new("amount", DataType::Int64, false),
         Field::new(
             nervix_backup::DEDUPLICATOR_SEEN_AT_COLUMN,
             DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
@@ -199,6 +191,7 @@ async fn archive(keyspace: Keyspace, schema: SchemaFingerprint) -> Vec<u8> {
         branch_fingerprint: None,
         branch: BranchKeyFields::Unparametrized,
         revision: 5,
+        incarnation: None,
         keys: keyspace.keys(),
         groups: keyspace.groups,
     };

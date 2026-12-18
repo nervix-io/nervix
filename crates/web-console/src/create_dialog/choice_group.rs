@@ -309,6 +309,14 @@ pub(super) fn selected_choice(
                     node.kind == ModelKind::Relay && relay.as_str() == node.identifier.as_str()
                 })
             }),
+        (ChoiceControl::DeduplicatorKeySchema, ChoiceValue::Model(node)) => {
+            signals.deduplicator.get().keyed().is_some_and(|keyed| {
+                keyed
+                    .schema
+                    .as_ref()
+                    .is_some_and(|schema| schema.selects(ModelKind::Schema, node))
+            })
+        }
         (ChoiceControl::ProcessorInputRelay, ChoiceValue::Model(node)) => {
             signals.active_processor().is_some_and(|signal| {
                 signal.get().from.active().is_some_and(|input| {
@@ -586,6 +594,13 @@ pub(super) fn select_choice(signals: CreateSignals, control: ChoiceControl, valu
             signals.ingestor.update(|draft| {
                 if let Some(arms) = draft.edited_error_arms_mut() {
                     arms.add_assignment(field);
+                }
+            });
+        }
+        (ChoiceControl::DeduplicatorKeySchema, ChoiceValue::Model(node)) => {
+            signals.deduplicator.update(|draft| {
+                if let Some(keyed) = draft.keyed_mut() {
+                    keyed.select_schema(&node);
                 }
             });
         }

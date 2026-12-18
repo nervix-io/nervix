@@ -1118,6 +1118,33 @@ impl ChargedBytes {
         })
     }
 
+    /// The allocation and the charge that backs it, when this handle is the allocation's only one
+    /// and spans all of it, so its holder can rebuild the bytes under the same charge; the handle
+    /// itself, unchanged, while another handle shares the allocation or this one covers only part
+    /// of it.
+    pub fn try_into_parts(self) -> Result<(Vec<u8>, Reservation), Self> {
+        let Self {
+            allocation,
+            start,
+            end,
+        } = self;
+        if start != 0 || end != allocation.bytes.len() {
+            return Err(Self {
+                allocation,
+                start,
+                end,
+            });
+        }
+        match Arc::try_unwrap(allocation) {
+            Ok(ChargedAllocation { bytes, reservation }) => Ok((bytes, reservation)),
+            Err(allocation) => Err(Self {
+                allocation,
+                start,
+                end,
+            }),
+        }
+    }
+
     /// Whether two handles name the same allocation, which is how a fanout proves it encoded its
     /// body once and shared it rather than encoding it per destination.
     pub fn shares_allocation_with(&self, other: &Self) -> bool {

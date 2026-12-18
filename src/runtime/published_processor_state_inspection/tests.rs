@@ -73,7 +73,7 @@ async fn page(
 }
 
 fn keys() -> (Vec<OpenBranch>, ReadPlan) {
-    let values = (0..3)
+    let keys = (0..3)
         .map(|index| PublishedDeduplicatorKey {
             key: Arc::new(DeduplicatorKey::new(vec![ReorderKeyPart::UInt64(
                 u64::MAX - index,
@@ -87,7 +87,10 @@ fn keys() -> (Vec<OpenBranch>, ReadPlan) {
         owner_bytes: 0,
         _private: None,
         revision: 7,
-        value: values,
+        value: PublishedKeys {
+            incarnation: None,
+            keys,
+        },
     });
     (
         vec![OpenBranch {
@@ -98,6 +101,7 @@ fn keys() -> (Vec<OpenBranch>, ReadPlan) {
         }],
         ReadPlan::Keys {
             fields: vec![StdArc::new(Field::new("key", DataType::UInt64, true))],
+            masked_widths: vec![8],
             max_time: std::time::Duration::from_secs(10),
         },
     )

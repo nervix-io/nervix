@@ -586,6 +586,7 @@ impl BranchRuntime {
         for processor in self.processors.values_mut() {
             processor.drop_collected_inputs("processor branch was evicted");
             processor.reset_window_state();
+            processor.evict_deduplicator_state();
             processor.evict_inferencer_state();
         }
     }
@@ -2559,12 +2560,8 @@ fn checkpoint_branch_lru_snapshot<V>(
         }
     })?;
     let _publication = runtime.backup_publication(domain);
-    let payload = encode_branch_lru_snapshot(&instances.snapshot_entries())
+    let snapshot = branch_lru_snapshot(instances)
         .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
-    let snapshot = PersistedRuntimeStateEntry {
-        lsm: instances.version(),
-        payload,
-    };
     runtime
         .persist_branch_lru_snapshot(placement, snapshot.clone())
         .change_context(OwnershipHandoffError::Persistence)?;
@@ -2593,15 +2590,55 @@ pub(super) fn persist_branch_lru_snapshot<V>(
     let placement = branch_lru_placement(runtime, domain, template)
         .change_context(BranchLruSnapshotError::Unplaced)?;
     let _publication = runtime.backup_publication(domain);
-    let payload = encode_branch_lru_snapshot(&instances.snapshot_entries())?;
+    let snapshot = branch_lru_snapshot(instances)?;
     runtime
-        .persist_branch_lru_snapshot(
-            placement.clone(),
-            PersistedRuntimeStateEntry { lsm, payload },
-        )
+        .persist_branch_lru_snapshot(placement, snapshot)
         .change_context(BranchLruSnapshotError::Persist { lsm })?;
     *last_persisted_lsm = lsm;
     Ok(())
+}
+
+/// Keeps the outgoing lifecycle available for rollback and makes it readable by the successor.
+/// A unit still restoring already has its lifecycle at the previous identity.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "an outgoing processor keeps the lifecycle for rollback and for its successor"
+    )
+)]
+pub(super) fn handoff_branch_lru_snapshot<V>(
+    runtime: &Runtime,
+    previous: RuntimeStatePlacement,
+    replacement: RuntimeStatePlacement,
+    live_branches: Option<&BranchRegistry<Option<BranchKey>, V>>,
+) -> error_stack::Result<(), BranchLruSnapshotError> {
+    let Some(instances) = live_branches else {
+        return runtime
+            .copy_branch_lru_snapshot(&previous, replacement)
+            .change_context(BranchLruSnapshotError::Handoff);
+    };
+    let lsm = instances.version();
+    if lsm == 0 {
+        return Ok(());
+    }
+    let _publication = runtime.backup_publication(&previous.domain);
+    let snapshot = branch_lru_snapshot(instances)?;
+    runtime
+        .persist_branch_lru_snapshot(previous, snapshot.clone())
+        .change_context(BranchLruSnapshotError::Persist { lsm })?;
+    runtime
+        .persist_branch_lru_snapshot(replacement, snapshot)
+        .change_context(BranchLruSnapshotError::Persist { lsm })
+}
+
+fn branch_lru_snapshot<V>(
+    instances: &BranchRegistry<Option<BranchKey>, V>,
+) -> error_stack::Result<PersistedRuntimeStateEntry, BranchLruSnapshotError> {
+    Ok(PersistedRuntimeStateEntry {
+        lsm: instances.version(),
+        payload: encode_branch_lru_snapshot(&instances.snapshot_entries())?,
+    })
 }
 
 /// Offer the branch lifecycle of `instances` to the node's replicas at once, without writing it to
@@ -2623,11 +2660,7 @@ pub(super) fn publish_branch_lru_snapshot<V>(
     let placement = branch_lru_placement(runtime, domain, template)
         .change_context(BranchLruSnapshotError::Unplaced)?;
     let _publication = runtime.backup_publication(domain);
-    let payload = encode_branch_lru_snapshot(&instances.snapshot_entries())?;
-    let snapshot = PersistedRuntimeStateEntry {
-        lsm: instances.version(),
-        payload,
-    };
+    let snapshot = branch_lru_snapshot(instances)?;
     runtime.publish_branch_lru_snapshot(placement, snapshot);
     Ok(())
 }

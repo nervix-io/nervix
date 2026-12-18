@@ -145,7 +145,7 @@ Feature: Sentry emission
       TO sentry_main MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING error_event_codec
       INHERIT ALL
       SET environment = CASE
-        WHEN now() < ('2001-01-01T00:00:00Z' AS DATETIME) THEN input.environment
+        WHEN now() < (PARSE::< DATETIME >('2001-01-01T00:00:00Z')) THEN input.environment
         ELSE 'physical-time'
       END
       FLUSH EACH 100ms MAX BATCH SIZE 1MiB;

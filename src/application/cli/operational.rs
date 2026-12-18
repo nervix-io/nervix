@@ -21,8 +21,6 @@ use crate::application::cli_values::{HumanBytes, HumanDuration};
 #[derive(clap::Args, Debug, Clone, PartialEq)]
 #[command(next_help_heading = "Operational node capabilities")]
 pub struct OperationalArgs {
-    #[arg(value_name = super::value_kind::DURATION, long = MembershipReconcileInterval::NAME, env = "NERVIX_CONTROL_PLANE_MEMBERSHIP_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.membership_interval()).to_string(), MembershipReconcileInterval::DERIVATION))]
-    pub control_plane_membership_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = SchedulingReconcileInterval::NAME, env = "NERVIX_CONTROL_PLANE_SCHEDULING_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.scheduling_interval()).to_string(), SchedulingReconcileInterval::DERIVATION))]
     pub control_plane_scheduling_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = ResourceReplicationRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_RESOURCE_REPLICATION_RETRY_INTERVAL", help = format!("Retry a failed resource fetch or local installation when no event can announce recovery; {}", capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.resource_replication_retry_interval()).to_string(), ResourceReplicationRetryInterval::DERIVATION)))]
@@ -43,8 +41,6 @@ pub struct OperationalArgs {
     pub control_plane_entity_gate_release_retry_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = EntityGateEngagementRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_ENTITY_GATE_ENGAGEMENT_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.entity_gate_engagement_retry_interval()).to_string(), EntityGateEngagementRetryInterval::DERIVATION))]
     pub control_plane_entity_gate_engagement_retry_interval: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, long = DomainClockProgressRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_DOMAIN_CLOCK_PROGRESS_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.domain_clock_progress_retry_interval()).to_string(), DomainClockProgressRetryInterval::DERIVATION))]
-    pub control_plane_domain_clock_progress_retry_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = RestoreAdmissionWait::NAME, env = "NERVIX_CONTROL_PLANE_RESTORE_ADMISSION_WAIT", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.restore_admission_wait()).to_string(), RestoreAdmissionWait::DERIVATION))]
     pub control_plane_restore_admission_wait: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = RestoreAdmissionRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_RESTORE_ADMISSION_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.restore_admission_retry_interval()).to_string(), RestoreAdmissionRetryInterval::DERIVATION))]
@@ -128,7 +124,6 @@ impl OperationalArgs {
     ) -> Result<NodeOperationalCapabilities, Report<NodeOperationalError>> {
         Ok(NodeOperationalCapabilities {
             control_plane: ControlPlaneCapabilities::resolve(ControlPlaneCapabilityValues {
-                membership_interval: self.control_plane_membership_interval.map(|value| value.0),
                 scheduling_interval: self.control_plane_scheduling_interval.map(|value| value.0),
                 resource_replication_retry_interval: self
                     .control_plane_resource_replication_retry_interval
@@ -154,9 +149,6 @@ impl OperationalArgs {
                     .map(|value| value.0),
                 entity_gate_engagement_retry_interval: self
                     .control_plane_entity_gate_engagement_retry_interval
-                    .map(|value| value.0),
-                domain_clock_progress_retry_interval: self
-                    .control_plane_domain_clock_progress_retry_interval
                     .map(|value| value.0),
                 restore_admission_wait: self
                     .control_plane_restore_admission_wait
@@ -213,9 +205,6 @@ impl OperationalArgs {
 
     pub(super) fn from_settings(settings: &NodeOperationalCapabilities) -> Self {
         Self {
-            control_plane_membership_interval: Some(HumanDuration(
-                settings.control_plane.membership_interval(),
-            )),
             control_plane_scheduling_interval: Some(HumanDuration(
                 settings.control_plane.scheduling_interval(),
             )),
@@ -249,11 +238,6 @@ impl OperationalArgs {
                 settings
                     .control_plane
                     .entity_gate_engagement_retry_interval(),
-            )),
-            control_plane_domain_clock_progress_retry_interval: Some(HumanDuration(
-                settings
-                    .control_plane
-                    .domain_clock_progress_retry_interval(),
             )),
             control_plane_restore_admission_wait: Some(HumanDuration(
                 settings.control_plane.restore_admission_wait(),
@@ -317,10 +301,6 @@ impl OperationalArgs {
 
     pub(super) fn render(&self, command_line: &mut CommandLine) {
         command_line.optional(
-            MembershipReconcileInterval::NAME,
-            self.control_plane_membership_interval,
-        );
-        command_line.optional(
             SchedulingReconcileInterval::NAME,
             self.control_plane_scheduling_interval,
         );
@@ -359,10 +339,6 @@ impl OperationalArgs {
         command_line.optional(
             EntityGateEngagementRetryInterval::NAME,
             self.control_plane_entity_gate_engagement_retry_interval,
-        );
-        command_line.optional(
-            DomainClockProgressRetryInterval::NAME,
-            self.control_plane_domain_clock_progress_retry_interval,
         );
         command_line.optional(
             RestoreAdmissionWait::NAME,

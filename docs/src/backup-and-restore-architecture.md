@@ -417,7 +417,7 @@ their own.
 | WASM guest save | The save stays in the cut's snapshot until its scheduled generation has been checked, so a superseded save is never opened. The storage job records a segmented header's bounded size, and staging admission uses that size without a database read on an async worker. Saves are opened one at a time: the inline checkpoint conversion is charged to `restore_metadata`, and the raw bytes stream into a quota-owned staged section under a bulk working charge of two persisted 64 KiB checkpoint segments beside the staged writer's output buffer, 192 KiB at the default bulk chunk, so neither another save nor an encoded guest section is held whole during the write. One read supplies the bytes and the descriptor's revision, and the staged writer seals the section's actual length and digest. |
 | Kafka offsets and branch lifecycle | The checkpoint is read once into an aligned allocation charged to `restore_metadata`, its entries convert one at a time, and the record streams through the staged writer's output buffer, one resolved bulk chunk charged to `bulk`, into a staged file that seals its exact length and digest. Serializer scratch of one resolver per entry is charged beside it. Each section reserves the 64 MiB record limit of node staging while it is written. |
 | Materialized relay | Shared Arrow row views, typed branch keys, per-row watermarks, revision, ownership fence and branch generation, taken under the relay's assignment barrier with at most 8 MiB of row metadata charged first. Capture reads the entries current at the cut, including updates since the periodic snapshot, and never waits for that interval; a live capture takes the same complete generation under the barrier. An empty relay contributes an explicit empty generation. A stopped relay is read from its stored checkpoint view, one bounded group at a time, retaining the original Arrow bytes. |
-| Deduplicator keyspace and window | Every key with its first-seen time, or every retained row with its aggregate arguments, admission sequence, watermarks and branch incarnation, every linear histogram's pending delayed removals and the window's copy kind, written as an rkyv descriptor beside bounded Arrow groups. A branch with no live publication on its owner, an inactive window with a sealed publication included, contributes its stored checkpoint. |
+| Deduplicator keyspace and window | Every key with its first-seen time and the branch incarnation the keys belong to, or every retained row with its aggregate arguments, admission sequence, watermarks and branch incarnation, every linear histogram's pending delayed removals and the window's copy kind, written as an rkyv descriptor beside bounded Arrow groups. A branch with no live publication on its owner, an inactive window with a sealed publication included, contributes its stored checkpoint. |
 
 A stored keyspace or window selection retains the cut's database view until its scheduled owner and
 schema are checked. The owner opens one selected checkpoint at a time, streams it to quota-owned disk
@@ -598,7 +598,7 @@ them:
   control semaphore, so projected columns never wait for a second grant while retaining the first,
   and typed native identities convert only after their allocation is charged.
 - **Deduplicator keyspaces.** Every key group decodes under the exact Arrow schema the restored
-  `DEDUPLICATE ON` expressions give it, one bounded group at a time, charged to bulk memory only
+  named key schema declares, one bounded group at a time, charged to bulk memory only
   while it converts. The restoring task admits a group's keys in cooperative units of 1,024 rows,
   yielding between them. The conversion holds the keyspace as the runtime holds a
   restored one, every key normalized in an expiry map, which is how a key the archive holds twice is
@@ -841,7 +841,8 @@ The coordinator checks every archived branch key again against the schedule it i
 stages each compatible checkpoint on every node the schedule assigns it to, owner and replicas, branch
 lifecycles first. It skips, and the report later warns about, a section whose entity the schedule
 does not hold or holds under another schema fingerprint, and a window whose restored processor is not
-the archived window model or whose branch incarnation is not the one the restored lifecycle holds. A
+the archived window model or whose branch incarnation is not the one the restored lifecycle holds,
+and a deduplicator branch whose incarnation is not that one. A
 WASM save is staged under the guest-state generation the restored schedule names for its branch.
 `WITHOUT SOURCE OFFSETS` stages no Kafka offsets, and `WITHOUT STATE` stages nothing.
 
@@ -1079,9 +1080,10 @@ As the domain starts:
   its own. A restored row lives exactly as long as the parametrizer partition holds its branch: the
   partition restores each branch's incarnation and last activity from its own archived registry, and
   the relay deletes the row when the partition removes the branch, never by a lifetime of its own.
-- A deduplicator branch holds every archived key, normalized as the restored `DEDUPLICATE ON`
+- A deduplicator branch holds every archived key, normalized as the restored `DEDUPLICATE ON SCHEMA`
   expressions key it, with the time it was first seen in the source cluster, so a key expires its
-  `MAX TIME` after that first sighting.
+  `MAX TIME` after that first sighting. A branch whose incarnation differs from its restored
+  lifecycle's starts without keys.
 - A window branch task re-admits the archived rows in admission order, which rebuilds every aggregate
   structure, sketches included, and then restores each linear histogram's pending delayed removals.
   A branch whose incarnation differs from its restored lifecycle's starts its window empty.
@@ -1372,7 +1374,7 @@ restored schedule remains the restore planner's contract, exercised by the publi
   branch and partition offset is the same. The native metadata restore scenario also restarts the
   restored owner and replicas, preserves their placements and exact stored values, and checks later
   Kafka input and isolated output for both tenants. `just test-native-metadata-restore-repeat`
-  qualifies its three-node example ten consecutive times with concurrency four and no retries; each
+  qualifies its three-node example ten consecutive times with no retries; each
   attempt keeps its source revision, source patch, scenario output and node logs under
   `target/native-metadata-restore`, and only ten passing examples produce a completion record.
 - The guest-save scenario uses two 40 MiB branch saves on one and three nodes. It measures every

@@ -149,14 +149,14 @@ Feature: SQS message metadata
       CREATE SQS QUEUE INGESTOR sqs_in FROM sqs_main QUEUE 'redelivered_{{test_id}}.fifo'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO ordinary INHERIT ALL WHERE metadata.receive_count = (1 AS U32)
+        TO ordinary INHERIT ALL WHERE metadata.receive_count = (CAST::< U32 >(1))
           UNPARAMETRIZED FLUSH IMMEDIATE
         TO retries INHERIT ALL
           SET message_id = metadata.message_id, sent_at = metadata.sent_at,
             receive_count = metadata.receive_count, first_received_at = metadata.first_received_at,
             group_id = metadata.group_id, deduplication_id = metadata.deduplication_id,
             sequence_number = metadata.sequence_number, sender_id = metadata.sender_id
-          WHERE metadata.receive_count >= (2 AS U32)
+          WHERE metadata.receive_count >= (CAST::< U32 >(2))
           UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION retried TO retries;
       """

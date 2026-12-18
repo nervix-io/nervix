@@ -30,7 +30,7 @@ Feature: Stateful inference resource and declaration identity
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
-        STATE SCHEMA running_state INITIALIZE { total = [1 AS F32, 10 AS F32] } SAVE { total = 'state_out' <tensor_type>[2] }
+        STATE SCHEMA running_state INITIALIZE { total = [CAST::< F32 >(1), CAST::< F32 >(10)] } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET score = score FLUSH IMMEDIATE;
@@ -216,7 +216,7 @@ Feature: Stateful inference resource and declaration identity
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
-        STATE SCHEMA running_state INITIALIZE { total = [10 AS F32, 100 AS F32] } SAVE { total = 'state_out' <tensor_type>[2] }
+        STATE SCHEMA running_state INITIALIZE { total = [CAST::< F32 >(10), CAST::< F32 >(100)] } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET score = score FLUSH IMMEDIATE;

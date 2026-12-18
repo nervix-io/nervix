@@ -250,6 +250,7 @@ pub(crate) enum ChoiceControl {
     EmitterStateField,
     EmitterErrorRelay,
     EmitterErrorField,
+    DeduplicatorKeySchema,
     ProcessorInputRelay,
     ProcessorParametrizer,
     ProcessorStateRelay,
@@ -344,6 +345,7 @@ impl ChoiceControl {
             | Self::EmitterStateField
             | Self::EmitterErrorRelay
             | Self::EmitterErrorField => CreateKind::Model(ModelKind::Emitter),
+            Self::DeduplicatorKeySchema => CreateKind::Model(ModelKind::Deduplicator),
             Self::ProcessorInputRelay
             | Self::ProcessorParametrizer
             | Self::ProcessorStateRelay
@@ -472,6 +474,7 @@ struct ChoiceControls {
     emitter_state_field: ChoiceControlSignals,
     emitter_error_relay: ChoiceControlSignals,
     emitter_error_field: ChoiceControlSignals,
+    deduplicator_key_schema: ChoiceControlSignals,
     processor_input_relay: ChoiceControlSignals,
     processor_branch: ChoiceControlSignals,
     processor_state_relay: ChoiceControlSignals,
@@ -553,6 +556,7 @@ impl ChoiceControls {
             emitter_state_field: ChoiceControlSignals::new(),
             emitter_error_relay: ChoiceControlSignals::new(),
             emitter_error_field: ChoiceControlSignals::new(),
+            deduplicator_key_schema: ChoiceControlSignals::new(),
             processor_input_relay: ChoiceControlSignals::new(),
             processor_branch: ChoiceControlSignals::new(),
             processor_state_relay: ChoiceControlSignals::new(),
@@ -634,6 +638,7 @@ impl ChoiceControls {
             ChoiceControl::EmitterStateField => self.emitter_state_field,
             ChoiceControl::EmitterErrorRelay => self.emitter_error_relay,
             ChoiceControl::EmitterErrorField => self.emitter_error_field,
+            ChoiceControl::DeduplicatorKeySchema => self.deduplicator_key_schema,
             ChoiceControl::ProcessorInputRelay => self.processor_input_relay,
             ChoiceControl::ProcessorParametrizer => self.processor_branch,
             ChoiceControl::ProcessorStateRelay => self.processor_state_relay,
@@ -1675,10 +1680,11 @@ impl CreateSignals {
                 ChoiceTarget::Schema,
                 "Select a domain before choosing a schema",
             ),
-            ChoiceControl::CodecSchema => self.domain_question(
-                ChoiceTarget::Schema,
-                "Select a domain before choosing a schema",
-            ),
+            ChoiceControl::CodecSchema | ChoiceControl::DeduplicatorKeySchema => self
+                .domain_question(
+                    ChoiceTarget::Schema,
+                    "Select a domain before choosing a schema",
+                ),
             ChoiceControl::CodecWireSchema => {
                 let target = match self
                     .codec

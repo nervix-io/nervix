@@ -153,7 +153,7 @@ Feature: Web console execution graph
         SET tenant = message.tenant, user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE DEDUPLICATOR notification_forwarder FROM notifications
-        DEDUPLICATE ON input.tenant, input.user_id
+        DEDUPLICATE ON SCHEMA notification INHERIT ALL
         MAX TIME 10m
         PARAMETRIZED BY by_tenant_user
         TO validated_notifications

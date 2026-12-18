@@ -45,7 +45,7 @@ Feature: Parametrized branch expiration
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR passthrough FROM reingested_notifications
-        DEDUPLICATE ON input.user_id
+        DEDUPLICATE ON SCHEMA notification INHERIT ALL
         MAX TIME 10m
         PARAMETRIZED BY by_reproject_notifications
         TO projected_notifications
@@ -134,7 +134,7 @@ Feature: Parametrized branch expiration
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE DEDUPLICATOR passthrough FROM notifications
-        DEDUPLICATE ON input.user_id
+        DEDUPLICATE ON SCHEMA notification INHERIT ALL
         MAX TIME 10m
         PARAMETRIZED BY by_http_notifications
         TO projected_notifications
@@ -283,9 +283,15 @@ Feature: Parametrized branch expiration
       | 1            |
       | 3            |
 
-  Scenario Outline: Deduplicator suppression survives branch expiration and re-creation
+  # Each branch has a deduplicator of its own, which ends with the branch. When the partition removes
+  # an idle branch, the next record of its key starts a new branch with a new deduplicator, although
+  # MAX TIME is far from over. Both branches receive the same user_id, so a key one branch's
+  # deduplicator holds never drops the other's record. Each record carries its own visit number: a
+  # repeat that passed, or a record that did not, names itself.
+  @branch_deduplicator_history
+  Scenario Outline: An expired branch takes its deduplicator and its keys with it on <cluster_size> nodes with <replica_count> replicas
     Given branch expiration scan interval is configured as "100ms"
-    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -293,86 +299,81 @@ Feature: Parametrized branch expiration
       """
     When these Plexus commands are executed on the leader node
       """
-      CREATE SCHEMA notification (
-        user_id I64
+      CREATE SCHEMA visit ( tenant STRING, user_id I64, visit I64 );
+      CREATE WIRE JSON SCHEMA visit_wire MODE STRICT (
+        tenant string, user_id integer, visit integer
       );
-
-      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (
-        user_id integer
-      );
-
-      CREATE WIRE JSON CODEC notification_codec
-        FROM WIRE SCHEMA notification_wire
-        TO SCHEMA notification;
-
-      CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-
-      CREATE IF NOT EXISTS PARAMETRIZER by_suppressed_users SCHEMA user_id_branch TTL 500ms MAX BRANCHES 1024 EVICT LRU;
-
-      CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_suppressed_users;
-
-      CREATE RELAY projected_notifications SCHEMA notification PARAMETRIZED BY by_suppressed_users;
-
-      CREATE VHOST edge http-{{test_id}}.example.com;
-
-      CREATE HTTP ENDPOINT http_notifications_endpoint
-        ON edge
-        PATH '/ingest';
-
-      CREATE HTTP ENDPOINT INGESTOR http_notifications
-        FROM http_notifications_endpoint MODE NO ACK
-        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications
-        INHERIT ALL
-        PARAMETRIZED BY by_suppressed_users
-        SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
-
-      CREATE DEDUPLICATOR suppress_users FROM notifications
-        DEDUPLICATE ON input.user_id
-        MAX TIME 10m
-        PARAMETRIZED BY by_suppressed_users
-        TO projected_notifications
-        INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
-
-      CREATE SUBSCRIPTION projected_notifications_subscription TO projected_notifications;
-
+      CREATE WIRE JSON CODEC visit_codec FROM WIRE SCHEMA visit_wire TO SCHEMA visit;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 3s MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY visits SCHEMA visit PARAMETRIZED BY by_tenant;
+      CREATE RELAY first_visits SCHEMA visit PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge expired-keys-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/visits';
+      CREATE HTTP ENDPOINT INGESTOR visit_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visit_codec
+        TO visits INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA remember_users_key (user_id I64);
+      CREATE DEDUPLICATOR remember_users FROM visits
+        DEDUPLICATE ON SCHEMA remember_users_key INHERIT user_id MAX TIME 10m PARAMETRIZED BY by_tenant
+        TO first_visits INHERIT ALL FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observed TO first_visits;
       START;
       """
-    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/ingest"
+    When http payload is posted to node "node-1" with host "expired-keys-{{test_id}}.example.com" path "/visits"
       """
-      {"user_id":42}
+      {"tenant":"acme","user_id":10,"visit":1}
       """
-    Then the relay subscription receives a payload
+    And http payload is posted to node "node-1" with host "expired-keys-{{test_id}}.example.com" path "/visits"
       """
-      "user_id":42
+      {"tenant":"beta","user_id":10,"visit":1}
       """
-    Then within "30s" node "node-1" eventually reports describe relay as "not exists"
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      DESCRIBE RELAY notifications WHERE (user_id = 42);
+      "tenant":"acme" | "visit":1
+      "tenant":"beta" | "visit":1
       """
-    And the relay subscription does not receive a payload within "500ms"
-    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/ingest"
+    And within "60s" node "node-1" eventually reports describe relay as "not exists"
       """
-      {"user_id":42}
+      DESCRIBE RELAY visits WHERE (tenant = 'acme');
       """
-    Then the relay subscription does not receive a payload within "1s"
-    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/ingest"
+    And within "60s" node "node-1" eventually reports describe relay as "not exists"
       """
-      {"user_id":7}
+      DESCRIBE RELAY visits WHERE (tenant = 'beta');
       """
-    Then the relay subscription receives a payload
+    # Each new branch lets the same user_id through once, and drops its repeat again.
+    When http payload is posted to node "node-1" with host "expired-keys-{{test_id}}.example.com" path "/visits"
       """
-      "user_id":7
+      {"tenant":"acme","user_id":10,"visit":2}
+      """
+    And http payload is posted to node "node-1" with host "expired-keys-{{test_id}}.example.com" path "/visits"
+      """
+      {"tenant":"beta","user_id":10,"visit":2}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"acme" | "visit":2
+      "tenant":"beta" | "visit":2
+      """
+    When http payload is posted to node "node-1" with host "expired-keys-{{test_id}}.example.com" path "/visits"
+      """
+      {"tenant":"acme","user_id":10,"visit":3}
+      """
+    And http payload is posted to node "node-1" with host "expired-keys-{{test_id}}.example.com" path "/visits"
+      """
+      {"tenant":"acme","user_id":11,"visit":4}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"acme" | "visit":4
       """
 
-    # Replicated-state reattach is node-local: the in-memory store lives on the
-    # processor's owner. Cross-node behavior is covered by the schedule
-    # movement scenario in cluster_scheduling.feature.
     Examples:
-      | cluster_size |
-      | 1            |
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 0             |
+      | 3            | 1             |
 
   Scenario Outline: Reorderer LRU eviction drops the least recently used branch task
     Given branch expiration scan interval is configured as "100ms"

@@ -39,7 +39,7 @@ fn an_election_and_its_endpoints_racing_the_owners_pass() {
     shuttle::future::block_on(async {
         let cluster = ModeledCluster::start();
         let mut session = cluster.publication.follow();
-        cluster.leader.send_replace(Some(node("node-2")));
+        cluster.leader.send_replace(Some(tenure("node-2", 2)));
         cluster.endpoints.send_modify(|known| {
             known.insert(node("node-2"), advertised("node-2"));
         });
@@ -91,15 +91,15 @@ fn a_burst_that_changes_nothing() {
             let leader = cluster.leader.clone();
             let endpoints = cluster.endpoints.clone();
             async move {
-                leader.send_replace(Some(node("node-1")));
+                leader.send_replace(Some(tenure("node-1", 1)));
                 endpoints.send_modify(|known| {
                     known.insert(node("node-1"), advertised("node-1"));
                 });
                 endpoints.send_modify(|known| {
                     known.insert(node("node-2"), advertised("node-2"));
                 });
-                leader.send_replace(Some(node("node-1")));
-                leader.send_replace(Some(node("node-2")));
+                leader.send_replace(Some(tenure("node-1", 1)));
+                leader.send_replace(Some(tenure("node-2", 2)));
             }
         });
         // The check subscribed before the burst began, and it reads before each wait: the owner
@@ -108,7 +108,9 @@ fn a_burst_that_changes_nothing() {
         loop {
             nervix_primitives::task::consume_budget().await;
             let current = publications.borrow_and_update().clone();
-            let settled = current == Some(Leadership::Remote(advertised("node-2")));
+            let settled = current.as_ref().is_some_and(|observation| {
+                observation.leadership == Leadership::Remote(advertised("node-2"))
+            });
             published.push(current);
             if settled {
                 break;
@@ -166,7 +168,7 @@ fn a_session_subscribing_during_a_change() {
         cluster.endpoints.send_modify(|known| {
             known.insert(node("node-2"), advertised("node-2"));
         });
-        cluster.leader.send_replace(Some(node("node-2")));
+        cluster.leader.send_replace(Some(tenure("node-2", 2)));
         let mut session = cluster.publication.follow();
         let subscribing =
             nervix_primitives::task::spawn(async move { told_until_the_end(&mut session).await });

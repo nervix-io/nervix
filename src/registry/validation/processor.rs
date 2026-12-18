@@ -16,30 +16,30 @@ use ahash::{HashMap, HashSet, HashSetExt};
 use error_stack::Report;
 use meticulous::ResultExt;
 use nervix_models::{
-    Assignment, AssignmentTarget, CorrelationTimeoutAction, CreateCorrelator, CreateDeduplicator,
-    CreateGenerator, CreateInferencer, CreateLookup, CreateSchema, CreateWindowProcessor,
-    DomainName, Expression, FieldName, FlushPolicy, ModelIndex, ModelKind, ModelName, NodeRef,
-    ProcessorOutput, ProcessorOutputs, RelayName, RouteConstruction, SchemaField, SchemaName,
-    parse_duration_text,
+    CorrelationTimeoutAction, CreateCorrelator, CreateDeduplicator, CreateGenerator,
+    CreateInferencer, CreateLookup, CreateSchema, CreateWindowProcessor, DomainName, Expression,
+    FieldName, FlushPolicy, ModelIndex, ModelKind, ModelName, NodeRef, ProcessorOutput,
+    ProcessorOutputs, RelayName, RouteConstruction, SchemaField, SchemaName, parse_duration_text,
 };
 use nervix_vm::{
-    CompileBinding, CompileOptions, OutputMode, SemanticScopePolicy,
+    CompileBinding, CompileOptions, DeclaredResult, OutputMode, SemanticScopePolicy,
     compile_program_with_options_for_bindings_with_sensitivity,
-    infer_set_expr_types_for_bindings_with_udfs, lower_finalized_output_filter,
-    lower_generated_route, lower_route_construction, lower_set_only_route,
-    lower_transforming_route,
-    window::{WindowSketchConfig, lower_window_assignments, referenced_field_refs},
+    infer_set_expr_types_for_bindings_with_udfs, lower_assignment_value,
+    lower_declared_route_construction, lower_finalized_output_filter, lower_generated_route,
+    lower_route_construction, lower_set_only_route, lower_transforming_route,
+    program::{FieldRef, Program},
+    window::{WindowSketchConfig, referenced_field_refs},
 };
-use petgraph::{graph::DiGraph, prelude::NodeIndex};
+use petgraph::prelude::NodeIndex;
 
 mod deduplicator_key;
 mod sketch;
 
-pub(in crate::registry) use deduplicator_key::deduplicator_key_types;
+use deduplicator_key::validate_deduplicator_key;
 
 use crate::registry::{
     error::RegistryError,
-    graph::{ActiveNode, EdgeKind, expect_kind},
+    graph::expect_kind,
     validation::{
         expression::{
             LookupHashMapRewriteResult, collect_program_field_refs, lookup_hash_map_bindings,
@@ -53,7 +53,7 @@ use crate::registry::{
             schema_sensitivity_for_internal_schema, writable_binding_for_internal_schema,
         },
         vm::{BRANCH_NAMESPACE, INNER_OUTPUT_NAMESPACE, udf_compile_options},
-        window_route::validate_window_route_types,
+        window_route::{WindowOutputSchema, validate_window_route_types},
         wire::schema_for_ack_model,
     },
 };
@@ -67,8 +67,6 @@ pub(in crate::registry) struct ModelValidationContext<'location, 'models> {
 pub(in crate::registry) fn processor_input_schemas<'inputs, 'models>(
     context: ModelValidationContext<'_, 'models>,
     indices: &HashMap<NodeRef, NodeIndex>,
-    graph: &mut DiGraph<ActiveNode, EdgeKind>,
-    source: NodeIndex,
     inputs: &'inputs nervix_models::ProcessorInputs,
     relation: &str,
 ) -> Result<Vec<(&'inputs RelayName, &'models CreateSchema)>, Report<RegistryError>> {
@@ -100,7 +98,7 @@ pub(in crate::registry) fn processor_input_schemas<'inputs, 'models>(
                 ),
             }));
         }
-        let input = expect_kind(
+        expect_kind(
             domain,
             identifier,
             models,
@@ -108,8 +106,6 @@ pub(in crate::registry) fn processor_input_schemas<'inputs, 'models>(
             from_relay,
             ModelKind::Relay,
         )?;
-        graph.add_edge(input, source, EdgeKind::RequiredBy);
-        graph.add_edge(input, source, EdgeKind::SendsTo);
 
         let input_schema = schema_for_ack_model(domain, identifier, models, from_relay)?;
         if let Some(reference_schema) = reference_schema {
@@ -407,13 +403,8 @@ fn validate_window_processor_output(
         identifier,
         models,
     } = context;
-    let aggregate = lower_window_assignments(&output.construction).map_err(|reason| {
-        Report::new(RegistryError::InvalidModel {
-            domain: domain.as_str().to_string(),
-            identifier: identifier.as_str().to_string(),
-            reason: format!("window output '{}' is invalid: {reason}", output.relay),
-        })
-    })?;
+    let window_output = WindowOutputSchema::new(output_schema);
+    let aggregate = window_output.lower(context, output)?;
     if aggregate.inner.demands().is_empty() {
         return Err(Report::new(RegistryError::InvalidModel {
             domain: domain.as_str().to_string(),
@@ -495,7 +486,7 @@ fn validate_window_processor_output(
         output,
         &aggregate.inner,
         processor,
-        output_schema,
+        &window_output,
         input_schema,
         branch_schema,
     )?;
@@ -708,18 +699,17 @@ pub(in crate::registry) fn ensure_processor_output_flush_policies(
     Ok(())
 }
 
-pub(in crate::registry) fn add_processor_output_edges(
+/// Refuses a node that declares no route, or a route into a relay the domain does not have.
+pub(in crate::registry) fn ensure_processor_output_relays(
     domain: &DomainName,
     identifier: &ModelName,
     models: &ModelIndex,
     indices: &HashMap<NodeRef, NodeIndex>,
-    graph: &mut DiGraph<ActiveNode, EdgeKind>,
-    source: NodeIndex,
     outputs: &ProcessorOutputs,
 ) -> Result<(), Report<RegistryError>> {
     ensure_processor_outputs_declared(domain, identifier, outputs)?;
     for output in outputs.outputs() {
-        let output_node = expect_kind(
+        expect_kind(
             domain,
             identifier,
             models,
@@ -727,8 +717,6 @@ pub(in crate::registry) fn add_processor_output_edges(
             &output.relay,
             ModelKind::Relay,
         )?;
-        graph.add_edge(output_node, source, EdgeKind::RequiredBy);
-        graph.add_edge(source, output_node, EdgeKind::SendsTo);
     }
     Ok(())
 }
@@ -1104,7 +1092,7 @@ pub(in crate::registry) fn ensure_deduplicator_key_compiles(
             reason: "deduplicator input requires at least one input relay".to_string(),
         }));
     };
-    deduplicator_key_types(domain, identifier, models, deduplicator, primary_schema)?;
+    validate_deduplicator_key(domain, identifier, models, deduplicator, primary_schema)?;
     Ok(())
 }
 
@@ -1257,9 +1245,11 @@ pub(in crate::registry) fn validate_correlator_output(
             ),
         }));
     }
-    let parsed = lower_route_construction(
+    let output_arrow_schema = arrow_schema_for_internal_schema(output_schema);
+    let parsed = lower_declared_route_construction(
         &output.construction,
         SemanticScopePolicy::write_only("output"),
+        &output_arrow_schema,
     )
     .map_err(|reason| {
         Report::new(RegistryError::InvalidModel {
@@ -1297,7 +1287,6 @@ pub(in crate::registry) fn validate_correlator_output(
             reason: "correlator right input requires at least one input relay".to_string(),
         }));
     };
-    let output_arrow_schema = arrow_schema_for_internal_schema(output_schema);
     let mut bindings = vec![
         readonly_binding_for_internal_schema("left", left_schema),
         readonly_binding_for_internal_schema("right", right_schema),
@@ -1425,21 +1414,18 @@ fn validate_correlator_timeout_action(
     ensure_internal_schema_compatibility(domain, identifier, input_schema, target_schema, relation)
 }
 
-pub(in crate::registry) fn add_correlation_timeout_action_edges(
+/// Refuses a timeout action that sends to a relay the domain does not have.
+pub(in crate::registry) fn ensure_correlation_timeout_relay(
     domain: &DomainName,
     identifier: &ModelName,
     models: &ModelIndex,
     indices: &HashMap<NodeRef, NodeIndex>,
-    graph: &mut DiGraph<ActiveNode, EdgeKind>,
-    source: NodeIndex,
     action: &CorrelationTimeoutAction,
 ) -> Result<(), Report<RegistryError>> {
     let CorrelationTimeoutAction::SendTo { relay } = action else {
         return Ok(());
     };
-    let relay = expect_kind(domain, identifier, models, indices, relay, ModelKind::Relay)?;
-    graph.add_edge(relay, source, EdgeKind::RequiredBy);
-    graph.add_edge(source, relay, EdgeKind::CorrelationTimeout);
+    expect_kind(domain, identifier, models, indices, relay, ModelKind::Relay)?;
     Ok(())
 }
 
@@ -1472,22 +1458,11 @@ pub(in crate::registry) fn ensure_inferencer_input_mappings(
         let Some(expression) = mapping.expression() else {
             continue;
         };
-        let target = FieldName::parse("mapped_tensor").map_err(|error| {
-            Report::new(RegistryError::InvalidModel {
-                domain: domain.as_str().to_string(),
-                identifier: identifier.as_str().to_string(),
-                reason: format!("invalid inferencer mapping target: {error}"),
-            })
-        })?;
-        let parsed = lower_route_construction(
-            &RouteConstruction {
-                assignments: vec![Assignment {
-                    target: AssignmentTarget::bare(target.clone()),
-                    value: expression.clone(),
-                }],
-                ..RouteConstruction::default()
-            },
+        let expected_type = mapping.schema.message_type().arrow_data_type();
+        let value = lower_assignment_value(
+            expression,
             SemanticScopePolicy::read_write("input", "input"),
+            DeclaredResult::Type(&expected_type),
         )
         .map_err(|reason| {
             Report::new(RegistryError::InvalidModel {
@@ -1496,6 +1471,13 @@ pub(in crate::registry) fn ensure_inferencer_input_mappings(
                 reason: format!("inference input '{}' is invalid: {reason}", mapping.tensor),
             })
         })?;
+        let parsed = Program::single_assignment(
+            FieldRef {
+                relay: "input".to_owned(),
+                field: "mapped_tensor".to_owned(),
+            },
+            value,
+        );
         let inferred = {
             let mapping_input = infer_set_expr_types_for_bindings_with_udfs(
                 &parsed,
@@ -1524,7 +1506,6 @@ pub(in crate::registry) fn ensure_inferencer_input_mappings(
                 reason: format!("inference input '{}' produced no value", mapping.tensor),
             }));
         };
-        let expected_type = mapping.schema.message_type().arrow_data_type();
         sensitive |= inferred.sensitive;
         if inferred.data_type != expected_type || inferred.nullable {
             return Err(Report::new(RegistryError::IncompatibleSchema {

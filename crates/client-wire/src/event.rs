@@ -187,6 +187,24 @@ pub struct LeadershipObserved {
     pub leadership: Leadership,
 }
 
+/// The serving leader has confirmed its write lease after a refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaderWriteReady;
+
+impl LeaderWriteReady {
+    pub fn encode(
+        &self,
+        limits: &SessionLimits,
+    ) -> Result<EncodedFrame<ServerFrame>, Report<WireEncodeError>> {
+        let mut encoder = Encoder::new(limits.frame_bytes(), limits);
+        let ready = wire::LeaderWriteReady::create(encoder.fbb(), &wire::LeaderWriteReadyArgs {});
+        finish_server_message(
+            encoder,
+            EncodedUnion::new(wire::ServerBody::LeaderWriteReady, ready),
+        )
+    }
+}
+
 impl LeadershipObserved {
     pub fn encode(
         &self,

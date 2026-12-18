@@ -45,6 +45,206 @@ Feature: NATS emission
       | 1            | 0             |
       | 3            | 1             |
 
+  # A NATS client receives at most its own max_message_size. A server whose greeting announces a
+  # larger max_payload, as one whose limit was raised, is refused as soon as it greets the client,
+  # before the client logs in, and the emitter using the client stops at once with a client error
+  # naming both sizes. It opens no further connection and publishes nothing.
+  @nats_receive_limit
+  Scenario Outline: A NATS emitter stops with a client error when its server announces a larger max_payload than its client allows at connect
+    Given NATS is running
+    And a NATS endpoint the scenario controls is configured
+    And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And client "observer" is connected to the leader node
+    And NATS subject "announced_connect_out_{{test_id}}" is observed
+    When the controlled NATS endpoint forwards with an advertised maximum of 8192 bytes
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge announced-connect-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE NATS CLIENT emitter_client
+        CONFIG { 'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1024 };
+      CREATE NATS SUBJECT EMITTER output FROM events
+        TO emitter_client SUBJECT 'announced_connect_out_{{test_id}}'
+        MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "20s" client "observer" receives a runtime error containing "announced a maximum message size of 8192 bytes, configured maximum is 1024 bytes"
+    And the controlled NATS endpoint accepts no further connection within "5s"
+    When http payload is posted to host "announced-connect-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":1}
+      """
+    Then the observed broker does not receive a payload within "3s"
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
+  # The first server announces exactly the client's max_message_size, which the client accepts.
+  # When the server comes back announcing more, as after a restart with a larger limit, the
+  # client's reconnection is refused as soon as the server greets it, and the emitter stops at once
+  # with a client error naming both sizes. It opens no further connection and publishes nothing
+  # more.
+  @nats_receive_limit
+  Scenario Outline: A NATS emitter stops with a client error when its server announces a larger max_payload than its client allows on reconnect
+    Given NATS is running
+    And a NATS endpoint the scenario controls is configured
+    And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And client "observer" is connected to the leader node
+    And NATS subject "announced_reconnect_out_{{test_id}}" is observed
+    When the controlled NATS endpoint forwards with an advertised maximum of 1024 bytes
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge announced-reconnect-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE NATS CLIENT emitter_client
+        CONFIG { 'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1024 };
+      CREATE NATS SUBJECT EMITTER output FROM events
+        TO emitter_client SUBJECT 'announced_reconnect_out_{{test_id}}'
+        MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "20s" DESCRIBE EMITTER "output" on the leader node contains
+      """
+      status: OK
+      """
+    When http payload is posted to host "announced-reconnect-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":1}
+      """
+    Then the observed broker receives a payload
+      """
+      {"seq":1}
+      """
+    When the controlled NATS endpoint goes down
+    Then the controlled NATS endpoint refuses a client that reconnects
+    When the controlled NATS endpoint forwards with an advertised maximum of 8192 bytes
+    Then within "20s" client "observer" receives a runtime error containing "announced a maximum message size of 8192 bytes, configured maximum is 1024 bytes"
+    And the controlled NATS endpoint accepts no further connection within "5s"
+    When http payload is posted to host "announced-reconnect-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":2}
+      """
+    Then the observed broker does not receive a payload within "3s"
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
+  # A server can announce a new max_payload on an open connection, in an updated INFO. One that
+  # announces exactly the client's max_message_size changes nothing. One that announces more is
+  # refused at once: the emitter using the client stops with a client error naming both sizes,
+  # opens no further connection and publishes nothing more.
+  @nats_receive_limit
+  Scenario Outline: A NATS emitter stops with a client error when its server announces a larger max_payload than its client allows in an updated INFO
+    Given NATS is running
+    And a NATS endpoint the scenario controls is configured
+    And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And client "observer" is connected to the leader node
+    And NATS subject "announced_info_out_{{test_id}}" is observed
+    When the controlled NATS endpoint forwards with an advertised maximum of 512 bytes
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge announced-info-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE NATS CLIENT emitter_client
+        CONFIG { 'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1024 };
+      CREATE NATS SUBJECT EMITTER output FROM events
+        TO emitter_client SUBJECT 'announced_info_out_{{test_id}}'
+        MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "20s" DESCRIBE EMITTER "output" on the leader node contains
+      """
+      status: OK
+      """
+    When http payload is posted to host "announced-info-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":1}
+      """
+    Then the observed broker receives a payload
+      """
+      {"seq":1}
+      """
+    When the controlled NATS endpoint sends each connected client an updated INFO announcing a maximum of 1024 bytes
+    And http payload is posted to host "announced-info-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":2}
+      """
+    Then the observed broker receives a payload
+      """
+      {"seq":2}
+      """
+    When the controlled NATS endpoint sends each connected client an updated INFO announcing a maximum of 8192 bytes
+    Then within "20s" client "observer" receives a runtime error containing "announced a maximum message size of 8192 bytes, configured maximum is 1024 bytes"
+    And the controlled NATS endpoint accepts no further connection within "5s"
+    When http payload is posted to host "announced-info-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":3}
+      """
+    Then the observed broker does not receive a payload within "3s"
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
   @nats_stream_pub_ack @nats_stream_message_id
   Scenario Outline: A NATS STREAM emitter confirms publication and the stream deduplicates a repeated message ID
     Given Kafka is running

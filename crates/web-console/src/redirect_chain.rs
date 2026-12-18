@@ -1,17 +1,16 @@
-//! The consoles a backup download or a restore was sent to since it last paused.
+//! The consoles the session, a backup download or a restore was sent to since it last paused.
 //!
 //! Layer: edges.
-//! - **Owns.** Telling a redirect back to a console the transfer already reached since its last
-//!   pause, which makes the transfer pause before it follows.
+//! - **Owns.** Telling a redirect back to a console its follower already reached since its last
+//!   pause, which makes the follower pause before it goes there.
 //! - **Depends on.** Console addresses as the redirects and the session name them.
-//! - **Must not know.** Sockets, timers, frames or what a transfer carries.
+//! - **Must not know.** Sockets, timers, frames or what a connection carries.
 //!
-//! A transfer follows a redirect to the leader or to the node that retains an archive at once, so
-//! a download that starts at one node and ends at another pays no wait. Two nodes whose views of
-//! the leader or of the holder disagree for a moment can send a transfer back and forth, though,
-//! and a transfer bounded by time rather than by a count of attempts would bounce between them
-//! until its time ran out. A redirect back to a console reached since the last pause therefore
-//! pauses first, as an election does, and the views have time to agree.
+//! The session follows a redirect to the leader at once, and a transfer one to the leader or to the
+//! node that retains an archive, so neither pays a wait for an address it was just given. Two nodes
+//! whose views of the leader or of the holder disagree for a moment can send a follower back and
+//! forth, though, and nothing would end that but the views agreeing. A redirect back to a console
+//! reached since the last pause therefore pauses first, and the views have time to agree.
 
 use std::collections::BTreeSet;
 
@@ -26,23 +25,23 @@ fn console_of(address: &str) -> String {
     }
 }
 
-/// When a transfer makes its next attempt.
+/// When the follower of a redirect connects again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NextAttempt {
-    /// At once, at a console the transfer has not reached since it last paused.
+    /// At once, at a console it has not reached since it last paused.
     AtOnce,
     /// After the pause between attempts.
     AfterPause,
 }
 
-/// The consoles a transfer reached since it last paused, its current one included. They are
+/// The consoles one follower reached since it last paused, its current one included. They are
 /// consoles of the cluster's nodes, so the set holds at most one entry per node.
 pub(crate) struct RedirectChain {
     reached: BTreeSet<String>,
 }
 
 impl RedirectChain {
-    /// A chain whose transfer starts at `console`, when the console knows one.
+    /// A chain whose follower starts at `console`, when the page knows one.
     pub(crate) fn starting_at(console: Option<&str>) -> Self {
         let mut chain = Self {
             reached: BTreeSet::new(),
@@ -51,7 +50,7 @@ impl RedirectChain {
         chain
     }
 
-    /// The transfer was sent to `console`: at once when it has not reached that console since it
+    /// The follower was sent to `console`: at once when it has not reached that console since it
     /// last paused, and after a pause when it has.
     pub(crate) fn follow(&mut self, console: &str) -> NextAttempt {
         if self.reached.insert(console_of(console)) {
@@ -60,8 +59,7 @@ impl RedirectChain {
         NextAttempt::AfterPause
     }
 
-    /// The transfer paused and makes its next attempt at `console`, so the chain starts again
-    /// there.
+    /// The follower paused, or was served, at `console`, so the chain starts again there.
     pub(crate) fn paused_at(&mut self, console: Option<&str>) {
         self.reached.clear();
         if let Some(console) = console {

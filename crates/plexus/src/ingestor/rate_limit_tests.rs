@@ -81,7 +81,7 @@ fn a_clause_keeps_its_counts_and_period_as_written() {
 fn clauses_keep_their_written_order_and_read_back_canonically() {
     let statement = kafka(
         "RATE LIMIT 4 PER 1s BURST 1 RATE LIMIT 60 PER 1m BURST 3 RATE LIMIT 1KiB OF \
-         payload.bytes - (10 AS U64) PER 10s BURST 2KiB",
+         payload.bytes - (CAST::<U64>(10)) PER 10s BURST 2KiB",
     );
     let limits = rate_limits(&statement);
     let counts: Vec<_> = limits
@@ -96,7 +96,7 @@ fn clauses_keep_their_written_order_and_read_back_canonically() {
     assert!(
         canonical.contains(
             "MODE NO ACK RATE LIMIT 4 PER 1s BURST 1 RATE LIMIT 60 PER 1m BURST 3 RATE LIMIT 1KiB \
-             OF payload.bytes - 10 AS U64 PER 10s BURST 2KiB ON QUIESCE SUSPEND"
+             OF payload.bytes - CAST::<U64>(10) PER 10s BURST 2KiB ON QUIESCE SUSPEND"
         ),
         "{canonical}"
     );

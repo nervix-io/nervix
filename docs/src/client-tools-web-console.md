@@ -37,18 +37,20 @@ connected to leader 'node-2'
 The console reports the leader each time its session connects, so the notice appears again when
 the session reconnects: after a lost connection, after a reply that breaks the session contract, or
 after a leader change. During a leader change the node that led keeps the console's session open
-until it knows which node won, then sends the console straight there. A reconnect keeps the session's place: the console connects again where the
-redirect took it, selects its domain, attaches its clock, restores its subscription tabs and
-attaches its transaction again, and then sends its pending commands under their execution
-references.
+until it knows which node won, then sends the console straight there, and the console goes at once.
+A reconnect keeps the session's place: the console connects again where the redirect took it, selects
+its domain, attaches its clock, restores its subscription tabs and attaches its transaction again, and
+then sends its pending commands under their execution references.
 
 The browser page stays at the URL you opened, while its session and upload requests follow the
 leader's advertised console URL. Later reconnects keep using that destination until another
-redirect changes it. If the redirect has no leader console URL, the console prints a topology
-notice and retries its current destination. It reports the same reason once while it retries and
-prints another notice if the reason changes. Once the console reports a successful connection, a
-later interruption can show the same notice again. Configure each node's advertised console address
-so the browser can reach it after a leadership change.
+redirect changes it. While the node it reached knows no leader, or does not know the leader's console
+URL yet, the console stays connected there and holds what needs the leader until the node names one.
+It prints a topology notice when its session opens without a leader, and when a command you submit has
+to wait for one. It reports the same reason once and prints another notice if the reason changes. Once
+the console reports a successful connection, a later interruption can show the same notice again.
+Configure each node's advertised console address so the browser can reach it after a leadership
+change.
 
 ### How The Console Paces Itself
 
@@ -62,11 +64,35 @@ opening it uses each value's declared default.
 - A lost connection is opened again after `--web-console-retry-backoff`, 250 milliseconds by
   default, and each further failed attempt doubles the wait up to `--web-console-retry-max-backoff`,
   five seconds by default. A connection that opened starts that sequence again.
+- A redirect to the leader's console is followed at once. One that leads back to a console the
+  session already reached since it was last served or last waited takes that wait first, so two nodes
+  that disagree about the leader for a moment cannot send the console back and forth without a pause.
 - When a connection fails before it opens, the console asks `GET /console/auth` whether the
   credentials are still accepted, and waits `--web-console-connect-timeout`, three seconds by
   default, for the answer. A slow or failed answer keeps the credentials for the next attempt.
 - The REPL asks for completions once typing pauses for 50 milliseconds, so a burst of keystrokes
   sends one request.
+
+### What Ends The Console's Waits
+
+The console waits for an event wherever something can tell it that the wait is over. A pause of its
+own remains only where nothing can:
+
+| What waits | What ends the wait |
+| --- | --- |
+| The session, while no credentials are accepted | You sign in. |
+| A session whose connection was lost, or whose page cannot read its own address yet | A pause of the retry backoff: neither a node that does not answer nor the browser announces anything. |
+| A command, an inspection or the session's transaction, while no leader is known | The node says that it leads now, or redirects the console to the leader. |
+| A command whose outcome is unknown, or whose leader may not have confirmed its lease | The same events, the end of the connection, or a pause of the retry backoff: nothing announces that the outcome was recorded or the lease confirmed. |
+| A resource upload the server could not decide as the leader | The session names a leader, or, while it knows of one, a pause of the retry backoff. |
+| A restore or a download that was answered without a leader | The session names a leader, or, while it knows of one, the restoration backoff. It ends with the restore's retry validity or the archive's retention. |
+| A restore that is still applying, a transfer whose connection failed, or a download whose archive's node has no known console address | The restoration backoff, or the session naming a leader, whichever comes first. |
+| A subscription tab whose restoration was refused | What its refusal names: the server's announcement that it can be opened, the end of the session's transaction, or a pause of the restoration backoff when nothing announces the cause. |
+| A restore whose connection is full | The console looks again every 10 milliseconds: the browser reports the queued bytes only when asked. |
+
+The clock, the reconnect countdown of a graph node and the feed's `STALE` label are redrawn on timers
+because time itself changes what they show. A page whose tabs, commands and transfers wait for nothing
+runs no timer for them.
 
 ## Signing In
 
@@ -415,7 +441,9 @@ A deduplicator or reorderer form follows the junction form's contracts: it choos
 parametrizer, or none, before its input relays, offers additional inputs and its output, error
 and state relays under the same schema and parametrization rules, and keeps input predicates, collection
 bounds, materialized dependencies, and routes in visible order. It also edits its ordered
-`DEDUPLICATE ON` or `BY` expressions and its `MAX TIME` duration. Expressions can be added, removed,
+key construction and its `MAX TIME` duration. For a deduplicator, choose a key schema, list any
+fields to inherit, and enter the ordered field assignments. For a reorderer, enter the `BY`
+expressions. Assignments and expressions can be added, removed,
 and moved, and their written order is the key or ordering order the preview and the stored Model
 keep. The form requires at least one expression, reads each as a typed expression before the
 preview appears, and requires a duration, which it keeps exactly as typed. The registry reports a
@@ -695,13 +723,14 @@ schema changed, the refusal turns the tab **ended**, retaining its rows and the 
 offers the same **↻** resubscribe action as a subscription the server ended.
 
 Other restoration failures leave the tab **interrupted**. Each attempt reports its typed refusal,
-server diagnostics and next wait in that tab, preserving the REPL's history. Retry waits start at
-the node's `--web-console-restoration-backoff`, one second by default, and double up to its
-`--web-console-retry-max-backoff`, five seconds by default, while the session holds no
-transaction. The shared retry timer ticks at the restoration backoff and may add up to one tick to
-that minimum wait. Closing the waiting tab stops its retries and frees its name immediately. A
-replacement connection restores desired tabs immediately before reattaching a transaction and
-starts a fresh retry sequence.
+server diagnostics and what the tab waits for in that tab, preserving the REPL's history. When the
+server announces that the subscription can be opened, the console restores the tab at once. A tab that
+waits while the session holds a transaction is restored when that transaction ends. Only a refusal
+whose end nothing announces takes a pause, which starts at the node's
+`--web-console-restoration-backoff`, one second by default, and doubles up to its
+`--web-console-retry-max-backoff`, five seconds by default. Closing the waiting tab ends its wait and
+frees its name immediately. A replacement connection restores desired tabs immediately before
+reattaching a transaction and starts a fresh retry sequence.
 
 When a relay is redefined or removed, the server ends the subscriptions that read it. Such a tab
 turns **ended**: it keeps the rows it showed together with the reason, receives nothing more, and
@@ -766,10 +795,12 @@ to refresh it after another queued statement or a stale-preview refusal.
 Every persistent command keeps one execution reference while the browser waits, reconnects, or
 follows leadership. When its outcome is not known yet, the console repeats it on the open session
 after a wait that starts at the node's `--web-console-retry-backoff`, 250 milliseconds by default,
-and doubles to at most its `--web-console-retry-max-backoff`, five seconds by default. The command
+and doubles to at most its `--web-console-retry-max-backoff`, five seconds by default. It repeats the
+command at once when the node says that it leads again. The command
 keeps its position ahead of later held commands, while session messages continue to arrive. The
 selected domain, clock and relay tabs keep their existing attachments. A redirect or an ended
-connection triggers recovery; an uncertain reply alone leaves the connection open. A reply whose outcome names
+connection triggers recovery; an uncertain reply alone leaves the connection open, and so does an
+answer that no leader is known, which holds the command until the node names a leader. A reply whose outcome names
 another execution reference than its command's is a protocol violation: the console reports it with
 both references, takes nothing from that reply, neither its result nor its redirect, transaction or
 retry, and stops reading the connection. It reconnects as after a lost connection and sends the
@@ -980,8 +1011,9 @@ Files or a whole directory can be uploaded from the browser as a new version of 
 the selected domain. The successful upload result arrives after every current live node has
 verified and installed the version. A refusal by a node that could not act as the leader, such as a
 leader that could not confirm its lease, decided nothing: the dialog keeps uploading and sends the
-same files again, waiting as the console waits before reconnecting, until the upload completes or
-fails, or the dialog is closed. An upload moves no binding: models keep the version they pin
+same files again as soon as the console's session names a leader. While the session knows of a leader,
+it also sends them after the wait the console takes before reconnecting. It goes on until the upload
+completes or fails, or the dialog is closed, which ends a waiting upload at once. An upload moves no binding: models keep the version they pin
 until [`REBIND RESOURCE`](resources.md#rebinding-existing-models) moves them. Version contents and
 how nodes consume them are covered in [Resources](resources.md).
 
@@ -1016,9 +1048,10 @@ only later uses, so the release never cuts a download short: the 60 seconds only
 browser keeps the archive's memory for the page after handing it over.
 
 A download that fails in transport, stalls, or ends early starts again from the first byte after a
-pause of the node's `--web-console-restoration-backoff`, one second by default, for as long as the
-leader retains the archive: until the instant the backup's summary names, which the console
-compares with the browser's clock. Each frame must arrive within the node's
+pause of the node's `--web-console-restoration-backoff`, one second by default, or sooner when the
+console's session names a leader, for as long as the leader retains the archive: until the instant the
+backup's summary names, which the console compares with the browser's clock. A download answered
+without a leader waits for the session to name one. Each frame must arrive within the node's
 `--web-console-request-timeout`, two minutes by default. A redirect to the leader or to the node
 that retains the archive is followed at once, unless it sends the download back to a console it
 reached since its last pause, which pauses first. **Download again** retries a download that
@@ -1073,7 +1106,8 @@ message.
 A restore runs outside transactions, so the form refuses while the session holds one. Every attempt
 sends the same execution reference, statement, and archive: a lost connection or an unknown outcome
 streams the archive again, from its first byte, after a pause of the node's
-`--web-console-restoration-backoff`, until the leader answers. Once the reference's retry validity
+`--web-console-restoration-backoff`, until the leader answers. A restore answered without a leader is
+streamed again as soon as the console's session names one. Once the reference's retry validity
 ends without the outcome, the dialog reports it as unknown and names its execution reference: the
 cluster's committed `COMMAND_RETRY_VALIDITY`, 15 minutes by default, after the console issued the
 reference, when the leader no longer holds a restore under it. The connection must take each chunk,

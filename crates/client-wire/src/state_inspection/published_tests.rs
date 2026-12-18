@@ -66,7 +66,7 @@ fn published_section(
                 })
                 .assured("one typed key fits");
             vec![
-                field("key_1", ParseAsType::U64, false),
+                field("event_id", ParseAsType::U64, false),
                 field("key_2", ParseAsType::String, true),
                 field("seen_at", ParseAsType::Datetime, false),
             ]

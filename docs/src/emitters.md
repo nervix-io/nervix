@@ -1585,8 +1585,9 @@ Emitter expressions use the same typed surface as other runtime nodes:
 
 - arithmetic: `+`, `-`, `*`, `/`, `%`
 - comparisons and boolean logic: `=`, `!=`, `>`, `<`, `>=`, `<=`, `AND`, `OR`, `NOT`
-- explicit conversions: `expr AS TYPE`, and `TRY_CAST(expr AS TYPE)`, which yields a typed null
-  instead of failing the message
+- `CAST` converts a typed value and `PARSE` reads a value from text. Their `TRY_` forms yield
+  a typed null on conversion failure. Write the result type in a `::<TYPE>` argument in
+  `VALUES` and envelope expressions.
 - JSON extraction: `JSON_VALUE(doc, '$.path' AS TYPE)`, `TRY_JSON_VALUE(doc, '$.path' AS TYPE)`,
   and `JSON_EXISTS(doc, '$.path')`
 - built-ins: string, null-handling, numeric, regex, and contextual functions such as `lower`, `coalesce`, `abs`, `regexp_substr`, `now`, and `uuid_v4`
@@ -2364,7 +2365,7 @@ CREATE RABBITMQ QUEUE EMITTER notifications FROM events
   MANDATORY
   TIMESTAMP input.occurred_at
   PROPERTIES { 'content_type' = 'application/json', 'message_id' = input.id,
-               'priority' = 5 AS U8 }
+               'priority' = CAST::<U8>(5) }
   INHERIT ALL
   FLUSH IMMEDIATE;
 ```
@@ -2825,10 +2826,13 @@ either [NATS ingestor](ingestors.md#nats) reads what either emitter publishes to
 reads.
 
 Both emitters use the client's required [`max_message_size` receive limit](ingestors.md#nats).
-It covers handshake frames, server notices and JetStream replies. If a server sends an incoming
-frame above that limit, the client closes its connection and the emitter stops with a client
-error that reports the two sizes. The JetStream stream's separate rules still govern a publish
-the broker refuses as a record.
+It covers handshake frames, server notices and JetStream replies. A server that announces a
+`max_payload` larger than that limit is refused when a connection opens or reopens, before the
+client logs in, or when it announces the larger size on an open connection. If a server sends an
+incoming frame above that limit, the client closes its connection. Either way the emitter stops at
+once with a client error that reports the two sizes, opens no further connection and publishes
+nothing more. A server announcing exactly the client's limit is accepted. The JetStream stream's
+separate rules still govern a publish the broker refuses as a record.
 
 Both emitters use `ordered_repeats` with exact names. If `write_header` writes `Trace=one`,
 `Route=blue`, then `Trace=two`, those three headers travel in that order. A name such as `trace`
@@ -2870,7 +2874,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`max_payload exceeded`: record rejection |
 | Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, stops the instance using the client with a client error<br>commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>a core publish and its flush to the client's socket, not a server round trip: `timeout_ms`; unbounded when omitted |
-| Driver limits | Messages above the server's max_payload are rejected. |
+| Driver limits | Messages above the server's max_payload are rejected.<br>A server that announces a larger max_payload than the client's max_message_size, when a connection opens or later on an open connection, is refused, and the instance using the client stops with a client error naming both sizes. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
 
 See the [NATS SUBJECT capability and mirror reference](connector-capabilities.md#nats-subject-emit).
@@ -2962,7 +2966,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`text containing Permissions Violation for Subscription to`: misconfigured<br>`10059`: misconfigured<br>`no responders`: misconfigured<br>`10060`: misconfigured<br>`10054`: record rejection<br>`max_payload exceeded`: record rejection |
 | Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, stops the instance using the client with a client error<br>commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it<br>PubAck answers awaiting settlement: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the stream lookup: `ACK TIMEOUT`<br>a JetStream acknowledgement: `ACK TIMEOUT` |
-| Driver limits | Messages above the server's max_payload are rejected. |
+| Driver limits | Messages above the server's max_payload are rejected.<br>A server that announces a larger max_payload than the client's max_message_size, when a connection opens or later on an open connection, is refused, and the instance using the client stops with a client error naming both sizes. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [NATS STREAM capability and mirror reference](connector-capabilities.md#nats-stream-emit).
@@ -3818,7 +3822,7 @@ same resource and scope. Normal sensitivity rules apply to every expression, inc
 `CREATE` and `ALTER` check the mappings against the signal's table above: every key must be
 declared and have its exact type, and every required key must be mapped. Literal severities,
 identifiers and enum names are also checked against the declared value domains before the
-statement is accepted. For example, `(25 AS I32)` is outside the severity range even though it has
+statement is accepted. For example, `CAST::<I32>(25)` is outside the severity range even though it has
 the required type. Ranges that depend on a record's values, and a histogram's bucket cardinality,
 are checked while that record is encoded.
 
@@ -4074,7 +4078,7 @@ column, and a timestamp with nanosecond digits must fit the destination's declar
 The row follows the emitter's validation error arms, with the affected field identified.
 
 To write text such as `"41"` into a `UInt32` column, convert the value in the Plexus mapping with
-an expression such as `input.code AS U32`. Sending the text directly raises a validation error
+an expression such as `PARSE::<U32>(input.code)`. Sending the text directly raises a validation error
 such as `CLICKHOUSE TABLE VALUES column 'code': requires an explicit conversion from Utf8 to
 UInt32`, whose affected field is `clickhouse.code`; the message never quotes the value.
 The emitter refuses inferred Arrow types outside the supported domain before it starts. Those
@@ -4128,7 +4132,7 @@ CREATE POSTGRES TABLE EMITTER to_pg
   TO postgres_client TABLE 'my_table'
   MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
     "postgres_user_id" = input.user_id,
-    "postgres_now" = NOW() AS STRING,
+    "postgres_now" = CAST::<STRING>(NOW()),
     "postgres_action" = LOWER(input.action)
   } BATCH MAX MESSAGES 500 MAX SIZE 8MiB
   FLUSH EACH 10s MAX BATCH SIZE 1MiB;
@@ -4359,7 +4363,7 @@ CREATE MYSQL TABLE EMITTER to_mysql
   TO mysql_client TABLE 'my_table'
   MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
     "mysql_user_id" = input.user_id,
-    "mysql_now" = NOW() AS STRING,
+    "mysql_now" = CAST::<STRING>(NOW()),
     "mysql_action" = LOWER(input.action)
   } BATCH MAX MESSAGES 500 MAX SIZE 8MiB
   FLUSH EACH 10s MAX BATCH SIZE 1MiB;
@@ -4569,7 +4573,7 @@ CREATE MONGODB COLLECTION EMITTER to_mongodb
   TO mongodb_client COLLECTION 'my_collection'
   MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
     "mongodb_user_id" = input.user_id,
-    "mongodb_now" = NOW() AS STRING,
+    "mongodb_now" = CAST::<STRING>(NOW()),
     "mongodb_action" = LOWER(input.action)
   } BATCH MAX MESSAGES 500 MAX SIZE 8MiB
   FLUSH EACH 10s MAX BATCH SIZE 1MiB;
@@ -5051,7 +5055,7 @@ name, so `VALUES` may list them in any order:
   same element type.
 - A table column `VALUES` leaves out must be optional, and every row writes a null into it.
 - A required table column must be mapped from an expression that never produces a null. A field
-  declared `OPTIONAL`, `nullif(...)` and `TRY_CAST(...)` can produce one, so they are refused for a
+  declared `OPTIONAL`, `nullif(...)`, `TRY_CAST(...)`, and `TRY_PARSE(...)` can produce one, so they are refused for a
   required column even when no row carries a null; `coalesce(...)` with an argument that is never
   null maps a nullable value into a required column.
 - A table column whose nested values are required, such as a list whose elements are required, must

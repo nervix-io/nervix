@@ -391,6 +391,9 @@ Only a complete read reports the totals for the whole selection.
 
 An inspection shows state no more openly than a subscription shows the rows it delivers.
 
+Window inspection resolves aggregate arguments against the captured schedule. It uses that
+schedule's output schemas for any result conversion whose type comes from the assigned field.
+
 - A field declared sensitive, and a sensitive field of a branch key, is a redacted cell in every
   read, local or remote; text renders it as `"<masked>"`.
 - A value derived from a sensitive field is redacted like it: a deduplicator key expression, a

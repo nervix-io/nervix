@@ -721,8 +721,9 @@ own contract.
   `ARRAY` and `VEC` elements uses named list functions, with distinct names for list/list and
   list/scalar arithmetic. New list functions start with `list_` and have names distinct from
   window aggregates.
-- List element types and containers change through `AS` or `TRY_CAST` with the full target list
-  type. These casts preserve nesting depth. Use `list_reshape` to give a fixed array a new shape
+- List element types and containers change through `CAST`, `TRY_CAST`, `PARSE` or `TRY_PARSE`
+  with the full target list type, written or taken from a declared assignment. Conversions
+  preserve nesting depth. Use `list_reshape` to give a fixed array a new shape
   and `list_flatten` to remove one list level. Expressions share one declared-type grammar.
 - Nullability is part of the type contract: required uninitialized fields are errors, and optional
   uninitialized fields finalize as typed nulls.
@@ -2163,8 +2164,9 @@ and restarts a running Check, so set labels before the run you mean to keep.
   human agrees to that global adjustment; agreement to a temporary, per-job or per-change alignment
   does not count and is not sought. A concurrency a test's own contract fixes, such as a model
   checker's serial run, a Turmoil simulation, a Deloxide inventory's declared load or a benchmark's
-  measurement settings, is part of that test, not parallelism policy. [How much runs at
-  once](docs/src/developing-nervix.md#how-much-runs-at-once) lists what each place sets today.
+  measurement settings, is part of that test, not parallelism policy. `just validate-parallelism`
+  enforces the rule and checks the declarations in `tests/parallelism-contracts.toml`.
+  [How much runs at once](docs/src/developing-nervix.md#how-much-runs-at-once) lists what each place sets today.
 
 ### Finishing a change
 

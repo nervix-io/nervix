@@ -12,6 +12,7 @@
     nervix::layer(harness, reason = "inferencer state registry admission checks")
 )]
 
+use meticulous::ResultExt as _;
 use nervix_models::{CreateSchema, Model, ParseAsType, SchemaField};
 
 use super::*;
@@ -87,7 +88,7 @@ fn statement(inputs: &str, state: &str, outputs: &str) -> String {
 
 const READS: &str = ", 'carry_total' DENSE TENSOR<F32>[2] = state.total, 'carry-count' DENSE \
                      TENSOR<F32>[] = state.count";
-const INITIALIZE: &str = "INITIALIZE { total = [1 AS F32, 10 AS F32], count = ZEROS }";
+const INITIALIZE: &str = "INITIALIZE { total = [CAST::<F32>(1), CAST::<F32>(10)], count = ZEROS }";
 const SAVE: &str =
     "SAVE { total = 'next_total' DENSE TENSOR<F32>[2], count = 'next-count' DENSE TENSOR<F32>[] }";
 
@@ -290,12 +291,12 @@ fn an_initial_value_is_a_deterministic_constant_of_the_exact_field_type() {
             "INITIALIZE must be constant and read no fields",
         ),
         (
-            "[length(uuid_v4()) AS F32, 0 AS F32]",
+            "[CAST::<F32>(length(uuid_v4())), CAST::<F32>(0)]",
             "INITIALIZE must be deterministic and side-effect-free",
         ),
-        ("[1 AS F32]", "INITIALIZE gives state field 'total'"),
+        ("[CAST::<F32>(1)]", "INITIALIZE gives state field 'total'"),
         ("[1.0, 2.0]", "INITIALIZE gives state field 'total'"),
-        ("[1 AS F32, NULL]", "failed to type-check INITIALIZE"),
+        ("[CAST::<F32>(1), NULL]", "failed to type-check INITIALIZE"),
     ] {
         let error = refusal(&statement(
             READS,
@@ -310,7 +311,7 @@ fn an_initial_value_is_a_deterministic_constant_of_the_exact_field_type() {
     validate(&statement(
         READS,
         &paired(
-            "INITIALIZE { total = [-0.0 AS F32, 1 AS F32], count = 1 AS F32 }",
+            "INITIALIZE { total = [CAST::<F32>(-0.0), CAST::<F32>(1)], count = CAST::<F32>(1) }",
             SAVE,
         ),
         "",

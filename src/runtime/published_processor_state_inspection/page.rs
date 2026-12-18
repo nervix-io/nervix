@@ -120,9 +120,21 @@ impl PublishedPage {
             .checked_add(u64::from(fingerprint.is_some()))
             .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
         match (&branch.state, plan) {
-            (OpenState::Keys(generation), ReadPlan::Keys { max_time, .. }) => {
-                self.count_keys(&branch.key, generation, *max_time, now, cancellation)
-            }
+            (
+                OpenState::Keys(generation),
+                ReadPlan::Keys {
+                    max_time,
+                    masked_widths,
+                    ..
+                },
+            ) => self.count_keys(
+                &branch.key,
+                generation,
+                *max_time,
+                now,
+                masked_widths,
+                cancellation,
+            ),
             (OpenState::Window(source), ReadPlan::Window { plan, width, .. }) => {
                 let snapshot = source
                     .snapshot()?
@@ -345,15 +357,16 @@ impl PublishedPage {
     fn count_keys<'a>(
         &mut self,
         branch: &'a Option<BranchKey>,
-        generation: &'a Generation<Vec<PublishedDeduplicatorKey>>,
+        generation: &'a Generation<PublishedKeys>,
         max_time: std::time::Duration,
         now: Timestamp,
+        masked_widths: &[u64],
         cancellation: &Cancellation,
     ) -> ReadResult<CountedRows<'a>> {
         // The publication is oldest first. Expiry changes what can suppress a duplicate even when
         // no new input caused the owning task to prune its expired prefix yet.
         let mut expired = 0_usize;
-        for key in &generation.value {
+        for key in &generation.value.keys {
             cancellation
                 .check()
                 .change_context(ProcessorStatePageError::Admission)?;
@@ -371,22 +384,26 @@ impl PublishedPage {
         );
         self.resident
             .add_private(state_slots::<PublishedDeduplicatorKey>(
-                generation.value.capacity(),
+                generation.value.keys.capacity(),
             ));
-        for key in &generation.value {
+        for key in &generation.value.keys {
             cancellation
                 .check()
                 .change_context(ProcessorStatePageError::Admission)?;
             self.resident.add_private(key.key.state_allocation_bytes());
         }
         self.resident.add_private(generation.owner_bytes);
-        let active = &generation.value[expired..];
+        let active = &generation.value.keys[expired..];
         let skipped = self.skip_branch(branch, active.len())?;
         for key in active {
             cancellation
                 .check()
                 .change_context(ProcessorStatePageError::Admission)?;
-            self.count_bytes(key.key.estimated_bytes())?;
+            let bytes = key
+                .key
+                .estimated_bytes(masked_widths)
+                .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
+            self.count_bytes(bytes)?;
         }
         Ok(CountedRows::Keys {
             branch,
@@ -484,14 +501,22 @@ impl PublishedPage {
                 keys,
                 skipped,
             } => {
-                let ReadPlan::Keys { fields, .. } = plan else {
+                let ReadPlan::Keys {
+                    fields,
+                    masked_widths,
+                    ..
+                } = plan
+                else {
                     return Err(Report::new(ProcessorStatePageError::Columns));
                 };
                 for key in keys.iter().skip(skipped) {
                     cancellation
                         .check()
                         .change_context(ProcessorStatePageError::Admission)?;
-                    let bytes = key.key.estimated_bytes();
+                    let bytes = key
+                        .key
+                        .estimated_bytes(masked_widths)
+                        .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
                     let first = self.keys.is_empty();
                     let mut columns =
                         page_memory::fixed_columns(page_memory::slots::<i64>(1)?, 1, first)?;

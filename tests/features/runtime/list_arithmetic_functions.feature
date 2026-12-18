@@ -44,7 +44,7 @@ Feature: Explicit element-wise list arithmetic
               scaled = list_mul_scalar(input.items, input.scale),
               normalized = list_div_scalar(input.items, input.scale),
               absolute = list_abs(input.items),
-              selected = CASE WHEN input.id = 'unselected' THEN first(list_div_scalar(input.items, 0 AS <element>)) ELSE first(input.items) END
+              selected = CASE WHEN input.id = 'unselected' THEN first(list_div_scalar(input.items, CAST::< <element> >(0))) ELSE first(input.items) END
           FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION results_subscription TO results;
       START;
@@ -193,24 +193,24 @@ Feature: Explicit element-wise list arithmetic
       """
 
     Examples:
-      | cluster_size | vector_type | float_type | array_type    | wide_type     | nested_type   | expression                                       | reason                                                     |
-      | 1            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add(input.fixed, input.wide)                | requires equal ARRAY widths                                |
-      | 1            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add(input.items, input.other)               | requires exact matching element types                      |
-      | 1            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add_scalar(input.items, input.scale AS I32) | requires exact matching element types                      |
-      | 1            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add(input.items, input.scale)               | requires ARRAY or VEC input                                |
-      | 1            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add(input.nested, input.nested)             | requires numeric input                                     |
-      | 1            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | abs(input.items)                                 | requires numeric input                                     |
-      | 1            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | input.items + input.items                        | unsupported_binary                                         |
-      | 1            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_abs(input.secret)                           | would store sensitive data in a non-sensitive output field |
-      | 3            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add(input.fixed, input.wide)                | requires equal ARRAY widths                                |
-      | 3            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add(input.items, input.other)               | requires exact matching element types                      |
-      | 3            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add_scalar(input.items, input.scale AS I32) | requires exact matching element types                      |
-      | 3            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add(input.items, input.scale)               | requires ARRAY or VEC input                                |
-      | 3            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add(input.nested, input.nested)             | requires numeric input                                     |
-      | 3            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | abs(input.items)                                 | requires numeric input                                     |
-      | 3            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | input.items + input.items                        | unsupported_binary                                         |
-      | 3            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_abs(input.secret)                           | would store sensitive data in a non-sensitive output field |
-      | 1            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add(input.items, input.secret)              | would store sensitive data in a non-sensitive output field |
-      | 1            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add_scalar(input.items, input.secret_scale) | would store sensitive data in a non-sensitive output field |
-      | 3            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add(input.items, input.secret)              | would store sensitive data in a non-sensitive output field |
-      | 3            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add_scalar(input.items, input.secret_scale) | would store sensitive data in a non-sensitive output field |
+      | cluster_size | vector_type | float_type | array_type    | wide_type     | nested_type   | expression                                               | reason                                                     |
+      | 1            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add(input.fixed, input.wide)                        | requires equal ARRAY widths                                |
+      | 1            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add(input.items, input.other)                       | requires exact matching element types                      |
+      | 1            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add_scalar(input.items, CAST::< I32 >(input.scale)) | requires exact matching element types                      |
+      | 1            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add(input.items, input.scale)                       | requires ARRAY or VEC input                                |
+      | 1            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add(input.nested, input.nested)                     | requires numeric input                                     |
+      | 1            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | abs(input.items)                                         | requires numeric input                                     |
+      | 1            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | input.items + input.items                                | unsupported_binary                                         |
+      | 1            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_abs(input.secret)                                   | would store sensitive data in a non-sensitive output field |
+      | 3            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add(input.fixed, input.wide)                        | requires equal ARRAY widths                                |
+      | 3            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add(input.items, input.other)                       | requires exact matching element types                      |
+      | 3            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add_scalar(input.items, CAST::< I32 >(input.scale)) | requires exact matching element types                      |
+      | 3            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add(input.items, input.scale)                       | requires ARRAY or VEC input                                |
+      | 3            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add(input.nested, input.nested)                     | requires numeric input                                     |
+      | 3            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | abs(input.items)                                         | requires numeric input                                     |
+      | 3            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | input.items + input.items                                | unsupported_binary                                         |
+      | 3            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_abs(input.secret)                                   | would store sensitive data in a non-sensitive output field |
+      | 1            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add(input.items, input.secret)                      | would store sensitive data in a non-sensitive output field |
+      | 1            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add_scalar(input.items, input.secret_scale)         | would store sensitive data in a non-sensitive output field |
+      | 3            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add(input.items, input.secret)                      | would store sensitive data in a non-sensitive output field |
+      | 3            | VEC<I64>    | VEC<F64>   | ARRAY<I64, 2> | ARRAY<I64, 3> | VEC<VEC<I64>> | list_add_scalar(input.items, input.secret_scale)         | would store sensitive data in a non-sensitive output field |

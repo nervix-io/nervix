@@ -2344,6 +2344,7 @@ mod tests {
                 shutdown: StdArc::new(shutdown_tx),
                 parametrized: Vec::new(),
                 tasks: vec![task],
+                endpoint_intake: None,
                 domain_offsets: None,
             },
         );

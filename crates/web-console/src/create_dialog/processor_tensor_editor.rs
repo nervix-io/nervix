@@ -514,7 +514,7 @@ fn StateFieldEditor(signals: CreateSignals) -> impl IntoView {
                     })>"Constant"</button>
             </fieldset>
             <Show when=move || matches!(initial(), StateInitialDraft::Constant(_)) fallback=|| ()>
-                <label class="create-field"><span>"Constant of exactly the field's type, such as [0 AS F32, 1 AS F32]"</span>
+                <label class="create-field"><span>"Constant of exactly the field's type, such as [CAST::<F32>(0), CAST::<F32>(1)]"</span>
                     <textarea class="create-inferencer-state-constant"
                         prop:value=move || match initial() {
                             StateInitialDraft::Constant(text) => text,

@@ -23,16 +23,16 @@ use nervix_models::{
     CreateParametrizer, CreatePlacement, CreateReingestor, CreateRelay, CreateSchema,
     CreateSignalingProtocol, CreateVhost, CreateWasmProcessor, CreateWindowProcessor,
     CreateWireSchema, DeduplicatorName, DomainName, EmitterEntity, EmitterName, EndpointName,
-    ErrorArms, Expression, FieldName, FieldReference, FieldScope, FlushPolicy, IngestorEntity,
-    Inheritance, JsonType, JunctionName, KafkaConfigEntry, KafkaConsumerGroupName, KafkaEmitter,
-    KafkaIngestMode, KafkaIngestor, KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor,
-    KafkaTopicName, MaterializedRelayState, Model, ModelIndex, ModelKind, ModelName,
-    NodeParametrization, NodePlacement, NodeRef, NodeSchedule, ParametrizerName, ParseAsType,
-    PlacementPolicy, ProcessorInputs, ProcessorOutputs, ReingestorName, RelayName,
-    RelayParametrization, ResolvedParametrization, RetryPolicy, RouteParametrization,
-    ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName, SignalingProtocolOnConnect,
-    SignalingStep, SignalingWaitStep, SignalingWireFormat, VhostName, WindowBound,
-    WindowProcessorName, WireSchemaField, WireSchemaName,
+    ErrorArm, ErrorArmAction, ErrorArmBody, ErrorArms, ErrorClassSelector, Expression, FieldName,
+    FieldReference, FieldScope, FlushPolicy, IngestorEntity, Inheritance, JsonType, JunctionName,
+    KafkaConfigEntry, KafkaConsumerGroupName, KafkaEmitter, KafkaIngestMode, KafkaIngestor,
+    KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor, KafkaTopicName, MaterializedRelayState,
+    Model, ModelIndex, ModelKind, ModelName, NodeParametrization, NodePlacement, NodeRef,
+    NodeSchedule, ParametrizerName, ParseAsType, PlacementPolicy, ProcessorInputs,
+    ProcessorOutputs, ReingestorName, RelayName, RelayParametrization, ResolvedParametrization,
+    RetryPolicy, RouteParametrization, ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName,
+    SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep, SignalingWireFormat, VhostName,
+    WindowBound, WindowProcessorName, WireSchemaField, WireSchemaName,
 };
 use nonzero_ext::nonzero;
 
@@ -618,6 +618,21 @@ pub(in crate::registry) fn relay(name: &str, schema: &str) -> Model {
     })
 }
 
+/// Error arms that send every error to `relay`.
+pub(in crate::registry) fn arms_sending_to(relay: &str) -> ErrorArms {
+    ErrorArms::new(vec![ErrorArm {
+        class: ErrorClassSelector::Any,
+        where_clause: None,
+        body: ErrorArmBody::Handle(
+            ErrorArmAction::SendTo {
+                relay: named(relay),
+                assignments: Vec::new(),
+            }
+            .into(),
+        ),
+    }])
+}
+
 pub(in crate::registry) fn relay_parametrized_by(
     name: &str,
     schema: &str,
@@ -847,10 +862,17 @@ pub(in crate::registry) fn deduplicator(
         parametrized_by: NodeParametrization::parametrized_by(parametrizer_name_for_relay(
             from_relay,
         )),
-        deduplicate_on: vec![
-            nervix_plexus::parse_expression(&field.replace(&format!("{from_relay}."), "input."))
-                .expect("deduplicate expression must parse"),
-        ],
+        deduplicate_on: nervix_models::ProcessorKey {
+            schema: named("value_branch"),
+            inherit: None,
+            assignments: vec![nervix_models::Assignment {
+                target: nervix_models::AssignmentTarget::bare(named("value")),
+                value: nervix_plexus::parse_expression(
+                    &field.replace(&format!("{from_relay}."), "input."),
+                )
+                .expect("deduplicate assignment value must parse"),
+            }],
+        },
         max_time: max_time.to_string(),
         mode: AckMode::Attached,
         filter_where: None,

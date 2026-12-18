@@ -351,7 +351,7 @@ fn conversion_bulk_share<'a>(
 }
 
 /// The native keyspace checkpoint of one archived deduplicator branch, every key normalized as the
-/// restored branch task normalizes the values its `DEDUPLICATE ON` expressions produce.
+/// restored branch task normalizes the fields its key program constructs.
 ///
 /// Groups decode and admit one at a time. The resident keyspace grows under its restore metadata
 /// charge, and the checkpoint streams from it into a quota-owned file with a fixed bulk working
@@ -472,9 +472,10 @@ async fn convert_keyspace(
     let charge = VerifiedArchive::reserve_native_checkpoint_encoding(executor)
         .await
         .change_context(BranchStateRestoreError::Admission)?;
+    let incarnation = descriptor.incarnation;
     writer
         .encode_artifact(charge, move |output, cancellation| {
-            keys.write_checkpoint(output, cancellation)
+            keys.write_checkpoint(incarnation, output, cancellation)
                 .change_context(SnapshotStagingError::Encode)
         })
         .await

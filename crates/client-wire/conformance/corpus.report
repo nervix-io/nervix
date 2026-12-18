@@ -469,6 +469,8 @@ FIELD order_id U64 required public
 FIELD card STRING nullable sensitive
 FRAME server_ingestor_refused.nxsm
 REPLY 19 INGESTOR_REFUSED refusal=SchemaMismatch recovery=Retry message=str:6669656c6420276361726427206469666665727320696e2073656e7369746976697479
+FRAME server_leader_write_ready.nxsm
+EVENT LEADER_WRITE_READY
 FRAME server_notice_cluster_parameters.nxsm
 EVENT NOTICE level=Info kind=ClusterParameters message=str:636c757374657220706172616d657465727320636f6d6d6974746564206174207265766973696f6e2033
 FRAME server_notice_control_plane.nxsm

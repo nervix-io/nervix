@@ -297,7 +297,8 @@ Feature: Accepted work waits for internal CPU room
         ON ANY ERROR DROP
         TO accepted INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
         FLUSH IMMEDIATE;
-      CREATE DEDUPLICATOR unique_events FROM accepted DEDUPLICATE ON input.id MAX TIME 5m
+      CREATE IF NOT EXISTS SCHEMA unique_events_key (id STRING);
+      CREATE DEDUPLICATOR unique_events FROM accepted DEDUPLICATE ON SCHEMA unique_events_key INHERIT id MAX TIME 5m
         PARAMETRIZED BY tenants TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE REORDERER ordered_events FROM unique_events BY input.value MAX TIME 1ms
         PARAMETRIZED BY tenants TO ordered_events INHERIT ALL FLUSH IMMEDIATE;
