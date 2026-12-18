@@ -29,7 +29,6 @@ use nervix_models::{
 use nervix_primitives::sync::StdArc;
 use nervix_vm::window::{
     CompiledWindowDemand, WindowAggregateStorageKind, argument_snapshot_schema,
-    lower_window_assignments,
 };
 
 use crate::registry::{
@@ -275,22 +274,17 @@ fn window_state_schemas(
     let input_schema = schema_for_ack_model(domain, identifier, models, input_relay)?;
     let branch_schema = relay_branch_schema(domain, identifier, models, input_relay)?;
     let mut demands: Vec<CompiledWindowDemand> = Vec::new();
+    let context = ModelValidationContext {
+        domain,
+        identifier,
+        models,
+    };
     for output in window.output_routes.outputs() {
         let output_schema = schema_for_ack_model(domain, identifier, models, &output.relay)?;
         let output_schema = WindowOutputSchema::new(output_schema);
-        let aggregate =
-            lower_window_assignments(&output.construction, output_schema.arrow().as_ref())
-                .change_context_lazy(|| RegistryError::WindowRouteLower {
-                    domain: domain.clone(),
-                    processor: identifier.clone(),
-                    route: output.relay.clone(),
-                })?;
+        let aggregate = output_schema.lower(context, output)?;
         let compiled = compile_window_route(
-            ModelValidationContext {
-                domain,
-                identifier,
-                models,
-            },
+            context,
             output,
             &aggregate.inner,
             window,

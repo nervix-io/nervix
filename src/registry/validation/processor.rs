@@ -13,7 +13,7 @@
 )]
 
 use ahash::{HashMap, HashSet, HashSetExt};
-use error_stack::{Report, ResultExt as _};
+use error_stack::Report;
 use meticulous::ResultExt;
 use nervix_models::{
     CorrelationTimeoutAction, CreateCorrelator, CreateDeduplicator, CreateGenerator,
@@ -28,7 +28,7 @@ use nervix_vm::{
     lower_declared_route_construction, lower_finalized_output_filter, lower_generated_route,
     lower_route_construction, lower_set_only_route, lower_transforming_route,
     program::{FieldRef, Program},
-    window::{WindowSketchConfig, lower_window_assignments, referenced_field_refs},
+    window::{WindowSketchConfig, referenced_field_refs},
 };
 use petgraph::prelude::NodeIndex;
 
@@ -404,12 +404,7 @@ fn validate_window_processor_output(
         models,
     } = context;
     let window_output = WindowOutputSchema::new(output_schema);
-    let aggregate = lower_window_assignments(&output.construction, window_output.arrow().as_ref())
-        .change_context_lazy(|| RegistryError::WindowRouteLower {
-            domain: domain.clone(),
-            processor: identifier.clone(),
-            route: output.relay.clone(),
-        })?;
+    let aggregate = window_output.lower(context, output)?;
     if aggregate.inner.demands().is_empty() {
         return Err(Report::new(RegistryError::InvalidModel {
             domain: domain.as_str().to_string(),
