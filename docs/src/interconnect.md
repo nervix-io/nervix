@@ -3137,21 +3137,21 @@ superseded report cannot replace the mapping or move logical time backward. See
 ## HTTPS Listener Installation
 
 Every node's HTTPS listener presents the TLS VHOST certificates of the runtime revision that node
-applied, and it installs them before it reports that revision prepared. A command that creates,
-changes, or drops a VHOST confirms the installation with the typed management request
-`https_listener_installation`, which uses the reserved progress subquota and waits for its answer
-for as long as the asked incarnation lives; the command's completion deadline bounds the whole
-confirmation.
-The leader answers for itself in process and asks every other live process incarnation for its
-latest installation at or after the command's runtime revision. The answer names the answering
-incarnation and reports the installed revision, a failure with that node's own description, or that
-the revision is still pending.
+applied, and it installs them before it reports that revision prepared. The node records the
+listener's latest installation, the revision it was made for and whether it installed or failed
+with the node's own description, in its [application progress](#application-progress) record, in
+the same change as the revision it prepared or failed to prepare. A command that creates, changes,
+or drops a VHOST confirms the installation through a barrier over those records, like every
+[command barrier](./command-completion.md#all-live-node-barriers): it reads them through the
+reports the leader holds, the leader's view and the records it follows, and asks no node again on a
+timer.
 
-An answer from another incarnation, a transport failure, and a pending answer all leave that
-incarnation pending, and it is asked again every 250 milliseconds until the command's completion
-deadline. A failed installation ends the wait at once, so the command reports the failing node
-without waiting for the deadline. The request reads installation state and changes nothing, so a
-repeated or late request is harmless.
+An incarnation whose latest installation was made for the command's runtime revision, or a later
+one, answers the barrier: an installed one completes it, and a failed one ends the wait at once, so
+the command reports the failing node without waiting for its deadline. An incarnation whose latest
+installation was made for an earlier revision, or that has attempted none, is pending. A restarted
+incarnation starts with no installation and counts only once it installed in its new run. The
+command's completion deadline bounds the whole confirmation and is its only timer.
 [The `DYNAMIC` TLS Refresh](./resource-versions.md#the-dynamic-tls-refresh) defines what every
 listener presents and how a failed installation fails or rolls back the command.
 
@@ -3339,21 +3339,26 @@ follower uses the response only while its own Raft leader and term still match, 
 incarnation, with its own record, in the barrier. Failure to reach the leader leaves the command
 pending. This avoids conflicting completion sets when application health is asymmetric: a
 connected follower may still probe an unreachable peer successfully after the leader has retired
-that peer. Revision and HTTPS listener progress requests remain bound to the reported incarnation.
+that peer. Revision progress requests remain bound to the reported incarnation.
 
 Application progress is one record per process incarnation: the authoritative revision it applied,
 the runtime revisions it prepared and made ready, the runtime revision through which its
-domain clocks match the committed ones, and the newest runtime revision it failed to prepare with
-the reason it rendered. A phase is absent until the incarnation reaches a revision in it and only
-advances, and a new incarnation starts with every phase absent. A failure holds until the
-incarnation prepares that revision or a later one, and a failure of an earlier revision never
-replaces a later one. The consensus applied revision, the runtime applicator and the domain clock
-installer are the record's only writers. The clock installer also uses its local installed phase to open domain clock delivery
-with each remote authority through `domain_clock_attach`, ahead of graph readiness.
+domain clocks match the committed ones, the newest runtime revision it failed to prepare with
+the reason it rendered, and the latest installation of its HTTPS listener. A phase is absent until
+the incarnation reaches a revision in it and only advances, and a new incarnation starts with every
+phase absent and no installation. A failure holds until the incarnation prepares that revision or a
+later one, and a failure of an earlier revision never replaces a later one. An installation of a
+later revision replaces the one held, whether it installed or failed, and an earlier one never
+does. The consensus applied revision, the runtime applicator and the domain clock installer are the
+record's only writers. The runtime applicator records the listener's latest installation in the
+same change as the revision it prepared or failed to prepare, since the listener installs a
+revision just before its incarnation prepares it, so one report carries both. The clock installer
+also uses its local installed phase to open domain clock delivery with each remote authority through
+`domain_clock_attach`, ahead of graph readiness.
 
 Each node reports its record to the Raft leader it observes in an `application_progress`
-management progress request whenever its record changes, a phase advancing or a failure being
-recorded, or the leadership it observes changes. The
+management progress request whenever its record changes, a phase advancing or a failure or a
+listener installation being recorded, or the leadership it observes changes. The
 report carries the record and the leader and term it addressed. One report is in flight at a time
 and carries the newest record, so a burst of advances costs one report per round trip. The leader
 holds a report only when the connection's authenticated node is the node the report names and the
@@ -3361,15 +3366,15 @@ leader leads the addressed term, and answers `Accepted`, `NotLeader` or `Foreign
 learns of a leader only from that leader, which may lead a term before it observes that it does, so
 a node that observes no leader, or a term earlier than the addressed one, answers once it observes
 the addressed term or a later one, and `NotLeader` is final for the tenure the report addressed. The
-leader keeps the latest report of each incarnation, merges a late report without moving a phase
-back or taking an earlier failure, ends a held failure once a report prepared its revision, and
-keeps reports only from the incarnations its availability view holds live, besides the reporter. A
-barrier reads a report only for an incarnation its leader view names, so a late report from an
-earlier incarnation of that node completes nothing. A report stays owed until the leader of the
-tenure the node observes holds it. One that fails on the way is sent again when the link to the
-leader returns, as [Sending A Request Again](#sending-a-request-again) describes, and one the
-addressed node refused because it does not lead that tenure is owed to the next leader the node
-observes. A change of the observed leadership abandons the report in flight and owes the newest
+leader keeps the latest report of each incarnation, merges a late report without moving a phase back
+or taking an earlier failure or listener installation, ends a held failure once a report prepared
+its revision, and keeps reports only from the incarnations its availability view holds live, besides
+the reporter. A barrier reads a report only for an incarnation its leader view names, so a late
+report from an earlier incarnation of that node completes nothing. A report stays owed until the
+leader of the tenure the node observes holds it. One that fails on the way is sent again when the
+link to the leader returns, as [Sending A Request Again](#sending-a-request-again) describes, and
+one the addressed node refused because it does not lead that tenure is owed to the next leader the
+node observes. A change of the observed leadership abandons the report in flight and owes the newest
 record to the new leader. A report refused as another node's is a defect, logged at warning level
 and not repeated. A held report wakes the leader's barriers at once.
 
@@ -3382,8 +3387,9 @@ its own answer arrives first; the leader's own record travels in the leader's vi
 each change of it, so no barrier follows it separately. Each request names what its node holds, the view or the record the
 last answer carried, and the answering node holds the request until its answer would differ. The
 leader registers for a report, an advance of its own record, a change of its availability view and
-a change of its leadership before it reads its view, and the asked node for an advance or a recorded
-failure before it reads its record, so a change between the read and the wait answers the request.
+a change of its leadership before it reads its view, and the asked node for an advance, a recorded
+failure or a recorded listener installation before it reads its record, so a change between the
+read and the wait answers the request.
 A node answers a view request with nothing once it observes the addressed term, or a later one,
 without leading it, and holds one for a term it has not observed yet, as it holds such a report.
 One answer is in flight per exchange and carries the newest view or record, so a burst of reports
@@ -3400,8 +3406,8 @@ and counts in `nervix_interconnect_held_requests_total` rather than among the pr
 whose round trip is latency.
 Whatever the number of its waiting barriers, a node holds at most one view exchange and one record
 exchange on each peer connection, and at most one report on the connection to the leader, so at
-least five progress slots of every connection stay with `domain_clock_attach`,
-`https_listener_installation`, relay status and entity drain exchanges.
+least five progress slots of every connection stay with `domain_clock_attach`, relay status and
+entity drain exchanges.
 
 These progress shapes are part of the [wire contract](#wire-contract-and-payloads). A node of
 another wire contract is refused at join, so a cluster moves to them through a coordinated stop and
@@ -3620,7 +3626,7 @@ management connection or append on a replication connection.
 Typed-request observations are labeled by the subquota a request uses: operation `liveness` counts
 application health together with the other requests of that subquota, and operation `progress`
 counts replaceable domain-clock delivery
-and HTTPS listener installation probes, so their request counts, outcomes and latency can
+and application progress reports, so their request counts, outcomes and latency can
 be evaluated independently. Operation `branch_table` counts the reserved Commands page reads
 separately from shared placement requests. Only unary requests are counted there; a streamed
 response, such as a backup section fetch, appears in the bulk-transfer byte series. A client

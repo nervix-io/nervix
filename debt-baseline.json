@@ -5,7 +5,7 @@
   "functions_over_complexity_30": 106,
   "non_aws_lc_crypto": 60,
   "testing_feature_struct_fields": 0,
-  "timer_expectations": 60,
+  "timer_expectations": 58,
   "branch_inversion_sites": [
     "nervix_interconnect::runtime_state::BranchCheckpointPage::removed",
     "nervix_interconnect::state_inspection::MaterializedPartitionFilter::excluded",
@@ -152,8 +152,6 @@
     "crates/interconnect/src/connection/relay.rs | nervix_interconnect::connection::relay::{impl}::cancel_relay_until_resolved | async::sleep_until | A dropped delivery asks its receiver to cancel until the answer is terminal. https://app.clickup.com/t/86bd8220c",
     "src/application.rs | nervix_server::application::{impl}::run_with_tracing | async::sleep | Leader scheduling pass re-reads consensus, run evidence and registry every second. https://app.clickup.com/t/86bd9guau",
     "src/application.rs | nervix_server::application::{impl}::run_with_tracing | async::sleep | The scheduling pass delays its first read by a gossip interval. https://app.clickup.com/t/86bd9guau",
-    "src/application/completion.rs | nervix_server::application::completion::{impl}::wait_for_https_listener_installation | async::sleep | Asks each live node again on every heartbeat for confirmation of the HTTPS installation. https://app.clickup.com/t/86bd9grhd",
-    "src/application/completion.rs | nervix_server::application::completion::{impl}::wait_for_https_listener_installation | async::sleep | HTTPS installation wait has no leader view. plain sleep, no other wake. https://app.clickup.com/t/86bd9grhd",
     "src/application/domain_stop/drain.rs | nervix_server::application::domain_stop::drain::collect_stop_report | async::sleep | Asks every node for its teardown report until none is Pending. https://app.clickup.com/t/86bd9gqbz",
     "src/application/domain_stop/drain.rs | nervix_server::application::domain_stop::drain::collect_stop_report | async::sleep | Retries allocation of the report coordination identity when its counter cannot advance. https://app.clickup.com/t/86bd9gqbz",
     "src/application/domain_stop/drain.rs | nervix_server::application::domain_stop::drain::drain_stopping_domain | async::sleep | Paces the stop's drain rounds. https://app.clickup.com/t/86bd9gqbz",

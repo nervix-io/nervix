@@ -1048,9 +1048,6 @@ impl Application {
             &cluster,
             outward_tls.clone(),
         );
-        certificates
-            .register_installation_handler(&interconnect)
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
         let events = SessionEvents::new(settings.operational.session.notice_channel_capacity());
         let service = SessionServiceImpl {
             inner: Arc::new(SessionServiceInner {

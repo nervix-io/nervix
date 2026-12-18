@@ -268,6 +268,7 @@ fn shuttle_subscription_readiness_racing_registration_is_announced_once_after_re
             progress.fail_runtime(
                 REFUSED_REVISION,
                 "an application attempt failed".to_string(),
+                None,
             );
             let installing = {
                 let progress = progress.clone();
