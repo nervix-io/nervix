@@ -108,6 +108,70 @@ pub enum RemoteRuntimeValue {
     /// A `DURATION`, as its signed count of nanoseconds. It follows every earlier variant, so a
     /// stored or peer archive of one of those keeps its meaning.
     Duration(i64),
+    /// A `DECIMAL`, as its digits and unscaled bytes. It follows every earlier variant, so a stored
+    /// or peer archive of one of those keeps its meaning, and it is boxed, so no value of an earlier
+    /// variant grows.
+    Decimal(Box<RemoteDecimal>),
+}
+
+/// A `DECIMAL` value as a peer or a stored archive carries it: its digits and the little-endian two's
+/// complement bytes of its unscaled value, sign-extended to 32 bytes. Reading it back checks the
+/// digits against their bounds and the value against its digits.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct RemoteDecimal {
+    pub precision: u8,
+    pub scale: u8,
+    pub unscaled: [u8; 32],
+}
+
+impl RemoteDecimal {
+    /// The carried form of `value`.
+    pub fn of(value: crate::DecimalValue) -> Self {
+        let digits = value.digits();
+        Self {
+            precision: digits.precision(),
+            scale: digits.scale(),
+            unscaled: value.unscaled().to_le_bytes(),
+        }
+    }
+
+    /// The value this carried form holds, or why it holds none: digits outside their bounds, or
+    /// an unscaled value that does not fit them.
+    pub fn value(&self) -> Result<crate::DecimalValue, RemoteDecimalRefusal> {
+        let digits =
+            crate::DecimalDigits::new(u64::from(self.precision), u64::from(self.scale))
+                .map_err(RemoteDecimalRefusal::Digits)?;
+        crate::DecimalValue::new(crate::i256::from_le_bytes(self.unscaled), digits)
+            .map_err(RemoteDecimalRefusal::Value)
+    }
+}
+
+/// Why a carried `DECIMAL` holds no value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "reading a carried decimal is a pure check that refuses it without echoing it"
+    )
+)]
+pub enum RemoteDecimalRefusal {
+    #[error("its digits are out of bounds: {0}")]
+    Digits(#[source] crate::DecimalDigitsRefusal),
+    #[error("its value does not fit its digits: {0}")]
+    Value(#[source] crate::DecimalValueRefusal),
 }
 
 #[derive(
@@ -138,4 +202,8 @@ pub enum RemoteRuntimeElementValue {
     /// A `DURATION`, as its signed count of nanoseconds. It follows every earlier variant, so a
     /// stored or peer archive of one of those keeps its meaning.
     Duration(i64),
+    /// A `DECIMAL`, as its digits and unscaled bytes. It follows every earlier variant, so a stored
+    /// or peer archive of one of those keeps its meaning, and it is boxed, so no value of an earlier
+    /// variant grows.
+    Decimal(Box<RemoteDecimal>),
 }

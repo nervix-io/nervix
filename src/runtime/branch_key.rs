@@ -117,6 +117,7 @@ impl Serialize for CanonicalValueJson<'_> {
             RuntimeValue::String(value) => value.serialize(serializer),
             RuntimeValue::Datetime(value) => serializer.serialize_str(&value.to_rfc3339()),
             RuntimeValue::Duration(value) => serializer.serialize_str(&value.to_string()),
+            RuntimeValue::Decimal(value) => serializer.serialize_str(&value.to_string()),
             RuntimeValue::F32(value) => {
                 serialize_canonical_float(f64::from(value.into_inner()), serializer)
             }

@@ -544,6 +544,7 @@ pub enum Identifier {
     I64,
     Bool,
     Datetime,
+    Decimal,
     F32,
     F64,
     Udf,

@@ -213,6 +213,7 @@ enum ExactValue {
     String(String),
     Datetime(String),
     Duration(i64),
+    Decimal(nervix_models::RemoteDecimal),
     F32(u32),
     F64(u64),
     Array(Vec<ExactValue>),
@@ -234,6 +235,7 @@ impl ExactValue {
             RemoteRuntimeValue::String(v) => Self::String(v.clone()),
             RemoteRuntimeValue::Datetime(v) => Self::Datetime(v.clone()),
             RemoteRuntimeValue::Duration(v) => Self::Duration(*v),
+            RemoteRuntimeValue::Decimal(v) => Self::Decimal(**v),
             RemoteRuntimeValue::F32(v) => Self::F32(v.to_bits()),
             RemoteRuntimeValue::F64(v) => Self::F64(v.to_bits()),
             RemoteRuntimeValue::Array(values) => {
@@ -259,6 +261,7 @@ impl ExactValue {
             RemoteRuntimeElementValue::String(v) => Self::String(v.clone()),
             RemoteRuntimeElementValue::Datetime(v) => Self::Datetime(v.clone()),
             RemoteRuntimeElementValue::Duration(v) => Self::Duration(*v),
+            RemoteRuntimeElementValue::Decimal(v) => Self::Decimal(**v),
             RemoteRuntimeElementValue::F32(v) => Self::F32(v.to_bits()),
             RemoteRuntimeElementValue::F64(v) => Self::F64(v.to_bits()),
             RemoteRuntimeElementValue::Array(values) => {

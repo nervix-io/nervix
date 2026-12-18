@@ -252,6 +252,7 @@ pub(in crate::registry) fn ensure_codec_schema_compatibility(
     schema: &CreateSchema,
     encoding_rules: &[CodecEncodingRule],
 ) -> Result<(), Report<RegistryError>> {
+    ensure_codec_carries_no_decimal(domain, identifier, schema)?;
     let field_encodings = if let ResolvedCodecWireFormat::Syslog = wire_format {
         if !encoding_rules.is_empty() {
             return Err(Report::new(RegistryError::InvalidModel {
@@ -315,6 +316,25 @@ pub(in crate::registry) fn ensure_codec_schema_compatibility(
             }
         }
     }
+}
+
+/// Refuses a codec whose internal schema holds a `DECIMAL`, alone or as a list element, naming the
+/// first such field: no wire schema binds a decimal, and no JAQ or protobuf view shows one.
+fn ensure_codec_carries_no_decimal(
+    domain: &DomainName,
+    identifier: &ModelName,
+    schema: &CreateSchema,
+) -> Result<(), Report<RegistryError>> {
+    for field in &schema.fields {
+        if field.ty.holds_decimal() {
+            return Err(Report::new(RegistryError::CodecDecimalField {
+                domain: domain.clone(),
+                codec: identifier.clone(),
+                field: field.name.clone(),
+            }));
+        }
+    }
+    Ok(())
 }
 
 fn ensure_codec_jaq_programs(

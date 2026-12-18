@@ -449,6 +449,8 @@ impl<'a> InvalidOutputRows<'a> {
             VmTypedArray::Binary(array) => array.is_null(row),
             VmTypedArray::Datetime(array) => array.is_null(row),
             VmTypedArray::Duration(array) => array.is_null(row),
+            VmTypedArray::Decimal128(array) => array.is_null(row),
+            VmTypedArray::Decimal256(array) => array.is_null(row),
             VmTypedArray::Generic(array) => array.is_null(row),
         }
     }

@@ -144,6 +144,12 @@ pub(crate) enum CastRefusal {
     /// A `DURATION` and a value of another type, which no conversion joins.
     #[error("a DURATION converts to no other type, and no other type converts to a DURATION")]
     Duration,
+    /// A `DECIMAL` and a value of another type or of other digits, which no conversion joins.
+    #[error(
+        "a DECIMAL converts to no other type and to no DECIMAL of other digits, and no other type \
+         converts to a DECIMAL"
+    )]
+    Decimal,
     /// A list converted to a scalar type, `STRING` included.
     #[error("an ARRAY or VEC value converts only to an ARRAY or VEC type")]
     ListToScalar,
@@ -190,6 +196,13 @@ impl ConversionKind {
         }
         if value_register == RegisterType::Duration || target_register == RegisterType::Duration {
             return Err(CastRefusal::Duration);
+        }
+        // Arrow counts a decimal as a number, so the checks below would join it with every number.
+        // Only a conversion to its own exact type, which returned above, keeps a decimal.
+        if matches!(value_register, RegisterType::Decimal(_))
+            || matches!(target_register, RegisterType::Decimal(_))
+        {
+            return Err(CastRefusal::Decimal);
         }
         let value_is_number = value.is_numeric();
         let target_is_number = target.is_numeric();

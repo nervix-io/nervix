@@ -27,7 +27,7 @@ use arrow_data::transform::{Capacities, MutableArrayData};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 use error_stack::Report;
 use meticulous::OptionExt as _;
-use nervix_models::{RemoteRuntimeElementValue, RemoteRuntimeValue};
+use nervix_models::{DecimalValue, RemoteDecimal, RemoteRuntimeElementValue, RemoteRuntimeValue};
 use serde_json::Value as JsonValue;
 
 use super::{RuntimeRecordBatch, RuntimeRow, RuntimeSchemaError, RuntimeValue, arrow_body};
@@ -133,6 +133,18 @@ const JSON_FLOAT_TEXT_BYTES: u64 = 24;
 )]
 const DURATION_TEXT_BYTES: u64 = 39;
 
+/// The characters a decimal's canonical text holds beyond its precision's digits: a sign, the zero
+/// before the point of a decimal with no digit before it, and the point.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "canonical decimal text adds at most a minus sign, a leading zero and a point to \
+                  the precision's digits"
+    )
+)]
+const DECIMAL_TEXT_EXTRA_BYTES: u64 = 3;
+
 /// What converting one remote value into a runtime value takes, and what rendering that value's
 /// canonical JSON text takes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -151,6 +163,10 @@ enum RemoteValuePart<'a> {
     Text(&'a String),
     Datetime,
     Duration,
+    /// A decimal of the precision its remote form names, which bounds its canonical text.
+    Decimal {
+        precision: u8,
+    },
     Integer(i128),
     Float,
     Bool(bool),
@@ -172,6 +188,9 @@ impl<'a> RemoteValuePart<'a> {
             RemoteRuntimeValue::String(text) => Self::Text(text),
             RemoteRuntimeValue::Datetime(_) => Self::Datetime,
             RemoteRuntimeValue::Duration(_) => Self::Duration,
+            RemoteRuntimeValue::Decimal(decimal) => Self::Decimal {
+                precision: decimal.precision,
+            },
             RemoteRuntimeValue::F32(_) | RemoteRuntimeValue::F64(_) => Self::Float,
             RemoteRuntimeValue::Array(elements) | RemoteRuntimeValue::Vec(elements) => {
                 Self::List(elements)
@@ -193,6 +212,9 @@ impl<'a> RemoteValuePart<'a> {
             RemoteRuntimeElementValue::String(text) => Self::Text(text),
             RemoteRuntimeElementValue::Datetime(_) => Self::Datetime,
             RemoteRuntimeElementValue::Duration(_) => Self::Duration,
+            RemoteRuntimeElementValue::Decimal(decimal) => Self::Decimal {
+                precision: decimal.precision,
+            },
             RemoteRuntimeElementValue::F32(_) | RemoteRuntimeElementValue::F64(_) => Self::Float,
             RemoteRuntimeElementValue::Array(elements)
             | RemoteRuntimeElementValue::Vec(elements) => Self::List(elements),
@@ -223,6 +245,15 @@ impl<'a> RemoteValuePart<'a> {
                 json_text: DURATION_TEXT_BYTES.checked_add(2)?,
                 json_heap: grown_text_capacity(DURATION_TEXT_BYTES)?,
             }),
+            // A decimal's runtime value is boxed, and it renders as its canonical text, quoted.
+            Self::Decimal { precision } => {
+                let text = u64::from(*precision).checked_add(DECIMAL_TEXT_EXTRA_BYTES)?;
+                Some(ValueConversion {
+                    decoded_heap: std::mem::size_of::<DecimalValue>().arch_into(),
+                    json_text: text.checked_add(2)?,
+                    json_heap: grown_text_capacity(text)?,
+                })
+            }
             Self::Integer(value) => Some(ValueConversion {
                 decoded_heap: 0,
                 json_text: decimal_length(*value),
@@ -958,6 +989,18 @@ impl RuntimeValue {
                 growing: REMOTE_DATETIME_WRITER_CAPACITY,
             }),
             Self::Array(elements) | Self::Vec(elements) => RemoteFootprint::of_elements(elements),
+            // The remote decimal is boxed, and its archive writes the boxed value out of line
+            // behind the padding that aligns it.
+            Self::Decimal(_) => {
+                let archived = std::mem::size_of::<rkyv::Archived<RemoteDecimal>>()
+                    .checked_add(alignment_padding::<rkyv::Archived<RemoteDecimal>>())?;
+                Some(RemoteFootprint {
+                    heap: std::mem::size_of::<RemoteDecimal>().arch_into(),
+                    archived: archived.arch_into(),
+                    resolvers: 0,
+                    growing: 0,
+                })
+            }
             Self::U8(_)
             | Self::I8(_)
             | Self::U16(_)
@@ -1011,6 +1054,7 @@ impl RuntimeValue {
             | Self::Duration(_)
             | Self::F32(_)
             | Self::F64(_) => Some(0),
+            Self::Decimal(_) => Some(std::mem::size_of::<DecimalValue>().arch_into()),
         }
     }
 }

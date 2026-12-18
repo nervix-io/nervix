@@ -353,6 +353,10 @@ function typeName(fieldType: wire.FieldType | null): string {
       const list = member(type.shape(new wire.ListFieldType()) as wire.ListFieldType | null);
       return `LIST<${typeName(list.element())}>`;
     }
+    case wire.FieldTypeShape.DecimalFieldType: {
+      const decimal = member(type.shape(new wire.DecimalFieldType()) as wire.DecimalFieldType | null);
+      return `DECIMAL<${decimal.precision()},${decimal.scale()}>`;
+    }
     default:
       throw new Error(`undeclared field type shape ${type.shapeType()}`);
   }
@@ -454,6 +458,8 @@ function renderValue(cell: wire.Cell): string {
       return `datetime:${wide(value(new wire.DatetimeCell()).unixNanos())}`;
     case wire.CellValue.DurationCell:
       return `duration:${wide(value(new wire.DurationCell()).nanoseconds())}`;
+    case wire.CellValue.DecimalCell:
+      return `decimal:${hex(member(value(new wire.DecimalCell()).unscaledArray()))}`;
     case wire.CellValue.ListCell: {
       const list = value(new wire.ListCell());
       const elements: string[] = [];

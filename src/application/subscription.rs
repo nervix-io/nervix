@@ -144,6 +144,9 @@ pub(in crate::application) enum ExpectedSubscriptionLiteral {
     #[strum(serialize = "RFC3339 datetime string")]
     Datetime,
     Duration,
+    /// Decimal text that is a value of the field's digits.
+    #[strum(serialize = "decimal string")]
+    Decimal,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -982,6 +985,16 @@ pub(in crate::application) fn parse_subscription_literal(
                 }
             }
         }
+        // A decimal key value is written as text, as a datetime's is, and read exactly: text with
+        // more digits than the field holds is refused, never rounded.
+        (ParseAsType::Decimal(decimal), SubscriptionLiteral::String(v)) => {
+            match nervix_models::DecimalValue::read(v, decimal.digits()) {
+                Ok(value) => Ok(RuntimeValue::Decimal(Box::new(value))),
+                Err(cause) => Err(
+                    Report::new(cause).change_context(bad(ExpectedSubscriptionLiteral::Decimal))
+                ),
+            }
+        }
         (ParseAsType::Bool, SubscriptionLiteral::Bool(v)) => Ok(RuntimeValue::Bool(*v)),
         (ParseAsType::Duration, SubscriptionLiteral::Duration(v)) => Ok(RuntimeValue::Duration(*v)),
         (ParseAsType::U8, SubscriptionLiteral::Number(v)) => {
@@ -1086,6 +1099,7 @@ pub(in crate::application) fn parse_subscription_literal(
         }
         _ => Err(Report::new(bad(match ty {
             ParseAsType::String | ParseAsType::Datetime => ExpectedSubscriptionLiteral::String,
+            ParseAsType::Decimal(_) => ExpectedSubscriptionLiteral::Decimal,
             ParseAsType::Duration => ExpectedSubscriptionLiteral::Duration,
             ParseAsType::Bool => ExpectedSubscriptionLiteral::Boolean,
             ParseAsType::Array { .. } | ParseAsType::Vec { .. } => {

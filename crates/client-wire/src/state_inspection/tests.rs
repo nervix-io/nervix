@@ -952,10 +952,14 @@ fn every_render_stage_has_a_lossless_wire_variant_and_a_section_keeps_every_fiel
     };
     let unit = page.units[0].wasm.as_mut().assured("WASM facts");
     let mut fields = Vec::new();
-    for (index, ty) in ParseAsType::scalar_variants().iter().enumerate() {
+    // A guest declares no DECIMAL, so its description names every scalar type without parameters.
+    for (index, kind) in nervix_models::ScalarKind::ALL.into_iter().enumerate() {
+        let Some(ty) = kind.parameterless() else {
+            continue;
+        };
         fields.push(WasmGuestStateField {
             name: name(&format!("scalar_{index}")),
-            ty: ty.clone(),
+            ty,
             optional: index % 2 == 0,
         });
     }

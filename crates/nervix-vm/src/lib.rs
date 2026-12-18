@@ -50,6 +50,7 @@ mod cast;
 mod compiler;
 mod count;
 mod datetime;
+mod decimal;
 mod error;
 mod extremum;
 mod frontend;

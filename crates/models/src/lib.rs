@@ -38,6 +38,7 @@ mod database_settings;
 pub use data_plane_settings::*;
 mod domain_clock;
 mod domain_stop;
+mod decimal_type;
 mod duration_text;
 mod duration_value;
 mod emitter;
@@ -324,6 +325,11 @@ pub use domain_stop::{
     StopRequestId, StopWithdrawal,
 };
 pub use duration_text::{DurationTextError, DurationTextUnit, parse_duration_text};
+pub use decimal_type::{
+    DecimalBytesRefusal, DecimalDigits, DecimalDigitsRefusal, DecimalRescaleRefusal,
+    DecimalTextRefusal, DecimalType, DecimalUnscaledBytes, DecimalValue, DecimalValueRefusal,
+    DecimalWidth, compare_decimal_unscaled, compare_decimal_unscaled_i128, i256,
+};
 pub use duration_value::{
     DurationLiteralError, DurationLiteralPart, DurationLiteralUnit, DurationLiteralWord,
     DurationValue,
@@ -461,8 +467,9 @@ pub use quiesce::{
 pub use rebind_resource::{RebindResource, RebindResourceMembers, RebindResourceSelection};
 pub use relay_access::{RelayAccess, RelayStateRead, RelayStateReadWay, RelayWrite, RelayWriteWay};
 pub use remote::{
-    RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeElementValue,
-    RemoteRuntimeField, RemoteRuntimeRecordMetadata, RemoteRuntimeValue,
+    RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution, RemoteDecimal,
+    RemoteDecimalRefusal, RemoteRuntimeElementValue, RemoteRuntimeField,
+    RemoteRuntimeRecordMetadata, RemoteRuntimeValue,
 };
 pub use remote_branch_key::{
     BranchKeyFields, InheritedBranchKeyFields, InheritedRemoteBranchKey, RemoteBranchKey,
@@ -494,7 +501,7 @@ pub use scheduled_domain::{
 pub use schema::{
     AlterSchema, AlterSchemaError, AlterSchemaOperation, AlterWireSchema, AlterWireSchemaError,
     AlterWireSchemaOperation, AvroType, CborType, CreateAvroWireSchema, CreateCborWireSchema,
-    CreateJsonWireSchema, CreateSchema, CreateWireSchema, JsonType, ParseAsType, SchemaField,
+    CreateJsonWireSchema, CreateSchema, CreateWireSchema, JsonType, ParseAsType, ScalarKind, SchemaField,
     WireSchemaField, WireSchemaStrictness,
 };
 pub use schema_fingerprint::SchemaFingerprint;

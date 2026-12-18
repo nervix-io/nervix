@@ -11,16 +11,18 @@
 )]
 
 use arrow_array::{
-    Array, BinaryArray, BooleanArray, DurationNanosecondArray, FixedSizeListArray, Float32Array,
-    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, ListArray, RecordBatch,
-    StringArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Array, BinaryArray, BooleanArray, Decimal128Array, Decimal256Array, DurationNanosecondArray,
+    FixedSizeListArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    ListArray, RecordBatch, StringArray, TimestampNanosecondArray, UInt8Array, UInt16Array,
+    UInt32Array, UInt64Array,
 };
 use arrow_schema::DataType as ArrowDataType;
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{CellWriter, RowSchema, WireEncodeError};
 use nervix_models::{
-    DurationValue, FieldName, ParametrizerName, ParseAsType, SchemaField, Timestamp,
+    DecimalDigits, DecimalValue, DecimalWidth, DurationValue, FieldName, ParametrizerName,
+    ParseAsType, SchemaField, Timestamp, i256,
 };
 use thiserror::Error;
 
@@ -116,6 +118,16 @@ enum ArrowColumn<'a> {
     Bytes(&'a BinaryArray),
     Datetime(&'a TimestampNanosecondArray),
     Duration(&'a DurationNanosecondArray),
+    /// A decimal column of up to 38 digits, and the digits its values are read under.
+    Decimal128 {
+        array: &'a Decimal128Array,
+        digits: DecimalDigits,
+    },
+    /// A decimal column of more than 38 digits, and the digits its values are read under.
+    Decimal256 {
+        array: &'a Decimal256Array,
+        digits: DecimalDigits,
+    },
     FixedList {
         array: &'a FixedSizeListArray,
         element: Box<ArrowColumn<'a>>,
@@ -166,6 +178,16 @@ impl<'a> ArrowColumn<'a> {
             ParseAsType::Bytes => Self::Bytes(downcast(array)),
             ParseAsType::Datetime => Self::Datetime(downcast(array)),
             ParseAsType::Duration => Self::Duration(downcast(array)),
+            ParseAsType::Decimal(decimal) => match decimal.width() {
+                DecimalWidth::Bits128 => Self::Decimal128 {
+                    array: downcast(array),
+                    digits: decimal.digits(),
+                },
+                DecimalWidth::Bits256 => Self::Decimal256 {
+                    array: downcast(array),
+                    digits: decimal.digits(),
+                },
+            },
             ParseAsType::Array { element, .. } => {
                 let array: &FixedSizeListArray = downcast(array);
                 let element_nullable = match array.data_type() {
@@ -226,6 +248,8 @@ impl<'a> ArrowColumn<'a> {
             Self::Bytes(array) => array.is_null(index),
             Self::Datetime(array) => array.is_null(index),
             Self::Duration(array) => array.is_null(index),
+            Self::Decimal128 { array, .. } => array.is_null(index),
+            Self::Decimal256 { array, .. } => array.is_null(index),
             Self::FixedList { array, .. } => array.is_null(index),
             Self::List { array, .. } => array.is_null(index),
         }
@@ -282,6 +306,13 @@ impl<'a> ArrowColumn<'a> {
             Self::Duration(array) => {
                 writer.push_duration(DurationValue::from_nanoseconds(array.value(index)))
             }
+            Self::Decimal128 { array, digits } => {
+                let unscaled = i256::from_i128(array.value(index));
+                writer.push_decimal(Self::decimal(unscaled, *digits)?)
+            }
+            Self::Decimal256 { array, digits } => {
+                writer.push_decimal(Self::decimal(array.value(index), *digits)?)
+            }
             Self::FixedList { array, element } => {
                 let start = usize::try_from(array.value_offset(index))
                     .verified("Arrow validates fixed-list offsets as nonnegative");
@@ -311,6 +342,23 @@ impl<'a> ArrowColumn<'a> {
                 })
             }
         }
+    }
+}
+
+impl ArrowColumn<'_> {
+    /// The decimal of `digits` an unscaled integer of a decimal column is. Every decimal column was
+    /// held to its digits where it entered the node, and a value that still holds more digits is
+    /// refused rather than sent.
+    fn decimal(
+        unscaled: i256,
+        digits: DecimalDigits,
+    ) -> Result<DecimalValue, Report<WireEncodeError>> {
+        DecimalValue::new(unscaled, digits).map_err(|refusal| {
+            Report::new(refusal).change_context(WireEncodeError::InvalidValue {
+                field: "DecimalCell.unscaled",
+                kind: "decimal of its field's digits",
+            })
+        })
     }
 }
 
@@ -345,6 +393,7 @@ pub(crate) fn write_runtime_value(
             writer.push_datetime(Timestamp::from_unix_nanos(unix_nanos))
         }
         RuntimeValue::Duration(value) => writer.push_duration(*value),
+        RuntimeValue::Decimal(value) => writer.push_decimal(**value),
         RuntimeValue::Array(values) | RuntimeValue::Vec(values) => writer.push_list(|writer| {
             for value in values {
                 write_runtime_value(value, writer)?;
@@ -435,6 +484,14 @@ pub enum SubscriptionRowEncodingError {
         field: FieldName,
         expected: ParseAsType,
         actual: RuntimeValueKind,
+    },
+    /// A branch key's decimal of other digits than its field's type.
+    #[error("row {row} branch field `{field}` expects {expected}, found {actual}")]
+    BranchFieldDecimalDigits {
+        row: usize,
+        field: FieldName,
+        expected: nervix_models::DecimalType,
+        actual: nervix_models::DecimalType,
     },
     #[error(
         "row {row} branch field `{field}` has {actual} elements, expected fixed length {expected}"

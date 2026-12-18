@@ -274,6 +274,7 @@ impl PartialEq for BorrowedKey<'_> {
                 (Part::UInt64(a), Part::UInt64(b)) => a == b,
                 (Part::Datetime(a), Part::Datetime(b)) => a == b,
                 (Part::Duration(a), Part::Duration(b)) => a == b,
+                (Part::Decimal(a), Part::Decimal(b)) => a.as_ref() == b.as_ref(),
                 (Part::Float64(a), Part::Float64(b)) => {
                     OrderedFloat(f64::from_bits(a.to_native()))
                         == OrderedFloat(f64::from_bits(b.to_native()))
@@ -305,6 +306,7 @@ impl std::hash::Hash for BorrowedKey<'_> {
                 Part::Float64(value) => OrderedFloat(f64::from_bits(value.to_native())).hash(state),
                 Part::Utf8(value) => value.as_str().hash(state),
                 Part::Bytes(value) => value.as_slice().hash(state),
+                Part::Decimal(value) => value.as_ref().hash(state),
             }
         }
     }

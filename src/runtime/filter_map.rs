@@ -1359,9 +1359,12 @@ fn typed_emitter_headers(
             VmTypedArray::Datetime(values) => {
                 PropertyValue::Datetime(Timestamp::from_unix_nanos(non_null!(values)))
             }
+            // The registry refuses a header write of any of these types before the commit.
             VmTypedArray::Float32(_)
             | VmTypedArray::Float64(_)
             | VmTypedArray::Duration(_)
+            | VmTypedArray::Decimal128(_)
+            | VmTypedArray::Decimal256(_)
             | VmTypedArray::Generic(_)
             | VmTypedArray::Uninitialized { .. } => {
                 return Err(Report::new(EmitterHeaderError::ArgumentTypes));

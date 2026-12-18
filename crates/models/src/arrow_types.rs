@@ -25,7 +25,8 @@ use crate::{IngestorMetadataDeclaration, IngestorMetadataField, ParseAsType, Sch
 
 impl ParseAsType {
     /// The Arrow data type a value of this type is represented as. A datetime is nanoseconds in
-    /// UTC, a duration a signed count of nanoseconds, and a list element is never null.
+    /// UTC, a duration a signed count of nanoseconds, a decimal Arrow's 128-bit decimal for up to
+    /// 38 digits and its 256-bit decimal above, and a list element is never null.
     pub fn arrow_data_type(&self) -> DataType {
         match self {
             Self::U8 => DataType::UInt8,
@@ -41,6 +42,7 @@ impl ParseAsType {
             Self::Bytes => DataType::Binary,
             Self::Datetime => DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
             Self::Duration => DataType::Duration(TimeUnit::Nanosecond),
+            Self::Decimal(decimal) => decimal.arrow_data_type(),
             Self::F32 => DataType::Float32,
             Self::F64 => DataType::Float64,
             Self::Array { element, len } => DataType::FixedSizeList(
@@ -56,6 +58,38 @@ impl ParseAsType {
                 false,
             ))),
         }
+    }
+}
+
+impl crate::DecimalType {
+    /// The Arrow data type a value of this type is represented as: Arrow's 128-bit decimal for up
+    /// to 38 digits and its 256-bit decimal above, of the same precision and scale. Arrow's 32-bit
+    /// and 64-bit decimals are never used.
+    pub fn arrow_data_type(self) -> DataType {
+        let scale = i8::try_from(self.scale())
+            .assured("a decimal scale is at most 76, which Arrow's signed scale holds");
+        match self.width() {
+            crate::DecimalWidth::Bits128 => DataType::Decimal128(self.precision(), scale),
+            crate::DecimalWidth::Bits256 => DataType::Decimal256(self.precision(), scale),
+        }
+    }
+
+    /// The decimal type of an Arrow decimal data type a Nervix type takes: a 128-bit decimal of up
+    /// to 38 digits or a 256-bit decimal of 39 to 76, with a scale from 0 to its precision. Every
+    /// other Arrow type, Arrow's other widths and a negative scale included, is no decimal type.
+    pub fn of_arrow(data_type: &DataType) -> Option<Self> {
+        let (precision, scale, width) = match data_type {
+            DataType::Decimal128(precision, scale) => {
+                (*precision, *scale, crate::DecimalWidth::Bits128)
+            }
+            DataType::Decimal256(precision, scale) => {
+                (*precision, *scale, crate::DecimalWidth::Bits256)
+            }
+            _ => return None,
+        };
+        let scale = u8::try_from(scale).ok()?;
+        let decimal = Self::new(u64::from(precision), u64::from(scale)).ok()?;
+        (decimal.width() == width).then_some(decimal)
     }
 }
 

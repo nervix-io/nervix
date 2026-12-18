@@ -130,6 +130,12 @@ pub enum UdfError {
     CompileCancelled,
     #[error("Roto entry signature is invalid: {0}")]
     Signature(String),
+    /// An argument of a `DECIMAL` type, which no Roto column bridge reads.
+    #[error("UDF '{name}' cannot take DECIMAL argument '{argument}': a UDF does not read a DECIMAL")]
+    DecimalArgument { name: String, argument: String },
+    /// A `DECIMAL` result, which no Roto column bridge writes.
+    #[error("UDF '{name}' cannot return a DECIMAL: a UDF does not write a DECIMAL")]
+    DecimalReturn { name: String },
 }
 
 #[derive(Clone)]
@@ -1516,7 +1522,7 @@ fn compile_udf(
             .add(volatile_library())
             .map_err(|error| Report::new(UdfError::RuntimeRegistration { source: error }))?;
     }
-    let wrapper = generated_wrapper(&model);
+    let wrapper = generated_wrapper(&model)?;
     let source = format!("{}\n{wrapper}", model.code);
     let mut blob = match runtime.compile(FileTree::test_file("udf.roto", &source, 0)) {
         Ok(blob) => blob,
@@ -1567,24 +1573,34 @@ fn contains_call(source: &str, function: &str) -> bool {
 }
 
 /// The entry the host calls, which reads each argument through its column bridge and writes the
-/// result through the bridge of its type.
-fn generated_wrapper(model: &UdfProgram) -> String {
+/// result through the bridge of its type. A `DECIMAL` has no bridge, so a signature that names one,
+/// alone or as a list element at any depth, is refused with the argument or the result it names.
+fn generated_wrapper(model: &UdfProgram) -> error_stack::Result<String, UdfError> {
     let mut arguments = Vec::with_capacity(model.arguments.len());
     for (index, argument) in model.arguments.iter().enumerate() {
-        let accessor = bridge_accessor(&argument.ty);
+        let Some(accessor) = bridge_accessor(&argument.ty) else {
+            return Err(Report::new(UdfError::DecimalArgument {
+                name: model.name.to_string(),
+                argument: argument.name.as_str().to_string(),
+            }));
+        };
         arguments.push(format!("__nervix_args.{accessor}({index})"));
     }
     let arguments = arguments.join(", ");
-    let conversion = bridge_conversion(&model.returns.ty);
-    format!(
+    let Some(conversion) = bridge_conversion(&model.returns.ty) else {
+        return Err(Report::new(UdfError::DecimalReturn {
+            name: model.name.to_string(),
+        }));
+    };
+    Ok(format!(
         "fn __nervix_entry(__nervix_args: NervixArgs) -> AnyColumn {{\n    \
          AnyColumn.{conversion}({}({arguments}))\n}}\n",
         model.name.as_str()
-    )
+    ))
 }
 
-fn bridge_accessor(ty: &ParseAsType) -> &'static str {
-    match ty {
+fn bridge_accessor(ty: &ParseAsType) -> Option<&'static str> {
+    let accessor = match ty {
         ParseAsType::U8 => "u8",
         ParseAsType::I8 => "i8",
         ParseAsType::U16 => "u16",
@@ -1600,14 +1616,16 @@ fn bridge_accessor(ty: &ParseAsType) -> &'static str {
         ParseAsType::Bytes => "bytes",
         ParseAsType::Datetime => "datetime",
         ParseAsType::Duration => "duration",
+        ParseAsType::Decimal(_) => return None,
         ParseAsType::Array { element, .. } | ParseAsType::Vec { element } => {
-            list_bridge_accessor(element)
+            return list_bridge_accessor(element);
         }
-    }
+    };
+    Some(accessor)
 }
 
-fn bridge_conversion(ty: &ParseAsType) -> &'static str {
-    match ty {
+fn bridge_conversion(ty: &ParseAsType) -> Option<&'static str> {
+    let conversion = match ty {
         ParseAsType::U8 => "from_u8",
         ParseAsType::I8 => "from_i8",
         ParseAsType::U16 => "from_u16",
@@ -1623,14 +1641,16 @@ fn bridge_conversion(ty: &ParseAsType) -> &'static str {
         ParseAsType::Bytes => "from_bytes",
         ParseAsType::Datetime => "from_datetime",
         ParseAsType::Duration => "from_duration",
+        ParseAsType::Decimal(_) => return None,
         ParseAsType::Array { element, .. } | ParseAsType::Vec { element } => {
-            list_bridge_conversion(element)
+            return list_bridge_conversion(element);
         }
-    }
+    };
+    Some(conversion)
 }
 
-fn list_bridge_accessor(element: &ParseAsType) -> &'static str {
-    match element {
+fn list_bridge_accessor(element: &ParseAsType) -> Option<&'static str> {
+    let accessor = match element {
         ParseAsType::U8 => "vec_u8",
         ParseAsType::I8 => "vec_i8",
         ParseAsType::U16 => "vec_u16",
@@ -1646,13 +1666,18 @@ fn list_bridge_accessor(element: &ParseAsType) -> &'static str {
         ParseAsType::Bytes => "vec_bytes",
         ParseAsType::Datetime => "vec_datetime",
         ParseAsType::Duration => "vec_duration",
-        // A nested list reads through the generic column.
+        ParseAsType::Decimal(_) => return None,
+        // A nested list reads through the generic column, unless a DECIMAL lies beneath it.
+        ParseAsType::Array { .. } | ParseAsType::Vec { .. } if element.holds_decimal() => {
+            return None;
+        }
         ParseAsType::Array { .. } | ParseAsType::Vec { .. } => "any",
-    }
+    };
+    Some(accessor)
 }
 
-fn list_bridge_conversion(element: &ParseAsType) -> &'static str {
-    match element {
+fn list_bridge_conversion(element: &ParseAsType) -> Option<&'static str> {
+    let conversion = match element {
         ParseAsType::U8 => "from_vec_u8",
         ParseAsType::I8 => "from_vec_i8",
         ParseAsType::U16 => "from_vec_u16",
@@ -1668,9 +1693,14 @@ fn list_bridge_conversion(element: &ParseAsType) -> &'static str {
         ParseAsType::Bytes => "from_vec_bytes",
         ParseAsType::Datetime => "from_vec_datetime",
         ParseAsType::Duration => "from_vec_duration",
-        // A nested list writes through the generic column.
+        ParseAsType::Decimal(_) => return None,
+        // A nested list writes through the generic column, unless a DECIMAL lies beneath it.
+        ParseAsType::Array { .. } | ParseAsType::Vec { .. } if element.holds_decimal() => {
+            return None;
+        }
         ParseAsType::Array { .. } | ParseAsType::Vec { .. } => "from_any",
-    }
+    };
+    Some(conversion)
 }
 
 fn typed_array_from_ref(array: ArrayRef) -> error_stack::Result<TypedArray, RuntimeError> {
@@ -2119,8 +2149,8 @@ mod tests {
                 len: two,
             }),
         };
-        assert_eq!(bridge_accessor(&nested), "any");
-        assert_eq!(bridge_conversion(&nested), "from_any");
+        assert_eq!(bridge_accessor(&nested), Some("any"));
+        assert_eq!(bridge_conversion(&nested), Some("from_any"));
     }
 
     #[test]
@@ -2218,13 +2248,13 @@ mod tests {
             bridge_accessor(&ParseAsType::Vec {
                 element: Box::new(ParseAsType::Bytes),
             }),
-            "vec_bytes"
+            Some("vec_bytes")
         );
         assert_eq!(
             bridge_conversion(&ParseAsType::Vec {
                 element: Box::new(ParseAsType::Bytes),
             }),
-            "from_vec_bytes"
+            Some("from_vec_bytes")
         );
     }
 
@@ -2348,14 +2378,18 @@ mod tests {
                 "from_vec_duration",
             ),
         ];
-        for scalar in ParseAsType::scalar_variants() {
-            let bridged = bridges.iter().any(|bridge| bridge.ty == *scalar);
-            assert!(bridged, "{scalar} has no column bridge");
+        // Every scalar kind has a bridge decision: a bridge both ways, or for a DECIMAL none.
+        for kind in nervix_models::ScalarKind::ALL {
+            let decided = kind == nervix_models::ScalarKind::Decimal
+                || bridges
+                    .iter()
+                    .any(|bridge| nervix_models::ScalarKind::of(&bridge.ty) == Some(kind));
+            assert!(decided, "{kind} has no column bridge decision");
         }
         for bridge in &bridges {
             let ty = &bridge.ty;
-            assert_eq!(bridge_accessor(ty), bridge.accessor, "{ty}");
-            assert_eq!(bridge_conversion(ty), bridge.conversion, "{ty}");
+            assert_eq!(bridge_accessor(ty), Some(bridge.accessor), "{ty}");
+            assert_eq!(bridge_conversion(ty), Some(bridge.conversion), "{ty}");
             let vec = ParseAsType::Vec {
                 element: Box::new(ty.clone()),
             };
@@ -2364,15 +2398,82 @@ mod tests {
                 len: two,
             };
             for list in [&vec, &array] {
-                assert_eq!(bridge_accessor(list), bridge.list_accessor, "{list}");
-                assert_eq!(bridge_conversion(list), bridge.list_conversion, "{list}");
+                assert_eq!(bridge_accessor(list), Some(bridge.list_accessor), "{list}");
+                assert_eq!(
+                    bridge_conversion(list),
+                    Some(bridge.list_conversion),
+                    "{list}"
+                );
             }
             let nested = ParseAsType::Vec {
                 element: Box::new(array),
             };
-            assert_eq!(bridge_accessor(&nested), "any", "{nested}");
-            assert_eq!(bridge_conversion(&nested), "from_any", "{nested}");
+            assert_eq!(bridge_accessor(&nested), Some("any"), "{nested}");
+            assert_eq!(bridge_conversion(&nested), Some("from_any"), "{nested}");
         }
+        let decimal = ParseAsType::Decimal(
+            nervix_models::DecimalType::new(10, 2).assured("ten digits, two after the point"),
+        );
+        let decimals = [
+            decimal.clone(),
+            ParseAsType::Vec {
+                element: Box::new(decimal.clone()),
+            },
+            ParseAsType::Array {
+                element: Box::new(decimal.clone()),
+                len: two,
+            },
+            ParseAsType::Vec {
+                element: Box::new(ParseAsType::Array {
+                    element: Box::new(decimal),
+                    len: two,
+                }),
+            },
+        ];
+        for ty in &decimals {
+            assert_eq!(bridge_accessor(ty), None, "{ty}");
+            assert_eq!(bridge_conversion(ty), None, "{ty}");
+        }
+    }
+
+    #[test]
+    fn a_udf_signature_that_names_a_decimal_is_refused_with_its_argument_or_result() {
+        let decimal = ParseAsType::Decimal(
+            nervix_models::DecimalType::new(40, 4).assured("forty digits, four after the point"),
+        );
+        let list = ParseAsType::Vec {
+            element: Box::new(decimal.clone()),
+        };
+        let nested = ParseAsType::Vec {
+            element: Box::new(list.clone()),
+        };
+        for ty in [decimal.clone(), list, nested] {
+            let mut argument = add_one_model();
+            argument.arguments[0].ty = ty;
+            let refusal = UdfExecutor::compile_sync([argument], default_limits(), None)
+                .err()
+                .assured("no column bridge reads a DECIMAL argument");
+            assert!(
+                matches!(
+                    refusal.current_context(),
+                    UdfError::DecimalArgument { name, argument }
+                        if name == "add_one" && argument == "value"
+                ),
+                "{refusal:?}"
+            );
+        }
+        let mut result = add_one_model();
+        result.returns.ty = decimal;
+        let refusal = UdfExecutor::compile_sync([result], default_limits(), None)
+            .err()
+            .assured("no column bridge writes a DECIMAL result");
+        assert!(
+            matches!(
+                refusal.current_context(),
+                UdfError::DecimalReturn { name } if name == "add_one"
+            ),
+            "{refusal:?}"
+        );
     }
 
     #[test]

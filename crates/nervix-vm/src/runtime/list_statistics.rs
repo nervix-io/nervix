@@ -31,7 +31,7 @@ use arch_into::ArchInto as _;
 use arrow_array::{
     Array, ArrowNativeTypeOp, BooleanArray, Float64Array, Int64Array, PrimitiveArray, StringArray,
     types::{
-        ArrowPrimitiveType, DurationNanosecondType, Float32Type, Float64Type, Int8Type, Int16Type,
+        ArrowPrimitiveType, Decimal128Type, Decimal256Type, DurationNanosecondType, Float32Type, Float64Type, Int8Type, Int16Type,
         Int32Type, Int64Type, TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type,
         UInt64Type,
     },
@@ -439,6 +439,10 @@ fn extreme_positions(
         DataType::Duration(TimeUnit::Nanosecond) => {
             primitive_extremes::<DurationNanosecondType>(list, extremum)
         }
+        // The elements of one list share one decimal type, so their unscaled values order as the
+        // numbers they hold.
+        DataType::Decimal128(_, _) => primitive_extremes::<Decimal128Type>(list, extremum),
+        DataType::Decimal256(_, _) => primitive_extremes::<Decimal256Type>(list, extremum),
         _ => with_numeric_element!(
             list,
             Element => primitive_extremes::<Element>(list, extremum),

@@ -588,6 +588,8 @@ fn value_bytes(value: &RuntimeValue) -> u64 {
         | RuntimeValue::F64(_)
         | RuntimeValue::Datetime(_)
         | RuntimeValue::Duration(_) => 8,
+        // A decimal column stores 16 bytes a value up to 38 digits and 32 above.
+        RuntimeValue::Decimal(value) => value.digits().width().bytes().arch_into(),
     }
 }
 

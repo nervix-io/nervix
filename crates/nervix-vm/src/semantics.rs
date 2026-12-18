@@ -24,6 +24,7 @@ use std::ops::{BitAnd, BitOr, BitXor, Not};
 use arrow_schema::{DataType, Field, TimeUnit};
 use error_stack::Report;
 use meticulous::OptionExt as _;
+use nervix_models::DecimalType;
 use nervix_primitives::sync::StdArc;
 
 use crate::{
@@ -472,12 +473,13 @@ impl RegisterType {
             | Self::Utf8
             | Self::Binary
             | Self::Datetime
-            | Self::Duration => true,
+            | Self::Duration
+            | Self::Decimal(_) => true,
         }
     }
 
-    /// Whether `<`, `<=`, `>` and `>=` compare values of this type: numbers, `STRING`, `DATETIME`
-    /// and `DURATION`.
+    /// Whether `<`, `<=`, `>` and `>=` compare values of this type: numbers, `STRING`, `DATETIME`,
+    /// `DURATION` and `DECIMAL`.
     pub fn is_ordered(self) -> bool {
         match self {
             Self::UInt8
@@ -492,7 +494,8 @@ impl RegisterType {
             | Self::Float64
             | Self::Utf8
             | Self::Datetime
-            | Self::Duration => true,
+            | Self::Duration
+            | Self::Decimal(_) => true,
             Self::Boolean | Self::Binary | Self::Generic => false,
         }
     }
@@ -752,6 +755,23 @@ impl BinaryOp {
             Self::Eq | Self::IsNotDistinctFrom => Some(Equality::Equal),
             Self::NotEq | Self::IsDistinctFrom => Some(Equality::Unequal),
             _ => None,
+        }
+    }
+
+    /// Whether the operator compares its operands: an ordering or an equality.
+    pub(crate) const fn is_comparison(self) -> bool {
+        match self {
+            Self::Gt
+            | Self::Lt
+            | Self::GtEq
+            | Self::LtEq
+            | Self::Eq
+            | Self::NotEq
+            | Self::IsDistinctFrom
+            | Self::IsNotDistinctFrom => true,
+            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Rem | Self::And | Self::Or => {
+                false
+            }
         }
     }
 }
@@ -2020,6 +2040,16 @@ pub fn binary_output_type(
     if let Some(arithmetic) = TemporalArithmetic::of_types(op, left_type, right_type) {
         return Some(arithmetic.output().data_type());
     }
+    // Two decimals compare by the numbers they hold, whatever the digits of each, and take no
+    // other operator; a decimal and a value of another type take none.
+    match (
+        DecimalType::of_arrow(left_type),
+        DecimalType::of_arrow(right_type),
+    ) {
+        (Some(_), Some(_)) if op.is_comparison() => return Some(DataType::Boolean),
+        (Some(_), _) | (_, Some(_)) => return None,
+        (None, None) => {}
+    }
     let descriptor = binary_descriptor(op);
     let output = descriptor.output_type(left_type, right_type)?;
     if matches!(
@@ -2042,6 +2072,16 @@ pub fn binary_output_type(
         }
     }
     Some(output)
+}
+
+/// Whether a value of `data_type` is or holds a `DECIMAL`: the type itself, or the element beneath
+/// every list level.
+pub(crate) fn holds_decimal(data_type: &DataType) -> bool {
+    let mut current = data_type;
+    while let DataType::List(field) | DataType::FixedSizeList(field, _) = current {
+        current = field.data_type();
+    }
+    DecimalType::of_arrow(current).is_some()
 }
 
 fn is_supported_type(data_type: &DataType) -> bool {

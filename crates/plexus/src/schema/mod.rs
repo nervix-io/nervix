@@ -13,12 +13,12 @@
 use std::num::NonZeroU32;
 
 use chumsky::prelude::*;
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     AlterSchema, AlterSchemaOperation, AlterWireSchema, AlterWireSchemaOperation, AvroType,
     CborType, CreateAvroWireSchema, CreateCborWireSchema, CreateJsonWireSchema, CreateSchema,
-    CreateStatement, CreateWireSchema, JsonType, Model, ParseAsType, SchemaField, Statement,
-    WireSchemaField, WireSchemaStrictness,
+    CreateStatement, CreateWireSchema, DecimalDigits, DecimalType, JsonType, Model, ParseAsType,
+    SchemaField, Statement, WireSchemaField, WireSchemaStrictness,
 };
 
 pub use crate::parser_support::{Diagnostic, LexedInput, ParseFromSourceError};
@@ -91,9 +91,67 @@ pub(crate) fn nervix_scalar_type<'src>()
         kw(Identifier::Bytes).to(ParseAsType::Bytes),
         kw(Identifier::Datetime).to(ParseAsType::Datetime),
         kw(Identifier::Duration).to(ParseAsType::Duration),
+        decimal_type().map(ParseAsType::Decimal),
         kw(Identifier::F32).to(ParseAsType::F32),
         kw(Identifier::F64).to(ParseAsType::F64),
     )
+}
+
+/// A `DECIMAL<p, s>` type: its precision, from 1 to 76 digits, then its scale, from 0 to the
+/// precision, both written.
+///
+/// A number outside its bound is reported at its own token, naming the bound, and the type goes on
+/// with the smallest digits in its place: once `DECIMAL <` is read the words belong to a decimal
+/// type, so failing it would bury the refusal behind an error about what follows.
+fn decimal_type<'src>()
+-> impl Parser<'src, &'src [Token], DecimalType, extra::Err<ParseError<'src>>> + Clone {
+    let precision = select! { Token::NumberLiteral(raw) => raw }
+        .labelled("decimal_precision")
+        .validate(|raw: String, extra, emitter| {
+            let refusal = match crate::parser_support::integer_literal::<u64>(&raw) {
+                Ok(precision) => match DecimalDigits::new(precision, 0) {
+                    Ok(digits) => return digits.precision(),
+                    Err(refusal) => refusal.to_string(),
+                },
+                Err(_) => format!(
+                    "a precision is a whole number from 1 to {}",
+                    DecimalDigits::MAX_PRECISION
+                ),
+            };
+            emitter.emit(Rich::custom(
+                extra.span(),
+                format!("invalid DECIMAL precision '{raw}': {refusal}"),
+            ));
+            1
+        });
+    let scale = select! { Token::NumberLiteral(raw) => raw }
+        .labelled("decimal_scale")
+        .map_with(|raw: String, extra| (raw, extra.span()));
+    kw(Identifier::Decimal)
+        .ignore_then(
+            precision
+                .then_ignore(tok(Token::Comma))
+                .then(scale)
+                .delimited_by(tok(Token::Lt), tok(Token::Gt)),
+        )
+        .validate(|(precision, (raw, span)), _, emitter| {
+            let refusal = match crate::parser_support::integer_literal::<u64>(&raw) {
+                Ok(scale) => match DecimalType::new(u64::from(precision), scale) {
+                    Ok(decimal) => return decimal,
+                    Err(refusal) => refusal.to_string(),
+                },
+                Err(_) => format!("a scale is a whole number from 0 to the precision {precision}"),
+            };
+            emitter.emit(Rich::custom(
+                span,
+                format!("invalid DECIMAL scale '{raw}': {refusal}"),
+            ));
+            DecimalType::from(
+                DecimalDigits::new(u64::from(precision), 0)
+                    .verified("the precision above is within the bounds"),
+            )
+        })
+        .boxed()
 }
 
 pub(crate) fn nervix_type<'src>()
@@ -597,7 +655,6 @@ pub fn suggest_alter_wire_schema(input: &str, cursor: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use meticulous::ResultExt as _;
     use nonzero_ext::nonzero;
 
     use super::*;
@@ -675,6 +732,123 @@ mod tests {
         let named = parse_create_schema("CREATE SCHEMA waits (duration DURATION);")
             .assured("a field may be named like the type it holds");
         assert_eq!(named.body.fields[0].name.as_str(), "duration");
+    }
+
+    fn decimal(precision: u64, scale: u64) -> ParseAsType {
+        ParseAsType::Decimal(
+            DecimalType::new(precision, scale).assured("the test digits are within the bounds"),
+        )
+    }
+
+    #[test]
+    fn decimal_schema_fields_name_their_digits_at_every_depth() {
+        let parsed = parse_create_schema(
+            "CREATE SCHEMA payment (id STRING, price DECIMAL<10, 2>, rates VEC<decimal<5,4>>, \
+             pair ARRAY<DECIMAL<76, 76>, 2> OPTIONAL, decimal DECIMAL<1, 0>, wide \
+             VEC<ARRAY<DECIMAL<39, 0>, 3>>);",
+        )
+        .assured("decimal fields follow the internal schema grammar");
+        let types: Vec<_> = parsed
+            .body
+            .fields
+            .iter()
+            .map(|field| field.ty.clone())
+            .collect();
+        assert_eq!(
+            types,
+            vec![
+                ParseAsType::String,
+                decimal(10, 2),
+                ParseAsType::Vec {
+                    element: Box::new(decimal(5, 4)),
+                },
+                ParseAsType::Array {
+                    element: Box::new(decimal(76, 76)),
+                    len: NonZeroU32::new(2).assured("two is positive"),
+                },
+                decimal(1, 0),
+                ParseAsType::Vec {
+                    element: Box::new(ParseAsType::Array {
+                        element: Box::new(decimal(39, 0)),
+                        len: NonZeroU32::new(3).assured("three is positive"),
+                    }),
+                },
+            ]
+        );
+        assert!(parsed.body.fields[3].optional);
+        // A field may be named like the type it holds.
+        assert_eq!(parsed.body.fields[4].name.as_str(), "decimal");
+    }
+
+    #[test]
+    fn a_decimal_type_outside_its_bounds_is_refused_naming_the_bound() {
+        for (input, refusal) in [
+            (
+                "CREATE SCHEMA p (price DECIMAL<77, 0>);",
+                "invalid DECIMAL precision '77': precision 77 is outside 1 to 76",
+            ),
+            (
+                "CREATE SCHEMA p (price DECIMAL<0, 0>);",
+                "invalid DECIMAL precision '0': precision 0 is outside 1 to 76",
+            ),
+            (
+                "CREATE SCHEMA p (price DECIMAL<300, 0>);",
+                "precision 300 is outside 1 to 76",
+            ),
+            (
+                "CREATE SCHEMA p (price DECIMAL<10, 11>);",
+                "invalid DECIMAL scale '11': scale 11 is above precision 10",
+            ),
+            (
+                "CREATE SCHEMA p (price VEC<DECIMAL<5, 6>>);",
+                "scale 6 is above precision 5",
+            ),
+            (
+                "CREATE SCHEMA p (price DECIMAL<10.5, 2>);",
+                "a precision is a whole number from 1 to 76",
+            ),
+            (
+                "CREATE SCHEMA p (price DECIMAL<10, 2.5>);",
+                "a scale is a whole number from 0 to the precision 10",
+            ),
+        ] {
+            let error = parse_create_schema(input).expect_err("the digits are out of bounds");
+            assert!(error.to_string().contains(refusal), "{input}: {error}");
+        }
+        for input in [
+            "CREATE SCHEMA p (price DECIMAL);",
+            "CREATE SCHEMA p (price DECIMAL<10>);",
+            "CREATE SCHEMA p (price DECIMAL<10, 2, 3>);",
+            "CREATE SCHEMA p (price DECIMAL<-1, 0>);",
+            "CREATE SCHEMA p (price DECIMAL<, 2>);",
+            "CREATE SCHEMA p (price DECIMAL(10, 2));",
+            "CREATE SCHEMA p (price DECIMAL<STRING>);",
+        ] {
+            assert!(parse_create_schema(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn completion_offers_decimal_and_then_its_digits() {
+        let input = "CREATE SCHEMA payment (price ";
+        let suggestions = crate::statement::suggest_statement(input, input.len());
+        assert!(suggestions.contains(&"DECIMAL".to_string()), "{suggestions:?}");
+        let input = "CREATE SCHEMA payment (price VEC<";
+        let suggestions = crate::statement::suggest_statement(input, input.len());
+        assert!(suggestions.contains(&"DECIMAL".to_string()), "{suggestions:?}");
+        for (input, expected) in [
+            ("CREATE SCHEMA payment (price DECIMAL", "<"),
+            ("CREATE SCHEMA payment (price DECIMAL<", "decimal_precision"),
+            ("CREATE SCHEMA payment (price DECIMAL<10", ","),
+            ("CREATE SCHEMA payment (price DECIMAL<10, ", "decimal_scale"),
+            ("CREATE SCHEMA payment (price DECIMAL<10, 2", ">"),
+        ] {
+            let suggestions = crate::statement::suggest_statement(input, input.len());
+            assert!(
+                suggestions.iter().any(|suggestion| suggestion == expected),
+                "{input}: {suggestions:?}"
+            );
+        }
     }
 
     #[test]

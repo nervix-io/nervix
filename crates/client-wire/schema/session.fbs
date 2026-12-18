@@ -1041,10 +1041,20 @@ table ListFieldType {
   element: FieldType (required);
 }
 
+/// A DECIMAL<precision, scale> field: `precision` digits in all, `scale` of them after the point.
+/// Each value of the field travels as a DecimalCell whose width the precision decides.
+table DecimalFieldType {
+  /// From 1 to 76.
+  precision: ubyte;
+  /// From 0 to the precision.
+  scale: ubyte;
+}
+
 union FieldTypeShape {
   ScalarFieldType,
   FixedListFieldType,
-  ListFieldType
+  ListFieldType,
+  DecimalFieldType
 }
 
 table FieldType {
@@ -1145,6 +1155,14 @@ table DurationCell {
   nanoseconds: long;
 }
 
+/// A DECIMAL value as its unscaled integer, the value times ten to its field's scale, in two's
+/// complement little-endian order: 16 bytes for a field whose precision is at most 38, 32 bytes
+/// above it. The integer has no more digits than the field's precision. The field's type gives
+/// the precision and the scale, which the cell does not repeat.
+table DecimalCell {
+  unscaled: [ubyte] (required);
+}
+
 /// A fixed-length or variable-length list value.
 table ListCell {
   elements: [Cell] (required);
@@ -1168,7 +1186,8 @@ union CellValue {
   DatetimeCell,
   ListCell,
   BytesCell,
-  DurationCell
+  DurationCell,
+  DecimalCell
 }
 
 table Cell {

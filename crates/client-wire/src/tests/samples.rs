@@ -11,7 +11,8 @@ use nervix_models::{
     ClientEndpointContract, ClientProducerAdmission, ClientProducerDescription,
     ClientProducerGrant, ClientProducerLimits, ClientProducerPolicy, ConfigurationImpact,
     ConfigurationTransition, DomainClockObservation, DomainClockObservedState, DomainClockPeriod,
-    DomainClockSkew, DomainClockState, DomainTimeRate, DurationValue, ExecutionStepImpactReport,
+    DecimalType, DecimalValue, DomainClockSkew, DomainClockState, DomainTimeRate, DurationValue,
+    ExecutionStepImpactReport,
     ExecutionStepOutcome, ForceFlushImpact, ImpactAttribution, ImpactDiagnostic,
     ImpactDiagnosticKind, ImpactEdgeKind, ImpactEffects, ImpactGateBoundary, ImpactNodeCoverage,
     ImpactPlanningBasis, ImpactReportCompleteness, ImpactTopology, ImpactTopologyEdge,
@@ -936,6 +937,13 @@ pub(crate) fn row_schema() -> RowSchema {
                 },
             ),
             field("wait", ParseAsType::Duration),
+            field("price", ParseAsType::Decimal(price())),
+            field(
+                "amounts",
+                ParseAsType::Vec {
+                    element: Box::new(ParseAsType::Decimal(amount())),
+                },
+            ),
         ],
         parametrization: Some(
             RowParametrization::new(
@@ -973,6 +981,26 @@ fn write_branch_key(key: &mut CellWriter<'_, 'static>) -> Result<(), Report<Wire
 }
 
 /// A row of [`row_schema`] holding the smallest value of every type.
+/// A price of [`row_schema`]: a 128-bit decimal of ten digits, two after the point.
+fn price() -> DecimalType {
+    DecimalType::new(10, 2).assured("ten digits, two after the point")
+}
+
+/// An amount of [`row_schema`]: a 256-bit decimal of the most digits, six after the point.
+fn amount() -> DecimalType {
+    DecimalType::new(76, 6).assured("76 digits, six after the point")
+}
+
+/// The decimal of `ty`'s digits whose unscaled integer is all nines: the largest value, or with
+/// `negative` the smallest.
+fn decimal_limit(ty: DecimalType, negative: bool) -> DecimalValue {
+    let nines = "9".repeat(usize::from(ty.precision()));
+    let sign = if negative { "-" } else { "" };
+    let unscaled = format!("{sign}{nines}");
+    let value = nervix_models::i256::from_string(&unscaled).assured("all nines is an integer");
+    DecimalValue::new(value, ty.digits()).assured("all nines fills the precision exactly")
+}
+
 fn write_minimum_row(cells: &mut CellWriter<'_, 'static>) -> Result<(), Report<WireEncodeError>> {
     cells.push_u8(u8::MIN)?;
     cells.push_i8(i8::MIN)?;
@@ -998,6 +1026,11 @@ fn write_minimum_row(cells: &mut CellWriter<'_, 'static>) -> Result<(), Report<W
     })?;
     cells.push_list(|_| Ok(()))?;
     cells.push_duration(DurationValue::MIN)?;
+    cells.push_decimal(decimal_limit(price(), true))?;
+    cells.push_list(|amounts| {
+        amounts.push_decimal(decimal_limit(amount(), true))?;
+        amounts.push_decimal(DecimalValue::zero(amount().digits()))
+    })?;
     Ok(())
 }
 
@@ -1038,6 +1071,8 @@ fn write_maximum_row(cells: &mut CellWriter<'_, 'static>) -> Result<(), Report<W
         })
     })?;
     cells.push_duration(DurationValue::MAX)?;
+    cells.push_decimal(decimal_limit(price(), false))?;
+    cells.push_list(|amounts| amounts.push_decimal(decimal_limit(amount(), false)))?;
     Ok(())
 }
 

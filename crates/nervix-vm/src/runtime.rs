@@ -26,8 +26,9 @@ use arrow_arith::{
     numeric::mul as arrow_mul,
 };
 use arrow_array::{
-    Array, ArrayRef, ArrowNumericType, BinaryArray, BooleanArray, Datum, DurationNanosecondArray,
-    FixedSizeListArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    Array, ArrayRef, ArrowNumericType, BinaryArray, BooleanArray, Datum, Decimal128Array,
+    Decimal256Array, DurationNanosecondArray, FixedSizeListArray, Float32Array, Float64Array,
+    Int8Array, Int16Array, Int32Array, Int64Array,
     ListArray, PrimitiveArray, Scalar, StringArray, StructArray, TimestampNanosecondArray,
     UInt8Array, UInt16Array, UInt32Array, UInt64Array,
     builder::{BooleanBuilder, Int64Builder, PrimitiveBuilder, StringBuilder},
@@ -60,12 +61,13 @@ use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 use nervix_execution::{Cancellation, CpuSemaphore, ExecutionError, Executor, MemoryClass};
-use nervix_models::Timestamp;
+use nervix_models::{DecimalWidth, Timestamp};
 use nervix_primitives::sync::StdArc;
 use nervix_recovery::Reported as _;
 use uuid::{NoContext, Timestamp as UuidTimestamp, Uuid};
 
 use crate::{
+    decimal,
     batch::{TypedArray, TypedBatch},
     bytes,
     cast::{CastTarget, without_null_elements},
@@ -202,8 +204,11 @@ impl<A: Broadcast> Register<A> {
 /// An array type a register bank stores, which knows the bank slots of its type and the typed
 /// array variant that holds it.
 trait RegisterArray: Broadcast + Clone {
-    const TYPE: RegisterType;
     const LABEL: &'static str;
+
+    /// Whether a register of `ty` holds an array of this type: the one type of its bank, or a
+    /// decimal of any digits of the width the array stores.
+    fn admits(ty: RegisterType) -> bool;
 
     fn slot(bank: &TypedBank, index: usize) -> Option<&Register<Self>>;
 
@@ -230,6 +235,8 @@ macro_rules! declare_typed_bank {
         struct TypedBank {
             $($field: Vec<Option<Register<$Array>>>,)+
             datetime: Vec<Option<Register<TimestampNanosecondArray>>>,
+            decimal128: Vec<Option<Register<Decimal128Array>>>,
+            decimal256: Vec<Option<Register<Decimal256Array>>>,
             generic: Vec<Option<Register<ArrayRef>>>,
         }
 
@@ -238,14 +245,19 @@ macro_rules! declare_typed_bank {
                 Self {
                     $($field: vec![None; layout.$field],)+
                     datetime: vec![None; layout.datetime],
+                    decimal128: vec![None; layout.decimal128],
+                    decimal256: vec![None; layout.decimal256],
                     generic: vec![None; layout.generic],
                 }
             }
         }
 
         $(impl RegisterArray for $Array {
-            const TYPE: RegisterType = RegisterType::$Variant;
             const LABEL: &'static str = stringify!($Array);
+
+            fn admits(ty: RegisterType) -> bool {
+                ty == RegisterType::$Variant
+            }
 
             fn slot(bank: &TypedBank, index: usize) -> Option<&Register<Self>> {
                 bank.$field.get(index).and_then(Option::as_ref)
@@ -272,8 +284,11 @@ macro_rules! declare_typed_bank {
 with_typed_registers!(declare_typed_bank);
 
 impl RegisterArray for TimestampNanosecondArray {
-    const TYPE: RegisterType = RegisterType::Datetime;
     const LABEL: &'static str = "TimestampNanosecondArray";
+
+    fn admits(ty: RegisterType) -> bool {
+        ty == RegisterType::Datetime
+    }
 
     fn slot(bank: &TypedBank, index: usize) -> Option<&Register<Self>> {
         bank.datetime.get(index).and_then(Option::as_ref)
@@ -292,9 +307,60 @@ impl RegisterArray for TimestampNanosecondArray {
     }
 }
 
+impl RegisterArray for Decimal128Array {
+    const LABEL: &'static str = "Decimal128Array";
+
+    fn admits(ty: RegisterType) -> bool {
+        matches!(ty, RegisterType::Decimal(decimal) if decimal.width() == DecimalWidth::Bits128)
+    }
+
+    fn slot(bank: &TypedBank, index: usize) -> Option<&Register<Self>> {
+        bank.decimal128.get(index).and_then(Option::as_ref)
+    }
+
+    fn slot_mut(bank: &mut TypedBank, index: usize) -> Option<&mut Option<Register<Self>>> {
+        bank.decimal128.get_mut(index)
+    }
+
+    fn from_typed(typed: &TypedArray) -> Option<&Self> {
+        typed.as_decimal128()
+    }
+
+    fn into_typed(self) -> TypedArray {
+        TypedArray::Decimal128(self)
+    }
+}
+
+impl RegisterArray for Decimal256Array {
+    const LABEL: &'static str = "Decimal256Array";
+
+    fn admits(ty: RegisterType) -> bool {
+        matches!(ty, RegisterType::Decimal(decimal) if decimal.width() == DecimalWidth::Bits256)
+    }
+
+    fn slot(bank: &TypedBank, index: usize) -> Option<&Register<Self>> {
+        bank.decimal256.get(index).and_then(Option::as_ref)
+    }
+
+    fn slot_mut(bank: &mut TypedBank, index: usize) -> Option<&mut Option<Register<Self>>> {
+        bank.decimal256.get_mut(index)
+    }
+
+    fn from_typed(typed: &TypedArray) -> Option<&Self> {
+        typed.as_decimal256()
+    }
+
+    fn into_typed(self) -> TypedArray {
+        TypedArray::Decimal256(self)
+    }
+}
+
 impl RegisterArray for ArrayRef {
-    const TYPE: RegisterType = RegisterType::Generic;
     const LABEL: &'static str = "ArrayRef";
+
+    fn admits(ty: RegisterType) -> bool {
+        ty == RegisterType::Generic
+    }
 
     fn slot(bank: &TypedBank, index: usize) -> Option<&Register<Self>> {
         bank.generic.get(index).and_then(Option::as_ref)
@@ -413,7 +479,7 @@ macro_rules! impl_register_bank {
                 &self,
                 reg: RegisterRef,
             ) -> error_stack::Result<&Register<A>, RuntimeError> {
-                self.ensure_type(reg, A::TYPE, A::LABEL)?;
+                self.ensure_type(reg, A::admits, A::LABEL)?;
                 A::slot(self.bank(reg.space), reg.index)
                     .ok_or_else(|| Report::new(RuntimeError::MissingRegister { reg }))
             }
@@ -461,7 +527,7 @@ macro_rules! impl_register_bank {
                 reg: RegisterRef,
                 value: Register<A>,
             ) -> error_stack::Result<(), RuntimeError> {
-                self.ensure_type(reg, A::TYPE, A::LABEL)?;
+                self.ensure_type(reg, A::admits, A::LABEL)?;
                 let slot = A::slot_mut(self.bank_mut(reg.space), reg.index)
                     .ok_or_else(|| Report::new(RuntimeError::MissingRegister { reg }))?;
                 *slot = Some(value);
@@ -478,6 +544,14 @@ macro_rules! impl_register_bank {
                     RegisterType::Datetime => self
                         .register::<TimestampNanosecondArray>(reg)
                         .map(Register::is_scalar),
+                    RegisterType::Decimal(decimal) => match decimal.width() {
+                        DecimalWidth::Bits128 => {
+                            self.register::<Decimal128Array>(reg).map(Register::is_scalar)
+                        }
+                        DecimalWidth::Bits256 => {
+                            self.register::<Decimal256Array>(reg).map(Register::is_scalar)
+                        }
+                    },
                     RegisterType::Generic => self.register::<ArrayRef>(reg).map(Register::is_scalar),
                 };
                 match register_is_scalar {
@@ -501,6 +575,16 @@ macro_rules! impl_register_bank {
                         let value = self.register::<TimestampNanosecondArray>(src)?.clone();
                         self.store(dst, value)
                     }
+                    RegisterType::Decimal(decimal) => match decimal.width() {
+                        DecimalWidth::Bits128 => {
+                            let value = self.register::<Decimal128Array>(src)?.clone();
+                            self.store(dst, value)
+                        }
+                        DecimalWidth::Bits256 => {
+                            let value = self.register::<Decimal256Array>(src)?.clone();
+                            self.store(dst, value)
+                        }
+                    },
                     RegisterType::Generic => {
                         let value = self.register::<ArrayRef>(src)?.clone();
                         self.store(dst, value)
@@ -518,6 +602,10 @@ macro_rules! impl_register_bank {
                     RegisterType::Datetime => {
                         Ok(self.operand::<TimestampNanosecondArray>(reg)?.erased())
                     }
+                    RegisterType::Decimal(decimal) => match decimal.width() {
+                        DecimalWidth::Bits128 => Ok(self.operand::<Decimal128Array>(reg)?.erased()),
+                        DecimalWidth::Bits256 => Ok(self.operand::<Decimal256Array>(reg)?.erased()),
+                    },
                     RegisterType::Generic => Ok(self.operand::<ArrayRef>(reg)?.erased()),
                 }
             }
@@ -536,6 +624,12 @@ macro_rules! impl_register_bank {
                         self.store(reg, Register::with_shape(array, shape))
                     })+
                     TypedArray::Datetime(array) => {
+                        self.store(reg, Register::with_shape(array, shape))
+                    }
+                    TypedArray::Decimal128(array) => {
+                        self.store(reg, Register::with_shape(array, shape))
+                    }
+                    TypedArray::Decimal256(array) => {
                         self.store(reg, Register::with_shape(array, shape))
                     }
                     TypedArray::Generic(array) => {
@@ -570,6 +664,14 @@ macro_rules! impl_register_bank {
                     RegisterType::Datetime => Ok(TypedArray::Datetime(
                         self.column::<TimestampNanosecondArray>(reg)?.clone(),
                     )),
+                    RegisterType::Decimal(decimal) => match decimal.width() {
+                        DecimalWidth::Bits128 => Ok(TypedArray::Decimal128(
+                            self.column::<Decimal128Array>(reg)?.clone(),
+                        )),
+                        DecimalWidth::Bits256 => Ok(TypedArray::Decimal256(
+                            self.column::<Decimal256Array>(reg)?.clone(),
+                        )),
+                    },
                     RegisterType::Generic => {
                         Ok(TypedArray::Generic(self.column::<ArrayRef>(reg)?.clone()))
                     }
@@ -579,10 +681,10 @@ macro_rules! impl_register_bank {
             fn ensure_type(
                 &self,
                 reg: RegisterRef,
-                expected: RegisterType,
+                admits: fn(RegisterType) -> bool,
                 label: &'static str,
             ) -> error_stack::Result<(), RuntimeError> {
-                if reg.ty == expected {
+                if admits(reg.ty) {
                     Ok(())
                 } else {
                     Err(Report::new(RuntimeError::InvalidRegisterType {
@@ -1854,11 +1956,55 @@ impl Instruction {
                 op,
                 "duration comparison",
             )?)),
+            // Only a comparison takes a decimal; the compiler refuses arithmetic before a program
+            // runs, and the comparison kernel refuses any other operator.
+            (RegisterType::Decimal(_), _) => {
+                let output = decimal::compare(
+                    registers.decimal_operand(left)?,
+                    registers.decimal_operand(right)?,
+                    op,
+                    registers.rows,
+                )
+                .ok_or_else(|| {
+                    Report::new(RuntimeError::InvalidBatch {
+                        message: format!("decimal comparison received operator {op:?}"),
+                    })
+                })?;
+                Ok(TypedArray::Boolean(output))
+            }
             (RegisterType::Generic, _) => Err(Report::new(RuntimeError::InvalidRegisterType {
                 reg: left,
                 expected: "scalar array",
             })),
         }
+    }
+}
+
+impl RegisterBank {
+    /// The register as a decimal comparison operand: a column or a scalar of its width, with the
+    /// scale of its digits.
+    fn decimal_operand(
+        &self,
+        reg: RegisterRef,
+    ) -> error_stack::Result<decimal::DecimalOperand<'_>, RuntimeError> {
+        let RegisterType::Decimal(digits) = reg.ty else {
+            return Err(Report::new(RuntimeError::InvalidRegisterType {
+                reg,
+                expected: "decimal array",
+            }));
+        };
+        let scale = digits.scale();
+        let operand = match digits.width() {
+            DecimalWidth::Bits128 => decimal::DecimalOperand::Narrow {
+                values: self.operand::<Decimal128Array>(reg)?,
+                scale,
+            },
+            DecimalWidth::Bits256 => decimal::DecimalOperand::Wide {
+                values: self.operand::<Decimal256Array>(reg)?,
+                scale,
+            },
+        };
+        Ok(operand)
     }
 }
 
@@ -2147,6 +2293,11 @@ macro_rules! define_array_ref_to_typed_array {
                             )
                             .clone(),
                     ))
+                }
+                DataType::Decimal128(_, _) | DataType::Decimal256(_, _)
+                    if nervix_models::DecimalType::of_arrow(array.data_type()).is_some() =>
+                {
+                    TypedArray::try_from_array_ref(array)
                 }
                 _ => Ok(TypedArray::Generic(array)),
             }
@@ -4386,6 +4537,8 @@ fn execute_list_item(
         | DataType::FixedSizeList(_, _) => {}
         DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, Some(tz))
             if tz.as_ref() == "+00:00" || tz.as_ref() == "UTC" => {}
+        element @ (DataType::Decimal128(_, _) | DataType::Decimal256(_, _))
+            if nervix_models::DecimalType::of_arrow(element).is_some() => {}
         other => {
             return Err(Report::new(RuntimeError::InvalidBatch {
                 message: format!("list item function does not support element type {other:?}"),
@@ -4730,6 +4883,8 @@ fn execute_abs_typed(
         | TypedArray::Binary(_)
         | TypedArray::Datetime(_)
         | TypedArray::Duration(_)
+        | TypedArray::Decimal128(_)
+        | TypedArray::Decimal256(_)
         | TypedArray::Generic(_)
         | TypedArray::Uninitialized { .. } => Err(Report::new(RuntimeError::InvalidBatch {
             message: format!("abs requires numeric input, found {:?}", input.data_type()),
@@ -4838,6 +4993,8 @@ fn execute_rounding(
         | TypedArray::Binary(_)
         | TypedArray::Datetime(_)
         | TypedArray::Duration(_)
+        | TypedArray::Decimal128(_)
+        | TypedArray::Decimal256(_)
         | TypedArray::Generic(_)
         | TypedArray::Uninitialized { .. } => Err(Report::new(RuntimeError::InvalidBatch {
             message: format!(
@@ -4907,6 +5064,8 @@ fn execute_round_to_digits(
         | TypedArray::Binary(_)
         | TypedArray::Datetime(_)
         | TypedArray::Duration(_)
+        | TypedArray::Decimal128(_)
+        | TypedArray::Decimal256(_)
         | TypedArray::Generic(_)
         | TypedArray::Uninitialized { .. } => return None,
     };
@@ -4969,6 +5128,8 @@ fn execute_sign(input: &TypedArray, row_errors: &mut RowErrors, span: Span) -> O
         | TypedArray::Binary(_)
         | TypedArray::Datetime(_)
         | TypedArray::Duration(_)
+        | TypedArray::Decimal128(_)
+        | TypedArray::Decimal256(_)
         | TypedArray::Generic(_)
         | TypedArray::Uninitialized { .. } => return None,
     };
@@ -5009,6 +5170,8 @@ fn execute_float_classification(input: &TypedArray, class: FloatClass) -> Option
         | TypedArray::Binary(_)
         | TypedArray::Datetime(_)
         | TypedArray::Duration(_)
+        | TypedArray::Decimal128(_)
+        | TypedArray::Decimal256(_)
         | TypedArray::Generic(_)
         | TypedArray::Uninitialized { .. } => return None,
     };
@@ -5070,6 +5233,8 @@ fn execute_bitwise_not(input: &TypedArray) -> Option<TypedArray> {
         | TypedArray::Binary(_)
         | TypedArray::Datetime(_)
         | TypedArray::Duration(_)
+        | TypedArray::Decimal128(_)
+        | TypedArray::Decimal256(_)
         | TypedArray::Generic(_)
         | TypedArray::Uninitialized { .. } => return None,
     };
@@ -5094,6 +5259,8 @@ fn execute_bit_count(input: &TypedArray) -> Option<TypedArray> {
         | TypedArray::Binary(_)
         | TypedArray::Datetime(_)
         | TypedArray::Duration(_)
+        | TypedArray::Decimal128(_)
+        | TypedArray::Decimal256(_)
         | TypedArray::Generic(_)
         | TypedArray::Uninitialized { .. } => return None,
     };
@@ -5141,6 +5308,8 @@ fn execute_shift(
         | TypedArray::Binary(_)
         | TypedArray::Datetime(_)
         | TypedArray::Duration(_)
+        | TypedArray::Decimal128(_)
+        | TypedArray::Decimal256(_)
         | TypedArray::Generic(_)
         | TypedArray::Uninitialized { .. } => return None,
     };
@@ -5852,6 +6021,8 @@ fn execute_to_hex(input: &TypedArray) -> error_stack::Result<StringArray, Runtim
         | TypedArray::Binary(_)
         | TypedArray::Datetime(_)
         | TypedArray::Duration(_)
+        | TypedArray::Decimal128(_)
+        | TypedArray::Decimal256(_)
         | TypedArray::Generic(_)
         | TypedArray::Uninitialized { .. } => {
             return Err(Report::new(RuntimeError::InvalidBatch {
@@ -10271,6 +10442,9 @@ mod conversion_tests;
 #[cfg(test)]
 #[path = "runtime_datetime_tests.rs"]
 mod datetime_tests;
+#[cfg(test)]
+#[path = "runtime_decimal_tests.rs"]
+mod decimal_tests;
 #[cfg(test)]
 #[path = "runtime_duration_tests.rs"]
 mod duration_tests;

@@ -512,6 +512,12 @@ impl Serialize for CellView<'_> {
             }
             CellView::Datetime(data) => scalar!("datetime", &data.unix_nanos()),
             CellView::Duration(data) => scalar!("duration", &data.nanoseconds()),
+            // The section's schema, beside its frames, gives the scale the unscaled integer is read
+            // under; the text projection writes the canonical text.
+            CellView::Decimal(data) => {
+                value.serialize_entry("type", "decimal")?;
+                value.serialize_entry("unscaled", &data.unscaled().to_string())?;
+            }
             CellView::List(data) => scalar!("list", data),
         }
         value.end()

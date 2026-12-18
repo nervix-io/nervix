@@ -4,17 +4,18 @@
 //! field is left out, and a sensitive field renders as the string `"<masked>"`, because its value
 //! never leaves the server. The row of a parametrized relay is prefixed with the branch key,
 //! as `key=<object> payload=<object>`, the key object holding its fields in key order. Datetimes
-//! render in RFC 3339, durations as a string in their Plexus literal form such as `"1h 30m"`, bytes
-//! as padded standard base64, and floats as the shortest JSON number that reads back as the same
-//! value, a single-precision float widened to double precision first.
+//! render in RFC 3339, durations as a string in their Plexus literal form such as `"1h 30m"`,
+//! decimals as a string of their canonical text such as `"19.90"`, every digit of the field's scale
+//! written, bytes as padded standard base64, and floats as the shortest JSON number that reads back
+//! as the same value, a single-precision float widened to double precision first.
 //!
 //! Every client that shows rows as text renders them here, so one batch reads the same in the CLI,
 //! the console and any other client built on this crate. Rendering writes JSON; it never parses
 //! any.
 
 use error_stack::Report;
-use meticulous::ResultExt as _;
-use nervix_models::SchemaField;
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_models::{DecimalType, SchemaField};
 
 use crate::row::{CellView, CellsView, RowBatchView, RowConformanceError, RowSchema};
 
@@ -37,7 +38,7 @@ impl RowBatchView<'_> {
                     .fields()
                     .iter()
                     .enumerate()
-                    .map(|(index, field)| (index, json_name(field)))
+                    .map(RenderedField::new)
                     .collect::<Vec<_>>();
                 Some(render_object(key, &names))
             }
@@ -47,13 +48,13 @@ impl RowBatchView<'_> {
             .fields
             .iter()
             .enumerate()
-            .map(|(index, field)| (index, json_name(field)))
+            .map(RenderedField::new)
             .collect::<Vec<_>>();
-        names.sort_by(|(left, _), (right, _)| {
-            schema.fields[*left]
+        names.sort_by(|left, right| {
+            schema.fields[left.index]
                 .name
                 .as_str()
-                .cmp(schema.fields[*right].name.as_str())
+                .cmp(schema.fields[right.index].name.as_str())
         });
         let mut lines = Vec::with_capacity(self.len());
         for row in self.rows() {
@@ -68,13 +69,33 @@ impl RowBatchView<'_> {
     }
 }
 
-/// Renders a row or branch key using field names escaped once for the whole batch. The cells were
-/// already held to the schema, so there is one per name.
-fn render_object(cells: CellsView<'_>, names: &[(usize, String)]) -> String {
+/// A field a row renders: its cell's position, its name escaped once for the whole batch, and the
+/// decimal type its decimal cells are read under, at any list depth.
+struct RenderedField {
+    index: usize,
+    name: String,
+    decimal: Option<DecimalType>,
+}
+
+impl RenderedField {
+    fn new((index, field): (usize, &SchemaField)) -> Self {
+        let name = serde_json::to_string(field.name.as_str())
+            .assured("serializing a field name to JSON has no failing case");
+        Self {
+            index,
+            name,
+            decimal: field.ty.innermost_decimal(),
+        }
+    }
+}
+
+/// Renders a row or branch key under its fields. The cells were already held to the schema, so
+/// there is one per field and each holds a value of its field's type.
+fn render_object(cells: CellsView<'_>, fields: &[RenderedField]) -> String {
     let mut object = String::from("{");
     let mut first = true;
-    for (index, name) in names {
-        let Some(cell) = cells.get(*index) else {
+    for field in fields {
+        let Some(cell) = cells.get(field.index) else {
             continue;
         };
         if let CellView::Null = cell {
@@ -84,21 +105,17 @@ fn render_object(cells: CellsView<'_>, names: &[(usize, String)]) -> String {
             object.push(',');
         }
         first = false;
-        object.push_str(name);
+        object.push_str(&field.name);
         object.push(':');
-        push_cell(&mut object, cell);
+        push_cell(&mut object, cell, field.decimal);
     }
     object.push('}');
     object
 }
 
-fn json_name(field: &SchemaField) -> String {
-    serde_json::to_string(field.name.as_str())
-        .assured("serializing a field name to JSON has no failing case")
-}
-
-/// Appends one cell as a JSON value.
-fn push_cell(output: &mut String, cell: CellView<'_>) {
+/// Appends one cell as a JSON value. `decimal` is the decimal type of the field the cell belongs
+/// to, at any list depth, under which a decimal cell is read.
+fn push_cell(output: &mut String, cell: CellView<'_>, decimal: Option<DecimalType>) {
     match cell {
         CellView::Null => output.push_str("null"),
         CellView::Redacted => push_json_string(output, MASKED),
@@ -120,13 +137,21 @@ fn push_cell(output: &mut String, cell: CellView<'_>) {
         }
         CellView::Datetime(value) => push_json_string(output, &value.as_datetime().to_rfc3339()),
         CellView::Duration(value) => push_json_string(output, &value.to_string()),
+        CellView::Decimal(cell) => {
+            let decimal =
+                decimal.verified("display_lines held every decimal cell to a DECIMAL field");
+            let value = cell
+                .value(decimal)
+                .verified("display_lines held every decimal cell to its field's digits");
+            push_json_string(output, &value.to_string());
+        }
         CellView::List(elements) => {
             output.push('[');
             for (index, element) in elements.iter().enumerate() {
                 if index > 0 {
                     output.push(',');
                 }
-                push_cell(output, element);
+                push_cell(output, element, decimal);
             }
             output.push(']');
         }

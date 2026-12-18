@@ -10,7 +10,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{Cancellation, Executor};
 use nervix_expiry_map::ExpiryMap;
-use nervix_models::{Expression, ModelName, RelayName, Timestamp};
+use nervix_models::{Expression, ModelName, RelayName, Timestamp, i256};
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_vm::CompiledProgram as VmCompiledProgram;
 use ordered_float::OrderedFloat;
@@ -96,6 +96,9 @@ impl DeduplicatorKey {
                 | ReorderKeyPart::Float64(_)
                 | ReorderKeyPart::Datetime(_)
                 | ReorderKeyPart::Duration(_) => 8,
+                // A decimal column holds 16 bytes a value up to 38 digits and 32 above; the wider
+                // bounds both.
+                ReorderKeyPart::Decimal(_) => 32,
             };
             bytes = bytes
                 .checked_add(part_bytes)
@@ -241,6 +244,9 @@ enum DeduplicatorKeyPartSnapshot {
     Datetime(i64),
     /// Follows every earlier part, so a stored keyspace of those keeps its meaning.
     Duration(i64),
+    /// A decimal's unscaled integer as 32 little-endian two's complement bytes, boxed so the
+    /// archived part of every other key keeps its size.
+    Decimal(Box<[u8; 32]>),
 }
 
 /// A serialization view of the current archived keyspace root, whose entries are converted from
@@ -424,6 +430,9 @@ impl From<&DeduplicatorKey> for DeduplicatorKeySnapshot {
                     ReorderKeyPart::Duration(value) => {
                         DeduplicatorKeyPartSnapshot::Duration(*value)
                     }
+                    ReorderKeyPart::Decimal(value) => {
+                        DeduplicatorKeyPartSnapshot::Decimal(Box::new(value.to_le_bytes()))
+                    }
                 })
                 .collect(),
         )
@@ -447,6 +456,9 @@ impl From<DeduplicatorKeySnapshot> for DeduplicatorKey {
                     DeduplicatorKeyPartSnapshot::Bytes(value) => ReorderKeyPart::Bytes(value),
                     DeduplicatorKeyPartSnapshot::Datetime(value) => ReorderKeyPart::Datetime(value),
                     DeduplicatorKeyPartSnapshot::Duration(value) => ReorderKeyPart::Duration(value),
+                    DeduplicatorKeyPartSnapshot::Decimal(value) => {
+                        ReorderKeyPart::Decimal(Box::new(i256::from_le_bytes(*value)))
+                    }
                 })
                 .collect(),
         )

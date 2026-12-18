@@ -11,6 +11,7 @@ use ahash::HashMap;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
+    i256,
     Assignment, AssignmentTarget, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
     CorrelatorMatchPolicy, FieldName, FieldPath, InferencerExecutionMode,
     InferencerTensorDeclaration, InferencerTensorMapping, MessageErrorClass, MessageErrorOperation,
@@ -1261,15 +1262,20 @@ pub(super) enum ReorderKeyPart {
     Datetime(i64),
     /// A `DURATION`, as its signed count of nanoseconds.
     Duration(i64),
+    /// A `DECIMAL`, as its unscaled integer, boxed so every other part keeps its size. A key column
+    /// has one decimal type, so its scale is the column's, and equal numbers are equal integers
+    /// that order as the numbers do.
+    Decimal(Box<i256>),
 }
 
 impl ReorderKeyPart {
-    /// The bytes of the text or byte value this part owns on the heap, and nothing for a part held
-    /// inline.
+    /// The bytes of the text, byte value or boxed decimal this part owns on the heap, and nothing
+    /// for a part held inline.
     pub(super) fn private_heap_bytes(&self) -> u64 {
         let capacity = match self {
             Self::Utf8(value) => value.capacity(),
             Self::Bytes(value) => value.capacity(),
+            Self::Decimal(_) => return super::state_memory::slots::<i256>(1),
             _ => 0,
         };
         super::state_memory::slots::<u8>(capacity)
@@ -1288,7 +1294,8 @@ impl ReorderKeyPart {
             | Self::UInt64(_)
             | Self::Float64(_)
             | Self::Datetime(_)
-            | Self::Duration(_) => 0,
+            | Self::Duration(_)
+            | Self::Decimal(_) => 0,
         }
     }
 }

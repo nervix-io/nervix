@@ -1,0 +1,511 @@
+//! Execution tests for `DECIMAL` values: comparison of decimals of any digits, the conditional and
+//! type-generic forms of one exact type, ranges and sets, the list functions, and the conversions,
+//! operators and functions a decimal does not take.
+//!
+//! Layer: test harness.
+//!
+//! - **Owns.** The value and the null of every row a `DECIMAL` expression computes from Plexus
+//!   source, and the statement refusals of what a decimal does not take.
+//! - **Depends on.** The Plexus parser, the VM frontend, compiler and runtime entry points.
+//! - **Must not know.** How the comparison kernel walks its Arrow buffers.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "owns the test harness boundary declared above")
+)]
+
+use arrow_array::{
+    Array as _, Decimal128Array, Decimal256Array, Float64Array, ListArray,
+    builder::{Decimal128Builder, ListBuilder},
+    cast::AsArray as _,
+    types::Decimal128Type,
+};
+use arrow_schema::{DataType, Field, Schema};
+use nervix_models::i256;
+use nervix_primitives::sync::StdArc;
+
+use super::execute_program_sync;
+use crate::{
+    CompileBinding, CompiledProgram, TypedArray, TypedBatch, compile_program_for_bindings,
+    test_support::parse_program,
+};
+
+fn price() -> DataType {
+    DataType::Decimal128(10, 2)
+}
+
+fn wide() -> DataType {
+    DataType::Decimal256(40, 4)
+}
+
+fn coarse() -> DataType {
+    DataType::Decimal128(5, 1)
+}
+
+fn prices() -> DataType {
+    DataType::List(StdArc::new(Field::new("item", price(), false)))
+}
+
+fn field(name: &str, data_type: DataType) -> Field {
+    Field::new(name, data_type, true)
+}
+
+/// Compiles `source` over `input` into `outputs`, or returns the message of the stage that
+/// refused it: lowering, which reads the Plexus, or compilation, which types it.
+fn compile(
+    source: &str,
+    input: &StdArc<Schema>,
+    outputs: Vec<Field>,
+) -> Result<CompiledProgram, String> {
+    let program = parse_program(source)?;
+    let mut fields = input
+        .fields()
+        .iter()
+        .map(|field| field.as_ref().clone())
+        .collect::<Vec<_>>();
+    fields.extend(outputs);
+    compile_program_for_bindings(
+        &program,
+        StdArc::new(Schema::new(fields)),
+        [CompileBinding::writable("input", input.clone())],
+    )
+    .map_err(|error| format!("{error:#}"))
+}
+
+fn column<'a>(batch: &'a TypedBatch, name: &str) -> &'a TypedArray {
+    let index = batch
+        .schema()
+        .index_of(name)
+        .expect("the output column must exist");
+    batch.column(index)
+}
+
+fn flags(batch: &TypedBatch, name: &str) -> Vec<Option<bool>> {
+    let TypedArray::Boolean(values) = column(batch, name) else {
+        panic!("{name} must be a BOOL column");
+    };
+    values.iter().collect()
+}
+
+/// The unscaled values of a column of `DECIMAL<10, 2>`, and its type.
+fn hundredths(batch: &TypedBatch, name: &str) -> Vec<Option<i128>> {
+    let TypedArray::Decimal128(values) = column(batch, name) else {
+        panic!("{name} must be a 128-bit DECIMAL column");
+    };
+    assert_eq!(values.data_type(), &price(), "{name} keeps its digits");
+    values.iter().collect()
+}
+
+fn decimal128(values: Vec<Option<i128>>, data_type: DataType) -> Decimal128Array {
+    Decimal128Array::from(values)
+        .with_data_type(data_type)
+}
+
+fn decimal256(values: Vec<Option<i128>>, data_type: DataType) -> Decimal256Array {
+    Decimal256Array::from(
+        values
+            .into_iter()
+            .map(|value| value.map(i256::from_i128))
+            .collect::<Vec<_>>(),
+    )
+    .with_data_type(data_type)
+}
+
+/// Prices in hundredths, the same numbers in ten-thousandths of a wide decimal, a coarse decimal of
+/// tenths, and a second price in hundredths:
+///
+/// | row | price  | wide     | coarse | other  |
+/// | --- | ------ | -------- | ------ | ------ |
+/// | 0   | 19.90  | 19.9000  | 19.9   | 5.00   |
+/// | 1   | -0.05  | -0.0500  | -0.1   | -0.05  |
+/// | 2   | null   | null     | 1.0    | null   |
+/// | 3   | 0.00   | 0.0001   | 0.0    | 7.25   |
+fn price_batch(input: &StdArc<Schema>) -> TypedBatch {
+    TypedBatch::try_new(
+        input.clone(),
+        vec![
+            TypedArray::Decimal128(decimal128(
+                vec![Some(1_990), Some(-5), None, Some(0)],
+                price(),
+            )),
+            TypedArray::Decimal256(decimal256(
+                vec![Some(199_000), Some(-500), None, Some(1)],
+                wide(),
+            )),
+            TypedArray::Decimal128(decimal128(
+                vec![Some(199), Some(-1), Some(10), Some(0)],
+                coarse(),
+            )),
+            TypedArray::Decimal128(decimal128(
+                vec![Some(500), Some(-5), None, Some(725)],
+                price(),
+            )),
+        ],
+    )
+    .expect("the batch must build")
+}
+
+fn price_schema() -> StdArc<Schema> {
+    StdArc::new(Schema::new(vec![
+        field("price", price()),
+        field("wide", wide()),
+        field("coarse", coarse()),
+        field("other", price()),
+    ]))
+}
+
+#[test]
+fn decimals_of_any_digits_compare_by_their_numbers() {
+    let input = price_schema();
+    let compiled = compile(
+        "SET equal = input.price = input.wide, unequal = input.price != input.coarse, greater = \
+         input.price > input.coarse, at_most = input.wide <= input.price, differs = input.price \
+         IS DISTINCT FROM input.wide, same = input.price IS NOT DISTINCT FROM input.other, within = \
+         input.price BETWEEN input.coarse AND input.wide, below = input.coarse < input.wide, none \
+         = input.price IN (), only_null = input.price IN (NULL)",
+        &input,
+        vec![
+            field("equal", DataType::Boolean),
+            field("unequal", DataType::Boolean),
+            field("greater", DataType::Boolean),
+            field("at_most", DataType::Boolean),
+            field("differs", DataType::Boolean),
+            field("same", DataType::Boolean),
+            field("within", DataType::Boolean),
+            field("below", DataType::Boolean),
+            field("none", DataType::Boolean),
+            field("only_null", DataType::Boolean),
+        ],
+    )
+    .expect("two decimals of any digits compare");
+    let output =
+        execute_program_sync(&compiled, &price_batch(&input)).expect("execution must succeed");
+    // 19.90 equals 19.9000, -0.05 equals -0.0500, two nulls are equal, 0.00 is not 0.0001.
+    assert_eq!(
+        flags(&output, "equal"),
+        [Some(true), Some(true), Some(true), Some(false)]
+    );
+    assert_eq!(
+        flags(&output, "unequal"),
+        [Some(false), Some(true), Some(true), Some(false)]
+    );
+    assert_eq!(
+        flags(&output, "greater"),
+        [Some(false), Some(true), None, Some(false)]
+    );
+    assert_eq!(
+        flags(&output, "at_most"),
+        [Some(true), Some(true), None, Some(false)]
+    );
+    assert_eq!(
+        flags(&output, "differs"),
+        [Some(false), Some(false), Some(false), Some(true)]
+    );
+    assert_eq!(
+        flags(&output, "same"),
+        [Some(false), Some(true), Some(true), Some(false)]
+    );
+    assert_eq!(
+        flags(&output, "within"),
+        [Some(true), Some(true), None, Some(true)]
+    );
+    assert_eq!(
+        flags(&output, "below"),
+        [Some(false), Some(true), None, Some(true)]
+    );
+    assert_eq!(flags(&output, "none"), [Some(false); 4]);
+    assert_eq!(
+        flags(&output, "only_null"),
+        [Some(false), Some(false), Some(true), Some(false)]
+    );
+}
+
+#[test]
+fn the_conditional_and_type_generic_forms_take_one_exact_decimal_type() {
+    let input = price_schema();
+    let compiled = compile(
+        "SET chosen = CASE WHEN input.price > input.other THEN input.price ELSE input.other END, \
+         conditional = IF input.price < input.coarse THEN input.price ELSE input.other END, \
+         fallback = coalesce(input.price, input.other), unless = nullif(input.price, \
+         input.other), most = greatest(input.price, input.other), fewest = least(input.price, \
+         input.other), clamped = clamp(input.price, input.other, input.other), unchanged = \
+         CAST::<DECIMAL<10, 2>>(input.price), absent = is_null(input.price)",
+        &input,
+        vec![
+            field("chosen", price()),
+            field("conditional", price()),
+            field("fallback", price()),
+            field("unless", price()),
+            field("most", price()),
+            field("fewest", price()),
+            field("clamped", price()),
+            field("unchanged", price()),
+            field("absent", DataType::Boolean),
+        ],
+    )
+    .expect("every form takes one exact DECIMAL type");
+    let output =
+        execute_program_sync(&compiled, &price_batch(&input)).expect("execution must succeed");
+    assert_eq!(
+        hundredths(&output, "chosen"),
+        [Some(1_990), Some(-5), None, Some(725)]
+    );
+    assert_eq!(
+        hundredths(&output, "conditional"),
+        [Some(500), Some(-5), None, Some(725)]
+    );
+    assert_eq!(
+        hundredths(&output, "fallback"),
+        [Some(1_990), Some(-5), None, Some(0)]
+    );
+    assert_eq!(
+        hundredths(&output, "unless"),
+        [Some(1_990), None, None, Some(0)]
+    );
+    assert_eq!(
+        hundredths(&output, "most"),
+        [Some(1_990), Some(-5), None, Some(725)]
+    );
+    assert_eq!(
+        hundredths(&output, "fewest"),
+        [Some(500), Some(-5), None, Some(0)]
+    );
+    assert_eq!(
+        hundredths(&output, "clamped"),
+        [Some(500), Some(-5), None, Some(725)]
+    );
+    assert_eq!(
+        hundredths(&output, "unchanged"),
+        [Some(1_990), Some(-5), None, Some(0)]
+    );
+    assert_eq!(
+        flags(&output, "absent"),
+        [Some(false), Some(false), Some(true), Some(false)]
+    );
+}
+
+fn list_batch(input: &StdArc<Schema>) -> TypedBatch {
+    let mut builder = ListBuilder::new(Decimal128Builder::new().with_data_type(price()))
+        .with_field(Field::new("item", price(), false));
+    builder.values().append_slice(&[1_990, -5, 725]);
+    builder.append(true);
+    builder.append(true);
+    builder.append(false);
+    let listed: ListArray = builder.finish();
+    TypedBatch::try_new(
+        input.clone(),
+        vec![
+            TypedArray::Generic(StdArc::new(listed)),
+            TypedArray::Decimal128(decimal128(vec![Some(725), Some(0), None], price())),
+        ],
+    )
+    .expect("the batch must build")
+}
+
+/// The unscaled elements of each row of a list of `DECIMAL<10, 2>`, or `None` for a null row.
+fn listed_hundredths(batch: &TypedBatch, name: &str) -> Vec<Option<Vec<i128>>> {
+    let array = column(batch, name).to_array_ref();
+    array
+        .as_list::<i32>()
+        .iter()
+        .map(|row| row.map(|values| values.as_primitive::<Decimal128Type>().values().to_vec()))
+        .collect()
+}
+
+#[test]
+fn decimal_lists_take_the_type_generic_list_functions() {
+    let input = StdArc::new(Schema::new(vec![
+        field("prices", prices()),
+        field("price", price()),
+    ]));
+    let compiled = compile(
+        "SET lowest = min(input.prices), highest = max(input.prices), head = \
+         first(input.prices), tail = last(input.prices), size = count(input.prices), has = \
+         contains(input.prices, input.price), copied = input.prices",
+        &input,
+        vec![
+            field("lowest", price()),
+            field("highest", price()),
+            field("head", price()),
+            field("tail", price()),
+            field("size", DataType::Int64),
+            field("has", DataType::Boolean),
+            field("copied", prices()),
+        ],
+    )
+    .expect("the type-generic list functions take a list of decimals");
+    let output =
+        execute_program_sync(&compiled, &list_batch(&input)).expect("execution must succeed");
+    assert_eq!(hundredths(&output, "lowest"), [Some(-5), None, None]);
+    assert_eq!(hundredths(&output, "highest"), [Some(1_990), None, None]);
+    assert_eq!(hundredths(&output, "head"), [Some(1_990), None, None]);
+    assert_eq!(hundredths(&output, "tail"), [Some(725), None, None]);
+    assert_eq!(
+        listed_hundredths(&output, "copied"),
+        [Some(vec![1_990, -5, 725]), Some(vec![]), None]
+    );
+    let TypedArray::Boolean(has) = column(&output, "has") else {
+        panic!("contains answers a BOOL");
+    };
+    assert_eq!(has.value(0), true);
+    assert_eq!(has.value(1), false);
+}
+
+/// Compiles `source` over a price, a wide decimal, a float and a list of prices into one output of
+/// `output`, and returns the refusal.
+fn refusal(source: &str, output: DataType) -> String {
+    let input = StdArc::new(Schema::new(vec![
+        field("price", price()),
+        field("wide", wide()),
+        field("amount", DataType::Float64),
+        field("count", DataType::Int64),
+        field("prices", prices()),
+        field("text", DataType::Utf8),
+    ]));
+    match compile(source, &input, vec![field("result", output)]) {
+        Ok(_) => panic!("{source} compiled"),
+        Err(message) => message,
+    }
+}
+
+#[test]
+fn a_decimal_converts_to_no_other_type() {
+    for (source, output) in [
+        ("SET result = CAST::<F64>(input.price)", DataType::Float64),
+        ("SET result = CAST::<I64>(input.price)", DataType::Int64),
+        ("SET result = CAST::<STRING>(input.price)", DataType::Utf8),
+        (
+            "SET result = CAST::<DECIMAL<12, 4>>(input.price)",
+            DataType::Decimal128(12, 4),
+        ),
+        (
+            "SET result = CAST::<DECIMAL<10, 2>>(input.amount)",
+            price(),
+        ),
+        ("SET result = CAST::<DECIMAL<10, 2>>(input.count)", price()),
+        ("SET result = PARSE::<DECIMAL<10, 2>>(input.text)", price()),
+        ("SET result = TRY_PARSE::<DECIMAL<10, 2>>('19.99')", price()),
+        (
+            "SET result = CAST::<VEC<DECIMAL<12, 4>>>(input.prices)",
+            DataType::List(StdArc::new(Field::new(
+                "item",
+                DataType::Decimal128(12, 4),
+                false,
+            ))),
+        ),
+    ] {
+        let message = refusal(source, output);
+        assert!(
+            message.contains("a DECIMAL converts to no other type"),
+            "{source}: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_decimal_takes_comparisons_only() {
+    for (source, output, expected) in [
+        (
+            "SET result = input.price + input.price",
+            price(),
+            "a DECIMAL takes comparisons only",
+        ),
+        (
+            "SET result = input.price * input.wide",
+            price(),
+            "a DECIMAL takes comparisons only",
+        ),
+        (
+            "SET result = input.price % input.price",
+            price(),
+            "a DECIMAL takes comparisons only",
+        ),
+        ("SET result = -input.price", price(), "not valid"),
+        ("SET result = abs(input.price)", price(), "requires numeric input"),
+        ("SET result = round(input.price)", price(), "numeric"),
+        ("SET result = sum(input.prices)", price(), "requires numeric input"),
+        ("SET result = list_add(input.prices, input.prices)", prices(), "numeric"),
+        ("SET result = list_add_scalar(input.prices, input.price)", prices(), "numeric"),
+        ("SET result = list_mul(input.prices, input.prices)", prices(), "numeric"),
+        ("SET result = list_abs(input.prices)", prices(), "numeric"),
+        ("SET result = list_quantile(input.prices, 0.5)", price(), "numeric"),
+        ("SET result = mean(input.prices)", DataType::Float64, "requires numeric input"),
+        (
+            "SET result = input.price > input.amount",
+            DataType::Boolean,
+            "requires matching operand types",
+        ),
+        (
+            "SET result = input.price = 1",
+            DataType::Boolean,
+            "requires matching operand types",
+        ),
+        (
+            "SET result = input.price < 19.99",
+            DataType::Boolean,
+            "requires matching operand types",
+        ),
+        (
+            "SET result = input.price BETWEEN 1 AND input.wide",
+            DataType::Boolean,
+            "one exact type",
+        ),
+        (
+            "SET result = input.price IN (1)",
+            DataType::Boolean,
+            "IN set element 1 has type",
+        ),
+        (
+            "SET result = greatest(input.price, input.wide)",
+            price(),
+            "requires matching operand types",
+        ),
+        (
+            "SET result = coalesce(input.price, input.wide)",
+            price(),
+            "requires matching operand types",
+        ),
+    ] {
+        let message = refusal(source, output);
+        assert!(message.contains(expected), "{source}: {message}");
+    }
+}
+
+#[test]
+fn json_value_reads_no_decimal() {
+    for source in [
+        "SET result = JSON_VALUE(input.text, '$.price' AS DECIMAL<10, 2>)",
+        "SET result = TRY_JSON_VALUE(input.text, '$.price' AS DECIMAL<10, 2>)",
+    ] {
+        let message = refusal(source, price());
+        assert!(
+            message.contains("DECIMAL<10, 2>, which a JSON read does not produce"),
+            "{source}: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_float_compared_with_a_float_stays_untouched_beside_decimals() {
+    // A float column beside decimal ones keeps its own comparison.
+    let input = StdArc::new(Schema::new(vec![
+        field("price", price()),
+        field("amount", DataType::Float64),
+    ]));
+    let compiled = compile(
+        "SET above = input.amount > 1.5",
+        &input,
+        vec![field("above", DataType::Boolean)],
+    )
+    .expect("a float compares with a float");
+    let batch = TypedBatch::try_new(
+        input.clone(),
+        vec![
+            TypedArray::Decimal128(decimal128(vec![Some(1), Some(2)], price())),
+            TypedArray::Float64(Float64Array::from(vec![Some(2.0), Some(1.0)])),
+        ],
+    )
+    .expect("the batch must build");
+    let output = execute_program_sync(&compiled, &batch).expect("execution must succeed");
+    assert_eq!(flags(&output, "above"), [Some(true), Some(false)]);
+}
