@@ -81,7 +81,7 @@ Feature: Inferencer state in backup archives
     And the restore coordinator uses remote placement in a multi-node cluster
     Then the current leader node is saved as placeholder "leader"
     When the CLI restores "domain {{domain}} <restore_flags>" from "inferencer.nvxb" on node "{{leader}}" reporting JSON
-    Then the CLI restore succeeded, restoring domain "{{domain}}" with 1 resource versions and 12 models
+    Then the CLI restore succeeded, restoring domain "{{domain}}" with 1 resource versions and 13 models
     And the CLI restore reports domain "{{domain}}" as "<status>" at start version 1
     And the CLI restore reports no warnings
     When these Plexus commands are executed on the leader node
@@ -194,7 +194,7 @@ Feature: Inferencer state in backup archives
     And the restore coordinator uses remote placement in a multi-node cluster
     Then the current leader node is saved as placeholder "leader"
     When the CLI restores "domain {{domain}}" from "inferencer.nvxb" on node "{{leader}}" reporting JSON
-    Then the CLI restore succeeded, restoring domain "{{domain}}" with 1 resource versions and 12 models
+    Then the CLI restore succeeded, restoring domain "{{domain}}" with 1 resource versions and 13 models
     And the CLI restore reports domain "{{domain}}" as "STOPPED" at start version 1
     And the CLI restore reports no warnings
     And in a multi-node cluster backup "inferencer.nvxb" inferencer "running" is installed on its scheduled owner and replicas

@@ -1161,7 +1161,7 @@ Feature: Changing a running parametrizer's partition count
     And the restore coordinator uses remote placement in a multi-node cluster
     Then the current leader node is saved as placeholder "leader"
     When the CLI restores "domain {{domain}} --resume" from "repartition-inference.nvxb" on node "{{leader}}" reporting JSON
-    Then the CLI restore succeeded, restoring domain "{{domain}}" with 1 resource versions and 12 models
+    Then the CLI restore succeeded, restoring domain "{{domain}}" with 1 resource versions and 13 models
     And the CLI restore reports domain "{{domain}}" as "RUNNING" at start version 1
     And the CLI restore reports no warnings
     And within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{leader}}" contains

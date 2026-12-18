@@ -297,23 +297,20 @@ impl InferencerDescription {
             }
             None => "-".to_owned(),
         };
-        let read_by = self
+        let reader = self
             .definition
             .inputs
             .iter()
-            .find(|input| input.state_field() == Some(&field.name))
-            .map_or_else(
-                || "-".to_owned(),
-                |input| nervix_models::string_literal(&input.tensor),
-            );
-        let saved_from = state
-            .save
-            .iter()
-            .find(|save| save.field == field.name)
-            .map_or_else(
-                || "-".to_owned(),
-                |save| nervix_models::string_literal(&save.output.tensor),
-            );
+            .find(|input| input.state_field() == Some(&field.name));
+        let read_by = match reader {
+            Some(input) => nervix_models::string_literal(&input.tensor),
+            None => "-".to_owned(),
+        };
+        let save = state.save.iter().find(|save| save.field == field.name);
+        let saved_from = match save {
+            Some(save) => nervix_models::string_literal(&save.output.tensor),
+            None => "-".to_owned(),
+        };
         Ok(format!(
             "state field {}: {}, initialized to {initialized}, read by {read_by}, saved from \
              {saved_from}",

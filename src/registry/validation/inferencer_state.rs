@@ -147,12 +147,9 @@ pub(in crate::registry) fn ensure_inferencer_state(
         port: port.to_owned(),
     };
     let schema = expect_schema_model(domain, node, models, &state.schema)?;
-    let fields = state_field_tensors(schema)
-        .map_err(|error| Report::new(error).change_context(declaration()))?;
-    ensure_complete_records(state, schema, &fields)
-        .map_err(|error| Report::new(error).change_context(declaration()))?;
-    ensure_state_inputs(processor, state, &fields)
-        .map_err(|error| Report::new(error).change_context(declaration()))?;
+    let fields = state_field_tensors(schema).change_context(declaration())?;
+    ensure_complete_records(state, schema, &fields).change_context(declaration())?;
+    ensure_state_inputs(processor, state, &fields).change_context(declaration())?;
     ensure_distinct_ports(processor, state, port)?;
     let field_tensor = |field: &FieldName| {
         fields
@@ -242,18 +239,19 @@ fn ensure_distinct_ports(
 /// type the state contract carries.
 fn state_field_tensors(
     schema: &CreateSchema,
-) -> Result<HashMap<FieldName, InferencerTensorSchema>, InferencerStateValidationError> {
+) -> error_stack::Result<HashMap<FieldName, InferencerTensorSchema>, InferencerStateValidationError>
+{
     let mut fields = HashMap::default();
     for field in &schema.fields {
         if field.optional {
-            return Err(InferencerStateValidationError::OptionalField {
+            return Err(Report::new(InferencerStateValidationError::OptionalField {
                 field: field.name.clone(),
-            });
+            }));
         }
         let tensor = InferencerTensorSchema::of_state_field(&field.ty).ok_or_else(|| {
-            InferencerStateValidationError::FieldType {
+            Report::new(InferencerStateValidationError::FieldType {
                 field: field.name.clone(),
-            }
+            })
         })?;
         fields.insert(field.name.clone(), tensor);
     }
@@ -265,19 +263,23 @@ fn ensure_complete_records(
     state: &InferencerStateDeclaration,
     schema: &CreateSchema,
     fields: &HashMap<FieldName, InferencerTensorSchema>,
-) -> Result<(), InferencerStateValidationError> {
+) -> error_stack::Result<(), InferencerStateValidationError> {
     let mut initialized = HashSet::default();
     for entry in &state.initialize {
         if !fields.contains_key(&entry.field) {
-            return Err(InferencerStateValidationError::InitializeUnknown {
-                field: entry.field.clone(),
-                schema: state.schema.clone(),
-            });
+            return Err(Report::new(
+                InferencerStateValidationError::InitializeUnknown {
+                    field: entry.field.clone(),
+                    schema: state.schema.clone(),
+                },
+            ));
         }
         if !initialized.insert(&entry.field) {
-            return Err(InferencerStateValidationError::InitializeRepeated {
-                field: entry.field.clone(),
-            });
+            return Err(Report::new(
+                InferencerStateValidationError::InitializeRepeated {
+                    field: entry.field.clone(),
+                },
+            ));
         }
     }
     if let Some(field) = schema
@@ -285,22 +287,24 @@ fn ensure_complete_records(
         .iter()
         .find(|field| !initialized.contains(&field.name))
     {
-        return Err(InferencerStateValidationError::InitializeMissing {
-            field: field.name.clone(),
-        });
+        return Err(Report::new(
+            InferencerStateValidationError::InitializeMissing {
+                field: field.name.clone(),
+            },
+        ));
     }
     let mut saved = HashSet::default();
     for entry in &state.save {
         if !fields.contains_key(&entry.field) {
-            return Err(InferencerStateValidationError::SaveUnknown {
+            return Err(Report::new(InferencerStateValidationError::SaveUnknown {
                 field: entry.field.clone(),
                 schema: state.schema.clone(),
-            });
+            }));
         }
         if !saved.insert(&entry.field) {
-            return Err(InferencerStateValidationError::SaveRepeated {
+            return Err(Report::new(InferencerStateValidationError::SaveRepeated {
                 field: entry.field.clone(),
-            });
+            }));
         }
     }
     if let Some(field) = schema
@@ -308,9 +312,9 @@ fn ensure_complete_records(
         .iter()
         .find(|field| !saved.contains(&field.name))
     {
-        return Err(InferencerStateValidationError::SaveMissing {
+        return Err(Report::new(InferencerStateValidationError::SaveMissing {
             field: field.name.clone(),
-        });
+        }));
     }
     Ok(())
 }
@@ -320,37 +324,37 @@ fn ensure_state_inputs(
     processor: &CreateInferencer,
     state: &InferencerStateDeclaration,
     fields: &HashMap<FieldName, InferencerTensorSchema>,
-) -> Result<(), InferencerStateValidationError> {
+) -> error_stack::Result<(), InferencerStateValidationError> {
     let mut read = HashSet::default();
     for input in &processor.inputs {
         let Some(field) = input.state_field() else {
             continue;
         };
         let Some(expected) = fields.get(field) else {
-            return Err(InferencerStateValidationError::ReadUnknown {
+            return Err(Report::new(InferencerStateValidationError::ReadUnknown {
                 field: field.clone(),
                 schema: state.schema.clone(),
-            });
+            }));
         };
         if !read.insert(field) {
-            return Err(InferencerStateValidationError::ReadRepeated {
+            return Err(Report::new(InferencerStateValidationError::ReadRepeated {
                 field: field.clone(),
-            });
+            }));
         }
         if input.schema != *expected {
-            return Err(InferencerStateValidationError::InputType {
+            return Err(Report::new(InferencerStateValidationError::InputType {
                 port: input.tensor.clone(),
                 field: field.clone(),
                 declared: input.schema.to_canonical_plexus(),
                 expected: expected.to_canonical_plexus(),
-            });
+            }));
         }
     }
     for entry in &state.initialize {
         if !read.contains(&entry.field) {
-            return Err(InferencerStateValidationError::Unread {
+            return Err(Report::new(InferencerStateValidationError::Unread {
                 field: entry.field.clone(),
-            });
+            }));
         }
     }
     Ok(())
