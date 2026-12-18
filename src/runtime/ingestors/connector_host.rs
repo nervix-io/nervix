@@ -47,7 +47,7 @@ pub(super) struct IngestorEntityServices {
 /// Whoever drives the instance holds this: the composer while it builds and opens the connector,
 /// then the loop that runs it. Dropping it ends the instance for its connector, whether the loop
 /// ended, its task was aborted, or a start was abandoned after the connector had opened.
-pub(super) struct IngestorConnectorHost {
+pub(in crate::runtime) struct IngestorConnectorHost {
     handle: IngestorHost,
     /// Cancels the token the handle hands its connector.
     _instance_end: DropGuard,

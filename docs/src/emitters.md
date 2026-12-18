@@ -248,15 +248,22 @@ CREATE KAFKA TOPIC EMITTER orders_out
     MODE ACK SEQUENTIAL ACK TIMEOUT 30s
       RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING order_codec
+    PARTITION FROM BRANCH
   INHERIT ALL
   FLUSH IMMEDIATE;
 ```
 
 `INSTANCES <count>` runs that many instances, and `INSTANCES PER PARTITION` one instance for each
-partition of the parametrizer its input relays share. Instance `i` of `n` serves the input
+partition of the parametrizer its input relays share. [Partitioned
+Branches](partitioned-branches.md#instances) places emitter instances in the partition model,
+beside ingestor instances and destination partitions. Instance `i` of `n` serves the input
 partitions `p` with `p mod n = i`; with `PER PARTITION`, instance `p` serves partition `p`. One key
 lives in one partition, so one instance publishes all of a key's records, in the order its relay
-delivered them. The order of each key then holds end to end, with two exceptions: under `ACK
+delivered them. A destination with partitions of its own keeps that order only when it keeps a
+key's records in one of them: a Kafka or Pulsar topic does when the emitter writes
+`PARTITION FROM BRANCH`, as above, or a `KEY` that is the same for all of a branch's records, and
+otherwise spreads the records across its partitions (see [Envelope clauses](#envelope-clauses)).
+The order of each key then holds end to end, with two exceptions: under `ACK
 PARALLEL` a record retried after a failure follows the records the destination already confirmed, as
 [Publishing modes](#publishing-modes) describes, and a driver that sends a request again by itself
 can reorder records where its entity's driver limits say so, as a [Kafka](#kafka) producer does

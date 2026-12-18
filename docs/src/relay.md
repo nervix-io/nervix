@@ -51,7 +51,10 @@ CREATE RELAY global_notifications SCHEMA notification UNPARAMETRIZED;
 
 ## Relay Partitions
 
-A parametrizer declares how its keys are divided into partitions.
+A parametrizer declares how its keys are divided into partitions. [Partitioned
+Branches](partitioned-branches.md) owns the partition model: the declarations, the execution units,
+instances, placement across units and repartitioning. This section covers what a partition means
+for a relay.
 
 ```plexus
 CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 100 EVICT LRU;
@@ -68,22 +71,25 @@ That index stays fixed while the partition count stays the same.
 A parametrizer with inherited partitions takes its external coordinate from a Kafka or Pulsar record's native position.
 It follows the observed count or folds coordinates into a declared number of groups. Discovery,
 co-producing topics, idle groups and reader placement are described in
-[Inherited Partitions](partitioning.md).
+[Inherited Partitions](partitioned-branches.md#inherited-partitions).
 
 Every relay whose parametrizer declares several partitions is scheduled as one unit per partition,
 partition `0` through `n - 1`. Each partition has its own owner, its own state replicas and its own
 failover. The scheduler spreads a relay's partitions over the eligible nodes, least loaded first and
-then round-robin, so four partitions on three nodes span at least two of them. Placement rules move a
-partitioned relay as a whole only through `REQUIRE COLOCATION`, which keeps every partition with its
-placement group; preferences and soft separation leave its partitions where the scheduler spread
-them. See [Placement](placement.md).
+then round-robin, so four partitions on three nodes span at least two of them. Of the placement
+policies, only `REQUIRE COLOCATION` moves a partition the scheduler placed, and on the hops it
+covers it keeps each partition with the units that hop corresponds to: partition `p` with partition
+`p` of the parametrizer's other graph nodes, and every partition with a single emitter it feeds.
+Preferences and soft separation leave the partitions where the scheduler spread them. See
+[Placement Across Units](partitioned-branches.md#placement-across-units).
 
 The parametrizer has a separate scheduled unit for each partition. It keeps that partition's
 branch identities, activity order, TTL and limit in one registry and publishes the branch table
 that entry points, processors, generators, relay owners and materialized relays follow. A new
 key's first record waits at the ingestor or reingestor entry point until this owner answers; the
-owner holds no message. A generator's own output does not refresh the branch's TTL. At this
-revision `MAX BRANCHES` is the numeric maximum within each partition.
+owner holds no message. A generator's own output does not refresh the branch's TTL. The partition's
+share of `MAX BRANCHES` bounds its live branches, as [The Branch Maximum](#the-branch-maximum)
+describes.
 
 Each partition owner holds:
 
@@ -141,7 +147,7 @@ applies to it. `PARTITIONS INHERITED` takes its count from the transport after t
 transport has more partitions than `MAX BRANCHES`, every partition still holds one branch, so the
 parametrizer can hold one branch per partition, more than its `MAX BRANCHES`. `DESCRIBE PARAMETRIZER`
 then reports that effective maximum (see
-[Inherited Partitions](partitioning.md#the-branch-maximum-of-an-observed-count)).
+[Inherited Partitions](partitioned-branches.md#the-branch-maximum-of-an-observed-count)).
 
 `DESCRIBE PARAMETRIZER` shows the maximum and each partition's share, grouping the partitions that
 hold the same share:
@@ -508,8 +514,8 @@ Materialized state is also the readable snapshot surface for `GENERATOR` nodes. 
 
 A partitioned materialized relay keeps each key's row with the owner of the key's partition and
 replicates each partition to its own state replicas. A materialized dependency reads one key's row
-from the owner of that key's partition, and a generator reads every partition's rows from their
-owners.
+from the owner of that key's partition, and each generator unit reads the rows of its own partition
+from that partition's owner.
 
 ### Inspect Materialized State
 
