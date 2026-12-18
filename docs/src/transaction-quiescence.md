@@ -236,7 +236,8 @@ change, as a changed `TTL` is, and pauses the domain while its execution is rebu
 shares. `ALTER PARAMETRIZER ... SET PARTITIONS` is a `ParametrizerPartitions` change,
 which pauses only the entities its parametrizer reaches: the schedule's next partition epoch
 replaces the parametrizer's relays, the processors and generators it divides into partitions and
-every producer into and consumer of those relays in an `ENTITY_PAUSE` swap, and a stopped domain
+every node that reads, writes in whichever way or reads the materialized state of one of those
+relays in an `ENTITY_PAUSE` swap, and a stopped domain
 plans it as `DYNAMIC`; see [Relay Partitions](./relay.md#changing-the-partition-count). The leader's
 retirement of a transition is an automatic `DYNAMIC` schedule change: every unit that keeps running
 ends its claims in place, and the holding units, which hold nothing by then, end without pausing
