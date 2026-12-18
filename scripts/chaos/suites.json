@@ -753,6 +753,13 @@
           "run": ["inferencer-errors", "--nodes", "3"]
         },
         {
+          "id": "returning-branch",
+          "shard": 14,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of Branch Ownership 13",
+          "run": ["returning-branch", "--nodes", "3"]
+        },
+        {
           "id": "repartition-holder-loss",
           "shard": 18,
           "budget_minutes": 24,

@@ -1368,6 +1368,68 @@ async fn a_released_window_branch_its_partition_removes_leaves_no_rows() {
     );
 }
 
+/// A crash can leave a processor's branch list older than the windows its branches saved: acme's
+/// present lifetime saved its open window, while the list still names the lifetime it replaced. The
+/// processor restores that former lifetime, and leaves the present lifetime's row where it is, for
+/// acme's present branch to continue from.
+#[nervix_primitives::test]
+async fn a_stale_branch_list_leaves_the_present_branchs_window_alone() {
+    const REPLACED: u64 = 4;
+    const PRESENT: u64 = 5;
+    let fixture = OpenWindowFixture::new();
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
+    let acme = string_branch_key("tenant", "acme");
+    fixture
+        .store_checkpoints(
+            &runtime,
+            &domain,
+            5,
+            &[OpenBranch {
+                key: acme.clone(),
+                incarnation: PRESENT,
+                latency: 10,
+            }],
+        )
+        .await;
+    let stale = encode_branch_lru_snapshot(&[BranchSnapshotEntry {
+        key: acme.clone(),
+        last_ingestion: Timestamp::from_unix_nanos(1_000),
+        incarnation: REPLACED,
+    }])
+    .expect("a current branch lifecycle encodes");
+    let lifecycle = branch_lru_placement(&runtime, &domain, &fixture.template)
+        .expect("the window processor's lifecycle is placed");
+    runtime
+        .inner
+        .state_store
+        .clone()
+        .expect("the runtime has a state store")
+        .persist_latest_snapshot(&lifecycle, 6, &stale)
+        .expect("the stale branch lifecycle is stored");
+    runtime.inner.domain_routings.remove(&domain);
+
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = fixture.start(&runtime, &domain, &input, Vec::new());
+    processor
+        .checkpoint()
+        .await
+        .expect("the processor checkpoints its branches");
+    processor.stop().await;
+
+    let replaced = fixture
+        .published_latencies(&runtime, &domain, &acme, REPLACED)
+        .await;
+    let present = fixture
+        .published_latencies(&runtime, &domain, &acme, PRESENT)
+        .await;
+    assert_eq!(
+        (present, replaced),
+        (Some(vec![10]), None),
+        "the rows the present lifetime saved outlive a unit that restored the former one"
+    );
+}
+
 /// A processor whose restore is waiting refuses to checkpoint or reset its unrestored branches
 /// while its input stays queued. It resumes the open windows before processing the waiting input.
 #[nervix_primitives::test]

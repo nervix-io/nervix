@@ -360,3 +360,134 @@ Feature: Real process crash recovery
     When the server process receives SIGTERM
     Then the server process exits with status 0
     And the server process log contains "shutdown terminal-teardown phase finished"
+
+  # A processor saves the list of its branches one RUNTIME_STATE_SNAPSHOT_INTERVAL after its last
+  # save, as that interval stood then, while each branch's window is saved on the interval in
+  # force. After the interval falls, acme's window saves the row of acme's returning branch while
+  # the list still names the branch acme had before. The node is killed and restores that former
+  # branch from the list. It must leave the row to acme's present branch, which continues from it.
+  # Beta, which lives throughout, keeps its window.
+  @branch_lifetime_restore
+  Scenario Outline: A returning branch keeps the window row it saved when a crash leaves an older list of branches on <cluster_size> nodes
+    Given Postgres is running
+    And a <cluster_size> node nervix-server process cluster is started with state snapshot interval "100ms"
+    And Postgres table "returning_window_{{test_id}}" exists
+    And the server process cluster is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading (tenant STRING, kind STRING, value I64);
+      CREATE SCHEMA reading_total (tenant STRING, total I64);
+      CREATE WIRE JSON SCHEMA reading_wire MODE STRICT (tenant string, kind string, value integer);
+      CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
+      CREATE SCHEMA reading_tenant (tenant STRING);
+      CREATE PARAMETRIZER by_reading_tenant SCHEMA reading_tenant TTL 1h MAX BRANCHES 2 EVICT LRU;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_reading_tenant;
+      CREATE RELAY reading_totals SCHEMA reading_total PARAMETRIZED BY by_reading_tenant;
+      CREATE VHOST reading_edge returning-window-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT reading_ingress ON reading_edge PATH '/readings';
+      CREATE HTTP ENDPOINT INGESTOR reading_ingestor
+        FROM reading_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
+        TO readings INHERIT ALL PARAMETRIZED BY by_reading_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR total_readings FROM readings WHERE input.kind = 'reading'
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_reading_tenant
+        TO reading_totals
+          SET tenant = FIRST(input.tenant), total = SUM(input.value);
+      CREATE POSTGRES CLIENT totals_postgres
+        POOL SIZE MIN 1 MAX 4
+        CONFIG {
+          'addr' = '{{postgres_addr}}'
+        };
+      CREATE POSTGRES TABLE EMITTER total_output FROM reading_totals
+        TO totals_postgres TABLE 'returning_window_{{test_id}}'
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 5s VALUES {
+          "postgres_user_id" = input.total,
+          "postgres_now" = NOW() AS STRING,
+          "postgres_action" = input.tenant
+        } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
+        FLUSH IMMEDIATE;
+      START;
+      """
+    When http payload is posted to server process node "node-1" with host "returning-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"acme","kind":"reading","value":1}
+      """
+    # Which branch is the less recently active decides which one a new key replaces, so each record
+    # that changes that order is taken in before the next one arrives.
+    And physical time passes for "1s"
+    And http payload is posted to server process node "node-1" with host "returning-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","kind":"reading","value":10}
+      """
+    # The processor saves the list of acme's and beta's branches, and each branch's window.
+    And physical time passes for "3s"
+    And these Plexus commands are executed on the server process cluster
+      """
+      ALTER CLUSTER SET RUNTIME_STATE_SNAPSHOT_INTERVAL = 1h;
+      """
+    # The save the list had planned on the old interval is done, and its next save is an hour away.
+    And physical time passes for "2s"
+    # gamma takes the place of acme, the less recently active of the two branches.
+    And http payload is posted to server process node "node-1" with host "returning-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"gamma","kind":"reading","value":100}
+      """
+    And physical time passes for "1s"
+    # beta is active again without a row for its window, so gamma is now the less recently active.
+    And http payload is posted to server process node "node-1" with host "returning-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","kind":"touch","value":0}
+      """
+    And physical time passes for "1s"
+    # acme returns in gamma's place, as a new branch whose window takes one row.
+    And http payload is posted to server process node "node-1" with host "returning-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"acme","kind":"reading","value":2}
+      """
+    And physical time passes for "1s"
+    # The windows save at once on the shorter interval. The list keeps its save an hour away.
+    And these Plexus commands are executed on the server process cluster
+      """
+      ALTER CLUSTER SET RUNTIME_STATE_SNAPSHOT_INTERVAL = 100ms;
+      """
+    And physical time passes for "3s"
+    When all server processes receive SIGKILL
+    And all server processes restart from their existing databases
+    And server process node "node-1" eventually accepts http payload with host "returning-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"acme","kind":"reading","value":3}
+      """
+    And http payload is posted to server process node "node-1" with host "returning-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","kind":"reading","value":20}
+      """
+    And http payload is posted to server process node "node-1" with host "returning-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"acme","kind":"reading","value":4}
+      """
+    And http payload is posted to server process node "node-1" with host "returning-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","kind":"reading","value":30}
+      """
+    And http payload is posted to server process node "node-1" with host "returning-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"acme","kind":"reading","value":5}
+      """
+    # acme's window holds 2, 3 and 4, beta's 10, 20 and 30. A window that lost acme's row 2 would
+    # sum 3, 4 and 5 instead.
+    Then the Postgres table eventually contains a row
+      """
+      {"postgres_user_id":9,"postgres_action":"acme"}
+      """
+    And the Postgres table eventually contains a row
+      """
+      {"postgres_user_id":60,"postgres_action":"beta"}
+      """
+    And the Postgres table eventually contains exactly 2 rows
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
