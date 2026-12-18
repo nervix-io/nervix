@@ -313,7 +313,7 @@ impl ProvidersConfig {
                     Some(_) => return Err(Report::new(LookupError::WrongAuthority)),
                 };
                 authority
-                    .map(Authority::AzureKeyVault)
+                    .map(|authority| Authority::AzureKeyVault(Box::new(authority)))
                     .map_err(|class| Report::new(unavailable(class)))
             }
         }

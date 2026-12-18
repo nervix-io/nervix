@@ -88,7 +88,7 @@ pub trait WrappingAuthority: Send + Sync {
 /// Every authority this build supports, one variant per kind.
 pub enum Authority {
     Local(LocalAuthority),
-    AzureKeyVault(AzureAuthority),
+    AzureKeyVault(Box<AzureAuthority>),
 }
 
 impl WrappingAuthority for Authority {
