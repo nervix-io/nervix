@@ -557,7 +557,10 @@ fn routed_groups_of_one_key_and_relay_stay_one_group_after_a_drain() {
     for value in 1..=3 {
         collector.push(&relay, routed_value(None, value));
     }
-    assert_eq!(drained(&mut collector), [(relay.clone(), None, vec![1, 2, 3])]);
+    assert_eq!(
+        drained(&mut collector),
+        [(relay.clone(), None, vec![1, 2, 3])]
+    );
 
     let other = named::<RelayName>("other_events");
     collector.push(&other, routed_value(string_branch_key("tenant", "A"), 4));
@@ -576,8 +579,16 @@ fn routed_groups_separate_one_key_inherited_from_two_partitions() {
     let mut collector = grouping_collector();
     let relay = named::<RelayName>("events");
     let (from_zero, from_one) = (inherited_tenant("A", 0), inherited_tenant("A", 1));
-    assert_eq!(from_zero, from_one, "the keys are equal apart from their origin");
-    for (key, value) in [(&from_zero, 1), (&from_one, 2), (&from_zero, 3), (&from_one, 4)] {
+    assert_eq!(
+        from_zero, from_one,
+        "the keys are equal apart from their origin"
+    );
+    for (key, value) in [
+        (&from_zero, 1),
+        (&from_one, 2),
+        (&from_zero, 3),
+        (&from_one, 4),
+    ] {
         collector.push(&relay, routed_value(key.clone(), value));
     }
     let groups = collector.drain_groups();
@@ -1634,7 +1645,10 @@ fn parametrized_entrypoint_selections_follow_each_keys_first_row() {
         [vec![0, 2, 5], vec![1], vec![3], vec![4]]
     );
     assert_eq!(
-        selections[0].0.as_ref().and_then(BranchKey::external_partition),
+        selections[0]
+            .0
+            .as_ref()
+            .and_then(BranchKey::external_partition),
         Some(nervix_models::ExternalPartition::new(1))
     );
     assert_eq!(selections[2].0, batch.keys[3]);

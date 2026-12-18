@@ -1115,8 +1115,10 @@ fn fingerprint_order(left: &Option<BranchKey>, right: &Option<BranchKey>) -> std
 /// two different keys with one fingerprint.
 #[cfg_attr(
     nervix_lint,
-    nervix::dispatch(reason = "the caller's order and sameness callbacks compare two rows of the \
-                               caller's own input by position and acquire nothing")
+    nervix::dispatch(
+        reason = "the caller's order and sameness callbacks compare two rows of the caller's own \
+                  input by position and acquire nothing"
+    )
 )]
 fn group_rows(
     count: usize,
