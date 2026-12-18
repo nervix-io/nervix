@@ -635,6 +635,12 @@
           "run": ["lifetimes", "--nodes", "3", "--fault", "cluster-restart"]
         },
         {
+          "id": "repartition-sequential-group-holder-crash",
+          "shard": 14,
+          "budget_minutes": 23,
+          "run": ["repartition", "--partitioning", "inherited-group", "--growth", "sequential", "--fault", "holder-crash"]
+        },
+        {
           "id": "binding-endpoints-1",
           "shard": 16,
           "budget_minutes": 10,
@@ -671,6 +677,12 @@
           "budget_minutes": 21,
           "note": "budget estimated before the first CI measurement",
           "run": ["repartition", "--fault", "claimant-crash"]
+        },
+        {
+          "id": "repartition-sequential-leader-crash",
+          "shard": 16,
+          "budget_minutes": 20,
+          "run": ["repartition", "--partitioning", "inherited", "--growth", "sequential", "--fault", "leader-crash"]
         },
         {
           "id": "ingestor-metrics-owner-crash",
