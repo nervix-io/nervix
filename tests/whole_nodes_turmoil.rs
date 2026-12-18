@@ -667,9 +667,10 @@ impl Fixture {
         });
         if check == Check::CredentialReload {
             for name in NODES {
-                credential_reload::stage_renewal(&self.root.path().join(name), |certificate, key| {
-                    self.issue(name, certificate, key)
-                })
+                credential_reload::stage_renewal(
+                    &self.root.path().join(name),
+                    |certificate, key| self.issue(name, certificate, key),
+                )
                 .assured("the fixture can renew its declared node");
             }
         }
@@ -725,8 +726,7 @@ impl Fixture {
                         } else {
                             trace.record(name, "restarting the node with its own files");
                         }
-                        let application =
-                            Self::application(identity, fault, first_start, check)?;
+                        let application = Self::application(identity, fault, first_start, check)?;
                         reloads.started(name, application.file_reloads.clone());
                         application
                             .run(seeds)

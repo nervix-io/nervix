@@ -79,7 +79,9 @@ impl ServerCertVerifier for PresentedLeaf {
 pub(crate) async fn presented_leaf(address: SocketAddr) -> io::Result<CertificateDer<'static>> {
     nervix_crypto::tls::install_default_provider();
     let Some(provider) = rustls::crypto::CryptoProvider::get_default() else {
-        return Err(io::Error::other("the rustls crypto provider is not installed"));
+        return Err(io::Error::other(
+            "the rustls crypto provider is not installed",
+        ));
     };
     let verifier = StdArc::new(PresentedLeaf {
         leaf: Mutex::new(None),
@@ -87,11 +89,12 @@ pub(crate) async fn presented_leaf(address: SocketAddr) -> io::Result<Certificat
             .signature_verification_algorithms
             .supported_schemes(),
     });
+    let config_verifier: StdArc<dyn ServerCertVerifier> = verifier.clone();
     let config = ClientConfig::builder_with_provider(StdArc::clone(provider))
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?
         .dangerous()
-        .with_custom_certificate_verifier(StdArc::clone(&verifier) as _)
+        .with_custom_certificate_verifier(config_verifier)
         .with_no_client_auth();
     let stream = TcpStream::connect(address).await?;
     let server_name = ServerName::IpAddress(address.ip().into());

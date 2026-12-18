@@ -256,9 +256,10 @@ pub use command_execution::{
     CommandExecutionCapacity, CommandExecutionPolicy, CommandRetryValidity,
 };
 use join_supervision::{JoinStanding, JoinSupervision};
-use node_file_reload::{NodeFileReload, ReloadParticipants};
 use nervix_primitives::sync::Arc;
 pub use node_detection::NodeDetection;
+pub use node_file_reload::{FileReloadRequests, ReloadParticipant, ReloadRequest, ReloadVerdict};
+use node_file_reload::{NodeFileReload, ReloadParticipants};
 pub use node_identity::{GrpcTransport, NodeIdentity};
 pub use node_settings::NodeSettings;
 use preflight::{Preflight, PreflightOutcome};
@@ -269,7 +270,6 @@ pub use shutdown::{
     ShutdownPhaseOutcome, ShutdownProgress, ShutdownRequest, ShutdownRequestOutcome,
     ShutdownSettings, ShutdownTimeout, TerminalTeardownStep,
 };
-pub use node_file_reload::{FileReloadRequests, ReloadParticipant, ReloadRequest, ReloadVerdict};
 pub use storage_keys::StorageKeySource;
 use teardown_report::TerminalTeardownReport;
 use tracing::{Instrument as _, debug, error, info, warn};

@@ -15,7 +15,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::ClusterNodeName;
 use nervix_primitives::{sync::watch, task};
@@ -107,10 +107,6 @@ impl Model {
             serving,
         }
     }
-
-    fn record(&self) -> Record {
-        *self.record.borrow()
-    }
 }
 
 #[test]
@@ -141,8 +137,10 @@ fn shuttle_requests_made_while_an_attempt_runs_cost_exactly_one_more_attempt() {
                 .await
                 .assured("the model keeps its record");
             model.shutdown.request_stop();
+            let record = model.record.clone();
             model.serving.await.assured("the owner ends at the stop");
-            assert_eq!(model.record().checks, 2, "{:?}", model.record());
+            let record = *record.borrow();
+            assert_eq!(record.checks, 2, "{record:?}");
         });
     });
 }
@@ -167,8 +165,9 @@ fn shuttle_a_stop_racing_requests_and_an_attempt_ends_the_owner_with_no_apply_ha
             });
             requesting.await.assured("the requester ends");
             stopping.await.assured("the stop is requested");
+            let record = model.record.clone();
             model.serving.await.assured("the owner ends at the stop");
-            let record = model.record();
+            let record = *record.borrow();
             assert_eq!(
                 record.applies_begun, record.applies_finished,
                 "an apply was left half done: {record:?}"

@@ -139,8 +139,8 @@ pub struct ProcessSignals {
 impl ProcessSignals {
     /// Registers the three signals. From here on none can end the process by its default action.
     pub fn register() -> Result<Self, Report<AppError>> {
-        let signals =
-            Signals::new(ProcessSignal::NUMBERS).change_context(AppError::RegisterProcessSignals)?;
+        let signals = Signals::new(ProcessSignal::NUMBERS)
+            .change_context(AppError::RegisterProcessSignals)?;
         Ok(Self { signals })
     }
 
@@ -332,8 +332,11 @@ mod tests {
     #[test]
     fn the_first_signal_requests_graceful_shutdown() {
         let shutdown = ShutdownCoordinator::default();
-        let mut supervision =
-            SignalSupervision::new(shutdown.clone(), FileReloadRequests::default(), ServerProcess);
+        let mut supervision = SignalSupervision::new(
+            shutdown.clone(),
+            FileReloadRequests::default(),
+            ServerProcess,
+        );
 
         let disposition = supervision.receive(TerminationSignal::Terminate);
 

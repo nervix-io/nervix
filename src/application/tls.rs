@@ -72,8 +72,10 @@ impl InterconnectTlsPaths {
         &self,
     ) -> Result<InterconnectTlsMaterial, Report<InterconnectCredentialsError>> {
         let ca = read_interconnect_file(&self.ca, TlsFileKind::CaCertificate).await?;
-        let certificate = read_interconnect_file(&self.certificate, TlsFileKind::Certificate).await?;
-        let private_key = read_interconnect_file(&self.private_key, TlsFileKind::PrivateKey).await?;
+        let certificate =
+            read_interconnect_file(&self.certificate, TlsFileKind::Certificate).await?;
+        let private_key =
+            read_interconnect_file(&self.private_key, TlsFileKind::PrivateKey).await?;
         Ok(InterconnectTlsMaterial {
             ca,
             certificate,
@@ -86,9 +88,9 @@ async fn read_interconnect_file(
     path: &Path,
     file: TlsFileKind,
 ) -> Result<Vec<u8>, Report<InterconnectCredentialsError>> {
-    read_tls_file(path)
-        .await
-        .map_err(|error| Report::new(error).change_context(InterconnectCredentialsError::Read { file }))
+    read_tls_file(path).await.map_err(|error| {
+        Report::new(error).change_context(InterconnectCredentialsError::Read { file })
+    })
 }
 
 /// Reads one TLS file whole, off the async workers.
@@ -151,7 +153,8 @@ pub(in crate::application) enum InterconnectCandidate {
     Unchanged,
     /// Credentials that passed every check, and what their files held.
     Replacement {
-        credentials: TlsConfigBundle,
+        /// Boxed: the bundle holds the parsed credentials, many times the size of the other variant.
+        credentials: Box<TlsConfigBundle>,
         fingerprint: blake3::Hash,
     },
 }
@@ -198,7 +201,7 @@ impl InterconnectCredentials {
             .tls_bundle(&self.identity)
             .change_context(InterconnectCredentialsError::Invalid)?;
         Ok(InterconnectCandidate::Replacement {
-            credentials,
+            credentials: Box::new(credentials),
             fingerprint,
         })
     }
@@ -220,7 +223,7 @@ impl InterconnectCredentials {
         };
         let previous_trust_root = self.transport.local_prerequisites().trust_root;
         self.transport
-            .replace_tls(credentials)
+            .replace_tls(*credentials)
             .await
             .change_context(InterconnectCredentialsError::Publication)?;
         self.applied = fingerprint;
@@ -228,7 +231,9 @@ impl InterconnectCredentials {
         // reload that changed the trust root republishes the record the handshakes now carry.
         let prerequisites = self.transport.local_prerequisites();
         if prerequisites.trust_root != previous_trust_root {
-            self.cluster.publish_local_prerequisites(&prerequisites).await;
+            self.cluster
+                .publish_local_prerequisites(&prerequisites)
+                .await;
             info!(
                 trust_root = %prerequisites.trust_root,
                 "published the trust root of the reloaded interconnect credentials"
@@ -483,11 +488,12 @@ impl ListenerCertificate {
         &self,
         protocols: &[&[u8]],
     ) -> Result<StdArc<ServerConfig>, Report<TlsMaterialError>> {
+        let resolver: StdArc<dyn ResolvesServerCert> = self.published.clone();
         let mut config = ServerConfig::builder_with_provider(self.policy.provider())
             .with_safe_default_protocol_versions()
             .map_err(|source| Report::new(TlsMaterialError::Algorithms { source }))?
             .with_no_client_auth()
-            .with_cert_resolver(StdArc::clone(&self.published) as StdArc<dyn ResolvesServerCert>);
+            .with_cert_resolver(resolver);
         config.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
         Ok(StdArc::new(self.policy.server_config(config)))
     }
@@ -561,14 +567,19 @@ impl ListenerCertificates {
             }
         };
         let client_session_config = match &client_session {
-            Some(certificate) => Some(ServerTlsConfig::new().rustls_server_config(
-                certificate
-                    .server_config(&[b"h2"])
-                    .change_context(AppError::LoadGrpcTls)?,
-            )),
+            Some(certificate) => Some(
+                ServerTlsConfig::new().rustls_server_config(
+                    certificate
+                        .server_config(&[b"h2"])
+                        .change_context(AppError::LoadGrpcTls)?,
+                ),
+            ),
             None => None,
         };
-        let web_console = match (&identity.web_console_tls_cert, &identity.web_console_tls_key) {
+        let web_console = match (
+            &identity.web_console_tls_cert,
+            &identity.web_console_tls_key,
+        ) {
             (Some(certificate), Some(private_key)) => {
                 if web_console_https.is_none() {
                     return Err(Report::new(AppError::MissingWebConsoleHttpsListenAddress));
@@ -994,7 +1005,11 @@ mod tests {
 
     /// Lays `files` out as Kubernetes projects a Secret: the files in a timestamped directory, a
     /// `..data` link to it, and links to `..data/<name>` under the names a node is given.
-    fn project_secret(base: &std::path::Path, generation: &str, files: &[(&str, &std::path::Path)]) {
+    fn project_secret(
+        base: &std::path::Path,
+        generation: &str,
+        files: &[(&str, &std::path::Path)],
+    ) {
         let directory = base.join(generation);
         std::fs::create_dir_all(&directory).expect("create the projected directory");
         for (name, source) in files {
@@ -1020,7 +1035,10 @@ mod tests {
         project_secret(
             mounted.path(),
             "..2026_12_18_01",
-            &[("tls.crt", &first.certificate), ("tls.key", &first.private_key)],
+            &[
+                ("tls.crt", &first.certificate),
+                ("tls.key", &first.private_key),
+            ],
         );
         let listener = ListenerCertificate::load(
             ListenerCertificateFiles {
@@ -1034,7 +1052,10 @@ mod tests {
         project_secret(
             mounted.path(),
             "..2026_12_18_02",
-            &[("tls.crt", &second.certificate), ("tls.key", &second.private_key)],
+            &[
+                ("tls.crt", &second.certificate),
+                ("tls.key", &second.private_key),
+            ],
         );
         let replacement = listener.check().await.expect("the swapped files pass");
         assert!(listener.apply(replacement));

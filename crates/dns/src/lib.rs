@@ -210,7 +210,9 @@ impl DnsResolver {
     /// Reads both files again and builds the resolver they configure, or finds that they hold what
     /// the resolver uses already. Changes nothing a lookup sees.
     #[cfg(not(feature = "turmoil"))]
-    pub async fn prepare_reload(&self) -> Result<PreparedResolution, Report<DnsConfigurationError>> {
+    pub async fn prepare_reload(
+        &self,
+    ) -> Result<PreparedResolution, Report<DnsConfigurationError>> {
         let loaded =
             read_configuration(self.inner.configuration.clone(), self.inner.settings).await?;
         if loaded.files == self.inner.configured.load().files {
@@ -235,7 +237,9 @@ impl DnsResolver {
 
     /// The simulation provides every host's resolver configuration, so there is nothing to read.
     #[cfg(feature = "turmoil")]
-    pub async fn prepare_reload(&self) -> Result<PreparedResolution, Report<DnsConfigurationError>> {
+    pub async fn prepare_reload(
+        &self,
+    ) -> Result<PreparedResolution, Report<DnsConfigurationError>> {
         Ok(PreparedResolution {})
     }
 

@@ -226,7 +226,10 @@ impl Loader {
         };
         let resolved = Resolved::resolve(document).await;
         if let Some((subject, class)) = resolved.first_unavailable() {
-            return Err(Report::new(ReloadRefusal::SecretUnavailable { subject, class }));
+            return Err(Report::new(ReloadRefusal::SecretUnavailable {
+                subject,
+                class,
+            }));
         }
         let lease = keys.lease();
         let current = match &*lease {

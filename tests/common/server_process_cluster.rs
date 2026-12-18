@@ -269,7 +269,9 @@ impl ServerProcessCluster {
             certificate_authority,
             _root: root,
         };
-        let started = cluster.start_members(node_count, options, bootstrap_held).await;
+        let started = cluster
+            .start_members(node_count, options, bootstrap_held)
+            .await;
         match started {
             Ok(()) => Ok(cluster),
             #[cfg(feature = "deloxide")]

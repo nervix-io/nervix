@@ -90,8 +90,8 @@ use nervix_server::{
     application::{
         Application, CommandExecutionPolicy, FileReloadRequests, GrpcTransport,
         InternalTransportMode, NodeDetection, NodeIdentity, NodeSettings, ReloadVerdict,
-        SchedulingSettings, SettingOverride, ShutdownCoordinator,
-        ShutdownOutcome, ShutdownSettings, StorageKeySource, TransactionBounds, TransactionLimits,
+        SchedulingSettings, SettingOverride, ShutdownCoordinator, ShutdownOutcome,
+        ShutdownSettings, StorageKeySource, TransactionBounds, TransactionLimits,
         init_tracing_to_file,
     },
     cluster::{MembershipSettings, MembershipValues},

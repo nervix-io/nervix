@@ -10,7 +10,8 @@ use nervix_primitives::sync::Arc;
 
 use crate::{
     CheckOutcome, DocumentLimits, KeyError, KeyProvider as _, KeySelection, KeySource, Loader,
-    Name, ProviderState, ReloadApplied, ReloadRefusal, Selector, SelectorComponent, SelectorValue, StorageKeys, Subject, Unavailability,
+    Name, ProviderState, ReloadApplied, ReloadRefusal, Selector, SelectorComponent, SelectorValue,
+    StorageKeys, Subject, Unavailability,
     derivation::KeyKind,
     document::DocumentError,
     keyset::{KeySet, Refusal, Resolved},
@@ -414,7 +415,10 @@ async fn a_reload_of_the_same_files_changes_nothing_and_a_reload_reads_every_fil
             panic!("an unchanged reload keeps the set")
         }
     };
-    assert!(Arc::ptr_eq(&adopted, &kept), "an unchanged reload publishes nothing new");
+    assert!(
+        Arc::ptr_eq(&adopted, &kept),
+        "an unchanged reload publishes nothing new"
+    );
 
     // A replacement whose modification time is set back to the original's is read all the same.
     let modified = std::fs::metadata(&files.document)
@@ -482,8 +486,11 @@ async fn a_reload_refuses_a_missing_unreadable_or_invalid_input_and_keeps_the_ke
     );
     loader.record_refused_reload(&keys, report.current_context());
     assert_eq!(state(&keys), "kept");
-    std::fs::write(&files.document, file_document(&files.metadata, &files.generation))
-        .assured("write");
+    std::fs::write(
+        &files.document,
+        file_document(&files.metadata, &files.generation),
+    )
+    .assured("write");
 
     // A secret file holding invalid material: refused, though the held bytes are still right.
     std::fs::write(&files.generation, "garbage").assured("write");
@@ -524,8 +531,11 @@ async fn a_reload_refuses_a_missing_unreadable_or_invalid_input_and_keeps_the_ke
     );
 
     // The corrected files: the reload applies them, and the kept mark is cleared.
-    std::fs::write(&files.document, file_document(&files.metadata, &files.generation))
-        .assured("write");
+    std::fs::write(
+        &files.document,
+        file_document(&files.metadata, &files.generation),
+    )
+    .assured("write");
     assert_eq!(reload(&loader, &keys).await, Ok(ReloadApplied::Unchanged));
     assert_eq!(state(&keys), "adopted");
     assert!(

@@ -137,7 +137,10 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
             execution_thread_stack_bytes = %runtime_settings.thread_stack_size(),
             "the native runtime capacity was resolved"
         );
-        termination_signals.supervise(application.shutdown.clone(), application.file_reloads.clone())?;
+        termination_signals.supervise(
+            application.shutdown.clone(),
+            application.file_reloads.clone(),
+        )?;
         application
             .run_with_tracing(Some(&tracing_guard), Some(protected_blocking.clone()))
             .await
@@ -177,7 +180,10 @@ pub async fn run_cli(
         None => {}
     }
     let application = Application::try_from(args)?;
-    termination_signals.supervise(application.shutdown.clone(), application.file_reloads.clone())?;
+    termination_signals.supervise(
+        application.shutdown.clone(),
+        application.file_reloads.clone(),
+    )?;
     application.run_with_tracing(Some(tracing), None).await
 }
 

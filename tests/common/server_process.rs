@@ -929,7 +929,8 @@ impl ServerProcess {
             }
             None => None,
         };
-        let grpc_transport = GrpcTransport::of(options, certificate_authority, node_id, root.path())?;
+        let grpc_transport =
+            GrpcTransport::of(options, certificate_authority, node_id, root.path())?;
         let configuration = ServerProcessConfiguration {
             launch,
             options: options.to_vec(),
@@ -1334,15 +1335,16 @@ impl ServerProcess {
     }
 
     fn next_renewal_directory(&self) -> PathBuf {
-        let renewal = self
-            .renewals
-            .fetch_add(1, Ordering::Relaxed);
+        let renewal = self.renewals.fetch_add(1, Ordering::Relaxed);
         self.root.path().join(format!("renewal-{renewal}"))
     }
 
     /// The address of the node's interconnect listener.
     pub(crate) fn interconnect_address(&self) -> SocketAddr {
-        SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, self.configuration.ports.interconnect))
+        SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            self.configuration.ports.interconnect,
+        ))
     }
 
     /// The address of the node's session listener.

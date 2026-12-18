@@ -144,10 +144,19 @@ async fn requests_made_during_an_attempt_are_served_by_one_more_attempt() {
     script.check.release(2);
     script.check.reached(2).await;
     script.apply.reached(2).await;
-    script.applied_halves.subscribe().wait_for(|halves| halves.1 == 2).await.assured("open");
+    script
+        .applied_halves
+        .subscribe()
+        .wait_for(|halves| halves.1 == 2)
+        .await
+        .assured("open");
     shutdown.request_stop();
     serving.await.assured("the owner ends at the stop");
-    assert_eq!(script.check.reached_now(), 2, "three requests during one attempt cost one more");
+    assert_eq!(
+        script.check.reached_now(),
+        2,
+        "three requests during one attempt cost one more"
+    );
 }
 
 #[nervix_primitives::test]
@@ -161,7 +170,12 @@ async fn a_request_made_before_the_node_serves_requests_is_held_until_it_does() 
     script.apply.release(u64::MAX);
     let serving = nervix_primitives::task::spawn(owner(pass, &requests, &shutdown).serve());
 
-    script.applied_halves.subscribe().wait_for(|halves| halves.1 == 1).await.assured("open");
+    script
+        .applied_halves
+        .subscribe()
+        .wait_for(|halves| halves.1 == 1)
+        .await
+        .assured("open");
     shutdown.request_stop();
     serving.await.assured("the owner ends at the stop");
     assert_eq!(script.check.reached_now(), 1);
@@ -178,9 +192,15 @@ async fn a_stop_abandons_an_attempt_still_reading_and_admits_no_more() {
     requests.request();
     script.check.reached(1).await;
     shutdown.request_stop();
-    serving.await.assured("the owner ends at the stop though its read never returned");
+    serving
+        .await
+        .assured("the owner ends at the stop though its read never returned");
     requests.request();
-    assert_eq!(*script.applied_halves.borrow(), (0, 0), "an abandoned attempt applies nothing");
+    assert_eq!(
+        *script.applied_halves.borrow(),
+        (0, 0),
+        "an abandoned attempt applies nothing"
+    );
 }
 
 #[nervix_primitives::test]
@@ -196,6 +216,12 @@ async fn an_attempt_applying_when_the_stop_arrives_finishes_its_apply() {
     script.apply.reached(1).await;
     shutdown.request_stop();
     script.apply.release(1);
-    serving.await.assured("the owner ends once its apply finished");
-    assert_eq!(*script.applied_halves.borrow(), (1, 1), "a started apply finishes whole");
+    serving
+        .await
+        .assured("the owner ends once its apply finished");
+    assert_eq!(
+        *script.applied_halves.borrow(),
+        (1, 1),
+        "a started apply finishes whole"
+    );
 }

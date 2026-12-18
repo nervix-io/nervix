@@ -433,7 +433,6 @@ impl FileReloadPass for ReloadParticipants {
         }
         ReloadOutcome::Applied { changed }
     }
-
 }
 
 impl ReloadParticipants {

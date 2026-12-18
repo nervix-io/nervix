@@ -29,7 +29,8 @@ use rustls_pki_types::CertificateDer;
 use crate::{
     ScenarioWorld,
     common::{
-        cluster::TestSession, presented_certificate::presented_leaf,
+        cluster::TestSession,
+        presented_certificate::presented_leaf,
         server_process::{ServerProcess, ServerProcessOption},
         server_process_cluster::ServerProcessCluster,
     },
@@ -142,7 +143,9 @@ async fn given_client_session_is_opened(world: &mut ScenarioWorld) {
     world.node_file_reload.held_session = Some(session);
 }
 
-#[when(regex = r"^the server process's (interconnect|client session) certificate is renewed by its authority$")]
+#[when(
+    regex = r"^the server process's (interconnect|client session) certificate is renewed by its authority$"
+)]
 async fn when_certificate_is_renewed(world: &mut ScenarioWorld, listener: String) {
     let listener = Listener::parse(&listener);
     let previous = presented(world, listener).await;
@@ -163,17 +166,23 @@ async fn when_certificate_is_renewed(world: &mut ScenarioWorld, listener: String
     }
 }
 
-#[when(regex = r#"^the server process's (interconnect|client session) private key is overwritten with "([^"]*)"$"#)]
+#[when(
+    regex = r#"^the server process's (interconnect|client session) private key is overwritten with "([^"]*)"$"#
+)]
 fn when_private_key_is_overwritten(world: &mut ScenarioWorld, listener: String, contents: String) {
     let process = process(world);
     match Listener::parse(&listener) {
         Listener::Interconnect => process.overwrite_interconnect_private_key(contents.as_bytes()),
-        Listener::ClientSession => process.overwrite_client_session_private_key(contents.as_bytes()),
+        Listener::ClientSession => {
+            process.overwrite_client_session_private_key(contents.as_bytes())
+        }
     }
     .unwrap_or_else(|error| panic!("the private key could not be overwritten: {error}"));
 }
 
-#[then(regex = r"^the server process eventually presents its renewed (interconnect|client session) certificate$")]
+#[then(
+    regex = r"^the server process eventually presents its renewed (interconnect|client session) certificate$"
+)]
 async fn then_process_presents_renewed_certificate(world: &mut ScenarioWorld, listener: String) {
     let listener = Listener::parse(&listener);
     let renewed = listener.renewal(&world.node_file_reload).renewed.clone();
@@ -191,7 +200,9 @@ async fn then_process_presents_renewed_certificate(world: &mut ScenarioWorld, li
     }
 }
 
-#[then(regex = r"^the server process still presents its previous (interconnect|client session) certificate$")]
+#[then(
+    regex = r"^the server process still presents its previous (interconnect|client session) certificate$"
+)]
 async fn then_process_presents_previous_certificate(world: &mut ScenarioWorld, listener: String) {
     let listener = Listener::parse(&listener);
     let previous = listener.renewal(&world.node_file_reload).previous.clone();
@@ -203,7 +214,9 @@ async fn then_process_presents_previous_certificate(world: &mut ScenarioWorld, l
 
 /// A node reloads nothing on its own, so a renewal stays unread for as long as nothing asks the
 /// node to reload, however long that is.
-#[then(regex = r#"^the server process presents its previous (interconnect|client session) certificate for "([^"]+)"$"#)]
+#[then(
+    regex = r#"^the server process presents its previous (interconnect|client session) certificate for "([^"]+)"$"#
+)]
 async fn then_process_keeps_presenting_previous_certificate(
     world: &mut ScenarioWorld,
     listener: String,
@@ -336,7 +349,10 @@ async fn member_presented(world: &ScenarioWorld, node_id: &str) -> CertificateDe
     })
 }
 
-#[when(expr = "the interconnect certificate of server process node {string} is renewed by its authority")]
+#[when(
+    expr = "the interconnect certificate of server process node {string} is renewed by its \
+            authority"
+)]
 async fn when_member_certificate_is_renewed(world: &mut ScenarioWorld, node_id: String) {
     let node_id = crate::expand_placeholders(world, &node_id);
     let previous = member_presented(world, &node_id).await;
@@ -350,7 +366,9 @@ async fn when_member_certificate_is_renewed(world: &mut ScenarioWorld, node_id: 
         .insert(node_id, Renewal { previous, renewed });
 }
 
-#[then(expr = "server process node {string} eventually presents its renewed interconnect certificate")]
+#[then(
+    expr = "server process node {string} eventually presents its renewed interconnect certificate"
+)]
 async fn then_member_presents_renewed_certificate(world: &mut ScenarioWorld, node_id: String) {
     let node_id = crate::expand_placeholders(world, &node_id);
     let renewed = world

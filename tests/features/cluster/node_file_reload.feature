@@ -18,13 +18,16 @@ Feature: Node file reload on SIGHUP
     And the server process log contains "changed=interconnect credentials, client session certificate"
     And the server process eventually presents its renewed interconnect certificate
     And the server process eventually presents its renewed client session certificate
-    And the client session opened before the reload runs "SHOW DOMAINS"
+    And the client session opened before the reload runs "SHOW CLUSTER STATUS;"
 
   Scenario: A reload of files that did not change changes nothing
     Given a nervix-server process is started
     When the server process receives SIGHUP
     Then the server process log eventually contains "node file reload found no change"
     And the server process log contains "file reload signal received; reloading the node's files signal=SIGHUP"
+    When the server process receives SIGTERM
+    Then the server process exits with status 0
+    And the server process log does not contain "node file reload applied"
     And the server process log does not contain "published the trust root"
 
   Scenario: A node refuses a reload whose files do not all pass, reports each attempt, and applies the set once it is corrected
