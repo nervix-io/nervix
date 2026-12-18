@@ -719,7 +719,8 @@ Diagnostics](./errors-and-diagnostics.md) owns the error taxonomy and public rep
 
 Each typed node carries its parametrization and schema fingerprint and the state components it may
 own. Each unit carries its scheduled primary, assigned nodes, ownership transition, and guest-state
-generations. State placement and restoration use the node and unit together. Each relay unit has one
+generations; [Execution Units](./partitioned-branches.md#execution-units) lists the units of each
+graph node. State placement and restoration use the node and unit together. Each relay unit has one
 execution owner; its optional materialized state has scheduler-selected replicas. A configured
 listener is different: it runs on every live server node even when its graph node is not the local
 primary. Each executing listener installs its own node-local metric checkpoint writer and restores

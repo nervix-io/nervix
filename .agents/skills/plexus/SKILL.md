@@ -275,16 +275,21 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
 - Isolation: decide which routes are unparametrized and which use a parametrizer. For each
   parametrizer, use the Parametrization chapter to choose the key fields, TTL, branch limit and
   partition policy. `MAX BRANCHES` is the total its partitions share, at least the partition count,
-  and `ALTER PARAMETRIZER ... SET MAX BRANCHES <n>` changes it. For external partition
-  inheritance and producer eligibility, read [Inherited Partitions](../../../docs/src/partitioning.md).
+  and `ALTER PARAMETRIZER ... SET MAX BRANCHES <n>` changes it. Read
+  [Partitioned Branches](../../../docs/src/partitioned-branches.md) for the partition model: the
+  three declarations, the execution units each graph node runs as, which hops keep a record on one
+  node, and how keys move when a count changes. For transport partition inheritance and producer
+  eligibility, read its
+  [Inherited Partitions](../../../docs/src/partitioned-branches.md#inherited-partitions) section.
   A scheduled parametrizer partition counts and removes branches once for its entry points,
   processors and generators. Its owner is internal and has no public placement line.
   Check `DESCRIBE PARAMETRIZER` before another recount. During a repartition, it shows each owner's
   progress as it answers and finishes with the totals. Ctrl-C stops the read. Decide an ingestor's
   `INSTANCES` too: a count of competing readers, or, on Kafka `OFFSET BY DOMAIN` and Pulsar only,
   `PER TRANSPORT PARTITION`, which deals the topic's partitions among one reader per parametrizer
-  partition. NATS, RabbitMQ, SQS, MQTT and Redis have no transport partitions, so they take a count;
-  read [Ingestors → Instancing](../../../docs/src/ingestors.md#instancing). When one emitter would
+  partition. NATS, RabbitMQ, SQS, MQTT and Redis have no transport partitions: `NATS SUBJECT`,
+  `RABBITMQ QUEUE`, `SQS QUEUE` and `MQTT TOPIC` take a count, while `REDIS PUBSUB` and
+  `NATS STREAM` run one instance; read [Ingestors → Instancing](../../../docs/src/ingestors.md#instancing). When one emitter would
   funnel a partitioned parametrizer back into one node, decide its `INSTANCES` (a count or
   `PER PARTITION`); read
   [Emitters → Emitter instances](../../../docs/src/emitters.md#emitter-instances) for the per-key

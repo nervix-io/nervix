@@ -104,7 +104,7 @@
   - [VM Functions](./vm-functions.md)
   - [Wire Schema Binding](./wire-schema-binding.md)
   - [Relay](./relay.md)
-  - [Inherited Partitions](./partitioning.md)
+  - [Partitioned Branches](./partitioned-branches.md)
   - [WASM State And Recovery](./wasm-state.md)
   - [Inferencer State And Recovery](./inferencer-state.md)
   - [Backup And Restore Architecture](./backup-and-restore-architecture.md)

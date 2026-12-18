@@ -564,6 +564,13 @@ own contract.
   frequency or disposal.
 - Parametrizer partition ownership, branch membership publication, branch-owned parts and the
   partition invariant. [Branch-Owned Runtime](docs/src/branch-owned-runtime.md)
+- Partition declarations and the partition seed, execution units and the schedule of each unit,
+  inherited Kafka and Pulsar partitions and their grouping, ingestor and emitter instances, record
+  keys and destination partitions, hop correspondence classes, partition epochs, key catalogs and
+  claims, and their failures, guarantees, limits and observability.
+  [Partitioned Branches](docs/src/partitioned-branches.md) How claims publish, wait and recover
+  belongs in [Data-Plane Concurrency](docs/src/data-plane-concurrency.md#partition-transitions-and-key-claims),
+  and placement statements in [Placement Policies](docs/src/placement.md).
 - Expression lowering, semantic catalog and registration, type and sensitivity checking, constant
   folding and expression sharing, compiled programs and prepared artifacts, runtime bridge and
   context, scalar operands, selected-row conditionals, row and batch errors, kernel selection
@@ -845,6 +852,36 @@ examples and ports or migrations never justify an inversion. If a task appears t
 stop before writing it and report to the human directing the session. Record existing inversions
 as ClickUp defects against their repair tasks. Never extend, copy, re-create or cite them as
 precedent.
+
+### Partitioned branches
+
+[Partitioned Branches](docs/src/partitioned-branches.md) owns the partition model.
+
+- The partition count belongs to the parametrizer, so every graph node it divides has the same
+  partitions and partition `p` lines up end to end. Every parametrizer has a count, and one
+  partition is the shape `PARTITIONS 1` writes: it runs as the `Single` unit unparametrized work
+  uses, with no second Model, plan or path.
+- A direct parametrizer places a key by its fingerprint's partition seed. The key-to-partition
+  function of an inherited parametrizer belongs to its external producer: only a transport whose
+  partitions Nervix observes, Kafka and Pulsar, constructs its keys, never a reingestor or a
+  transport without partitions. No route expression chooses a partition.
+- Schedulable state is keyed by execution unit. Every state placement, schedule entry, replication
+  route, handoff, backup section and restore destination names its unit, and branch-local state is
+  never placed, replicated or captured once for a whole graph node.
+- A placement policy applies to a hop only through that hop's unit correspondence class, validated
+  on the winning policy and again on every candidate graph. A domain has no default placement; a
+  `DOMAIN WIDE` rule is an ordinary ranked rule.
+- A broker emitter writes a record key only through `KEY <expression>`. Nothing derives a record
+  key from the branch key: there is no `KEY FROM BRANCH` and no implicit key. `PARTITION FROM
+  BRANCH` selects the destination partition only.
+- A partition count changes only by beginning a partition epoch. In a running domain a key's state
+  reaches another partition only through a per-key claim from the one unit that may hold the key
+  outside its partition, and `ALTER PARAMETRIZER … SET PARTITIONS` is refused until the transition
+  retires. No count change rebuilds the domain.
+- Unqualified, *partition* names a parametrizer partition in Models, statements, messages, metrics
+  and documentation. An external system's own partition is always qualified: a *transport
+  partition*, as in `INSTANCES PER TRANSPORT PARTITION`, or an external partition. *Shard* names
+  an external unit Nervix does not observe, and never a Nervix partition.
 
 ### Materialized state
 

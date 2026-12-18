@@ -56,7 +56,7 @@ Graph metric series use these labels:
 - `peer_kind` and `peer`: relay peer labels for node-to-relay observations, or `-` when no peer applies
 - `partition`: the partition of a partitioned relay or processor recording the series, or `-`
   for a unit without partitions
-- `instance`: the global index of an ingestor instance, or `-` for a non-instance unit
+- `instance`: the global index of an ingestor or emitter instance, or `-` for a non-instance unit
 - `parametrizer`: the parametrizer on branch lifecycle metrics
 - `reason`: branch eviction reason, either `lru` or `ttl`
 - `le`: Prometheus histogram bucket boundary
