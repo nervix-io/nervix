@@ -59,8 +59,8 @@ const WRITERS: [Writer; 11] = [
     },
     Writer {
         kind: "deduplicator",
-        before: "CREATE DEDUPLICATOR node FROM incoming DEDUPLICATE ON input.id MAX TIME 10m \
-                 UNPARAMETRIZED TO out INHERIT ALL FLUSH IMMEDIATE",
+        before: "CREATE DEDUPLICATOR node FROM incoming DEDUPLICATE ON SCHEMA remembered INHERIT \
+                 id MAX TIME 10m UNPARAMETRIZED TO out INHERIT ALL FLUSH IMMEDIATE",
         after: ";",
     },
     Writer {

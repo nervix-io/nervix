@@ -101,6 +101,7 @@ fn keys() -> (Vec<OpenBranch>, ReadPlan) {
         }],
         ReadPlan::Keys {
             fields: vec![StdArc::new(Field::new("key", DataType::UInt64, true))],
+            masked_widths: vec![8],
             max_time: std::time::Duration::from_secs(10),
         },
     )

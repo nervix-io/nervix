@@ -953,8 +953,8 @@ Common expression patterns include:
 - nested conditions such as `(active AND amount > 5) OR NOT flagged`
 - chained calls such as `lower(trim(raw))`
 - arithmetic expressions such as `(amount + fee) / divisor`
-- explicit casts such as `raw AS INT64`, and tolerant conversions such as
-  `TRY_CAST(raw AS INT64)`, which yield a typed null instead of failing the message
+- explicit conversions such as `PARSE(raw)` in an assignment to an `I64` field.
+  `TRY_PARSE(raw)` yields a typed null when the text cannot be read as an integer.
 - typed reads of JSON text held in a `STRING` field, such as
   `JSON_VALUE(raw, '$.order.id' AS INT64)`; see
   [JSON Documents](filter-map-functions.md#json-documents)
@@ -994,7 +994,7 @@ fact columns a program reads, shares them across selected views and routes, and 
 body to measure it. For example:
 
 ```plexus,ignore
-FILTER WHERE payload.bytes > (1024 AS U64)
+FILTER WHERE payload.bytes > CAST::<U64>(1024)
 TO measured INHERIT ALL SET size = payload.bytes
   UNPARAMETRIZED FLUSH IMMEDIATE
 ```
@@ -1793,7 +1793,7 @@ polling and emitting alike:
 
 ### Kafka
 
-Kafka topic ingestors can parametrize rows by [inherited parametrizers](partitioning.md). With
+Kafka topic ingestors can parametrize rows by [inherited parametrizers](partitioned-branches.md#inherited-partitions). With
 `OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION`, each reader takes its group's external
 partitions and is placed with the matching parametrizer partition. Consumer-group readers using a
 fixed instance count still inherit the native partition and route records to its owner.
@@ -2090,7 +2090,7 @@ absent. Quiescing does not change the auto-commit loss windows of `MODE NO ACK`.
 
 ### Pulsar
 
-Pulsar topic ingestors can parametrize rows by [inherited parametrizers](partitioning.md). With
+Pulsar topic ingestors can parametrize rows by [inherited parametrizers](partitioned-branches.md#inherited-partitions). With
 `INSTANCES PER TRANSPORT PARTITION`, of any subscription type, each reader consumes only its group's
 partition topics and is placed with the matching parametrizer partition. Readers using a fixed count
 continue to route inherited keys to their branch owners.
@@ -3171,15 +3171,29 @@ to its subject as it receives a Core one, so either entity reads what either
 
 Every `NATS CLIENT` requires a positive `max_message_size` in its `CONFIG` block. It is the
 maximum byte count of one incoming NATS protocol frame, including the protocol line, headers,
-payload and terminators. The same cap applies during the handshake and after reconnecting.
-Changes to the server's advertised `max_payload` cannot change this receive cap.
-Allow room for those protocol bytes when choosing a limit for a payload near the server's maximum.
+payload and terminators. The same cap applies during the handshake and after reconnecting, and no
+announcement of the server changes it.
 
-If an incoming frame exceeds the cap, the driver closes the connection before reading the whole
-frame. The ingestor stops and reports the required and configured sizes as a client error. To
-resume, correct the server's traffic or the client configuration and restart the ingestor. A
-JetStream delivery that fits this connection cap but exceeds `max_pull_bytes` still follows
-the STREAM delivery rule below.
+Each NATS server announces the largest message it accepts, its `max_payload`, 1 MiB unless its
+operator set another. A server that announces more than the client's `max_message_size` is
+refused. The refusal comes in the greeting of the first connection or of one that replaces a lost
+connection, as after the server restarts with a larger limit, before the client logs in, or in an
+update the server sends on an open connection. The ingestor using the client stops at once and
+reports a client error naming both sizes: `client receive limit exceeded: the peer announced a
+maximum message size of 8388608 bytes, configured maximum is 2097152 bytes`. It opens no further
+connection and does not try again, and the refusal is no record's error: a `NATS STREAM`
+ingestor's unacknowledged deliveries stay with its consumer. A server announcing exactly the
+client's `max_message_size` is accepted, so `'max_message_size' = 1048576` works with a server at
+its default. To resume, bring the client's `max_message_size` and the server's `max_payload` into
+line, then restart the ingestor.
+
+`max_payload` counts a message's headers and payload but not its protocol line, so a message within
+the server's limit can still arrive as a frame above `max_message_size`. Allow room for those
+protocol bytes when choosing a limit for a payload near the server's maximum. If an incoming frame
+exceeds the cap, the driver closes the connection before reading the whole frame. The ingestor
+stops and reports the required and configured sizes as a client error. To resume, correct the
+server's traffic or the client configuration and restart the ingestor. A JetStream delivery that
+fits this connection cap but exceeds `max_pull_bytes` still follows the STREAM delivery rule below.
 
 Both ingestors preserve header order, including repeated names separated by other headers.
 For headers `Trace=one`, `Route=blue`, `Trace=two` in that order, `read_header('Trace')`
@@ -3222,7 +3236,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Subscription to`: misconfigured |
 | Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, stops the instance using the client with a client error<br>messages the subscription holds ahead of the host: driver default, 65,536 messages; when full, drops what does not fit without counting it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the subscription's flush: unbounded<br>a silent connection: driver default, a ping every 60 s; the connection ends after 2 go unanswered |
-| Driver limits | None declared. |
+| Driver limits | A server that announces a larger max_payload than the client's max_message_size, when a connection opens or later on an open connection, is refused, and the instance using the client stops with a client error naming both sizes. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [NATS SUBJECT capability and mirror reference](connector-capabilities.md#nats-subject-ingest).
@@ -3322,7 +3336,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`text containing Permissions Violation for Subscription to`: misconfigured<br>`10059`: misconfigured<br>`10014`: misconfigured |
 | Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, stops the instance using the client with a client error<br>deliveries a pull request brought ahead of the host, including the original subject, acknowledgement subject, serialized headers and payload: set by max_pull_bytes; when full, holds back what fills it<br>the pull's inbox subscription, which holds one request's deliveries and two completion statuses: set by ACK PARALLEL MAX plus 2, 3 under ACK SEQUENTIAL; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the consumer lookup: driver default, 5 s request timeout<br>the answer to an acknowledgement, negative acknowledgement or terminal acknowledgement: driver default, 10 s request timeout<br>a pull request, and a silent connection: driver default, a ping every 60 s; the connection ends after 2 go unanswered<br>queueing the inbox drain on a live connection during release: `timeout_ms`; unbounded when omitted<br>taking deliveries until the driver closes the inbox during release: `timeout_ms`; unbounded when omitted<br>queueing negative acknowledgements on a live connection during release: `timeout_ms`; unbounded when omitted<br>flushing the negative acknowledgements to the socket during release: `timeout_ms`; unbounded when omitted |
-| Driver limits | A pull request asks for at most the consumer's MaxRequestBatch and waits at most its MaxRequestExpires, where its operator set them.<br>The consumer's MaxRequestMaxBytes must be at least max_pull_bytes when it is set.<br>The driver holds at most 2^61 - 1 messages on a 64-bit node, including two completion statuses, so a pull request asks for at most 2^61 - 3 deliveries.<br>The release waits share one timeout_ms if set. Loss of the original connection also ends the release. |
+| Driver limits | A pull request asks for at most the consumer's MaxRequestBatch and waits at most its MaxRequestExpires, where its operator set them.<br>The consumer's MaxRequestMaxBytes must be at least max_pull_bytes when it is set.<br>The driver holds at most 2^61 - 1 messages on a 64-bit node, including two completion statuses, so a pull request asks for at most 2^61 - 3 deliveries.<br>The release waits share one timeout_ms if set. Loss of the original connection also ends the release.<br>A server that announces a larger max_payload than the client's max_message_size, when a connection opens or later on an open connection, is refused, and the instance using the client stops with a client error naming both sizes. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
 
 See the [NATS STREAM capability and mirror reference](connector-capabilities.md#nats-stream-ingest).
@@ -3712,7 +3726,7 @@ metadata fields:
 A field the service omits is null. Invalid numeric system attributes fail the read with a typed
 error naming the attribute; they never become zero or null. Timestamps must fit Nervix's signed
 Unix-nanosecond range. `TIMESTAMP AT metadata.sent_at` selects the service's send time for event
-admission and downstream windows. A route may use `WHERE metadata.receive_count >= (2 AS U32)`
+admission and downstream windows. A route may use `WHERE metadata.receive_count >= CAST::<U32>(2)`
 to direct redeliveries to a retry relay. The values remain attached to their exact message through
 ingest grouping and an in-flight receive completed during quiesce.
 
@@ -4261,8 +4275,16 @@ input memory and WebSocket message and frame sizes follow the node's separately 
 [Listener Bounds](node-settings.md#listener-bounds).
 
 In `MODE NO ACK`, admission still answers HTTP 202 without waiting for downstream acknowledgement.
-A codec refusal becomes a decode rejection offered to the ingestor's own error arms; it also
-answers 202.
+A codec refusal becomes a decode rejection offered to the ingestor's own error arms and also
+answers 202. During a planned stop or replacement, an intake closes to new requests first. A
+request it already admitted can finish handing its records to the graph before the ingestor's
+routes stop. The same order applies when a node retries a change.
+
+If Nervix cuts a request during that handoff, for example when an enforced stop ends its wait,
+HTTP answers 503 with `{"outcome":"outcome_unknown","cause":"interrupted"}` while the connection can
+still carry a reply. Some records might already have reached the graph. Retrying the whole request
+can repeat those records.
+
 WebSocket data frames receive no per-frame graph-completion reply in this mode; signaling replies
 still follow their protocol. Under `RESPOND AFTER RESUME`, an unacknowledged HTTP request waits
 until resume, it disconnects, or the intake ends. A request still waiting when the domain stops
@@ -4275,9 +4297,11 @@ permit becomes available. See
 
 Quiesce is enforced independently on every serving node. `REJECT` refuses new requests and
 WebSocket upgrades with 503. A stopped or absent intake refuses new requests too. A route shared
-by unacknowledged ingestors accepts when at least one accepts; it includes `Retry-After` only when
-all refusals supply a delay. When an acknowledged binding participates, success waits for its root;
-a failure after any binding admitted the input is not reported as `not_admitted`.
+by unacknowledged ingestors accepts when at least one accepts and each admitted handoff finishes
+without interruption. A cut handoff makes the HTTP outcome uncertain even when another ingestor
+received its copy. When all bindings refuse admission, the reply includes `Retry-After` only when
+all refusals supply a delay. When an acknowledged binding participates, success waits for its root.
+After any binding admits input, the reply describes the resulting delivery or processing outcome.
 
 Each acknowledged WebSocket connection can hold one frame during a pause, including during
 `ACCEPT DATA`. If it sends another data frame while its first is still buffered, Nervix closes that
@@ -4801,14 +4825,16 @@ permits `INSTANCES PER TRANSPORT PARTITION`. KAFKA TOPIC and PULSAR TOPIC declar
 `PerTransportPartition`, because their transports keep partitions that Nervix observes. NATS
 SUBJECT, RABBITMQ QUEUE, SQS QUEUE and MQTT TOPIC declare `Instances`: their transports have no
 partitions, so their instances compete for the same subject, queue or topic. Polling, connection,
-listener, and client-producer entities declare `Single`.
+listener, and client-producer entities declare `Single`. [Partitioned
+Branches](partitioned-branches.md#instances) describes how instances correspond to parametrizer
+partitions and how placement treats each form.
 
 A transport without partitions is not followed even when an operator splits it into several
 queues, subjects, topics or channels and publishes each key to one of them. Such a layout is a
 convention of the broker configuration or the publishers that Nervix cannot observe: its count
 would only be declared, growth and a key routed to two shards would go unnoticed, and a change has
-no point at which state could move safely. Declare `INSTANCES <n>` and let the parametrizer's
-`PARTITIONS n` divide the keys.
+no point at which state could move safely. Declare `INSTANCES <n>` where the entity accepts it, and
+let the parametrizer's `PARTITIONS n` divide the keys.
 
 `INSTANCES <n>` uses a positive 64-bit count (1 through 18,446,744,073,709,551,615). Before
 placement, Nervix refuses a count whose execution-unit entries cannot be addressed on the target.
@@ -4827,7 +4853,7 @@ contract and partition count. Parametrizer names and retention settings may diff
 route must be parametrized; additional unparametrized routes do not define its partition structure.
 Instance `p` is colocated with partition `p` of every constructed relay. A parametrizer with one
 partition places instance `0` with the relay's `Single` unit and deals it every transport partition.
-Under an [inherited parametrizer](partitioning.md), instance `p` reads exactly the transport
+Under an [inherited parametrizer](partitioned-branches.md#inherited-partitions), instance `p` reads exactly the transport
 partitions of parametrizer partition `p`, so no record crosses a node. Under a parametrizer that
 divides its keys by fingerprint (`PARTITIONS n`), a transport partition still carries keys of every
 parametrizer partition, and a record travels once to its key's partition.

@@ -701,6 +701,14 @@ asked for. A concurrency that a test's own contract fixes, such as a model check
 Turmoil simulation, a Deloxide inventory's declared load or a benchmark's measurement settings, is
 part of that test, not of this policy.
 
+`just validate-parallelism` reports fixed worker settings in build workflows and actions, recipes,
+Dockerfiles and scripts. Each result names the file, line and setting. `just validate` and the
+first CI validation shard run the same check. To propose a test contract, explain why the test
+needs the count and get the product owner's agreement in the pull request. In
+`tests/parallelism-contracts.toml`, name the exact file, item, setting, value and reason. Set
+`occurrences` when the same declaration applies several times in an item. The check rejects
+additional or missing occurrences.
+
 Validation, linting and the builds every other CI job and image build starts share one owner,
 `scripts/build_parallelism.py`, which measures the machine before each step starts, and every test
 runner asks the same owner how many CPUs it may use right before it starts. The
@@ -720,6 +728,10 @@ harness build of `benchmark-ci`, and the Miri and mutation recipes ask the owner
 of their one Cargo invocation. `just sized <recipe> [arguments]` runs any other recipe in a run of
 the owner; a CI step starts a recipe that does not size itself this way, such as
 `just sized build-web-console`.
+
+Packing test archives asks the owner for a fresh grant before stripping debug information and
+again before compressing the archive. In measured mode the grant accounts for the memory each
+worker needs as well as available CPUs. Restoring the archive uses zstd's decoder.
 
 The image builds size themselves inside the build container. `Dockerfile.al2023` copies the owner
 into the builder as `build-parallelism`. Each Cargo build there asks it for its compilers or runs in
@@ -956,7 +968,7 @@ compares it with the workflows.
 | `extra-doctests` | Check | Capability doctests |
 | `extra-miri` | Check | Miri over the expiry map and standalone relay channel |
 | `extra-mutation` | Check | Mutation tests of the expiry map and standalone relay channel |
-| `extra-runners` | Check | Python coverage of the reporters, gates and collectors: patch coverage, the ordinary merge, the CRAP report, the full union, the paced simulation policy, the release gate, the deployment controller, the kache contract, the connector matrix renderer, the test selection, the wasm-bindgen tool, the external binding chaos controls, the native collector, the client suite readers with the unit-test archive, and the primitive source validator |
+| `extra-runners` | Check | Python coverage of the reporters, gates and collectors: patch coverage, the ordinary merge, the CRAP report, the full union, the paced simulation policy, the release gate, the deployment controller, the kache contract, the connector matrix renderer, the test selection, parallelism validation and test archive sizing, the wasm-bindgen tool, the external binding chaos controls, the native collector, the client suite readers with the unit-test archive, and the primitive source validator |
 | `extra-compiler` | Check | Source contracts, compiler diagnostics, the Rust runner/gate/audit owners, paired API doctests, compiler cache qualification and the Python coverage of the ratchet's callers |
 | `extra-bench-smoke` | Check | Benchmark smoke tests, including the standalone relay channel |
 | `extra-primitives` | Check | Primitive boundary conformance in ordinary, Shuttle, Loom and Turmoil modes, plus ordinary documentation and browser checks. `coverage-full` then requires those collections |
@@ -1580,8 +1592,8 @@ request without the label still checks the book's structure and its tooling.
 
 ### Credential Storage Release Note
 
-This revision requires the `raft_02e77f54df4746e7_*` consensus namespace
-and `ClusterState` encoding 94. A stored state with a different namespace or encoding fails with
+This revision requires the `raft_b10d024c5bb293c3_*` consensus namespace
+and `ClusterState` encoding 97. A stored state with a different namespace or encoding fails with
 `invalid consensus record storage; recreate the node's stored state` before user records or log
 entries are decoded. Recreate the node's stored state; no credential conversion is performed.
 User backup records require version 3 and contain the complete typed credential and the user's

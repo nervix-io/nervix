@@ -19,11 +19,11 @@ use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{ClusterNodeName, NodeEndpoint};
 use nervix_primitives::{
-    sync::CancellationToken,
+    sync::{CancellationToken, watch},
     time::{Instant, timeout},
 };
 
-use super::{EnvelopeSends, NextSend, RetryBackoff, RetryEnd, wait_to_send_again};
+use super::{EnvelopeSends, NextSend, PeerRunChanges, RetryBackoff, RetryEnd, wait_to_send_again};
 use crate::{
     ExchangeDeadlineKind, PoolClass, RemoteRequestFailure, RequestError, TransportError,
     TransportOptions,
@@ -111,6 +111,30 @@ async fn a_request_whose_link_is_down_waits_with_no_timer_and_goes_at_once_when_
         "the link's return sends the request again"
     );
     assert_eq!(returned.elapsed(), Duration::ZERO);
+}
+
+/// A subscription to the peer runs waits only for a republication after the ones it marked seen,
+/// with no timer, and its wait ends once the runs are no longer published.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_peer_run_subscription_waits_only_for_a_republication_it_has_not_seen() {
+    let (announced, subscription) = watch::channel(());
+    let mut runs = PeerRunChanges { subscription };
+    announced.send_replace(());
+    runs.mark_seen();
+    assert!(
+        timeout(AN_HOUR, runs.changed()).await.is_err(),
+        "a subscription that marked every republication seen waits for another"
+    );
+    announced.send_replace(());
+    assert!(
+        runs.changed().await,
+        "a republication after the mark wakes the subscription"
+    );
+    drop(announced);
+    assert!(
+        !runs.changed().await,
+        "the end of the publication ends the wait"
+    );
 }
 
 #[nervix_primitives::test(start_paused = true)]

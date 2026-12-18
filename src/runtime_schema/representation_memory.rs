@@ -524,41 +524,21 @@ impl RowsLayout {
         })
     }
 
-    /// The layout for columns built directly from scalar values and null lists. `value_bytes`
-    /// gives each top-level column's text or binary payload. An all-null variable-length list
-    /// has no child elements. An all-null fixed-size list still has its full number of children.
-    pub(crate) fn for_scalar_columns(
+    /// The layout of a direct projection with one count of elements and text or binary bytes per
+    /// array. Each column is followed by its nested arrays in schema order.
+    pub(crate) fn for_counted_columns(
         schema: &ArrowSchema,
         rows: u64,
-        value_bytes: &[u64],
+        counts: &[(u64, u64)],
     ) -> error_stack::Result<Self, RuntimeSchemaError> {
         let mut layout = Self::new(schema)?;
-        if layout.columns.len() != value_bytes.len() {
-            return Err(Report::new(RuntimeSchemaError::ColumnCountMismatch {
-                expected: layout.columns.len(),
-                found: value_bytes.len(),
-            }));
+        if layout.nodes.len() != counts.len() {
+            return Err(Report::new(RuntimeSchemaError::LayoutUnaddressable));
         }
         layout.rows = rows;
-        for (column, &start) in layout.columns.iter().enumerate() {
-            let next = column
-                .checked_add(1)
-                .assured("the index into the vector of columns is below usize::MAX");
-            let end = match layout.columns.get(next) {
-                Some(&next) => next,
-                None => layout.nodes.len(),
-            };
-            layout.nodes[start].value_bytes = value_bytes[column];
-            let mut elements = rows;
-            for node in &mut layout.nodes[start..end] {
-                node.elements = elements;
-                elements = match node.shape {
-                    NodeShape::FixedList(width) => elements
-                        .checked_mul(width)
-                        .ok_or_else(|| Report::new(RuntimeSchemaError::LayoutUnaddressable))?,
-                    _ => 0,
-                };
-            }
+        for (node, &(elements, value_bytes)) in layout.nodes.iter_mut().zip(counts) {
+            node.elements = elements;
+            node.value_bytes = value_bytes;
         }
         Ok(layout)
     }

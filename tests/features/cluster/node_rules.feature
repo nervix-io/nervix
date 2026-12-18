@@ -193,7 +193,7 @@ Feature: Node rules
       CREATE RELAY rule_output SCHEMA rule_event UNPARAMETRIZED;
       CREATE JUNCTION scorer FROM rule_input UNPARAMETRIZED
         TO rule_output INHERIT ALL FLUSH IMMEDIATE;
-      CREATE PLACEMENT numeric_zone FOR scorer PREFER NODES WHERE (tag('zone') AS I64) = 1;
+      CREATE PLACEMENT numeric_zone FOR scorer PREFER NODES WHERE PARSE::< I64 >(tag('zone')) = 1;
       START;
       """
     Then within "10s" node "node-1" eventually reports scheduled "junction" "scorer" owner "node-1"
@@ -432,8 +432,9 @@ Feature: Node rules
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id MAX TIME 10m
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;

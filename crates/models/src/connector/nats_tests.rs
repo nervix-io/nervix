@@ -355,7 +355,7 @@ fn subject_ingestion_declares_the_drivers_read_ahead_and_unkeyed_waits() {
         ]
     );
     assert!(ingest.bounds.deadline_keys().is_empty());
-    assert!(ingest.bounds.driver_limits.is_empty());
+    assert_eq!(ingest.bounds.driver_limits, &[NATS_ANNOUNCED_LIMIT]);
 }
 
 #[test]
@@ -392,7 +392,10 @@ fn subject_emission_bounds_a_core_write_by_its_client_timeout() {
     assert_eq!(emit.bounds.deadline_keys(), vec![DeadlineKey::Timeout]);
     assert_eq!(
         emit.bounds.driver_limits,
-        &["Messages above the server's max_payload are rejected."]
+        &[
+            "Messages above the server's max_payload are rejected.",
+            NATS_ANNOUNCED_LIMIT,
+        ]
     );
 }
 
@@ -960,11 +963,12 @@ fn stream_ingestion_declares_the_pull_window_and_release_waits() {
         ]
     );
     assert_eq!(ingest.bounds.deadline_keys(), vec![DeadlineKey::Timeout]);
-    assert_eq!(ingest.bounds.driver_limits.len(), 4);
+    assert_eq!(ingest.bounds.driver_limits.len(), 5);
     assert!(
         ingest.bounds.driver_limits[2].contains("a pull request asks for at most"),
         "the declaration states the most one pull request asks for"
     );
+    assert_eq!(ingest.bounds.driver_limits[4], NATS_ANNOUNCED_LIMIT);
 }
 
 #[test]

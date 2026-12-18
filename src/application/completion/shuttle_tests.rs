@@ -1,10 +1,11 @@
-//! The leader's held view answer, a node's shared exchanges with the barriers that follow them, and
-//! a barrier's wake on an election, explored under Shuttle.
+//! The leader's held view answer, a node's shared exchanges with the barriers that follow them, a
+//! barrier's wake on an election, and the HTTPS listener barrier's wake on an installation,
+//! explored under Shuttle.
 //!
 //! Layer: test harness.
 //!
 //! - **Owns.** The lost-wakeup, sharing and teardown invariants of the production leader view,
-//!   exchanges and revision barrier.
+//!   exchanges, revision barrier and HTTPS listener barrier.
 //! - **Depends on.** The production owners, with model leadership and availability in place of
 //!   consensus and gossip, and a wire that hands each request to the answering node's production
 //!   owner in place of the transport.
@@ -21,6 +22,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::LeaderTenure;
 use nervix_interconnect::{
     ApplicationCompletionPeersResponse, ApplicationProgress, ApplicationProgressPhase,
+    HttpsListenerInstallation,
 };
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::{ClusterNodeIdentity, ClusterNodeName};
@@ -32,12 +34,12 @@ use shuttle::future::block_on;
 
 use super::{
     ApplicationProgressState, ApplicationRevisionParticipants, ApplicationRevisionPhase,
-    BarrierNode, CompletionExchanges, LeaderView,
+    BarrierNode, CompletionExchanges, HttpsListenerInstalled, LeaderView, RevisionTarget,
     exchanges::{CompletionWire, ExchangeEnd},
     model::{
         MODEL_THREAD_JOINS, ModelAvailability, ModelLeadership, REVISION, identity, ready, tenure,
     },
-    wait_for_application_revision,
+    wait_for_application_revision, wait_for_revision_target,
 };
 
 const PCT_DEPTH: usize = 3;
@@ -75,6 +77,27 @@ impl ModelNode {
             REVISION,
             ApplicationRevisionPhase::RuntimeReady,
             ApplicationRevisionParticipants::EveryLiveNode,
+            far_deadline(),
+        )
+        .await
+        .is_ok()
+    }
+
+    /// The production HTTPS listener barrier of this node, waiting for every live participant's
+    /// listener to install `REVISION`.
+    async fn wait_for_installed_listeners(&self) -> bool {
+        wait_for_revision_target(
+            BarrierNode {
+                leadership: &self.leadership,
+                availability: &self.availability,
+                exchanges: &self.exchanges,
+                progress: &self.progress,
+            },
+            RevisionTarget {
+                revision: REVISION,
+                reads: HttpsListenerInstalled,
+                participants: ApplicationRevisionParticipants::EveryLiveNode,
+            },
             far_deadline(),
         )
         .await
@@ -330,6 +353,96 @@ fn an_election_racing_a_waiting_barrier() {
     assert!(
         barrier.join().assured(MODEL_THREAD_JOINS),
         "a barrier that waited for a leader did not complete once one was elected"
+    );
+}
+
+/// The installation of `REVISION` by a node's HTTPS listener, as its installation section records
+/// it with the revision prepared.
+fn installed() -> Option<HttpsListenerInstallation> {
+    Some(HttpsListenerInstallation::Installed { revision: REVISION })
+}
+
+/// An HTTPS listener barrier on a follower waits while the leader, the follower and a third node
+/// record their listener's installation of the revision with the revision prepared, and the third
+/// node's report reaches the leader. The barrier registers for its node's record, the leader's view
+/// and the followed records before it reads them, so an installation recorded between a read and
+/// its wait ends the wait; a lost wake would leave the barrier waiting with no change to come, which
+/// the model reports as a deadlock. Once it completed and the follower's exchanges stopped, neither
+/// answering node holds a waiter for it.
+fn installations_racing_a_waiting_listener_barrier() {
+    let leader = identity("leader", 1);
+    let follower = identity("follower", 2);
+    let third = identity("third", 3);
+    let model = ModelLeader::new(&leader, &[&follower, &third]);
+    let follower_state = ApplicationProgressState::new(follower.clone());
+    let third_state = ApplicationProgressState::new(third.clone());
+    let follower_leadership = ModelLeadership::new(Some(tenure(&leader, TERM)));
+    let exchanges = CompletionExchanges::new();
+    let wire = ModelWire {
+        local: follower.clone(),
+        leadership: follower_leadership.clone(),
+        leader: model.clone(),
+        asked: third_state.clone(),
+    };
+    let shutdown = CancellationToken::new();
+    let driving = exchanges.clone();
+    let driver_shutdown = shutdown.clone();
+    let driver = nervix_primitives::task::spawn(async move {
+        driving.run(wire, driver_shutdown).await;
+    });
+
+    let node = Arc::new(ModelNode {
+        leadership: follower_leadership,
+        availability: ModelAvailability::new(BTreeSet::new()),
+        exchanges,
+        progress: follower_state.clone(),
+    });
+    let barrier = thread::spawn(move || block_on(node.wait_for_installed_listeners()));
+
+    let live = BTreeSet::from([follower.clone(), third]);
+    let leader_state = model.progress.clone();
+    let leader_writer =
+        thread::spawn(move || leader_state.record_runtime_prepared(REVISION, installed()));
+    let installing_third = third_state.clone();
+    let reported_leader = model.progress.clone();
+    let third_writer = thread::spawn(move || {
+        installing_third.record_runtime_prepared(REVISION, installed());
+        reported_leader.record_report(installing_third.local(), &live);
+    });
+    let follower_writer =
+        thread::spawn(move || follower_state.record_runtime_prepared(REVISION, installed()));
+
+    leader_writer.join().assured(MODEL_THREAD_JOINS);
+    third_writer.join().assured(MODEL_THREAD_JOINS);
+    follower_writer.join().assured(MODEL_THREAD_JOINS);
+    assert!(
+        barrier.join().assured(MODEL_THREAD_JOINS),
+        "the listener barrier ended before every listener installed the revision"
+    );
+    shutdown.cancel();
+    block_on(driver).assured("the exchanges' owner ends without panicking");
+    assert_eq!(
+        model.progress.waiters(),
+        0,
+        "the leader still holds a view exchange the follower ended"
+    );
+    assert_eq!(
+        third_state.waiters(),
+        0,
+        "the third node still holds a record exchange the follower ended"
+    );
+}
+
+#[test]
+fn shuttle_an_installation_between_a_listener_barriers_read_and_its_wait_ends_the_wait() {
+    check_random(
+        installations_racing_a_waiting_listener_barrier,
+        RANDOM_ITERATIONS,
+    );
+    check_pct(
+        installations_racing_a_waiting_listener_barrier,
+        PCT_ITERATIONS,
+        PCT_DEPTH,
     );
 }
 

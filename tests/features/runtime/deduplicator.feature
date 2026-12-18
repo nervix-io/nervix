@@ -35,8 +35,9 @@ Feature: Relay deduplication
         PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+        CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
         CREATE DEDUPLICATOR dedup_txns FROM ss1
-        DEDUPLICATE ON input.transaction_id
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id
         MAX TIME 10m
         PARAMETRIZED BY by_source_txns
         TO ss2
@@ -102,8 +103,9 @@ Feature: Relay deduplication
         PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
         FLUSH EACH 1h MAX BATCH SIZE 32B;
+        CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id I64);
         CREATE DEDUPLICATOR dedup_txns FROM ss1
-        DEDUPLICATE ON input.transaction_id
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id
         MAX TIME <max_time>
         PARAMETRIZED BY by_source_txns
         TO ss2
@@ -159,6 +161,7 @@ Feature: Relay deduplication
         amount I32,
         payload STRING
       );
+      CREATE SCHEMA normalized_transaction_key (transaction_id STRING, amount I32);
         CREATE WIRE JSON SCHEMA transaction_wire MODE STRICT (
         tenant string,
         transaction_id string,
@@ -185,7 +188,8 @@ Feature: Relay deduplication
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
-        DEDUPLICATE ON lower(trim(input.transaction_id)), abs(input.amount)
+        DEDUPLICATE ON SCHEMA normalized_transaction_key
+        SET transaction_id = lower(trim(input.transaction_id)), amount = abs(input.amount)
         MAX TIME 10m
         PARAMETRIZED BY by_source_txns
         TO ss2
@@ -259,8 +263,9 @@ Feature: Relay deduplication
         PARAMETRIZED BY by_source_txns
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+        CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
         CREATE DEDUPLICATOR dedup_txns FROM ss1
-        DEDUPLICATE ON input.transaction_id
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id
         MAX TIME 10m
         PARAMETRIZED BY by_source_txns
         TO ss2
@@ -293,7 +298,7 @@ Feature: Relay deduplication
       structure 0:
         function: DEDUPLICATE_ON
         storage: recent_key_set
-        key expressions: input.transaction_id
+        key construction: SCHEMA dedup_txns_key INHERIT transaction_id
         max time: 10m
       """
 
@@ -355,8 +360,9 @@ Feature: Relay deduplication
         PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+        CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
         CREATE DEDUPLICATOR dedup_txns FROM ss1
-        DEDUPLICATE ON input.transaction_id
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id
         MAX TIME 10m
         PARAMETRIZED BY by_source_txns
         USING MATERIALIZED STATE state_txns REQUIRED WAIT
@@ -408,7 +414,7 @@ Feature: Relay deduplication
         CREATE RELAY ss1 SCHEMA notification PARAMETRIZED BY by_dedup_txns;
         CREATE RELAY ss2 SCHEMA notification PARAMETRIZED BY by_dedup_txns;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
-        DEDUPLICATE ON input.transaction_id
+        DEDUPLICATE ON SCHEMA transaction_id_branch SET transaction_id = input.transaction_id
         MAX TIME 10m
         PARAMETRIZED BY by_dedup_txns
         TO ss2
@@ -470,8 +476,9 @@ Feature: Relay deduplication
         PARAMETRIZED BY by_dedup_default
         SET transaction_id = message.transaction_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+        CREATE IF NOT EXISTS SCHEMA dedup_defaults_key (transaction_id STRING);
         CREATE DEDUPLICATOR dedup_defaults FROM ss1
-        DEDUPLICATE ON input.transaction_id
+        DEDUPLICATE ON SCHEMA dedup_defaults_key INHERIT transaction_id
         MAX TIME 10m
         PARAMETRIZED BY by_dedup_default
         USING MATERIALIZED STATE default_preferences DEFAULT { transaction_id = "unknown", theme = "system", hint = "unset" }
@@ -543,8 +550,9 @@ Feature: Relay deduplication
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA order_bucket_key (bucket I64);
       CREATE DEDUPLICATOR unique_by_order FROM incoming_orders
-        DEDUPLICATE ON input.order_id / input.shard
+        DEDUPLICATE ON SCHEMA order_bucket_key SET bucket = input.order_id / input.shard
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO unique_orders

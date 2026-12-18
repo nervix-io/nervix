@@ -82,8 +82,14 @@ impl PreparedInitial {
             nervix_primitives::task::consume_budget().await;
             initial.push(match &binding.initial {
                 InferencerStateInitial::Zeros => None,
-                InferencerStateInitial::Constant(expression) => Some(
-                    crate::runtime::evaluate_constant_expression_vm(
+                InferencerStateInitial::Constant(expression) => {
+                    let data_type = binding.schema.message_type().arrow_data_type();
+                    let expression = crate::runtime::lower_constant_expression_vm(
+                        expression,
+                        nervix_vm::DeclaredResult::Type(&data_type),
+                    )
+                    .change_context(InferencerError::Initial)?;
+                    let value = crate::runtime::evaluate_constant_expression_vm(
                         executor,
                         expression,
                         udfs,
@@ -91,8 +97,9 @@ impl PreparedInitial {
                         vm_settings,
                     )
                     .await
-                    .change_context(InferencerError::Initial)?,
-                ),
+                    .change_context(InferencerError::Initial)?;
+                    Some(value)
+                }
             });
         }
         let reservation = executor

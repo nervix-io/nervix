@@ -54,9 +54,9 @@ Feature: Numeric classification, math and bit functions
         UNPARAMETRIZED
         TO derived_readings
           SET id = input.id,
-              is_not_a_number = is_nan(input.text AS F64),
-              is_finite_number = is_finite(input.text AS F64),
-              is_infinite_number = is_infinite(input.text AS F64),
+              is_not_a_number = is_nan(PARSE::< F64 >(input.text)),
+              is_finite_number = is_finite(PARSE::< F64 >(input.text)),
+              is_infinite_number = is_infinite(PARSE::< F64 >(input.text)),
               literal_finite = is_finite(1.5),
               signed = sign(input.value),
               truncated = trunc(input.value),

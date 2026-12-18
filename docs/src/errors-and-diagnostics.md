@@ -142,6 +142,10 @@ Transaction model preflight adds its operation identity with `change_context` ab
 report. It does not nest that report in a context field: the ordinary typed report chain remains
 inspectable, so command projection can retain the schema's invalid-key diagnosis.
 
+A model run that drops an entity its result still uses is refused with `RegistryError::DeleteInUse`,
+which names every remaining user. The decision reads the Models the complete run leaves, before
+their graph is built, because the build would stop at the first reference it cannot resolve.
+
 Reingestor preflight reports `RegistryError::ReingestorParametrizationConflict` when a named
 output matches an input relay's parametrization. The command error identifies the reingestor,
 the parametrization, and both relay names.
@@ -2100,7 +2104,7 @@ partitions; every partition needs room for at least one branch`. `CREATE PARAMET
 `ALTER PARAMETRIZER ... SET PARTITIONS` and `ALTER PARAMETRIZER ... SET MAX BRANCHES` meet it alike,
 since registry validation reads the declaration they leave. An automatic inherited count is
 observed after the commit and is never refused; see
-[Inherited Partitions](./partitioning.md#the-branch-maximum-of-an-observed-count).
+[Inherited Partitions](./partitioned-branches.md#the-branch-maximum-of-an-observed-count).
 
 `ALTER PARAMETRIZER <parametrizer> SET PARTITIONS <n>` to a count other than the current one, while the
 parametrizer's previous partition count still has keys to move, is refused before anything is
@@ -3371,6 +3375,9 @@ outcome of membership reconciliation, logged once while it holds, and never fail
 reconciliation. The leader publishes a refused run's `AdmissionVerdict` in gossip, and the joining
 node turns its own into the `JoinRefusedError` it stops with, the mismatch reversed to read from its
 side.
+
+If a new cluster cannot prepare its first signing key, the node fails startup. The startup error
+retains the key preparation failure so the operator can see which step failed.
 
 The durable store's own failure is a `StorageFailure`: a write beyond its admitted byte budget, a
 record that does not encode, a failed database write, stored state of an unrecognized shape, a
@@ -4786,8 +4793,10 @@ the previous and target quota and the affected usage, and explains that growth f
 and that remediation means reducing usage, restoring the plan or contacting the organization
 administrator. A removed capability's notice, such as one for `storage.encryption`, explains that
 its existing uses stay permitted until the deadline, that the capability is disabled from then on,
-and that remediation means restoring the plan or contacting the organization administrator.
-Licensing does not remove existing work at the deadline. The current catalog declares no cluster
+and that remediation means restoring the plan or contacting the organization administrator. A
+transition that removes several capabilities at once, such as two of `storage.encryption`'s
+external key providers, gives one notice for each of them, all with the same transition identity
+and deadline. Licensing does not remove existing work at the deadline. The current catalog declares no cluster
 quota, so no quota transition starts until a capability's own limit brings one.
 
 An unacknowledged grant also ends at its original signed offline deadline, even if a later refresh renews the

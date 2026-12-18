@@ -326,6 +326,7 @@ mod session_tls;
 mod standalone_transaction;
 mod start_placement;
 mod storage_keys;
+mod storage_keys_metadata;
 mod store_encodings;
 mod subscription_restoration;
 mod unit_stops;
@@ -564,6 +565,8 @@ struct ScenarioWorld {
     kafka_producers: kafka_producers::KafkaProducers,
     /// The sessions the scenario watches leadership through.
     session_leadership: session_leadership::LeadershipWatchers,
+    /// How long the native client took to receive the last command's outcome.
+    native_command_elapsed: Option<Duration>,
     pulsar_producers: pulsar_producers::PulsarProducers,
     mqtt_fixture_publication: Option<mqtt_fixtures::Publication>,
     postgres_fixture_locks: Option<postgres_fixtures::HeldLocks>,
@@ -791,6 +794,10 @@ struct ScenarioWorld {
     captured_schedule_records: Option<schedule_records::AppliedScheduleRecords>,
     /// When the scenario released the work a background Plexus command was waiting for.
     background_plexus_unblocked_at: Option<Instant>,
+    /// When the scenario let a held clock authority install its domain's clock.
+    clock_authority_installed_at: Option<Instant>,
+    /// When the scenario installed again the domain clock an emitter reads.
+    emitter_clock_installed_at: Option<Instant>,
     /// When a client's background Plexus execution finished, which its task records itself.
     background_plexus_finished_at: Option<StdArc<OnceLock<Instant>>>,
     /// The process incarnation each node answered its application progress under when the
@@ -833,6 +840,7 @@ struct ScenarioWorld {
     /// Contents each Plexus file was given, so "is unchanged" has something to compare against.
     formatter_original_files: BTreeMap<String, String>,
     last_cluster_operation_elapsed: Option<Duration>,
+    timed_join_started: Option<Instant>,
     /// What each node's runtime state store held for the counted domain when the cluster last
     /// stopped for a counted restart.
     stopped_revision_indexes: BTreeMap<String, StoredRevisionIndex>,
@@ -932,6 +940,8 @@ struct ScenarioWorld {
     storage_key_tokens: storage_keys::DerivedTokens,
     /// A data key wrapped under a customer's derived key, with its root.
     storage_key_wrapped: storage_keys::DerivedWrapped,
+    /// The directory, keys and CLI runs of a scenario that provisions a metadata secret offline.
+    metadata_provisioning: Option<storage_keys_metadata::MetadataProvisioning>,
 }
 
 impl fmt::Debug for ScenarioWorld {
@@ -1780,6 +1790,47 @@ fn when_controlled_nats_endpoint_holds_after(world: &mut ScenarioWorld, publishe
 #[when(expr = "the controlled NATS endpoint sends each connected client a message of {int} bytes")]
 fn when_controlled_nats_endpoint_sends_message(world: &mut ScenarioWorld, bytes: usize) {
     controlled_nats_endpoint(world).send_each_client_a_message(bytes);
+}
+
+/// Each client connected through the endpoint receives an updated `INFO`, the greeting it saw
+/// announcing a `max_payload` of `bytes`, as a server that announces a new limit on an open
+/// connection.
+#[when(
+    expr = "the controlled NATS endpoint sends each connected client an updated INFO announcing a \
+            maximum of {int} bytes"
+)]
+fn when_controlled_nats_endpoint_sends_info(world: &mut ScenarioWorld, bytes: u32) {
+    controlled_nats_endpoint(world).send_each_client_an_info(bytes);
+}
+
+/// A client that stopped opens no further connection through the endpoint. That connection must
+/// never arrive, so the window only strengthens the assertion.
+#[then(expr = "the controlled NATS endpoint accepts no further connection within {string}")]
+async fn then_controlled_nats_endpoint_accepts_no_further_connection(
+    world: &mut ScenarioWorld,
+    window: String,
+) {
+    let window = parse_duration_text(&window)
+        .unwrap_or_else(|error| panic!("the window '{window}' is invalid: {error}"));
+    let endpoint = controlled_nats_endpoint(world);
+    let accepted = endpoint.accepted();
+    let Some(beyond) = accepted.checked_add(1) else {
+        panic!("the controlled NATS endpoint cannot be held to {accepted} connections");
+    };
+    if nervix_primitives::time::timeout(window, endpoint.accepted_at_least(beyond))
+        .await
+        .is_ok()
+    {
+        panic!(
+            "the controlled NATS endpoint accepted connection {beyond} within {}, expected no \
+             more than {accepted}",
+            humantime::format_duration(window)
+        );
+    }
+    append_cucumber_log_line(&format!(
+        "the controlled NATS endpoint accepted no connection beyond {accepted} within {}",
+        humantime::format_duration(window)
+    ));
 }
 
 #[when("the controlled NATS endpoint drops replies after its next publish")]
@@ -2672,6 +2723,25 @@ async fn then_http_receiver_eventually_receives_requests(
     {
         panic!("HTTP receiver '{name}': {error}");
     }
+}
+
+#[then(expr = "within {string} HTTP receiver {string} receives at least {int} request(s)")]
+async fn then_http_receiver_receives_requests_within(
+    world: &mut ScenarioWorld,
+    duration: String,
+    name: String,
+    expected: usize,
+) {
+    let limit = parse_duration_text(&duration).assured("the scenario duration is valid");
+    let receiver = http_receiver(world, &name);
+    let started = Instant::now();
+    if let Err(error) = receiver.wait_for_requests(expected, limit).await {
+        panic!("HTTP receiver '{name}' within {limit:?}: {error}");
+    }
+    append_cucumber_log_line(&format!(
+        "HTTP receiver {name} received {expected} request(s) {:?} after the step began",
+        started.elapsed()
+    ));
 }
 
 /// Waits until the receiver holds at least `expected` requests besides those for one exact target,
@@ -10162,6 +10232,17 @@ async fn given_cluster_is_started(world: &mut ScenarioWorld, node_count: usize) 
     }
 }
 
+#[given(expr = "a {int} node nervix cluster is started while timing it")]
+async fn given_cluster_is_started_while_timing_it(world: &mut ScenarioWorld, node_count: usize) {
+    let started = Instant::now();
+    given_cluster_is_started(world, node_count).await;
+    let elapsed = started.elapsed();
+    append_cucumber_log_line(&format!(
+        "a {node_count}-node cluster was ready in {elapsed:?}"
+    ));
+    world.last_cluster_operation_elapsed = Some(elapsed);
+}
+
 #[given(
     expr = "runtime replication is configured with replica count {int} and snapshot interval \
             {string}"
@@ -10893,7 +10974,7 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
             r#"
         CREATE RELAY counted_secondary_events SCHEMA counted_output_event{relay_parametrization};
         CREATE WASM PROCESSOR secondary_guest FROM counted_input_events
-          FILTER WHERE input.sequence < 0 AS I32
+          FILTER WHERE input.sequence < CAST::<I32>(0)
           USING RESOURCE wasm_reset_guest VERSION 1
           FILE 'processors/filter_even.wasm'
           MAX FUEL 1000000000
@@ -15664,6 +15745,7 @@ async fn then_runtime_installation_is_paused(world: &mut ScenarioWorld, node_id:
 #[when(expr = "runtime installation on node {string} is released")]
 async fn when_runtime_installation_is_released(world: &mut ScenarioWorld, node_id: String) {
     let node_id = expand_placeholders(world, &node_id);
+    world.background_plexus_unblocked_at = Some(Instant::now());
     world
         .fault_injection
         .release_runtime_installation_pause(&crate::common::cluster::node_name(&node_id));
@@ -16742,6 +16824,37 @@ fn then_node_refused_to_start(world: &mut ScenarioWorld, node_id: String, reason
     world.assert_node_attempt_refused(&node_id, &reason);
 }
 
+#[given(expr = "the first cluster signing key on node {string} fails to load once")]
+fn given_the_first_cluster_signing_key_fails_to_load(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .fail_first_cluster_key_import(crate::common::cluster::node_name(&node_id));
+}
+
+#[when("node-1 attempts to bootstrap a cluster")]
+async fn when_node_one_attempts_to_bootstrap_a_cluster(world: &mut ScenarioWorld) {
+    initialize_scenario_identity(world);
+    let started = Cluster::start_with_config(
+        1,
+        world.fault_injection.clone(),
+        world.cluster_config.clone(),
+        world.scenario_identity(),
+    )
+    .await;
+    let failure = match started {
+        Ok(cluster) => {
+            world.cluster = Some(cluster);
+            None
+        }
+        Err(error) => Some(format!("{error:#}")),
+    };
+    world.node_start_attempt = Some(NodeStartAttempt {
+        node: "node-1".to_owned(),
+        failure,
+    });
+}
+
 /// Starts a node that joins the running cluster, registering it first when the cluster has no
 /// node by that name, and records whether the cluster admitted it as a voter or how it stopped,
 /// for a later step to assert.
@@ -16761,6 +16874,16 @@ async fn when_node_attempts_to_join(world: &mut ScenarioWorld, node_id: String) 
         node: node_id,
         failure,
     });
+}
+
+#[when(expr = "node {string} attempts to join while timing it")]
+async fn when_node_attempts_to_join_while_timing_it(world: &mut ScenarioWorld, node_id: String) {
+    let started = Instant::now();
+    world.timed_join_started = Some(started);
+    when_node_attempts_to_join(world, node_id).await;
+    let elapsed = started.elapsed();
+    append_cucumber_log_line(&format!("the join decision arrived in {elapsed:?}"));
+    world.last_cluster_operation_elapsed = Some(elapsed);
 }
 
 /// Starts a node whose only bootstrap host is a running member, and records whether the cluster
@@ -18015,6 +18138,53 @@ async fn given_https_listener_installation_failure(world: &mut ScenarioWorld, no
     world
         .fault_injection
         .fail_next_https_listener_installation_on(crate::common::cluster::node_name(&node_id));
+}
+
+/// Holds the next command on `node_id` that confirms its HTTPS listeners just before it reads any
+/// listener's installation, so the scenario can change the cluster between the command's runtime
+/// readiness and its confirmation.
+#[given(expr = "the next HTTPS listener confirmation on node {string} pauses")]
+async fn given_https_listener_confirmation_pauses(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .pause_https_listener_confirmation_on(crate::common::cluster::node_name(&node_id));
+}
+
+#[then(expr = "within {string} the HTTPS listener confirmation pause on node {string} is reached")]
+async fn then_https_listener_confirmation_pause_is_reached(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let bound = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    nervix_primitives::time::timeout(
+        bound,
+        world
+            .fault_injection
+            .wait_for_https_listener_confirmation_pause(&crate::common::cluster::node_name(
+                &node_id,
+            )),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "no command on node '{node_id}' reached its HTTPS listener confirmation in {duration}"
+        )
+    });
+}
+
+#[when(expr = "the HTTPS listener confirmation pause on node {string} is released")]
+async fn when_https_listener_confirmation_pause_is_released(
+    world: &mut ScenarioWorld,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    world.background_plexus_unblocked_at = Some(Instant::now());
+    world
+        .fault_injection
+        .release_https_listener_confirmation_pause(&crate::common::cluster::node_name(&node_id));
 }
 
 #[then(expr = "the resource installation pause on node {string} is reached")]
@@ -19622,6 +19792,121 @@ async fn when_domain_clock_progress_resumes(world: &mut ScenarioWorld, domain: S
     .unwrap_or_else(|error| {
         panic!("domain clock progress for '{domain}' was not delivered after release: {error}")
     });
+}
+
+#[given(
+    expr = "the clock authority of domain {string} holds its installation of the domain's clock"
+)]
+async fn given_clock_authority_installation_is_held(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    world
+        .fault_injection
+        .hold_domain_clock_authority_installation(domain);
+}
+
+/// Waits for the clock authority of `domain` to reach its held installation, and logs which node it
+/// is.
+#[then(
+    expr = "within {string} the clock authority of domain {string} reaches its held installation"
+)]
+async fn then_clock_authority_reaches_held_installation(
+    world: &mut ScenarioWorld,
+    duration: String,
+    domain: String,
+) {
+    let limit = parse_duration_text(&duration).assured("the scenario duration is valid");
+    let domain = expand_placeholders(world, &domain);
+    let authority = nervix_primitives::time::timeout(
+        limit,
+        world
+            .fault_injection
+            .wait_for_domain_clock_authority_installation_hold(&domain),
+    )
+    .await
+    .unwrap_or_else(|error| {
+        panic!(
+            "the clock authority of '{domain}' did not reach its held installation within \
+             {limit:?}: {error}"
+        )
+    });
+    append_cucumber_log_line(&format!(
+        "the clock authority of {domain} is {authority}, held before it installs the clock"
+    ));
+}
+
+#[when(expr = "the clock authority of domain {string} installs the domain's clock")]
+async fn when_clock_authority_installs_the_domain_clock(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    world.clock_authority_installed_at = Some(Instant::now());
+    world
+        .fault_injection
+        .release_domain_clock_authority_installation(&domain);
+}
+
+/// Measures the time since the scenario let the held clock authority install its clock, right
+/// after the step that took the receiver's first tick, and logs it.
+#[then(expr = "the first tick followed the clock authority's installation within {string}")]
+async fn then_first_tick_followed_the_installation(world: &mut ScenarioWorld, bound: String) {
+    let bound = parse_duration_text(&bound).assured("the scenario duration is valid");
+    let elapsed = world
+        .clock_authority_installed_at
+        .verified("a preceding step let the clock authority install its clock")
+        .elapsed();
+    append_cucumber_log_line(&format!(
+        "the receiver's first tick followed the clock authority's installation after {elapsed:?}"
+    ));
+    assert!(
+        elapsed <= bound,
+        "the receiver's first tick followed the clock authority's installation after {elapsed:?}, \
+         beyond {bound:?}"
+    );
+}
+
+#[when(expr = "the domain clock emitter {string} reads is withdrawn")]
+async fn when_emitter_clock_is_withdrawn(world: &mut ScenarioWorld, emitter: String) {
+    let emitter = expand_placeholders(world, &emitter);
+    world.fault_injection.withdraw_emitter_clock(&emitter);
+}
+
+#[when(expr = "the domain clock emitter {string} reads is installed again")]
+async fn when_emitter_clock_is_installed_again(world: &mut ScenarioWorld, emitter: String) {
+    let emitter = expand_placeholders(world, &emitter);
+    world.emitter_clock_installed_at = Some(Instant::now());
+    world.fault_injection.install_emitter_clock_again(&emitter);
+}
+
+/// Measures how long after the scenario installed the emitter's clock again one captured request
+/// reached the HTTP receiver, and logs it.
+#[then(
+    expr = "HTTP receiver {string} request {int} followed the emitter clock's installation within \
+            {string}"
+)]
+async fn then_http_request_followed_the_emitter_clock_installation(
+    world: &mut ScenarioWorld,
+    name: String,
+    position: usize,
+    bound: String,
+) {
+    let bound = parse_duration_text(&bound).assured("the scenario duration is valid");
+    let installed_at = world
+        .emitter_clock_installed_at
+        .verified("a preceding step installed the emitter's clock again");
+    let request = captured_http_request(world, &name, position);
+    let Some(elapsed) = request.received_at.checked_duration_since(installed_at) else {
+        panic!(
+            "HTTP receiver '{name}' request {position} arrived before the emitter's clock was \
+             installed again"
+        );
+    };
+    append_cucumber_log_line(&format!(
+        "HTTP receiver {name} request {position} followed the emitter clock's installation after \
+         {elapsed:?}"
+    ));
+    assert!(
+        elapsed <= bound,
+        "HTTP receiver '{name}' request {position} followed the emitter clock's installation \
+         after {elapsed:?}, beyond {bound:?}"
+    );
 }
 
 #[when(expr = "domain clock progress for domain {string} on node {string} resumes")]
@@ -25096,7 +25381,12 @@ async fn then_node_has_no_applying_command_execution_within(
 /// The passes each control-plane maintenance loop of `node` has run, by loop.
 async fn maintenance_passes(world: &ScenarioWorld, node: &str) -> Vec<f64> {
     let mut passes = Vec::new();
-    for maintenance in ["leader", "archive_retention", "restore_staging"] {
+    for maintenance in [
+        "leader",
+        "membership",
+        "archive_retention",
+        "restore_staging",
+    ] {
         nervix_primitives::task::consume_budget().await;
         let count = world
             .cluster()
@@ -25130,6 +25420,9 @@ async fn then_node_runs_no_maintenance_pass(
         nervix_primitives::time::sleep(window).await;
         let after = maintenance_passes(world, &node).await;
         if before == after {
+            append_cucumber_log_line(&format!(
+                "{node} ran no maintenance pass in {window:?} of idle time"
+            ));
             return;
         }
         assert!(
@@ -25138,6 +25431,84 @@ async fn then_node_runs_no_maintenance_pass(
              {after:?} within {window:?}"
         );
     }
+}
+
+#[then(
+    expr = "membership stays quiet while subscriptions on node {string} open and close for \
+            {string}"
+)]
+async fn then_membership_ignores_subscription_changes(
+    world: &mut ScenarioWorld,
+    node: String,
+    duration: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let duration =
+        parse_duration_text(&duration).expect("the subscription sampling duration must be valid");
+    let leader = current_leader_node(world).await;
+    let observer = world
+        .fault_injection
+        .consensus_observer(&crate::common::cluster::node_name(&leader));
+    let cluster = world.cluster();
+    let before = membership_pass_count(cluster, &leader).await;
+    let log_before = observer.raft_log_retention().last_log_index;
+    let grpc_uri = cluster
+        .grpc_uri(&node)
+        .expect("the subscription node supplies a session URI");
+    let started = Instant::now();
+    let mut subscriptions = 0;
+    while started.elapsed() < duration {
+        nervix_primitives::task::consume_budget().await;
+        let options =
+            client_connect_options(&grpc_uri).expect("the session URI supplies TLS options");
+        let client = Client::connect_with_options(&grpc_uri, client_domain(&world.domain), options)
+            .await
+            .expect("the subscription node serves sessions");
+        let outcome = client
+            .execute("CREATE SUBSCRIPTION membership_sample TO events;")
+            .await
+            .expect("the client receives a subscription result");
+        assert!(
+            outcome.succeeded(),
+            "the subscription failed: {}",
+            outcome.message
+        );
+        subscriptions += 1;
+        nervix_primitives::time::sleep(Duration::from_millis(600)).await;
+        drop(client);
+        nervix_primitives::time::sleep(Duration::from_millis(600)).await;
+    }
+    let elapsed = started.elapsed();
+    let after = membership_pass_count(cluster, &leader).await;
+    let log_after = observer.raft_log_retention().last_log_index;
+    append_cucumber_log_line(&format!(
+        "{leader} ran {} membership passes during {elapsed:?} with {subscriptions} subscriptions \
+         opening and closing; raft log index {log_before:?} to {log_after:?}",
+        after - before
+    ));
+    assert!(
+        subscriptions >= 2,
+        "the sample must include repeated subscription changes"
+    );
+    assert_eq!(
+        before, after,
+        "subscription changes must leave membership idle"
+    );
+    assert_eq!(
+        log_before, log_after,
+        "subscription changes must leave the Raft log unchanged"
+    );
+}
+
+async fn membership_pass_count(cluster: &Cluster, node: &str) -> f64 {
+    cluster
+        .read_observability_metric(
+            node,
+            "nervix_control_plane_maintenance_passes_total",
+            &["loop=\"membership\"".to_owned()],
+        )
+        .await
+        .expect("the server reports its membership pass count")
 }
 
 async fn wait_for_transaction_state(
@@ -32125,6 +32496,38 @@ async fn then_within_duration_node_eventually_reports_status_containing(
         .wait_for_status_contains_with_budget(&node_id, &fragment, budget)
         .await
         .expect("cluster status fragment did not appear within the requested duration");
+}
+
+#[then(expr = "within {string} of joining node {string} reports status containing {string}")]
+async fn then_node_reports_status_within_time_since_join(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+    fragment: String,
+) {
+    let started = world
+        .timed_join_started
+        .expect("time the joining node first");
+    let bound = parse_duration_text(&duration).expect("step duration must be valid");
+    let node_id = expand_placeholders(world, &node_id);
+    let fragment = expand_placeholders(world, &fragment);
+    world
+        .cluster()
+        .wait_for_status_contains_with_budget(
+            &node_id,
+            &fragment,
+            bound.saturating_sub(started.elapsed()),
+        )
+        .await
+        .expect("the joining node did not report the expected status before the deadline");
+    let elapsed = started.elapsed();
+    append_cucumber_log_line(&format!(
+        "{node_id} reported its assigned work {elapsed:?} after start"
+    ));
+    assert!(
+        elapsed <= bound,
+        "expected work within {bound:?}, took {elapsed:?}"
+    );
 }
 
 #[then(
@@ -44627,6 +45030,9 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 }
                 stop_receivers(world).await;
                 close_browser(world).await;
+                if let Some(provisioning) = &mut world.metadata_provisioning {
+                    provisioning.cleanup_azure().await;
+                }
                 world.active_session = None;
                 world.unread_session = None;
                 world.subscription_arrival = None;

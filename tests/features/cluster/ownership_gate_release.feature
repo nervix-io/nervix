@@ -27,8 +27,9 @@ Feature: Releasing a planned move's hold after a participant becomes unreachable
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_key (id I64);
       CREATE DEDUPLICATOR dedup FROM inbound
-        DEDUPLICATE ON input.id MAX TIME 10m
+        DEDUPLICATE ON SCHEMA dedup_key INHERIT id MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;

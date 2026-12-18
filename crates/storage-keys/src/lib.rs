@@ -3,9 +3,11 @@
 //! Layer: engines and infrastructure.
 //! - **Owns.** The operator's key document, its secrets and generations, the replacement rules,
 //!   the derivation input, the metadata authority, configuration identities, the provider
-//!   contract and the coherent view a node publishes.
+//!   contract, the coherent view a node publishes, and the offline provisioning of the metadata
+//!   secret wrapped under an authority.
 //! - **Depends on.** The `nervix-crypto` boundary, serde_json, base64, Tokio's filesystem and
-//!   primitive publication.
+//!   primitive publication. Offline remote provisioning also uses Nervix DNS, outbound TLS and
+//!   the remote authority's maintained clients.
 //! - **Must not know.** Stored layouts, Models, licensing, metrics, logs or file notifications.
 //!
 //! No secret this crate holds is persisted: every secret comes from the document's sources each
@@ -24,6 +26,7 @@ pub mod loader;
 pub mod metadata;
 pub mod names;
 pub mod provider;
+pub mod provisioning;
 pub mod secrets;
 
 pub use derivation::{KeyKind, Purpose, Selector, SelectorComponent, SelectorError, SelectorValue};

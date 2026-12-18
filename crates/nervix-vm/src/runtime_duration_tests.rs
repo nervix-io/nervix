@@ -140,8 +140,8 @@ fn duration_literals_compare_and_select_like_every_ordered_scalar() {
          coalesce(input.wait, 5s), unless = nullif(input.wait, 30s), within = input.wait BETWEEN \
          1s AND 1h, listed = input.wait IN (30s, 250ms), outside = input.wait NOT IN (), most = \
          greatest(input.wait, 1m), fewest = least(input.wait, 1m), clamped = clamp(input.wait, \
-         1s, 1h), conditional = IF input.wait > 1h THEN 1d ELSE 0s END, unchanged = input.wait AS \
-         DURATION",
+         1s, 1h), conditional = IF input.wait > 1h THEN 1d ELSE 0s END, unchanged = \
+         CAST::<DURATION>(input.wait)",
         &input,
         vec![
             field("literal", duration()),
@@ -343,13 +343,13 @@ fn a_duration_converts_to_no_other_type() {
         field("text", DataType::Utf8),
     ]));
     for (source, output) in [
-        ("SET out = input.wait AS I64", DataType::Int64),
-        ("SET out = TRY_CAST(input.wait AS STRING)", DataType::Utf8),
-        ("SET out = input.count AS DURATION", duration()),
-        ("SET out = TRY_CAST(input.text AS DURATION)", duration()),
-        ("SET out = 30 AS DURATION", duration()),
+        ("SET out = CAST::<I64>(input.wait)", DataType::Int64),
+        ("SET out = TRY_CAST::<STRING>(input.wait)", DataType::Utf8),
+        ("SET out = CAST::<DURATION>(input.count)", duration()),
+        ("SET out = TRY_PARSE::<DURATION>(input.text)", duration()),
+        ("SET out = CAST::<DURATION>(30)", duration()),
         (
-            "SET out = input.waits AS VEC<I64>",
+            "SET out = CAST::<VEC<I64>>(input.waits)",
             DataType::List(StdArc::new(Field::new("item", DataType::Int64, false))),
         ),
     ] {

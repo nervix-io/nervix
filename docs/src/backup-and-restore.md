@@ -448,7 +448,7 @@ restored branch early or extend its idle lifetime.
 
 A deduplicator branch restores every archived key under the restored schema fingerprint, with the
 time the key was first seen in the source cluster. Each key is normalized as the restored
-`DEDUPLICATE ON` expressions key the values they produce, so a duplicate of an archived message is
+`DEDUPLICATE ON SCHEMA` preserves the constructed values under their declared types, so a duplicate of an archived message is
 suppressed once the restored domain runs, and the key expires `MAX TIME` after its archived first
 sighting rather than after the restore. The keys belong to the branch lifetime they were archived
 from: a branch the restored branch lifecycle holds in another lifetime starts without them, and the
@@ -882,7 +882,7 @@ arrives.
 | `domains/<domain>/state/materialized_relay/<relay>/<unit>/groups/<group>/identities.rkyv` | Typed branch keys and low/high watermarks for the group's rows | Every nonempty materialized group |
 | `domains/<domain>/state/materialized_relay/<relay>/<unit>/groups/<group>/columns.arrow` | Exact-schema Arrow IPC columns in identity order | With each identity group |
 | `domains/<domain>/state/deduplicator/<deduplicator>/<unit>/<branch>/descriptor.rkyv` | Deduplicator identity, schema fingerprint, typed branch key, revision, branch incarnation, key count and group count | Every captured deduplicator branch that published a key unless `WITHOUT STATE` |
-| `domains/<domain>/state/deduplicator/<deduplicator>/<unit>/<branch>/groups/<group>/keys.arrow` | Arrow IPC with one typed column per `DEDUPLICATE ON` expression and the `seen_at` timestamp of each key | Every nonempty deduplicator group |
+| `domains/<domain>/state/deduplicator/<deduplicator>/<unit>/<branch>/groups/<group>/keys.arrow` | Arrow IPC with the declared key fields in schema order and a final first-seen timestamp in the first free `seen_at` column | Every nonempty deduplicator group |
 | `domains/<domain>/state/window_processor/<processor>/<unit>/<branch>/descriptor.rkyv` | Window identity, schema fingerprint, window model digest, typed branch key, revision, branch incarnation, row sequences and watermarks, group count, delayed histogram removals and whether the window is a final copy or a running copy with the domain time it was published at | Every captured window branch with a branch lifetime unless `WITHOUT STATE` |
 | `domains/<domain>/state/window_processor/<processor>/<unit>/<branch>/groups/<group>/input.arrow` | The retained input rows as Arrow IPC of the window's input relay schema | Every nonempty window group |
 | `domains/<domain>/state/window_processor/<processor>/<unit>/<branch>/groups/<group>/arguments.arrow` | Each retained row's aggregate argument values, one nullable column per argument in demand order, row-aligned with the input rows | With each window input group |
@@ -910,7 +910,7 @@ selects under the restored count, and starts the parametrizer's first partition 
 parametrizer restores its captured topology and epochs; each key's immutable external origin places
 its state, while a retained key that has no inherited origin stays in its captured holding unit.
 Captured intake counts keep Kafka next offsets addressable before a fresh broker observation.
-See [Inherited Partitions](partitioning.md#topology-changes-and-state). Every other section restores
+See [Inherited Partitions](partitioned-branches.md#topology-changes-and-state). Every other section restores
 into its archived unit.
 
 Materialized group coordinates are zero-based decimal numbers padded to ten digits. A descriptor
