@@ -1602,6 +1602,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/registry/transaction/__fuzz__/registry__transaction__result_graph_tests__bolero_a_model_run_is_judged_by_its_result_in_every_order/corpus"
+domain_version = 1
+features = []
+id = "registry-model-run-order"
+invariant = "Every order of a model run that keeps each name's own statements in theirs gets the verdict an independent model of the result calls for, naming every remaining user of a dropped entity, and accepted orders leave the same Models, drops, quiesce level and planned impact apart from statement attribution."
+manifest = "Cargo.toml"
+max_input_bytes = 128
+package = "nervix-server"
+random_iterations = 256
+source = "src/registry/transaction/result_graph_tests.rs"
+test = "registry::transaction::result_graph_tests::bolero_a_model_run_is_judged_by_its_result_in_every_order"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/registry/__fuzz__/registry__unit_placement__tests__bolero_branch_hops_keep_the_partition_of_the_same_parametrization/corpus"
 domain_version = 2
 features = []
@@ -6584,7 +6599,7 @@ test_target = "test:metrics_report_properties"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/licensing-protocol/src/__fuzz__/representation_properties__bolero_protocol_json_roundtrip/corpus"
-domain_version = 7
+domain_version = 8
 features = []
 id = "licensing-protocol-json-roundtrip"
 invariant = "Every current notification, signed decision status, operation, stream ticket, trust document, proof of life, decision and trust-bundle response, quota and capability transition, ML-DSA-65 public key, condition and problem detail preserves the complete typed value and canonical payload bytes, including Unicode, optional fields and unknown external values."
@@ -6599,7 +6614,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/licensing-protocol/src/__fuzz__/policy_properties__bolero_conditions_resolution/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "licensing-conditions-resolution"
 invariant = "Complete valid plans and partial overrides resolve to the independent complete expected conditions, preserve every field, and have insertion-order-independent SHA-256 digests."
@@ -6659,10 +6674,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/licensing-protocol/src/__fuzz__/policy_properties__bolero_impact_assessment/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "licensing-impact-assessment"
-invariant = "Decision changes and same-revision Tick/Release reductions grant exactly the newly affected amount with a deterministic identity and deadline, preserves complete transition records, and removes the allowance exactly at that deadline; under the same triggers a capability whose removal affects existing use gets its own transition with the capability removal grace exactly when the conditions in force enable it and the target disables it."
+invariant = "Decision changes and same-revision Tick/Release reductions grant exactly the newly affected amount with a deterministic identity and deadline, preserves complete transition records, and removes the allowance exactly at that deadline; under the same triggers, for every combination of the states the conditions in force and the target give storage.encryption and its four external key providers, exactly the ones the conditions in force enable and the target disables are removed, together in one transition that lists them in catalog order with the capability removal grace."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-licensing-protocol"
@@ -6684,6 +6699,21 @@ package = "nervix-licensing-protocol"
 random_iterations = 128
 source = "crates/licensing-protocol/src/policy_properties.rs"
 test = "policy_properties::bolero_request_digest"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/licensing/__fuzz__/licensing__policy__tests__bolero_storage_encryption_verdict/corpus"
+domain_version = 1
+features = []
+id = "licensing-storage-encryption-verdict"
+invariant = "For every state storage.encryption and each external key provider can be in (enabled, disabled or permitted until a grace deadline) and every read, write and update over local and external key providers, the storage encryption verdict equals the independent oracle over storage.encryption and each distinct provider the use names: disabled when one is, permitted until the earliest deadline when one is under a grace, enabled otherwise; a provider named twice and the order of a use's providers change nothing."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-server"
+random_iterations = 128
+source = "src/licensing/policy.rs"
+test = "licensing::policy::tests::bolero_storage_encryption_verdict"
 test_target = "lib"
 
 [[target]]

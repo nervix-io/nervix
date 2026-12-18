@@ -287,6 +287,7 @@ async fn entity_gate_hold_quiesces_an_ingestor_without_stopping_it() {
             shutdown: StdArc::new(shutdown_tx),
             parametrized: Vec::new(),
             tasks: vec![task],
+            endpoint_intake: None,
             domain_offsets: None,
         },
     );
@@ -658,6 +659,7 @@ async fn runtime_shutdown_ends_an_entity_gate_lease_held_past_its_stop() {
             shutdown: StdArc::new(shutdown_tx),
             parametrized: Vec::new(),
             tasks: vec![task],
+            endpoint_intake: None,
             domain_offsets: None,
         },
     );
