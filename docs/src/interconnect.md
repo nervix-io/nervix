@@ -1983,7 +1983,13 @@ waits until the installation retires its channel, until membership lists the for
 again, as a voter that returns within the failover grace keeps its work, or until its admission
 bound passes. Its producer then delivers the rows to the unit's owner on the current route, which is
 the returned owner when the route never changed, and only the admission bound or this node's own stop
-fails them. A node that stops awaits no such route: when every node stops, failover publishes none,
+fails them. Each node installs the replacement route independently. When an ingress batch reaches
+the replacement before its installation and the local route still names a member the transport has
+removed, the receiver holds the batch under its existing grant while the replacement installs. It
+admits the batch once it owns the unit, within the delivery's admission bound and while the sender
+keeps the delivery open. A route that names a different live owner is refused.
+
+A node that stops awaits no such route: when every node stops, failover publishes none,
 and the node's save holds its installation turn, so none would reach it while it saves. Once the
 node's intake closes, a delivery that finds its owner gone, or already waits because of that, fails
 its rows at once, as work that reaches a peer after that peer saved is negatively acknowledged; see

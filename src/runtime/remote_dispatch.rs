@@ -1519,6 +1519,12 @@ pub(in crate::runtime) struct RemoteRelayTarget {
     pub(super) schema: Arc<CompiledSchema>,
 }
 
+enum RelayIngressOwnership {
+    Local,
+    AwaitingFailover,
+    Other,
+}
+
 impl Runtime {
     /// The remote acknowledgement timing this node installed. An owner of held work keeps a clone
     /// from its creation, and reads its committed alive interval only once that work waits.
@@ -1713,18 +1719,43 @@ impl Runtime {
         Ok(RemoteRelayTarget { services, schema })
     }
 
+    fn relay_ingress_ownership(
+        &self,
+        services: &RelayBoundaryServices,
+        unit: Unit,
+    ) -> RelayIngressOwnership {
+        if services.is_dropped() {
+            return RelayIngressOwnership::Local;
+        }
+        let owners = services.owners.load();
+        let dispatcher = self.inner.remote_dispatcher.load();
+        match (owners.owner_of(unit), dispatcher.as_deref()) {
+            (Some(owner), Some(dispatcher)) if owner == dispatcher.local_node_id() => {
+                RelayIngressOwnership::Local
+            }
+            (None, None) => RelayIngressOwnership::Local,
+            (Some(owner), Some(dispatcher)) if !dispatcher.interconnect.target_is_live(owner) => {
+                RelayIngressOwnership::AwaitingFailover
+            }
+            _ => RelayIngressOwnership::Other,
+        }
+    }
+
     /// The relay a delivery's rows enter on this node, once this node instantiates it.
     ///
     /// A delivery can reach this node before the installation that instantiates its relay
     /// publishes it: the delivery is held, with the room its grant reserved, until the relay is
     /// instantiated, and asks again at the delivery's retry cadence. The hold ends with the
     /// delivery: `None` once `cancelled` resolves, when its sender cancelled it or its sender's run
-    /// ended, and the relay's absence once the delivery's own admission bound passes.
+    /// ended, and the relay's absence once the delivery's own admission bound passes. An ingress
+    /// delivery also waits if the installed route still names a member that left. Its forwarder
+    /// can already be on the replacement route while this node is installing that same change.
     pub(in crate::runtime) async fn wait_for_remote_stream_target(
         &self,
         routing: &mut DomainRoutingCache,
         domain: &DomainName,
         relay: &RelayName,
+        ingress_unit: Option<Unit>,
         timing: nervix_models::RemoteAckTiming,
         cancelled: impl std::future::Future<Output = ()>,
     ) -> error_stack::Result<Option<RemoteRelayTarget>, RuntimeError> {
@@ -1741,7 +1772,19 @@ impl Runtime {
         loop {
             nervix_primitives::task::consume_budget().await;
             let error = match self.remote_stream_target(routing.load(), domain, relay) {
-                Ok(target) => return Ok(Some(target)),
+                Ok(target) => match ingress_unit.map_or(RelayIngressOwnership::Local, |unit| {
+                    self.relay_ingress_ownership(&target.services, unit)
+                }) {
+                    RelayIngressOwnership::Local => return Ok(Some(target)),
+                    RelayIngressOwnership::AwaitingFailover => {
+                        Report::new(RuntimeError::relay_not_instantiated(domain, relay))
+                    }
+                    RelayIngressOwnership::Other => {
+                        return Err(Report::new(RuntimeError::relay_not_instantiated(
+                            domain, relay,
+                        )));
+                    }
+                },
                 Err(error) => error,
             };
             let now = Instant::now();
@@ -1872,6 +1915,7 @@ impl Runtime {
                 routing,
                 &remote.domain,
                 &remote.relay,
+                owner_ingress.then_some(remote.unit),
                 remote.ack_timing,
                 admission_cancelled,
             ),
@@ -1880,15 +1924,6 @@ impl Runtime {
         let Some(RemoteRelayTarget { services, schema }) = target else {
             return Ok(());
         };
-        // An owner admits ingress only for a unit it owns; a payload addressed to a unit whose
-        // owner moved meanwhile is refused as one for a relay this node does not instantiate.
-        if owner_ingress && !services.is_dropped() && !self.owns_relay_unit(&services, remote.unit)
-        {
-            return Err(Report::new(RuntimeError::relay_not_instantiated(
-                &remote.domain,
-                &remote.relay,
-            )));
-        }
         // The watches are charged before the rows are decoded, so a delivery held for that charge
         // holds its received body and grant, not a decoded batch beside them.
         let watch_count = remote.acks.iter().flatten().count();
