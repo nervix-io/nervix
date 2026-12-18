@@ -49,7 +49,18 @@ impl Arbitrary<'_> {
         }
     }
 
-    /// A deduplicator keyed by one or more expressions.
+    /// A key schema reference with a nonempty construction for either processor statement.
+    pub(crate) fn processor_key(&mut self) -> nervix_models::ProcessorKey {
+        let inherit = self.entropy.flag().then(|| self.inheritance());
+        let assignments = self.assignments(usize::from(inherit.is_none()), false);
+        nervix_models::ProcessorKey {
+            schema: self.name(),
+            inherit,
+            assignments,
+        }
+    }
+
+    /// A deduplicator that constructs keys in its declared schema.
     pub fn create_deduplicator(&mut self) -> CreateDeduplicator {
         CreateDeduplicator {
             error_arms: self.error_arms(),
@@ -62,7 +73,7 @@ impl Arbitrary<'_> {
                 ParametrizationScope::NodeWide,
             ),
             parametrized_by: self.node_parametrization(),
-            deduplicate_on: self.key_expressions(),
+            deduplicate_on: self.processor_key(),
             max_time: self.duration(),
             mode: self.ack_mode(),
             filter_where: self.optional_expression(),

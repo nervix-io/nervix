@@ -10,10 +10,13 @@
     nervix::layer(vocabulary, reason = "owns typed internal schema inputs")
 )]
 
+use std::collections::BTreeSet;
+
+use meticulous::ResultExt as _;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
-use crate::{CreateSchema, SchemaField, SchemaName};
+use crate::{CreateSchema, FieldName, ParseAsType, SchemaField, SchemaName};
 
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
@@ -69,5 +72,31 @@ impl<'a> From<&'a SchemaDefinition> for SchemaRef<'a> {
             name: &schema.name,
             fields: &schema.fields,
         }
+    }
+}
+
+/// A metadata column that leaves every user-declared processor key field addressable by name.
+pub fn processor_key_metadata_field(
+    fields: &[SchemaField],
+    base: &str,
+    ty: ParseAsType,
+) -> SchemaField {
+    let names = fields
+        .iter()
+        .map(|field| field.name.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut name = base.to_string();
+    for suffix in 1..=fields.len() {
+        if !names.contains(name.as_str()) {
+            break;
+        }
+        name = format!("{base}_{suffix}");
+    }
+    SchemaField {
+        name: FieldName::parse(&name)
+            .assured("a processor metadata column has a fixed name with a bounded numeric suffix"),
+        ty,
+        optional: false,
+        sensitive: false,
     }
 }

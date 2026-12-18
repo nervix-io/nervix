@@ -24,6 +24,7 @@ use nervix_models::{
 
 use super::{
     ChoiceControl, CreateDialog, CreateDialogProps, CreateDispatch, CreateKind, CreateSignals,
+    ProcessorFamily,
     client_draft::{ClientConfigDraft, ClientTransport},
     codec_draft::{CodecFormatDraft, CodecFormatKind},
     open_form_controls,
@@ -1770,11 +1771,11 @@ fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() 
                 kind: CreateKind::Model(ModelKind::Deduplicator),
                 prerequisite: "Choose the deduplicator’s parametrization before its input relays",
                 unnamed: "Choose the deduplicator’s parametrizer before its input relays",
-                heading: "Ordered DEDUPLICATE ON expressions",
+                heading: "Ordered DEDUPLICATE ON assignments",
                 parametrization_label: "Deduplicator parametrization",
                 statement: "CREATE DEDUPLICATOR keyed_orders",
-                keys: "DEDUPLICATE ON input.id, lower(input.note)\n  MAX TIME 10m\n  PARAMETRIZED \
-                       BY by_tenant",
+                keys: "DEDUPLICATE ON SCHEMA order_key\n  SET id = input.id,\n      note = \
+                       lower(input.note)\n  MAX TIME 10m\n  PARAMETRIZED BY by_tenant",
             },
             KeyedForm {
                 kind: CreateKind::Model(ModelKind::Reorderer),
@@ -1869,14 +1870,31 @@ fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() 
             assert!(rendered.contains(form.heading));
             assert!(rendered.contains(form.parametrization_label));
 
+            let named = family == ProcessorFamily::Deduplicator;
+            let id_expression = if named { "id = input.id" } else { "input.id" };
+            if named {
+                assert!(rendered.contains("create-processor-key-schema"));
+                select_choice(
+                    signals,
+                    ChoiceControl::DeduplicatorKeySchema,
+                    ChoiceValue::Model(node(ModelKind::Schema, "order_key")),
+                );
+            }
             draft.update(|state| {
                 state.name = "keyed_orders".to_string();
                 let keyed = state.keyed_mut().assured("a keyed form holds its keys");
-                keyed.expressions = vec!["lower(input.note)".to_string()];
+                keyed.expressions = vec![
+                    if named {
+                        "note = lower(input.note)"
+                    } else {
+                        "lower(input.note)"
+                    }
+                    .into(),
+                ];
                 keyed.add();
                 *keyed
                     .active_expression_mut()
-                    .assured("the added expression is active") = "input.id".to_string();
+                    .assured("the added expression is active") = id_expression.into();
                 keyed.move_active(true);
                 keyed.max_time = "10m".to_string();
                 let route = state.active_route_mut().assured("a route exists");
@@ -1906,7 +1924,7 @@ fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() 
             let keyed = changed.keyed().assured("a keyed form keeps its keys");
             assert_eq!(
                 keyed.active_expression().map(String::as_str),
-                Some("input.id")
+                Some(id_expression)
             );
             assert_eq!(keyed.max_time, "10m");
             assert!(changed.current_first_input().is_none());

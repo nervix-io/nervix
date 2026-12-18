@@ -89,13 +89,19 @@ impl StoredBranchCheckpoint {
         self,
         runtime: &Runtime,
         executor: &Executor,
+        schema: &arrow_schema::Schema,
     ) -> error_stack::Result<crate::runtime::CapturedDeduplicatorKeyspace, BackupStateCaptureError>
     {
         let entity = self.checkpoint.placement.identifier.clone();
         let opened = self.open(runtime, executor).await?;
-        crate::runtime::CapturedDeduplicatorKeyspace::stored(executor, opened.revision, opened.view)
-            .await
-            .change_context(BackupStateCaptureError::Keyspace { entity })
+        crate::runtime::CapturedDeduplicatorKeyspace::stored(
+            executor,
+            opened.revision,
+            opened.view,
+            schema,
+        )
+        .await
+        .change_context(BackupStateCaptureError::Keyspace { entity })
     }
 
     /// The stored window, read and charged through `executor`, which may draw from the capture's

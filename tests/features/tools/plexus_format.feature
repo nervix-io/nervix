@@ -449,7 +449,8 @@ Feature: Plexus file formatting
       """
       create junction peaks from sensors where (max(input.readings) > 10) filter where (output.total > 0)
         unparametrized to alerts inherit all flush immediate;
-      create deduplicator distinct_peaks from sensors deduplicate on max(input.readings), input.id
+      create deduplicator distinct_peaks from sensors deduplicate on schema peak_key
+        set peak = max(input.readings), id = input.id
         max time 10m unparametrized to distinct_readings inherit all flush immediate;
       create reorderer peaks_in_order from sensors by max(input.readings) max time 10s unparametrized
         to ordered_readings inherit all flush immediate;
@@ -475,7 +476,9 @@ Feature: Plexus file formatting
       CREATE DEDUPLICATOR distinct_peaks
         FROM sensors
         ATTACHED
-        DEDUPLICATE ON max(input.readings), input.id
+        DEDUPLICATE ON SCHEMA peak_key
+        SET peak = max(input.readings),
+            id = input.id
         MAX TIME 10m
         UNPARAMETRIZED
         TO distinct_readings
@@ -514,7 +517,8 @@ Feature: Plexus file formatting
         filter where output.to != max unparametrized
         to routed set to = input.to, on = to + 1, by = input.by where on > 0
         flush immediate;
-      create deduplicator distinct_trips from trips deduplicate on input.to, by max time 10m
+      create deduplicator distinct_trips from trips deduplicate on schema trip_key
+        set destination = input.to, source = by max time 10m
         unparametrized to distinct_trips_out inherit to, on flush immediate;
       create reorderer ordered_trips from trips by input.by, max max time 10s unparametrized
         to ordered_trips_out inherit all except on flush immediate;
@@ -544,7 +548,9 @@ Feature: Plexus file formatting
       CREATE DEDUPLICATOR distinct_trips
         FROM trips
         ATTACHED
-        DEDUPLICATE ON input.to, by
+        DEDUPLICATE ON SCHEMA trip_key
+        SET destination = input.to,
+            source = by
         MAX TIME 10m
         UNPARAMETRIZED
         TO distinct_trips_out

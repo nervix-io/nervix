@@ -113,7 +113,7 @@ impl SessionServiceImpl {
         let keyspace = match captured.state {
             CapturedBranchStateKind::Deduplicator(keyspace) => keyspace,
             CapturedBranchStateKind::StoredDeduplicator(checkpoint) => checkpoint
-                .open_keyspace(&self.inner.runtime, executor)
+                .open_keyspace(&self.inner.runtime, executor, key_schema)
                 .await
                 .map_err(|error| {
                     error.change_context(failure_context(
@@ -129,7 +129,11 @@ impl SessionServiceImpl {
         if branch.is_some() && incarnation.is_none() {
             return Ok(Vec::new());
         }
-        let groups = keyspace.groups(BRANCH_STATE_GROUP_BYTES / 2);
+        let groups = keyspace
+            .groups(key_schema, BRANCH_STATE_GROUP_BYTES / 2)
+            .change_context_lazy(|| {
+                failure_context(domain, "deduplicator keys could not be grouped")
+            })?;
         let descriptor = DeduplicatorStateDescriptor {
             domain: domain.clone(),
             entity: entity.clone(),

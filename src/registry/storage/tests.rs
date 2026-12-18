@@ -979,7 +979,7 @@ fn apply_batch_is_order_independent() {
         .expect("graph should be installed");
 
     assert_eq!(graph_a.node_count(), 12);
-    assert_eq!(graph_a.edge_count(), 21);
+    assert_eq!(graph_a.edge_count(), 22);
     assert_eq!(graph_a.node_count(), graph_b.node_count());
     assert_eq!(graph_a.edge_count(), graph_b.edge_count());
 

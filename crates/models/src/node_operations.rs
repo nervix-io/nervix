@@ -239,7 +239,6 @@ macro_rules! capability_group {
 
 capability_group! {
     ControlPlaneCapabilities, ControlPlaneCapabilityValues {
-        membership_interval: MembershipReconcileInterval => ("control-plane-membership-interval", Duration, Duration::from_secs(1)),
         scheduling_interval: SchedulingReconcileInterval => ("control-plane-scheduling-interval", Duration, Duration::from_secs(1)),
         resource_replication_retry_interval: ResourceReplicationRetryInterval => ("control-plane-resource-replication-retry-interval", Duration, Duration::from_secs(1)),
         health_probe_interval: HealthProbeInterval => ("control-plane-health-probe-interval", Duration, Duration::from_secs(1)),

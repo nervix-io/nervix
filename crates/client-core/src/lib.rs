@@ -35,6 +35,7 @@ mod domain_clock;
 mod error;
 mod events;
 mod exchange;
+mod leader_retry;
 mod outcome;
 mod producer;
 mod refused_opens;

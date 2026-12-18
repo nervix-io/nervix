@@ -3,6 +3,7 @@ CREATE SCHEMA benchmark_record (
   key STRING,
   value STRING
 );
+CREATE SCHEMA benchmark_key (key STRING);
 CREATE SCHEMA benchmark_summary (
   record_count I64{% if parameters.sketch_enabled %},
   distinct_estimate I64{% endif %}
@@ -49,7 +50,7 @@ CREATE KAFKA TOPIC INGESTOR kafka_in_{{ lane }}
 CREATE DEDUPLICATOR benchmark_dedup_{{ lane }}
   FROM benchmark_ingested_{{ lane }}
   FILTER WHERE contains(input.value, "x")
-  DEDUPLICATE ON input.key
+  DEDUPLICATE ON SCHEMA benchmark_key INHERIT key
   MAX TIME {{ parameters.dedup_max_time }}
   UNPARAMETRIZED
   TO benchmark_unique_{{ lane }}

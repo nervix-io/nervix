@@ -79,9 +79,10 @@ Feature: Schema type strictness
       """
     When these Plexus commands fail with "SET targets unknown output field 'extra'"
       """
+      CREATE IF NOT EXISTS SCHEMA unknown_set_projection_key (id STRING);
       CREATE DEDUPLICATOR unknown_set_projection
         FROM inbound_events
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA unknown_set_projection_key INHERIT id
         MAX TIME 10m
         UNPARAMETRIZED
         TO unknown_set_events
@@ -90,9 +91,10 @@ Feature: Schema type strictness
       """
     When these Plexus commands are executed
       """
+      CREATE IF NOT EXISTS SCHEMA valid_projection_key (id STRING);
       CREATE DEDUPLICATOR valid_projection
         FROM inbound_events
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA valid_projection_key INHERIT id
         MAX TIME 10m
         UNPARAMETRIZED
         TO valid_projected_events
@@ -128,9 +130,10 @@ Feature: Schema type strictness
       """
     When these Plexus commands fail with "SET field 'memo' may be null but the output field is required"
       """
+      CREATE IF NOT EXISTS SCHEMA null_required_projection_key (id STRING);
       CREATE DEDUPLICATOR null_required_projection
         FROM nullable_inbound_events
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA null_required_projection_key INHERIT id
         MAX TIME 10m
         UNPARAMETRIZED
         TO required_projected_events
@@ -140,9 +143,10 @@ Feature: Schema type strictness
       """
     When these Plexus commands are executed
       """
+      CREATE IF NOT EXISTS SCHEMA null_optional_projection_key (id STRING);
       CREATE DEDUPLICATOR null_optional_projection
         FROM nullable_inbound_events
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA null_optional_projection_key INHERIT id
         MAX TIME 10m
         UNPARAMETRIZED
         TO nullable_projected_events

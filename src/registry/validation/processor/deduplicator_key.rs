@@ -1,11 +1,8 @@
-//! The exact key types a deduplicator's `DEDUPLICATE ON` expressions produce.
+//! Validation of a deduplicator's named key construction before the graph is committed.
 //!
 //! Layer: decisions.
-//!
-//! - **Owns.** Inferring, with the compiler the runtime keys its keyspace with, the type of every
-//!   key expression over the deduplicator's input schema, in written order.
-//! - **Depends on.** Deduplicator and schema models, the VM's set-expression type inference and the
-//!   registry's schema bindings.
+//! - **Owns.** Resolving and type-checking a deduplicator's key schema and construction.
+//! - **Depends on.** Semantic Models, schema bindings and the shared VM compiler.
 //! - **Must not know.** Runtime keyspaces, archive encodings or transport.
 
 #![cfg_attr(
@@ -13,95 +10,77 @@
     nervix::layer(decisions, reason = "owns the decisions boundary declared above")
 )]
 
-use error_stack::Report;
-use nervix_models::{
-    Assignment, AssignmentTarget, CreateDeduplicator, CreateSchema, DomainName, FieldName,
-    ModelIndex, ModelName, RouteConstruction,
-};
+use error_stack::{Report, ResultExt as _};
+use nervix_models::{CreateDeduplicator, CreateSchema, DomainName, ModelIndex, ModelName};
 use nervix_vm::{
-    CompileOptions, InferredSetField, SemanticScopePolicy,
-    infer_set_expr_types_for_bindings_with_udfs, lower_route_construction,
+    CompileBinding, CompileOptions, OutputMode,
+    compile_program_with_options_for_bindings_with_sensitivity, lower_processor_key,
 };
 
 use crate::registry::{
     error::RegistryError,
-    validation::{schema::writable_binding_for_internal_schema, vm::udf_compile_options},
+    validation::{
+        schema::{
+            arrow_schema_for_internal_schema, expect_schema_model,
+            readonly_binding_for_internal_schema, schema_sensitivity_for_internal_schema,
+        },
+        vm::udf_compile_options,
+    },
 };
 
-/// The exact type each `DEDUPLICATE ON` expression produces over `input_schema`, in written order,
-/// as the compiler the runtime keys its keyspace with infers it.
-pub(in crate::registry) fn deduplicator_key_types(
+#[derive(Debug, thiserror::Error)]
+enum MissingKeyDefinition {
+    #[error("the key schema has no fields")]
+    EmptySchema,
+    #[error("the key requires INHERIT or SET")]
+    NoConstruction,
+}
+
+pub(super) fn validate_deduplicator_key(
     domain: &DomainName,
     identifier: &ModelName,
     models: &ModelIndex,
     deduplicator: &CreateDeduplicator,
     input_schema: &CreateSchema,
-) -> Result<Vec<InferredSetField>, Report<RegistryError>> {
-    if deduplicator.deduplicate_on.is_empty() {
-        return Err(Report::new(RegistryError::InvalidModel {
-            domain: domain.as_str().to_string(),
-            identifier: identifier.as_str().to_string(),
-            reason: "DEDUPLICATE ON requires at least one expression".to_string(),
-        }));
+) -> Result<(), Report<RegistryError>> {
+    let key = &deduplicator.deduplicate_on;
+    let schema = expect_schema_model(domain, identifier, models, &key.schema)?;
+    let key_columns = arrow_schema_for_internal_schema(schema);
+    let invalid = || RegistryError::DeduplicatorKey {
+        domain: domain.clone(),
+        node: identifier.clone(),
+        schema: key.schema.clone(),
+    };
+    if schema.fields.is_empty() {
+        return Err(Report::new(MissingKeyDefinition::EmptySchema).change_context(invalid()));
     }
-    let assignments = deduplicator
-        .deduplicate_on
-        .iter()
-        .enumerate()
-        .map(|(index, expression)| {
-            Ok(Assignment {
-                target: AssignmentTarget::bare(
-                    FieldName::parse(&format!("deduplicate_key_{index}")).map_err(|error| {
-                        Report::new(RegistryError::InvalidModel {
-                            domain: domain.as_str().to_string(),
-                            identifier: identifier.as_str().to_string(),
-                            reason: format!("invalid deduplicate key target: {error}"),
-                        })
-                    })?,
-                ),
-                value: expression.clone(),
-            })
-        })
-        .collect::<Result<Vec<_>, Report<RegistryError>>>()?;
-    let parsed = lower_route_construction(
-        &RouteConstruction {
-            assignments,
-            ..RouteConstruction::default()
-        },
-        SemanticScopePolicy::read_write("input", "input"),
+    if key.inherit.is_none() && key.assignments.is_empty() {
+        return Err(Report::new(MissingKeyDefinition::NoConstruction).change_context(invalid()));
+    }
+    let lowered = lower_processor_key(
+        key,
+        &arrow_schema_for_internal_schema(input_schema),
+        &key_columns,
     )
-    .map_err(|reason| {
-        Report::new(RegistryError::InvalidModel {
-            domain: domain.as_str().to_string(),
-            identifier: identifier.as_str().to_string(),
-            reason: format!("DEDUPLICATE ON is invalid: {reason}"),
-        })
-    })?;
-    let bindings = vec![writable_binding_for_internal_schema("input", input_schema)];
-    let key_types = {
-        let mapping_input = infer_set_expr_types_for_bindings_with_udfs(
-            &parsed,
-            bindings,
-            udf_compile_options(models, CompileOptions::default()).udf_signatures,
-        );
-        match mapping_input {
-            Ok(mapped_value) => Ok(mapped_value),
-            Err(error) => Err({
-                let message = error.current_context().message.clone();
-                error.change_context(RegistryError::InvalidModel {
-                    domain: domain.as_str().to_string(),
-                    identifier: identifier.as_str().to_string(),
-                    reason: format!("DEDUPLICATE ON compile failed: {}", message),
-                })
-            }),
-        }
-    }?;
-    if key_types.len() != deduplicator.deduplicate_on.len() {
-        return Err(Report::new(RegistryError::InvalidModel {
-            domain: domain.as_str().to_string(),
-            identifier: identifier.as_str().to_string(),
-            reason: "DEDUPLICATE ON inferred a different number of key fields".to_string(),
-        }));
-    }
-    Ok(key_types)
+    .change_context_lazy(invalid)?;
+    let bindings = [
+        readonly_binding_for_internal_schema("input", input_schema),
+        CompileBinding::writeonly("output", key_columns.clone()),
+    ];
+    let options = udf_compile_options(
+        models,
+        CompileOptions {
+            output_mode: OutputMode::ExplicitOnly,
+            ..CompileOptions::default()
+        },
+    );
+    compile_program_with_options_for_bindings_with_sensitivity(
+        &lowered,
+        key_columns,
+        schema_sensitivity_for_internal_schema(schema),
+        bindings,
+        options,
+    )
+    .map(|_| ())
+    .change_context_lazy(invalid)
 }
