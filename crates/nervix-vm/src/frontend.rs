@@ -2177,7 +2177,7 @@ mod tests {
     use super::*;
     use crate::cast::ConversionKind;
 
-    pub(super) fn field(name: &str) -> FieldName {
+    fn field(name: &str) -> FieldName {
         FieldName::parse(name).assured("test field names use the language name alphabet")
     }
 
@@ -2199,11 +2199,7 @@ mod tests {
         )
     }
 
-    pub(super) fn assignment(
-        scope: AssignmentTargetScope,
-        target: &str,
-        value: &str,
-    ) -> Assignment {
+    fn assignment(scope: AssignmentTargetScope, target: &str, value: &str) -> Assignment {
         Assignment {
             target: AssignmentTarget {
                 scope,

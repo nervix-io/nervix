@@ -67,10 +67,9 @@ pub fn lower_processor_key(
 )]
 mod tests {
     use arrow_schema::DataType;
-    use nervix_models::{ConversionFunction, Expression, Inheritance};
 
     use super::{
-        super::tests::{assert_frontend_error, assignment, field, nullable_schema},
+        super::tests::{assert_frontend_error, construction, nullable_schema},
         *,
     };
     use crate::{
@@ -86,13 +85,12 @@ mod tests {
             ("alias", DataType::Int16),
             ("missing", DataType::Int16),
         ]);
-        let mut key = nervix_models::ProcessorKey {
+        let route =
+            construction("INHERIT ALL EXCEPT source SET alias = output.ref, output.alias = source");
+        let mut key = ProcessorKey {
             schema: nervix_models::SchemaName::parse("event_key").expect("schema name"),
-            inherit: Some(Inheritance::AllExcept(vec![field("source")])),
-            assignments: vec![
-                assignment(AssignmentTargetScope::Bare, "alias", "output.ref"),
-                assignment(AssignmentTargetScope::Output, "alias", "source"),
-            ],
+            inherit: route.inherit,
+            assignments: route.assignments,
         };
         let program = lower_processor_key(&key, &input, &output).expect("the ordered key lowers");
         let targets = program
@@ -103,7 +101,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(targets, ["ref", "alias", "alias"]);
 
-        key.assignments[0] = assignment(AssignmentTargetScope::Bare, "alias", "branch.ref");
+        key.assignments = construction("SET alias = branch.ref").assignments;
         assert_frontend_error(
             lower_processor_key(&key, &input, &output),
             FrontendErrorKind::ScopeUnavailableInProcessorKey {
@@ -116,16 +114,10 @@ mod tests {
     fn a_key_conversion_can_use_its_declared_field_type() {
         let input = nullable_schema(&[("value", DataType::Utf8)]);
         let output = nullable_schema(&[("code", DataType::UInt16)]);
-        let mut parse = assignment(AssignmentTargetScope::Bare, "code", "value");
-        parse.value = Expression::Conversion {
-            expression: Box::new(parse.value),
-            function: ConversionFunction::TryParse,
-            target: None,
-        };
         let key = ProcessorKey {
             schema: nervix_models::SchemaName::parse("event_key").expect("schema name"),
             inherit: None,
-            assignments: vec![parse],
+            assignments: construction("SET code = TRY_PARSE(value)").assignments,
         };
         let program =
             lower_processor_key(&key, &input, &output).expect("the key conversion lowers");
