@@ -25,15 +25,16 @@ use arrow_schema::DataType;
 use meticulous::OptionExt as _;
 use strum::{AsRefStr, EnumString, IntoEnumIterator as _, IntoStaticStr, VariantNames};
 
+use crate::{
+    cast::ConversionKind,
+    json::JsonExtraction,
+    list_statistics::{ListStatistic, ListStatisticName},
+};
 pub use crate::{
     datetime::{DatetimeFormat, DatetimeParser, Zone},
     list_shape::{
         ArrayDimensions, ListShapeArgumentError, ListShapeFunction, ListShapeFunctionName,
     },
-};
-use crate::{
-    json::JsonExtraction,
-    list_statistics::{ListStatistic, ListStatisticName},
 };
 
 /// Identifies one semantic operation in a lowered VM program.
@@ -121,6 +122,21 @@ pub struct Program {
     pub invoke: Vec<SpannedInvocation>,
 }
 
+impl Program {
+    /// A program that produces the value of one assignment.
+    pub fn single_assignment(field: FieldRef, value: SpannedExpr) -> SpannedNode<Self> {
+        let span = value.span;
+        spanned(
+            Self {
+                filter: None,
+                set: vec![(field, value)],
+                invoke: Vec::new(),
+            },
+            span,
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Invocation {
     pub function: FunctionName,
@@ -146,6 +162,7 @@ pub enum Expr {
     Cast {
         expr: Box<SpannedExpr>,
         data_type: DataType,
+        kind: ConversionKind,
         on_failure: CastFailure,
     },
     Call {
@@ -181,9 +198,9 @@ pub enum Expr {
 /// What a cast yields for a value its target type cannot hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CastFailure {
-    /// The row reports a `cast_failed` error and yields null, as `expr AS TYPE` does.
+    /// The row reports a `cast_failed` error and yields null.
     Error,
-    /// The row yields a typed null and reports nothing, as `TRY_CAST(expr AS TYPE)` does.
+    /// The row yields a typed null and reports nothing.
     Null,
 }
 
@@ -381,15 +398,18 @@ impl Ord for Expr {
                 Self::Cast {
                     expr: left_expr,
                     data_type: left_type,
+                    kind: left_kind,
                     on_failure: left_failure,
                 },
                 Self::Cast {
                     expr: right_expr,
                     data_type: right_type,
+                    kind: right_kind,
                     on_failure: right_failure,
                 },
             ) => left_type
                 .cmp(right_type)
+                .then_with(|| left_kind.cmp(right_kind))
                 .then_with(|| left_failure.cmp(right_failure))
                 .then_with(|| cmp_spanned(left_expr, right_expr)),
             (
@@ -577,7 +597,7 @@ pub enum FunctionName {
     Array,
     Vec,
     Overlap,
-    Slice,
+    ListRange,
     Min,
     Max,
     Mean,
@@ -1308,7 +1328,7 @@ impl FunctionName {
             "array" => Self::Array,
             "vec" => Self::Vec,
             "overlap" => Self::Overlap,
-            "slice" => Self::Slice,
+            "list_range" => Self::ListRange,
             "min" => Self::Min,
             "max" => Self::Max,
             "mean" => Self::Mean,
@@ -1448,7 +1468,7 @@ impl FunctionName {
             Self::Array => "array",
             Self::Vec => "vec",
             Self::Overlap => "overlap",
-            Self::Slice => "slice",
+            Self::ListRange => "list_range",
             Self::Min => "min",
             Self::Max => "max",
             Self::Mean => "mean",

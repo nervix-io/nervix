@@ -931,8 +931,10 @@ as a connection to its receiver can carry it, or after the interconnect's retry 
 first and doubling to 5s by default, while the connection that carried the failure stays. The end
 of the receiver's run ends it ([Sending A Request
 Again](./interconnect.md#sending-a-request-again)). A receiver's attachment that fails on the way
-is sent again the same way, and the authority keeps one it cannot accept yet until it can. Moving a
-clock authority follows cluster events. If the leader has lost contact with too many voters to
+is sent again the same way. If the authority becomes temporarily unreachable before it answers,
+the receiver waits for it to return as long as its installed clock still names that authority. The
+authority keeps a request it registers early until it can settle it. Moving a clock authority
+follows cluster events. If the leader has lost contact with too many voters to
 record a move, it waits for enough voters to answer again. If the consensus log is full, it
 waits for the store to reclaim room. A domain change in progress can also hold the clock
 move until it releases the domain. Each wake starts a fresh check of the committed clock

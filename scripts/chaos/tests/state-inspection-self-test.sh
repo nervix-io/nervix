@@ -64,7 +64,7 @@ rows_for() {
               fields: {branch_name: $branch, profile_version: (if $stage == "milestone" then 2 else 3 end)}}]
         elif $family == "deduplicator" then
             [branches as $branch | (if $stage == "milestone" then ["key-1", "key-2"] else ["key-1", "key-2", "key-3"] end)[]
-             | {section: "keys", branch: $branch, fields: {key_1: ., seen_at: 1}}]
+             | {section: "keys", branch: $branch, fields: {dedup_key: ., seen_at: 1}}]
         elif $family == "window" then
             [branches as $branch | (if $stage == "milestone" then [49, 51] else [] end)[]
              | {section: "rows", branch: $branch, fields: {branch_name: $branch, sequence: .}}]
@@ -248,7 +248,7 @@ expect_failure 'a report naming another owner than DESCRIBE' 'names node-1 as it
 expect_failure 'a milestone read away from the state owner' 'not the state owner node-3' milestone \
     "$(spec_for correlator milestone node-2 12 '["node-3"]')" "${evidence}/milestone/reads/correlator"
 lost_keys="$(spec_for deduplicator recovered node-2 12 '["node-3"]' \
-    | jq -c '.units[0].rows |= map(select(.fields.key_1 != "key-2"))')"
+    | jq -c '.units[0].rows |= map(select(.fields.dedup_key != "key-2"))')"
 expect_failure 'a deduplicator key lost after the fault' 'no longer remembers 2 keys durable at the milestone' \
     recovered "${lost_keys}" "${evidence}/recovered/reads/deduplicator"
 old_profile="$(spec_for relay failover node-2 12 '["node-1"]' | jq -c '.units[0].rows |= map(.fields.profile_version = 1)')"

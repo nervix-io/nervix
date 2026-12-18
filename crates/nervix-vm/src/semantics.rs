@@ -28,7 +28,7 @@ use nervix_primitives::sync::StdArc;
 
 use crate::{
     CompileError, CompileErrorCode, RegisterType,
-    cast::CastTarget,
+    cast::{CastTarget, ConversionKind},
     extremum::Extremum,
     ip_address::NetworkSource,
     json::JsonOutput,
@@ -358,7 +358,7 @@ pub enum BuiltinLowering {
     VecConstruct,
     EmptyVec(DataType),
     Overlap,
-    Slice,
+    ListRange,
     ListMin,
     ListMax,
     Mean,
@@ -672,9 +672,10 @@ impl CastDescriptor {
         self,
         input_type: &DataType,
         target_type: &DataType,
+        kind: ConversionKind,
         span: impl Into<std::ops::Range<usize>>,
     ) -> error_stack::Result<(), CompileError> {
-        match CastTarget::between(input_type, target_type) {
+        match CastTarget::between(input_type, target_type, kind) {
             Ok(_) => Ok(()),
             Err(refusal) => Err(Report::new(CompileError {
                 code: CompileErrorCode::UnsupportedCast,
@@ -936,7 +937,7 @@ pub const fn builtin_arm_execution(lowering: &BuiltinLowering) -> ArmExecution {
         | BuiltinLowering::VecConstruct
         | BuiltinLowering::EmptyVec(_)
         | BuiltinLowering::Overlap
-        | BuiltinLowering::Slice
+        | BuiltinLowering::ListRange
         | BuiltinLowering::ListMin
         | BuiltinLowering::ListMax
         | BuiltinLowering::Mean
@@ -1099,7 +1100,7 @@ pub const fn builtin_semantics_for_lowering(lowering: &BuiltinLowering) -> Opera
         | BuiltinLowering::VecConstruct
         | BuiltinLowering::EmptyVec(_)
         | BuiltinLowering::Overlap
-        | BuiltinLowering::Slice
+        | BuiltinLowering::ListRange
         | BuiltinLowering::ListMin
         | BuiltinLowering::ListMax
         | BuiltinLowering::First
@@ -1780,7 +1781,7 @@ fn builtin_output_type(
                 Ok(DataType::Float64)
             }
         }
-        BuiltinLowering::Slice => {
+        BuiltinLowering::ListRange => {
             require_builtin_arity_exact(function, arg_types, 3, span.clone())?;
             let element =
                 list_element_type(function, &arg_types[0], ListElements::Any, span.clone())?;
@@ -2439,7 +2440,7 @@ mod tests {
         unary_op_semantics,
     };
     use crate::{
-        RegisterType,
+        ConversionKind, RegisterType,
         ip_address::{IpNetwork, NetworkSource},
         program::{
             BinaryOp, CalendarUnit, CastFailure, DatetimeFunction, DatetimeUnit, Expr, FieldRef,
@@ -2772,6 +2773,7 @@ mod tests {
         let expr = spanned(Expr::Cast {
             expr: Box::new(spanned(Expr::Literal(Literal::String("bad".to_string())))),
             data_type: arrow_schema::DataType::Int64,
+            kind: ConversionKind::Parse,
             on_failure: CastFailure::Error,
         });
 
@@ -2799,6 +2801,7 @@ mod tests {
         let expr = spanned(Expr::Cast {
             expr: Box::new(spanned(Expr::Literal(Literal::String("bad".to_string())))),
             data_type: arrow_schema::DataType::Int64,
+            kind: ConversionKind::Parse,
             on_failure: CastFailure::Null,
         });
 

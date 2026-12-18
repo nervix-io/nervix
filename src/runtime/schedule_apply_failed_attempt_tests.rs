@@ -53,6 +53,11 @@ fn deduplicating_schedule(domain: &DomainName, key: &str) -> ScheduledDomain {
                 name: event_schema.clone(),
                 fields: vec![field("event_id"), field("content")],
             })),
+            scheduled_model(nervix_models::Model::Schema(CreateSchema {
+                labels: Default::default(),
+                name: named("event_key"),
+                fields: vec![field("event_id")],
+            })),
             relay("events"),
             relay("unique_events"),
             scheduled_model(nervix_models::Model::Deduplicator(CreateDeduplicator {
@@ -65,7 +70,7 @@ fn deduplicating_schedule(domain: &DomainName, key: &str) -> ScheduledDomain {
                         max_batch_size: "1MiB".to_string(),
                     }),
                 parametrized_by: NodeParametrization::unparametrized(),
-                deduplicate_on: vec![expression(key)],
+                deduplicate_on: test_key_declaration("event_key", &format!("SET event_id = {key}")),
                 max_time: "10m".to_string(),
                 mode: AckMode::Attached,
                 filter_where: None,

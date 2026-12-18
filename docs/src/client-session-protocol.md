@@ -819,14 +819,15 @@ because a client recovers from both the same way.
 from the durable record of an earlier attempt with the same reference, `Recovered`. A recovered
 failure is the same failure: its message and diagnostics are the ones retained when it happened.
 
-Every `OutcomeUnknown` cause permits a repeat on the existing open session. `LeadershipLost` can
-mean an unconfirmed lease on the node that still leads; it does not by itself identify another
-endpoint. The Rust client and web console back off and repeat there under the same execution
-reference. A subsequent redirect, a session-ending event, or a transport ending supplies the reason
-to reconnect. The console starts its per-command wait at 250 milliseconds, doubles it up to five
-seconds while the answer remains unknown, because nothing announces that such a cause has passed on a
-node that still leads. An observation that its node leads, and the end of the session, each end that
-wait at once. The console keeps processing session messages meanwhile.
+Every `OutcomeUnknown` cause permits a repeat under the same execution reference. For
+`LeadershipLost`, the Rust client waits until the session names a usable leader or sends
+`LeaderWriteReady` for the node already serving the session. If the session ends first, the
+client recovers it before repeating the command. `StillApplying` and `NotYetAuthoritative` use
+the configured retry delay because their resolution has no session announcement.
+
+The console starts its per-command wait at 250 milliseconds and doubles it up to five seconds
+while the answer remains unknown. An observation that its node leads and the end of the session
+each end that wait at once. The console keeps processing session messages meanwhile.
 Held commands retain their issue order, and the selected domain, clock and subscription tabs keep
 their existing attachments. Only a terminal disposition is rendered as the command's outcome.
 
@@ -1248,10 +1249,11 @@ owns their units and retry counting.
 
 After its limits announcement, every session receives `LeadershipObserved` and then
 `DomainsObserved`, and each again whenever it changes. The serving node observes leadership once
-for all its sessions and tells each of them as soon as it observes a change: consensus announces a
-new leader, or gossip announces the endpoints the leader advertises. Leadership is one of
-three states: the serving node leads, a remote node leads, with whichever of its endpoints discovery
-has established, or no leader is known. Selecting a domain with `SelectDomainRequest` opts the
+for all its sessions and tells each of them as soon as it observes a change. Consensus announces a
+leader's election and gossip announces the endpoints the leader advertises. Native sessions hear
+about a new term, even when the same node wins with the same endpoints. Leadership is one of three
+states: the serving node leads, a remote node leads, with whichever of its endpoints discovery has
+established, or no leader is known. Selecting a domain with `SelectDomainRequest` opts the
 session into that domain's observations as well: a `ClusterObserved` summary and a
 `DomainSnapshotObserved` carrying the domain's live graph as a JSON document and its declared
 entities, at once and then at its session snapshot capability, 500 milliseconds by default.
@@ -1267,6 +1269,11 @@ reports, so a client routes notices by kind and never by their text:
 | `Runtime` | A failure the runtime of the serving node, or of another node, recovered from | `Error` |
 | `ControlPlane` | A control-plane failure the serving node recovered from | `Error` |
 | `Licensing` | A licensing lifecycle observation, a refresh/policy warning, or the licensing stop gate closing (`Error`) and lifting (`Info`) | `Info`, `Warning`, `Error` |
+
+If the serving leader refuses a write because it cannot confirm its lease, it starts one wait for
+that term. When it can write again, it sends `LeaderWriteReady` to its native sessions. A leader
+whose tenure ends instead reports its successor through `LeadershipObserved`. The notice carries
+no request identity. Several requests can use the same notice and repeat their own references.
 
 A `Runtime` notice that reports an error of a graph node also carries that error as typed fields:
 `ServerNotice.error` is a `NoticeError` table holding the error's `ErrorClass` (one of the eleven
@@ -1363,10 +1370,11 @@ once neither the answer nor a report arrived within it. A request that goes sile
 `request_timeout` causes the client to end every request still waiting on that session, and the
 next request opens a new one. The deadline bounds silence only: a request the server still serves
 is reported however long it waits, so a wait ends on a node that stopped answering, not on one that
-is slow to answer. While an election converges it retries with a delay that starts at
-`retry_backoff` and doubles up to `retry_max_backoff`, 100 milliseconds and one second by default,
-until the call's deadline passes: a call makes at most as many attempts as its budget holds waits of
-`retry_backoff`, so the attempts never run out first. When a call's deadline passes before a
+is slow to answer. While leadership is unavailable the client listens for a usable leader or
+write readiness on the session. It subscribes before each request, so a notice arriving before
+a refusal arrives still makes the request eligible to retry. Timed retries for reconnection,
+unannounced outcomes and failed transfers start at `retry_backoff` and double up to
+`retry_max_backoff`, 100 milliseconds and one second by default. When a call's deadline passes before a
 command's outcome is known, and the command may have been admitted, the call fails as uncertain and
 names the execution reference. When a nonterminal
 server answer arrived before the deadline, the Rust client's report also retains the last such
@@ -1409,7 +1417,7 @@ belongs to it:
 
 1. It opens a new session against the servers it knows: its configured seeds, then at most 32
    endpoints it learned from redirects and leadership observations, oldest first, then the server it
-   was using, with the same backoff as an election.
+   was using. It uses the configured reconnect backoff while those servers cannot be reached.
 2. It attaches every domain clock it followed.
 3. It publishes the new session to its callers and ends the old one. When the old session was still
    open, as after a leader redirect, ending it reports an interruption for every subscription and
@@ -2930,8 +2938,9 @@ The protocol makes a client's view of its own work explicit rather than inferred
   both labeled by `domain` and `relay`; see [Metrics And
   Observability](./metrics-and-observability.md#raw-metrics). Skipped rows are reported only to the
   client.
-- **Leadership.** `LeadershipObserved` tells every session which node leads and where to reach it,
-  and `SHOW CLUSTER STATUS` shows each node's availability.
+- **Leadership.** `LeadershipObserved` tells every session which node leads and where to reach it.
+  `LeaderWriteReady` tells native sessions when their serving leader can write again after
+  refusing a write. `SHOW CLUSTER STATUS` shows each node's availability.
 - **Producers.** A client learns every batch's outcome and every admission change and end of its
   producers. `SHOW INGESTORS` and `DESCRIBE INGESTOR` show each client ingestor's attached and
   forwarded producers, its outstanding batches and bytes, and the batches holding its window, and
@@ -2989,7 +2998,7 @@ backup download report the unavailable installation, staging or read through the
 failure outcomes. No transfer starts before this admission check and no wire shape changes.
 
 Producer and consumer session-byte admission uses the committed cluster limits. A producer's
-existing grant carries its exact row bound, which the admission worker enforces for that
+existing grant carries its exact row bound, which the producer's request intake enforces for that
 attachment. The compiled defaults are request preferences, not server admission ceilings.
 
 Placement-policy choices use `ChoiceTarget::PlacementPolicy` with no dependencies. They offer

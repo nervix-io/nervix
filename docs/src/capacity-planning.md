@@ -272,7 +272,7 @@ The claim does not itself resize executor pools or memory budgets.
   `PARTITIONS 4 MAX BRANCHES 2000` holds at most 2000 live branches, 500 in each partition, and
   adding partitions divides the same total rather than raising it. Partitions start empty. A
   parametrizer whose observed inherited partitions outnumber its `MAX BRANCHES` holds one branch per
-  partition; see [Inherited Partitions](partitioning.md#the-branch-maximum-of-an-observed-count). Use
+  partition; see [Inherited Partitions](partitioned-branches.md#the-branch-maximum-of-an-observed-count). Use
   the declared maximum to plan placement and the live branch metric to see how much of that
   population is present.
 - Parametrizer `PARTITIONS <n>` trades relay-owner throughput against per-partition overhead. Each
@@ -280,7 +280,8 @@ The claim does not itself resize executor pools or memory budgets.
   scheduler spreads the partitions over the cluster, so a relay's records stop funnelling through
   one node. Every node keeps routing state for each partition of a relay it produces into or
   observes, so choose a count near the number of cluster nodes or a small multiple of it rather
-  than the largest the language accepts. See [Relay Partitions](relay.md#relay-partitions).
+  than the largest the language accepts. See [Relay Partitions](relay.md#relay-partitions) and
+  [Partitioned Branches](partitioned-branches.md).
 - Relay `CAPACITY` trades burst absorption against Arrow batches in the owner buffer, which a
   partitioned relay has once per partition. Smaller capacity applies backpressure sooner. In
   addition to that buffer, each producer cluster node can hold one batch on its dispatch to the

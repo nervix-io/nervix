@@ -21,6 +21,7 @@ use nervix_crypto::secret::SecretBytes;
 use thiserror::Error;
 
 use super::{
+    Outward,
     authority::WrappingAuthority,
     config::ProvidersConfig,
     wrapped::{Association, AuthorityRecord, Binding, WrappedMetadata},
@@ -155,12 +156,22 @@ impl WrappedMetadata {
 #[derive(Debug)]
 pub struct Provisioner {
     config: ProvidersConfig,
+    outward: Option<Outward>,
 }
 
 impl Provisioner {
     #[must_use]
     pub fn new(config: ProvidersConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            outward: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_outward(mut self, outward: Outward) -> Self {
+        self.outward = Some(outward);
+        self
     }
 
     #[must_use]
@@ -175,7 +186,7 @@ impl Provisioner {
         role: ProvisioningError,
     ) -> Result<super::authority::Authority, ProvisioningError> {
         self.config
-            .authority(provider, key)
+            .resolve_authority(provider, key, None, self.outward.as_ref())
             .await
             .map_err(|report| report.change_context(role))
     }
@@ -225,8 +236,15 @@ impl Provisioner {
         }
         let named = association.authority();
         let source = self
-            .authority(named.provider(), named.key(), ProvisioningError::Source)
-            .await?;
+            .config
+            .resolve_authority(
+                named.provider(),
+                named.key(),
+                Some(named),
+                self.outward.as_ref(),
+            )
+            .await
+            .map_err(|report| report.change_context(ProvisioningError::Source))?;
         let target = self
             .authority(provider, key, ProvisioningError::Target)
             .await?;

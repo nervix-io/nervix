@@ -24,6 +24,7 @@ impl ReadPlan {
                     .checked_add(program.key_count)
                     .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
                 reserve_bytes(memory, page_memory::slots::<FieldRef>(program.key_count)?)?;
+                reserve_bytes(memory, page_memory::slots::<u64>(program.key_count)?)?;
                 let fields = program
                     .program
                     .output_schema
@@ -31,8 +32,16 @@ impl ReadPlan {
                     .get(program.key_column_offset..end)
                     .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?
                     .to_vec();
+                let masked_widths = fields
+                    .iter()
+                    .map(|field| {
+                        masked_key_bytes(field.data_type())
+                            .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))
+                    })
+                    .collect::<ReadResult<Vec<_>>>()?;
                 ReadPlan::Keys {
                     fields,
+                    masked_widths,
                     max_time: *max_time,
                 }
             }
@@ -464,6 +473,7 @@ mod tests {
                                 DataType::UInt64,
                                 true,
                             ))],
+                            masked_widths: vec![8],
                             max_time: std::time::Duration::from_secs(3600),
                         },
                         memory,

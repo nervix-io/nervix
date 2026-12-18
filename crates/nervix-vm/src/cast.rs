@@ -1,4 +1,4 @@
-//! What `AS` and `TRY_CAST` convert a value to, and the conversion of a list to another list type.
+//! The accepted source and result types for value casts and text parsing.
 //!
 //! Layer: engines and infrastructure.
 //!
@@ -13,7 +13,7 @@
 //! A list converts level by level, from its outermost container in. At each level an `ARRAY`
 //! becomes a `VEC` of the same elements, a `VEC` becomes an `ARRAY` when it holds exactly the
 //! `ARRAY`'s length, and a container that keeps its kind keeps its layout. The innermost elements
-//! convert by the conversion `AS` applies to a scalar of their type, with the same rule for every
+//! convert by the operation the expression applies to a scalar of their type, with the same rule for every
 //! value. A list holds no null element, so a row fails whole when any of its elements does not
 //! convert or any of its `VEC`s does not hold the length of the `ARRAY` it becomes. Pairs that can
 //! never convert are refused before the program runs: a list and a scalar, lists nested to
@@ -63,6 +63,13 @@ use crate::{
 /// The operation a list conversion names in a runtime error.
 const LIST_CONVERSION: &str = "list conversion";
 
+/// How a conversion interprets its operand, before applying its failure policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ConversionKind {
+    Cast,
+    Parse,
+}
+
 /// What a compiled cast converts its operand to.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CastTarget {
@@ -75,16 +82,20 @@ pub enum CastTarget {
 impl CastTarget {
     /// What a conversion of a value of type `value` to `target` converts it to, or why no value of
     /// that type ever converts to `target`.
-    pub(crate) fn between(value: &DataType, target: &DataType) -> Result<Self, CastRefusal> {
+    pub(crate) fn between(
+        value: &DataType,
+        target: &DataType,
+        kind: ConversionKind,
+    ) -> Result<Self, CastRefusal> {
         match (ListLevel::of(value), ListLevel::of(target)) {
             (None, None) => {
-                let target = scalar_target(value, target)?;
+                let target = kind.scalar_target(value, target)?;
                 Ok(Self::Scalar(target))
             }
             (Some(_), None) => Err(CastRefusal::ListToScalar),
             (None, Some(_)) => Err(CastRefusal::ScalarToList),
             (Some(_), Some(_)) => {
-                let plan = ListCast::between(value, target)?;
+                let plan = ListCast::between(value, target, kind)?;
                 Ok(Self::List(plan))
             }
         }
@@ -119,6 +130,14 @@ impl CastTarget {
     )
 )]
 pub(crate) enum CastRefusal {
+    #[error("to read a {target:?} value from STRING, use PARSE")]
+    CastFromText { target: DataType },
+    #[error("PARSE requires a STRING operand, found {value:?}. To convert a typed value, use CAST")]
+    ParseFromValue { value: DataType },
+    #[error("PARSE cannot return STRING")]
+    ParseToText,
+    #[error("BOOL and DATETIME cannot be converted directly")]
+    BooleanDatetime,
     /// A `BYTES` value and a value of another type, which only the bytes functions convert.
     #[error("BYTES conversions require bytes_from_utf8, bytes_to_utf8, base64 or hex functions")]
     Bytes,
@@ -141,31 +160,66 @@ pub(crate) enum CastRefusal {
     #[error("an ARRAY of length {value} never converts to an ARRAY of length {target}")]
     ArrayLength { value: usize, target: usize },
     /// A type the VM holds no register for.
-    #[error(
-        "casts are only implemented for supported nervix VM types, found {value:?} AS {target:?}"
-    )]
+    #[error("conversion from {value:?} to {target:?} is unsupported")]
     Unsupported { value: DataType, target: DataType },
 }
 
-/// The scalar register type a scalar of type `value` converts to, or why it never converts.
-fn scalar_target(value: &DataType, target: &DataType) -> Result<RegisterType, CastRefusal> {
-    if (value == &DataType::Binary || target == &DataType::Binary) && value != target {
-        return Err(CastRefusal::Bytes);
-    }
-    let is_duration = |data_type: &DataType| matches!(data_type, DataType::Duration(_));
-    if (is_duration(value) || is_duration(target)) && value != target {
-        return Err(CastRefusal::Duration);
-    }
-    let (Some(_), Some(target_register)) = (
-        RegisterType::from_data_type(value),
-        RegisterType::from_data_type(target),
-    ) else {
-        return Err(CastRefusal::Unsupported {
+impl ConversionKind {
+    /// Check the same pair of types for a scalar conversion and for a list's innermost elements.
+    fn scalar_target(
+        self,
+        value: &DataType,
+        target: &DataType,
+    ) -> Result<RegisterType, CastRefusal> {
+        let unsupported = || CastRefusal::Unsupported {
             value: value.clone(),
             target: target.clone(),
-        });
-    };
-    Ok(target_register)
+        };
+        let value_register = RegisterType::from_data_type(value).ok_or_else(unsupported)?;
+        let target_register = RegisterType::from_data_type(target).ok_or_else(unsupported)?;
+        if self == Self::Cast && value_register == target_register {
+            return Ok(target_register);
+        }
+        if self == Self::Parse && value_register != RegisterType::Utf8 {
+            return Err(CastRefusal::ParseFromValue {
+                value: value.clone(),
+            });
+        }
+        if value_register == RegisterType::Binary || target_register == RegisterType::Binary {
+            return Err(CastRefusal::Bytes);
+        }
+        if value_register == RegisterType::Duration || target_register == RegisterType::Duration {
+            return Err(CastRefusal::Duration);
+        }
+        let value_is_number = value.is_numeric();
+        let target_is_number = target.is_numeric();
+        match (self, value_register, target_register) {
+            (Self::Parse, _, RegisterType::Utf8) => Err(CastRefusal::ParseToText),
+            (Self::Parse, _, RegisterType::Boolean | RegisterType::Datetime) => Ok(target_register),
+            (Self::Parse, _, _) if target_is_number => Ok(target_register),
+            (Self::Cast, RegisterType::Utf8, _) => Err(CastRefusal::CastFromText {
+                target: target.clone(),
+            }),
+            (
+                Self::Cast,
+                RegisterType::Boolean | RegisterType::Datetime,
+                RegisterType::Boolean | RegisterType::Datetime,
+            ) => Err(CastRefusal::BooleanDatetime),
+            (Self::Cast, RegisterType::Boolean | RegisterType::Datetime, _) if target_is_number => {
+                Ok(target_register)
+            }
+            (
+                Self::Cast,
+                _,
+                RegisterType::Boolean | RegisterType::Datetime | RegisterType::Utf8,
+            ) if value_is_number => Ok(target_register),
+            (Self::Cast, RegisterType::Boolean | RegisterType::Datetime, RegisterType::Utf8) => {
+                Ok(target_register)
+            }
+            (Self::Cast, _, _) if value_is_number && target_is_number => Ok(target_register),
+            _ => Err(unsupported()),
+        }
+    }
 }
 
 /// The kind of container one level of a list type is.
@@ -285,7 +339,7 @@ impl ContainerCast {
 enum ElementCast {
     /// The elements keep their type, so the converted list keeps their values.
     Keep,
-    /// Each element converts as `AS` converts a scalar of its type.
+    /// Each element converts as a scalar of its type.
     Convert {
         value: RegisterType,
         target: RegisterType,
@@ -294,8 +348,12 @@ enum ElementCast {
 
 impl ElementCast {
     /// How an element of type `value` converts to `target`, or why it never does.
-    fn between(value: &DataType, target: &DataType) -> Result<Self, CastRefusal> {
-        let target_register = scalar_target(value, target)?;
+    fn between(
+        value: &DataType,
+        target: &DataType,
+        kind: ConversionKind,
+    ) -> Result<Self, CastRefusal> {
+        let target_register = kind.scalar_target(value, target)?;
         let value_register = RegisterType::from_data_type(value)
             .verified("the scalar conversion above accepted only register types");
         if value == target {
@@ -329,7 +387,11 @@ impl ElementCast {
 impl ListCast {
     /// The plan converting a list of type `value` to the list type `target`, or why no value of
     /// `value` ever converts to it. Both types are lists.
-    fn between(value: &DataType, target: &DataType) -> Result<Self, CastRefusal> {
+    fn between(
+        value: &DataType,
+        target: &DataType,
+        kind: ConversionKind,
+    ) -> Result<Self, CastRefusal> {
         let value_depth = list_depth(value);
         let target_depth = list_depth(target);
         if value_depth != target_depth {
@@ -357,7 +419,7 @@ impl ListCast {
             converted_from = from.items.data_type();
             converted_to = to.items.data_type();
         }
-        let elements = ElementCast::between(converted_from, converted_to)?;
+        let elements = ElementCast::between(converted_from, converted_to, kind)?;
         Ok(Self {
             value: value.clone(),
             target: target.clone(),

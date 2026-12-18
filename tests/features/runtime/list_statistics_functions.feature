@@ -131,8 +131,8 @@ Feature: Statistics over one list
         UNPARAMETRIZED
         TO probe_results
           SET id = input.id,
-              spread = list_stddev_samp(vec(input.spread_reading AS F64, 1.0)),
-              middle = list_median(vec(1.0, input.middle_reading AS F64))
+              spread = list_stddev_samp(vec(PARSE::< F64 >(input.spread_reading), 1.0)),
+              middle = list_median(vec(1.0, PARSE::< F64 >(input.middle_reading)))
           FLUSH IMMEDIATE
           ON ANY ERROR SEND TO probe_errors
             SET input_id = input.id,

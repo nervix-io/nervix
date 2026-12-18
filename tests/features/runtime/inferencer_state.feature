@@ -329,9 +329,9 @@ Feature: Stateful inferencer tensors
         FLUSH IMMEDIATE;
       CREATE INFERENCER running FROM features FILTER WHERE input.wanted
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = [input.amount AS F32, input.other AS F32] }
+        INPUTS { 'features' <tensor_type>[2] = [PARSE::< F32 >(input.amount), PARSE::< F32 >(input.other)] }
         STATE { 'state_in' FROM 'state_out' <tensor_type>[2]
-          INITIAL [1 AS F32, 10 AS F32] }
+          INITIAL CAST([1, 10]) }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         UNPARAMETRIZED
         ON EVALUATION ERROR SEND TO rejected
@@ -390,17 +390,17 @@ Feature: Stateful inferencer tensors
       """
 
     Examples:
-      | input_dimensions | state_input | state_output | state_dimensions | initial                              | expected_error      | tensor_type       | vector_type   | score_type    |
-      | 2                | missing     | state_out    | 2                | ZEROS                                | missing ONNX input  | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 2                | state_in    | missing      | 2                | ZEROS                                | missing ONNX output | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 2                | features    | state_out    | 2                | ZEROS                                | declared twice      | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | BATCH, 2         | state_in    | state_out    | 2                | ZEROS                                | BATCH with STATE    | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 2                | state_in    | state_out    | DYNAMIC          | ZEROS                                | fixed axes          | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 2                | state_in    | state_out    | 2                | [1 AS F32]                           | INITIAL             | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 2                | state_in    | state_out    | 2                | [1.0, 2.0]                           | INITIAL             | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 2                | state_in    | state_out    | 2                | input.vector                         | INITIAL             | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 2                | state_in    | state_out    | 2                | [length(uuid_v4()) AS F32, 0 AS F32] | deterministic       | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 2                | state_in    | state_out    | 3                | ZEROS                                | incompatible shape  | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | input_dimensions | state_input | state_output | state_dimensions | initial                                              | expected_error      | tensor_type       | vector_type   | score_type    |
+      | 2                | missing     | state_out    | 2                | ZEROS                                                | missing ONNX input  | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | 2                | state_in    | missing      | 2                | ZEROS                                                | missing ONNX output | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | 2                | features    | state_out    | 2                | ZEROS                                                | declared twice      | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | BATCH, 2         | state_in    | state_out    | 2                | ZEROS                                                | BATCH with STATE    | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | 2                | state_in    | state_out    | DYNAMIC          | ZEROS                                                | fixed axes          | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | 2                | state_in    | state_out    | 2                | [CAST::< F32 >(1)]                                   | INITIAL             | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | 2                | state_in    | state_out    | 2                | [1.0, 2.0]                                           | INITIAL             | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | 2                | state_in    | state_out    | 2                | input.vector                                         | INITIAL             | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | 2                | state_in    | state_out    | 2                | [CAST::< F32 >(length(uuid_v4())), CAST::< F32 >(0)] | deterministic       | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | 2                | state_in    | state_out    | 3                | ZEROS                                                | incompatible shape  | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
 
   @stateful_inferencer
   Scenario Outline: A model refusal preserves the preceding state and routes the original input
@@ -502,7 +502,7 @@ Feature: Stateful inferencer tensors
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
         STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2]
-          INITIAL [1 AS F32, 10 AS F32] }
+          INITIAL [CAST::< F32 >(1), CAST::< F32 >(10)] }
         OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
         UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE;
       """

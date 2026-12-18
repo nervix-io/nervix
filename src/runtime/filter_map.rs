@@ -253,8 +253,7 @@ pub(super) fn expression_reads_sensitive_source(
             ) && sensitivity.is_sensitive(reference.field.as_str())
         }
         nervix_models::Expression::Unary { expression, .. }
-        | nervix_models::Expression::Cast { expression, .. }
-        | nervix_models::Expression::TryCast { expression, .. }
+        | nervix_models::Expression::Conversion { expression, .. }
         | nervix_models::Expression::JsonValue {
             document: expression,
             ..

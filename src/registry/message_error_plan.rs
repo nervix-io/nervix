@@ -23,7 +23,8 @@ use nervix_models::{
 };
 use nervix_primitives::sync::Arc;
 use nervix_vm::{
-    FrontendResult, SemanticScopePolicy, lower_route_construction,
+    FrontendResult, SemanticScopePolicy, lower_declared_route_construction,
+    lower_route_construction,
     program::{Program, SpannedNode},
 };
 use thiserror::Error;
@@ -287,12 +288,13 @@ impl MessageErrorPlanContext<'_> {
             flush_policy,
         } = list;
         let target = self.relay(node, relay)?;
-        let program = lower_route_construction(
+        let program = lower_declared_route_construction(
             &RouteConstruction {
                 assignments: assignments.to_vec(),
                 ..RouteConstruction::default()
             },
             SemanticScopePolicy::read_write("error_output", "error_output"),
+            &target.schema.arrow_schema(),
         )
         .change_context_lazy(|| MessageErrorPlanError::InvalidSet {
             node: node.clone(),

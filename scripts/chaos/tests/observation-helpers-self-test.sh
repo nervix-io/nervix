@@ -101,4 +101,28 @@ status=0
 run_cli '' 'SHOW CLUSTER STATUS;' >/dev/null || status=$?
 [[ "${status}" == 124 && "$(wc -l <"${tmp_dir}/commands.txt")" == "${command_count}" ]] \
     || fail 'an exhausted run opened a helper request'
+
+# The chaos controller includes grep on its minimal PATH.
+(
+    script_dir="${chaos_dir}"
+    # shellcheck source=../acknowledgements-scenario.sh
+    source "${chaos_dir}/acknowledgements-scenario.sh"
+    mkdir -p "${acknowledgements_dir}" "${tmp_dir}/controller-bin"
+    ln -s "$(command -v grep)" "${tmp_dir}/controller-bin/grep"
+
+    owned_service_container() { [[ "$1" == nervix-1 ]] && printf 'fixture-node-1\n'; }
+    run_bounded() {
+        [[ "$*" == '20 docker logs fixture-node-1' ]] || return 1
+        printf '%s\n' "${log_line}"
+    }
+
+    log_line="WARN relay=\"chaos_ack_a_oversized\" target_node=node-2 error=one relay row exceeds node 'node-2' receive bounds"
+    PATH="${tmp_dir}/controller-bin" acknowledgements_refusal_observed \
+        || fail 'the scenario could not read the expected refusal on the minimal controller PATH'
+    log_line="WARN relay=\"chaos_ack_a_oversized\" target_node=node-3 error=one relay row exceeds node 'node-3' receive bounds"
+    if PATH="${tmp_dir}/controller-bin" acknowledgements_refusal_observed; then
+        fail 'the scenario accepted a refusal from the wrong destination'
+    fi
+)
+
 printf 'observation helper self-test passed\n'

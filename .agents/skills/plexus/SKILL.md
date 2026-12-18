@@ -33,8 +33,8 @@ subprotocols only through `HEADERS { 'sec-websocket-protocol' = '...' }`, and ex
 select one of them: any other answer fails the connection.
 Write `ON LOST IN FLIGHT RESEND`, `ASSUME DELIVERED` or `FAIL` after the retry policy of every
 ClickHouse table emitter. The action handles the rows of one insert whose upload starts and whose
-answer is then lost. Match each `VALUES` expression to its ClickHouse column type. Use an
-explicit conversion such as `input.code AS U32` when text will be stored as a number.
+answer is then lost. Match each `VALUES` expression to its ClickHouse column type. For a `U32`
+column that receives text, write `PARSE::<U32>(input.code)`.
 [ClickHouse emitters](../../../docs/src/emitters.md#clickhouse) describes the actions, the replies
 that reject rows, and the client connection settings.
 `DESCRIBE CLIENT <name>` shows configured values and defaults by block.
@@ -127,6 +127,8 @@ For deduplicator keys and retained window state, read [Runtime Nodes → Inspect
 and [Inspect Retained Window State](../../../docs/src/processors.md#inspect-retained-window-state).
 Follow those sections for sensitive argument projection, branch selectors, paging and the distinction
 between retained rows and window metadata; use each processor's `DESCRIBE` for a count summary.
+Deduplicator state shows the fields of the named key schema in schema order. The last column is the
+first-seen time, named `seen_at` or its first free numbered suffix when a key field already uses it.
 For inspections while partitions change, also read [Relay → Changing the partition count](../../../docs/src/relay.md#changing-the-partition-count)
 before interpreting a key's partition or retrying a raced inspection.
 For carried inference tensors, read [Runtime Nodes → Inspect Carried Inference State](../../../docs/src/processors.md#inspect-carried-inference-state)
@@ -152,6 +154,9 @@ follow the CLI's [Asynchronous Output](../../../docs/src/client-tools-cli.md#asy
 section.
 For native client deadlines, reconnect pacing and retention, read the CLI's
 [Connection Capabilities](../../../docs/src/client-tools-cli.md#connection-capabilities).
+For a command waiting on an election or on the serving leader's write lease, read
+[Leader Discovery, Redirect, And Reconnect](../../../docs/src/client-session-protocol.md#leader-discovery-redirect-and-reconnect)
+before tuning retry delays.
 For VM admission/cache limits, WASM engine resources and connector-host cadences, read
 [Engine And Connector Host Capabilities](../../../docs/src/node-settings.md#engine-and-connector-host-capabilities).
 Keep external-system timing and pool choices in the connector's declared client configuration.
@@ -196,6 +201,9 @@ For grace periods, also read
 [Licensing Transition Warnings](../../../docs/src/errors-and-diagnostics.md#licensing-transition-warnings).
 A removed capability such as `storage.encryption` stays permitted until its removal grace ends,
 which `DESCRIBE LICENSE` shows on every node; a lost connection to the service never removes one.
+The external key providers `storage.encryption.vault`, `storage.encryption.aws_kms`,
+`storage.encryption.google_kms` and `storage.encryption.azure_key_vault` are separate add-ons to
+`storage.encryption`, each with its own row, grant and grace.
 For notification freshness, reconnects and polling fallback, use that chapter’s event-stream contract.
 Treat notification hints as requests to obtain a verified decision, never as permissions.
 Keep licensing commands cluster-scoped and obtain credentials and trust provisioning externally;
@@ -267,16 +275,21 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
 - Isolation: decide which routes are unparametrized and which use a parametrizer. For each
   parametrizer, use the Parametrization chapter to choose the key fields, TTL, branch limit and
   partition policy. `MAX BRANCHES` is the total its partitions share, at least the partition count,
-  and `ALTER PARAMETRIZER ... SET MAX BRANCHES <n>` changes it. For external partition
-  inheritance and producer eligibility, read [Inherited Partitions](../../../docs/src/partitioning.md).
+  and `ALTER PARAMETRIZER ... SET MAX BRANCHES <n>` changes it. Read
+  [Partitioned Branches](../../../docs/src/partitioned-branches.md) for the partition model: the
+  three declarations, the execution units each graph node runs as, which hops keep a record on one
+  node, and how keys move when a count changes. For transport partition inheritance and producer
+  eligibility, read its
+  [Inherited Partitions](../../../docs/src/partitioned-branches.md#inherited-partitions) section.
   A scheduled parametrizer partition counts and removes branches once for its entry points,
   processors and generators. Its owner is internal and has no public placement line.
   Check `DESCRIBE PARAMETRIZER` before another recount. During a repartition, it shows each owner's
   progress as it answers and finishes with the totals. Ctrl-C stops the read. Decide an ingestor's
   `INSTANCES` too: a count of competing readers, or, on Kafka `OFFSET BY DOMAIN` and Pulsar only,
   `PER TRANSPORT PARTITION`, which deals the topic's partitions among one reader per parametrizer
-  partition. NATS, RabbitMQ, SQS, MQTT and Redis have no transport partitions, so they take a count;
-  read [Ingestors → Instancing](../../../docs/src/ingestors.md#instancing). When one emitter would
+  partition. NATS, RabbitMQ, SQS, MQTT and Redis have no transport partitions: `NATS SUBJECT`,
+  `RABBITMQ QUEUE`, `SQS QUEUE` and `MQTT TOPIC` take a count, while `REDIS PUBSUB` and
+  `NATS STREAM` run one instance; read [Ingestors → Instancing](../../../docs/src/ingestors.md#instancing). When one emitter would
   funnel a partitioned parametrizer back into one node, decide its `INSTANCES` (a count or
   `PER PARTITION`); read
   [Emitters → Emitter instances](../../../docs/src/emitters.md#emitter-instances) for the per-key
@@ -671,7 +684,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - For every expression, read `Expression Functions`: `Where Expressions Run` for the functions each
   context allows, `Function Properties` and `Errors` for optional results, sensitivity, and where a
   failure goes, then the section of each operator and function the expression uses. Check that:
-  - literals are `I64` and `F64`, so a narrower operand's literal is cast (`input.count > 5 AS U32`),
+  - literals are `I64` and `F64`, so a narrower operand's literal is cast (`input.count > CAST::<U32>(5)`),
     a float is one word (`2.5`, never `2 .5`), and there is no exponent, `DATETIME`, or `BYTES`
     literal;
   - a `DURATION` literal is one or more parts, each a number with its unit `ns`, `us`, `ms`, `s`,
@@ -682,15 +695,17 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     a whole number only through `duration_floor`, `duration_ceil` or `duration_round` and a number
     a duration only through `to_duration`, each with a full unit name (`'second'`), and a result
     outside its type fails the message;
-  - `NOT` binds tighter than comparisons and `AS` tighter than unary minus: write `NOT (a > b)` and
-    `(-128) AS I8`;
+  - write `NOT (a > b)` to negate a comparison and `CAST::<I8>(-128)` to convert a negative value;
+  - `CAST` changes a type and `PARSE` reads text. Their `TRY_` forms yield null on conversion
+    failure. Omit `::<TYPE>` only for the full value or conditional result of a declared assignment.
+    See [Conversions](../../../docs/src/filter-map-functions.md#conversions);
   - a field, call, or `SET`/`INHERIT` target named like a reserved word (`end`, `from`, `in`, `all`,
     `null`, ...) is written between backticks where it stands bare (`` `end` = input.end ``), while
     `input.end` and `udf::case(...)` need none; a statement keyword such as `to`, `on`, or `by` is an
     ordinary name;
   - `AND`, `OR`, and `coalesce` evaluate every operand, so only an `IF` or `CASE` arm shields an
     operand that can fail, such as a division by a field that can be zero;
-  - an optional result (`TRY_CAST`, JSON extraction, `nullif`, `LOOKUP_HASH_MAP`, `regexp_substr`,
+  - an optional result (`TRY_CAST`, `TRY_PARSE`, JSON extraction, `nullif`, `LOOKUP_HASH_MAP`, `regexp_substr`,
     `regexp_extract`, URL components, list `first`/`last`/`nth`/`sum`/`min`/`max`/`mean`, the
     `list_` statistics, sample window statistics, `CASE` without `ELSE`) reaches a required field
     only through `coalesce`;
@@ -701,9 +716,8 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   - equality and membership return required `BOOL`. Two `NULL` values compare equal, a simple
     `CASE` can match `WHEN NULL`, and `IN` sets can contain `NULL` alongside constants of the
     operand's exact type. See [Comparison And Equality](../../../docs/src/filter-map-functions.md#comparison-and-equality);
-  - string positions count from 1 while `nth`, `slice`, and JSON path indexes count from 0;
-  - write the full target list type in `AS` or `TRY_CAST` and check its nesting depth against the
-    operand. Use [Lists](../../../docs/src/filter-map-functions.md#lists) for accepted conversions
+  - string positions count from 1 while `nth`, `list_range`, and JSON path indexes count from 0;
+  - check the full target list type and its nesting depth against the operand. Use [Lists](../../../docs/src/filter-map-functions.md#lists) for accepted conversions
     and failure handling;
   - before shaping an inferencer input or reading a nested list, read `Expression Functions` →
     `Array And Vector Functions` and `Processors` → `Inferencer`; check the fixed shape and literal
@@ -780,6 +794,12 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   to validate in the same transaction. Statement order between different entities does not decide
   whether that graph is accepted; read `Transaction Quiescence And Impact Inspection` → `From
   Accepted Operations To Execution Steps`.
+- Declare a deduplicator key with `DEDUPLICATE ON SCHEMA <schema>` followed by `INHERIT`, ordered
+  `SET` assignments, or both. Use the schema's field names and exact types. Use a field list or
+  `INHERIT ALL EXCEPT` when the key includes only part of the input. Bare right-hand names and
+  `input.field` read the original record. `output.field` reads a key field initialized earlier.
+  A change to the key definition, including a field rename, clears its history after the pause.
+  Use `SET LABELS` for changes to the schema's descriptive labels.
 - Treat JSON, CBOR, and AVRO wire schemas as distinct entity kinds. Their names may coincide, so
   creation, alteration and addressing must select the exact format. For codec reference syntax,
   follow `Schemas And Codecs` → `Codecs`; its head supplies the wire format.
@@ -1112,6 +1132,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `HTTP ENDPOINT And WEBSOCKETS ENDPOINT` for the declarations and optional signaling clause.
   Write every ingestor's `MODE`, using `MODE NO ACK` where nothing waits on an
   acknowledgement and only the modes `Ingestors` → `Delivery Modes` lists for that entity.
+  For a sender deciding whether to retry an interrupted HTTP request, read the endpoint response
+  contract in the same `Ingestors` chapter. An unknown outcome can include records that reached
+  the graph.
 - Write external names as string literals spelled exactly as the external system names them:
   topics, consumer groups, subscriptions, queues, channels, subjects, queue groups, and MQTT topic
   filters, within the rules in `Ingestors` → `External Names`. Keep Nervix references such as

@@ -117,7 +117,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "d1c7da6354dfb388", "_", $role)
+        concat!("raft_", "4fa6f13f2f441210", "_", $role)
     };
 }
 
@@ -294,7 +294,7 @@ fn keyspace_options() -> KeyspaceCreateOptions {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[repr(u8)]
 enum StateEncoding {
-    ClusterState = 96,
+    ClusterState = 99,
 }
 
 #[derive(Debug)]
@@ -874,6 +874,7 @@ pub(super) struct StoreState {
     pub(super) command_execution_tx: watch::Sender<u64>,
     pub(super) restore_retention_tx: watch::Sender<u64>,
     pub(super) parameters_tx: watch::Sender<u64>,
+    pub(super) membership_tx: watch::Sender<u64>,
 }
 
 #[derive(Clone)]
@@ -1193,6 +1194,9 @@ impl StoreInner {
         }
         if derived.cluster_parameters {
             self.parameters_tx.send_replace(revision);
+        }
+        if derived.membership {
+            self.membership_tx.send_replace(revision);
         }
     }
 
@@ -1745,6 +1749,7 @@ impl FjallStore {
                                 command_execution_tx: watch::channel(0).0,
                                 restore_retention_tx: watch::channel(0).0,
                                 parameters_tx: watch::channel(0).0,
+                                membership_tx: watch::channel(0).0,
                             }),
                         },
                     },

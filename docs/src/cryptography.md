@@ -491,6 +491,12 @@ owns the document, its binding and the authorities' contract; an authority that 
 provides wraps through its own service, and the binding authenticates the scope and the authority
 whatever the service binds itself.
 
+Azure Key Vault wrapping uses RSA-OAEP-256 at that service. Nervix generates the metadata secret
+through AWS-LC and sends it to the trusted vault over TLS. The Azure Identity SDK obtains the
+credential, and its transport and the vault connection use the Nervix outbound TLS policy.
+The wrapped document's binding authenticates the exact vault key version and tenant. The
+offline CLI never uses the key identifier in a document as a network destination.
+
 ## Classification Register
 
 A site that uses a non-approved hash records its non-security purpose where it is written, and this
@@ -979,6 +985,10 @@ in the storage sealer differs from the approved non-TLS encryption path describe
 2.7 of the [AWS-LC 4 security policy](https://csrc.nist.gov/CSRC/media/projects/cryptographic-module-validation-program/documents/security-policies/140sp5596.pdf#page=20).
 When a production caller makes that operation reachable, the release review needs evidence of
 an approved service or an exercised refusal before it can take effect.
+
+For offline Azure metadata provisioning, exercise the vault and Microsoft Entra HTTPS
+connections from the packaged CLI and record the negotiated TLS parameters. The deployment
+qualifies the configured Azure Key Vault service and key for its RSA-OAEP-256 operations.
 
 For state inspection continuations, follow a paged `SHOW ... STATE` read through the continuation
 key's derivation and its sealing, an opening on another node, and `ROTATE CONTINUATION SECRET`. The

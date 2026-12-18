@@ -323,10 +323,9 @@ ingestor take nothing more from its transport, which keeps what the allowance ca
   for the allowance leaves its position unconfirmed, so its transport presents it again by its own
   redelivery contract. A payload that `BUFFER` retains was admitted when it arrived, so replaying it
   charges nothing again.
-- A `CLIENT PRODUCER` batch waits for the allowance in the ingestor's admission worker, the batches
-  behind it wait in the endpoint's queue, and producers are told admission stays open, since sending
-  again would not help. A batch no allowance can ever admit is answered `processing_failed` with
-  cause `rejected`.
+- A `CLIENT PRODUCER` batch waits for the allowance in the ingestor's request intake. Later batches
+  wait in the endpoint's queue, and the endpoint reports admission as open. A batch no allowance
+  can ever admit is answered `processing_failed` with cause `rejected`.
 
 A held transport keeps what it holds within its own bounds, as under any other hold of the loop;
 see [When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held). A `SYSLOG
@@ -953,8 +952,8 @@ Common expression patterns include:
 - nested conditions such as `(active AND amount > 5) OR NOT flagged`
 - chained calls such as `lower(trim(raw))`
 - arithmetic expressions such as `(amount + fee) / divisor`
-- explicit casts such as `raw AS INT64`, and tolerant conversions such as
-  `TRY_CAST(raw AS INT64)`, which yield a typed null instead of failing the message
+- explicit conversions such as `PARSE(raw)` in an assignment to an `I64` field.
+  `TRY_PARSE(raw)` yields a typed null when the text cannot be read as an integer.
 - typed reads of JSON text held in a `STRING` field, such as
   `JSON_VALUE(raw, '$.order.id' AS INT64)`; see
   [JSON Documents](filter-map-functions.md#json-documents)
@@ -994,7 +993,7 @@ fact columns a program reads, shares them across selected views and routes, and 
 body to measure it. For example:
 
 ```plexus,ignore
-FILTER WHERE payload.bytes > (1024 AS U64)
+FILTER WHERE payload.bytes > CAST::<U64>(1024)
 TO measured INHERIT ALL SET size = payload.bytes
   UNPARAMETRIZED FLUSH IMMEDIATE
 ```
@@ -1793,7 +1792,7 @@ polling and emitting alike:
 
 ### Kafka
 
-Kafka topic ingestors can parametrize rows by [inherited parametrizers](partitioning.md). With
+Kafka topic ingestors can parametrize rows by [inherited parametrizers](partitioned-branches.md#inherited-partitions). With
 `OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION`, each reader takes its group's external
 partitions and is placed with the matching parametrizer partition. Consumer-group readers using a
 fixed instance count still inherit the native partition and route records to its owner.
@@ -2090,7 +2089,7 @@ absent. Quiescing does not change the auto-commit loss windows of `MODE NO ACK`.
 
 ### Pulsar
 
-Pulsar topic ingestors can parametrize rows by [inherited parametrizers](partitioning.md). With
+Pulsar topic ingestors can parametrize rows by [inherited parametrizers](partitioned-branches.md#inherited-partitions). With
 `INSTANCES PER TRANSPORT PARTITION`, of any subscription type, each reader consumes only its group's
 partition topics and is placed with the matching parametrizer partition. Readers using a fixed count
 continue to route inherited keys to their branch owners.
@@ -3726,7 +3725,7 @@ metadata fields:
 A field the service omits is null. Invalid numeric system attributes fail the read with a typed
 error naming the attribute; they never become zero or null. Timestamps must fit Nervix's signed
 Unix-nanosecond range. `TIMESTAMP AT metadata.sent_at` selects the service's send time for event
-admission and downstream windows. A route may use `WHERE metadata.receive_count >= (2 AS U32)`
+admission and downstream windows. A route may use `WHERE metadata.receive_count >= CAST::<U32>(2)`
 to direct redeliveries to a retry relay. The values remain attached to their exact message through
 ingest grouping and an in-flight receive completed during quiesce.
 
@@ -4275,8 +4274,16 @@ input memory and WebSocket message and frame sizes follow the node's separately 
 [Listener Bounds](node-settings.md#listener-bounds).
 
 In `MODE NO ACK`, admission still answers HTTP 202 without waiting for downstream acknowledgement.
-A codec refusal becomes a decode rejection offered to the ingestor's own error arms; it also
-answers 202.
+A codec refusal becomes a decode rejection offered to the ingestor's own error arms and also
+answers 202. During a planned stop or replacement, an intake closes to new requests first. A
+request it already admitted can finish handing its records to the graph before the ingestor's
+routes stop. The same order applies when a node retries a change.
+
+If Nervix cuts a request during that handoff, for example when an enforced stop ends its wait,
+HTTP answers 503 with `{"outcome":"outcome_unknown","cause":"interrupted"}` while the connection can
+still carry a reply. Some records might already have reached the graph. Retrying the whole request
+can repeat those records.
+
 WebSocket data frames receive no per-frame graph-completion reply in this mode; signaling replies
 still follow their protocol. Under `RESPOND AFTER RESUME`, an unacknowledged HTTP request waits
 until resume, it disconnects, or the intake ends. A request still waiting when the domain stops
@@ -4289,9 +4296,11 @@ permit becomes available. See
 
 Quiesce is enforced independently on every serving node. `REJECT` refuses new requests and
 WebSocket upgrades with 503. A stopped or absent intake refuses new requests too. A route shared
-by unacknowledged ingestors accepts when at least one accepts; it includes `Retry-After` only when
-all refusals supply a delay. When an acknowledged binding participates, success waits for its root;
-a failure after any binding admitted the input is not reported as `not_admitted`.
+by unacknowledged ingestors accepts when at least one accepts and each admitted handoff finishes
+without interruption. A cut handoff makes the HTTP outcome uncertain even when another ingestor
+received its copy. When all bindings refuse admission, the reply includes `Retry-After` only when
+all refusals supply a delay. When an acknowledged binding participates, success waits for its root.
+After any binding admits input, the reply describes the resulting delivery or processing outcome.
 
 Each acknowledged WebSocket connection can hold one frame during a pause, including during
 `ACCEPT DATA`. If it sends another data frame while its first is still buffered, Nervix closes that
@@ -4815,14 +4824,16 @@ permits `INSTANCES PER TRANSPORT PARTITION`. KAFKA TOPIC and PULSAR TOPIC declar
 `PerTransportPartition`, because their transports keep partitions that Nervix observes. NATS
 SUBJECT, RABBITMQ QUEUE, SQS QUEUE and MQTT TOPIC declare `Instances`: their transports have no
 partitions, so their instances compete for the same subject, queue or topic. Polling, connection,
-listener, and client-producer entities declare `Single`.
+listener, and client-producer entities declare `Single`. [Partitioned
+Branches](partitioned-branches.md#instances) describes how instances correspond to parametrizer
+partitions and how placement treats each form.
 
 A transport without partitions is not followed even when an operator splits it into several
 queues, subjects, topics or channels and publishes each key to one of them. Such a layout is a
 convention of the broker configuration or the publishers that Nervix cannot observe: its count
 would only be declared, growth and a key routed to two shards would go unnoticed, and a change has
-no point at which state could move safely. Declare `INSTANCES <n>` and let the parametrizer's
-`PARTITIONS n` divide the keys.
+no point at which state could move safely. Declare `INSTANCES <n>` where the entity accepts it, and
+let the parametrizer's `PARTITIONS n` divide the keys.
 
 `INSTANCES <n>` uses a positive 64-bit count (1 through 18,446,744,073,709,551,615). Before
 placement, Nervix refuses a count whose execution-unit entries cannot be addressed on the target.
@@ -4841,7 +4852,7 @@ contract and partition count. Parametrizer names and retention settings may diff
 route must be parametrized; additional unparametrized routes do not define its partition structure.
 Instance `p` is colocated with partition `p` of every constructed relay. A parametrizer with one
 partition places instance `0` with the relay's `Single` unit and deals it every transport partition.
-Under an [inherited parametrizer](partitioning.md), instance `p` reads exactly the transport
+Under an [inherited parametrizer](partitioned-branches.md#inherited-partitions), instance `p` reads exactly the transport
 partitions of parametrizer partition `p`, so no record crosses a node. Under a parametrizer that
 divides its keys by fingerprint (`PARTITIONS n`), a transport partition still carries keys of every
 parametrizer partition, and a record travels once to its key's partition.

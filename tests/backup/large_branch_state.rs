@@ -75,6 +75,7 @@ async fn when_large_branch_state_workload_is_created(world: &mut ScenarioWorld) 
          CREATE SCHEMA metric_summary ( tenant STRING, samples I64, total I64 OPTIONAL, \
          first_latency I64 OPTIONAL, last_latency I64 OPTIONAL, smallest I64 OPTIONAL, largest \
          I64 OPTIONAL, latency_p0 F64 OPTIONAL, note_bytes I64 OPTIONAL );
+         CREATE SCHEMA payment_key ( transaction_id STRING, amount I64 );
          CREATE SCHEMA tenant_key ( tenant STRING );
          CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
          CREATE RELAY payments SCHEMA payment PARAMETRIZED BY by_tenant;
@@ -90,10 +91,10 @@ async fn when_large_branch_state_workload_is_created(world: &mut ScenarioWorld) 
          CREATE HTTP ENDPOINT INGESTOR metric_ingestor FROM metric_ingress MODE NO ACK ON QUIESCE \
          BUFFER MAX SIZE 2MiB RESPOND IMMEDIATE DECODE USING metric_codec TO metrics INHERIT ALL \
          PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
-         CREATE DEDUPLICATOR unique_key_filter FROM payments DEDUPLICATE ON input.transaction_id, \
-         input.amount MAX TIME 30m PARAMETRIZED BY by_tenant TO unique_keys SET tenant = \
-         input.tenant, amount = input.amount, key_bytes = octet_length(input.transaction_id) \
-         FLUSH IMMEDIATE;
+         CREATE DEDUPLICATOR unique_key_filter FROM payments DEDUPLICATE ON SCHEMA payment_key \
+         INHERIT transaction_id, amount MAX TIME 30m PARAMETRIZED BY by_tenant TO unique_keys SET \
+         tenant = input.tenant, amount = input.amount, key_bytes = \
+         octet_length(input.transaction_id) FLUSH IMMEDIATE;
          CREATE WINDOW PROCESSOR latency_window FROM metrics WIDTH 41 MESSAGES STEP 1 MESSAGES \
          PARAMETRIZED BY by_tenant TO metric_summaries SET tenant = FIRST(input.tenant), samples \
          = COUNT(input.latency), total = SUM(input.latency), first_latency = \

@@ -14,7 +14,7 @@ use nervix_primitives::sync::StdArc;
 
 use crate::{
     batch::TypedArray,
-    cast::CastTarget,
+    cast::{CastTarget, ConversionKind},
     datetime::UnitLength,
     error::{CompileError, CompileErrorCode, SideErrorReason},
     ip_address::{self, IpNetwork, NetworkSource},
@@ -233,6 +233,7 @@ enum ExprKey {
     Cast {
         expr: Box<ExprKey>,
         data_type: DataType,
+        kind: ConversionKind,
         on_failure: CastFailure,
     },
     Call {
@@ -1444,10 +1445,11 @@ impl Compiler {
             Expr::Cast {
                 expr: inner,
                 data_type,
+                kind,
                 on_failure,
             } => {
                 let input_type = self.infer_expr_type(inner)?;
-                cast_descriptor(*on_failure).validate(&input_type, data_type, expr.span)?;
+                cast_descriptor(*on_failure).validate(&input_type, data_type, *kind, expr.span)?;
                 Ok(data_type.clone())
             }
             Expr::Call { function, args } => {
@@ -2212,11 +2214,12 @@ impl Compiler {
             Expr::Cast {
                 expr: inner,
                 data_type,
+                kind,
                 on_failure,
             } => {
                 let input = self.compile_expr(inner)?;
                 let input_type = self.infer_expr_type(inner)?;
-                let target = CastTarget::between(&input_type, data_type).verified(
+                let target = CastTarget::between(&input_type, data_type, *kind).verified(
                     "type inference above accepted only conversions this pair of types takes",
                 );
                 let dst = self.alloc_temp(target.register_type());
@@ -2931,10 +2934,12 @@ impl ExprKey {
             Expr::Cast {
                 expr,
                 data_type,
+                kind,
                 on_failure,
             } => Self::Cast {
                 expr: Box::new(Self::from_expr(expr.as_ref())),
                 data_type: data_type.clone(),
+                kind: *kind,
                 on_failure: *on_failure,
             },
             Expr::Call { function, args } => Self::Call {
@@ -3069,7 +3074,7 @@ impl SetElementDefect {
                 code: CompileErrorCode::NonConstantSetElement,
                 message: format!(
                     "IN set element {position} is not a constant; write a literal, optionally \
-                     negated with '-' or NOT and cast with AS"
+                     negated with '-' or NOT and converted with a written type"
                 ),
                 span,
             }),
@@ -3116,12 +3121,13 @@ fn evaluate_set_element(element: &SpannedExpr) -> Result<Option<TypedArray>, Set
         Expr::Cast {
             expr,
             data_type,
+            kind,
             on_failure,
         } => {
             let Some(value) = evaluate_set_element(expr)? else {
                 return Ok(None);
             };
-            let target = CastTarget::between(&value.data_type(), data_type)
+            let target = CastTarget::between(&value.data_type(), data_type, *kind)
                 .verified("type inference accepted only conversions this pair of types takes");
             // A list is never a constant element of a set.
             let CastTarget::Scalar(target) = target else {
@@ -3639,7 +3645,7 @@ fn fold_builtin_call(function: &FunctionName, args: &[FoldedValue]) -> Option<Fo
         | FunctionName::Array
         | FunctionName::Vec
         | FunctionName::Overlap
-        | FunctionName::Slice
+        | FunctionName::ListRange
         | FunctionName::Min
         | FunctionName::Max
         | FunctionName::Mean
@@ -6238,7 +6244,8 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_cast_source_type() {
-        let program = parse_program("SET created = input.created AS INT64").expect("must parse");
+        let program =
+            parse_program("SET created = CAST::<I64>(input.created)").expect("must parse");
         let schema = StdArc::new(Schema::new(vec![Field::new(
             "created",
             DataType::Date32,
@@ -6251,7 +6258,7 @@ mod tests {
 
     #[test]
     fn bytes_and_text_require_explicit_conversion_functions() {
-        let program = parse_program("SET raw = input.text AS BYTES")
+        let program = parse_program("SET raw = CAST::<BYTES>(input.text)")
             .assured("the cast expression uses valid Plexus syntax");
         let input = schema(vec![Field::new("text", DataType::Utf8, false)]);
         let result = compile_program_with_output_fields(

@@ -300,9 +300,13 @@ fn ended_frame(handle: SubscriptionHandle) -> VerifiedFrame<ServerFrame> {
 /// An exchange served by hand, whose production reader waits until the exchange ends.
 fn detached_exchange(
     frames: mpsc::Sender<EncodedFrame<ClientFrame>>,
-    pending: Arc<Mutex<PendingReplies>>,
     emitters: EventTargets,
 ) -> Exchange {
+    let pending = PendingReplies::new();
+    let ending = pending
+        .observe_end()
+        .assured("a new exchange's registry is open");
+    let pending = Arc::new(Mutex::new(pending));
     let generation = emitters
         .begin_generation(&nervix_client_wire::SessionLimits::DEFAULT)
         .assured("default client retention fits the fixture session");
@@ -312,6 +316,7 @@ fn detached_exchange(
         generation.clone(),
         nervix_client_wire::SessionLimits::DEFAULT,
     );
+    let leadership_announcements = reader.leadership_announcements.clone();
     Exchange {
         requests: Arc::new(ExchangeRequests {
             limits: nervix_client_wire::SessionLimits::DEFAULT,
@@ -324,6 +329,8 @@ fn detached_exchange(
         emitters,
         generation,
         channel: Channel::from_static("http://127.0.0.1:9").connect_lazy(),
+        leadership_announcements,
+        ending,
     }
 }
 
@@ -363,11 +370,9 @@ fn client_configured(
 pub(crate) fn test_client(domain_name: &str) -> Client {
     let (frames, outbound) = mpsc::channel(1);
     drop(outbound);
-    let pending = Arc::new(Mutex::new(PendingReplies::new()));
     client_on(
         detached_exchange(
             frames,
-            pending,
             SessionEvents::new(crate::ClientCapabilities::default()).emitters,
         ),
         Some(domain(domain_name)),
@@ -407,17 +412,9 @@ impl Loopback {
         let capabilities = crate::ClientCapabilities::from_options(&options)
             .assured("the test's connection capabilities validate");
         let (frames, requests) = mpsc::channel(8);
-        let pending = Arc::new(Mutex::new(PendingReplies::new()));
-        let client = client_configured(
-            detached_exchange(
-                frames,
-                pending.clone(),
-                SessionEvents::new(capabilities).emitters,
-            ),
-            session_domain,
-            servers,
-            options,
-        );
+        let exchange = detached_exchange(frames, SessionEvents::new(capabilities).emitters);
+        let pending = exchange.requests.pending.clone();
+        let client = client_configured(exchange, session_domain, servers, options);
         Self {
             client,
             requests,
@@ -514,11 +511,10 @@ impl Loopback {
     /// client holds.
     async fn replace_exchange(&mut self) {
         let (frames, requests) = mpsc::channel(8);
-        let pending = Arc::new(Mutex::new(PendingReplies::new()));
         let emitters = self.client.inner.events.emitters.clone();
-        let replacement = detached_exchange(frames, pending.clone(), emitters);
+        let replacement = detached_exchange(frames, emitters);
         self.requests = requests;
-        self.pending = pending;
+        self.pending = replacement.requests.pending.clone();
         self.client.install(replacement).await;
     }
 }
@@ -1240,13 +1236,14 @@ fn transport_failure_classification_preserves_uncertainty_and_authentication() {
 
 #[nervix_primitives::test]
 async fn an_exchange_that_used_every_identity_takes_no_further_requests() {
-    let mut pending = PendingReplies::Open {
-        next_request_id: Some(RequestId::new(NonZeroU64::MAX)),
-        waiters: ahash::HashMap::default(),
-        reader_ending: nervix_primitives::sync::watch::channel(()).0,
-        answered: nervix_primitives::sync::watch::channel(0).0,
-        refused: crate::refused_opens::RefusedOpenWaiters::default(),
+    let mut pending = PendingReplies::new();
+    let PendingReplies::Open {
+        next_request_id, ..
+    } = &mut pending
+    else {
+        panic!("a new exchange is open");
     };
+    *next_request_id = Some(RequestId::new(NonZeroU64::MAX));
     let last = pending
         .register(listing())
         .assured("the last identity is still free");
@@ -1667,7 +1664,10 @@ fn upload_replies_keep_an_absent_version_absent() {
         redirected.disposition,
         CommandDisposition::NotLeader(LeaderRedirect { leader: None })
     );
-    assert_eq!(redirected.routing(), Routing::AwaitElection);
+    assert_eq!(
+        redirected.routing(),
+        Routing::AwaitLeader(crate::outcome::LeaderRetryCause::Election)
+    );
     assert_eq!(
         redirected.resource_upload,
         Some(ResourceUploadOutcome {
@@ -1721,9 +1721,14 @@ fn replies_ask_for_the_routing_their_disposition_needs() {
         match outcome.routing() {
             Routing::Complete => "complete".to_string(),
             Routing::Redirect(leader) => format!("redirect {leader}"),
-            Routing::AwaitElection => "await election".to_string(),
+            Routing::AwaitLeader(crate::outcome::LeaderRetryCause::Election) => {
+                "await election".to_string()
+            }
             Routing::Detached => "detached".to_string(),
             Routing::AwaitOutcome => "await outcome".to_string(),
+            Routing::AwaitLeader(crate::outcome::LeaderRetryCause::UnknownOutcome) => {
+                "await leader outcome".to_string()
+            }
         }
     };
 
@@ -1763,6 +1768,12 @@ fn replies_ask_for_the_routing_their_disposition_needs() {
     assert_eq!(
         routing_of(CommandDisposition::OutcomeUnknown(
             UnknownOutcomeCause::LeadershipLost
+        )),
+        "await leader outcome"
+    );
+    assert_eq!(
+        routing_of(CommandDisposition::OutcomeUnknown(
+            UnknownOutcomeCause::StillApplying
         )),
         "await outcome"
     );
@@ -1855,11 +1866,9 @@ async fn use_domain_is_served_by_the_client() {
 async fn a_subscription_needs_a_selected_domain() {
     let (frames, outbound) = mpsc::channel(1);
     drop(outbound);
-    let pending = Arc::new(Mutex::new(PendingReplies::new()));
     let client = client_on(
         detached_exchange(
             frames,
-            pending,
             SessionEvents::new(crate::ClientCapabilities::default()).emitters,
         ),
         None,

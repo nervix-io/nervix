@@ -678,9 +678,10 @@ fn compile_float_arithmetic() -> Arc<CompiledProgram> {
 }
 
 fn compile_nullable_casts() -> Arc<CompiledProgram> {
-    let program =
-        parse_program("SET left_int = input.left AS INT64, right_f32 = input.right AS FLOAT32")
-            .expect("benchmark program must parse");
+    let program = parse_program(
+        "SET left_int = CAST::<I64>(input.left), right_f32 = CAST::<F32>(input.right)",
+    )
+    .expect("benchmark program must parse");
     compile_program_with_options_for_bindings(
         &program,
         nullable_cast_output_schema(),
@@ -751,8 +752,8 @@ fn compile_numeric_compare() -> Arc<CompiledProgram> {
 fn compile_text_transform() -> Arc<CompiledProgram> {
     let program = parse_program(
         "SET trimmed = trim(input.text), characters = length(input.text), replaced = \
-         replace(input.text, input.needle, input.suffix), number_text = input.number AS STRING, \
-         parsed_number = input.numeric_text AS INT64",
+         replace(input.text, input.needle, input.suffix), number_text = \
+         CAST::<STRING>(input.number), parsed_number = PARSE::<I64>(input.numeric_text)",
     )
     .expect("benchmark program must parse");
     compile_program_with_options_for_bindings(
@@ -798,12 +799,12 @@ fn compile_fixed_collection() -> Arc<CompiledProgram> {
 fn compile_ragged_collection() -> Arc<CompiledProgram> {
     let item = StdArc::new(Field::new("item", DataType::Int64, false));
     compile_numeric_program(
-        "SET sliced = slice(input.values, 0, 2), member = contains(input.values, input.index), \
-         shared = overlap(input.values, input.values), least = min(input.values), average = \
-         mean(input.values), distance_value = distance(input.values, input.values)",
+        "SET ranged = list_range(input.values, 0, 2), member = contains(input.values, \
+         input.index), shared = overlap(input.values, input.values), least = min(input.values), \
+         average = mean(input.values), distance_value = distance(input.values, input.values)",
         collection_schema(),
         &[
-            ("sliced", DataType::List(item)),
+            ("ranged", DataType::List(item)),
             ("member", DataType::Boolean),
             ("shared", DataType::Boolean),
             ("least", DataType::Int64),
@@ -1801,13 +1802,15 @@ fn numeric_kernel_benches(c: &mut Criterion) {
         ConstantDivisionCase {
             name: "i16_constant_division",
             data_type: DataType::Int16,
-            source: "SET quotient = input.left / 7 AS I16, remainder = input.left % 7 AS I16",
+            source: "SET quotient = input.left / CAST::<I16>(7), remainder = input.left % \
+                     CAST::<I16>(7)",
             batch: i16_arithmetic_batch,
         },
         ConstantDivisionCase {
             name: "i32_constant_division",
             data_type: DataType::Int32,
-            source: "SET quotient = input.left / 7 AS I32, remainder = input.left % 7 AS I32",
+            source: "SET quotient = input.left / CAST::<I32>(7), remainder = input.left % \
+                     CAST::<I32>(7)",
             batch: i32_arithmetic_batch,
         },
         ConstantDivisionCase {
@@ -2786,12 +2789,13 @@ const CONDITIONAL_PROGRAMS: [ConditionalProgram; 5] = [
     },
     ConditionalProgram {
         name: "parse_arm",
-        source: "SET parsed = CASE WHEN input.selected THEN (input.number_text AS I64) ELSE 0 END",
+        source: "SET parsed = CASE WHEN input.selected THEN (PARSE::<I64>(input.number_text)) \
+                 ELSE 0 END",
         output: ("parsed", DataType::Int64),
     },
     ConditionalProgram {
         name: "tolerant_parse_arm",
-        source: "SET parsed = CASE WHEN input.selected THEN TRY_CAST(input.number_text AS I64) \
+        source: "SET parsed = CASE WHEN input.selected THEN TRY_PARSE::<I64>(input.number_text) \
                  ELSE 0 END",
         output: ("parsed", DataType::Int64),
     },

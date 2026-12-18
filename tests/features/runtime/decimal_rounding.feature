@@ -38,9 +38,9 @@ Feature: Exact decimal rounding in Plexus
         FROM rounding_inputs UNPARAMETRIZED
         TO rounding_results
           SET id = input.id,
-              wide_matches = round(input.wide AS F64, input.wide_digits) = (input.wide_expected AS F64),
-              narrow_matches = round(input.narrow AS F32, input.narrow_digits) = (input.narrow_expected AS F32),
-              constant_matches = round('5.0321474762477604e-234' AS F64, 249) = ('5.03214747624776e-234' AS F64)
+              wide_matches = round(PARSE::< F64 >(input.wide), input.wide_digits) = (PARSE::< F64 >(input.wide_expected)),
+              narrow_matches = round(PARSE::< F32 >(input.narrow), input.narrow_digits) = (PARSE::< F32 >(input.narrow_expected)),
+              constant_matches = round(PARSE::< F64 >('5.0321474762477604e-234'), 249) = (PARSE::< F64 >('5.03214747624776e-234'))
           FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION rounded_values TO rounding_results;
       START;

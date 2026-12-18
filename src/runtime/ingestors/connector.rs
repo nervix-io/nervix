@@ -175,16 +175,19 @@ impl IngestorSpec {
 }
 
 /// One opened ingestor instance, which the host starts under the loop of its ingestor family.
-pub(super) trait IngestorInstance: Send + 'static {
-    /// Attaches the instance to its host and returns the loop that runs it until shutdown.
+pub(in crate::runtime) trait IngestorInstance<Host = RuntimeIngestorHost>:
+    Send + 'static
+{
+    /// Attaches the instance to its host and returns its loop and any bound request intake.
     ///
     /// The host calls this before the ingestor's start returns, so whatever the instance attaches
     /// here is in place by the time the ingestor counts as started.
-    fn start(
-        self: Box<Self>,
-        host: RuntimeIngestorHost,
-        shutdown: watch::Receiver<bool>,
-    ) -> BoxFuture<'static, ()>;
+    fn start(self: Box<Self>, host: Host, shutdown: watch::Receiver<bool>) -> StartedIngestor;
+}
+
+pub(in crate::runtime) struct StartedIngestor {
+    pub(in crate::runtime) run: BoxFuture<'static, ()>,
+    pub(in crate::runtime) endpoint_intake: Option<EndpointBinding<EndpointIngestBinding>>,
 }
 
 /// How the host takes in what one ingestor unit reads, as the entity it reads declares it.
@@ -225,9 +228,9 @@ impl IngestorIntakePolicy {
 }
 
 /// One ingestor unit composed from its plan: its opened connector and how the host runs it.
-pub(super) struct IngestorStart {
+pub(super) struct IngestorStart<Host = RuntimeIngestorHost> {
     /// The exact instance selected by this unit plan.
-    pub(super) instance: Box<dyn IngestorInstance>,
+    pub(super) instance: Box<dyn IngestorInstance<Host>>,
     /// How the host takes in what the instance reads.
     pub(super) intake: IngestorIntakePolicy,
     /// The policy the unit tries its transport again by.
@@ -290,16 +293,19 @@ where
         self: Box<Self>,
         host: RuntimeIngestorHost,
         shutdown: watch::Receiver<bool>,
-    ) -> BoxFuture<'static, ()> {
+    ) -> StartedIngestor {
         let Self { connector, policy } = *self;
         let retry_settings = host.runtime.inner.connector_host.retry;
-        Box::pin(run_ingestor_instance_with_retry(
-            connector,
-            IngestorLoopHost::new(host),
-            policy,
-            shutdown,
-            retry_settings,
-        ))
+        StartedIngestor {
+            run: Box::pin(run_ingestor_instance_with_retry(
+                connector,
+                IngestorLoopHost::new(host),
+                policy,
+                shutdown,
+                retry_settings,
+            )),
+            endpoint_intake: None,
+        }
     }
 }
 
@@ -320,21 +326,24 @@ where
         self: Box<Self>,
         host: RuntimeIngestorHost,
         shutdown: watch::Receiver<bool>,
-    ) -> BoxFuture<'static, ()> {
+    ) -> StartedIngestor {
         let Self {
             connector,
             cadence,
             intake_batch,
         } = *self;
         let retry = host.retry.clone();
-        Box::pin(run_paced_ingestor(
-            connector,
-            host,
-            cadence,
-            intake_batch,
-            shutdown,
-            retry,
-        ))
+        StartedIngestor {
+            run: Box::pin(run_paced_ingestor(
+                connector,
+                host,
+                cadence,
+                intake_batch,
+                shutdown,
+                retry,
+            )),
+            endpoint_intake: None,
+        }
     }
 }
 
@@ -345,13 +354,13 @@ impl Runtime {
     ///
     /// Nothing here can fail, so an ingestor is registered only once everything that could stop it
     /// from starting has succeeded.
-    pub(super) fn host_ingestor(
+    pub(super) fn host_ingestor<Host: 'static>(
         &self,
         ingestor: &IngestorSpec,
         quiesce: Arc<IngestorQuiesceControl>,
         dependencies: IngestorDependencies,
-        codec: Arc<CompiledCodec>,
-        connector: IngestorStart,
+        connector: IngestorStart<Host>,
+        build_host: impl FnOnce(RuntimeIngestorHostSpec) -> Host,
     ) {
         let IngestorStart {
             instance,
@@ -382,21 +391,21 @@ impl Runtime {
         let (shutdown_tx, _) = watch::channel(false);
         let shutdown_tx = StdArc::new(shutdown_tx);
         let mut tasks = Vec::new();
-        let host = RuntimeIngestorHost::new(RuntimeIngestorHostSpec {
+        let connector_handle = connector_host.handle().clone();
+        let host = build_host(RuntimeIngestorHostSpec {
             kind,
             routing,
-            handles: handles.clone(),
+            handles,
             runtime: self.clone(),
             domain: domain.clone(),
             ingestor: ingestor.name.clone(),
             unit: ingestor.unit,
             timestamp_source: ingestor.timestamp_source.clone(),
-            output_routes: output_routes.clone(),
-            filter_where: filter_where.clone(),
-            codec: codec.clone(),
-            metrics: metrics.clone(),
-            parametrized_senders: parametrized_runtime.senders.clone(),
-            quiesce: quiesce.clone(),
+            output_routes,
+            filter_where,
+            metrics,
+            parametrized_senders: parametrized_runtime.senders,
+            quiesce,
             shutdown: shutdown_tx.subscribe(),
             readiness,
             intake,
@@ -404,10 +413,12 @@ impl Runtime {
             rate_limit,
             connector_host,
         });
-        let connector_host = host.connector_host.handle().clone();
-        let client_stop = connector_host.client_receive_stop();
+        let client_stop = connector_handle.client_receive_stop();
         let shutdown = StdArc::downgrade(&shutdown_tx);
-        let mut run = instance.start(host, shutdown_tx.subscribe());
+        let StartedIngestor {
+            mut run,
+            endpoint_intake,
+        } = instance.start(host, shutdown_tx.subscribe());
         let task_domain = domain.clone();
         let task_ingestor = ingestor.name.clone();
         let connector = kind.connector();
@@ -423,7 +434,7 @@ impl Runtime {
             nervix_primitives::select! {
                 biased;
                 failure = client_stop.wait() => {
-                    connector_host.report_error(failure.to_string());
+                    connector_handle.report_error(failure.to_string());
                     // Send the usual stop signal so the loop closes its connector and settles
                     // the work it was keeping. Do not keep the registry's shutdown sender alive.
                     if let Some(shutdown) = shutdown.upgrade() {
@@ -448,6 +459,7 @@ impl Runtime {
                 shutdown: shutdown_tx,
                 parametrized: parametrized_runtime.runtimes,
                 tasks,
+                endpoint_intake,
                 domain_offsets,
             },
         );
@@ -489,34 +501,59 @@ fn ingestor_failure_reason(error: &Report<IngestorError>) -> String {
     }
 }
 
-pub(super) struct RuntimeIngestorHostSpec {
+pub(in crate::runtime) struct RuntimeIngestorHostSpec {
     pub(super) kind: nervix_models::IngestorEntityKind,
     /// The routing publication of the domain execution the ingestor belongs to.
     pub(super) routing: SharedDomainRouting,
-    pub(super) handles: IngestTaskHandles,
-    pub(super) runtime: Runtime,
-    pub(super) domain: DomainName,
-    pub(super) ingestor: IngestorName,
-    pub(super) timestamp_source: Option<IngestTimestampSource>,
-    pub(super) output_routes: Arc<BoundIngestorRoutes>,
-    pub(super) filter_where: Option<CompiledProgramWithMaterializedInterest>,
-    pub(super) codec: Arc<CompiledCodec>,
-    pub(super) metrics: MessageMetricsHandle,
-    pub(super) parametrized_senders: HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
-    pub(super) quiesce: Arc<IngestorQuiesceControl>,
+    pub(in crate::runtime) handles: IngestTaskHandles,
+    pub(in crate::runtime) runtime: Runtime,
+    pub(in crate::runtime) domain: DomainName,
+    pub(in crate::runtime) ingestor: IngestorName,
+    pub(in crate::runtime) timestamp_source: Option<IngestTimestampSource>,
+    pub(in crate::runtime) output_routes: Arc<BoundIngestorRoutes>,
+    pub(in crate::runtime) filter_where: Option<CompiledProgramWithMaterializedInterest>,
+    pub(in crate::runtime) metrics: MessageMetricsHandle,
+    pub(in crate::runtime) parametrized_senders: HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
+    pub(in crate::runtime) quiesce: Arc<IngestorQuiesceControl>,
     pub(super) shutdown: watch::Receiver<bool>,
-    pub(super) unit: Unit,
-    pub(super) readiness: ingestor_quiesce::IngestorInstanceReadiness,
+    pub(in crate::runtime) unit: Unit,
+    pub(in crate::runtime) readiness: ingestor_quiesce::IngestorInstanceReadiness,
     pub(super) intake: IngestorIntakePolicy,
     /// The cadence the unit tries its transport again on, at its start.
     pub(super) retry: IngestorRetryCadence,
     /// The ingestor's `RATE LIMIT` clauses, from which this unit's allowance starts full.
     pub(super) rate_limit: Option<Arc<BoundRateLimit>>,
     /// The handle the unit's connector was opened with.
-    pub(super) connector_host: IngestorConnectorHost,
+    pub(in crate::runtime) connector_host: IngestorConnectorHost,
 }
 
-pub(super) struct RuntimeIngestorHost {
+impl RuntimeIngestorHostSpec {
+    /// Starts this execution's allowance full, with its counters registered at zero.
+    pub(in crate::runtime) fn start_allowance(&mut self) -> Option<UnitAllowance> {
+        let bound = self.rate_limit.take()?;
+        let dispatcher = self.runtime.inner.remote_dispatcher.load();
+        let counters = self.runtime.inner.metrics.ingestor_rate_limit_counters(
+            &self.domain,
+            &self.ingestor,
+            self.unit,
+            dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
+            self.kind,
+        );
+        Some(UnitAllowance::start(
+            bound,
+            RateLimitReporting {
+                runtime: self.runtime.clone(),
+                domain: self.domain.clone(),
+                ingestor: self.ingestor.clone(),
+                routing: self.routing.clone(),
+                metadata: self.output_routes.metadata.clone(),
+                counters,
+            },
+        ))
+    }
+}
+
+pub(in crate::runtime) struct RuntimeIngestorHost {
     handles: IngestTaskHandles,
     status: Arc<IngestorStatus>,
     runtime: Runtime,
@@ -574,7 +611,8 @@ pub(super) struct RuntimeIngestorHost {
 }
 
 impl RuntimeIngestorHost {
-    pub(super) fn new(spec: RuntimeIngestorHostSpec) -> Self {
+    pub(super) fn new(mut spec: RuntimeIngestorHostSpec, codec: Arc<CompiledCodec>) -> Self {
+        let allowance = spec.start_allowance();
         let status_key = DomainNodeUnitRef::new(
             DomainNodeRef::node_in(
                 spec.domain.clone(),
@@ -608,31 +646,6 @@ impl RuntimeIngestorHost {
                 dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
                 spec.kind,
             );
-        // The unit's allowance starts full when the unit starts, and its counters exist at zero
-        // from then on.
-        let allowance = match spec.rate_limit {
-            Some(bound) => {
-                let counters = spec.runtime.inner.metrics.ingestor_rate_limit_counters(
-                    &spec.domain,
-                    &spec.ingestor,
-                    spec.unit,
-                    dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
-                    spec.kind,
-                );
-                Some(UnitAllowance::start(
-                    bound,
-                    RateLimitReporting {
-                        runtime: spec.runtime.clone(),
-                        domain: spec.domain.clone(),
-                        ingestor: spec.ingestor.clone(),
-                        routing: spec.routing.clone(),
-                        metadata: spec.output_routes.metadata.clone(),
-                        counters,
-                    },
-                ))
-            }
-            None => None,
-        };
         let decode_rejections = DecodeRejections::new(
             spec.routing.clone(),
             spec.output_routes.metadata.clone(),
@@ -668,7 +681,7 @@ impl RuntimeIngestorHost {
             timestamp_source: spec.timestamp_source,
             output_routes: spec.output_routes,
             filter_where: spec.filter_where,
-            codec: spec.codec,
+            codec,
             metrics: spec.metrics,
             parametrized_senders: spec.parametrized_senders,
             quiesce: spec.quiesce,
@@ -706,16 +719,20 @@ impl RuntimeIngestorHost {
     pub(super) fn request_intake(&self, plan: &EndpointRequestPlan) -> EndpointIngestBinding {
         EndpointIngestBinding {
             request: self.quiesce.endpoint_request_policy(plan),
-            handles: self.handles.clone(),
-            quiesce: self.quiesce.clone(),
-            domain: self.domain.clone(),
-            ingestor: self.ingestor.clone(),
-            timestamp_source: self.timestamp_source.clone(),
-            output_routes: self.output_routes.clone(),
-            filter_where: self.filter_where.clone(),
+            intake: RequestIntake {
+                context: IngestGroupContext {
+                    handles: self.handles.clone(),
+                    domain: self.domain.clone(),
+                    ingestor: self.ingestor.clone(),
+                    timestamp_source: self.timestamp_source.clone(),
+                    output_routes: self.output_routes.clone(),
+                    filter_where: self.filter_where.clone(),
+                },
+                quiesce: self.quiesce.clone(),
+                metrics: self.metrics.clone(),
+                parametrized_senders: self.parametrized_senders.clone(),
+            },
             codec: self.codec.clone(),
-            metrics: self.metrics.clone(),
-            parametrized_senders: self.parametrized_senders.clone(),
             decode_rejections: self.decode_rejections.clone(),
             header_values_dropped: self.interactions.header_values_dropped.clone(),
             unfolding_refused: self.interactions.unfolding_refused.clone(),
