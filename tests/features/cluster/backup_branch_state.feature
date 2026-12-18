@@ -528,7 +528,7 @@ Feature: Deduplicator and window state in backup archives
     When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "branch-state.nvxb" reporting JSON
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
     Given backup archive "branch-state.nvxb" is copied to "changed-window.nvxb" with "'10m'" replaced by "'11m'" in the models of domain "{{domain}}"
-    And backup archive "branch-state.nvxb" is copied to "advanced-incarnation.nvxb" with the archived branch incarnations of window processor "latency_window" advanced
+    And backup archive "branch-state.nvxb" is copied to "advanced-incarnation.nvxb" with the archived branch incarnations of window_processor "latency_window" advanced
     And the cluster is replaced by a fresh <cluster_size> node cluster whose nodes are named "restored"
     Then the current leader node is saved as placeholder "leader"
     Given the restore coordinator uses remote placement in a multi-node cluster
@@ -582,6 +582,81 @@ Feature: Deduplicator and window state in backup archives
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
       key={"tenant":"beta"} | "samples":2 | "total":100 | "first_latency":40 | "last_latency":60
+      """
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
+  # The keys of a branch belong to the lifetime they were archived from. Here the archived branch list
+  # names a later lifetime of every branch, so no archived key may reach the restored ones.
+  @branch_deduplicator_history
+  Scenario Outline: A deduplicator branch restored in another lifetime starts without the archived keys
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      {{branch_state_models}}
+      CREATE SUBSCRIPTION source_payments TO unique_payments;
+      """
+    And http payload is posted to host "backup-branch-state-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"alpha","transaction_id":"txn-1","amount":10}
+      """
+    And http payload is posted to host "backup-branch-state-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"beta","transaction_id":"txn-1","amount":10}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"alpha"} | "transaction_id":"txn-1"
+      key={"tenant":"beta"} | "transaction_id":"txn-1"
+      """
+    And the current leader node is saved as placeholder "leader"
+    When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "branch-state.nvxb" reporting JSON
+    Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
+    When the CLI describes backup archive "branch-state.nvxb" as json
+    Then the described backup has exactly 2 "deduplicator" state sections
+    Given backup archive "branch-state.nvxb" is copied to "advanced-incarnation.nvxb" with the archived branch incarnations of deduplicator "unique_payment_filter" advanced
+    And the cluster is replaced by a fresh <cluster_size> node cluster whose nodes are named "restored"
+    Then the current leader node is saved as placeholder "leader"
+    Given the restore coordinator uses remote placement in a multi-node cluster
+    When the CLI restores "domain {{domain}} --resume" from "advanced-incarnation.nvxb" on node "{{leader}}" reporting JSON
+    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 20 models
+    And the CLI restore warns "skipped deduplicator state 'unique_payment_filter'"
+    And the CLI restore warns "the archived deduplicator branch incarnation differs from the restored branch lifecycle"
+    And within "60s" node "restored-1" accepts http payload for host "backup-branch-state-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"probe","transaction_id":"probe","amount":1}
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION restored_payments TO unique_payments;
+      """
+    And http payload is posted to node "restored-1" with host "backup-branch-state-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"alpha","transaction_id":"txn-1","amount":10}
+      """
+    And http payload is posted to node "restored-1" with host "backup-branch-state-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"beta","transaction_id":"txn-1","amount":10}
+      """
+    And http payload is posted to node "restored-1" with host "backup-branch-state-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"alpha","transaction_id":"txn-1","amount":10}
+      """
+    And http payload is posted to node "restored-1" with host "backup-branch-state-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"alpha","transaction_id":"txn-2","amount":10}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"alpha"} | "transaction_id":"txn-1"
+      key={"tenant":"beta"} | "transaction_id":"txn-1"
+      key={"tenant":"alpha"} | "transaction_id":"txn-2"
       """
 
     Examples:
