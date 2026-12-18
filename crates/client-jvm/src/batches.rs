@@ -133,8 +133,8 @@ fn fields_element_decimal<'local>(
 fn digits(precision: jint, scale: jint) -> Result<(u8, u8), crate::error::Error> {
     let precision = u8::try_from(precision)
         .map_err(|_| Error::argument("precision", "must be from 1 to 76"))?;
-    let scale =
-        u8::try_from(scale).map_err(|_| Error::argument("scale", "must be from 0 to the precision"))?;
+    let scale = u8::try_from(scale)
+        .map_err(|_| Error::argument("scale", "must be from 0 to the precision"))?;
     Ok((precision, scale))
 }
 

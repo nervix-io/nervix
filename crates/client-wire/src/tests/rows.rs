@@ -693,10 +693,7 @@ fn decimal_cells_must_hold_a_value_of_their_fields_digits() {
             &rows,
             &unparametrized_schema(vec![field("price", decimal(10, 2))])
         ),
-        RowConformanceError::TypeMismatch {
-            actual: "I64",
-            ..
-        }
+        RowConformanceError::TypeMismatch { actual: "I64", .. }
     ));
     // A list element is held to the list's decimal digits.
     let rows = unparametrized_rows(&[|cells| {
@@ -1132,10 +1129,8 @@ fn decimal_type(
     precision: u8,
     scale: u8,
 ) -> WIPOffset<wire::FieldType<'static>> {
-    let decimal = wire::DecimalFieldType::create(
-        builder,
-        &wire::DecimalFieldTypeArgs { precision, scale },
-    );
+    let decimal =
+        wire::DecimalFieldType::create(builder, &wire::DecimalFieldTypeArgs { precision, scale });
     wire::FieldType::create(
         builder,
         &wire::FieldTypeArgs {
@@ -1247,14 +1242,14 @@ fn rows_display_as_json_objects_in_field_name_order_after_their_branch_key() {
         lines,
         [
             "key={\"tenant\":\"acme\",\"region\":7} \
-             payload={\"amount\":0.5,\"price\":\"-0.05\",\"rates\":[\"19.9000\",\"0.0000\"],\
-             \"secret\":\"<masked>\",\"seen_at\":\"1970-01-01T00:00:01.500+00:00\",\"tags\":[\"a\",\
-             \"b\"],\"user_id\":1}",
+             payload={\"amount\":0.5,\"price\":\"-0.05\",\"rates\":[\"19.9000\",\"0.0000\"],\"\
+             secret\":\"<masked>\",\"seen_at\":\"1970-01-01T00:00:01.500+00:00\",\"tags\":[\"a\",\\
+             "b\"],\"user_id\":1}",
             "key={\"tenant\":\"acme\",\"region\":7} \
              payload={\"amount\":0.10000000149011612,\"note\":\"say \
-             \\\"hi\\\"\\n\",\"price\":\"-0.05\",\"rates\":[\"19.9000\",\"0.0000\"],\
-             \"secret\":\"<masked>\",\"seen_at\":\"1970-01-01T00:00:01.500+00:00\",\"tags\":[\"a\",\
-             \"b\"],\"user_id\":2}",
+             \\\"hi\\\"\\n\",\"price\":\"-0.05\",\"rates\":[\"19.9000\",\"0.0000\"],\"secret\":\"\
+             <masked>\",\"seen_at\":\"1970-01-01T00:00:01.500+00:00\",\"tags\":[\"a\",\"b\"],\"\
+             user_id\":2}",
         ]
     );
 
@@ -1289,9 +1284,9 @@ fn unparametrized_rows_display_without_a_key() {
     assert_eq!(
         lines,
         [
-            "{\"amount\":-1.25,\"note\":\"\",\"price\":\"-0.05\",\"rates\":[\"19.9000\",\
-             \"0.0000\"],\"secret\":\"<masked>\",\"seen_at\":\"1970-01-01T00:00:01.500+00:00\",\
-             \"tags\":[\"a\",\"b\"],\"user_id\":3}"
+            "{\"amount\":-1.25,\"note\":\"\",\"price\":\"-0.05\",\"rates\":[\"19.9000\",\"0.0000\"\
+             ],\"secret\":\"<masked>\",\"seen_at\":\"1970-01-01T00:00:01.500+00:00\",\"tags\":[\"\
+             a\",\"b\"],\"user_id\":3}"
         ]
     );
 }

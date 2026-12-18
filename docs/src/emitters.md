@@ -1523,12 +1523,13 @@ Bare fields, `message.field`, and `input.field` read the source row. Direct emit
 
 Nervix checks these mappings against the source schema during `CREATE` and `ALTER`, before opening
 the destination. Database and Iceberg columns accept Plexus scalar, array and vector types, except a
-type the store declares rejected, alone or as a list element: every store refuses a `DURATION`, and
-Iceberg also a `U64`, with a message such as `VALUES key 'wait' is a DURATION, which POSTGRES TABLE
-declares rejected: no PostgreSQL column holds a DURATION losslessly`. OTEL fields require their documented exact
+type the store declares rejected, alone or as a list element: every store refuses a `DURATION` and
+a `DECIMAL`, and Iceberg also a `U64`, with a message such as `VALUES key 'wait' is a DURATION, which
+POSTGRES TABLE declares rejected: no PostgreSQL column holds a DURATION losslessly`. OTEL fields require their documented exact
 types. For example, an I32 source field can supply `severity_number`, while the integer literal `9`
 is inferred as I64 and is refused for that field. OTEL attributes accept supported scalar values and
-arrays or vectors of those values; no OTEL field or attribute takes a `DURATION`. `RESOURCE` entries
+arrays or vectors of those values; no OTEL field or attribute takes a `DURATION` or a `DECIMAL`.
+`RESOURCE` entries
 must be literal expressions. Mapping types are never implicitly coerced. A refused alteration
 preserves the emitter's accepted configuration.
 
@@ -1599,6 +1600,7 @@ That expression surface applies to the full Nervix internal schema type set:
 - `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`
 - `F32`, `F64`
 - `BOOL`, `STRING`, `DATETIME`, `DURATION`, `BYTES`
+- `DECIMAL<p, s>`, which expressions compare but no codec encodes yet
 
 Nested conditions and chained calls such as `contains(lower(trim(input.raw)), 'warn')` are supported
 before encoding.
@@ -4069,7 +4071,8 @@ The [ClickHouse capability reference](connector-capabilities.md#clickhouse-table
 native encodings under **VALUES held at the top level** and **VALUES held in a list**. For example,
 `U64` can use the full `UInt64` range, and `BYTES` can store a zero byte in a ClickHouse `String`
 column. `ARRAY<T>` and `VEC<T>` use native ClickHouse arrays and apply the element rules at every
-depth. The emitter refuses `DURATION`, including as a list element, when it is created or altered.
+depth. The emitter refuses `DURATION` and `DECIMAL`, including as a list element, when it is created
+or altered.
 
 Use a ClickHouse `Nullable` type where the destination should store nulls, including
 `Array(Nullable(String))` for an array with optional strings. The emitter checks that each value
@@ -4186,6 +4189,7 @@ An insert binds scalar values and list elements with their native types.
 | `BYTES` | `bytea` |
 | `DATETIME` | `timestamptz`. An instant finer than a whole microsecond rejects its row |
 | `DURATION` | Refused at `CREATE` or `ALTER`, including as a list element |
+| `DECIMAL<p, s>` | Refused at `CREATE` or `ALTER`, including as a list element |
 
 Give every `ARRAY` or `VEC` mapping a PostgreSQL array column. For example, a `VEC<BYTES>` maps
 to `bytea[]` and each element preserves its original octets. A nested list can have up to six
@@ -4517,6 +4521,7 @@ is UTC.
 | `BYTES` | The original octets |
 | `DATETIME` | Native MySQL datetime at whole-microsecond precision; a finer value refuses its row |
 | `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
+| `DECIMAL<p, s>`, alone or as a list element | Refused when the emitter is created or altered |
 | `ARRAY`, `VEC` | JSON text, recursively; byte elements use padded base64 and datetime elements use RFC 3339 strings; null elements become JSON `null`, and a NaN or infinite element, which JSON cannot carry, refuses its row |
 
 Other Arrow representations are outside the declared direct-value contract. Mapped expressions
@@ -4653,6 +4658,7 @@ inside arrays, and BSON field order follows `VALUES` order.
 | `BYTES` | Binary with the Generic subtype |
 | `DATETIME` | Date in whole Unix milliseconds; an instant with finer digits refuses its row |
 | `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
+| `DECIMAL<p, s>`, alone or as a list element | Refused when the emitter is created or altered |
 | `ARRAY`, `VEC` | Array, with each element mapped by this table |
 
 These integer widths and native dates are the current encoding contract. Recreate collections
@@ -5084,7 +5090,7 @@ a value it does not hold](#values-a-store-does-not-hold). Write `date_trunc('mic
 in `VALUES` to store it at a whole microsecond. An integer that Iceberg holds in a wider integer keeps
 its value: `I8`, `U8`, `I16` and `U16` write an `int` column and `U32` writes a `long` column. Iceberg
 has no unsigned 64-bit type, so a `U64`, alone or as a list element, is refused when the emitter is
-created or altered, and so is a `DURATION`.
+created or altered, and so are a `DURATION` and a `DECIMAL`.
 An `ARRAY` value writes an Iceberg list of its elements, and `BYTES` writes a `binary` column.
 
 Every commit matches the mapped columns against the table's schema as that commit finds it, by the

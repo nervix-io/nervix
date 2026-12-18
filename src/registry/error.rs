@@ -654,8 +654,8 @@ pub(crate) enum RegistryError {
     /// The guest protocol has no `DECIMAL` type, so a WASM processor whose input or output schema
     /// holds one, alone or as a list element, is refused before its guest is loaded.
     #[error(
-        "WASM processor '{processor}' in domain '{domain}' cannot pass DECIMAL field '{field}' \
-         to its guest: a WASM guest does not read or write a DECIMAL"
+        "WASM processor '{processor}' in domain '{domain}' cannot pass DECIMAL field '{field}' to \
+         its guest: a WASM guest does not read or write a DECIMAL"
     )]
     WasmDecimalField {
         domain: DomainName,

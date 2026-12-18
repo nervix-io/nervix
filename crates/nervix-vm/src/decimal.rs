@@ -65,9 +65,7 @@ impl DecimalOperand<'_> {
     /// The unscaled value at `row`, widened to 256 bits.
     fn wide_value(self, row: usize) -> i256 {
         match self {
-            Self::Narrow { values, .. } => {
-                i256::from_i128(values.array().value(values.index(row)))
-            }
+            Self::Narrow { values, .. } => i256::from_i128(values.array().value(values.index(row))),
             Self::Wide { values, .. } => values.array().value(values.index(row)),
         }
     }

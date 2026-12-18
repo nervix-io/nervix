@@ -67,9 +67,7 @@ impl DecimalDigits {
         let Some(precision) = in_range else {
             return Err(DigitsRefusal::Precision { precision });
         };
-        let within_precision = u8::try_from(scale)
-            .ok()
-            .filter(|scale| *scale <= precision);
+        let within_precision = u8::try_from(scale).ok().filter(|scale| *scale <= precision);
         let Some(scale) = within_precision else {
             return Err(DigitsRefusal::Scale { precision, scale });
         };
@@ -419,8 +417,8 @@ pub enum TextRefusal {
     nervix_lint,
     nervix::error_boundary(
         outcome,
-        reason = "reading an unscaled value's bytes is a pure conversion that refuses them without \
-                  echoing them"
+        reason = "reading an unscaled value's bytes is a pure conversion that refuses them \
+                  without echoing them"
     )
 )]
 pub enum BytesRefusal {
@@ -446,12 +444,7 @@ pub fn compare_unscaled(left: i256, left_scale: u8, right: i256, right_scale: u8
 
 /// [`compare_unscaled`] for two unscaled values that 128 bits hold, comparing them without widening
 /// when their scales agree.
-pub fn compare_unscaled_i128(
-    left: i128,
-    left_scale: u8,
-    right: i128,
-    right_scale: u8,
-) -> Ordering {
+pub fn compare_unscaled_i128(left: i128, left_scale: u8, right: i128, right_scale: u8) -> Ordering {
     if left_scale == right_scale {
         return left.cmp(&right);
     }

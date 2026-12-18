@@ -31,9 +31,9 @@ use arch_into::ArchInto as _;
 use arrow_array::{
     Array, ArrowNativeTypeOp, BooleanArray, Float64Array, Int64Array, PrimitiveArray, StringArray,
     types::{
-        ArrowPrimitiveType, Decimal128Type, Decimal256Type, DurationNanosecondType, Float32Type, Float64Type, Int8Type, Int16Type,
-        Int32Type, Int64Type, TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type,
-        UInt64Type,
+        ArrowPrimitiveType, Decimal128Type, Decimal256Type, DurationNanosecondType, Float32Type,
+        Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, TimestampNanosecondType, UInt8Type,
+        UInt16Type, UInt32Type, UInt64Type,
     },
 };
 use arrow_buffer::NullBuffer;

@@ -127,9 +127,9 @@ pub(crate) fn cell(
                     "a DECIMAL cell belongs to a field of another type",
                 ));
             };
-            let value = value
-                .value(ty)
-                .map_err(|refusal| Error::new(ruby.exception_arg_error(), format!("{refusal:#}")))?;
+            let value = value.value(ty).map_err(|refusal| {
+                Error::new(ruby.exception_arg_error(), format!("{refusal:#}"))
+            })?;
             self::decimal(ruby, value)?
         }
         CellView::List(items) => {

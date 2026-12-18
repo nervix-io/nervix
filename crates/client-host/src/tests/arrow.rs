@@ -221,12 +221,11 @@ fn decimal_words(arbitrary: &mut Arbitrary<'_>, decimal: DecimalType, count: usi
     let mut words = Vec::with_capacity(count * decimal.width().bytes());
     for _ in 0..count {
         let value = arbitrary.decimal_value(decimal);
-        words.extend_from_slice(&crate::HostDecimal::of_words(
-            value.to_le_bytes().as_slice(),
-            decimal,
-        )
-        .assured("a generated value's little-endian words are native on every test target")
-        .words());
+        words.extend_from_slice(
+            &crate::HostDecimal::of_words(value.to_le_bytes().as_slice(), decimal)
+                .assured("a generated value's little-endian words are native on every test target")
+                .words(),
+        );
     }
     words
 }
@@ -507,15 +506,18 @@ fn decimal_rows(decimal: DecimalType, unscaled: i256) -> RecordBatch {
         ),
     };
     let fields = [field("price", ParseAsType::Decimal(decimal))];
-    RecordBatch::try_new(StdArc::new(SchemaField::arrow_schema(&fields)), vec![column])
-        .assured("one decimal column makes one batch")
+    RecordBatch::try_new(
+        StdArc::new(SchemaField::arrow_schema(&fields)),
+        vec![column],
+    )
+    .assured("one decimal column makes one batch")
 }
 
 #[test]
 fn a_decimal_value_with_more_digits_than_its_field_is_refused_before_it_is_sent() {
     for (precision, scale) in [(10_u8, 2_u8), (40, 4)] {
-        let decimal = DecimalType::new(u64::from(precision), u64::from(scale))
-            .assured("valid test digits");
+        let decimal =
+            DecimalType::new(u64::from(precision), u64::from(scale)).assured("valid test digits");
         let schema = Schema::of_fields(vec![field("price", ParseAsType::Decimal(decimal))]);
         let largest = DecimalValue::read(
             &format!("{}{}", "9".repeat(usize::from(precision - scale)), ""),
@@ -530,8 +532,12 @@ fn a_decimal_value_with_more_digits_than_its_field_is_refused_before_it_is_sent(
         let words = crate::HostDecimal::of_words(largest.to_le_bytes().as_slice(), decimal)
             .assured("the largest value is a value of its digits")
             .words();
-        builder.fixed(0, 0, &words).assured("the largest value fits");
-        builder.finish().assured("a batch of the largest value builds");
+        builder
+            .fixed(0, 0, &words)
+            .assured("the largest value fits");
+        builder
+            .finish()
+            .assured("a batch of the largest value builds");
         let mut builder = BatchBuilder::new(schema.clone(), 1);
         let mut wider = too_wide.to_le_bytes()[..decimal.width().bytes()].to_vec();
         if cfg!(target_endian = "big") {
@@ -545,12 +551,18 @@ fn a_decimal_value_with_more_digits_than_its_field_is_refused_before_it_is_sent(
             .err()
             .assured("a value of one digit more is refused");
         assert_eq!(refused.kind(), FailureKind::InvalidArgument);
-        assert!(refused.message().contains("more digits than"), "{refused:?}");
+        assert!(
+            refused.message().contains("more digits than"),
+            "{refused:?}"
+        );
         // A host's Arrow data is held to the same digits.
         let refused = Batch::conform(decimal_rows(decimal, too_wide), schema.clone())
             .err()
             .assured("imported data with one digit more is refused");
-        assert!(refused.message().contains("more digits than"), "{refused:?}");
+        assert!(
+            refused.message().contains("more digits than"),
+            "{refused:?}"
+        );
         Batch::conform(decimal_rows(decimal, largest.unscaled()), schema)
             .assured("imported data of the largest value conforms");
     }

@@ -20,7 +20,8 @@ impl Arbitrary<'_> {
             _ => self.entropy().between(1..=max),
         };
         let scale = self.entropy().boundary_biased(0..=precision);
-        DecimalType::new(precision, scale).verified("the precision and scale drawn are within the bounds")
+        DecimalType::new(precision, scale)
+            .verified("the precision and scale drawn are within the bounds")
     }
 
     /// A value of `decimal`: its largest or smallest, zero, one unit either side of zero, a power of
@@ -28,7 +29,9 @@ impl Arbitrary<'_> {
     pub fn decimal_value(&mut self, decimal: DecimalType) -> DecimalValue {
         let digits = decimal.digits();
         let bound = ten_to(u32::from(digits.precision()));
-        let largest = bound.checked_sub(i256::ONE).assured("ten to a power is positive");
+        let largest = bound
+            .checked_sub(i256::ONE)
+            .assured("ten to a power is positive");
         let unscaled = match self.entropy().byte() % 7 {
             0 => largest,
             1 => largest.wrapping_neg(),
@@ -52,7 +55,8 @@ impl Arbitrary<'_> {
                     .assured("a remainder by a positive power of ten never overflows")
             }
         };
-        DecimalValue::new(unscaled, digits).verified("every unscaled value drawn is below ten to the precision")
+        DecimalValue::new(unscaled, digits)
+            .verified("every unscaled value drawn is below ten to the precision")
     }
 
     /// A scalar type of any kind: each type without parameters, and a `DECIMAL` of drawn digits.

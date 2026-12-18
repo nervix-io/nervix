@@ -1553,13 +1553,20 @@ expiry of a branch, and a window whose routes are all gone, clear rows the windo
 
 An internal type reaches every layer that lists the types, and a statement Nervix accepts must not
 fail later in a corner that forgot it. Treat this as the checklist for a new internal type, the
-way `DURATION` was added. Every step lands in the same change, except that a boundary may first
-refuse the type and carry it in a later change, as the codecs, WASM guests and UDFs did.
+way `DURATION` and `DECIMAL` were added. Every step lands in the same change, except that a
+boundary may first refuse the type and carry it in a later change, as the codecs, WASM guests and
+UDFs did for `DURATION` and do for `DECIMAL`.
 
-1. **Vocabulary.** Add the `ParseAsType` variant, its place in `scalar_variants()`, its `Display`
-   and canonical spelling, and its one Arrow data type in `arrow_data_type()`. A value of the type
-   that crosses layers as a scalar, such as a literal, a branch key field or a binding, is one
-   semantic vocabulary type, as `DurationValue` is, never a raw integer.
+1. **Vocabulary.** Add the `ParseAsType` variant, its `ScalarKind`, its `Display` and canonical
+   spelling, and its one Arrow data type in `arrow_data_type()`. A value of the type that crosses
+   layers as a scalar, such as a literal, a branch key field or a binding, is one semantic
+   vocabulary type, as `DurationValue` and `DecimalValue` are, never a raw integer. A type with
+   parameters, as `DECIMAL<p, s>` is, holds them checked in the variant, so no Model holds digits
+   outside its bounds, and its `ScalarKind` names the kind apart from the parameters: an editor
+   offers the kind and asks for the parameters, a generator draws them, and a list of every type
+   without parameters is `ScalarKind::parameterless`. Two parameterizations are two types, and the
+   reverse Arrow mapping reads the parameters back and refuses an Arrow type no parameterization
+   is.
 2. **Language.** Add the type keyword to the shared token definition, the schema type parser and the
    types an expression may declare in a cast or a JSON read. A literal for the type is one shared
    grammar primitive, read by expressions, relay bindings and the branch selection of a state read
@@ -1577,11 +1584,17 @@ refuse the type and carry it in a later change, as the codecs, WASM guests and U
    comparisons, its place in the ordered types if it orders, its set elements, list item
    selection and extremes, window ordering, and the conversions it performs or refuses. Decide
    every catch-all arm the type would otherwise fall into in silence: a generic array, the cast
-   kernel, a JSON target.
+   kernel, a JSON target. A register type with parameters carries them, and a register bank that
+   stores two Arrow widths, as a decimal's 128 and 256 bits do, admits each array by the width its
+   parameters choose. Arrow counts a decimal as a number, so every rule that asks
+   `DataType::is_numeric` decides decimals explicitly before it.
 5. **Runtime values.** Add the `RuntimeValue` variant with its remote, serializable, backup and
    key-text forms, its retained size, the reverse Arrow mapping, the IPC field layouts a peer's
    stream is held to, the client Row encoder, deduplication and reorder key parts, and window
-   argument values. Add it to the projection of runtime values into a program's input columns, which
+   argument values. A payload wider than every existing variant is boxed, as a decimal's is, so no
+   existing type's value, key or message grows. When Arrow builds the type's column without
+   checking its values, as it does a decimal's digits, every decoder of a stream the node did not
+   write checks them before any owner reads one. Add it to the projection of runtime values into a program's input columns, which
    is how a program reads it from materialized state, a branch key or a lookup: a type missing there
    compiles and then fails every message.
 6. **Decisions.** Every boundary either carries the type in a representation it declares or refuses
@@ -1600,9 +1613,11 @@ refuse the type and carry it in a later change, as the codecs, WASM guests and U
      operations that mean something for the type and their per-row errors.
 8. **Clients.** Add the session cell to `session.fbs`, its row views and its text and JSON
    renderings, the host `FieldType`, every binding with its typed stub and the C header, every
-   conformance probe and host suite, the conformance ledger and the client-wire corpus. The web
-   console's schema and UDF editors list `scalar_variants()`; check the forms that offer a choice by
-   type.
+   conformance probe and host suite, the conformance ledger and the client-wire corpus. A type
+   with parameters names them in the field type, not in each cell, so a cell never contradicts its
+   schema, and a host declares such a field with its parameters. The web console's schema and UDF
+   editors list `ScalarKind::ALL`, asking for the parameters of a kind that has them; check the
+   forms that offer a choice by type.
 9. **Generators and properties.** Add the type to every generator in `nervix-arbitrary` and to the
    generators and oracles that enumerate the value variants themselves (interconnect, backup,
    runtime-state, generated-batch and client properties), keep it out of the domains of the

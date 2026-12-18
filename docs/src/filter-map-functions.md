@@ -268,6 +268,7 @@ names:
 | `BYTES` | `Binary` |
 | `DATETIME` | `Datetime`, or `Timestamp(Nanosecond, Some("+00:00"))` |
 | `DURATION` | `Duration`, or `Duration(Nanosecond)` |
+| `DECIMAL<p, s>` | `DECIMAL<p, s>`, or `Decimal128(p, s)` up to 38 digits and `Decimal256(p, s)` above |
 | `ARRAY`, `VEC` | `FixedSizeList(...)`, `List(...)`, or `Generic` |
 
 ## Literals
@@ -475,8 +476,14 @@ A simple `CASE`, `IN`, and `nullif(a, b)` use the same equality rule. Use the
 [array and vector functions](#array-and-vector-functions) to compare elements of `ARRAY` and `VEC`.
 
 The ordering comparisons `<`, `<=`, `>`, and `>=` accept two numeric, `STRING`, `DATETIME`, or
-`DURATION` operands of the same exact type. A shorter duration orders before a longer one.
-An ordering comparison with a null operand returns null.
+`DURATION` operands of the same exact type, or two `DECIMAL` operands of any digits. A shorter
+duration orders before a longer one. An ordering comparison with a null operand returns null.
+
+Decimals are the one exception to the exact-type rule of comparisons: `=`, `!=`, `<`, `<=`, `>`,
+`>=` and `IS [NOT] DISTINCT FROM` compare two decimals of any digits by their numbers, exactly, so
+`19.9` of a `DECIMAL<10, 1>` equals `19.90` of a `DECIMAL<40, 4>`. A decimal and a number of
+another kind, a float or an integer, are refused with `binary operator '…' requires matching
+operand types`. See [Decimals](schemas-and-codecs.md#decimals).
 
 - `BYTES` values compare octet by octet. `STRING` values compare by Unicode code point,
   which is also the order of their UTF-8 bytes. String comparison is case-sensitive.
@@ -513,8 +520,11 @@ produced by a tolerant conversion is a valid member. A failing conversion such a
 `CAST::<U8>(300)` refuses the statement. To test a value against other fields, compare it
 with `=` and combine the comparisons with `OR`.
 
-The operand may be a bare `NULL` or have any numeric type, `BOOL`, `STRING`, `DATETIME`, or
-`DURATION`. The operand and every element with a declared type must share that exact type.
+The operand may be a bare `NULL` or have any numeric type, `BOOL`, `STRING`, `DATETIME`,
+`DURATION`, or `DECIMAL`. The operand and every element with a declared type must share that exact
+type, except that a decimal operand takes decimal elements of any digits, each compared by its
+number; no literal writes a decimal, so a decimal set holds only `NULL` until a constant decimal
+can be written.
 Integer literals are `I64` and float literals `F64`, so a set tested against an `I32` or `F32` value
 casts each numeric element, as in `input.priority IN (CAST::<I32>(1), CAST::<I32>(2), NULL)`.
 
@@ -532,8 +542,9 @@ elements still costs each message one lookup.
 
 `x BETWEEN low AND high` is `x >= low AND x <= high` with `x` computed once, so an operand that fails
 reports its error once. The operand and both bounds must have one exact type: any numeric type,
-`STRING`, `DATETIME`, or `DURATION`, the types `<` orders. Both bounds are inclusive, and a range whose low bound
-is above its high bound holds no value; the bounds are never swapped.
+`STRING`, `DATETIME`, or `DURATION`, the types `<` orders, or decimals of any digits, which compare
+by their numbers. Both bounds are inclusive, and a range whose low bound is above its high bound
+holds no value; the bounds are never swapped.
 
 Nulls follow `AND`: a null operand makes the result null, and a null bound makes it null unless the
 comparison with the other bound is false, which makes it false. NaN lies in no range, so `BETWEEN`
@@ -552,7 +563,11 @@ result null. Integer literals are `I64`, so `input.count + 1` over a `U32` field
 `binary operator Add requires matching operand types, found UInt32 and Int64`; write
 `input.count + CAST::<U32>(1)`. `+` does not join text, which [`concat`](#string-functions) does. A
 `DURATION` and a `DATETIME` take only the operators [Duration And Datetime
-Arithmetic](#duration-and-datetime-arithmetic) lists.
+Arithmetic](#duration-and-datetime-arithmetic) lists. A `DECIMAL` takes comparisons only: an
+arithmetic operator, a numeric or rounding function, an aggregate, or a list arithmetic function
+over a decimal is refused, an operator with `operator Add is not valid for Decimal128(10, 2) and
+Decimal128(10, 2): a DECIMAL takes comparisons only` and a function with its numeric-input
+refusal.
 
 Arithmetic is checked. An operation whose result its type cannot hold reports a per-message error
 and yields null for that message, instead of wrapping, saturating, or producing NaN or an infinity.
@@ -688,7 +703,11 @@ use `PARSE`. Parsing a value that already has a type other than `STRING` asks yo
 Conversions between `BOOL` and `DATETIME`, and `PARSE` with a `STRING` result, are refused.
 A `BYTES` value only converts to itself. Use the bytes functions to read or write an encoding.
 A `DURATION` only converts to itself. [Durations As Whole Units](#durations-as-whole-units)
-describes the functions that convert between a duration and a count of units.
+describes the functions that convert between a duration and a count of units. A `DECIMAL` only
+converts to its own exact type, digits included: every other `CAST`, `TRY_CAST`, `PARSE` or
+`TRY_PARSE` with a decimal value or target, a list's elements included, is refused with `a DECIMAL
+converts to no other type and to no DECIMAL of other digits, and no other type converts to a
+DECIMAL`.
 
 ### Where The Type Comes From
 
@@ -892,8 +911,9 @@ three and every fixed length is from 1 to 2,147,483,647. JSON has no date or byt
 explicitly`; read the text as a `STRING` and convert it with [`parse_datetime`](#reading-text) or
 [`base64_decode`](#bytes-encodings-and-hashes). JSON has no duration either, and no function reads
 one from text, so `DURATION`, including as an element, rejects the statement with `JSON_VALUE cannot
-read DURATION, which no JSON value is`. A value is never converted between kinds: a number is
-not read as text, and text is not read as a number.
+read DURATION, which no JSON value is`. A `DECIMAL`, including as an element, rejects the
+statement with `DECIMAL<p, s>, which a JSON read does not produce`. A value is never converted
+between kinds: a number is not read as text, and text is not read as a number.
 
 | Declared type | Reads | Fails for |
 | --- | --- | --- |

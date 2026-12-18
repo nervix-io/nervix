@@ -33,8 +33,8 @@ use apache_avro::{
 use arch_into::ArchInto as _;
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Decimal256Array,
-    DurationNanosecondArray, FixedSizeListArray, Float32Array, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, ListArray, RecordBatch, RecordBatchOptions, StringArray,
+    DurationNanosecondArray, FixedSizeListArray, Float32Array, Float64Array, Int8Array, Int16Array,
+    Int32Array, Int64Array, ListArray, RecordBatch, RecordBatchOptions, StringArray,
     TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
     builder::{
         ArrayBuilder, BinaryBuilder, BooleanBuilder, Decimal128Builder, Decimal256Builder,
@@ -94,11 +94,11 @@ mod batch_container;
 mod bounded_encoding_properties;
 mod cbor;
 mod client_batch;
-mod decimal_digits;
 #[cfg(test)]
 pub(crate) mod codec_properties;
 #[cfg(test)]
 pub(crate) mod crafted_streams;
+mod decimal_digits;
 mod duration;
 #[cfg(test)]
 mod duration_codec_properties;
@@ -3293,9 +3293,9 @@ impl RuntimeValue {
     fn remote_decimal(
         decimal: &RemoteDecimal,
     ) -> error_stack::Result<DecimalValue, RemoteRuntimeValueError> {
-        decimal
-            .value()
-            .map_err(|refusal| Report::new(refusal).change_context(RemoteRuntimeValueError::Decimal))
+        decimal.value().map_err(|refusal| {
+            Report::new(refusal).change_context(RemoteRuntimeValueError::Decimal)
+        })
     }
 
     /// The elements of a remote array or list, in their order.
@@ -3525,11 +3525,14 @@ impl TryFrom<SerializableRuntimeValue> for RuntimeValue {
             SerializableRuntimeValue::Decimal(decimal) => {
                 let digits = DecimalType::new(decimal.precision.into(), decimal.scale.into())
                     .map_err(|refusal| {
-                        Report::new(refusal).change_context(RuntimeSchemaError::InvalidRuntimeDecimal)
+                        Report::new(refusal)
+                            .change_context(RuntimeSchemaError::InvalidRuntimeDecimal)
                     })?;
-                let value = DecimalValue::read(&decimal.value, digits.digits()).map_err(|refusal| {
-                    Report::new(refusal).change_context(RuntimeSchemaError::InvalidRuntimeDecimal)
-                })?;
+                let value =
+                    DecimalValue::read(&decimal.value, digits.digits()).map_err(|refusal| {
+                        Report::new(refusal)
+                            .change_context(RuntimeSchemaError::InvalidRuntimeDecimal)
+                    })?;
                 Ok(Self::Decimal(Box::new(value)))
             }
             SerializableRuntimeValue::F32(v) => Ok(Self::F32(OrderedFloat(v))),

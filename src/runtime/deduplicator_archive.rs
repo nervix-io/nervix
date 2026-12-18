@@ -815,8 +815,8 @@ mod tests {
                         values.push(Some(i128::from(entropy.any_i64() % 10_000_000_000)));
                     }
                 }
-                let array = arrow_array::Decimal128Array::from(values)
-                    .with_data_type(data_type.clone());
+                let array =
+                    arrow_array::Decimal128Array::from(values).with_data_type(data_type.clone());
                 let array: ArrayRef = StdArc::new(array);
                 array
             }
@@ -831,8 +831,8 @@ mod tests {
                         ))));
                     }
                 }
-                let array = arrow_array::Decimal256Array::from(values)
-                    .with_data_type(data_type.clone());
+                let array =
+                    arrow_array::Decimal256Array::from(values).with_data_type(data_type.clone());
                 let array: ArrayRef = StdArc::new(array);
                 array
             }

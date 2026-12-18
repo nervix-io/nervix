@@ -131,7 +131,9 @@ pub enum UdfError {
     #[error("Roto entry signature is invalid: {0}")]
     Signature(String),
     /// An argument of a `DECIMAL` type, which no Roto column bridge reads.
-    #[error("UDF '{name}' cannot take DECIMAL argument '{argument}': a UDF does not read a DECIMAL")]
+    #[error(
+        "UDF '{name}' cannot take DECIMAL argument '{argument}': a UDF does not read a DECIMAL"
+    )]
     DecimalArgument { name: String, argument: String },
     /// A `DECIMAL` result, which no Roto column bridge writes.
     #[error("UDF '{name}' cannot return a DECIMAL: a UDF does not write a DECIMAL")]

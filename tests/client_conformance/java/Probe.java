@@ -2,6 +2,9 @@
 // Direct frame buffers retain their native event through slice/duplicate chains.
 import io.nervix.client.Nervix;
 import java.lang.ref.WeakReference;
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.math.RoundingMode;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -51,15 +54,59 @@ public final class Probe {
         try { call.run(); } catch (Nervix.ClientException failure) { return failure; }
         throw new IllegalStateException("a call succeeded where it had to fail");
     }
-    record Field(String name, String type, boolean nullable, boolean sensitive) {
+    /** The report's spelling of a decimal type. */
+    static String decimalType(Nervix.Digits digits) {
+        return "DECIMAL<" + digits.precision() + "," + digits.scale() + ">";
+    }
+    /** The unscaled integer of the native-order words at {@code offset}. */
+    static BigInteger unscaled(byte[] words, int offset, int width) {
+        boolean little = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
+        byte[] bigEndian = new byte[width];
+        for (int position = 0; position < width; position++) {
+            bigEndian[position] = words[offset + (little ? width - 1 - position : position)];
+        }
+        return new BigInteger(bigEndian);
+    }
+    /** A decimal as the report spells it: the hex of its unscaled integer, two's complement from the least significant byte. */
+    static String renderDecimal(byte[] words, int offset, int width) {
+        byte[] bigEndian = unscaled(words, offset, width).toByteArray();
+        byte[] little = new byte[width];
+        byte sign = bigEndian[0] < 0 ? (byte) 0xff : 0;
+        for (int position = 0; position < width; position++) {
+            int source = bigEndian.length - 1 - position;
+            little[position] = source >= 0 ? bigEndian[source] : sign;
+        }
+        return "decimal:" + HexFormat.of().formatHex(little);
+    }
+    /** The unscaled words of {@code value} under {@code digits}, in native byte order, as a batch builder takes them. */
+    static byte[] decimalWords(BigDecimal value, Nervix.Digits digits) {
+        byte[] bigEndian = value.setScale(digits.scale(), RoundingMode.UNNECESSARY).unscaledValue().toByteArray();
+        int width = digits.width();
+        boolean little = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
+        byte sign = bigEndian[0] < 0 ? (byte) 0xff : 0;
+        byte[] words = new byte[width];
+        for (int position = 0; position < width; position++) {
+            int source = bigEndian.length - 1 - position;
+            words[little ? position : width - 1 - position] = source >= 0 ? bigEndian[source] : sign;
+        }
+        return words;
+    }
+    /** Whether a BigDecimal the binding read is exactly the value its copied words hold. */
+    static boolean sameDecimal(BigDecimal value, byte[] words, int offset, Nervix.Digits digits) {
+        return value != null && value.scale() == digits.scale()
+            && value.unscaledValue().equals(unscaled(words, offset, digits.width()));
+    }
+    record Field(String name, String type, boolean nullable, boolean sensitive, Nervix.Digits digits) {
         String line(String prefix) {
-            return prefix + " " + name + " " + type + " " + (nullable ? "nullable" : "required") + " "
-                + (sensitive ? "sensitive" : "public");
+            return prefix + " " + name + " " + (digits == null ? type : decimalType(digits)) + " "
+                + (nullable ? "nullable" : "required") + " " + (sensitive ? "sensitive" : "public");
         }
     }
     record Schema(List<Field> fields, List<Field> keyFields, String parametrizer) {}
     static List<Field> fields(Nervix.Schema schema, Nervix.Part part) {
-        return schema.fields(part).stream().map(f -> new Field(f.name(), f.type().name(), f.nullable(), f.sensitive())).toList();
+        return schema.fields(part).stream()
+            .map(f -> new Field(f.name(), f.type().name(), f.nullable(), f.sensitive(), f.levels().getFirst().digits()))
+            .toList();
     }
     record Outcome(Nervix.Outcome handle) {
         String disposition() { return lower(handle.disposition()); }
@@ -126,7 +173,18 @@ public final class Probe {
         List<String> column(Nervix.Part part, int index, Field field, int cells) {
             byte[] states = handle.states(part, index);
             List<String> rendered;
-            if (field.type().equals("STRING") || field.type().equals("BYTES")) {
+            if (field.digits() != null) {
+                byte[] words = handle.fixed(part, index);
+                BigDecimal[] typed = handle.decimals(part, index);
+                int width = field.digits().width();
+                rendered = new ArrayList<>();
+                for (int row = 0; row < cells; row++) {
+                    if (states[row] == CELL_VALUE) {
+                        require(sameDecimal(typed[row], words, row * width, field.digits()), "a decimal differs from its bulk copy");
+                    } else require(typed[row] == null, "a decimal without a value reads as one");
+                    rendered.add(renderDecimal(words, row * width, width));
+                }
+            } else if (field.type().equals("STRING") || field.type().equals("BYTES")) {
                 Nervix.Varlen copied = handle.varlen(part, index);
                 rendered = variable(field.type(), copied);
                 for (int row = 0; row < cells; row++) if (states[row] == CELL_VALUE) {
@@ -514,8 +572,10 @@ public final class Probe {
         report("CHECKS ok");
     }
 
-    /** One level of a field's type, as a host names it. */
-    record Level(String type, int length) {}
+    /** One level of a field's type, as a host names it; {@code digits} names a DECIMAL level's precision and scale. */
+    record Level(String type, int length, Nervix.Digits digits) {
+        Level(String type, int length) { this(type, length, null); }
+    }
 
     /** One field the probe expects an endpoint to have. */
     record FieldSpec(String name, List<Level> levels, boolean nullable, boolean sensitive) {}
@@ -550,8 +610,13 @@ public final class Probe {
                 new FieldSpec("spans", List.of(new Level("LIST", 0), new Level("FIXED_LIST", 2),
                         new Level("DATETIME", 0)), true, false),
                 scalar("secret", "STRING", false, true),
-                scalar("wait", "DURATION", false, false));
+                scalar("wait", "DURATION", false, false),
+                new FieldSpec("price", List.of(new Level("DECIMAL", 0, PRICE)), false, false),
+                new FieldSpec("notional", List.of(new Level("DECIMAL", 0, NOTIONAL)), true, false));
     }
+
+    /** The digits of the probe's 128-bit {@code price} and 256-bit {@code notional}. */
+    static final Nervix.Digits PRICE = new Nervix.Digits(10, 2), NOTIONAL = new Nervix.Digits(40, 4);
 
     /** One row of an input batch, as the probe's application holds it. */
     static final class Row {
@@ -568,6 +633,8 @@ public final class Probe {
         List<long[]> spans;
         String secret = "s";
         long wait;
+        BigDecimal price = new BigDecimal("0.00");
+        BigDecimal notional;
 
         static Row plain(int id, String tenant) {
             Row row = new Row();
@@ -603,6 +670,8 @@ public final class Probe {
         first.spans = List.of(new long[] {Long.MIN_VALUE, Long.MAX_VALUE});
         first.secret = "s1";
         first.wait = Long.MAX_VALUE;
+        first.price = new BigDecimal("99999999.99");
+        first.notional = new BigDecimal("999999999999999999999999999999999999.9999");
 
         Row second = Row.plain(2, "acme");
         second.i8v = -128;
@@ -617,6 +686,8 @@ public final class Probe {
         second.maybe = 0L;
         second.secret = "s2";
         second.wait = Long.MIN_VALUE;
+        second.price = new BigDecimal("-99999999.99");
+        second.notional = new BigDecimal("-999999999999999999999999999999999999.9999");
 
         Row third = Row.plain(3, "acme");
         third.u8v = 1;
@@ -637,6 +708,7 @@ public final class Probe {
         third.spans = List.of();
         third.secret = "s3";
         third.wait = 1;
+        third.price = new BigDecimal("19.99");
         return List.of(first, second, third);
     }
 
@@ -705,6 +777,11 @@ public final class Probe {
                 case "flag" -> values.put(row.flag ? 1 : 0, 1);
                 case "at" -> values.put(row.at, 8);
                 case "wait" -> values.put(row.wait, 8);
+                case "price" -> values.put(decimalWords(row.price, PRICE));
+                case "notional" -> {
+                    states.put(row.notional == null ? CELL_NULL : CELL_VALUE, 1);
+                    values.put(decimalWords(row.notional == null ? BigDecimal.ZERO : row.notional, NOTIONAL));
+                }
                 case "tenant", "secret" -> {
                     byte[] value = bytes(name.equals("tenant") ? row.tenant : row.secret);
                     column.varlen = true;
@@ -778,6 +855,9 @@ public final class Probe {
                 return "ARRAY<" + typeText(levels.subList(end, levels.size())) + ", "
                         + String.join(", ", dimensions) + ">";
             }
+            if (kind.equals("DECIMAL")) {
+                return decimalType(levels.get(0).digits());
+            }
             return kind;
         }
 
@@ -792,15 +872,20 @@ public final class Probe {
         try {
             for (FieldSpec spec : specs) {
                 Level first = spec.levels().getFirst();
-                fields.add(spec.name(), Nervix.FieldType.valueOf(first.type()), first.length(), spec.nullable(), spec.sensitive());
-                for (Level level : spec.levels().subList(1, spec.levels().size())) fields.element(Nervix.FieldType.valueOf(level.type()), level.length());
+                if (first.digits() != null) {
+                    fields.addDecimal(spec.name(), first.digits().precision(), first.digits().scale(), spec.nullable(), spec.sensitive());
+                } else fields.add(spec.name(), Nervix.FieldType.valueOf(first.type()), first.length(), spec.nullable(), spec.sensitive());
+                for (Level level : spec.levels().subList(1, spec.levels().size())) {
+                    if (level.digits() != null) fields.elementDecimal(level.digits().precision(), level.digits().scale());
+                    else fields.element(Nervix.FieldType.valueOf(level.type()), level.length());
+                }
             }
             return fields;
         } catch (Throwable failure) { fields.close(); throw failure; }
     }
     static List<Reported> reported(Nervix.Schema schema) {
         return schema.fields(Nervix.Part.ROWS).stream().map(f -> {
-            List<Level> levels = f.levels().stream().map(l -> new Level(l.type().name(), Math.toIntExact(l.length()))).toList();
+            List<Level> levels = f.levels().stream().map(l -> new Level(l.type().name(), Math.toIntExact(l.length()), l.digits())).toList();
             require(levels.getFirst().type().equals(f.type().name()), "a field type differs from its first level");
             return new Reported(f.name(), levels, f.nullable(), f.sensitive());
         }).toList();
@@ -833,8 +918,20 @@ public final class Probe {
                 lists.add(shape.type().equals("LIST") ? new Shape(handle.offsets(index, level), 0) : new Shape(null, shape.length()));
             }
             String kind = field.levels().get(inner).type();
-            List<String> leaves = kind.equals("STRING") || kind.equals("BYTES") ? variable(kind, handle.varlen(index, inner))
-                : scalars(kind, handle.fixed(index, inner), handle.cells(index, inner));
+            List<String> leaves;
+            if (kind.equals("DECIMAL")) {
+                Nervix.Digits digits = field.levels().get(inner).digits();
+                byte[] words = handle.fixed(index, inner);
+                BigDecimal[] typed = handle.decimals(index, inner);
+                int width = digits.width();
+                leaves = new ArrayList<>();
+                for (int cell = 0; cell < handle.cells(index, inner); cell++) {
+                    boolean held = inner > 0 || states[cell] != CELL_NULL;
+                    require(!held || sameDecimal(typed[cell], words, cell * width, digits), "a decimal differs from its bulk copy");
+                    leaves.add(renderDecimal(words, cell * width, width));
+                }
+            } else if (kind.equals("STRING") || kind.equals("BYTES")) leaves = variable(kind, handle.varlen(index, inner));
+            else leaves = scalars(kind, handle.fixed(index, inner), handle.cells(index, inner));
             List<String> values = new ArrayList<>();
             for (int row = 0; row < rows; row++) values.add(states[row] == CELL_NULL ? "null" : render(lists, leaves, 0, row));
             return values;

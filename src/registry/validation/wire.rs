@@ -1726,7 +1726,8 @@ mod tests {
 
     /// One type of every scalar kind, a `DECIMAL` of ten digits, two after the point, for its kind.
     fn every_scalar_type() -> Vec<ParseAsType> {
-        let decimal = nervix_models::DecimalType::new(10, 2).assured("ten digits, two after the point");
+        let decimal =
+            nervix_models::DecimalType::new(10, 2).assured("ten digits, two after the point");
         nervix_models::ScalarKind::ALL
             .into_iter()
             .map(|kind| kind.with_decimal(decimal))

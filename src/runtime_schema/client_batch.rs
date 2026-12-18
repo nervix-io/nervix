@@ -351,7 +351,9 @@ impl RuntimeRecordBatch {
         };
         let batch = batch.map_err(ClientBatchError::invalid_data)?;
         if let Some(field) = super::decimal_digits::field_beyond_decimal_digits(&batch) {
-            return Err(Report::new(ClientBatchError::DecimalOutsideDigits { field }));
+            return Err(Report::new(ClientBatchError::DecimalOutsideDigits {
+                field,
+            }));
         }
         let decoded = batch_payload_bytes(&batch);
         if decoded > decoded_limit {

@@ -28,9 +28,8 @@ use arrow_arith::{
 use arrow_array::{
     Array, ArrayRef, ArrowNumericType, BinaryArray, BooleanArray, Datum, Decimal128Array,
     Decimal256Array, DurationNanosecondArray, FixedSizeListArray, Float32Array, Float64Array,
-    Int8Array, Int16Array, Int32Array, Int64Array,
-    ListArray, PrimitiveArray, Scalar, StringArray, StructArray, TimestampNanosecondArray,
-    UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Int8Array, Int16Array, Int32Array, Int64Array, ListArray, PrimitiveArray, Scalar, StringArray,
+    StructArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
     builder::{BooleanBuilder, Int64Builder, PrimitiveBuilder, StringBuilder},
     new_empty_array, new_null_array,
     types::{
@@ -67,12 +66,12 @@ use nervix_recovery::Reported as _;
 use uuid::{NoContext, Timestamp as UuidTimestamp, Uuid};
 
 use crate::{
-    decimal,
     batch::{TypedArray, TypedBatch},
     bytes,
     cast::{CastTarget, without_null_elements},
     count::{CountOperand, SignedCount},
     datetime::{self, FormattedColumn, TextFailure, UnitCounts, UnresolvedLocalTime},
+    decimal,
     error::{
         CollectionLimit, DatetimeOperation, DurationOperation, FloatOperation, IntegerOperation,
         RowErrorMask, RowErrors, RuntimeError, SideError, SideErrorReason, TextOperation,

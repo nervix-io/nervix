@@ -102,7 +102,9 @@ pub unsafe extern "C" fn nx_fields_add_decimal(
 ) -> *mut Failure {
     // SAFETY: the header's contract is this function's.
     abi::outcome(unsafe {
-        write_added_decimal(fields, name, name_len, precision, scale, nullable, sensitive)
+        write_added_decimal(
+            fields, name, name_len, precision, scale, nullable, sensitive,
+        )
     })
 }
 

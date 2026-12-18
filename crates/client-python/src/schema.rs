@@ -65,7 +65,9 @@ impl Level {
         let field_type = Bound::new(py, self.field_type)?;
         let field_type = field_type.as_any().repr()?;
         if let (Some(precision), Some(scale)) = (self.precision, self.scale) {
-            return Ok(format!("Level({field_type}, precision={precision}, scale={scale})"));
+            return Ok(format!(
+                "Level({field_type}, precision={precision}, scale={scale})"
+            ));
         }
         Ok(format!("Level({field_type}, {})", self.length))
     }

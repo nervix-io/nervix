@@ -11,12 +11,11 @@ use ahash::HashMap;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    i256,
     Assignment, AssignmentTarget, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
     CorrelatorMatchPolicy, FieldName, FieldPath, InferencerExecutionMode,
     InferencerTensorDeclaration, InferencerTensorMapping, MessageErrorClass, MessageErrorOperation,
     ModelKind, ModelName, NodeUnitRef, ParametrizerName, RaisedMessageError, RelayName,
-    ResourceName, RouteConstruction, Timestamp,
+    ResourceName, RouteConstruction, Timestamp, i256,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_roto::UdfExecutor;

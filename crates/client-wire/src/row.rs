@@ -349,10 +349,7 @@ fn decode_field_type(
         });
     }
     if let Some(decimal) = field_type.shape_as_decimal_field_type() {
-        let digits = DecimalType::new(
-            u64::from(decimal.precision()),
-            u64::from(decimal.scale()),
-        );
+        let digits = DecimalType::new(u64::from(decimal.precision()), u64::from(decimal.scale()));
         return match digits {
             Ok(decimal) => Ok(ParseAsType::Decimal(decimal)),
             Err(refusal) => Err(Report::new(refusal).change_context(

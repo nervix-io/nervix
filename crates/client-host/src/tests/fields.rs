@@ -5,10 +5,7 @@
 //! element count of a fixed-size list or, for a decimal, its digits, and the list yields the
 //! original field. Every scalar level names its scalar back through the type's kind.
 
-use std::{
-    num::NonZeroU32,
-    ops::RangeInclusive,
-};
+use std::{num::NonZeroU32, ops::RangeInclusive};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain, Entropy};
@@ -152,7 +149,9 @@ fn assert_levels_name_their_types(field: &SchemaField) {
             (ParseAsType::Vec { .. }, TypeKind::List) => {}
             (ParseAsType::Array { .. }, TypeKind::FixedList) => {}
             (ParseAsType::Decimal(decimal), TypeKind::Decimal) => assert_eq!(
-                levels.decimal(level).assured("a decimal level names its digits"),
+                levels
+                    .decimal(level)
+                    .assured("a decimal level names its digits"),
                 *decimal,
                 "level {level}"
             ),
@@ -193,7 +192,10 @@ fn a_decimal_level_names_its_digits_or_is_refused() {
         .add("price", FieldType::Decimal, 0, false, false)
         .err()
         .assured("a DECIMAL level without its digits is refused");
-    assert!(refused.message().contains("names its precision and scale"), "{refused:?}");
+    assert!(
+        refused.message().contains("names its precision and scale"),
+        "{refused:?}"
+    );
     for (precision, scale) in [(0, 0), (77, 0), (10, 11)] {
         let refused = list
             .add_decimal("price", precision, scale, false, false)

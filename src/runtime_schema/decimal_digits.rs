@@ -84,8 +84,7 @@ mod tests {
     fn a_decimal_value_beyond_its_digits_names_its_field_at_any_list_depth() {
         let narrow = |values: Vec<Option<i128>>| -> ArrayRef {
             StdArc::new(
-                Decimal128Array::from(values)
-                    .with_data_type(ArrowDataType::Decimal128(4, 2)),
+                Decimal128Array::from(values).with_data_type(ArrowDataType::Decimal128(4, 2)),
             )
         };
         let fits = batch(vec![
@@ -111,7 +110,10 @@ mod tests {
             ("count", StdArc::new(Int64Array::from(vec![1]))),
             ("price", narrow(vec![Some(-10_000)])),
         ]);
-        assert_eq!(field_beyond_decimal_digits(&wide), Some("price".to_string()));
+        assert_eq!(
+            field_beyond_decimal_digits(&wide),
+            Some("price".to_string())
+        );
 
         let ten_digits = i256::from_i128(10_000_000_000);
         let elements = Decimal256Array::from(vec![i256::ONE, ten_digits])
@@ -129,8 +131,8 @@ mod tests {
         let beyond = i256::from_i128(10)
             .checked_pow(40)
             .assured("ten to the fortieth fits 256 bits");
-        let elements = Decimal256Array::from(vec![beyond])
-            .with_data_type(ArrowDataType::Decimal256(40, 0));
+        let elements =
+            Decimal256Array::from(vec![beyond]).with_data_type(ArrowDataType::Decimal256(40, 0));
         let listed = ListArray::new(
             StdArc::new(Field::new("item", ArrowDataType::Decimal256(40, 0), false)),
             OffsetBuffer::from_lengths([1]),

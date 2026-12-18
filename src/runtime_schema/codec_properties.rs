@@ -431,7 +431,9 @@ fn json_wire_type(ty: &ParseAsType, duration_as_text: bool) -> JsonType {
         ParseAsType::Array { .. } | ParseAsType::Vec { .. } => JsonType::Array,
         ParseAsType::Duration if duration_as_text => JsonType::String,
         ParseAsType::Duration => JsonType::Integer,
-        ParseAsType::Decimal(_) => unreachable!("a codec domain draws no DECIMAL, which no codec carries"),
+        ParseAsType::Decimal(_) => {
+            unreachable!("a codec domain draws no DECIMAL, which no codec carries")
+        }
     }
 }
 
@@ -454,7 +456,9 @@ fn cbor_wire_type(ty: &ParseAsType, duration_as_text: bool) -> CborType {
         ParseAsType::Array { .. } | ParseAsType::Vec { .. } => CborType::Array,
         ParseAsType::Duration if duration_as_text => CborType::Text,
         ParseAsType::Duration => CborType::Integer,
-        ParseAsType::Decimal(_) => unreachable!("a codec domain draws no DECIMAL, which no codec carries"),
+        ParseAsType::Decimal(_) => {
+            unreachable!("a codec domain draws no DECIMAL, which no codec carries")
+        }
     }
 }
 

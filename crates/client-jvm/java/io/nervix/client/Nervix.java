@@ -613,7 +613,16 @@ public final class Nervix {
         public int width() { return precision <= 38 ? 16 : 32; }
     }
     /** One level of a field's type; {@code digits} is a DECIMAL level's precision and scale, and null for every other level. */
-    public record FieldLevel(FieldType type, long length, Digits digits) {}
+    public record FieldLevel(FieldType type, long length, Digits digits) {
+        public FieldLevel {
+            Objects.requireNonNull(type);
+            if ((type == FieldType.DECIMAL) != (digits != null)) {
+                throw new IllegalArgumentException("a DECIMAL level, and only a DECIMAL level, names its digits");
+            }
+        }
+        /** A level of any type but DECIMAL, which names no digits. */
+        public FieldLevel(FieldType type, long length) { this(type, length, null); }
+    }
     public static final class Field {
         private final String name;
         private final List<FieldLevel> levels;

@@ -880,7 +880,9 @@ impl LogicalValue {
                 Self::Decimal(nervix_models::i256::from_i128(a.value(r)))
             }),
             DataType::Decimal256(_, _) => {
-                scalar!(arrow_array::Decimal256Array, |a, r| Self::Decimal(a.value(r)))
+                scalar!(arrow_array::Decimal256Array, |a, r| Self::Decimal(
+                    a.value(r)
+                ))
             }
             DataType::FixedSizeList(_, _) => {
                 let list = array

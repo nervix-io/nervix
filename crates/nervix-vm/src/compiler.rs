@@ -34,11 +34,10 @@ use crate::{
     regexp::{PatternSource, RegexpCall, RegexpFunction},
     runtime::{cast_constant, unary_constant},
     semantics::{
-        holds_decimal,
         ArmExecution, BitwiseOperation, BuiltinLowering, CaseMapping, FloatClass, IntegerBits as _,
         NullPropagation, binary_descriptor, binary_output_type, builtin_descriptor,
         builtin_semantics_for_lowering, builtin_signature, cast_descriptor, expr_semantics,
-        is_temporal_arithmetic, unary_descriptor,
+        holds_decimal, is_temporal_arithmetic, unary_descriptor,
     },
     text_search::ContainsAnyCall,
     url_component,

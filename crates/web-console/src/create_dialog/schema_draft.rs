@@ -18,9 +18,9 @@ use std::{
 
 use error_stack::Report;
 use nervix_models::{
-    AvroType, CborType, CreateParametrizer, CreateSchema, CreateWireSchema, DecimalType,
-    FieldName, JsonType, Model, ModelKind, NodeRef, ParametrizerName, ParseAsType, ScalarKind,
-    SchemaField, SchemaName, WireSchemaField, WireSchemaName, WireSchemaStrictness,
+    AvroType, CborType, CreateParametrizer, CreateSchema, CreateWireSchema, DecimalType, FieldName,
+    JsonType, Model, ModelKind, NodeRef, ParametrizerName, ParseAsType, ScalarKind, SchemaField,
+    SchemaName, WireSchemaField, WireSchemaName, WireSchemaStrictness,
 };
 use thiserror::Error;
 
@@ -79,16 +79,12 @@ impl DecimalDigitsDraft {
     /// number or no decimal declares them.
     fn build(&self, field: usize) -> error_stack::Result<DecimalType, SchemaDraftError> {
         let refused = || Report::new(SchemaDraftError::DecimalDigits { field });
-        let precision = self
-            .precision
-            .trim()
-            .parse::<u64>()
-            .map_err(|cause| Report::new(cause).change_context(SchemaDraftError::DecimalDigits { field }))?;
-        let scale = self
-            .scale
-            .trim()
-            .parse::<u64>()
-            .map_err(|cause| Report::new(cause).change_context(SchemaDraftError::DecimalDigits { field }))?;
+        let precision = self.precision.trim().parse::<u64>().map_err(|cause| {
+            Report::new(cause).change_context(SchemaDraftError::DecimalDigits { field })
+        })?;
+        let scale = self.scale.trim().parse::<u64>().map_err(|cause| {
+            Report::new(cause).change_context(SchemaDraftError::DecimalDigits { field })
+        })?;
         match DecimalType::new(precision, scale) {
             Ok(decimal) => Ok(decimal),
             Err(cause) => Err(refused().attach_printable(cause.to_string())),
@@ -723,7 +719,9 @@ mod tests {
             .assured("the DECIMAL kind built a field");
         assert_eq!(
             decimal.ty,
-            ParseAsType::Decimal(DecimalType::new(40, 4).assured("forty digits, four after the point"))
+            ParseAsType::Decimal(
+                DecimalType::new(40, 4).assured("forty digits, four after the point")
+            )
         );
         assert_eq!(built.fields[0].name.as_str(), "field_0");
         assert!(built.fields[0].optional && built.fields[0].sensitive);
@@ -1025,7 +1023,13 @@ mod tests {
             decimal: DecimalDigitsDraft::default(),
             layers: vec![CollectionLayer::Vector],
         };
-        for (precision, scale) in [("", ""), ("0", "0"), ("77", "0"), ("10", "11"), ("ten", "2")] {
+        for (precision, scale) in [
+            ("", ""),
+            ("0", "0"),
+            ("77", "0"),
+            ("10", "11"),
+            ("ten", "2"),
+        ] {
             decimal.decimal = DecimalDigitsDraft {
                 precision: precision.to_string(),
                 scale: scale.to_string(),
@@ -1041,7 +1045,9 @@ mod tests {
             scale: "76".to_string(),
         };
         assert_eq!(
-            decimal.build(3).assured("76 digits, all after the point, are digits"),
+            decimal
+                .build(3)
+                .assured("76 digits, all after the point, are digits"),
             ParseAsType::Vec {
                 element: Box::new(ParseAsType::Decimal(
                     DecimalType::new(76, 76).assured("valid digits")

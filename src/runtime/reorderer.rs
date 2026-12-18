@@ -1,8 +1,8 @@
 use arrow_array::builder::{
-    BinaryBuilder, BooleanBuilder, Decimal128Builder, Decimal256Builder,
-    DurationNanosecondBuilder, Float32Builder, Float64Builder, Int8Builder, Int16Builder,
-    Int32Builder, Int64Builder, StringBuilder, TimestampNanosecondBuilder, UInt8Builder,
-    UInt16Builder, UInt32Builder, UInt64Builder,
+    BinaryBuilder, BooleanBuilder, Decimal128Builder, Decimal256Builder, DurationNanosecondBuilder,
+    Float32Builder, Float64Builder, Int8Builder, Int16Builder, Int32Builder, Int64Builder,
+    StringBuilder, TimestampNanosecondBuilder, UInt8Builder, UInt16Builder, UInt32Builder,
+    UInt64Builder,
 };
 use arrow_schema::{DataType, TimeUnit};
 use nervix_models::i256;
@@ -350,9 +350,7 @@ impl ReorderKeyPart {
                         _ => return Err(mismatch()),
                     }
                 }
-                let array = builder
-                    .finish()
-                    .with_data_type(data_type.clone());
+                let array = builder.finish().with_data_type(data_type.clone());
                 let array: ArrayRef = StdArc::new(array);
                 Ok(array)
             }
@@ -365,9 +363,7 @@ impl ReorderKeyPart {
                         _ => return Err(mismatch()),
                     }
                 }
-                let array = builder
-                    .finish()
-                    .with_data_type(data_type.clone());
+                let array = builder.finish().with_data_type(data_type.clone());
                 let array: ArrayRef = StdArc::new(array);
                 Ok(array)
             }

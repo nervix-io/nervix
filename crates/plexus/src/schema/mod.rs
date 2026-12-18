@@ -832,10 +832,16 @@ mod tests {
     fn completion_offers_decimal_and_then_its_digits() {
         let input = "CREATE SCHEMA payment (price ";
         let suggestions = crate::statement::suggest_statement(input, input.len());
-        assert!(suggestions.contains(&"DECIMAL".to_string()), "{suggestions:?}");
+        assert!(
+            suggestions.contains(&"DECIMAL".to_string()),
+            "{suggestions:?}"
+        );
         let input = "CREATE SCHEMA payment (price VEC<";
         let suggestions = crate::statement::suggest_statement(input, input.len());
-        assert!(suggestions.contains(&"DECIMAL".to_string()), "{suggestions:?}");
+        assert!(
+            suggestions.contains(&"DECIMAL".to_string()),
+            "{suggestions:?}"
+        );
         for (input, expected) in [
             ("CREATE SCHEMA payment (price DECIMAL", "<"),
             ("CREATE SCHEMA payment (price DECIMAL<", "decimal_precision"),

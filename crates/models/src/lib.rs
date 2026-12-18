@@ -36,9 +36,9 @@ mod construction_alteration;
 mod data_plane_settings;
 mod database_settings;
 pub use data_plane_settings::*;
+mod decimal_type;
 mod domain_clock;
 mod domain_stop;
-mod decimal_type;
 mod duration_text;
 mod duration_value;
 mod emitter;
@@ -312,6 +312,11 @@ pub use connector::{
 /// The required byte limit of a NATS STREAM pull.
 pub use connector::{NATS_MAX_MESSAGE_SIZE_KEY, NATS_MAX_PULL_BYTES_KEY};
 pub use construction_alteration::{ConstructionAlteration, ConstructionAlterationError};
+pub use decimal_type::{
+    DecimalBytesRefusal, DecimalDigits, DecimalDigitsRefusal, DecimalRescaleRefusal,
+    DecimalTextRefusal, DecimalType, DecimalUnscaledBytes, DecimalValue, DecimalValueRefusal,
+    DecimalWidth, compare_decimal_unscaled, compare_decimal_unscaled_i128, i256,
+};
 pub use domain_clock::{
     DomainAdmissionWindow, DomainClockAdvancement, DomainClockAuthority,
     DomainClockAuthorityRevision, DomainClockBoundary, DomainClockError, DomainClockObservation,
@@ -325,11 +330,6 @@ pub use domain_stop::{
     StopRequestId, StopWithdrawal,
 };
 pub use duration_text::{DurationTextError, DurationTextUnit, parse_duration_text};
-pub use decimal_type::{
-    DecimalBytesRefusal, DecimalDigits, DecimalDigitsRefusal, DecimalRescaleRefusal,
-    DecimalTextRefusal, DecimalType, DecimalUnscaledBytes, DecimalValue, DecimalValueRefusal,
-    DecimalWidth, compare_decimal_unscaled, compare_decimal_unscaled_i128, i256,
-};
 pub use duration_value::{
     DurationLiteralError, DurationLiteralPart, DurationLiteralUnit, DurationLiteralWord,
     DurationValue,
@@ -501,8 +501,8 @@ pub use scheduled_domain::{
 pub use schema::{
     AlterSchema, AlterSchemaError, AlterSchemaOperation, AlterWireSchema, AlterWireSchemaError,
     AlterWireSchemaOperation, AvroType, CborType, CreateAvroWireSchema, CreateCborWireSchema,
-    CreateJsonWireSchema, CreateSchema, CreateWireSchema, JsonType, ParseAsType, ScalarKind, SchemaField,
-    WireSchemaField, WireSchemaStrictness,
+    CreateJsonWireSchema, CreateSchema, CreateWireSchema, JsonType, ParseAsType, ScalarKind,
+    SchemaField, WireSchemaField, WireSchemaStrictness,
 };
 pub use schema_fingerprint::SchemaFingerprint;
 pub use settings::{

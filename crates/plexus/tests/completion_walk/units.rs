@@ -389,6 +389,8 @@ fn every_registered_filler_lexes() {
     for label in [
         "batch_size",
         "byte_size_literal",
+        "decimal_precision",
+        "decimal_scale",
         "column_name",
         "config_key",
         "config_value",

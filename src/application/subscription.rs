@@ -990,9 +990,10 @@ pub(in crate::application) fn parse_subscription_literal(
         (ParseAsType::Decimal(decimal), SubscriptionLiteral::String(v)) => {
             match nervix_models::DecimalValue::read(v, decimal.digits()) {
                 Ok(value) => Ok(RuntimeValue::Decimal(Box::new(value))),
-                Err(cause) => Err(
-                    Report::new(cause).change_context(bad(ExpectedSubscriptionLiteral::Decimal))
-                ),
+                Err(cause) => {
+                    Err(Report::new(cause)
+                        .change_context(bad(ExpectedSubscriptionLiteral::Decimal)))
+                }
             }
         }
         (ParseAsType::Bool, SubscriptionLiteral::Bool(v)) => Ok(RuntimeValue::Bool(*v)),

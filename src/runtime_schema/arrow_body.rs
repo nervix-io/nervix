@@ -72,7 +72,9 @@ pub enum ArrowBodyError {
     Framing { defect: IpcFramingDefect },
     /// A decimal column holds a value with more digits than its type's precision, which Arrow does
     /// not check when it decodes the column.
-    #[error("field '{field}' of the relay body holds a DECIMAL value with more digits than its type")]
+    #[error(
+        "field '{field}' of the relay body holds a DECIMAL value with more digits than its type"
+    )]
     DecimalOutsideDigits { field: String },
 }
 

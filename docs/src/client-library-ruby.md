@@ -228,7 +228,9 @@ and a schema describing the rows and branch key.
 
 `next_event` reads the next event of any subscription the session holds. Branch on its `kind`. For
 `ROWS`, columns contain Ruby integers, floats, booleans, strings and binary strings. A `DATETIME` is
-an integer of nanoseconds since the Unix epoch, and a `DURATION` an integer of signed nanoseconds.
+an integer of nanoseconds since the Unix epoch, and a `DURATION` an integer of signed nanoseconds. A
+`DECIMAL` is a `BigDecimal` holding exactly its number; its field's `Level` names its `precision`
+and `scale`, and `fixed` copies its unscaled integers, 16 bytes each up to 38 digits and 32 above.
 Null is `nil`; a withheld sensitive value is `NX::REDACTED`. `states` distinguishes them. The branch
 key has its own `Part`.
 
@@ -363,6 +365,14 @@ An endpoint open takes an immutable snapshot before waiting, so later edits cann
 {{#include ../../tests/client_conformance/ruby/suite/boundary/columns_test.rb:fields}}
 ```
 
+A `DECIMAL` field names its digits: `add_decimal` adds one, and `element_decimal` adds one as the
+element of a list. Digits no decimal declares, more than 76 or a scale above the precision, raise
+`InvalidArgumentError`, and so does a bare `NX::FieldType::DECIMAL` level, which names none.
+
+```ruby
+{{#include ../../tests/client_conformance/ruby/suite/boundary/columns_test.rb:decimal_fields}}
+```
+
 `open_ingestor` validates those fields against the endpoint and requests bounded batch and byte
 credit. A producer exposes its schema, generation, contract, grant, policy, state and reopen reason.
 
@@ -379,7 +389,9 @@ An open refusal is a `RejectedError` with a typed `open_refusal` (R-4).
 `BatchBuilder` copies every input and validates the complete batch at `finish`. Supply presence
 states, offsets and fixed or variable data for each type level; integer widths and floating-point
 bits are preserved. A `DURATION` field is `NX::FieldType::DURATION`, and `fixed` takes its signed
-nanoseconds packed with `q*`.
+nanoseconds packed with `q*`. A `DECIMAL` column takes each value's unscaled integer, the number
+times ten to its scale, as 16 bytes up to 38 digits and 32 above in native byte order, and `finish`
+refuses a value with more digits than its field holds before anything is sent.
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/boundary/columns_test.rb:build_batch}}

@@ -12,6 +12,8 @@ the session the scenario cuts; Arrow data built by pyarrow is published and read
 PyCapsule interface on the way.
 """
 
+import decimal
+from decimal import Decimal
 import gc
 import json
 import os
@@ -61,6 +63,38 @@ RENDER = {
     "BYTES": lambda value: f"bytes:{value.hex()}",
 }
 
+# Exact enough for every decimal a field holds, whose 76 digits the default context would round.
+EXACT = decimal.Context(prec=100)
+
+
+def decimal_width(precision):
+    """The bytes of one unscaled DECIMAL value: 16 for a precision up to 38, 32 above it."""
+    return 16 if precision <= 38 else 32
+
+
+def unscaled(value, scale):
+    """The unscaled integer of a `decimal.Decimal` read under `scale`, which it holds exactly."""
+    if value.as_tuple().exponent != -scale:
+        raise RuntimeError(f"the decimal {value} does not hold exactly {scale} digits after the point")
+    return int(value.scaleb(scale, context=EXACT))
+
+
+def decimal_words(value, precision, scale):
+    """The unscaled words of a decimal, in native byte order, as a batch builder takes them."""
+    return unscaled(value, scale).to_bytes(decimal_width(precision), sys.byteorder, signed=True)
+
+
+def render_decimal(value, precision, scale):
+    """A decimal as the report spells it: the hex of its unscaled integer, two's complement from
+    the least significant byte."""
+    words = unscaled(value, scale).to_bytes(decimal_width(precision), "little", signed=True)
+    return f"decimal:{words.hex()}"
+
+
+def decimal_type(precision, scale):
+    return f"DECIMAL<{precision},{scale}>"
+
+
 # The struct format of each fixed-width scalar, in native byte order.
 PACKING = {
     "U8": "=B", "I8": "=b", "U16": "=H", "I16": "=h", "U32": "=I", "I32": "=i", "U64": "=Q",
@@ -95,6 +129,8 @@ def described(fields):
         {
             "name": field.name,
             "type": upper(field.type),
+            "precision": field.levels[0].precision,
+            "scale": field.levels[0].scale,
             "nullable": field.nullable,
             "sensitive": field.sensitive,
         }
@@ -105,7 +141,10 @@ def described(fields):
 def field_line(prefix, field):
     nullable = "nullable" if field["nullable"] else "required"
     sensitive = "sensitive" if field["sensitive"] else "public"
-    return f"{prefix} {field['name']} {field['type']} {nullable} {sensitive}"
+    kind = field["type"]
+    if kind == "DECIMAL":
+        kind = decimal_type(field["precision"], field["scale"])
+    return f"{prefix} {field['name']} {kind} {nullable} {sensitive}"
 
 
 def event_column(event, part, index, field):
@@ -122,6 +161,16 @@ def event_column(event, part, index, field):
                 read = value.encode() if kind == "STRING" else value
                 if read != copied:
                     raise RuntimeError("a value differs from the same value copied in bulk")
+    elif kind == "DECIMAL":
+        fixed = event.fixed(index, part)
+        precision, scale = field["precision"], field["scale"]
+        width = decimal_width(precision)
+        for row, (state, value) in enumerate(zip(states, values)):
+            copied = int.from_bytes(fixed[row * width:(row + 1) * width], sys.byteorder, signed=True)
+            if state == nx.CellState.VALUE and (
+                not isinstance(value, Decimal) or unscaled(value, scale) != copied
+            ):
+                raise RuntimeError("a decimal differs from the same value copied in bulk")
     elif kind in PACKING:
         fixed = event.fixed(index, part)
         packing = PACKING[kind]
@@ -142,6 +191,8 @@ def event_column(event, part, index, field):
             if value != nx.REDACTED:
                 raise RuntimeError("a redacted cell reads as a value")
             cells.append("redacted")
+        elif kind == "DECIMAL":
+            cells.append(render_decimal(value, field["precision"], field["scale"]))
         else:
             cells.append(RENDER[kind](value))
     return cells
@@ -537,7 +588,8 @@ ENDPOINT_BYTES = 1_048_576
 SCRIBBLE = 0xAA
 
 # The input schema of the probe's ingestor, in declared order: each field's name, the (type,
-# length) of every level of its type, and whether it is nullable and sensitive.
+# length) of every level of its type, with the precision and scale after them for a DECIMAL, and
+# whether it is nullable and sensitive.
 INPUT_FIELDS = [
     ("id", [("U32", 0)], False, False),
     ("tenant", [("STRING", 0)], False, False),
@@ -561,6 +613,8 @@ INPUT_FIELDS = [
     ("spans", [("LIST", 0), ("FIXED_LIST", 2), ("DATETIME", 0)], True, False),
     ("secret", [("STRING", 0)], False, True),
     ("wait", [("DURATION", 0)], False, False),
+    ("price", [("DECIMAL", 0, 10, 2)], False, False),
+    ("notional", [("DECIMAL", 0, 40, 4)], True, False),
 ]
 ECHO_FIELD = ("echo", [("U32", 0)], False, False)
 
@@ -573,7 +627,7 @@ def plain_row(identifier, tenant):
         "id": identifier, "tenant": tenant, "u8v": 0, "i8v": 0, "u16v": 0, "i16v": 0, "u32v": 0,
         "i32v": 0, "u64v": 0, "i64v": 0, "f32v": 0, "f64v": 0, "flag": False, "text": None,
         "raw": None, "at": 0, "maybe": None, "tags": [], "grid": [[0, 0], [0, 0]], "spans": None,
-        "secret": "s", "wait": 0,
+        "secret": "s", "wait": 0, "price": Decimal("0.00"), "notional": None,
     }
 
 
@@ -587,14 +641,16 @@ def typed_rows():
             "text": "héllo 世界 \U0001f680".encode(), "raw": b"\x00\xff\xfe\x80\x00",
             "at": I64_MAX, "maybe": None, "tags": ["a", "", "héllo"],
             "grid": [[1, -2], [32767, -32768]], "spans": [[I64_MIN, I64_MAX]], "secret": "s1",
-            "wait": I64_MAX,
+            "wait": I64_MAX, "price": Decimal("99999999.99"),
+            "notional": Decimal("999999999999999999999999999999999999.9999"),
         },
         {
             "id": 2, "tenant": "acme", "u8v": 0, "i8v": -128, "u16v": 0, "i16v": -32768,
             "u32v": 0, "i32v": -2147483648, "u64v": 0, "i64v": I64_MIN, "f32v": 0x80000000,
             "f64v": 0x0000000000000001, "flag": False, "text": b"a\x00b", "raw": b"",
             "at": I64_MIN, "maybe": 0, "tags": [], "grid": [[0, 0], [0, 0]], "spans": None,
-            "secret": "s2", "wait": I64_MIN,
+            "secret": "s2", "wait": I64_MIN, "price": Decimal("-99999999.99"),
+            "notional": Decimal("-999999999999999999999999999999999999.9999"),
         },
         {
             "id": 3, "tenant": "acme", "u8v": 1, "i8v": -1, "u16v": 1, "i16v": -1, "u32v": 1,
@@ -602,6 +658,7 @@ def typed_rows():
             "f32v": 0x3FC00000, "f64v": 0x3FB999999999999A, "flag": True, "text": None,
             "raw": None, "at": 1, "maybe": 9007199254740992, "tags": ["x"],
             "grid": [[-1, 1], [2, -2]], "spans": [], "secret": "s3", "wait": 1,
+            "price": Decimal("19.99"), "notional": None,
         },
     ]
 
@@ -640,6 +697,13 @@ def host_column(name, rows):
     elif name == "maybe":
         column["present"] = [row["maybe"] is not None for row in rows]
         column["fixed"] = b"".join(struct.pack("=q", row["maybe"] or 0) for row in rows)
+    elif name == "price":
+        column["fixed"] = b"".join(decimal_words(row["price"], 10, 2) for row in rows)
+    elif name == "notional":
+        column["present"] = [row["notional"] is not None for row in rows]
+        column["fixed"] = b"".join(
+            decimal_words(row["notional"] or Decimal("0.0000"), 40, 4) for row in rows
+        )
     elif name == "tags":
         column["leaf"] = 1
         lists = [0]
@@ -671,33 +735,51 @@ def host_column(name, rows):
 def fields_of(specs):
     fields = nx.Fields()
     for name, levels, nullable, sensitive in specs:
-        kind, length = levels[0]
-        fields.add(name, getattr(nx.FieldType, kind), length, nullable=nullable, sensitive=sensitive)
-        for kind, length in levels[1:]:
-            fields.element(getattr(nx.FieldType, kind), length)
+        kind, length, *digits = levels[0]
+        if kind == "DECIMAL":
+            fields.add_decimal(name, *digits, nullable=nullable, sensitive=sensitive)
+        else:
+            fields.add(
+                name, getattr(nx.FieldType, kind), length, nullable=nullable, sensitive=sensitive
+            )
+        for kind, length, *digits in levels[1:]:
+            if kind == "DECIMAL":
+                fields.element_decimal(*digits)
+            else:
+                fields.element(getattr(nx.FieldType, kind), length)
     return fields
 
 
 def type_text(levels):
     """A field's type in Plexus's spelling, with nested fixed-size lists as dimensions."""
-    kind, _ = levels[0]
+    kind, _, *digits = levels[0]
     if kind == "LIST":
         return f"VEC<{type_text(levels[1:])}>"
     if kind == "FIXED_LIST":
         dimensions = []
-        for level_kind, length in levels:
+        for level_kind, length, *_ in levels:
             if level_kind != "FIXED_LIST":
                 break
             dimensions.append(str(length))
         element = type_text(levels[len(dimensions):])
         return f"ARRAY<{element}, {', '.join(dimensions)}>"
+    if kind == "DECIMAL":
+        return decimal_type(*digits)
     return kind
+
+
+def reported_level(level):
+    """A level as the probe names it: its type and length, then a decimal's digits."""
+    kind = upper(level.type)
+    if kind == "DECIMAL":
+        return (kind, level.length, level.precision, level.scale)
+    return (kind, level.length)
 
 
 def reported_fields(schema):
     fields = []
     for field in schema.fields:
-        levels = [(upper(level.type), level.length) for level in field.levels]
+        levels = [reported_level(level) for level in field.levels]
         if upper(field.type) != levels[0][0]:
             raise RuntimeError("a field's first level differs from its type")
         fields.append(
@@ -742,6 +824,9 @@ def render_value(levels, value):
     kind = levels[0][0]
     if kind in ("LIST", "FIXED_LIST"):
         return "[" + ",".join(render_value(levels[1:], element) for element in value) + "]"
+    if kind == "DECIMAL":
+        _, _, precision, scale = levels[0]
+        return render_decimal(value, precision, scale)
     return RENDER[kind](value)
 
 
@@ -866,6 +951,11 @@ class Endpoints:
             "spans": pyarrow.array([None, [[0, 1]]], pyarrow.list_(pyarrow.list_(utc, 2))),
             "secret": pyarrow.array(["s", "s"], pyarrow.string()),
             "wait": pyarrow.array([0, 0], pyarrow.duration("ns")),
+            "price": pyarrow.array([Decimal("12.34"), Decimal("-0.01")], pyarrow.decimal128(10, 2)),
+            "notional": pyarrow.array(
+                [None, Decimal("-999999999999999999999999999999999999.9999")],
+                pyarrow.decimal256(40, 4),
+            ),
         }
         names = [field["name"] for field in reported_fields(input_schema)]
         brought = pyarrow.record_batch([arrays[name] for name in names], names=names)
@@ -875,6 +965,12 @@ class Endpoints:
         stream = pyarrow.RecordBatchReader.from_stream(delivery.batch).read_all()
         self.expect(read.column("id").to_pylist() == [50, 51], "pyarrow reads the output's ids")
         self.expect(read.column("tags").to_pylist() == [["p"], []], "pyarrow reads the output's lists")
+        self.expect(
+            read.column("price").to_pylist() == [Decimal("12.34"), Decimal("-0.01")]
+            and read.column("notional").to_pylist()
+            == [None, Decimal("-999999999999999999999999999999999999.9999")],
+            "pyarrow reads the output's decimals of both widths exactly",
+        )
         self.expect(stream.num_rows == 2, "pyarrow reads the output's stream")
         self.expect(delivery.ack(cancel=nx.Cancel(deadline=WAIT_SECONDS)) == nx.Settlement.CONFIRMED,
                     "an output read through pyarrow is acknowledged")
@@ -884,6 +980,14 @@ class Endpoints:
         mismatched = pyarrow.record_batch([arrays["id"]], names=["id"])
         failure = raised(lambda: producer.submit(mismatched))
         self.expect(isinstance(failure, nx.InvalidArgumentError), "another Arrow schema is refused")
+        # A decimal with more digits than its field holds is refused before it is sent.
+        too_many = dict(plain_row(52, "delta"), price=Decimal("100000000.00"))
+        failure = raised(lambda: build(input_schema, [too_many]))
+        self.expect(
+            isinstance(failure, nx.InvalidArgumentError)
+            and "more digits than DECIMAL<10, 2>" in failure.message,
+            "a decimal of eleven digits in a DECIMAL<10, 2> is refused before it is sent",
+        )
 
     def run(self):
         report = self.report

@@ -1621,9 +1621,19 @@ Plexus type has exactly one cell type, `DATETIME` travels as signed nanoseconds 
 `BYTES` travels as raw octets. The batch a client producer submits and an emitter consumer receives
 is Arrow, where a `DURATION` field is a `Duration(Nanosecond)` column of the same signed counts; a
 duration column of another unit or an integer column is another schema and is refused. The text a
-client renders a row in writes a duration as its literal, such as `"1h 30m"`. A sensitive field is
-written as `RedactedCell` in every row, whether or not it held a value, so the frame reveals neither
-the value nor its nullness. A null in a nullable field is `NullCell`; a list element is never null
+client renders a row in writes a duration as its literal, such as `"1h 30m"`. A `DECIMAL<p, s>`
+field's type is a `DecimalFieldType` naming its precision and scale, and each value travels as a
+`DecimalCell` holding only its unscaled integer, the value times ten to its scale, in two's
+complement little-endian order: 16 bytes for a precision up to 38, 32 above it. The cell repeats no
+digits, so it cannot contradict its schema; a reader combines the cell with its field's type, and
+holding a batch to its schema refuses a decimal cell of another width than its field's or with more
+digits than its precision. Text writes a decimal in its canonical form, `"19.90"`, every digit of
+its scale written, and the JSON projection of an inspection writes its unscaled integer, which the
+section's schema scales. The batch a client producer submits and an emitter consumer receives is
+Arrow, where a decimal field is a `Decimal128` column up to 38 digits and a `Decimal256` column
+above, of exactly the field's precision and scale; a value with more digits than the precision
+refuses the batch as invalid data. A sensitive field is written as `RedactedCell` in every row,
+whether or not it held a value, so the frame reveals neither the value nor its nullness. A null in a nullable field is `NullCell`; a list element is never null
 or redacted. A null fixed array has no visible elements: physical child nulls masked by its Arrow
 validity are not encoded.
 

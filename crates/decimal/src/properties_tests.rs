@@ -60,7 +60,9 @@ impl ValueCase {
     fn value(self) -> DecimalValue {
         let digits = self.digits.digits();
         let bound = ten_to(u32::from(digits.precision()));
-        let largest = bound.checked_sub(i256::ONE).assured("ten to a power is positive");
+        let largest = bound
+            .checked_sub(i256::ONE)
+            .assured("ten to a power is positive");
         let unscaled = match self.shape % 7 {
             0 => largest,
             1 => largest.wrapping_neg(),
@@ -72,7 +74,8 @@ impl ValueCase {
                 .checked_rem(bound)
                 .assured("a remainder by a positive power of ten never overflows"),
         };
-        DecimalValue::new(unscaled, digits).verified("every drawn unscaled value is below ten to the precision")
+        DecimalValue::new(unscaled, digits)
+            .verified("every drawn unscaled value is below ten to the precision")
     }
 }
 
@@ -209,7 +212,9 @@ fn reference_scaled(number: &ReferenceNumber, digits: DecimalDigits) -> Referenc
     let lost_digit = dropped > 0
         && (dropped >= written_digits
             || !(&number.whole
-                % big_ten_to(u64::try_from(dropped).assured("a positive count of dropped digits")))
+                % big_ten_to(
+                    u64::try_from(dropped).assured("a positive count of dropped digits"),
+                ))
             .is_zero());
     let unscaled = if lost_digit || too_many_digits {
         None
@@ -228,8 +233,30 @@ fn reference_scaled(number: &ReferenceNumber, digits: DecimalDigits) -> Referenc
 
 /// The pieces malformed and well-formed decimal text is written from.
 const TEXT_PIECES: [&str; 24] = [
-    "0", "1", "5", "9", "19", "99", "007", "123456789012345678901234567890", ".", ".", "-", "+",
-    "e", "E", "e-", "e+", "e3", "e-3", "e40", "e-80", "e999999999", "x", " ", "1_0",
+    "0",
+    "1",
+    "5",
+    "9",
+    "19",
+    "99",
+    "007",
+    "123456789012345678901234567890",
+    ".",
+    ".",
+    "-",
+    "+",
+    "e",
+    "E",
+    "e-",
+    "e+",
+    "e3",
+    "e-3",
+    "e40",
+    "e-80",
+    "e999999999",
+    "x",
+    " ",
+    "1_0",
 ];
 
 /// Text drawn from [`TEXT_PIECES`]: usually a sign, digits, a point and digits and an exponent in
@@ -305,11 +332,17 @@ fn bolero_decimal_text_is_read_exactly_or_refused() {
                     assert_eq!(value.digits(), digits);
                 }
                 Err(TextRefusal::LostDigit { scale }) => {
-                    assert!(reference.lost_digit, "{text:?} in {digits:?}: {reference:?}");
+                    assert!(
+                        reference.lost_digit,
+                        "{text:?} in {digits:?}: {reference:?}"
+                    );
                     assert_eq!(scale, digits.scale());
                 }
                 Err(TextRefusal::TooManyDigits { precision }) => {
-                    assert!(reference.too_many_digits, "{text:?} in {digits:?}: {reference:?}");
+                    assert!(
+                        reference.too_many_digits,
+                        "{text:?} in {digits:?}: {reference:?}"
+                    );
                     assert_eq!(precision, digits.precision());
                 }
                 Err(TextRefusal::Unreadable) => {
@@ -324,8 +357,7 @@ fn bolero_decimal_text_is_read_exactly_or_refused() {
 fn reference_compare(left: DecimalValue, right: DecimalValue) -> Ordering {
     let scale = left.digits().scale().max(right.digits().scale());
     let moved = |value: DecimalValue| {
-        big(value.unscaled())
-            * big_ten_to(u64::from(scale.abs_diff(value.digits().scale())))
+        big(value.unscaled()) * big_ten_to(u64::from(scale.abs_diff(value.digits().scale())))
     };
     moved(left).cmp(&moved(right))
 }
@@ -340,7 +372,11 @@ fn bolero_values_of_any_digits_compare_as_big_integers_do() {
             let (left, right) = (left.value(), right.value());
             let expected = reference_compare(left, right);
             assert_eq!(left.compare(&right), expected, "{left} against {right}");
-            assert_eq!(right.compare(&left), expected.reverse(), "{right} against {left}");
+            assert_eq!(
+                right.compare(&left),
+                expected.reverse(),
+                "{right} against {left}"
+            );
             assert_eq!(
                 compare_unscaled(
                     left.unscaled(),
@@ -387,11 +423,17 @@ fn bolero_a_value_moves_to_other_digits_exactly_or_is_refused() {
                     assert_eq!(moved.compare(&value), Ordering::Equal);
                 }
                 Err(RescaleRefusal::LostDigit { scale }) => {
-                    assert!(reference.lost_digit, "{value} into {target:?}: {reference:?}");
+                    assert!(
+                        reference.lost_digit,
+                        "{value} into {target:?}: {reference:?}"
+                    );
                     assert_eq!(scale, target.scale());
                 }
                 Err(RescaleRefusal::TooManyDigits { precision }) => {
-                    assert!(reference.too_many_digits, "{value} into {target:?}: {reference:?}");
+                    assert!(
+                        reference.too_many_digits,
+                        "{value} into {target:?}: {reference:?}"
+                    );
                     assert_eq!(precision, target.precision());
                 }
             }

@@ -183,8 +183,8 @@ mod tests {
                 "{refused}"
             );
         }
-        let archived = rkyv::to_bytes::<rkyv::rancor::Error>(&price)
-            .assured("a decimal type archives");
+        let archived =
+            rkyv::to_bytes::<rkyv::rancor::Error>(&price).assured("a decimal type archives");
         assert_eq!(
             rkyv::from_bytes::<DecimalType, rkyv::rancor::Error>(&archived)
                 .assured("its own archive reads back"),

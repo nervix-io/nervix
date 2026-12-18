@@ -233,51 +233,52 @@ impl MembershipSet {
                 }),
             });
         }
-        let elements = match operand {
-            RegisterType::UInt8
-            | RegisterType::Int8
-            | RegisterType::UInt16
-            | RegisterType::Int16
-            | RegisterType::UInt32
-            | RegisterType::Int32
-            | RegisterType::UInt64
-            | RegisterType::Int64
-            | RegisterType::Datetime
-            | RegisterType::Duration => Elements::native(operand, elements)?,
-            RegisterType::Float32 => {
-                let values = element_values(elements, |array: &Float32Array| array.value(0))?;
-                Elements::Float32(Members::collect(values.into_iter().filter_map(f32_member)))
-            }
-            RegisterType::Float64 => {
-                let values = element_values(elements, |array: &Float64Array| array.value(0))?;
-                Elements::Float64(Members::collect(values.into_iter().filter_map(f64_member)))
-            }
-            RegisterType::Boolean => {
-                let values = element_values(elements, |array: &BooleanArray| array.value(0))?;
-                Elements::Boolean(Members::collect(values))
-            }
-            RegisterType::Utf8 => {
-                let values =
-                    element_values(elements, |array: &StringArray| Box::from(array.value(0)))?;
-                Elements::Utf8(Members::keyed(values))
-            }
-            RegisterType::Decimal(operand) => {
-                let members = crate::decimal::members_in(operand, elements)?;
-                match operand.width() {
-                    DecimalWidth::Bits128 => {
-                        let mut narrow = Vec::with_capacity(members.len());
-                        for member in members {
-                            narrow.push(member.to_i128().verified(
-                                "a member moved to digits of up to 38 fits 128 bits",
-                            ));
-                        }
-                        Elements::Decimal128(Members::collect(narrow))
-                    }
-                    DecimalWidth::Bits256 => Elements::Decimal256(Members::collect(members)),
+        let elements =
+            match operand {
+                RegisterType::UInt8
+                | RegisterType::Int8
+                | RegisterType::UInt16
+                | RegisterType::Int16
+                | RegisterType::UInt32
+                | RegisterType::Int32
+                | RegisterType::UInt64
+                | RegisterType::Int64
+                | RegisterType::Datetime
+                | RegisterType::Duration => Elements::native(operand, elements)?,
+                RegisterType::Float32 => {
+                    let values = element_values(elements, |array: &Float32Array| array.value(0))?;
+                    Elements::Float32(Members::collect(values.into_iter().filter_map(f32_member)))
                 }
-            }
-            RegisterType::Binary | RegisterType::Generic => return None,
-        };
+                RegisterType::Float64 => {
+                    let values = element_values(elements, |array: &Float64Array| array.value(0))?;
+                    Elements::Float64(Members::collect(values.into_iter().filter_map(f64_member)))
+                }
+                RegisterType::Boolean => {
+                    let values = element_values(elements, |array: &BooleanArray| array.value(0))?;
+                    Elements::Boolean(Members::collect(values))
+                }
+                RegisterType::Utf8 => {
+                    let values =
+                        element_values(elements, |array: &StringArray| Box::from(array.value(0)))?;
+                    Elements::Utf8(Members::keyed(values))
+                }
+                RegisterType::Decimal(operand) => {
+                    let members = crate::decimal::members_in(operand, elements)?;
+                    match operand.width() {
+                        DecimalWidth::Bits128 => {
+                            let mut narrow = Vec::with_capacity(members.len());
+                            for member in members {
+                                narrow.push(member.to_i128().verified(
+                                    "a member moved to digits of up to 38 fits 128 bits",
+                                ));
+                            }
+                            Elements::Decimal128(Members::collect(narrow))
+                        }
+                        DecimalWidth::Bits256 => Elements::Decimal256(Members::collect(members)),
+                    }
+                }
+                RegisterType::Binary | RegisterType::Generic => return None,
+            };
         Some(Self {
             prepared: StdArc::new(PreparedMembers {
                 elements,

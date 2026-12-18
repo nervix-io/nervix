@@ -97,8 +97,7 @@ fn hundredths(batch: &TypedBatch, name: &str) -> Vec<Option<i128>> {
 }
 
 fn decimal128(values: Vec<Option<i128>>, data_type: DataType) -> Decimal128Array {
-    Decimal128Array::from(values)
-        .with_data_type(data_type)
+    Decimal128Array::from(values).with_data_type(data_type)
 }
 
 fn decimal256(values: Vec<Option<i128>>, data_type: DataType) -> Decimal256Array {
@@ -160,9 +159,9 @@ fn decimals_of_any_digits_compare_by_their_numbers() {
     let compiled = compile(
         "SET equal = input.price = input.wide, unequal = input.price != input.coarse, greater = \
          input.price > input.coarse, at_most = input.wide <= input.price, differs = input.price \
-         IS DISTINCT FROM input.wide, same = input.price IS NOT DISTINCT FROM input.other, within = \
-         input.price BETWEEN input.coarse AND input.wide, below = input.coarse < input.wide, none \
-         = input.price IN (), only_null = input.price IN (NULL)",
+         IS DISTINCT FROM input.wide, same = input.price IS NOT DISTINCT FROM input.other, within \
+         = input.price BETWEEN input.coarse AND input.wide, below = input.coarse < input.wide, \
+         none = input.price IN (), only_null = input.price IN (NULL)",
         &input,
         vec![
             field("equal", DataType::Boolean),
@@ -319,9 +318,9 @@ fn decimal_lists_take_the_type_generic_list_functions() {
         field("price", price()),
     ]));
     let compiled = compile(
-        "SET lowest = min(input.prices), highest = max(input.prices), head = \
-         first(input.prices), tail = last(input.prices), size = count(input.prices), has = \
-         contains(input.prices, input.price), copied = input.prices",
+        "SET lowest = min(input.prices), highest = max(input.prices), head = first(input.prices), \
+         tail = last(input.prices), size = count(input.prices), has = contains(input.prices, \
+         input.price), copied = input.prices",
         &input,
         vec![
             field("lowest", price()),
@@ -378,10 +377,7 @@ fn a_decimal_converts_to_no_other_type() {
             "SET result = CAST::<DECIMAL<12, 4>>(input.price)",
             DataType::Decimal128(12, 4),
         ),
-        (
-            "SET result = CAST::<DECIMAL<10, 2>>(input.amount)",
-            price(),
-        ),
+        ("SET result = CAST::<DECIMAL<10, 2>>(input.amount)", price()),
         ("SET result = CAST::<DECIMAL<10, 2>>(input.count)", price()),
         ("SET result = PARSE::<DECIMAL<10, 2>>(input.text)", price()),
         ("SET result = TRY_PARSE::<DECIMAL<10, 2>>('19.99')", price()),
@@ -421,15 +417,43 @@ fn a_decimal_takes_comparisons_only() {
             "a DECIMAL takes comparisons only",
         ),
         ("SET result = -input.price", price(), "not valid"),
-        ("SET result = abs(input.price)", price(), "requires numeric input"),
+        (
+            "SET result = abs(input.price)",
+            price(),
+            "requires numeric input",
+        ),
         ("SET result = round(input.price)", price(), "numeric"),
-        ("SET result = sum(input.prices)", price(), "requires numeric input"),
-        ("SET result = list_add(input.prices, input.prices)", prices(), "numeric"),
-        ("SET result = list_add_scalar(input.prices, input.price)", prices(), "numeric"),
-        ("SET result = list_mul(input.prices, input.prices)", prices(), "numeric"),
+        (
+            "SET result = sum(input.prices)",
+            price(),
+            "requires numeric input",
+        ),
+        (
+            "SET result = list_add(input.prices, input.prices)",
+            prices(),
+            "numeric",
+        ),
+        (
+            "SET result = list_add_scalar(input.prices, input.price)",
+            prices(),
+            "numeric",
+        ),
+        (
+            "SET result = list_mul(input.prices, input.prices)",
+            prices(),
+            "numeric",
+        ),
         ("SET result = list_abs(input.prices)", prices(), "numeric"),
-        ("SET result = list_quantile(input.prices, 0.5)", price(), "numeric"),
-        ("SET result = mean(input.prices)", DataType::Float64, "requires numeric input"),
+        (
+            "SET result = list_quantile(input.prices, 0.5)",
+            price(),
+            "numeric",
+        ),
+        (
+            "SET result = mean(input.prices)",
+            DataType::Float64,
+            "requires numeric input",
+        ),
         (
             "SET result = input.price > input.amount",
             DataType::Boolean,

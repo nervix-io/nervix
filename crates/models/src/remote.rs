@@ -150,9 +150,8 @@ impl RemoteDecimal {
     /// The value this carried form holds, or why it holds none: digits outside their bounds, or
     /// an unscaled value that does not fit them.
     pub fn value(&self) -> Result<crate::DecimalValue, RemoteDecimalRefusal> {
-        let digits =
-            crate::DecimalDigits::new(u64::from(self.precision), u64::from(self.scale))
-                .map_err(RemoteDecimalRefusal::Digits)?;
+        let digits = crate::DecimalDigits::new(u64::from(self.precision), u64::from(self.scale))
+            .map_err(RemoteDecimalRefusal::Digits)?;
         crate::DecimalValue::new(crate::i256::from_le_bytes(self.unscaled), digits)
             .map_err(RemoteDecimalRefusal::Value)
     }

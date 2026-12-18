@@ -39,7 +39,15 @@ fn ten_to(exponent: u32) -> i256 {
 
 #[test]
 fn digits_hold_one_to_76_and_a_scale_up_to_the_precision() {
-    for (precision, scale) in [(1, 0), (1, 1), (10, 2), (38, 38), (39, 0), (76, 0), (76, 76)] {
+    for (precision, scale) in [
+        (1, 0),
+        (1, 1),
+        (10, 2),
+        (38, 38),
+        (39, 0),
+        (76, 0),
+        (76, 76),
+    ] {
         let named = digits(precision, scale);
         assert_eq!(
             (u64::from(named.precision()), u64::from(named.scale())),
@@ -172,14 +180,22 @@ fn text_is_read_exactly() {
             "{text}"
         );
     }
-    for text in ["100000000", "100000000.00", "1e8", "1e999999999", "-123456789"] {
+    for text in [
+        "100000000",
+        "100000000.00",
+        "1e8",
+        "1e999999999",
+        "-123456789",
+    ] {
         assert_eq!(
             DecimalValue::read(text, price),
             Err(TextRefusal::TooManyDigits { precision: 10 }),
             "{text}"
         );
     }
-    for text in ["", "abc", "1.2.3", "1e", "--1", "1 2", " 1", "1,5", "NaN", "inf"] {
+    for text in [
+        "", "abc", "1.2.3", "1e", "--1", "1 2", " 1", "1,5", "NaN", "inf",
+    ] {
         assert_eq!(
             DecimalValue::read(text, price),
             Err(TextRefusal::Unreadable),
@@ -194,23 +210,34 @@ fn values_of_any_digits_compare_by_their_numbers() {
         value(1990, 10, 2).compare(&value(199_000, 40, 4)),
         Ordering::Equal
     );
-    assert_eq!(value(150, 3, 2).compare(&value(149, 10, 2)), Ordering::Greater);
-    assert_eq!(value(-150, 3, 2).compare(&value(-15, 5, 1)), Ordering::Equal);
+    assert_eq!(
+        value(150, 3, 2).compare(&value(149, 10, 2)),
+        Ordering::Greater
+    );
+    assert_eq!(
+        value(-150, 3, 2).compare(&value(-15, 5, 1)),
+        Ordering::Equal
+    );
     assert_eq!(value(-151, 3, 2).compare(&value(-15, 5, 1)), Ordering::Less);
-    assert_eq!(value(1, 1, 0).compare(&value(99_999, 5, 5)), Ordering::Greater);
+    assert_eq!(
+        value(1, 1, 0).compare(&value(99_999, 5, 5)),
+        Ordering::Greater
+    );
     assert_eq!(value(0, 1, 0).compare(&value(0, 76, 76)), Ordering::Equal);
     // Moving the whole number to 76 digits after the point overflows 256 bits, and its sign
     // decides.
     let huge = DecimalValue::new(ten_to(75), digits(76, 0)).assured("it fits 76 digits");
     let half = DecimalValue::new(
-        ten_to(75).checked_mul(i256::from_i128(5)).assured("5e75 fits 256 bits"),
+        ten_to(75)
+            .checked_mul(i256::from_i128(5))
+            .assured("5e75 fits 256 bits"),
         digits(76, 76),
     )
     .assured("it fits 76 digits");
     assert_eq!(huge.compare(&half), Ordering::Greater);
     assert_eq!(half.compare(&huge), Ordering::Less);
-    let negative = DecimalValue::new(ten_to(75).wrapping_neg(), digits(76, 0))
-        .assured("it fits 76 digits");
+    let negative =
+        DecimalValue::new(ten_to(75).wrapping_neg(), digits(76, 0)).assured("it fits 76 digits");
     assert_eq!(negative.compare(&half), Ordering::Less);
     assert_eq!(half.compare(&negative), Ordering::Greater);
 }
@@ -220,7 +247,10 @@ fn a_value_moves_to_other_digits_only_exactly() {
     let price = value(1990, 10, 2);
     assert_eq!(price.rescale(digits(12, 4)), Ok(value(199_000, 12, 4)));
     assert_eq!(value(199_000, 12, 4).rescale(digits(10, 2)), Ok(price));
-    assert_eq!(value(199_000, 12, 4).rescale(digits(4, 1)), Ok(value(199, 4, 1)));
+    assert_eq!(
+        value(199_000, 12, 4).rescale(digits(4, 1)),
+        Ok(value(199, 4, 1))
+    );
     assert_eq!(
         value(199_001, 12, 4).rescale(digits(10, 2)),
         Err(RescaleRefusal::LostDigit { scale: 2 })

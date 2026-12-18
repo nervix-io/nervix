@@ -338,6 +338,17 @@ fn column(field: &SchemaField, cells: &[&str]) -> ArrayRef {
             }
             StdArc::new(Int32Array::from(values))
         }
+        ParseAsType::U32 => {
+            let mut values = Vec::with_capacity(cells.len());
+            for cell in cells {
+                let value = optional_cell(cell).map(|text| {
+                    text.parse::<u32>()
+                        .expect("a U32 cell holds an unsigned integer")
+                });
+                values.push(value);
+            }
+            StdArc::new(arrow_array::UInt32Array::from(values))
+        }
         ParseAsType::F64 => {
             let mut values = Vec::with_capacity(cells.len());
             for cell in cells {
