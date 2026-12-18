@@ -282,6 +282,77 @@ pub(super) struct IngestGroupContext {
     pub(super) filter_where: Option<CompiledProgramWithMaterializedInterest>,
 }
 
+/// The host's bound route and quiesce state for request-scoped ingestion. HTTP bodies and
+/// client batches keep their wire decoders, then each request dispatches through this intake.
+pub(super) struct RequestIntake {
+    pub(super) context: IngestGroupContext,
+    pub(super) parametrized_senders: HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
+    pub(super) metrics: MessageMetricsHandle,
+    pub(super) quiesce: Arc<IngestorQuiesceControl>,
+}
+
+impl RequestIntake {
+    pub(super) fn collector(
+        &self,
+        runtime: &Runtime,
+        metadata: Arc<IngestMetadataProjection>,
+        row_bound: usize,
+    ) -> IngestRouteCollector {
+        IngestRouteCollector::new(
+            metadata,
+            row_bound,
+            self.metrics.clone(),
+            runtime.inner.data_plane.ingest_group_idle_flush(),
+        )
+        .held_in(runtime.executor())
+    }
+
+    /// Routes a codec's runs, and flushes their held work even if collecting a run failed.
+    pub(super) async fn dispatch_runs(
+        &self,
+        runtime: &Runtime,
+        collector: &mut IngestRouteCollector,
+        runs: Vec<IngestRun<'_>>,
+        ingested_at: Timestamp,
+    ) -> error_stack::Result<(), IngestGroupError> {
+        let context = &self.context;
+        let dispatch = if runs.is_empty() {
+            Ok(())
+        } else {
+            runtime
+                .dispatch_ingested_records(IngestGroupDispatch {
+                    handles: &context.handles,
+                    domain: &context.domain,
+                    ingestor: &context.ingestor,
+                    timestamp_source: context.timestamp_source.as_ref(),
+                    output_routes: &context.output_routes,
+                    filter_where: context.filter_where.as_ref(),
+                    runs,
+                    ingested_at,
+                    collector,
+                })
+                .await
+        };
+        let flushed = self.flush(runtime, collector).await;
+        dispatch.and(flushed)
+    }
+
+    async fn flush(
+        &self,
+        runtime: &Runtime,
+        collector: &mut IngestRouteCollector,
+    ) -> error_stack::Result<(), IngestGroupError> {
+        runtime
+            .flush_ingest_collector(
+                &self.context.domain,
+                &self.context.ingestor,
+                &self.parametrized_senders,
+                collector,
+            )
+            .await
+    }
+}
+
 /// The runs of messages an ingestor decoded into its ingest group and now accepts.
 ///
 /// The messages were decoded into the group's record builder by a [`BatchDecoding`], run by run in
@@ -368,14 +439,6 @@ pub(super) struct IngestGroupContribution<'a> {
 /// Every row shares the batch's ACK set, so the batch resolves once each of its rows has.
 pub(super) struct ClientBatchDispatch<'a> {
     pub(super) user: &'a UserName,
-    pub(super) handles: &'a IngestTaskHandles,
-    pub(super) domain: &'a DomainName,
-    pub(super) ingestor: &'a IngestorName,
-    pub(super) timestamp_source: Option<&'a IngestTimestampSource>,
-    pub(super) output_routes: &'a Arc<BoundIngestorRoutes>,
-    pub(super) filter_where: Option<&'a CompiledProgramWithMaterializedInterest>,
-    pub(super) parametrized_senders: &'a HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
-    pub(super) metrics: &'a MessageMetricsHandle,
     pub(super) batch: RuntimeRecordBatch,
     pub(super) payload_bytes: usize,
     pub(super) acks: AckSet,
@@ -2366,27 +2429,22 @@ impl Runtime {
             .await;
         outcome == MessageErrorOutcome::Refused
     }
+}
 
+impl RequestIntake {
     /// Runs one validated client batch through its ingestor as one ingest group, then forwards
     /// the routed rows to their branch entrypoints.
     ///
-    /// Like [`Self::flush_ingest_collector`], every failure after the rows entered the group is
+    /// Like [`Runtime::flush_ingest_collector`], every failure after the rows entered the group is
     /// reported as the ingestor's batch failure or handled by its error arms before it is
     /// returned.
     pub(super) async fn dispatch_client_batch(
         &self,
+        runtime: &Runtime,
         dispatch: ClientBatchDispatch<'_>,
     ) -> error_stack::Result<(), IngestGroupError> {
         let ClientBatchDispatch {
             user,
-            handles,
-            domain,
-            ingestor,
-            timestamp_source,
-            output_routes,
-            filter_where,
-            parametrized_senders,
-            metrics,
             batch,
             payload_bytes,
             acks,
@@ -2403,7 +2461,7 @@ impl Runtime {
             payload_bytes,
         };
         let ingest_metadata = IngestFilterMapMetadata::client_batch(
-            output_routes.metadata.clone(),
+            self.context.output_routes.metadata.clone(),
             &fields,
             row_count,
         )
@@ -2421,31 +2479,17 @@ impl Runtime {
             ingest_metadata,
             acks: row_acks,
         };
-        let context = IngestGroupContext {
-            handles: handles.clone(),
-            domain: domain.clone(),
-            ingestor: ingestor.clone(),
-            timestamp_source: timestamp_source.cloned(),
-            output_routes: output_routes.clone(),
-            filter_where: filter_where.cloned(),
-        };
-        let mut collector = IngestRouteCollector::new(
-            IngestMetadataProjection::none(),
-            row_count,
-            metrics.clone(),
-            self.inner.data_plane.ingest_group_idle_flush(),
-        )
-        .held_in(self.executor());
-        let routing =
-            collector
-                .routing_snapshot(self, domain)
-                .change_context(IngestGroupError::Routing {
-                    domain: domain.clone(),
-                })?;
-        self.execute_ingest_group(&routing, &context, rows, &mut collector)
+        let mut collector = self.collector(runtime, IngestMetadataProjection::none(), row_count);
+        let domain = &self.context.domain;
+        let routing = collector.routing_snapshot(runtime, domain).change_context(
+            IngestGroupError::Routing {
+                domain: domain.clone(),
+            },
+        )?;
+        runtime
+            .execute_ingest_group(&routing, &self.context, rows, &mut collector)
             .await?;
-        self.flush_ingest_collector(domain, ingestor, parametrized_senders, &mut collector)
-            .await
+        self.flush(runtime, &mut collector).await
     }
 }
 
