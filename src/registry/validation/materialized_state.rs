@@ -12,6 +12,8 @@
     nervix::layer(decisions, reason = "owns the decisions boundary declared above")
 )]
 
+use std::collections::BTreeSet;
+
 use ahash::{HashMap, HashSet};
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::Report;
@@ -305,7 +307,7 @@ pub(in crate::registry) fn validate_declared_materialized_state_references(
             .map(|dependency| dependency.relay.clone())
             .collect()
     };
-    let mut referenced = HashSet::default();
+    let mut referenced = BTreeSet::new();
     visit_model_expressions(model, &mut |expression| {
         expression.visit_fields(&mut |field| {
             if let nervix_models::FieldScope::RelayState { relay } = &field.scope {

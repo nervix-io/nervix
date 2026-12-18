@@ -2189,7 +2189,7 @@ mod tests {
 
         let query = "CREATE WINDOW PROCESSOR hourly_total";
         let domain = DomainName::parse("default").assured("default is a valid domain name");
-        let identifier = named("hourly_total");
+        let identifier = named::<ModelName>("hourly_total");
         let error = error_stack::Report::new(FrontendError {
             span: (0..0).into(),
             kind: FrontendErrorKind::MissingConversionTarget {

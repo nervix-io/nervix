@@ -778,7 +778,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - Preserve written operation order in schema, relay, junction, deduplicator, reorderer, emitter,
   ingestor, reingestor, generator, and placement ALTER statements.
   Include every dependent wire, internal, codec, and node mutation required for the candidate graph
-  to validate in the same transaction.
+  to validate in the same transaction. Statement order between different entities does not decide
+  whether that graph is accepted; read `Transaction Quiescence And Impact Inspection` → `From
+  Accepted Operations To Execution Steps`.
 - Treat JSON, CBOR, and AVRO wire schemas as distinct entity kinds. Their names may coincide, so
   creation, alteration and addressing must select the exact format. For codec reference syntax,
   follow `Schemas And Codecs` → `Codecs`; its head supplies the wire format.

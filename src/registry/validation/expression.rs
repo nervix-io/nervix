@@ -12,7 +12,9 @@
     nervix::layer(decisions, reason = "owns the decisions boundary declared above")
 )]
 
-use ahash::{HashMap, HashSet};
+use std::collections::BTreeSet;
+
+use ahash::HashMap;
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 use error_stack::{Report, ResultExt};
 use nervix_models::{
@@ -176,9 +178,11 @@ pub(in crate::registry) fn visit_model_expressions(
             for value in model.connector.direct_value_mappings() {
                 visitor(&value.expression);
             }
-            visit_error_arms(&model.error_arms, visitor);
         }
         _ => {}
+    }
+    if let Some(arms) = model.node_error_arms() {
+        visit_error_arms(arms, visitor);
     }
     for dependency in model_materialized_state_dependencies(model) {
         if let MaterializedStatePolicy::Default(assignments) = &dependency.policy {
@@ -632,7 +636,7 @@ pub(in crate::registry) fn add_udf_dependency_edges(
     graph: &mut DiGraph<ActiveNode, EdgeKind>,
     consumer: NodeIndex,
 ) -> Result<(), Report<RegistryError>> {
-    let mut dependencies = HashSet::default();
+    let mut dependencies = BTreeSet::new();
     visit_model_expressions(model, &mut |expression| {
         expression.visit_udf_calls(&mut |function, _| {
             dependencies.insert(function.clone());
