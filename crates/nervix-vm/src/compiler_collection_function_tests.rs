@@ -172,7 +172,10 @@ fn collection_calls_reject_implicit_element_casts_and_invalid_indices() {
         ("contains(input.left, input.name)", "type_mismatch"),
         ("overlap(input.left, input.other)", "type_mismatch"),
         ("dot(input.left, input.other)", "type_mismatch"),
-        ("list_range(input.left, input.name, 1)", "unsupported_function"),
+        (
+            "list_range(input.left, input.name, 1)",
+            "unsupported_function",
+        ),
         ("mean(input.name)", "unsupported_function"),
         ("vec()", "type_mismatch"),
     ];
