@@ -26,7 +26,7 @@ Feature: Named deduplicator keys
         FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR remembered FROM incoming
         DEDUPLICATE ON SCHEMA event_key INHERIT trail
-          SET seen_at = input.code AS I16, seen_at = output.seen_at
+          SET seen_at = <key_code>, seen_at = output.seen_at
         MAX TIME 1h PARAMETRIZED BY by_tenant
         TO first_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION first_events_subscription TO first_events;
@@ -140,7 +140,7 @@ Feature: Named deduplicator keys
       BEGIN;
       ALTER SCHEMA event_key RENAME FIELD seen_at TO event_code;
       ALTER DEDUPLICATOR remembered SET DEDUPLICATE ON SCHEMA event_key INHERIT trail
-        SET event_code = input.code AS I16, event_code = output.event_code;
+        SET event_code = <key_code>, event_code = output.event_code;
       COMMIT;
       """
     Then within "60s" node "restored-1" accepts http payload for host "named-key-{{test_id}}.example.com" path "/events"
@@ -160,6 +160,6 @@ Feature: Named deduplicator keys
     And the last deduplicator state dates every visible key
 
     Examples:
-      | cluster_size | replica_count | trail_type    |
-      | 1            | 0             | VEC<VEC<I64>> |
-      | 3            | 1             | VEC<VEC<I64>> |
+      | cluster_size | replica_count | trail_type    | key_code                |
+      | 1            | 0             | VEC<VEC<I64>> | CAST::<I16>(input.code) |
+      | 3            | 1             | VEC<VEC<I64>> | CAST::<I16>(input.code) |
