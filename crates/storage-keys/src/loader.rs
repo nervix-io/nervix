@@ -111,9 +111,7 @@ impl ReloadRefusal {
     pub fn class(&self) -> Unavailability {
         match self {
             Self::DocumentUnavailable { class } | Self::SecretUnavailable { class, .. } => *class,
-            Self::DocumentInvalid { .. } | Self::Replacement => {
-                Unavailability::InvalidMaterial
-            }
+            Self::DocumentInvalid { .. } | Self::Replacement => Unavailability::InvalidMaterial,
         }
     }
 }

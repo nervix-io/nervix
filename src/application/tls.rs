@@ -155,6 +155,8 @@ pub(in crate::application) enum InterconnectCandidate {
     Replacement {
         /// Boxed: the bundle holds the parsed credentials, many times the size of the other variant.
         credentials: Box<TlsConfigBundle>,
+        /// Non-security BLAKE3: what the checked files held, so a later reload of the same files
+        /// changes nothing; rustls and the transport validate the credentials.
         fingerprint: blake3::Hash,
     },
 }
@@ -171,6 +173,8 @@ pub(in crate::application) struct InterconnectCredentials {
 }
 
 impl InterconnectCredentials {
+    /// Non-security BLAKE3: `applied` is what the files of the credentials in use held when the
+    /// node read them, to recognize files that did not change.
     pub(in crate::application) fn new(
         transport: Transport,
         cluster: Arc<ClusterHandle>,
