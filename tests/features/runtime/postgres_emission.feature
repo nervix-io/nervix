@@ -34,7 +34,7 @@ Feature: Postgres emission
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES {
           "tenant" = input.tenant, "id" = input.id, "chunks" = input.chunks,
-          "ratios" = [input.ratio AS F64], "count" = input.count AS U64, "stamps" = input.stamps
+          "ratios" = [PARSE::< F64 >(input.ratio)], "count" = PARSE::< U64 >(input.count), "stamps" = input.stamps
         }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON VALIDATION ERROR SEND TO refusals
@@ -179,7 +179,7 @@ Feature: Postgres emission
         CONFIG {
           'addr' = '{{postgres_addr}}'
         };
-        CREATE POSTGRES TABLE EMITTER to_pg FROM notifications TO postgres_client TABLE 'Sales_{{test_id}}.Notifications_pg_out_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = NOW() AS STRING, "postgres_action" = CASE WHEN NOW() < ('2001-01-01T00:00:00Z' AS DATETIME) THEN LOWER(input.action) ELSE 'physical-time' END } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
+        CREATE POSTGRES TABLE EMITTER to_pg FROM notifications TO postgres_client TABLE 'Sales_{{test_id}}.Notifications_pg_out_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = CAST::< STRING >(NOW()), "postgres_action" = CASE WHEN NOW() < (PARSE::< DATETIME >('2001-01-01T00:00:00Z')) THEN LOWER(input.action) ELSE 'physical-time' END } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START AT '2000-01-01T00:00:00Z' TIME RATE 1.0;
@@ -253,7 +253,7 @@ Feature: Postgres emission
         CONFIG {
           'addr' = '{{postgres_addr}}'
         };
-        CREATE POSTGRES TABLE EMITTER to_pg FROM notifications TO postgres_client TABLE 'notifications_pg_conflict_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = NOW() AS STRING, "postgres_action" = LOWER(input.action) } ON CONFLICT <conflict_target> <conflict_action> BATCH MAX MESSAGES 2 MAX SIZE 1MiB
+        CREATE POSTGRES TABLE EMITTER to_pg FROM notifications TO postgres_client TABLE 'notifications_pg_conflict_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = CAST::< STRING >(NOW()), "postgres_action" = LOWER(input.action) } ON CONFLICT <conflict_target> <conflict_action> BATCH MAX MESSAGES 2 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -339,7 +339,7 @@ Feature: Postgres emission
       TO postgres_client TABLE 'poison_pg_{{test_id}}'
       MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES {
         "postgres_user_id" = input.user_id,
-        "postgres_now" = NOW() AS STRING,
+        "postgres_now" = CAST::< STRING >(NOW()),
         "postgres_action" = LOWER(input.action)
       } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
       FLUSH EACH 2s MAX BATCH SIZE 1MiB
@@ -458,7 +458,7 @@ Feature: Postgres emission
         };
       CREATE POSTGRES TABLE EMITTER to_pg FROM notifications
         TO postgres_shared TABLE 'poison_pg_{{test_id}}'
-        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = NOW() AS STRING, "postgres_action" = LOWER(input.action) } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = CAST::< STRING >(NOW()), "postgres_action" = LOWER(input.action) } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO emitter_errors
         SET error_code = error.class,
@@ -467,11 +467,11 @@ Feature: Postgres emission
             source_action = input.action;
       CREATE POSTGRES TABLE EMITTER first_writer FROM first_notifications
         TO postgres_shared TABLE 'first_held_{{test_id}}'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = NOW() AS STRING, "postgres_action" = LOWER(input.action) } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = CAST::< STRING >(NOW()), "postgres_action" = LOWER(input.action) } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
       CREATE POSTGRES TABLE EMITTER second_writer FROM second_notifications
         TO postgres_shared TABLE 'second_held_{{test_id}}'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = NOW() AS STRING, "postgres_action" = LOWER(input.action) } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "postgres_user_id" = input.user_id, "postgres_now" = CAST::< STRING >(NOW()), "postgres_action" = LOWER(input.action) } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION emitter_errors_subscription TO emitter_errors;
       START;
@@ -584,7 +584,7 @@ Feature: Postgres emission
       TO postgres_client TABLE 'values_error_pg_{{test_id}}'
       MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES {
         "postgres_user_id" = input.user_id / input.denominator,
-        "postgres_now" = NOW() AS STRING,
+        "postgres_now" = CAST::< STRING >(NOW()),
         "postgres_action" = LOWER(input.action)
       } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
       FLUSH EACH 2s MAX BATCH SIZE 1MiB

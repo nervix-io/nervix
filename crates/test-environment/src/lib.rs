@@ -49,6 +49,7 @@ use testcontainers::{
 };
 use thiserror::Error;
 
+pub mod azure_key_vault;
 pub mod cloud_kms;
 pub mod collector_exports;
 pub mod collector_output;
@@ -85,6 +86,7 @@ const OTEL_COLLECTOR_CONFIG: &[u8] =
     include_bytes!("../../../docker/opentelemetry-collector/config.yaml");
 const DEPENDENCY_CONFIGURATION_SOURCE: &[u8] = include_bytes!("lib.rs");
 const DEPENDENCY_CONFIGURATION_FILES: &[&[u8]] = &[
+    include_bytes!("azure_key_vault.rs"),
     include_bytes!("http_readiness.rs"),
     include_bytes!("kafka_broker.rs"),
     include_bytes!("kafka_token_server.rs"),

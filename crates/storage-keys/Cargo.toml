@@ -15,13 +15,13 @@ default = []
 conformance = []
 deloxide = ["nervix-primitives/deloxide", "nervix-tls/deloxide"]
 loom = [
-  "nervix-model-harness/loom",
   "nervix-primitives/loom",
+  "nervix-model-harness/loom",
   "nervix-tls/loom",
 ]
 shuttle = [
-  "nervix-model-harness/shuttle",
   "nervix-primitives/shuttle",
+  "nervix-model-harness/shuttle",
   "nervix-tls/shuttle",
 ]
 turmoil = [
@@ -31,7 +31,11 @@ turmoil = [
 ]
 
 [dependencies]
+async-trait = { workspace = true }
+azure_core = { workspace = true, features = ["reqwest", "tokio"] }
+azure_identity = { workspace = true, features = ["tokio"] }
 base64 = { workspace = true }
+bytes = { workspace = true }
 crc = { workspace = true }
 error-stack = { workspace = true }
 googleapis-tonic-google-cloud-kms-v1 = { workspace = true }
@@ -47,6 +51,9 @@ nervix-dns = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native"] }
 nervix-recovery = { workspace = true }
 nervix-tls = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 strum = { workspace = true, features = ["derive"] }
@@ -54,6 +61,8 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util"] }
 tonic = { workspace = true }
 url = { workspace = true }
+uuid = { workspace = true, features = ["serde"] }
+webpki-roots = { workspace = true }
 yup-oauth2 = { workspace = true }
 zeroize = { workspace = true }
 
@@ -61,4 +70,5 @@ zeroize = { workspace = true }
 bolero = { workspace = true }
 nervix-model-harness = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native", "test-util"] }
+nervix-test-environment = { workspace = true }
 tempfile = { workspace = true }

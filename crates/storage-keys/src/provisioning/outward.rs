@@ -1,43 +1,43 @@
-//! The services a remote wrapping authority reaches its key service through: the governed resolver
-//! and the outward TLS policy.
+//! Network configuration shared by the remote authorities of one offline operation.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Carrying the resolver's configuration and the TLS policy from the edge that chose
-//!   them to the authorities that dial, and loading the resolver when one is opened.
-//! - **Depends on.** `nervix-dns`'s resolver and its configuration, and `nervix-tls`'s outward
-//!   policy.
-//! - **Must not know.** Which edge chose them, command lines or runtime policy.
-//!
-//! The command line passes its own resolver options and the boundary's default outward policy. The
-//! resolver is loaded only when a remote authority is opened, so a command that uses only local
-//! keys reads no resolver configuration.
+//! - **Owns.** The resolver and outbound TLS policy that remote authorities share during an operation.
+//! - **Depends on.** Nervix DNS, outbound TLS and the primitive for initializing shared state once.
+//! - **Must not know.** Provider credentials, wrapping protocols or cluster sessions.
 
-use error_stack::Report;
-use nervix_dns::{DnsConfiguration, DnsConfigurationError, DnsResolver, DnsSettings};
+use error_stack::{Result, ResultExt as _};
+use nervix_dns::{DnsConfiguration, DnsResolver, DnsSettings};
+use nervix_primitives::sync::OnceCell;
 use nervix_tls::OutwardTlsPolicy;
 
-/// How a remote authority resolves and secures its connections.
-#[derive(Debug, Clone)]
+use crate::provider::Unavailability;
+
+/// The operator's resolver configuration and the outbound TLS policy.
+/// Local operations never initialize a resolver.
+#[derive(Debug)]
 pub struct Outward {
-    dns: DnsConfiguration,
-    tls: OutwardTlsPolicy,
+    configuration: DnsConfiguration,
+    network: OnceCell<(DnsResolver, OutwardTlsPolicy)>,
 }
 
 impl Outward {
     #[must_use]
-    pub fn new(dns: DnsConfiguration, tls: OutwardTlsPolicy) -> Self {
-        Self { dns, tls }
+    pub fn new(configuration: DnsConfiguration) -> Self {
+        Self {
+            configuration,
+            network: OnceCell::new(),
+        }
     }
 
-    /// The resolver every connection to a key service and its token endpoint dials through, loaded
-    /// from the configuration with the resolver's own default settings, as every client does.
-    pub async fn resolver(&self) -> Result<DnsResolver, Report<DnsConfigurationError>> {
-        DnsResolver::load(self.dns.clone(), DnsSettings::default()).await
-    }
-
-    /// The algorithms every TLS connection to a key service negotiates within.
-    #[must_use]
-    pub fn tls(&self) -> &OutwardTlsPolicy {
-        &self.tls
+    pub(super) async fn network(&self) -> Result<&(DnsResolver, OutwardTlsPolicy), Unavailability> {
+        self.network
+            .get_or_try_init(|| async {
+                let resolver =
+                    DnsResolver::load(self.configuration.clone(), DnsSettings::default())
+                        .await
+                        .change_context(Unavailability::SourceUnreachable)?;
+                Ok((resolver, OutwardTlsPolicy::default()))
+            })
+            .await
     }
 }

@@ -148,8 +148,13 @@ impl Service {
         outward: &Outward,
     ) -> Result<Self, Unavailability> {
         let bounds = declaration.bounds();
+        let (resolver, policy) = outward.network().await.map_err(|report| {
+            report
+                .change_context(KmsError::Resolver)
+                .change_context(Unavailability::SourceUnreachable)
+        })?;
         let mut tls = ClientTlsConfig::new()
-            .crypto_provider(outward.tls().provider())
+            .crypto_provider(policy.provider())
             .with_webpki_roots()
             .assume_http2(true);
         if let Some(path) = declaration.ca_file() {
@@ -184,17 +189,12 @@ impl Service {
             .initial_connection_window_size(INITIAL_WINDOW_BYTES)
             .max_frame_size(MAX_FRAME_BYTES)
             .http2_max_header_list_size(MAX_HEADER_LIST_BYTES);
-        let dns = outward.resolver().await.map_err(|report| {
-            report
-                .change_context(KmsError::Resolver)
-                .change_context(Unavailability::SourceUnreachable)
-        })?;
-        let mut connector = HttpConnector::new_with_resolver(dns.clone());
+        let mut connector = HttpConnector::new_with_resolver(resolver.clone());
         connector.enforce_http(false);
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(bounds.timeout));
         let channel = endpoint.connect_with_connector_lazy(connector);
-        let tokens = Tokens::open(declaration.credentials(), &dns, bounds.timeout)
+        let tokens = Tokens::open(declaration.credentials(), resolver, bounds.timeout)
             .await
             .map_err(|report| {
                 let class = report.current_context().class();

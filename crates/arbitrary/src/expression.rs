@@ -4,8 +4,9 @@ use std::num::{NonZeroU32, NonZeroUsize};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    BinaryOperator, CaseBranch, Expression, FieldReference, FieldScope, Float64Literal, JsonPath,
-    JsonPathStep, Literal, MembershipOperator, ParseAsType, RangeOperator, UnaryOperator,
+    BinaryOperator, CaseBranch, ConversionFunction, Expression, FieldReference, FieldScope,
+    Float64Literal, JsonPath, JsonPathStep, Literal, MembershipOperator, ParseAsType,
+    RangeOperator, UnaryOperator,
 };
 
 use crate::{Arbitrary, Domain};
@@ -83,6 +84,8 @@ pub enum ExpressionForm {
     Membership,
     Range,
     TryCast,
+    Parse,
+    TryParse,
     JsonValue,
     TryJsonValue,
     JsonExists,
@@ -97,7 +100,12 @@ impl ExpressionForm {
             Expression::Field(_) => Self::Field,
             Expression::Unary { .. } => Self::Unary,
             Expression::Binary { .. } => Self::Binary,
-            Expression::Cast { .. } => Self::Cast,
+            Expression::Conversion { function, .. } => match function {
+                ConversionFunction::Cast => Self::Cast,
+                ConversionFunction::TryCast => Self::TryCast,
+                ConversionFunction::Parse => Self::Parse,
+                ConversionFunction::TryParse => Self::TryParse,
+            },
             Expression::Call { .. } => Self::Call,
             Expression::UdfCall { .. } => Self::UdfCall,
             Expression::Array(_) => Self::Array,
@@ -105,7 +113,6 @@ impl ExpressionForm {
             Expression::Case { .. } => Self::Case,
             Expression::Membership { .. } => Self::Membership,
             Expression::Range { .. } => Self::Range,
-            Expression::TryCast { .. } => Self::TryCast,
             Expression::JsonValue { .. } => Self::JsonValue,
             Expression::TryJsonValue { .. } => Self::TryJsonValue,
             Expression::JsonExists { .. } => Self::JsonExists,
@@ -113,7 +120,7 @@ impl ExpressionForm {
     }
 
     /// Every form, in declaration order.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::Literal,
         Self::Field,
         Self::Unary,
@@ -127,6 +134,8 @@ impl ExpressionForm {
         Self::Membership,
         Self::Range,
         Self::TryCast,
+        Self::Parse,
+        Self::TryParse,
         Self::JsonValue,
         Self::TryJsonValue,
         Self::JsonExists,
@@ -165,10 +174,7 @@ impl Arbitrary<'_> {
                 left: Box::new(self.expression_within(below)),
                 right: Box::new(self.expression_within(below)),
             },
-            ExpressionForm::Cast => Expression::Cast {
-                expression: Box::new(self.expression_within(below)),
-                target: self.declared_type(),
-            },
+            ExpressionForm::Cast => self.conversion(ConversionFunction::Cast, below),
             ExpressionForm::Call => Expression::Call {
                 function: self.function_name(),
                 arguments: self.expression_list(below, 0),
@@ -227,10 +233,9 @@ impl Arbitrary<'_> {
                 low: Box::new(self.expression_within(below)),
                 high: Box::new(self.expression_within(below)),
             },
-            ExpressionForm::TryCast => Expression::TryCast {
-                expression: Box::new(self.expression_within(below)),
-                target: self.declared_type(),
-            },
+            ExpressionForm::TryCast => self.conversion(ConversionFunction::TryCast, below),
+            ExpressionForm::Parse => self.conversion(ConversionFunction::Parse, below),
+            ExpressionForm::TryParse => self.conversion(ConversionFunction::TryParse, below),
             ExpressionForm::JsonValue => Expression::JsonValue {
                 document: Box::new(self.expression_within(below)),
                 path: self.json_path(),
@@ -245,6 +250,20 @@ impl Arbitrary<'_> {
                 document: Box::new(self.expression_within(below)),
                 path: self.json_path(),
             },
+        }
+    }
+
+    fn conversion(&mut self, function: ConversionFunction, depth: u8) -> Expression {
+        let expression = Box::new(self.expression_within(depth));
+        let target = if self.entropy.flag() {
+            Some(self.declared_type())
+        } else {
+            None
+        };
+        Expression::Conversion {
+            expression,
+            function,
+            target,
         }
     }
 

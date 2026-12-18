@@ -351,7 +351,7 @@ fn conversion_bulk_share<'a>(
 }
 
 /// The native keyspace checkpoint of one archived deduplicator branch, every key normalized as the
-/// restored branch task normalizes the values its `DEDUPLICATE ON` expressions produce.
+/// restored branch task normalizes the fields its key program constructs.
 ///
 /// Groups decode and admit one at a time. The resident keyspace grows under its restore metadata
 /// charge, and the checkpoint streams from it into a quota-owned file with a fixed bulk working

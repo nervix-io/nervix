@@ -5,9 +5,8 @@
 //!
 //! - **Owns.** The commands' arguments, reading the providers configuration and the document to
 //!   rewrap, publishing the result, cancellation by Ctrl-C, and what each command prints.
-//! - **Depends on.** The storage keys provisioning interface, the key document's bounds the node
-//!   settings declare, the resolver configuration the CLI's `--dns-*` options name and the
-//!   boundary's default outward TLS policy, through which a key service is reached.
+//! - **Depends on.** The storage keys provisioning interface, key document bounds and the CLI's
+//!   resolver configuration for remote authorities.
 //! - **Must not know.** Sessions, servers or licensing: the commands need none of them.
 //!
 //! Ctrl-C cancels a command until its document is complete, and nothing is written then. Once the
@@ -32,7 +31,6 @@ use nervix_storage_keys::{
         WrappedMetadata,
     },
 };
-use nervix_tls::OutwardTlsPolicy;
 use thiserror::Error;
 
 use crate::{interrupt, status::RunEnd};
@@ -77,15 +75,15 @@ pub(super) enum MetadataCommand {
 /// The configuration, the key a command wraps under, and where its document goes.
 #[derive(Args, Debug, Clone)]
 pub(super) struct Target {
-    /// The providers configuration: the deployment's scope and the keys its providers declare
+    /// The providers configuration with the deployment scope and its local or Azure Key Vault keys
     #[arg(long)]
     config: PathBuf,
     /// The provider of the key to wrap under
     #[arg(long, value_parser = Name::new)]
     provider: Name,
-    /// The key to wrap under: its name in a local provider, or the CryptoKey's full resource name,
-    /// projects/PROJECT/locations/LOCATION/keyRings/KEY_RING/cryptoKeys/KEY, in a Google Cloud KMS
-    /// provider
+    /// The key to wrap under: its name in a local or Azure Key Vault provider, or the CryptoKey's
+    /// full resource name, projects/PROJECT/locations/LOCATION/keyRings/KEY_RING/cryptoKeys/KEY, in
+    /// a Google Cloud KMS provider
     #[arg(long, value_parser = Name::new)]
     key: Name,
     /// Where the wrapped document is written, readable only by its owner
@@ -165,7 +163,7 @@ async fn prepare(
                 path: target.config.clone(),
             })
         })?;
-    let provisioner = Provisioner::new(config, Outward::new(dns, OutwardTlsPolicy::default()));
+    let provisioner = Provisioner::new(config).with_outward(Outward::new(dns));
     match command {
         MetadataCommand::Generate { target } => provisioner
             .generate(&target.provider, &target.key)
@@ -201,8 +199,7 @@ fn report_failure(report: &StackReport<MetadataCommandError>) {
     }
 }
 
-/// Run one `storage-keys` command, reaching any key service through the resolver `dns` configures,
-/// and report how it ended.
+/// Run one `storage-keys` command and report how it ended.
 pub(super) async fn run(command: StorageKeysCommand, dns: DnsConfiguration) -> RunEnd {
     let StorageKeysCommand::Metadata { command } = command;
     let target = command.target();

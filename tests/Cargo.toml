@@ -35,7 +35,6 @@ turmoil = [
   "nervix-primitives/turmoil",
   "nervix-server/turmoil",
   "nervix-storage-keys/turmoil",
-  "nervix-tls/turmoil",
 ]
 # The suite's own process and every server process it starts run as diagnostic nodes. A diagnostic
 # artifact, never a release product.
@@ -44,7 +43,6 @@ deloxide = [
   "nervix-primitives/deloxide",
   "nervix-server/deloxide",
   "nervix-storage-keys/deloxide",
-  "nervix-tls/deloxide",
 ]
 # The same diagnostic mode with compile-time historical lock-order instrumentation.
 deloxide-order = [
@@ -81,7 +79,6 @@ nervix-crypto = { workspace = true }
 nervix-licensing-protocol = { workspace = true }
 nervix-licensing-test-service = { workspace = true }
 nervix-storage-keys = { workspace = true, features = ["conformance"] }
-nervix-tls = { workspace = true }
 # The SDK crates disable their TLS defaults below; select AWS-LC on their shared client.
 aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
 base64 = { workspace = true }

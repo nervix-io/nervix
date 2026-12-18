@@ -56,9 +56,10 @@ Feature: Branch namespace
           SET tenant = message.tenant
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
+      CREATE IF NOT EXISTS SCHEMA project_notifications_key (user_id I64);
       CREATE DEDUPLICATOR project_notifications
         FROM notifications
-        DEDUPLICATE ON input.user_id
+        DEDUPLICATE ON SCHEMA project_notifications_key INHERIT user_id
         MAX TIME 10m
         PARAMETRIZED BY by_mqtt_notifications
         TO projected_notifications

@@ -26,8 +26,12 @@ use meticulous::ResultExt as _;
 use nervix_crypto::secret::SecretBytes;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use uuid::Uuid;
 
-use super::google_cloud_kms::{CryptoKeyName, MAX_VERSION_NAME_BYTES};
+use super::{
+    azure::{AzureAlgorithm, AzureKeyId, MAX_KEY_ID_BYTES},
+    google_cloud_kms::{CryptoKeyName, MAX_VERSION_NAME_BYTES},
+};
 use crate::{
     derivation::{Context, derive},
     document::SyntaxCategory,
@@ -104,7 +108,11 @@ const fn base64_len(bytes: usize) -> usize {
     )
 )]
 const LARGEST_DOCUMENT_BYTES: usize = 3 * 2 * MAX_NAME_BYTES
+    // A Cloud KMS document's version member, escaped.
     + 2 * MAX_VERSION_NAME_BYTES
+    // An Azure Key Vault document's key identifier and the canonical tenant UUID text.
+    + MAX_KEY_ID_BYTES
+    + 36
     + base64_len(MAX_WRAPPED_SECRET_BYTES)
     + base64_len(BINDING_LEN)
     + DOCUMENT_FRAME_BYTES;
@@ -130,6 +138,8 @@ pub enum AuthorityKind {
     Local,
     /// A Cloud KMS CryptoKey, reached through a provider of kind `google_cloud_kms`.
     GoogleCloudKms,
+    /// A versioned RSA key in Azure Key Vault.
+    AzureKeyVault,
 }
 
 impl AuthorityKind {
@@ -137,15 +147,17 @@ impl AuthorityKind {
         match self {
             Self::Local => 1,
             Self::GoogleCloudKms => 4,
+            Self::AzureKeyVault => 5,
         }
     }
 
     /// Whether an authority of this kind reports the key version it wrapped under, which its
-    /// documents then name.
+    /// documents then name. An Azure Key Vault authority names its version in its record instead,
+    /// because it chooses the version before it wraps and needs it to unwrap.
     #[must_use]
     pub fn reports_version(self) -> bool {
         match self {
-            Self::Local => false,
+            Self::Local | Self::AzureKeyVault => false,
             Self::GoogleCloudKms => true,
         }
     }
@@ -203,6 +215,13 @@ pub enum AuthorityRecord {
         key: CryptoKeyName,
         algorithm: GoogleAlgorithm,
     },
+    AzureKeyVault {
+        provider: Name,
+        key: Name,
+        tenant: Uuid,
+        kid: AzureKeyId,
+        algorithm: AzureAlgorithm,
+    },
 }
 
 impl AuthorityRecord {
@@ -211,6 +230,7 @@ impl AuthorityRecord {
         match self {
             Self::Local { .. } => AuthorityKind::Local,
             Self::GoogleCloudKms { .. } => AuthorityKind::GoogleCloudKms,
+            Self::AzureKeyVault { .. } => AuthorityKind::AzureKeyVault,
         }
     }
 
@@ -218,7 +238,9 @@ impl AuthorityRecord {
     #[must_use]
     pub fn provider(&self) -> &Name {
         match self {
-            Self::Local { provider, .. } | Self::GoogleCloudKms { provider, .. } => provider,
+            Self::Local { provider, .. }
+            | Self::GoogleCloudKms { provider, .. }
+            | Self::AzureKeyVault { provider, .. } => provider,
         }
     }
 
@@ -226,7 +248,7 @@ impl AuthorityRecord {
     #[must_use]
     pub fn key(&self) -> &Name {
         match self {
-            Self::Local { key, .. } => key,
+            Self::Local { key, .. } | Self::AzureKeyVault { key, .. } => key,
             Self::GoogleCloudKms { key, .. } => key.as_name(),
         }
     }
@@ -237,6 +259,7 @@ impl AuthorityRecord {
         match self {
             Self::Local { algorithm, .. } => <&'static str>::from(*algorithm),
             Self::GoogleCloudKms { algorithm, .. } => <&'static str>::from(*algorithm),
+            Self::AzureKeyVault { algorithm, .. } => <&'static str>::from(*algorithm),
         }
     }
 
@@ -244,25 +267,25 @@ impl AuthorityRecord {
     /// with its length or of a fixed width, so equal records and only equal records share it.
     pub(crate) fn encoded(&self) -> Vec<u8> {
         let mut encoded = vec![self.kind().tag()];
+        push_name(&mut encoded, self.provider());
+        push_name(&mut encoded, self.key());
         match self {
-            Self::Local {
-                provider,
-                key,
+            Self::Local { algorithm, .. } => encoded.push(algorithm.tag()),
+            Self::AzureKeyVault {
+                tenant,
+                kid,
                 algorithm,
+                ..
             } => {
-                push_name(&mut encoded, provider);
-                push_name(&mut encoded, key);
-                encoded.push(algorithm.tag());
+                let algorithm_tag = match algorithm {
+                    AzureAlgorithm::RsaOaep256 => 1,
+                };
+                encoded.push(algorithm_tag);
+                encoded.extend_from_slice(tenant.as_bytes());
+                // The identifier is the last member and occupies the remaining bytes.
+                encoded.extend_from_slice(kid.as_str().as_bytes());
             }
-            Self::GoogleCloudKms {
-                provider,
-                key,
-                algorithm,
-            } => {
-                push_name(&mut encoded, provider);
-                push_name(&mut encoded, key.as_name());
-                encoded.push(algorithm.tag());
-            }
+            Self::GoogleCloudKms { algorithm, .. } => encoded.push(algorithm.tag()),
         }
         encoded
     }
@@ -565,6 +588,10 @@ pub enum WrappedMetadataError {
         kind: AuthorityKind,
         algorithm: String,
     },
+    #[error("the wrapped metadata document has an invalid Azure Key Vault authority")]
+    InvalidAzureAuthority,
+    #[error("the wrapped metadata document's {kind} authority has a member only another kind has")]
+    ForeignMember { kind: AuthorityKind },
     #[error("the wrapped metadata document's {member} is not standard base64")]
     NotBase64 { member: Member },
     #[error(
@@ -595,6 +622,24 @@ struct RawAuthority {
     provider: String,
     key: String,
     algorithm: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    tenant: Option<Uuid>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    kid: Option<String>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 /// A wrapped metadata secret with everything needed to open it and to check that it is the secret
@@ -634,13 +679,22 @@ impl WrappedMetadata {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let engine = base64::engine::general_purpose::STANDARD;
+        let authority = &self.association.authority;
+        let (tenant, kid) = match authority {
+            AuthorityRecord::Local { .. } | AuthorityRecord::GoogleCloudKms { .. } => (None, None),
+            AuthorityRecord::AzureKeyVault { tenant, kid, .. } => {
+                (Some(*tenant), Some(kid.as_str().to_owned()))
+            }
+        };
         let raw = RawDocument {
             scope: self.association.scope.as_str().to_owned(),
             authority: RawAuthority {
-                kind: self.association.authority.kind().as_ref().to_owned(),
-                provider: self.association.authority.provider().as_str().to_owned(),
-                key: self.association.authority.key().as_str().to_owned(),
-                algorithm: self.association.authority.algorithm().to_owned(),
+                kind: authority.kind().as_ref().to_owned(),
+                provider: authority.provider().as_str().to_owned(),
+                key: authority.key().as_str().to_owned(),
+                algorithm: authority.algorithm().to_owned(),
+                tenant,
+                kid,
             },
             wrapped: engine.encode(self.wrapped.as_bytes()),
             version: self
@@ -754,6 +808,10 @@ impl RawAuthority {
         };
         let provider = name(&self.provider, Member::Provider)?;
         let key = name(&self.key, Member::Key)?;
+        let azure_members = self.tenant.is_some() || self.kid.is_some();
+        if azure_members && kind != AuthorityKind::AzureKeyVault {
+            return Err(Report::new(WrappedMetadataError::ForeignMember { kind }));
+        }
         match kind {
             AuthorityKind::Local => {
                 let algorithm = match LocalAlgorithm::from_str(&self.algorithm) {
@@ -797,6 +855,26 @@ impl RawAuthority {
                     algorithm,
                 })
             }
+            AuthorityKind::AzureKeyVault => {
+                let algorithm = AzureAlgorithm::from_str(&self.algorithm).map_err(|_| {
+                    Report::new(WrappedMetadataError::UnsupportedAlgorithm {
+                        kind,
+                        algorithm: self.algorithm,
+                    })
+                })?;
+                let tenant = self.tenant.filter(|id| !id.is_nil());
+                let kid = self.kid.as_deref().and_then(AzureKeyId::parse);
+                let (Some(tenant), Some(kid)) = (tenant, kid) else {
+                    return Err(Report::new(WrappedMetadataError::InvalidAzureAuthority));
+                };
+                Ok(AuthorityRecord::AzureKeyVault {
+                    provider,
+                    key,
+                    tenant,
+                    kid,
+                    algorithm,
+                })
+            }
         }
     }
 }
@@ -815,7 +893,7 @@ fn version(
         return Ok(None);
     };
     match authority {
-        AuthorityRecord::Local { .. } => {
+        AuthorityRecord::Local { .. } | AuthorityRecord::AzureKeyVault { .. } => {
             Err(Report::new(WrappedMetadataError::UnexpectedVersion {
                 kind,
             }))

@@ -1436,7 +1436,7 @@ Feature: Kafka ingestion
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR passthrough FROM notifications
         DETACHED
-        DEDUPLICATE ON input.user_id
+        DEDUPLICATE ON SCHEMA notification INHERIT ALL
         MAX TIME 10m
         PARAMETRIZED BY by_kafka_notifications
         TO forwarded_notifications
@@ -1504,7 +1504,7 @@ Feature: Kafka ingestion
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR passthrough FROM notifications
-        DEDUPLICATE ON input.user_id
+        DEDUPLICATE ON SCHEMA notification INHERIT ALL
         MAX TIME 10m
         PARAMETRIZED BY by_kafka_notifications
         TO forwarded_notifications

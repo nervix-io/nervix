@@ -264,7 +264,7 @@ Feature: Iceberg emission
         'user_id' = input.user_id / input.denominator,
         'action' = LOWER(input.action),
         'clock_class' = CASE
-          WHEN now() < ('2001-01-01T00:00:00Z' AS DATETIME) THEN 'historical'
+          WHEN now() < (PARSE::< DATETIME >('2001-01-01T00:00:00Z')) THEN 'historical'
           ELSE 'physical'
         END
       } FLUSH EACH 100ms MAX BATCH SIZE 1MiB

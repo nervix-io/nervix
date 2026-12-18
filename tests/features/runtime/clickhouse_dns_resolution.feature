@@ -54,7 +54,7 @@ Feature: ClickHouse name resolution
         TO clickhouse_client TABLE 'clickhouse_dns_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND VALUES {
           "clickhouse_user_id" = input.user_id,
-          "clickhouse_now" = NOW() AS STRING,
+          "clickhouse_now" = CAST::< STRING >(NOW()),
           "clickhouse_action" = LOWER(input.action)
         } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -127,7 +127,7 @@ Feature: ClickHouse name resolution
         TO clickhouse_client TABLE 'clickhouse_dns_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND VALUES {
           "clickhouse_user_id" = input.user_id,
-          "clickhouse_now" = NOW() AS STRING,
+          "clickhouse_now" = CAST::< STRING >(NOW()),
           "clickhouse_action" = LOWER(input.action)
         } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -190,7 +190,7 @@ Feature: ClickHouse name resolution
         TO clickhouse_client TABLE 'clickhouse_dns_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND VALUES {
           "clickhouse_user_id" = input.user_id,
-          "clickhouse_now" = NOW() AS STRING,
+          "clickhouse_now" = CAST::< STRING >(NOW()),
           "clickhouse_action" = LOWER(input.action)
         } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;

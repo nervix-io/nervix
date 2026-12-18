@@ -1,6 +1,7 @@
 //! The providers configuration: the deployment's scope and the providers whose keys may wrap its
-//! metadata secret, each declared by name with its kind: a local provider with its keys, or a Google
-//! Cloud KMS provider with its endpoint, project, credentials and bounds.
+//! metadata secret, each declared by name with its kind: a local provider with its keys, a Google
+//! Cloud KMS provider with its endpoint, project, credentials and bounds, or an Azure Key Vault
+//! provider with its vault, tenant, identity and keys.
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** Decoding the configuration with serde_json, its bounds and validation, and reading
@@ -14,23 +15,30 @@
 //! bounds, a refusal of every duplicate or unknown member, and no text of it in any refusal. A
 //! provider of a kind this build does not support is refused by name before anything else.
 
-use std::{collections::BTreeMap, fmt, path::Path, str::FromStr as _};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    path::{Path, PathBuf},
+    str::FromStr as _,
+};
 
 use error_stack::{Report, Result};
 use meticulous::{OptionExt as _, ResultExt as _};
 use serde::Deserialize;
 use strum::VariantNames as _;
 use thiserror::Error;
+use uuid::Uuid;
 
 use super::{
+    Outward,
     authority::Authority,
+    azure::{AzureIdentity, AzureVault, key_segment, vault_endpoint},
     google_cloud_kms::{
         CryptoKeyName, GoogleCloudKmsAuthority, GoogleCloudKmsDeclaration, ProjectId,
         RawGoogleCloudKmsProvider,
     },
     local::LocalAuthority,
-    outward::Outward,
-    wrapped::AuthorityKind,
+    wrapped::{AuthorityKind, AuthorityRecord},
 };
 use crate::{
     document::{DocumentLimits, Members, RawSecretHolder, SecretSource, SyntaxCategory},
@@ -46,6 +54,11 @@ pub enum ProviderDeclaration {
     Local { keys: BTreeMap<Name, SecretSource> },
     /// Cloud KMS CryptoKeys of one project, each named by its full resource name.
     GoogleCloudKms(Box<GoogleCloudKmsDeclaration>),
+    /// A trusted vault and its configured logical-to-vault key names.
+    AzureKeyVault {
+        vault: AzureVault,
+        keys: BTreeMap<Name, String>,
+    },
 }
 
 /// A validated providers configuration whose secrets are still references.
@@ -106,8 +119,11 @@ pub enum ProvidersConfigError {
     Duplicate { location: ConfigLocation },
     #[error("the local {location} declares no keys")]
     NoKeys { location: ConfigLocation },
-    #[error("the {location} is not a valid declaration of its kind")]
-    InvalidDeclaration { location: ConfigLocation },
+    #[error("the {kind} {location} has invalid or missing settings")]
+    InvalidSettings {
+        kind: AuthorityKind,
+        location: ConfigLocation,
+    },
 }
 
 /// Why a declared key could not be read into its authority.
@@ -131,6 +147,8 @@ pub enum LookupError {
         key_project: ProjectId,
         project: ProjectId,
     },
+    #[error("the document's wrapping authority does not match the configured provider and key")]
+    WrongAuthority,
     #[error("key {key:?} of provider {provider:?} cannot be used: {class}")]
     Unavailable {
         provider: Name,
@@ -161,18 +179,20 @@ struct RawConfig {
     providers: Members<RawProvider>,
 }
 
-/// One provider as the configuration writes it, by its kind.
 #[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum RawProvider {
-    Local(RawLocalProvider),
+    Local {
+        keys: Members<RawSecretHolder>,
+    },
     GoogleCloudKms(RawGoogleCloudKmsProvider),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawLocalProvider {
-    keys: Members<RawSecretHolder>,
+    AzureKeyVault {
+        vault: String,
+        tenant: Uuid,
+        ca_file: Option<PathBuf>,
+        identity: AzureIdentity,
+        keys: Members<String>,
+    },
 }
 
 fn syntax(error: &serde_json::Error) -> Report<ProvidersConfigError> {
@@ -241,14 +261,43 @@ impl ProvidersConfig {
         &self.providers
     }
 
-    /// Read key `key` of provider `provider` into the authority it declares, which reaches a key
-    /// service through `outward`.
-    pub async fn authority(
+    /// Read key `key` of provider `provider` into the authority it declares.
+    pub async fn authority(&self, provider: &Name, key: &Name) -> Result<Authority, LookupError> {
+        self.resolve_authority(provider, key, None, None).await
+    }
+
+    /// Resolve the authority a wrapped document names through the operator's trusted configuration.
+    /// A versioned authority opens its recorded version without discovering the active version.
+    pub async fn source_authority(
+        &self,
+        record: &AuthorityRecord,
+    ) -> Result<Authority, LookupError> {
+        self.resolve_authority(record.provider(), record.key(), Some(record), None)
+            .await
+    }
+
+    /// Read key `key` of provider `provider` into the authority it declares. `historical` is the
+    /// record of the document being opened, whose version a versioned authority opens without
+    /// discovering the active one; a record of another kind is refused. A remote authority reaches
+    /// its key service through `outward`, and without it is refused as not configured.
+    pub async fn resolve_authority(
         &self,
         provider: &Name,
         key: &Name,
-        outward: &Outward,
+        historical: Option<&AuthorityRecord>,
+        outward: Option<&Outward>,
     ) -> Result<Authority, LookupError> {
+        let unknown_key = || {
+            Report::new(LookupError::UnknownKey {
+                provider: provider.clone(),
+                key: key.clone(),
+            })
+        };
+        let unavailable = |class| LookupError::Unavailable {
+            provider: provider.clone(),
+            key: key.clone(),
+            class,
+        };
         let Some(declaration) = self.providers.get(provider) else {
             return Err(Report::new(LookupError::UnknownProvider {
                 provider: provider.clone(),
@@ -256,41 +305,76 @@ impl ProvidersConfig {
         };
         match declaration {
             ProviderDeclaration::GoogleCloudKms(declaration) => {
+                let foreign = |record: &AuthorityRecord| {
+                    !matches!(record, AuthorityRecord::GoogleCloudKms { .. })
+                };
+                if historical.is_some_and(foreign) {
+                    return Err(Report::new(LookupError::WrongAuthority));
+                }
                 Self::google_cloud_kms(provider, key, declaration, outward).await
             }
             ProviderDeclaration::Local { keys } => {
-                let Some(source) = keys.get(key) else {
-                    return Err(Report::new(LookupError::UnknownKey {
-                        provider: provider.clone(),
-                        key: key.clone(),
-                    }));
-                };
+                if historical.is_some_and(|record| !matches!(record, AuthorityRecord::Local { .. }))
+                {
+                    return Err(Report::new(LookupError::WrongAuthority));
+                }
+                let source = keys.get(key).ok_or_else(unknown_key)?;
                 let read =
                     LocalAuthority::read(provider.clone(), key.clone(), source.clone()).await;
-                let local = match read {
-                    Ok(local) => local,
+                match read {
+                    Ok(local) => Ok(Authority::Local(local)),
                     Err(report) => {
                         let class = *report.current_context();
-                        return Err(report.change_context(LookupError::Unavailable {
-                            provider: provider.clone(),
-                            key: key.clone(),
-                            class,
-                        }));
+                        Err(report.change_context(unavailable(class)))
                     }
+                }
+            }
+            ProviderDeclaration::AzureKeyVault { vault, keys } => {
+                let remote_name = keys.get(key).ok_or_else(unknown_key)?;
+                let Some(outward) = outward else {
+                    return Err(Report::new(unavailable(Unavailability::NotConfigured)));
                 };
-                Ok(Authority::Local(local))
+                let authority = match historical {
+                    None => {
+                        vault
+                            .active(provider.clone(), key.clone(), remote_name, outward)
+                            .await
+                    }
+                    Some(AuthorityRecord::AzureKeyVault { tenant, kid, .. })
+                        if vault.owns(*tenant, kid, remote_name) =>
+                    {
+                        vault
+                            .historical(
+                                provider.clone(),
+                                key.clone(),
+                                kid.clone(),
+                                remote_name,
+                                outward,
+                            )
+                            .await
+                    }
+                    Some(_) => return Err(Report::new(LookupError::WrongAuthority)),
+                };
+                match authority {
+                    Ok(authority) => Ok(Authority::AzureKeyVault(Box::new(authority))),
+                    Err(report) => {
+                        let class = *report.current_context();
+                        Err(report.change_context(unavailable(class)))
+                    }
+                }
             }
         }
     }
 }
 
 impl ProvidersConfig {
-    /// The CryptoKey `key` names, of the project `declaration` reaches, as an authority.
+    /// The CryptoKey `key` names, of the project `declaration` reaches, as an authority that
+    /// reaches the service through `outward`.
     async fn google_cloud_kms(
         provider: &Name,
         key: &Name,
         declaration: &GoogleCloudKmsDeclaration,
-        outward: &Outward,
+        outward: Option<&Outward>,
     ) -> Result<Authority, LookupError> {
         let crypto_key = CryptoKeyName::new(key.clone()).map_err(|report| {
             report.change_context(LookupError::NotACryptoKey {
@@ -306,6 +390,13 @@ impl ProvidersConfig {
                 project: declaration.project().clone(),
             }));
         }
+        let Some(outward) = outward else {
+            return Err(Report::new(LookupError::Unavailable {
+                provider: provider.clone(),
+                key: key.clone(),
+                class: Unavailability::NotConfigured,
+            }));
+        };
         match GoogleCloudKmsAuthority::open(provider.clone(), crypto_key, declaration, outward)
             .await
         {
@@ -355,12 +446,13 @@ impl RawConfig {
     fn entry_count(&self) -> u64 {
         let mut count = 0_u64;
         for (_, provider) in &self.providers.0 {
-            // A remote provider names its keys on the command line, never in the configuration.
-            let RawProvider::Local(provider) = provider else {
-                continue;
-            };
-            let keys = u64::try_from(provider.keys.0.len())
-                .assured("every supported target addresses memory with at most 64 bits");
+            let keys = u64::try_from(match provider {
+                RawProvider::Local { keys } => keys.0.len(),
+                RawProvider::AzureKeyVault { keys, .. } => keys.0.len(),
+                // A Cloud KMS provider names its keys on the command line, never here.
+                RawProvider::GoogleCloudKms(_) => 0,
+            })
+            .assured("every supported target addresses memory with at most 64 bits");
             count = count.checked_add(keys).assured(
                 "a parsed configuration's members each occupy memory, far fewer than 2^64",
             );
@@ -372,24 +464,71 @@ impl RawConfig {
 impl RawProvider {
     fn validate(self, provider: &str) -> Result<ProviderDeclaration, ProvidersConfigError> {
         match self {
-            Self::Local(local) => local.validate(provider),
-            Self::GoogleCloudKms(google) => google
-                .validate()
-                .map(|declaration| ProviderDeclaration::GoogleCloudKms(Box::new(declaration)))
-                .map_err(|report| {
-                    report.change_context(ProvidersConfigError::InvalidDeclaration {
+            Self::Local { keys } => Self::local(provider, keys),
+            Self::GoogleCloudKms(google) => {
+                let declaration = google.validate().map_err(|report| {
+                    report.change_context(ProvidersConfigError::InvalidSettings {
+                        kind: AuthorityKind::GoogleCloudKms,
                         location: ConfigLocation::Provider {
                             name: provider.to_owned(),
                         },
                     })
-                }),
+                })?;
+                Ok(ProviderDeclaration::GoogleCloudKms(Box::new(declaration)))
+            }
+            Self::AzureKeyVault {
+                vault,
+                tenant,
+                ca_file,
+                identity,
+                keys,
+            } => {
+                let location = ConfigLocation::Provider {
+                    name: provider.to_owned(),
+                };
+                let invalid = |location| {
+                    Report::new(ProvidersConfigError::InvalidSettings {
+                        kind: AuthorityKind::AzureKeyVault,
+                        location,
+                    })
+                };
+                let endpoint = vault_endpoint(&vault).ok_or_else(|| invalid(location.clone()))?;
+                if tenant.is_nil() || keys.0.is_empty() {
+                    return Err(invalid(location));
+                }
+                let vault = AzureVault {
+                    endpoint,
+                    tenant,
+                    ca_file,
+                    identity,
+                };
+                let mut named = BTreeMap::new();
+                for (key, remote) in keys.0 {
+                    let location = ConfigLocation::Key {
+                        provider: provider.to_owned(),
+                        key: key.clone(),
+                    };
+                    let name = Name::new(&key).map_err(|report| {
+                        report.change_context(ProvidersConfigError::InvalidName {
+                            location: location.clone(),
+                        })
+                    })?;
+                    if !key_segment(&remote, 127) {
+                        return Err(invalid(location));
+                    }
+                    if named.insert(name, remote).is_some() {
+                        return Err(Report::new(ProvidersConfigError::Duplicate { location }));
+                    }
+                }
+                Ok(ProviderDeclaration::AzureKeyVault { vault, keys: named })
+            }
         }
     }
-}
 
-impl RawLocalProvider {
-    fn validate(self, provider: &str) -> Result<ProviderDeclaration, ProvidersConfigError> {
-        let Self { keys: declared } = self;
+    fn local(
+        provider: &str,
+        declared: Members<RawSecretHolder>,
+    ) -> Result<ProviderDeclaration, ProvidersConfigError> {
         if declared.0.is_empty() {
             return Err(Report::new(ProvidersConfigError::NoKeys {
                 location: ConfigLocation::Provider {

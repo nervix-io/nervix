@@ -23,7 +23,7 @@
 
 use error_stack::ResultExt as _;
 
-use super::*;
+use super::{entity_gate::TaskStopOutcome, *};
 
 pub(super) enum ScheduledIngestorStart {
     Plan(Arc<IngestorStartPlan>),
@@ -35,6 +35,8 @@ pub(super) struct IngestorRuntime {
     pub(super) shutdown: StdArc<watch::Sender<bool>>,
     pub(super) parametrized: Vec<Arc<IngestorRouteRuntime>>,
     pub(super) tasks: Vec<JoinHandle<()>>,
+    /// The exact bound intake whose active handoffs finish before the unit's routes stop.
+    pub(super) endpoint_intake: Option<EndpointBinding<EndpointIngestBinding>>,
     /// The originator the unit commits its domain offsets through, which a rebind of the offsets
     /// replaces while the unit runs; absent for a unit that keeps none.
     pub(super) domain_offsets: Option<StdArc<UnitOffsetOriginator>>,
@@ -365,8 +367,14 @@ impl Runtime {
             shutdown,
             parametrized,
             tasks,
+            endpoint_intake,
             domain_offsets: _,
         } = runtime;
+        if route_stop == RouteStop::Now
+            && let Some(intake) = &endpoint_intake
+        {
+            intake.interrupt();
+        }
         if shutdown.send(true).is_err() {
             warn!(
                 domain = domain.as_str(),
@@ -383,6 +391,25 @@ impl Runtime {
         for task in tasks {
             nervix_primitives::task::consume_budget().await;
             Self::await_shutdown_task(task, source_wait, domain, Some(ingestor), "ingestor").await;
+        }
+        if route_stop == RouteStop::Finish
+            && let Some(intake) = endpoint_intake
+        {
+            // A request can still be using the intake the source just unpublished. Keep
+            // its routes alive until that handoff ends, under the operation's existing limit.
+            let drained = source_wait
+                .wait(intake.wait_for_handoffs(), |waited| {
+                    warn!(
+                        domain = domain.as_str(),
+                        ingestor = ingestor.as_str(),
+                        waited = %humantime::format_duration(waited),
+                        "ingestor is still handing off endpoint requests"
+                    );
+                })
+                .await;
+            if !matches!(drained, TaskStopOutcome::Finished(())) {
+                intake.interrupt();
+            }
         }
         for parametrized in parametrized {
             parametrized.stop(route_stop).await;

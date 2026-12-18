@@ -1,16 +1,19 @@
-//! Bounded properties of provisioning's representations: the wrapped metadata document of a local or
-//! a Cloud KMS key round trips exactly and refuses malformed input without panicking, the providers
-//! configuration reads back every declared key exactly and refuses malformed input, and two
-//! associations share an encoding exactly when they are equal.
+//! Bounded properties of provisioning's representations: the wrapped metadata document of every
+//! authority kind, a Cloud KMS document's version included, round trips exactly and refuses
+//! malformed input without panicking, the providers configuration reads back
+//! every declared key exactly and refuses malformed input, and two associations share an encoding
+//! exactly when they are equal.
 
 use meticulous::{OptionExt as _, ResultExt as _};
+use uuid::Uuid;
 
 use super::{
+    azure::{AzureAlgorithm, AzureIdentity, AzureKeyId},
     config::{ProviderDeclaration, ProvidersConfig},
-    google_cloud_kms::{CryptoKeyName, property_tests::GeneratedCryptoKey},
+    google_cloud_kms::property_tests::GeneratedCryptoKey,
     wrapped::{
         Association, AuthorityRecord, Binding, GoogleAlgorithm, LocalAlgorithm, MAX_DOCUMENT_BYTES,
-        MAX_WRAPPED_SECRET_BYTES, WrappedMetadata, WrappedSecret,
+        MAX_WRAPPED_SECRET_BYTES, WrappedMetadata, WrappedSecret, WrappedSecretError,
     },
 };
 use crate::{DocumentLimits, Name, document::SecretSource};
@@ -20,61 +23,72 @@ const LIMITS: DocumentLimits = DocumentLimits {
     max_entries: 1000,
 };
 
-fn record(provider: &str, key: &str) -> Option<AuthorityRecord> {
-    Some(AuthorityRecord::Local {
-        provider: Name::new(provider).ok()?,
-        key: Name::new(key).ok()?,
-        algorithm: LocalAlgorithm::Aes256Kw,
-    })
-}
-
-fn google_record(provider: &str, key: CryptoKeyName) -> Option<AuthorityRecord> {
-    Some(AuthorityRecord::GoogleCloudKms {
-        provider: Name::new(provider).ok()?,
-        key,
-        algorithm: GoogleAlgorithm::GoogleSymmetricEncryption,
-    })
-}
-
-fn association(scope: &str, provider: &str, key: &str) -> Option<Association> {
-    Some(Association::new(
-        Name::new(scope).ok()?,
-        record(provider, key)?,
-    ))
-}
-
 #[derive(Debug, bolero::TypeGenerator)]
-struct GeneratedDocument {
-    scope: String,
-    provider: String,
-    key: String,
-    /// A Cloud KMS key in place of the local `key`, and the version that wrapped the secret.
-    google: Option<(GeneratedCryptoKey, u64)>,
-    wrapped: Vec<u8>,
-    binding: [u8; 32],
+enum GeneratedAuthority {
+    Local,
+    /// A Cloud KMS CryptoKey, in place of the association's key, and the version that wrapped
+    /// the document's secret.
+    Google {
+        key: GeneratedCryptoKey,
+        version: u64,
+    },
+    Azure {
+        tenant: u128,
+        version: u128,
+    },
 }
 
-impl GeneratedDocument {
-    /// The association and wrapped secret the generated members describe, when they are valid.
-    fn parts(&self) -> Option<(Association, Result<WrappedSecret, usize>)> {
-        let length = self.wrapped.len();
-        let Some((key, version)) = &self.google else {
-            let association = association(&self.scope, &self.provider, &self.key)?;
-            let wrapped = WrappedSecret::new(self.wrapped.clone()).map_err(|_| length);
-            return Some((association, wrapped));
+impl GeneratedAuthority {
+    fn record(&self, provider: &str, key: &str) -> Option<AuthorityRecord> {
+        let provider = Name::new(provider).ok()?;
+        Some(match self {
+            Self::Local => AuthorityRecord::Local {
+                provider,
+                key: Name::new(key).ok()?,
+                algorithm: LocalAlgorithm::Aes256Kw,
+            },
+            Self::Google {
+                key: crypto_key, ..
+            } => AuthorityRecord::GoogleCloudKms {
+                provider,
+                key: crypto_key.name()?,
+                algorithm: GoogleAlgorithm::GoogleSymmetricEncryption,
+            },
+            Self::Azure { tenant, version } => AuthorityRecord::AzureKeyVault {
+                provider,
+                key: Name::new(key).ok()?,
+                tenant: Uuid::from_u128((*tenant).max(1)),
+                kid: AzureKeyId::parse(&format!(
+                    "https://vault.example.test/keys/metadata/{version:032x}"
+                ))
+                .verified("a synthetic Azure key identifier is canonical"),
+                algorithm: AzureAlgorithm::RsaOaep256,
+            },
+        })
+    }
+
+    /// `bytes` as the wrapped secret an authority of this kind returns: a Cloud KMS one names the
+    /// version that wrapped it. `None` when the generated version is not one of the key.
+    fn wrapped(
+        &self,
+        bytes: Vec<u8>,
+    ) -> Option<error_stack::Result<WrappedSecret, WrappedSecretError>> {
+        let Self::Google { key, version } = self else {
+            return Some(WrappedSecret::new(bytes));
         };
         let key = key.name()?;
         let version = key
             .version(&GeneratedCryptoKey::version_name(&key, *version))
             .ok()?;
-        let association = Association::new(
-            Name::new(&self.scope).ok()?,
-            google_record(&self.provider, key)?,
-        );
-        let wrapped =
-            WrappedSecret::with_version(self.wrapped.clone(), version).map_err(|_| length);
-        Some((association, wrapped))
+        Some(WrappedSecret::with_version(bytes, version))
     }
+}
+
+#[derive(Debug, bolero::TypeGenerator)]
+struct GeneratedDocument {
+    association: GeneratedAssociation,
+    wrapped: Vec<u8>,
+    binding: [u8; 32],
 }
 
 #[test]
@@ -84,15 +98,22 @@ fn bolero_wrapped_documents_round_trip_exactly() {
         .with_iterations(256)
         .with_max_len(MAX_DOCUMENT_BYTES)
         .for_each(|generated| {
-            let Some((association, wrapped)) = generated.parts() else {
+            let Some(association) = generated.association.association() else {
                 return;
             };
-            let wrapped = match wrapped {
-                Ok(wrapped) => wrapped,
-                Err(length) => {
-                    assert!(length == 0 || length > MAX_WRAPPED_SECRET_BYTES);
-                    return;
-                }
+            let Some(wrapped) = generated
+                .association
+                .authority
+                .wrapped(generated.wrapped.clone())
+            else {
+                return;
+            };
+            let Ok(wrapped) = wrapped else {
+                assert!(
+                    generated.wrapped.is_empty()
+                        || generated.wrapped.len() > MAX_WRAPPED_SECRET_BYTES
+                );
+                return;
             };
             let document =
                 WrappedMetadata::new(association, wrapped, Binding::from_bytes(generated.binding));
@@ -156,12 +177,87 @@ impl GeneratedSource {
 struct GeneratedKey {
     name: String,
     source: GeneratedSource,
+    remote_number: u64,
+}
+
+impl GeneratedKey {
+    fn remote_name(&self) -> String {
+        format!("metadata-{:016x}", self.remote_number)
+    }
 }
 
 #[derive(Debug, bolero::TypeGenerator)]
 struct GeneratedProvider {
     name: String,
     keys: Vec<GeneratedKey>,
+    azure: Option<GeneratedAzure>,
+}
+
+#[derive(Debug, bolero::TypeGenerator)]
+struct GeneratedAzure {
+    tenant: u128,
+    client: u128,
+    workload: bool,
+    token_file: Option<String>,
+    ca_file: Option<String>,
+}
+
+impl GeneratedAzure {
+    fn tenant(&self) -> Uuid {
+        Uuid::from_u128(self.tenant.max(1))
+    }
+
+    fn client(&self) -> Uuid {
+        Uuid::from_u128(self.client.max(1))
+    }
+
+    fn document(&self, keys: serde_json::Map<String, serde_json::Value>) -> serde_json::Value {
+        let identity = if self.workload {
+            serde_json::json!({
+                "kind": "workload_identity",
+                "client_id": self.client(),
+                "token_file": self.token_file,
+            })
+        } else {
+            serde_json::json!({"kind": "managed_identity", "client_id": self.client()})
+        };
+        serde_json::json!({
+            "kind": "azure_key_vault",
+            "vault": "https://vault.example.test/",
+            "tenant": self.tenant(),
+            "identity": identity,
+            "ca_file": self.ca_file,
+            "keys": keys,
+        })
+    }
+
+    fn check(&self, provider: &GeneratedProvider, declaration: &ProviderDeclaration) {
+        let ProviderDeclaration::AzureKeyVault { vault, keys } = declaration else {
+            panic!("the Azure provider kind changed during parsing");
+        };
+        let identity = if self.workload {
+            AzureIdentity::WorkloadIdentity {
+                client_id: self.client(),
+                token_file: self.token_file.as_ref().map(std::path::PathBuf::from),
+            }
+        } else {
+            AzureIdentity::ManagedIdentity {
+                client_id: Some(self.client()),
+            }
+        };
+        assert_eq!(vault.endpoint.as_str(), "https://vault.example.test/");
+        assert_eq!(vault.tenant, self.tenant());
+        assert_eq!(vault.identity, identity);
+        assert_eq!(
+            vault.ca_file,
+            self.ca_file.as_ref().map(std::path::PathBuf::from)
+        );
+        assert_eq!(keys.len(), provider.keys.len());
+        for key in &provider.keys {
+            let alias = Name::new(&key.name).assured("checked before writing");
+            assert_eq!(keys.get(&alias), Some(&key.remote_name()));
+        }
+    }
 }
 
 #[derive(Debug, bolero::TypeGenerator)]
@@ -184,15 +280,20 @@ impl GeneratedConfig {
             let mut declared = serde_json::Map::new();
             for key in &provider.keys {
                 Name::new(&key.name).ok()?;
-                let secret = serde_json::json!({"secret": key.source.json()});
-                if declared.insert(key.name.clone(), secret).is_some() {
+                let value = if provider.azure.is_some() {
+                    serde_json::json!(key.remote_name())
+                } else {
+                    serde_json::json!({"secret": key.source.json()})
+                };
+                if declared.insert(key.name.clone(), value).is_some() {
                     return None;
                 }
             }
-            providers.insert(
-                provider.name.clone(),
-                serde_json::json!({"kind": "local", "keys": declared}),
-            );
+            let declaration = match &provider.azure {
+                Some(azure) => azure.document(declared),
+                None => serde_json::json!({"kind": "local", "keys": declared}),
+            };
+            providers.insert(provider.name.clone(), declaration);
         }
         Some(serde_json::json!({"scope": self.scope, "providers": providers}).to_string())
     }
@@ -217,8 +318,12 @@ fn bolero_providers_configurations_read_back_every_key_exactly() {
                     .providers()
                     .get(&Name::new(&provider.name).assured("checked by valid_text"))
                     .verified("every generated provider was written");
+                if let Some(azure) = &provider.azure {
+                    azure.check(provider, declared);
+                    continue;
+                }
                 let ProviderDeclaration::Local { keys: declared } = declared else {
-                    panic!("every generated provider is a local one");
+                    panic!("the local provider kind changed during parsing");
                 };
                 assert_eq!(declared.len(), provider.keys.len());
                 for key in &provider.keys {
@@ -245,12 +350,13 @@ fn bolero_malformed_providers_configurations_are_refused_without_panicking() {
                 return;
             };
             for declaration in config.providers().values() {
-                if let ProviderDeclaration::Local { keys } = declaration {
-                    assert!(
-                        !keys.is_empty(),
-                        "an accepted local provider declares a key"
-                    );
-                }
+                let count = match declaration {
+                    ProviderDeclaration::Local { keys } => keys.len(),
+                    ProviderDeclaration::AzureKeyVault { keys, .. } => keys.len(),
+                    // A Cloud KMS provider names its keys on the command line, never here.
+                    ProviderDeclaration::GoogleCloudKms(_) => continue,
+                };
+                assert!(count > 0, "an accepted provider declares a key");
             }
         });
 }
@@ -263,6 +369,7 @@ struct DecodedAssociation {
     provider: String,
     key: String,
     algorithm: u8,
+    azure: Option<(Uuid, String)>,
 }
 
 /// The test-only reader of an association's encoding: every byte is consumed and every field is
@@ -277,13 +384,22 @@ fn decode(mut encoded: &[u8]) -> Option<DecodedAssociation> {
         let length = usize::from(*take(encoded, 1)?.first()?);
         Some(std::str::from_utf8(take(encoded, length)?).ok()?.to_owned())
     }
-    let decoded = DecodedAssociation {
+    let mut decoded = DecodedAssociation {
         scope: text(&mut encoded)?,
         kind: *take(&mut encoded, 1)?.first()?,
         provider: text(&mut encoded)?,
         key: text(&mut encoded)?,
         algorithm: *take(&mut encoded, 1)?.first()?,
+        azure: None,
     };
+    if decoded.kind == 5 {
+        let tenant = Uuid::from_bytes(take(&mut encoded, 16)?.try_into().ok()?);
+        let length = encoded.len();
+        let kid = std::str::from_utf8(take(&mut encoded, length)?)
+            .ok()?
+            .to_owned();
+        decoded.azure = Some((tenant, kid));
+    }
     if !encoded.is_empty() {
         return None;
     }
@@ -295,18 +411,14 @@ struct GeneratedAssociation {
     scope: String,
     provider: String,
     key: String,
-    /// A Cloud KMS key in place of the local `key`.
-    google: Option<GeneratedCryptoKey>,
+    authority: GeneratedAuthority,
 }
 
 impl GeneratedAssociation {
     fn association(&self) -> Option<Association> {
-        let Some(key) = &self.google else {
-            return association(&self.scope, &self.provider, &self.key);
-        };
         Some(Association::new(
             Name::new(&self.scope).ok()?,
-            google_record(&self.provider, key.name()?)?,
+            self.authority.record(&self.provider, &self.key)?,
         ))
     }
 }
@@ -321,9 +433,12 @@ fn bolero_associations_share_an_encoding_exactly_when_equal() {
             let (Some(left), Some(right)) = (left.association(), right.association()) else {
                 return;
             };
-            let kind = match left.authority() {
-                AuthorityRecord::Local { .. } => 1,
-                AuthorityRecord::GoogleCloudKms { .. } => 4,
+            let (kind, azure) = match left.authority() {
+                AuthorityRecord::Local { .. } => (1, None),
+                AuthorityRecord::GoogleCloudKms { .. } => (4, None),
+                AuthorityRecord::AzureKeyVault { tenant, kid, .. } => {
+                    (5, Some((*tenant, kid.as_str().to_owned())))
+                }
             };
             let expected = DecodedAssociation {
                 scope: left.scope().as_str().to_owned(),
@@ -331,6 +446,7 @@ fn bolero_associations_share_an_encoding_exactly_when_equal() {
                 provider: left.authority().provider().as_str().to_owned(),
                 key: left.authority().key().as_str().to_owned(),
                 algorithm: 1,
+                azure,
             };
             assert_eq!(
                 decode(&left.encoded()),

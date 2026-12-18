@@ -30,8 +30,8 @@ use crate::{
         },
         outward::Outward,
         wrapped::{
-            Association, AuthorityRecord, Binding, GoogleAlgorithm, KeyVersion, WrappedMetadata,
-            WrappedMetadataError, WrappedSecret,
+            Association, AuthorityKind, AuthorityRecord, Binding, GoogleAlgorithm, KeyVersion,
+            WrappedMetadata, WrappedMetadataError, WrappedSecret,
         },
     },
 };
@@ -341,8 +341,9 @@ fn an_invalid_google_cloud_kms_declaration_is_refused_naming_its_provider() {
         assert!(
             matches!(
                 &refused,
-                Some(ProvidersConfigError::InvalidDeclaration {
-                    location: ConfigLocation::Provider { name }
+                Some(ProvidersConfigError::InvalidSettings {
+                    kind: AuthorityKind::GoogleCloudKms,
+                    location: ConfigLocation::Provider { name },
                 }) if name == "analytics-google"
             ) || matches!(&refused, Some(ProvidersConfigError::Syntax { .. })),
             "{member} = {value}: {refused:?}"
@@ -396,10 +397,7 @@ fn a_declaration_refusal_names_the_member_it_concerns() {
 }
 
 fn outward() -> Outward {
-    Outward::new(
-        nervix_dns::DnsConfiguration::system(),
-        nervix_tls::OutwardTlsPolicy::default(),
-    )
+    Outward::new(nervix_dns::DnsConfiguration::system())
 }
 
 #[nervix_primitives::test]
@@ -408,17 +406,18 @@ async fn a_key_that_is_not_a_full_cryptokey_of_the_providers_project_is_refused_
     let config = parsed(&providers(&declaration())).assured("a valid declaration");
     let provider = name("analytics-google");
     let short = config
-        .authority(&provider, &name("ledger-b9"), &outward())
+        .resolve_authority(&provider, &name("ledger-b9"), None, Some(&outward()))
         .await;
     assert!(matches!(
         short.map_err(|report| report.current_context().clone()),
         Err(LookupError::NotACryptoKey { .. })
     ));
     let elsewhere = config
-        .authority(
+        .resolve_authority(
             &provider,
             &name("projects/other-prod/locations/global/keyRings/r/cryptoKeys/k"),
-            &outward(),
+            None,
+            Some(&outward()),
         )
         .await;
     let Err(report) = elsewhere else {

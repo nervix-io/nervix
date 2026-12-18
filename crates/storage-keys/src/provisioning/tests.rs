@@ -20,7 +20,6 @@ use super::{
     local::LocalAuthority,
     operation::{Provisioner, ProvisioningError},
     output::{Existing, Output, OutputError},
-    outward::Outward,
     wrapped::{
         Association, AuthorityRecord, Binding, LocalAlgorithm, MAX_DOCUMENT_BYTES,
         MAX_WRAPPED_SECRET_BYTES, Member, WrappedMetadata, WrappedMetadataError, WrappedSecret,
@@ -73,18 +72,6 @@ fn edited(document: &WrappedMetadata, edit: impl FnOnce(&mut serde_json::Value))
         serde_json::from_slice(&document.encode()).assured("an encoded document is JSON");
     edit(&mut value);
     serde_json::to_vec(&value).assured("a JSON value serializes")
-}
-
-/// A provisioner whose remote authorities would dial through the system's resolver; the local keys
-/// these tests declare dial nothing.
-fn provisioner_for(config: ProvidersConfig) -> Provisioner {
-    Provisioner::new(
-        config,
-        Outward::new(
-            nervix_dns::DnsConfiguration::system(),
-            nervix_tls::OutwardTlsPolicy::default(),
-        ),
-    )
 }
 
 async fn generated(scope: &str, authority: &LocalAuthority) -> WrappedMetadata {
@@ -795,7 +782,7 @@ async fn the_provisioner_generates_wraps_and_rewraps_by_name() {
     let primary = site.write_secret("primary.kek", 1);
     let secondary = site.write_secret("secondary.kek", 2);
     let metadata = site.write_secret("metadata.secret", 42);
-    let provisioner = provisioner_for(site.config(
+    let provisioner = Provisioner::new(site.config(
         "acme-prod",
         &[
             ("site", "primary", &primary),
@@ -842,7 +829,7 @@ async fn the_provisioner_refuses_unknown_names_unusable_material_and_another_sco
         format!("{}\n", base64_text(&[1; 31])).as_bytes(),
     );
     let missing = site.path("missing.kek");
-    let provisioner = provisioner_for(site.config(
+    let provisioner = Provisioner::new(site.config(
         "acme-prod",
         &[
             ("site", "primary", &primary),
@@ -917,7 +904,7 @@ async fn the_provisioner_refuses_unknown_names_unusable_material_and_another_sco
         );
     }
 
-    let elsewhere = provisioner_for(site.config("acme-staging", &[("site", "primary", &primary)]));
+    let elsewhere = Provisioner::new(site.config("acme-staging", &[("site", "primary", &primary)]));
     let document = provisioner
         .generate(&name("site"), &name("primary"))
         .await

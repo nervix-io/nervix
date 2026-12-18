@@ -92,6 +92,7 @@ impl SessionUnderTest {
             &nervix_models::SessionCapabilities::default(),
         );
         let service = service.clone();
+        let write_ready = service.inner.leadership.follow_write_readiness();
         let task = nervix_primitives::task::spawn(async move {
             service
                 .run_session(
@@ -100,6 +101,7 @@ impl SessionUnderTest {
                     limits,
                     UnboundedReceiverStream::new(inbound_rx),
                     outbound_tx,
+                    write_ready,
                 )
                 .await;
         });

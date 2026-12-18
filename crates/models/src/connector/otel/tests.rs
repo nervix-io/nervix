@@ -91,9 +91,10 @@ fn literal_domains_include_signed_and_cast_severity_and_exact_identifier_text() 
     use crate::{Expression, Literal, ParseAsType, UnaryOperator};
     for value in [-1, 0, 24, 25] {
         let literal = Expression::Literal(Literal::I64(value));
-        let cast = Expression::Cast {
+        let cast = Expression::Conversion {
             expression: Box::new(literal),
-            target: ParseAsType::I32,
+            function: crate::ConversionFunction::Cast,
+            target: Some(ParseAsType::I32),
         };
         assert_eq!(
             OtelValueRule::SeverityNumber.admits_literal(&cast),
@@ -159,9 +160,10 @@ fn literal_domains_include_signed_and_cast_severity_and_exact_identifier_text() 
     ] {
         let expression = Expression::Literal(Literal::String(case.text.into()));
         assert_eq!(case.rule.admits_literal(&expression), case.admitted);
-        let cast = Expression::Cast {
+        let cast = Expression::Conversion {
             expression: Box::new(expression),
-            target: ParseAsType::String,
+            function: crate::ConversionFunction::Cast,
+            target: Some(ParseAsType::String),
         };
         assert_eq!(case.rule.admits_literal(&cast), case.admitted);
     }
@@ -211,8 +213,8 @@ fn bolero_otel_mappings_round_trip_with_literal_domains() {
         }
         let mappings = OtelMappings {
             values: vec![
-                OtelValueMapping { column: "severity_number".into(), expression: Expression::Cast {
-                    expression: Box::new(Expression::Literal(Literal::I64(severity))), target: ParseAsType::I32 } },
+                OtelValueMapping { column: "severity_number".into(), expression: Expression::Conversion {
+                    expression: Box::new(Expression::Literal(Literal::I64(severity))), function: crate::ConversionFunction::Cast, target: Some(ParseAsType::I32) } },
                 OtelValueMapping { column: "trace_id".into(), expression: Expression::Literal(Literal::String(text.clone())) },
                 OtelValueMapping { column: "span_id".into(), expression: Expression::Literal(Literal::String(text.clone())) },
             ],

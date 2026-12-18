@@ -21,9 +21,9 @@ use nervix_crypto::secret::SecretBytes;
 use thiserror::Error;
 
 use super::{
+    Outward,
     authority::WrappingAuthority,
     config::ProvidersConfig,
-    outward::Outward,
     wrapped::{Association, AuthorityRecord, Binding, WrappedMetadata},
 };
 use crate::{
@@ -159,14 +159,24 @@ impl WrappedMetadata {
 #[derive(Debug)]
 pub struct Provisioner {
     config: ProvidersConfig,
-    outward: Outward,
+    outward: Option<Outward>,
 }
 
 impl Provisioner {
-    /// A provisioner of the keys `config` declares, reaching a key service through `outward`.
+    /// A provisioner of the keys `config` declares. A remote key service is reached only once
+    /// [`Self::with_outward`] supplies the network to reach it through.
     #[must_use]
-    pub fn new(config: ProvidersConfig, outward: Outward) -> Self {
-        Self { config, outward }
+    pub fn new(config: ProvidersConfig) -> Self {
+        Self {
+            config,
+            outward: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_outward(mut self, outward: Outward) -> Self {
+        self.outward = Some(outward);
+        self
     }
 
     #[must_use]
@@ -181,7 +191,7 @@ impl Provisioner {
         role: ProvisioningError,
     ) -> Result<super::authority::Authority, ProvisioningError> {
         self.config
-            .authority(provider, key, &self.outward)
+            .resolve_authority(provider, key, None, self.outward.as_ref())
             .await
             .map_err(|report| report.change_context(role))
     }
@@ -231,8 +241,15 @@ impl Provisioner {
         }
         let named = association.authority();
         let source = self
-            .authority(named.provider(), named.key(), ProvisioningError::Source)
-            .await?;
+            .config
+            .resolve_authority(
+                named.provider(),
+                named.key(),
+                Some(named),
+                self.outward.as_ref(),
+            )
+            .await
+            .map_err(|report| report.change_context(ProvisioningError::Source))?;
         let target = self
             .authority(provider, key, ProvisioningError::Target)
             .await?;

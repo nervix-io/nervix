@@ -17,7 +17,7 @@ Feature: Ingest listener peer IPs
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR measured_in
         FROM intake MODE NO ACK ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        FILTER WHERE payload.bytes > (0 AS U64)
+        FILTER WHERE payload.bytes > (CAST::< U64 >(0))
         TO events INHERIT ALL SET remote_ip = metadata.remote_ip
           WHERE metadata.remote_ip = '::1'
           UNPARAMETRIZED FLUSH IMMEDIATE;
@@ -54,7 +54,7 @@ Feature: Ingest listener peer IPs
       CREATE WEBSOCKETS ENDPOINT intake ON edge PATH '/events';
       CREATE WEBSOCKETS ENDPOINT INGESTOR measured_in
         FROM intake MODE NO ACK ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        FILTER WHERE payload.bytes > (0 AS U64)
+        FILTER WHERE payload.bytes > (CAST::< U64 >(0))
         TO events INHERIT ALL SET remote_ip = metadata.remote_ip
           WHERE metadata.remote_ip = '::1'
           UNPARAMETRIZED FLUSH IMMEDIATE;
@@ -90,7 +90,7 @@ Feature: Ingest listener peer IPs
       CREATE SYSLOG CLIENT listener CONFIG {'protocol' = 'udp', 'addr' = '{{syslog_ingest_addr}}'};
       CREATE SYSLOG LISTENER INGESTOR measured_in
         FROM listener MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        FILTER WHERE payload.bytes > (0 AS U64)
+        FILTER WHERE payload.bytes > (CAST::< U64 >(0))
         TO events INHERIT ALL SET remote_ip = metadata.remote_ip
           WHERE metadata.remote_ip = '::1'
           UNPARAMETRIZED FLUSH IMMEDIATE;

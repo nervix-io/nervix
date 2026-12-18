@@ -135,7 +135,7 @@ struct Args {
     /// PEM certificate authority used to verify the server certificate
     #[arg(long)]
     tls_ca_cert: Option<PathBuf>,
-    /// Resolv.conf-format file used by native session hostname resolution
+    /// Resolv.conf-format file used for hostname resolution
     #[arg(long, env = "NERVIX_DNS_RESOLVER_CONFIG", default_value = nervix_dns::SYSTEM_RESOLVER_CONFIGURATION)]
     dns_resolver_config: PathBuf,
     /// Hosts-format file consulted before DNS
@@ -1357,20 +1357,6 @@ fn print_completions(shell: Shell) {
     generate(shell, &mut command, bin_name, &mut std::io::stdout());
 }
 
-/// The resolver configuration the `--dns-*` options name, which every connection the CLI makes
-/// dials through.
-fn dns_configuration(args: &Args) -> DnsConfiguration {
-    DnsConfiguration {
-        resolver_configuration: args.dns_resolver_config.clone(),
-        hosts_file: args.dns_hosts_file.clone(),
-        name_servers: if args.dns_name_servers.is_empty() {
-            NameServers::ResolverConfiguration
-        } else {
-            NameServers::Explicit(args.dns_name_servers.clone())
-        },
-    }
-}
-
 fn connect_options_from_args(args: &Args) -> Result<ConnectOptions, StackReport<ClientError>> {
     let mut options = args.connection.connect_options();
     nervix_client_core::ClientCapabilities::from_options(&options)
@@ -1396,6 +1382,18 @@ fn connect_options_from_args(args: &Args) -> Result<ConnectOptions, StackReport<
         ..options
     };
     Ok(options)
+}
+
+fn dns_configuration(args: &Args) -> DnsConfiguration {
+    DnsConfiguration {
+        resolver_configuration: args.dns_resolver_config.clone(),
+        hosts_file: args.dns_hosts_file.clone(),
+        name_servers: if args.dns_name_servers.is_empty() {
+            NameServers::ResolverConfiguration
+        } else {
+            NameServers::Explicit(args.dns_name_servers.clone())
+        },
+    }
 }
 
 #[derive(Clone)]

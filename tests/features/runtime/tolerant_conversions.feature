@@ -1,5 +1,5 @@
 Feature: Tolerant conversions
-  Scenario Outline: TRY_CAST yields a typed null where AS fails the message
+  Scenario Outline: TRY_PARSE yields a typed null where PARSE fails the message
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -54,22 +54,22 @@ Feature: Tolerant conversions
         UNPARAMETRIZED
         TO tolerant_readings
           SET id = input.id,
-              amount = TRY_CAST(input.amount AS I64),
-              amount_or_default = coalesce(TRY_CAST(input.amount AS I64), -1),
+              amount = TRY_PARSE(input.amount),
+              amount_or_default = coalesce(TRY_PARSE::< I64 >(input.amount), -1),
               amount_state = CASE
                 WHEN is_null(input.amount) THEN 'missing'
-                WHEN is_null(TRY_CAST(input.amount AS I64)) THEN 'malformed'
+                WHEN is_null(TRY_PARSE::< I64 >(input.amount)) THEN 'malformed'
                 ELSE 'converted'
               END,
-              level = TRY_CAST(input.level AS U8),
-              level_converted = NOT is_null(TRY_CAST(input.level AS U8)),
-              observed_at = TRY_CAST(input.observed AS DATETIME),
-              observed_converted = NOT is_null(TRY_CAST(input.observed AS DATETIME))
+              level = TRY_CAST(input.level),
+              level_converted = NOT is_null(TRY_CAST::< U8 >(input.level)),
+              observed_at = TRY_PARSE(input.observed),
+              observed_converted = NOT is_null(TRY_PARSE::< DATETIME >(input.observed))
           FLUSH IMMEDIATE
         TO strict_readings
           SET id = input.id,
               route = 'strict',
-              strict_amount = input.amount AS I64
+              strict_amount = PARSE(input.amount)
           FLUSH IMMEDIATE
           ON ANY ERROR SEND TO reading_errors
           SET input_id = input.id,
@@ -156,10 +156,10 @@ Feature: Tolerant conversions
         UNPARAMETRIZED
         TO conversion_outputs
           SET id = input.id,
-              quotient = TRY_CAST(100 / input.divisor AS STRING),
-              reparsed = TRY_CAST(input.raw AS I64 AS STRING),
-              narrowed = TRY_CAST(input.raw AS I64) AS U8,
-              incremented = TRY_CAST(udf::add_one(input.value) AS STRING)
+              quotient = TRY_CAST(100 / input.divisor),
+              reparsed = TRY_CAST(PARSE::< I64 >(input.raw)),
+              narrowed = CAST(TRY_PARSE::< I64 >(input.raw)),
+              incremented = TRY_CAST(udf::add_one(input.value))
           FLUSH IMMEDIATE
           ON ANY ERROR SEND TO conversion_errors
           SET input_id = input.id,
@@ -231,8 +231,8 @@ Feature: Tolerant conversions
         TO routed_numbers
           SET id = input.id,
               number = CASE
-                WHEN input.kind = 'tolerant' THEN TRY_CAST(input.raw AS I64)
-                WHEN input.kind = 'strict' THEN input.raw AS I64
+                WHEN input.kind = 'tolerant' THEN TRY_PARSE(input.raw)
+                WHEN input.kind = 'strict' THEN PARSE(input.raw)
                 ELSE -1
               END,
               converted = NOT is_null(output.number)
@@ -283,7 +283,7 @@ Feature: Tolerant conversions
         UNPARAMETRIZED
         TO parsed_amounts
           SET id = input.id,
-              amount = TRY_CAST(input.raw AS I64)
+              amount = TRY_PARSE::< I64 >(input.raw)
           FLUSH IMMEDIATE;
       """
 
@@ -336,7 +336,7 @@ Feature: Tolerant conversions
         USING RESOURCE inference VERSION 1
         FILE 'models/scalar_identity.onnx' WORKING MEMORY RELEASED
         INPUTS {
-          "value" <tensor_type>[] = coalesce(TRY_CAST(input.raw AS F32), -1.0 AS F32)
+          "value" <tensor_type>[] = coalesce(TRY_PARSE::< F32 >(input.raw), CAST::< F32 >(-1.0))
         }
         OUTPUT SCHEMA { "result" <tensor_type>[] }
         UNPARAMETRIZED
@@ -382,7 +382,7 @@ Feature: Tolerant conversions
         UNPARAMETRIZED
         USING MATERIALIZED STATE latest_readings DEFAULT {
           id = 'none',
-          amount = TRY_CAST('42' AS I64)
+          amount = TRY_PARSE('42')
         }
         TO enriched_readings
           SET id = input.id,
@@ -396,12 +396,170 @@ Feature: Tolerant conversions
         UNPARAMETRIZED
         USING MATERIALIZED STATE latest_readings DEFAULT {
           id = 'none',
-          amount = TRY_CAST(uuid_v4() AS I64)
+          amount = TRY_PARSE(uuid_v4())
         }
         TO enriched_readings
           SET id = input.id,
               amount = relay_state.latest_readings.amount
           FLUSH IMMEDIATE;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE JAQ JSON CODEC reading_codec TO SCHEMA reading
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE VHOST edge conversion-default-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT reading_ingress ON edge PATH '/readings';
+      CREATE HTTP ENDPOINT INGESTOR reading_ingestor
+        FROM reading_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
+        TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION enriched_subscription TO enriched_readings;
+      START;
+      """
+    And http payload is posted to node "node-1" with host "conversion-default-{{test_id}}.example.com" path "/readings"
+      """
+      [{"id":"no-state"}]
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "id":"no-state" | "amount":42
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A conversion with no viable type pair is refused when the junction is created
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA raw_value (
+        text STRING, number I64, flag BOOL, observed DATETIME, elapsed DURATION, octets BYTES
+      );
+      CREATE SCHEMA result_value (value <result_type> OPTIONAL);
+      CREATE RELAY raw_values SCHEMA raw_value UNPARAMETRIZED;
+      CREATE RELAY result_values SCHEMA result_value UNPARAMETRIZED;
+      """
+    When these Plexus commands fail with "<error>"
+      """
+      CREATE JUNCTION convert_value FROM raw_values UNPARAMETRIZED
+        TO result_values SET value = <function>(<operand>) FLUSH IMMEDIATE;
+      """
+
+    Examples:
+      | cluster_size | function  | operand        | result_type | error                                |
+      | 1            | CAST      | input.text     | I64         | use PARSE                            |
+      | 3            | TRY_CAST  | input.text     | I64         | use PARSE                            |
+      | 1            | PARSE     | input.number   | I64         | use CAST                             |
+      | 3            | TRY_PARSE | input.number   | I64         | use CAST                             |
+      | 1            | PARSE     | input.text     | STRING      | PARSE cannot return STRING           |
+      | 3            | TRY_PARSE | input.text     | STRING      | PARSE cannot return STRING           |
+      | 1            | CAST      | input.flag     | DATETIME    | BOOL and DATETIME                    |
+      | 3            | TRY_CAST  | input.observed | BOOL        | BOOL and DATETIME                    |
+      | 1            | CAST      | input.elapsed  | I64         | a DURATION converts to no other type |
+      | 3            | TRY_CAST  | input.number   | DURATION    | a DURATION converts to no other type |
+      | 1            | PARSE     | input.text     | DURATION    | a DURATION converts to no other type |
+      | 3            | TRY_PARSE | input.text     | DURATION    | a DURATION converts to no other type |
+      | 1            | CAST      | input.octets   | STRING      | BYTES conversions require            |
+      | 3            | TRY_CAST  | input.number   | BYTES       | BYTES conversions require            |
+      | 1            | PARSE     | input.text     | BYTES       | BYTES conversions require            |
+      | 3            | TRY_PARSE | input.text     | BYTES       | BYTES conversions require            |
+
+  Scenario Outline: Only a whole assigned value can use the declared field to choose a conversion type
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA raw_value (text STRING, number I64);
+      CREATE SCHEMA result_value (value I64 OPTIONAL);
+      CREATE RELAY raw_values SCHEMA raw_value UNPARAMETRIZED;
+      CREATE RELAY result_values SCHEMA result_value UNPARAMETRIZED;
+      """
+    When these Plexus commands fail with "Write PARSE::"
+      """
+      CREATE JUNCTION untyped_filter FROM raw_values FILTER WHERE PARSE(input.text) > 0 UNPARAMETRIZED
+        TO result_values SET value = input.number FLUSH IMMEDIATE;
+      """
+    And these Plexus commands fail with "Write TRY_PARSE::"
+      """
+      CREATE JUNCTION untyped_constant FROM raw_values FILTER WHERE input.number IN (TRY_PARSE('1')) UNPARAMETRIZED
+        TO result_values SET value = input.number FLUSH IMMEDIATE;
+      """
+    And these Plexus commands fail with "Write CAST::"
+      """
+      CREATE JUNCTION untyped_operand FROM raw_values UNPARAMETRIZED
+        TO result_values SET value = CAST(input.number) + 1 FLUSH IMMEDIATE;
+      """
+    And these Plexus commands fail with "Write TRY_CAST::"
+      """
+      CREATE JUNCTION untyped_argument FROM raw_values UNPARAMETRIZED
+        TO result_values SET value = coalesce(TRY_CAST(input.number), 1) FLUSH IMMEDIATE;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4
+        CONFIG { 'addr' = 'postgresql://nervix@localhost/nervix?sslmode=disable' };
+      """
+    And these Plexus commands fail with "Write PARSE::"
+      """
+      CREATE POSTGRES TABLE EMITTER untyped_values FROM raw_values TO db TABLE 'readings'
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        VALUES { "value" = PARSE(input.text) }
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB
+        FLUSH IMMEDIATE;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE JUNCTION typed_filter FROM raw_values
+        FILTER WHERE PARSE::< I64 >(input.text) IN (CAST::< I64 >(1), PARSE::< I64 >('2'))
+        UNPARAMETRIZED TO result_values
+        SET value = IF input.number > 0 THEN PARSE(input.text) ELSE CAST(input.number) END
+        FLUSH IMMEDIATE;
+      SHOW CREATE JUNCTION typed_filter;
+      """
+    Then the last command output contains
+      """
+      PARSE::<i64_argument>(input.text) IN (CAST::<i64_argument>(1), PARSE::<i64_argument>('2'))
+      """
+    And the last command output contains
+      """
+      THEN PARSE(input.text) ELSE CAST(input.number) END
+      """
+
+    Examples:
+      | cluster_size | i64_argument |
+      | 1            | <I64>        |
+      | 3            | <I64>        |
+
+  Scenario Outline: Altering a field checks the conversion against its new type
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA raw_value (text STRING);
+      CREATE SCHEMA result_value (value I64);
+      CREATE RELAY raw_values SCHEMA raw_value UNPARAMETRIZED;
+      CREATE RELAY result_values SCHEMA result_value UNPARAMETRIZED;
+      CREATE JUNCTION convert_value FROM raw_values UNPARAMETRIZED
+        TO result_values SET value = PARSE(input.text) FLUSH IMMEDIATE;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER SCHEMA result_value ALTER FIELD value SET TYPE BOOL;
+      """
+    And these Plexus commands fail with "PARSE cannot return STRING"
+      """
+      ALTER SCHEMA result_value ALTER FIELD value SET TYPE STRING;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE SCHEMA result_value;
+      """
+    Then the last command output contains
+      """
+      value BOOL
       """
 
     Examples:

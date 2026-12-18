@@ -71,9 +71,10 @@ Feature: Relay branch presence
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
+      CREATE IF NOT EXISTS SCHEMA enrich_notifications_key (user_id I64);
       CREATE DEDUPLICATOR enrich_notifications
         FROM incoming_notifications
-        DEDUPLICATE ON input.user_id
+        DEDUPLICATE ON SCHEMA enrich_notifications_key INHERIT user_id
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         USING MATERIALIZED STATE tenant_state REQUIRED WAIT

@@ -16,9 +16,9 @@
 use std::collections::BTreeSet;
 
 use nervix_models::{
-    DomainSchedule, DynamicModelUpdate, ModelKind, NodeRef, NodeUnitRef, ParametrizerName,
-    QuiesceLevel, RelayName, ResolvedParametrization, ScheduledDomain, ScheduledNode,
-    WasmStateResetPhase,
+    DomainSchedule, DynamicModelUpdate, ModelChangeAspect, ModelKind, NodeRef, NodeUnitRef,
+    ParametrizerName, QuiesceLevel, RelayName, ResolvedParametrization, ScheduledDomain,
+    ScheduledNode, WasmStateResetPhase,
 };
 use sorted_vec::SortedSet;
 
@@ -63,7 +63,7 @@ impl EpochChanges {
 /// whether its parametrizer's partition epoch changed.
 #[derive(Debug, Clone, Copy)]
 struct ScheduleResidueChanges {
-    /// An emitter's schema fingerprint, which an entity-level model change may move.
+    /// A schema fingerprint that an entity-level change can replace in place.
     schema_fingerprint: bool,
     /// A reingestor's or generator's model-derived residue.
     model_derived: bool,
@@ -240,8 +240,11 @@ impl ScheduleDelta {
             if generations_changed {
                 entities.push(desired_node.identity());
             }
-            let emitter_schema_fingerprint_may_change =
-                desired_node.kind() == ModelKind::Emitter && level == QuiesceLevel::EntityPause;
+            let schema_fingerprint_may_change = level == QuiesceLevel::EntityPause
+                && (desired_node.kind() == ModelKind::Emitter
+                    || aspects
+                        .aspects()
+                        .contains(&ModelChangeAspect::DeduplicatorKeyspace));
             let model_derived_residue_may_change = matches!(
                 desired_node.kind(),
                 ModelKind::Reingestor | ModelKind::Generator
@@ -252,7 +255,7 @@ impl ScheduleDelta {
                 existing_node,
                 desired_node,
                 ScheduleResidueChanges {
-                    schema_fingerprint: emitter_schema_fingerprint_may_change,
+                    schema_fingerprint: schema_fingerprint_may_change,
                     model_derived: model_derived_residue_may_change,
                     ingestor_schedule: ingestor_schedule_residue_may_change,
                     partitions: repartitions,

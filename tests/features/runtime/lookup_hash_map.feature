@@ -88,10 +88,11 @@ Feature: LOOKUP_HASH_MAP filter-map function
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
 
+      CREATE IF NOT EXISTS SCHEMA enrich_titles_key (id STRING);
       CREATE DEDUPLICATOR enrich_titles
         FROM incoming_logs
         FILTER WHERE input.active
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA enrich_titles_key INHERIT id
         MAX TIME 10m
         UNPARAMETRIZED
         TO enriched_logs
@@ -215,9 +216,10 @@ Feature: LOOKUP_HASH_MAP filter-map function
       """
     When these Plexus commands fail with "LOOKUP_HASH_MAP field 'missing_city' is missing from hash map 'titles_by_normalized' schema"
       """
+      CREATE IF NOT EXISTS SCHEMA enrich_titles_key (id STRING);
       CREATE DEDUPLICATOR enrich_titles
         FROM incoming_logs
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA enrich_titles_key INHERIT id
         MAX TIME 10m
         UNPARAMETRIZED
         TO enriched_logs
@@ -255,9 +257,10 @@ Feature: LOOKUP_HASH_MAP filter-map function
       """
     When these Plexus commands fail with "model 'enrich_titles' in domain '{{domain}}' is invalid: LOOKUP_HASH_MAP argument <argument> must be a string literal"
       """
+      CREATE IF NOT EXISTS SCHEMA enrich_titles_key (id STRING);
       CREATE DEDUPLICATOR enrich_titles
         FROM incoming_logs
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA enrich_titles_key INHERIT id
         MAX TIME 10m
         UNPARAMETRIZED
         TO enriched_logs

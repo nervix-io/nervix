@@ -179,11 +179,12 @@ The metadata secret derives, each with its own purpose and within the scope:
 ## Protecting The Metadata Secret
 
 The metadata secret can be kept wrapped, encrypted under a separate wrapping key, instead of in the
-clear. The wrapping key is a local key or a Google Cloud KMS CryptoKey. `nervix-cli storage-keys
-metadata` prepares such a wrapped document offline, before any cluster exists. It needs no node,
-cluster session, activation or license. It reads nothing but its configuration, the wrapping key's
-source and its input, and it contacts nothing but the key service of a Cloud KMS key and, for the
-workload's own token, its metadata server.
+clear. The wrapping key is a local key, a Google Cloud KMS CryptoKey or an Azure Key Vault key.
+`nervix-cli storage-keys metadata` prepares such a wrapped document offline, before any cluster
+exists. It needs no node, cluster session, activation or license. It reads nothing but its
+configuration, the wrapping key's source and its input. A Cloud KMS key needs network access to
+Cloud KMS and, for the workload's own token, its metadata server. An Azure Key Vault key needs
+network access to the vault and a Microsoft Entra identity allowed to use the configured key.
 
 | Command | What it does |
 | --- | --- |
@@ -237,8 +238,8 @@ metadata secret.
 | --- | --- |
 | `scope` | Required. The deployment's scope, as its key document names it. Every document a command writes is bound to it, and `rewrap` refuses a document of another scope. |
 | `providers` | Each provider by name, with its `kind`. A provider of a kind this build does not support is refused by name, whatever else the configuration holds. |
-| `kind` | `local`: the provider declares local wrapping keys. `google_cloud_kms`: the provider reaches Cloud KMS CryptoKeys of one project ([Google Cloud KMS Keys](#google-cloud-kms-keys)). |
-| `keys` | A local provider's wrapping keys by name, at least one, each with its `secret` in one of the key document's three forms. |
+| `kind` | `local` for keys held in local files or other key-document secret sources. `google_cloud_kms` for Cloud KMS CryptoKeys of one project ([Google Cloud KMS Keys](#google-cloud-kms-keys)). `azure_key_vault` for keys already provisioned in Azure Key Vault ([Azure Key Vault](#azure-key-vault)). |
+| `keys` | A local provider's wrapping keys by name, at least one, each with its `secret` in one of the key document's three forms. An Azure Key Vault provider maps each of its key names to the key's name in the vault ([Azure Key Vault](#azure-key-vault)). A Google Cloud KMS provider declares none: `--key` names the CryptoKey. |
 | `endpoint` | Required for `google_cloud_kms`. The Cloud KMS gRPC endpoint, an `https` origin with no path, such as `https://cloudkms.googleapis.com` or a regional endpoint. |
 | `project` | Required for `google_cloud_kms`. The Google Cloud project ID every key the provider names must belong to. |
 | `credentials` | Required for `google_cloud_kms`. `{"metadata": {}}` for the workload's own service account from the metadata server, with an optional `endpoint` origin, or `{"access_token": {"file": "<path>"}}` or `{"access_token": {"env": "<variable>"}}` for a short-lived access token. |
@@ -300,6 +301,56 @@ whose token endpoint cannot be reached, or whose answer fails a checksum, is tri
 | Encrypt `INVALID_ARGUMENT`, an external key, or another code | `invalid_material` |
 | A transient failure on every attempt | `source_unreachable` |
 | An answer whose checksums stay wrong on every attempt, that lacks a verification or a checksum, or that names another key's version | the key service's answer failed its integrity checks |
+### Azure Key Vault
+
+An Azure provider maps each Nervix key name to an existing RSA key in one Azure Key Vault. In this
+example `metadata` is the name passed to the CLI and `recovery-wrap` is the name in the vault.
+
+```json
+{
+  "scope": "acme-prod",
+  "providers": {
+    "enterprise-azure": {
+      "kind": "azure_key_vault",
+      "vault": "https://example-vault.vault.azure.net",
+      "tenant": "b006cc57-2052-4c09-8d66-63d271fe7703",
+      "identity": { "kind": "managed_identity" },
+      "keys": { "metadata": "recovery-wrap" }
+    }
+  }
+}
+```
+
+- `vault` is the trusted HTTPS origin. Nervix checks the TLS certificate and the tenant named in
+  the vault's authentication challenge before sending credentials or key material. To trust a
+  private CA for that vault, name its PEM file in `ca_file`. Remote provisioning follows the CLI's
+  `--dns-resolver-config`, `--dns-hosts-file` and `--dns-name-server` options.
+- `tenant` is the Microsoft Entra tenant ID. A system-assigned managed identity needs only
+  `{"kind":"managed_identity"}`. For a user-assigned managed identity, add its `client_id`.
+  A federated workload identity uses `{"kind":"workload_identity","client_id":"<client ID>"}`
+  and its projected `AZURE_FEDERATED_TOKEN_FILE`. You can name the projected file in
+  `token_file` in the identity declaration. The identity client reads the current assertion
+  when it needs a new token.
+- A writer needs permission to get the active key version and to call `wrapKey`. An identity
+  that only opens earlier Azure documents needs `unwrapKey` on the recorded versions. It
+  does not need permission to discover the active version. No encryption, decryption or
+  key-administration permission is needed. Configure these permissions at the vault or key
+  using [Azure Key Vault roles](https://learn.microsoft.com/en-us/azure/key-vault/general/rbac-guide).
+
+```bash
+nervix-cli storage-keys metadata generate --config providers.json --provider enterprise-azure --key metadata --output metadata.json
+nervix-cli storage-keys metadata wrap --config providers.json --provider enterprise-azure --key metadata --input-file metadata.secret --output protected.json
+nervix-cli storage-keys metadata rewrap --config providers.json --input protected.json --provider enterprise-azure --key metadata --output next.json
+```
+
+Nervix uses `RSA-OAEP-256` with the vault's dedicated wrap and unwrap operations. Rotating the
+key in Azure selects the new active version for future writes. Each earlier document still
+names its original version. Keep that version available until the documents that need it have
+been rewrapped. A configuration can list local and Azure providers together, so either can be
+the source or destination of a rewrap. [Azure key rotation](https://learn.microsoft.com/en-us/azure/key-vault/keys/how-to-configure-key-rotation)
+
+Each Azure HTTP exchange has a ten-second deadline, including its response. The vault response
+and projected assertion each have a 16 KiB limit, and the configured CA file has a 64 KiB limit.
 
 ### The Wrapped Document
 
@@ -320,13 +371,10 @@ whose token endpoint cannot be reached, or whose answer fails a checksum, is tri
 | Member | Meaning |
 | --- | --- |
 | `scope` | The deployment's scope. |
-| `authority` | The key that wrapped the secret: its provider's kind, the provider and the key by name, and the algorithm. A local key wraps with AES-256 key wrapping, NIST SP 800-38F KW (`aes-256-kw`), whose integrity check refuses what another key wrapped. |
-| `wrapped` | The wrapped secret as standard base64: 1 to 8192 opaque bytes, 40 for a local key and the exact ciphertext Encrypt answered with for a Cloud KMS key. |
-| `version` | For a Cloud KMS key only, which always has one: the full name of the CryptoKeyVersion Encrypt reported it used, a version of the document's key. Refused for a local key. |
+| `authority` | The provider kind, logical provider and key names, and algorithm. A local key uses AES-256 key wrapping, NIST SP 800-38F KW (`aes-256-kw`), whose integrity check refuses what another key wrapped. A Cloud KMS authority names the CryptoKey's full resource name as `key` and the algorithm `google-symmetric-encryption`. An Azure authority also records its `tenant` and the exact versioned key identifier (`kid`) returned by the vault. |
+| `wrapped` | The wrapped secret as standard base64: 1 to 8192 opaque bytes. Local wrapping produces 40 bytes. A Cloud KMS key keeps the exact ciphertext Encrypt answered with, and Azure wrapping the RSA ciphertext bytes returned by the vault. |
+| `version` | For a Cloud KMS key only, which always has one: the full name of the CryptoKeyVersion Encrypt reported it used, a version of the document's key. Refused for every other kind; an Azure authority names its version in its `kid`. |
 | `binding` | 32 bytes derived from the secret over the scope, the authority and any `version`, with a purpose of their own ([The Derivation Input](#the-derivation-input)). |
-
-A Cloud KMS key's authority names its provider, the CryptoKey's full resource name as `key` and the
-algorithm `google-symmetric-encryption`.
 
 Opening a document unwraps its secret through the key it names and derives the binding again. A
 document whose scope, authority or version was edited, or whose wrapped secret was exchanged, is
@@ -334,6 +382,12 @@ refused, and so is a key that did not wrap it, even under the name of one that d
 secret: the wrapped secret opens only through its key, and the binding reveals no more of the secret
 than a generation identity does. A document is at most 16 KiB, and every member it does not list is
 refused.
+
+For an Azure document, the logical provider and key names resolve through the operator's
+configuration. The recorded tenant, vault and key name must match that configuration before
+Nervix sends a request. Only the key version comes from the document. The destination and its
+trust material come from the configuration. The binding covers the tenant and the entire key
+identifier, along with the other authority members.
 
 ### Writing The Output
 
@@ -396,7 +450,7 @@ byte selects the context's layout:
 | Lookup-token key | 2 | empty |
 | Private-header key | 3 | the 16-byte object identity |
 | Generation identity | 4 | `kind len8(key) key len8(generation) generation`, kind 1 single, 2 dictionary, 3 root |
-| Binding of a wrapped metadata document | 5 | the authority: `kind len8(provider) provider len8(key) key algorithm`, kind 1 local with algorithm 1 `aes-256-kw`, kind 4 Google Cloud KMS with algorithm 1 `google-symmetric-encryption`; then, for a kind that reports a key version, `len16(version) version` |
+| Binding of a wrapped metadata document | 5 | `kind len8(provider) provider len8(key) key algorithm`, followed by the authority-specific fields. Local kind 1 uses algorithm 1 (`aes-256-kw`) and Google Cloud KMS kind 4 algorithm 1 (`google-symmetric-encryption`); neither adds fields. Azure kind 5 uses algorithm 1 (`RSA-OAEP-256`) and adds the 16-byte tenant UUID followed by the exact versioned key identifier in the remaining bytes. A kind that reports a key version, Google Cloud KMS, then adds `len16(version) version` |
 
 A selector is a count byte followed by its components in order; each component is `len8(field)
 field`, a type byte, and the value: text (1) and bytes (2) as a two-byte big-endian length and the

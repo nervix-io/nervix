@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 arch-into = { workspace = true }
+base64 = { workspace = true }
 blake3 = { workspace = true }
 combine = { workspace = true }
 error-stack = { workspace = true }

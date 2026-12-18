@@ -280,7 +280,7 @@ Feature: Conditional expressions
         TO routed_results
           INHERIT ALL
           SET result = CASE
-            WHEN input.kind = 'number' THEN (input.raw AS I64) * 2
+            WHEN input.kind = 'number' THEN (PARSE::< I64 >(input.raw)) * 2
             WHEN input.kind = 'pattern' THEN IF regexp_like(input.raw, input.pattern) THEN 1 ELSE -1 END
             ELSE 0
           END

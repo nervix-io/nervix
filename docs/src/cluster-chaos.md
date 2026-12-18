@@ -1132,6 +1132,11 @@ the backup graph across the three nodes:
   state
 - the other follower runs the emitter
 
+Before injecting a fault, the controller waits for nine successful Kafka transport acknowledgements
+from the placed ingestor, as shown in its metrics. Every successful archive must still contain a
+next offset of at least nine. A row visible at the output broker can still be awaiting an
+acknowledgement.
+
 For the first three faults, an acknowledgement gate holds the cut open until the fault lands:
 
 - **The gate.** Pumba netem on the broker drops every packet the broker sends to the emitter's
@@ -1816,14 +1821,12 @@ The run proceeds in order:
    Its readiness and the schedule its own status reports are recorded. The survivors must keep
    delivering throughout the window.
 6. Healing must restore default rules and an open matrix. Within 90 seconds, the former owner must
-   then log runtime admission, no earlier than the start of the heal. It must also have waited for
-   linearizable consensus catch-up before that admission. The samples of step 5 show the wait when
-   they pass, and the node's warning `runtime execution is waiting for linearizable consensus
-   catch-up` shows it when it precedes the admission. The node logs that warning only when an
-   admission read fails ([Recovered Ownership Is
-   Fenced](./shutdown.md#recovered-ownership-is-fenced)). A read that stays
-   pending until the link returns fails nothing, so a former owner that already knew its leader
-   can wait the whole isolation without one. `admission.json` names the evidence it used.
+   log runtime admission with its committed index, no earlier than the start of healing. The
+   passing samples from step 5 show that the former owner waited for linearizable consensus
+   catch-up through the isolation. Its first catch-up read can stay pending until the links
+   reopen. The node logs a waiting warning when a read fails, and any warning must precede
+   admission. `admission.json` records the evidence. [Recovered Ownership Is
+   Fenced](./shutdown.md#recovered-ownership-is-fenced)
 7. Within 150 seconds, every node must agree on a caught-up leader with every peer connected, and
    the former owner must report the changed owners through `DESCRIBE` and its own schedule. The
    consumer group must run only on the scheduled ingestor owner, output must advance, and a canary
@@ -3121,6 +3124,9 @@ Before the first fault, a step requires two settled observations in a row that r
 references identically. An observation reads every node's own `SHOW CLUSTER STATUS` and the owners
 of the ingestor, relay and emitter through every node. It is settled when every node is connected
 and free of warnings and all of them agree on leader, term, log position and owners.
+
+A step that includes a pause also records the policy installed by all nodes before the first fault.
+The pause verifier uses that record even if an earlier action has stopped a voter.
 
 **Quorum policy.** A kill, stop, pause or isolation takes its node out of a quorum, quorum loss takes
 every node, and a degraded link takes none. One-way loss takes out whichever of its two nodes is not

@@ -43,7 +43,7 @@ def test_inspection_metadata_and_verified_frames_survive_their_parents(
     assert isinstance(license_inspection, nx.Inspection)
     assert license_inspection.domain is None and license_inspection.entity_name is None
     assert license_inspection.entity_kind == "LICENSE" and license_inspection.rejection is None
-    assert license_inspection.counts is not None and license_inspection.counts.rows == 3
+    assert license_inspection.counts is not None and license_inspection.counts.rows == 7
     assert license_inspection.counts.private_state_bytes is None
     assert license_inspection.counts.shared_state_input_bytes is None
     summary, _, transitions = license_inspection.units[0].sections

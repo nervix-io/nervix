@@ -57,12 +57,13 @@ fn list_conversion_batch(rows: usize) -> TypedBatch {
 pub(super) fn list_conversion_benches(c: &mut Criterion) {
     let runtime = benchmark_runtime();
     let element = compile_numeric_program(
-        "SET widened = input.readings AS VEC<F64>",
+        "SET widened = CAST::<VEC<F64>>(input.readings)",
         list_conversion_schema(),
         &[("widened", DataType::List(item(DataType::Float64)))],
     );
     let container = compile_numeric_program(
-        "SET fixed = input.readings AS ARRAY<I64, 8>, flexible = input.window AS VEC<I64>",
+        "SET fixed = CAST::<ARRAY<I64, 8>>(input.readings), flexible = \
+         CAST::<VEC<I64>>(input.window)",
         list_conversion_schema(),
         &[
             ("fixed", DataType::FixedSizeList(item(DataType::Int64), 8)),
