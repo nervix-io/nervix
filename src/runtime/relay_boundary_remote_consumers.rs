@@ -370,20 +370,24 @@ impl RelayBoundaryServices {
             .collect()
     }
 
-    /// Destinations a forced swap removes from each changing unit. A destination that still
-    /// receives that unit retains its settlement obligation, even if its acknowledgement mode
-    /// changed or another destination on that unit moved.
+    /// Destinations a forced swap removes from changing units that keep their relay owner.
+    /// A destination that still receives the unit retains its settlement obligation, including
+    /// when its acknowledgement mode changes or another destination on that unit moves.
     pub(super) fn removed_consumer_routes(
         current: &[RemoteRuntimeConsumer],
         next: &[RemoteRuntimeConsumer],
-        units: impl IntoIterator<Item = Unit>,
+        units: &[Unit],
+        moved_owners: &[Unit],
     ) -> Vec<(Unit, RelayOutboundChannel)> {
         let remaining = next
             .iter()
             .map(|consumer| ((&consumer.node_id, &consumer.relay), consumer))
             .collect::<BTreeMap<_, _>>();
         let mut removed = Vec::new();
-        for unit in units {
+        for &unit in units {
+            if moved_owners.binary_search(&unit).is_ok() {
+                continue;
+            }
             for consumer in current
                 .iter()
                 .filter(|consumer| consumer.mode_for(unit).is_some())

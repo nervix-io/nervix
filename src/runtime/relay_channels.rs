@@ -370,11 +370,11 @@ impl RelayChannels {
         &self,
         units: &[Unit],
         moved_owners: &[Unit],
-        removed_consumers: impl IntoIterator<Item = (Unit, RelayOutboundChannel)>,
+        removed_consumers: &[(Unit, RelayOutboundChannel)],
     ) {
         for (unit, channel) in removed_consumers {
-            if let Some(routing) = self.routing.by_unit.get(&unit) {
-                routing.load().consumer_withdrawal(&channel).cancel();
+            if let Some(routing) = self.routing.by_unit.get(unit) {
+                routing.load().consumer_withdrawal(channel).cancel();
             }
         }
         self.routing.withdraw(moved_owners);

@@ -1590,13 +1590,14 @@ impl RelayBoundaryServices {
         }
         // A new relay owner publishes its own fan-out table. Where the owner stays, compare the
         // two tables to find the exact receiver that left.
-        let continuing_units = changed_consumers
-            .into_iter()
-            .filter(|unit| moved_owners.binary_search(unit).is_err());
-        let removed_consumers =
-            Self::removed_consumer_routes(&installed_consumers, consumers, continuing_units);
+        let removed_consumers = Self::removed_consumer_routes(
+            &installed_consumers,
+            consumers,
+            &changed_consumers,
+            &moved_owners,
+        );
         self.channels
-            .fence_routing_of(&changed, &moved_owners, removed_consumers);
+            .fence_routing_of(&changed, &moved_owners, &removed_consumers);
     }
 
     pub(super) fn dispatch_is_fenced(&self, unit: Unit) -> bool {

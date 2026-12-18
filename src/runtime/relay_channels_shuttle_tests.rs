@@ -56,7 +56,7 @@ fn shuttle_forced_routing_fence_cancels_racing_bindings_until_successor_publicat
             fencing.fence_routing_of(
                 &[Unit::SINGLE],
                 &[Unit::SINGLE],
-                [(Unit::SINGLE, removed_route)],
+                &[(Unit::SINGLE, removed_route)],
             );
         });
         let (racing, staying) = producer.join().assured(JOINS);
@@ -264,7 +264,7 @@ fn shuttle_fencing_one_partition_holds_only_its_bindings_until_successor_publica
         });
         let fencing = channels.clone();
         let fence = thread::spawn(move || {
-            fencing.fence_routing_of(&[Unit::partition(0)], &[Unit::partition(0)], []);
+            fencing.fence_routing_of(&[Unit::partition(0)], &[Unit::partition(0)], &[]);
         });
         let staying_slot = producer.join().assured(JOINS);
         fence.join().assured(JOINS);
