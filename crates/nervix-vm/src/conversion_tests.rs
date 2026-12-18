@@ -936,6 +936,18 @@ fn a_withheld_value_leaves_only_the_operation_what_went_wrong_and_the_type() {
     }
 }
 
+/// Every row error, whatever function reports it, is stored at one size, so a conversion reason
+/// that shows its value must keep that size where it was before reasons showed values.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_conversion_reason_keeps_a_row_error_as_small_as_before() {
+    assert!(
+        std::mem::size_of::<crate::error::SideError>() <= 56,
+        "a row error takes {} bytes",
+        std::mem::size_of::<crate::error::SideError>()
+    );
+}
+
 #[test]
 fn a_shown_text_is_quoted_escaped_and_cut_to_its_first_64_characters() {
     let long = "é".repeat(70);

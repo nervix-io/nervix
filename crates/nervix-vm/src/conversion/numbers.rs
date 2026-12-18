@@ -316,7 +316,7 @@ pub(super) fn integer_defect<N: SourceInteger>(
     disclosure: Disclosure,
 ) -> ConversionDefect {
     ConversionDefect::NumberDoesNotFit {
-        number: disclosure.show(|| ShownNumber::Integer(value.into())),
+        number: disclosure.show(|| ShownNumber::integer(value.into())),
     }
 }
 

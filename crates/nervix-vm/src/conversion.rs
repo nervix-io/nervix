@@ -155,8 +155,12 @@ impl TextReader {
 /// A number a conversion error shows.
 #[derive(Debug, Clone)]
 enum ShownNumber {
-    /// An integer operand, in decimal.
-    Integer(i128),
+    /// An integer operand, in decimal, kept as its sign and magnitude: every integer type a
+    /// conversion reads is at most 64 bits wide, and the pair keeps a row error as small as it was.
+    Integer {
+        negative: bool,
+        magnitude: u64,
+    },
     /// A float operand, with the fewest digits that read back as the same value.
     Float32(f32),
     Float64(f64),
@@ -168,14 +172,35 @@ enum ShownNumber {
 impl PartialEq for ShownNumber {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Integer(left), Self::Integer(right)) => left == right,
+            (
+                Self::Integer {
+                    negative: left_negative,
+                    magnitude: left,
+                },
+                Self::Integer {
+                    negative: right_negative,
+                    magnitude: right,
+                },
+            ) => left_negative == right_negative && left == right,
             (Self::Float32(left), Self::Float32(right)) => left.to_bits() == right.to_bits(),
             (Self::Float64(left), Self::Float64(right)) => left.to_bits() == right.to_bits(),
             (Self::Written(left), Self::Written(right)) => left == right,
             (
-                Self::Integer(_) | Self::Float32(_) | Self::Float64(_) | Self::Written(_),
-                Self::Integer(_) | Self::Float32(_) | Self::Float64(_) | Self::Written(_),
+                Self::Integer { .. } | Self::Float32(_) | Self::Float64(_) | Self::Written(_),
+                Self::Integer { .. } | Self::Float32(_) | Self::Float64(_) | Self::Written(_),
             ) => false,
+        }
+    }
+}
+
+impl ShownNumber {
+    /// An integer operand's value.
+    fn integer(value: i128) -> Self {
+        let magnitude = u64::try_from(value.unsigned_abs())
+            .assured("every integer type a conversion reads is at most 64 bits wide");
+        Self::Integer {
+            negative: value < 0,
+            magnitude,
         }
     }
 }
@@ -183,7 +208,15 @@ impl PartialEq for ShownNumber {
 impl fmt::Display for ShownNumber {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Integer(value) => write!(formatter, "{value}"),
+            Self::Integer {
+                negative,
+                magnitude,
+            } => {
+                if *negative {
+                    formatter.write_str("-")?;
+                }
+                write!(formatter, "{magnitude}")
+            }
             // The debug form is the shortest text that reads back as the same float, and keeps an
             // exponent for a very large or very small value, so a float never fills the message.
             Self::Float32(value) => write!(formatter, "{value:?}"),
@@ -215,7 +248,9 @@ impl fmt::Display for ShownInstant {
 /// whether it was cut there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ShownText {
-    text: String,
+    /// The text, held in an allocation of its exact size, which keeps a row error as small as it
+    /// was.
+    text: Box<str>,
     cut: bool,
 }
 
@@ -223,11 +258,11 @@ impl ShownText {
     fn of(text: &str) -> Self {
         match text.char_indices().nth(SHOWN_TEXT_CHARACTERS) {
             Some((end, _)) => Self {
-                text: text[..end].to_owned(),
+                text: text[..end].into(),
                 cut: true,
             },
             None => Self {
-                text: text.to_owned(),
+                text: text.into(),
                 cut: false,
             },
         }
