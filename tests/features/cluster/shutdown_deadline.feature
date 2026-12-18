@@ -23,15 +23,16 @@ Feature: Process shutdown and its timeout
       | sending chunks slowly         |
 
   Scenario: A node exits once its teardown has finished, though a read of its files never returned
-    # The node rereads its interconnect TLS files on an interval. Its private key becomes a FIFO
-    # that nothing writes to, so the read that opens it waits for as long as the process lives.
-    # That read's task cannot stop within its grace period, so the teardown abandons it, and the
-    # native runtime's blocking thread that runs the read is still waiting when the process exits.
+    # SIGHUP asks the node to reload its files, and its interconnect private key has become a FIFO
+    # that nothing writes to, so the read that opens it waits for as long as the process lives. The
+    # stop abandons the reload at once, so the teardown finishes, and the native runtime's blocking
+    # thread that runs the read is still waiting when the process exits.
     Given a nervix-server process is started
     When a read of the server process's interconnect TLS files never returns
     And the server process receives SIGTERM
     Then the server process exits with status 0 within "30s" of the last signal
-    And the server process log contains "shutdown terminal-teardown phase finished outcome=Abandoned"
+    And the server process log contains "node file reload abandoned because the node is stopping"
+    And the server process log contains "shutdown terminal-teardown phase finished outcome=Completed"
     And the server process log contains "the process did not exit within the task grace period after its node stopped; exiting now"
     And the server process log contains "step=stopping the native runtime and its blocking threads shutdown_task_grace_period=2s exit_status=0"
 

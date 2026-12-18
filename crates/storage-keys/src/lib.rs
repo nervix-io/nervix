@@ -30,7 +30,10 @@ pub use derivation::{KeyKind, Purpose, Selector, SelectorComponent, SelectorErro
 pub use document::{DocumentError, DocumentLimits};
 pub use identity::ConfigurationIdentity;
 pub use keyset::{KeyLease, KeySet, ProviderState, StorageKeys, Summary};
-pub use loader::{CheckOutcome, KeySource, Loader, ReplacementFailure};
+pub use loader::{
+    CheckOutcome, KeySource, Loader, ReloadApplied, ReloadCandidate, ReloadRefusal,
+    ReplacementFailure,
+};
 pub use metadata::{LookupToken, MetadataAuthority, ObjectId};
 pub use names::Name;
 pub use provider::{

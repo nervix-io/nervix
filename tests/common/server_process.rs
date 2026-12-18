@@ -43,7 +43,11 @@ use nervix_dns::{DnsConfiguration, NameServers};
 use nervix_models::{DomainName, ResourceName, ResourceUploadIdentity};
 use nervix_primitives::{
     net::{TcpListener, TcpStream},
-    sync::{CancellationToken, watch},
+    sync::{
+        CancellationToken,
+        atomic::{AtomicU32, Ordering},
+        watch,
+    },
     task::AbortOnDropHandle,
     time::{sleep, timeout},
 };
@@ -187,6 +191,10 @@ pub(crate) enum ServerProcessOption {
     /// `--client-session-grpc-server-transport-mode https`, with the session listener on the port
     /// a plaintext one would use. The development certificate is trusted by the suite's clients.
     GrpcTls,
+    /// `--client-session-grpc-server-transport-mode https` with a certificate the process's own
+    /// interconnect authority issues into its root, which a scenario can renew while the process
+    /// runs. The fixture's own clients trust that authority.
+    RenewableGrpcTls,
     /// Nothing in the environment turns ONNX Runtime's telemetry off, so only the server itself
     /// can: every variable with which the library turns it off on its own is removed. The library
     /// keeps any telemetry state in the process's own cache directory,
@@ -329,6 +337,20 @@ impl ServerProcessOption {
                     .arg("--client-session-grpc-server-tls-key")
                     .arg(tls_directory.join("node-key.pem"));
             }
+            Self::RenewableGrpcTls => {
+                let files = ClientSessionTlsFiles::under(root);
+                command
+                    .arg("--client-session-grpc-server-transport-mode")
+                    .arg("https")
+                    .arg("--client-session-grpc-server-https-listen-addr")
+                    .arg(loopback(grpc_port))
+                    .arg("--client-session-grpc-server-https-advertise-addr")
+                    .arg(loopback(grpc_port))
+                    .arg("--client-session-grpc-server-tls-cert")
+                    .arg(files.certificate)
+                    .arg("--client-session-grpc-server-tls-key")
+                    .arg(files.private_key);
+            }
             Self::OnnxRuntimeTelemetryLeftToServer => {
                 for variable in ONNX_RUNTIME_TELEMETRY_SWITCHES {
                     command.env_remove(variable);
@@ -350,10 +372,25 @@ enum GrpcTransport {
 }
 
 impl GrpcTransport {
-    /// The transport `options` select, generating the development certificate when it is TLS.
-    /// The options are the handful one scenario passes, so finding the one that selects TLS reads
-    /// each of them once.
-    fn of(options: &[ServerProcessOption]) -> io::Result<Self> {
+    /// The transport `options` select, generating the development certificate when it is TLS, or
+    /// issuing the session certificate from `certificate_authority` into `root` when it is the
+    /// renewable one. The options are the handful one scenario passes, so finding the one that
+    /// selects TLS reads each of them once.
+    fn of(
+        options: &[ServerProcessOption],
+        certificate_authority: &InterconnectTestCa,
+        node_id: &str,
+        root: &Path,
+    ) -> io::Result<Self> {
+        let renewable = options
+            .iter()
+            .any(|option| matches!(option, ServerProcessOption::RenewableGrpcTls));
+        if renewable {
+            ClientSessionTlsFiles::issue(certificate_authority, node_id, root)?;
+            return Ok(Self::Tls {
+                authority: certificate_authority.path.clone(),
+            });
+        }
         let tls = options
             .iter()
             .any(|option| matches!(option, ServerProcessOption::GrpcTls));
@@ -363,6 +400,68 @@ impl GrpcTransport {
         let authority = dev_tls_ca_path()?;
         Ok(Self::Tls { authority })
     }
+}
+
+/// The directory under a process's root that holds its renewable session certificate.
+const CLIENT_SESSION_TLS_DIRECTORY: &str = "client-session-tls";
+
+/// Where a process with a renewable session certificate reads it.
+struct ClientSessionTlsFiles {
+    certificate: PathBuf,
+    private_key: PathBuf,
+}
+
+impl ClientSessionTlsFiles {
+    /// The files under `root`, where [`Self::issue`] wrote them.
+    fn under(root: &Path) -> Self {
+        let directory = root.join(CLIENT_SESSION_TLS_DIRECTORY);
+        Self {
+            certificate: directory.join("interconnect.pem"),
+            private_key: directory.join("interconnect-key.pem"),
+        }
+    }
+
+    /// Issues the node's session certificate from `authority` into `root`.
+    fn issue(authority: &InterconnectTestCa, node_id: &str, root: &Path) -> io::Result<()> {
+        let directory = root.join(CLIENT_SESSION_TLS_DIRECTORY);
+        std::fs::create_dir_all(&directory)?;
+        let (certificate, private_key) = authority.issue_node_with_identity(
+            CLUSTER_ID,
+            node_id,
+            TestCertificateValidity::Current,
+            &directory,
+        )?;
+        let expected = Self::under(root);
+        if certificate != expected.certificate || private_key != expected.private_key {
+            return Err(io::Error::other(
+                "the authority wrote the session certificate under names the fixture does not read",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Issues a new certificate and key for `node_id` from `authority` and moves them over
+/// `certificate` and `private_key`, each by one rename, so a reader never sees a file half
+/// written. Returns the new leaf certificate.
+fn renew_certificate(
+    authority: &InterconnectTestCa,
+    node_id: &str,
+    certificate: &Path,
+    private_key: &Path,
+    staging: &Path,
+) -> io::Result<rustls_pki_types::CertificateDer<'static>> {
+    std::fs::create_dir_all(staging)?;
+    let (issued_certificate, issued_key) = authority.issue_node_with_identity(
+        CLUSTER_ID,
+        node_id,
+        TestCertificateValidity::Current,
+        staging,
+    )?;
+    let leaf = super::presented_certificate::leaf_of_file(&issued_certificate)?;
+    std::fs::rename(&issued_certificate, certificate)?;
+    std::fs::rename(&issued_key, private_key)?;
+    Ok(leaf)
 }
 
 /// How far a held upload has gone when its client stops making progress.
@@ -751,6 +850,13 @@ pub(crate) struct ServerProcess {
     startup: LaunchStartup,
     /// Byte offset where the current process launch began in the shared append-only log.
     log_start: u64,
+    /// The authority that issued the process's interconnect certificate, kept for a process the
+    /// fixture started alone so a scenario can renew its certificates. A cluster member's is the
+    /// cluster's.
+    interconnect_authority: Option<InterconnectTestCa>,
+    /// How many times a scenario renewed one of the process's certificates, which names the
+    /// directory each renewal is staged in.
+    renewals: AtomicU32,
     root: TempDir,
 }
 
@@ -781,7 +887,7 @@ impl ServerProcess {
             .prefix("nervix-server-process-")
             .tempdir()?;
         let certificate_authority = InterconnectTestCa::new(&root)?;
-        Self::start_cluster_member(
+        let mut process = Self::start_cluster_member(
             root,
             &certificate_authority,
             NODE_ID,
@@ -790,7 +896,9 @@ impl ServerProcess {
             options,
             held,
         )
-        .await
+        .await?;
+        process.interconnect_authority = Some(certificate_authority);
+        Ok(process)
     }
 
     /// Starts one independently persisted member under a shared cluster certificate authority.
@@ -821,7 +929,7 @@ impl ServerProcess {
             }
             None => None,
         };
-        let grpc_transport = GrpcTransport::of(options)?;
+        let grpc_transport = GrpcTransport::of(options, certificate_authority, node_id, root.path())?;
         let configuration = ServerProcessConfiguration {
             launch,
             options: options.to_vec(),
@@ -845,6 +953,8 @@ impl ServerProcess {
             configuration,
             startup: LaunchStartup::first(deadline, launched.executable),
             log_start: 0,
+            interconnect_authority: None,
+            renewals: AtomicU32::new(0),
             root,
         })
     }
@@ -1142,8 +1252,102 @@ impl ServerProcess {
         run_command_via_client(&self.grpc_uri(), domain, commands).await
     }
 
+    /// Opens a session on the process, trusting the authority its session listener presents a
+    /// certificate of.
     pub(crate) async fn open_session(&self, domain: &str) -> io::Result<TestSession> {
-        open_raw_session(&self.grpc_uri(), domain).await
+        let GrpcTransport::Tls { authority } = &self.configuration.grpc_transport else {
+            return open_raw_session(&self.grpc_uri(), domain).await;
+        };
+        let authority = std::fs::read(authority)?;
+        let channel = tonic::transport::Endpoint::from_shared(self.grpc_uri())
+            .map_err(io::Error::other)?
+            .tls_config(
+                tonic::transport::ClientTlsConfig::new()
+                    .ca_certificate(tonic::transport::Certificate::from_pem(authority)),
+            )
+            .map_err(io::Error::other)?
+            .connect()
+            .await
+            .map_err(io::Error::other)?;
+        super::raw_session::open_session_on_channel(channel, domain, &test_basic_authorization())
+            .await?
+            .map_err(|status| io::Error::other(*status))
+    }
+
+    /// The authority that issued the process's certificates, for a process the fixture started
+    /// alone.
+    pub(crate) fn interconnect_authority(&self) -> io::Result<&InterconnectTestCa> {
+        self.interconnect_authority.as_ref().ok_or_else(|| {
+            io::Error::other("a cluster member's authority is its cluster's, not its own")
+        })
+    }
+
+    /// Renews the node's interconnect certificate and key from `authority`, replacing the files it
+    /// reads. Returns the new leaf certificate; the node reads it once asked to reload its files.
+    pub(crate) fn renew_interconnect_certificate(
+        &self,
+        authority: &InterconnectTestCa,
+    ) -> io::Result<rustls_pki_types::CertificateDer<'static>> {
+        let staging = self.next_renewal_directory();
+        renew_certificate(
+            authority,
+            &self.configuration.node_id,
+            &self.configuration.certificate,
+            &self.configuration.private_key,
+            &staging,
+        )
+    }
+
+    /// Renews the node's session certificate and key from `authority`, which issued its renewable
+    /// session certificate, replacing the files it reads. Returns the new leaf certificate.
+    pub(crate) fn renew_client_session_certificate(
+        &self,
+        authority: &InterconnectTestCa,
+    ) -> io::Result<rustls_pki_types::CertificateDer<'static>> {
+        let files = ClientSessionTlsFiles::under(self.root.path());
+        if !files.certificate.exists() {
+            return Err(io::Error::other(
+                "the process was not started with a renewable session certificate",
+            ));
+        }
+        let staging = self.next_renewal_directory();
+        renew_certificate(
+            authority,
+            &self.configuration.node_id,
+            &files.certificate,
+            &files.private_key,
+            &staging,
+        )
+    }
+
+    /// Replaces the node's interconnect private key with `contents`, which need not be a key.
+    pub(crate) fn overwrite_interconnect_private_key(&self, contents: &[u8]) -> io::Result<()> {
+        std::fs::write(&self.configuration.private_key, contents)
+    }
+
+    /// Replaces the node's session private key with `contents`, which need not be a key.
+    pub(crate) fn overwrite_client_session_private_key(&self, contents: &[u8]) -> io::Result<()> {
+        std::fs::write(
+            ClientSessionTlsFiles::under(self.root.path()).private_key,
+            contents,
+        )
+    }
+
+    fn next_renewal_directory(&self) -> PathBuf {
+        let renewal = self
+            .renewals
+            .fetch_add(1, Ordering::Relaxed);
+        self.root.path().join(format!("renewal-{renewal}"))
+    }
+
+    /// The address of the node's interconnect listener.
+    pub(crate) fn interconnect_address(&self) -> SocketAddr {
+        SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, self.configuration.ports.interconnect))
+    }
+
+    /// The address of the node's session listener.
+    pub(crate) fn client_session_address(&self) -> SocketAddr {
+        SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, self.configuration.ports.grpc))
     }
 
     /// Posts `payload` to an HTTP endpoint the process serves for virtual host `host`, returning
@@ -1244,9 +1448,9 @@ impl ServerProcess {
     }
 
     /// Replaces the node's interconnect private key with a FIFO that nothing ever opens for
-    /// writing, at the path the node reads it from. The node rereads its interconnect TLS files on
-    /// its reload interval, and that read then waits in `open` for as long as the process lives,
-    /// as a read from storage that stopped answering would.
+    /// writing, at the path the node reads it from. The node's next file reload then waits in
+    /// `open` for as long as the process lives, as a read from storage that stopped answering
+    /// would.
     pub(crate) fn replace_interconnect_private_key_with_fifo(&self) -> io::Result<()> {
         let key = &self.configuration.private_key;
         std::fs::remove_file(key)?;

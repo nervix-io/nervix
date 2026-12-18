@@ -1,0 +1,86 @@
+Feature: Node file reload on SIGHUP
+  A node reads the files it was started with again only when SIGHUP asks it to: its interconnect
+  credentials, the certificates of its client-session and web-console listeners, its resolver
+  configuration and hosts file, and its storage-key document with the secrets it names. It checks
+  every file before it changes anything, applies the whole set only when every check passed, and
+  logs one outcome for each attempt. Nothing else starts a reload: not a changed file, not time,
+  not an earlier failure.
+
+  Scenario: A node presents renewed certificates once SIGHUP asks it to reload its files, and a session it serves keeps running
+    Given a nervix-server process is started with a renewable client session certificate
+    And a client session is opened on the server process
+    When the server process's interconnect certificate is renewed by its authority
+    And the server process's client session certificate is renewed by its authority
+    Then the server process presents its previous interconnect certificate for "3s"
+    And the server process still presents its previous client session certificate
+    When the server process receives SIGHUP
+    Then the server process log eventually contains "node file reload applied"
+    And the server process log contains "changed=interconnect credentials, client session certificate"
+    And the server process eventually presents its renewed interconnect certificate
+    And the server process eventually presents its renewed client session certificate
+    And the client session opened before the reload runs "SHOW DOMAINS"
+
+  Scenario: A reload of files that did not change changes nothing
+    Given a nervix-server process is started
+    When the server process receives SIGHUP
+    Then the server process log eventually contains "node file reload found no change"
+    And the server process log contains "file reload signal received; reloading the node's files signal=SIGHUP"
+    And the server process log does not contain "published the trust root"
+
+  Scenario: A node refuses a reload whose files do not all pass, reports each attempt, and applies the set once it is corrected
+    Given a nervix-server process is started with a renewable client session certificate
+    When the server process's interconnect certificate is renewed by its authority
+    And the server process's client session private key is overwritten with "not a private key"
+    And the server process receives SIGHUP
+    Then the server process log eventually contains "node file reload refused" 1 times
+    When the server process receives SIGHUP
+    Then the server process log eventually contains "node file reload refused" 2 times
+    And the server process log contains "refused=client session certificate: "
+    And the server process still presents its previous interconnect certificate
+    When the server process's client session certificate is renewed by its authority
+    And the server process receives SIGHUP
+    Then the server process log eventually contains "node file reload applied"
+    And the server process eventually presents its renewed interconnect certificate
+    And the server process eventually presents its renewed client session certificate
+
+  Scenario: A node keeps its certificate and its keys when a renewal arrives beside a storage-key secret it cannot read
+    Given a storage key document "keys" with scope "acme-prod"
+    And a nervix-server process is started with storage keys from document "keys"
+    When the server process's interconnect certificate is renewed by its authority
+    And the secret of dictionary entry "billing-default" in storage key document "keys" is removed
+    And the server process receives SIGHUP
+    Then the server process log eventually contains "node file reload refused" 1 times
+    When the server process receives SIGHUP
+    Then the server process log eventually contains "node file reload refused" 2 times
+    And the server process log contains "refused=storage keys: "
+    And the server process still presents its previous interconnect certificate
+    When the secret of dictionary entry "billing-default" in storage key document "keys" is restored
+    And the server process receives SIGHUP
+    Then the server process log eventually contains "node file reload applied"
+    And the server process log contains "changed=interconnect credentials"
+    And the server process eventually presents its renewed interconnect certificate
+
+  Scenario: SIGHUP reloads only the member it reaches, and the cluster keeps committing over that member's renewed credentials
+    Given a 3 node nervix-server process cluster is started
+    And the server process cluster is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the server process cluster leader is saved as placeholder "leader"
+    And a server process cluster node other than placeholder "leader" is saved as placeholder "renewed"
+    And a server process cluster node other than placeholders "leader" and "renewed" is saved as placeholder "bystander"
+    When the interconnect certificate of server process node "{{renewed}}" is renewed by its authority
+    And server process node "{{renewed}}" receives SIGHUP
+    Then the log of server process node "{{renewed}}" eventually contains "node file reload applied" 1 times
+    And the log of server process node "{{renewed}}" eventually contains "changed=interconnect credentials" 1 times
+    And server process node "{{renewed}}" eventually presents its renewed interconnect certificate
+    And the log of server process node "{{leader}}" does not contain "node file reload"
+    And the log of server process node "{{bystander}}" does not contain "node file reload"
+    When these Plexus commands are executed on the server process cluster
+      """
+      CREATE SCHEMA committed_after_the_renewal (id I64);
+      """
+    Then the server process cluster has schema "committed_after_the_renewal"
+    When server process node "{{bystander}}" receives SIGHUP
+    Then the log of server process node "{{bystander}}" eventually contains "node file reload found no change" 1 times
+    And the log of server process node "{{leader}}" does not contain "node file reload"

@@ -462,7 +462,7 @@ take.
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `acknowledgements`, `key-failures`, `correlator-comparison`, `inferencer-errors`, `window-result` and `window-terminal` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result` and `window-terminal` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 The focused checks run parts of the runner on their own:
 
@@ -492,6 +492,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-correctness-harness` | The [correctness harness](#correctness-reproductions) against stand-ins and synthetic evidence: the rules of `--expect-failure`; a burst's record and accepted ledger, including a producer that delivered part of it; negative-outcome counters that stayed, rose through ended waits, failed trees or unsent records, went back, are missing, or cannot be read; message-error counters that rose, went back or cannot be read, and only of the named node; the strict verdict on an exact delivery, on replay duplicates, a lost, changed or unexpected record, rising counters, an error event inside the window, an expected error event counted apart from them, a quiet window an observer did not follow throughout, and sources that share an event ID; its expected failures reported once and never delivered, delivered, reported short or over, beside another error event or a lost record, not accepted, or without their counters; and every outcome of an expected failure |
 | `just test-chaos-acknowledgements` | What [acknowledgements](#acknowledgements) observes, with only the required run tools on the `PATH`: the refused oversized row in node 1's log, and not a log without it, one Docker could not read, or a refusal of another relay's row or for another node; both rows at the junction; the oversized source's replay; the healthy source's acknowledgement; and the output row. Also a wait that needs a program the host does not have, which ends as a setup error naming it, and one whose container lacks a program, which times out |
 | `just test-chaos-key-failures` | The option rules of [key-failures](#key-failures), its fixture generator, and its strict verdict with expected failures on the fixed deduplicator and on one that gives every failing record the same empty key |
+| `just test-chaos-credential-renewal` | The option rules of [credential-renewal](#credential-renewal), its in-place replacement of a mounted file, its certificate probe against local TLS 1.3 servers that ask for a client certificate, and its verdict over passing evidence, each symptom and evidence that cannot be judged |
 | `just test-chaos-graceful-stop` | The option rules of [graceful-stop](#graceful-stop), its fixture generator, and the verdict of its `STOP` answer on a plain answer, one saying nothing was cut, a silent cut, a reported cut, an enforced stop and a refused one |
 | `just test-chaos-correlator-comparison` | The option rules of [correlator-comparison](#correlator-comparison), its fixture generator and the split of its orders between their two sources, the [expected pairs](#expected-pairs) of its sides, earliest first among twin orders, the strict verdict of pairs with the correlator's reports as expected error events, and its verdict over the reported comparison failures: every failure reported once, none, more than failed, and evidence that cannot be judged |
 | `just test-chaos-window-terminal` | The option rules of [window-terminal](#window-terminal), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on an exact ledger, a result produced twice, a result whose total differs from its readings and negative outcomes before the restart |
@@ -986,6 +987,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `parameter-return` | 3 | A graceful stop of a follower while `ALTER CLUSTER SET` commits a change, a start refused for naming the parameter as its own setting, and its return | 1 s | 1,000, 1,800 s |
 | `parameter-live` | 3 | None; two `ALTER CLUSTER SET` changes applied live | 1 s | 1,000, 1,800 s |
 | `prerequisite-refusal` | 3 | A graceful stop of a follower, a start with a Raft heartbeat outside the compatibility bound, and its return | 1 s | 1,000, 1,800 s |
+| `credential-renewal` | 3 | None; four SIGHUP file reloads: unchanged files, interconnect credentials renewed from the run's authority, a key that does not match its certificate, and its correction | 1 s | 1,000, 1,800 s |
 | `stateful` | 1 or 3; one node only with no fault or a cluster restart; `--inspect-state` three nodes with an owner crash | None, or a crash, pause or partition of the state owner, or a cluster restart | 1 s, and `state-load` at 1 s | 1,000, 2,700 s |
 | `repartition` | 3 | A change of the stateful parametrizer's partition count, declared or inherited, then none, or a crash of the node holding the moving keys or of the node claiming them before the change retires; or inherited sources grown one after the other, with a crash of that holder, that claimant or the leader while their counts disagree | 1 s, and `state-load` at 1 s | 1,000, 2,700 s |
 | `endpoints` | 1 or 3; one node only with no fault or a cluster restart | None, or a crash or partition of the endpoint owner, or a cluster restart | 1 s, and HTTP endpoint intake at 250 ms | 1,000, 1,800 s |
@@ -3465,6 +3467,58 @@ kind of counter, the observers' transcripts and `delivery.json`.
 an expected failure matches. `just test-chaos-key-failures` runs the scenario's option checks, its
 fixture generator and its verdict without Docker.
 
+### Credential Renewal
+
+```bash
+just chaos run credential-renewal --image nervix:al2023
+```
+
+A node reads the files it was started with again only when SIGHUP asks it to, as [Reloading Node
+Files](node-settings.md#reloading-node-files) describes. This scenario qualifies, on three nodes and
+under the continuous Kafka load, that a renewal of a node's interconnect credentials from the same
+authority stays unread until the signal, is then applied and presented to new handshakes, that files
+which do not form a node's credentials are refused while the node keeps every file it had, and that
+the reloads lose or repeat no record while the renewals retire the connections the records cross.
+The ingestor, the relay and the emitter run on `node-1`, `node-2` and `node-3`, so every node of the
+cross-node path reloads.
+
+Each node's credentials are mounted file by file, and a bind mount of a single file keeps the file it
+was given, so every step writes the new contents over the mounted files in place. The run's
+`certificate-probe` helper, in the pinned Python image, reads the certificate a node's interconnect
+listener presents to a new TLS handshake, verified against the run's authority.
+
+**The sequence.** Each step sends one node one SIGHUP with `docker kill --signal HUP`:
+
+1. `unchanged`: `node-1`'s files stay as they were. Its reload must find no change, and its listener
+   must keep presenting the certificate it was started with.
+2. `renewal`: `node-2`'s key and certificate are renewed from the run's authority with the same
+   identity. Five seconds later, five times the one-second poll with which a node used to read its
+   files again, its listener must still present the previous certificate. After the signal the node
+   must log `node file reload applied` naming its interconnect credentials and present the renewed
+   certificate.
+3. `refusal`: `node-3`'s key is replaced by a fresh key that does not match its certificate. After
+   the signal the node must log `node file reload refused; the node keeps every file it had` naming
+   its interconnect credentials, and keep presenting its certificate.
+4. `correction`: `node-3` gets a renewed key and certificate, applies them on the signal and presents
+   the renewed certificate.
+
+**The verdict.** Every step must log exactly one outcome for its signal. Throughout, no node may stop
+or restart, and the cluster must stay whole with its leader, its term and its owners. After the
+final boundary the [strict verdict](#the-strict-verdict) admits no duplicate, missing or changed
+record, no negative acknowledgement or emitter failure and no error event. The symptoms are
+`reload-outcome-missing`, `reload-outcome-repeated`, `unchanged-reload-changed`,
+`renewal-presented-early`, `renewal-not-applied`, `renewal-not-presented`,
+`refused-reload-not-reported`, `refusal-changed-certificate`, `output-stalled`, `node-restarted`,
+`cluster-not-whole`, `ownership-moved` and `leadership-changed`, beside the strict verdict's own.
+Every symptom is a recovery finding.
+
+**Evidence.** `credential-renewal/` holds each step's probes, the log lines of every outcome, the
+cluster and owner observations and `delivery.json`; `results/credential-renewal-progress.json`
+summarizes them and `results/symptoms.json` names the symptoms. The smoke suite runs this scenario
+as its `credential-renewal` entry, and the soak suite repeats it. `just
+test-chaos-credential-renewal` runs its option checks, its file replacement, its probe and its
+verdict without Docker.
+
 ### Correlator Comparison
 
 ```bash
@@ -3903,7 +3957,7 @@ Each run writes bounded evidence under `ARTIFACTS/RUN_ID/`, by default `target/c
 | `traffic/` | Accepted input, observed output, every Kafka end-offset read, the output-boundary polls, consumer groups, load timestamps and producer results |
 | `results/` | The verdicts: the scenario's result and progress, the ledger, the output boundary, load pacing, container images, a diagnostic run's evidence verdict, `finding.json`, and the symptoms of a scenario whose verdict names them, `symptoms.json`. Also the verifier self-check's output, `verifier-self-test.txt`, and in a run of a suite the record it adopted, `verifier-self-check.json` |
 | `diagnostics/` | The live event recording and its bounds, container inspection, Compose logs (a fresh-cluster restore adds `fresh-compose-ps.json` and `fresh-compose.log` for its second project), the image-package and startup-status records, preflight and healing records, cleanup output. Also `verifier-self-test/`, the evidence of a [verifier self-check](#the-verifier-self-check) that did not pass or left something behind |
-| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
+| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
 | `node-launch/` | A node-settings run's launch settings: each node's `settings.env` and every change to them in `changes.ndjson` |
 | `deadlock/` | A diagnostic run's per-node evidence files, their inspections and qualifications, in `node-N/` for the run's nodes and `fresh-N/` for a fresh-cluster restore's |
 | `tls/` | The run's certificates. The private keys are removed when the run ends |
@@ -4082,6 +4136,7 @@ The `smoke` suite runs in seven shards:
 | 1 | `baseline-3` | `baseline --nodes 3` | 4 |
 | 1 | `leader-crash-3` | `leader-crash --nodes 3` | 7 |
 | 1 | `partition-follower` | `partition-recovery --case follower` | 9 |
+| 1 | `credential-renewal` | `credential-renewal` | 8 |
 | 2 | `endpoints-1` | `endpoints --nodes 1` | 10 |
 | 2 | `endpoints-3-owner-crash` | `endpoints --nodes 3 --fault owner-crash` | 12 |
 | 3 | `lifetimes-3-owner-crash` | `lifetimes --nodes 3 --fault owner-crash` | 25 |
@@ -4136,7 +4191,7 @@ shards:
 | 11 | `backup-under-leader-crash` 14; `backup-under-partition` 15; `rolling-restart-during-backup-stream` 20; `restore-under-leader-partition` 20; `restore-reclamation-under-owner-crash` 19 |
 | 12 | `endpoints-1` 10; `endpoints-1-cluster-restart` 12; `endpoints-3` 10; `endpoints-3-owner-crash`, `endpoints-3-owner-partition`, `endpoints-3-cluster-restart` 12 each; `repartition-group-claimant-crash` (`--partitioning inherited-group --fault claimant-crash`) 21 |
 | 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22; `repartition-inherited-holder-crash` (`--partitioning inherited --fault holder-crash`) 20 |
-| 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each |
+| 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each; `credential-renewal` 8 |
 | 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20 |
 | 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 21 |
 | 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `inspection-3-owner-crash` 30; `repartition-sequential-holder-crash` (`--partitioning inherited --growth sequential --fault holder-crash`) 22 |

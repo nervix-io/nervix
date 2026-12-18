@@ -52,6 +52,8 @@ pub(crate) struct ServerProcessCluster {
     nodes: BTreeMap<String, ServerProcess>,
     /// Members stopped by SIGSTOP and not continued since.
     frozen: BTreeSet<String>,
+    /// The authority that issued every member's interconnect certificate, which renews them.
+    certificate_authority: InterconnectTestCa,
     _root: TempDir,
 }
 
@@ -213,6 +215,11 @@ impl ServerProcessCluster {
         self.member(node_id)?.whole_log()
     }
 
+    /// What member `node_id` logged since its current launch.
+    pub(crate) fn current_log(&self, node_id: &str) -> io::Result<String> {
+        self.member(node_id)?.log()
+    }
+
     /// How many processes the members' current startups launched, a relaunch after a lost bind
     /// included. A diagnostic process records its evidence as it starts, so a cluster no step
     /// restarted holds one evidence file for each of them.
@@ -259,11 +266,10 @@ impl ServerProcessCluster {
         let mut cluster = Self {
             nodes: BTreeMap::new(),
             frozen: BTreeSet::new(),
+            certificate_authority,
             _root: root,
         };
-        let started = cluster
-            .start_members(&certificate_authority, node_count, options, bootstrap_held)
-            .await;
+        let started = cluster.start_members(node_count, options, bootstrap_held).await;
         match started {
             Ok(()) => Ok(cluster),
             #[cfg(feature = "deloxide")]
@@ -278,7 +284,6 @@ impl ServerProcessCluster {
     /// cluster before its readiness wait, so a failed start still holds it.
     async fn start_members(
         &mut self,
-        certificate_authority: &InterconnectTestCa,
         node_count: usize,
         options: &[ServerProcessOption],
         bootstrap_held: Option<StartupPorts>,
@@ -288,7 +293,7 @@ impl ServerProcessCluster {
             .tempdir_in(self._root.path())?;
         let bootstrap = ServerProcess::start_cluster_member(
             bootstrap_root,
-            certificate_authority,
+            &self.certificate_authority,
             "node-1",
             None,
             ServerProcessLaunch::Direct,
@@ -310,7 +315,7 @@ impl ServerProcessCluster {
                 .tempdir_in(self._root.path())?;
             let process = ServerProcess::start_cluster_member(
                 node_root,
-                certificate_authority,
+                &self.certificate_authority,
                 &node_id,
                 Some(&bootstrap_host),
                 ServerProcessLaunch::Direct,
@@ -326,6 +331,25 @@ impl ServerProcessCluster {
 
     pub(crate) fn node_ids(&self) -> Vec<String> {
         self.nodes.keys().cloned().collect()
+    }
+
+    /// Renews member `node_id`'s interconnect certificate and key from the cluster's authority,
+    /// replacing the files it reads. Returns the new leaf certificate; the member reads it once
+    /// asked to reload its files.
+    pub(crate) fn renew_member_interconnect_certificate(
+        &self,
+        node_id: &str,
+    ) -> io::Result<rustls_pki_types::CertificateDer<'static>> {
+        self.member(node_id)?
+            .renew_interconnect_certificate(&self.certificate_authority)
+    }
+
+    /// The address of member `node_id`'s interconnect listener.
+    pub(crate) fn member_interconnect_address(
+        &self,
+        node_id: &str,
+    ) -> io::Result<std::net::SocketAddr> {
+        Ok(self.member(node_id)?.interconnect_address())
     }
 
     pub(crate) fn grpc_uri(&self, node_id: &str) -> io::Result<String> {

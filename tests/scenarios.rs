@@ -288,6 +288,7 @@ mod nats_authentication;
 mod nats_delivery;
 mod nats_stream_consumers;
 mod node_capabilities;
+mod node_file_reload;
 mod node_loss;
 mod node_memory;
 mod node_record;
@@ -898,6 +899,8 @@ struct ScenarioWorld {
     silent_interconnect_peers: Vec<nervix_primitives::net::TcpStream>,
     last_interconnect_attempt_error: Option<String>,
     server_process: Option<ServerProcess>,
+    /// What the node file reload scenarios keep between steps.
+    node_file_reload: node_file_reload::ReloadScenario,
     /// What a server command a scenario ran to its end printed, and how it exited.
     server_command_output: Option<std::process::Output>,
     server_process_cluster: Option<ServerProcessCluster>,
@@ -5113,9 +5116,10 @@ async fn start_ready_server_process_with_launch(
     world.server_process = Some(process);
 }
 
-/// Replaces the server process's interconnect private key with a FIFO that nothing writes to, and
-/// waits until the node's next reread of its interconnect TLS files waits to open it. That read
-/// never returns while the process lives, as a read from storage that stopped answering would.
+/// Replaces the server process's interconnect private key with a FIFO that nothing writes to, asks
+/// the node to reload its files, and waits until that reload's read of its interconnect TLS files
+/// waits to open the FIFO. That read never returns while the process lives, as a read from storage
+/// that stopped answering would.
 #[when("a read of the server process's interconnect TLS files never returns")]
 async fn when_server_process_tls_read_never_returns(world: &mut ScenarioWorld) {
     let process = world
@@ -5125,6 +5129,9 @@ async fn when_server_process_tls_read_never_returns(world: &mut ScenarioWorld) {
     process
         .replace_interconnect_private_key_with_fifo()
         .unwrap_or_else(|error| panic!("the private key could not become a FIFO: {error}"));
+    process
+        .send_signal(nix::sys::signal::Signal::SIGHUP)
+        .unwrap_or_else(|error| panic!("{error}"));
     process
         .wait_for_a_thread_opening_a_fifo()
         .await

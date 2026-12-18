@@ -223,6 +223,8 @@ checks = [
   "application::node_records::shuttle_tests::shuttle_a_burst_of_record_commits_needs_only_one_more_publication",
   "application::node_loss::shuttle_tests::shuttle_a_refused_proposal_holds_while_the_probes_and_placement_change",
   "application::node_loss::shuttle_tests::shuttle_a_cleared_refusal_costs_one_judgement_of_the_latest_probes",
+  "application::node_file_reload::shuttle_tests::shuttle_requests_made_while_an_attempt_runs_cost_exactly_one_more_attempt",
+  "application::node_file_reload::shuttle_tests::shuttle_a_stop_racing_requests_and_an_attempt_ends_the_owner_with_no_apply_half_done",
   "application::session::leadership::shuttle_tests::shuttle_a_burst_of_announcements_publishes_only_distinct_values",
   "application::session::leadership::shuttle_tests::shuttle_a_session_subscribing_during_a_change_is_told_each_value_once_and_leaves_no_waiter",
   "application::session::leadership::shuttle_tests::shuttle_an_election_and_its_endpoints_racing_the_owners_pass_are_published",

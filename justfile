@@ -6061,6 +6061,12 @@ test-chaos-key-failures:
 test-chaos-window-terminal:
     exec bash scripts/chaos/tests/window-terminal-self-test.sh
 
+# Run the credential-renewal option checks, its in-place file replacement, its certificate probe
+# against local TLS 1.3 servers that ask for a client certificate, and its verdict over passing,
+# symptomatic and unjudgeable evidence, without the other external harness checks or Docker.
+test-chaos-credential-renewal:
+    exec bash scripts/chaos/tests/credential-renewal-self-test.sh
+
 # Retain shell coverage of the lifetimes verifier controls.
 coverage-chaos-lifetimes-verifiers:
     #!/usr/bin/env bash

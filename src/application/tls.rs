@@ -3,10 +3,13 @@
 //! Layer: edges.
 //!
 //! - **Owns.** Reading TLS material from disk, the per-vhost SNI resolver every node's HTTPS
-//!   listener presents, and the reloads that pick up a rotated certificate without a restart.
-//! - **Depends on.** The resource store for vhost material and the admitted runtime state for the
-//!   vhosts.
-//! - **Must not know.** What travels over a connection once it is established.
+//!   listener presents, the certificates the node's own client-session and web-console listeners
+//!   present, and checking and applying the interconnect credentials and listener certificates a
+//!   node file reload reads.
+//! - **Depends on.** The resource store for vhost material, the admitted runtime state for the
+//!   vhosts, the interconnect transport and the node's prerequisite publication.
+//! - **Must not know.** What travels over a connection once it is established, or when a node
+//!   reloads its files.
 
 #![cfg_attr(
     nervix_lint,
@@ -17,7 +20,6 @@ use std::{
     collections::BTreeMap,
     io,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 /// Non-security BLAKE3: detects operator-owned TLS file changes; rustls authenticates peers.
@@ -32,19 +34,20 @@ use nervix_interconnect::{
 use nervix_models::ClusterNodeName;
 use nervix_models::{ClusterSchedule, DomainName, ResourceId, ResourceName, VhostName};
 use nervix_primitives::{
-    sync::{Arc, CancellationToken, Mutex as AsyncMutex, StdArc, blocking::RwLock},
-    time::interval,
+    publication::ArcSwap,
+    sync::{Arc, Mutex as AsyncMutex, StdArc, blocking::RwLock},
 };
 use rustls::{
     RootCertStore, ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer},
-    server::ResolvesServerCertUsingSni,
+    server::{ClientHello, ResolvesServerCert, ResolvesServerCertUsingSni},
     sign::CertifiedKey,
 };
 use rustls_pki_types::pem::{Error as PemError, PemObject};
 use thiserror::Error;
 use tonic::transport::ServerTlsConfig;
-use tracing::{info, warn};
+use tracing::{error, info};
+use zeroize::Zeroizing;
 
 use super::AppError;
 use crate::{
@@ -66,25 +69,39 @@ pub(in crate::application) struct InterconnectTlsMaterial {
 }
 
 impl InterconnectTlsPaths {
-    pub(in crate::application) async fn read(&self) -> io::Result<InterconnectTlsMaterial> {
-        async fn read_material(path: &Path) -> io::Result<Vec<u8>> {
-            #[cfg(not(feature = "turmoil"))]
-            {
-                tokio::fs::read(path).await
-            }
-            #[cfg(feature = "turmoil")]
-            {
-                std::fs::read(path)
-            }
-        }
-        let ca = read_material(&self.ca).await?;
-        let certificate = read_material(&self.certificate).await?;
-        let private_key = read_material(&self.private_key).await?;
+    /// Reads the three files, naming the one that cannot be read.
+    pub(in crate::application) async fn read(
+        &self,
+    ) -> Result<InterconnectTlsMaterial, Report<InterconnectCredentialsError>> {
+        let ca = read_interconnect_file(&self.ca, TlsFileKind::CaCertificate).await?;
+        let certificate = read_interconnect_file(&self.certificate, TlsFileKind::Certificate).await?;
+        let private_key = read_interconnect_file(&self.private_key, TlsFileKind::PrivateKey).await?;
         Ok(InterconnectTlsMaterial {
             ca,
             certificate,
             private_key,
         })
+    }
+}
+
+async fn read_interconnect_file(
+    path: &Path,
+    file: TlsFileKind,
+) -> Result<Vec<u8>, Report<InterconnectCredentialsError>> {
+    read_tls_file(path)
+        .await
+        .map_err(|error| Report::new(error).change_context(InterconnectCredentialsError::Read { file }))
+}
+
+/// Reads one TLS file whole, off the async workers.
+async fn read_tls_file(path: &Path) -> io::Result<Vec<u8>> {
+    #[cfg(not(feature = "turmoil"))]
+    {
+        tokio::fs::read(path).await
+    }
+    #[cfg(feature = "turmoil")]
+    {
+        std::fs::read(path)
     }
 }
 
@@ -119,88 +136,107 @@ impl InterconnectTlsMaterial {
     }
 }
 
-/// Non-security BLAKE3: compares file-change fingerprints; rustls validates the material.
-pub(in crate::application) async fn reload_interconnect_tls(
+/// Why replacement interconnect credentials cannot be used.
+#[derive(Debug, Error)]
+pub(in crate::application) enum InterconnectCredentialsError {
+    #[error("failed to read the interconnect {file} file")]
+    Read { file: TlsFileKind },
+    #[error("the interconnect files do not form this node's credentials")]
+    Invalid,
+    #[error("the interconnect refused the credentials when it published them")]
+    Publication,
+}
+
+/// What a check found in the interconnect files.
+pub(in crate::application) enum InterconnectCandidate {
+    /// The files hold what the node uses already.
+    Unchanged,
+    /// Credentials that passed every check, and what their files held.
+    Replacement {
+        credentials: TlsConfigBundle,
+        fingerprint: blake3::Hash,
+    },
+}
+
+/// The node's interconnect credentials, as a node file reload replaces them.
+pub(in crate::application) struct InterconnectCredentials {
     transport: Transport,
     cluster: Arc<ClusterHandle>,
     identity: TransportIdentity,
     paths: InterconnectTlsPaths,
-    initial_fingerprint: blake3::Hash,
-    shutdown: CancellationToken,
-    reload_interval: Duration,
-) {
-    let mut applied_fingerprint = initial_fingerprint;
-    let mut pending_fingerprint = None;
-    let mut reported_failure = None;
-    let mut ticker = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Re-reads and hashes the three interconnect TLS files each second to find replacements. https://app.clickup.com/t/86bd9gvm9", interval(reload_interval));
-    ticker.set_missed_tick_behavior(nervix_primitives::time::MissedTickBehavior::Skip);
+    /// Non-security BLAKE3: what the files of the credentials in use held, so a reload that reads
+    /// the same files changes nothing.
+    applied: blake3::Hash,
+}
 
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        nervix_primitives::select! {
-            _ = shutdown.cancelled() => break,
-            _ = ticker.tick() => {}
+impl InterconnectCredentials {
+    pub(in crate::application) fn new(
+        transport: Transport,
+        cluster: Arc<ClusterHandle>,
+        identity: TransportIdentity,
+        paths: InterconnectTlsPaths,
+        applied: blake3::Hash,
+    ) -> Self {
+        Self {
+            transport,
+            cluster,
+            identity,
+            paths,
+            applied,
         }
+    }
 
-        let material = match paths.read().await {
-            Ok(material) => material,
-            Err(error) => {
-                let failure = error.to_string();
-                if reported_failure.as_ref() != Some(&failure) {
-                    warn!(error = %error, "failed to read replacement interconnect TLS files");
-                    reported_failure = Some(failure);
-                }
-                pending_fingerprint = None;
-                continue;
-            }
-        };
+    /// Reads the three files and, when they changed, checks that they form this node's
+    /// credentials now. Changes nothing.
+    pub(in crate::application) async fn check(
+        &self,
+    ) -> Result<InterconnectCandidate, Report<InterconnectCredentialsError>> {
+        let material = self.paths.read().await?;
         let fingerprint = material.fingerprint();
-        if fingerprint == applied_fingerprint {
-            pending_fingerprint = None;
-            reported_failure = None;
-            continue;
+        if fingerprint == self.applied {
+            return Ok(InterconnectCandidate::Unchanged);
         }
-        if pending_fingerprint != Some(fingerprint) {
-            pending_fingerprint = Some(fingerprint);
-            reported_failure = None;
-            continue;
-        }
+        let credentials = material
+            .tls_bundle(&self.identity)
+            .change_context(InterconnectCredentialsError::Invalid)?;
+        Ok(InterconnectCandidate::Replacement {
+            credentials,
+            fingerprint,
+        })
+    }
 
-        let replacement = match material.tls_bundle(&identity) {
-            Ok(replacement) => replacement,
-            Err(error) => {
-                let failure = error.to_string();
-                if reported_failure.as_ref() != Some(&failure) {
-                    warn!(error = %format_args!("{error:#}"), "replacement interconnect TLS files are invalid");
-                    reported_failure = Some(failure);
-                }
-                continue;
-            }
+    /// Publishes a checked replacement, and returns whether the credentials changed. The
+    /// transport checks the credentials again as it publishes them, so this is the one apply that
+    /// can still refuse; a refusal leaves the credentials, their connections and the published
+    /// trust root as they were.
+    pub(in crate::application) async fn apply(
+        &mut self,
+        candidate: InterconnectCandidate,
+    ) -> Result<bool, Report<InterconnectCredentialsError>> {
+        let InterconnectCandidate::Replacement {
+            credentials,
+            fingerprint,
+        } = candidate
+        else {
+            return Ok(false);
         };
-        let previous_trust_root = transport.local_prerequisites().trust_root;
-        if let Err(error) = transport.replace_tls(replacement).await {
-            let failure = error.to_string();
-            if reported_failure.as_ref() != Some(&failure) {
-                warn!(error = %format_args!("{error:#}"), "failed to replace interconnect TLS credentials");
-                reported_failure = Some(failure);
-            }
-            continue;
-        }
+        let previous_trust_root = self.transport.local_prerequisites().trust_root;
+        self.transport
+            .replace_tls(credentials)
+            .await
+            .change_context(InterconnectCredentialsError::Publication)?;
+        self.applied = fingerprint;
         // Peers judge this node by the record its gossip publishes and its handshakes carry, so a
         // reload that changed the trust root republishes the record the handshakes now carry.
-        let prerequisites = transport.local_prerequisites();
+        let prerequisites = self.transport.local_prerequisites();
         if prerequisites.trust_root != previous_trust_root {
-            cluster.publish_local_prerequisites(&prerequisites).await;
+            self.cluster.publish_local_prerequisites(&prerequisites).await;
             info!(
                 trust_root = %prerequisites.trust_root,
                 "published the trust root of the reloaded interconnect credentials"
             );
         }
-
-        applied_fingerprint = fingerprint;
-        pending_fingerprint = None;
-        reported_failure = None;
-        info!("reloaded interconnect TLS credentials");
+        Ok(true)
     }
 }
 
@@ -320,72 +356,260 @@ pub(in crate::application) enum HttpsListenerError {
     Algorithms,
 }
 
-pub(in crate::application) fn load_web_console_tls_server_config(
-    cert_path: &Path,
-    key_path: &Path,
-    policy: &nervix_tls::OutwardTlsPolicy,
-) -> Result<StdArc<ServerConfig>, Report<AppError>> {
-    nervix_crypto::tls::install_default_provider();
-    let cert_chain = load_certificates_from_pem_file(cert_path, TlsFileKind::Certificate)
-        .change_context(AppError::LoadWebConsoleTls)?;
-    let private_key =
-        load_private_key_from_pem_file(key_path).change_context(AppError::LoadWebConsoleTls)?;
-    let config = ServerConfig::builder_with_provider(policy.provider())
-        .with_safe_default_protocol_versions()
-        .map_err(|source| Report::new(TlsMaterialError::Algorithms { source }))
-        .change_context(AppError::LoadWebConsoleTls)?
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, private_key)
-        .map_err(|error| {
-            Report::new(AppError::LoadWebConsoleTls).attach_printable(error.to_string())
-        })?;
-    Ok(StdArc::new(policy.server_config(config)))
+/// Where one of the node's own HTTPS listeners reads the certificate it presents.
+#[derive(Clone, Debug)]
+pub(in crate::application) struct ListenerCertificateFiles {
+    pub(in crate::application) certificate: PathBuf,
+    pub(in crate::application) private_key: PathBuf,
 }
 
-pub(in crate::application) async fn load_grpc_tls_server_config(
-    cert_path: &Path,
-    key_path: &Path,
-    policy: &nervix_tls::OutwardTlsPolicy,
-) -> Result<ServerTlsConfig, Report<AppError>> {
-    nervix_crypto::tls::install_default_provider();
-    let cert_pem = tokio::fs::read(cert_path)
-        .await
-        .change_context(TlsMaterialError::ReadFile {
-            file: TlsFileKind::Certificate,
+/// The exact bytes one read of a listener's certificate files found.
+struct ListenerCertificateMaterial {
+    certificate: Vec<u8>,
+    private_key: Zeroizing<Vec<u8>>,
+}
+
+impl ListenerCertificateFiles {
+    async fn read(&self) -> Result<ListenerCertificateMaterial, Report<TlsMaterialError>> {
+        let certificate = read_listener_file(&self.certificate, TlsFileKind::Certificate).await?;
+        let private_key =
+            Zeroizing::new(read_listener_file(&self.private_key, TlsFileKind::PrivateKey).await?);
+        Ok(ListenerCertificateMaterial {
+            certificate,
+            private_key,
         })
-        .attach_printable_lazy(|| format!("certificate path: {}", cert_path.display()))
-        .change_context(AppError::LoadGrpcTls)?;
-    let key_pem = tokio::fs::read(key_path)
-        .await
-        .change_context(TlsMaterialError::ReadFile {
-            file: TlsFileKind::PrivateKey,
-        })
-        .attach_printable_lazy(|| format!("private key path: {}", key_path.display()))
-        .change_context(AppError::LoadGrpcTls)?;
-    // Validate the exact bytes Tonic will retain before startup opens stores or listeners.
-    let cert_chain = CertificateDer::pem_slice_iter(&cert_pem)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|source| TlsMaterialError::pem(TlsFileKind::Certificate, source))
-        .change_context(AppError::LoadGrpcTls)?;
-    if cert_chain.is_empty() {
-        return Err(Report::new(TlsMaterialError::NoCertificates {
-            file: TlsFileKind::Certificate,
-        })
-        .change_context(AppError::LoadGrpcTls));
     }
-    let private_key = PrivateKeyDer::from_pem_slice(&key_pem)
-        .map_err(|source| TlsMaterialError::pem(TlsFileKind::PrivateKey, source))
-        .change_context(AppError::LoadGrpcTls)?;
-    let mut config = ServerConfig::builder_with_provider(policy.provider())
-        .with_safe_default_protocol_versions()
-        .map_err(|source| Report::new(TlsMaterialError::Algorithms { source }))
-        .change_context(AppError::LoadGrpcTls)?
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, private_key)
-        .map_err(|source| Report::new(TlsMaterialError::CertifiedKey { source }))
-        .change_context(AppError::LoadGrpcTls)?;
-    config.alpn_protocols = vec![b"h2".to_vec()];
-    Ok(ServerTlsConfig::new().rustls_server_config(StdArc::new(policy.server_config(config))))
+}
+
+async fn read_listener_file(
+    path: &Path,
+    file: TlsFileKind,
+) -> Result<Vec<u8>, Report<TlsMaterialError>> {
+    read_tls_file(path)
+        .await
+        .map_err(|error| Report::new(error).change_context(TlsMaterialError::ReadFile { file }))
+}
+
+impl ListenerCertificateMaterial {
+    /// Non-security BLAKE3: detects a changed certificate or key, not their validity.
+    fn fingerprint(&self) -> blake3::Hash {
+        let mut hasher = Hasher::new();
+        hasher.update(b"listener-certificate\0");
+        hasher.update(&self.certificate);
+        hasher.update(b"listener-private-key\0");
+        hasher.update(&self.private_key);
+        hasher.finalize()
+    }
+
+    /// The certificate chain and the key that matches its leaf, as the provider of `policy` loads
+    /// them. The exact bytes a listener presents are the ones checked here.
+    fn certified_key(
+        &self,
+        policy: &nervix_tls::OutwardTlsPolicy,
+    ) -> Result<CertifiedKey, Report<TlsMaterialError>> {
+        let chain = CertificateDer::pem_slice_iter(&self.certificate)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|source| TlsMaterialError::pem(TlsFileKind::Certificate, source))?;
+        if chain.is_empty() {
+            return Err(Report::new(TlsMaterialError::NoCertificates {
+                file: TlsFileKind::Certificate,
+            }));
+        }
+        let private_key = PrivateKeyDer::from_pem_slice(&self.private_key)
+            .map_err(|source| TlsMaterialError::pem(TlsFileKind::PrivateKey, source))?;
+        CertifiedKey::from_der(chain, private_key, &policy.provider())
+            .map_err(|source| Report::new(TlsMaterialError::CertifiedKey { source }))
+    }
+}
+
+/// The certificate a listener presents now, with what its files held.
+#[derive(Debug)]
+pub(in crate::application) struct PresentedCertificate {
+    key: StdArc<CertifiedKey>,
+    /// Non-security BLAKE3: what the files of the presented certificate held.
+    fingerprint: blake3::Hash,
+}
+
+/// Hands each new handshake the certificate published last. A handshake under way keeps the
+/// certificate it took.
+#[derive(Debug)]
+struct PublishedListenerCertificate(ArcSwap<PresentedCertificate>);
+
+impl ResolvesServerCert for PublishedListenerCertificate {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<StdArc<CertifiedKey>> {
+        Some(StdArc::clone(&self.0.load().key))
+    }
+}
+
+/// What a check found in a listener's certificate files.
+pub(in crate::application) enum ListenerCertificateCandidate {
+    /// The files hold the certificate the listener presents already.
+    Unchanged,
+    /// A certificate and key that passed every check.
+    Replacement(PresentedCertificate),
+}
+
+/// The certificate one of the node's own HTTPS listeners presents: the client-session gRPC
+/// listener or the web console. A node file reload replaces it while the listener runs, and each
+/// new handshake presents the certificate published last, under the policy's algorithms.
+pub(in crate::application) struct ListenerCertificate {
+    files: ListenerCertificateFiles,
+    policy: nervix_tls::OutwardTlsPolicy,
+    published: StdArc<PublishedListenerCertificate>,
+}
+
+impl ListenerCertificate {
+    /// Reads and checks the listener's files as the node starts.
+    pub(in crate::application) async fn load(
+        files: ListenerCertificateFiles,
+        policy: nervix_tls::OutwardTlsPolicy,
+    ) -> Result<Self, Report<TlsMaterialError>> {
+        nervix_crypto::tls::install_default_provider();
+        let material = files.read().await?;
+        let presented = PresentedCertificate {
+            key: StdArc::new(material.certified_key(&policy)?),
+            fingerprint: material.fingerprint(),
+        };
+        Ok(Self {
+            files,
+            policy,
+            published: StdArc::new(PublishedListenerCertificate(ArcSwap::from_pointee(
+                presented,
+            ))),
+        })
+    }
+
+    /// The server configuration of a listener that presents this certificate and offers
+    /// `protocols` by ALPN, under the policy's algorithms.
+    pub(in crate::application) fn server_config(
+        &self,
+        protocols: &[&[u8]],
+    ) -> Result<StdArc<ServerConfig>, Report<TlsMaterialError>> {
+        let mut config = ServerConfig::builder_with_provider(self.policy.provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|source| Report::new(TlsMaterialError::Algorithms { source }))?
+            .with_no_client_auth()
+            .with_cert_resolver(StdArc::clone(&self.published) as StdArc<dyn ResolvesServerCert>);
+        config.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
+        Ok(StdArc::new(self.policy.server_config(config)))
+    }
+
+    /// Reads the listener's files and, when they changed, checks that they form a certificate the
+    /// listener can present. Changes nothing.
+    pub(in crate::application) async fn check(
+        &self,
+    ) -> Result<ListenerCertificateCandidate, Report<TlsMaterialError>> {
+        let material = self.files.read().await?;
+        let fingerprint = material.fingerprint();
+        if fingerprint == self.published.0.load().fingerprint {
+            return Ok(ListenerCertificateCandidate::Unchanged);
+        }
+        let key = StdArc::new(material.certified_key(&self.policy)?);
+        Ok(ListenerCertificateCandidate::Replacement(
+            PresentedCertificate { key, fingerprint },
+        ))
+    }
+
+    /// Publishes a checked certificate for every later handshake, and returns whether it changed
+    /// the certificate. Cannot fail.
+    pub(in crate::application) fn apply(&self, candidate: ListenerCertificateCandidate) -> bool {
+        let ListenerCertificateCandidate::Replacement(presented) = candidate else {
+            return false;
+        };
+        self.published.0.store(StdArc::new(presented));
+        true
+    }
+}
+
+/// The certificates the node's own HTTPS listeners present, read and checked as the node starts,
+/// with the TLS configuration each listener serves with.
+pub(in crate::application) struct ListenerCertificates {
+    pub(in crate::application) client_session: Option<ListenerCertificate>,
+    pub(in crate::application) client_session_config: Option<ServerTlsConfig>,
+    pub(in crate::application) web_console: Option<ListenerCertificate>,
+    pub(in crate::application) web_console_config: Option<StdArc<ServerConfig>>,
+}
+
+impl ListenerCertificates {
+    /// Reads the certificate files `identity` names for the client-session gRPC listener and the
+    /// web console's HTTPS listener, which listens only when `web_console_https` names an address.
+    pub(in crate::application) async fn load(
+        identity: &super::NodeIdentity,
+        web_console_https: Option<std::net::SocketAddr>,
+        policy: &nervix_tls::OutwardTlsPolicy,
+    ) -> Result<Self, Report<AppError>> {
+        let client_session = match &identity.grpc_transport {
+            super::GrpcTransport::Http => None,
+            super::GrpcTransport::Https {
+                certificate,
+                private_key,
+                ..
+            } => {
+                let files = ListenerCertificateFiles {
+                    certificate: certificate.clone(),
+                    private_key: private_key.clone(),
+                };
+                let loaded = ListenerCertificate::load(files, policy.clone()).await;
+                match loaded.change_context(AppError::LoadGrpcTls) {
+                    Ok(certificate) => Some(certificate),
+                    Err(error) => {
+                        error!(
+                            error = format!("{error:#}"),
+                            "failed to build grpc tls server config"
+                        );
+                        return Err(error);
+                    }
+                }
+            }
+        };
+        let client_session_config = match &client_session {
+            Some(certificate) => Some(ServerTlsConfig::new().rustls_server_config(
+                certificate
+                    .server_config(&[b"h2"])
+                    .change_context(AppError::LoadGrpcTls)?,
+            )),
+            None => None,
+        };
+        let web_console = match (&identity.web_console_tls_cert, &identity.web_console_tls_key) {
+            (Some(certificate), Some(private_key)) => {
+                if web_console_https.is_none() {
+                    return Err(Report::new(AppError::MissingWebConsoleHttpsListenAddress));
+                }
+                let files = ListenerCertificateFiles {
+                    certificate: certificate.clone(),
+                    private_key: private_key.clone(),
+                };
+                let loaded = ListenerCertificate::load(files, policy.clone()).await;
+                match loaded.change_context(AppError::LoadWebConsoleTls) {
+                    Ok(certificate) => Some(certificate),
+                    Err(error) => {
+                        error!(?error, "failed to build web console tls server config");
+                        return Err(error);
+                    }
+                }
+            }
+            (Some(_), None) => return Err(Report::new(AppError::MissingWebConsoleTlsPrivateKey)),
+            (None, Some(_)) => return Err(Report::new(AppError::MissingWebConsoleTlsCertificate)),
+            (None, None) if web_console_https.is_some() => {
+                return Err(Report::new(AppError::MissingWebConsoleTlsCertificate));
+            }
+            (None, None) => None,
+        };
+        let web_console_config = match &web_console {
+            Some(certificate) => Some(
+                certificate
+                    .server_config(&[])
+                    .change_context(AppError::LoadWebConsoleTls)?,
+            ),
+            None => None,
+        };
+        Ok(Self {
+            client_session,
+            client_session_config,
+            web_console,
+            web_console_config,
+        })
+    }
 }
 
 /// Loads the certificate a TLS VHOST presents from one version of its bundle, after proving the
@@ -755,22 +979,159 @@ mod tests {
         super::test_fixtures::{
             TestService, build_test_service, named, node_named, test_tls_files,
         },
-        AppError, HttpsListenerError, ListenerVhostKey, ListenerVhosts, ResourceFileError,
-        ResourceStore, ServerTlsConfig, TlsFileKind, TlsMaterialError, TlsPemFailure,
-        VHOST_TLS_CA_PATH, VHOST_TLS_CERT_PATH, VHOST_TLS_KEY_PATH, load_grpc_tls_server_config,
-        load_vhost_tls_materials,
+        AppError, HttpsListenerError, InterconnectCredentialsError, InterconnectTlsPaths,
+        ListenerCertificate, ListenerCertificateCandidate, ListenerCertificateFiles,
+        ListenerVhostKey, ListenerVhosts, ResourceFileError, ResourceStore, ServerTlsConfig,
+        TlsFileKind, TlsMaterialError, TlsPemFailure, VHOST_TLS_CA_PATH, VHOST_TLS_CERT_PATH,
+        VHOST_TLS_KEY_PATH, load_vhost_tls_materials,
     };
+
+    /// The client-session gRPC listener's TLS configuration, as the node builds it from these
+    /// files when it starts.
+    async fn load_grpc_tls_server_config(
+        certificate: &std::path::Path,
+        private_key: &std::path::Path,
+    ) -> Result<ServerTlsConfig, Report<AppError>> {
+        use error_stack::ResultExt as _;
+        let files = ListenerCertificateFiles {
+            certificate: certificate.to_path_buf(),
+            private_key: private_key.to_path_buf(),
+        };
+        let certificate = ListenerCertificate::load(files, Default::default())
+            .await
+            .change_context(AppError::LoadGrpcTls)?;
+        let config = certificate
+            .server_config(&[b"h2"])
+            .change_context(AppError::LoadGrpcTls)?;
+        Ok(ServerTlsConfig::new().rustls_server_config(config))
+    }
+
+    /// The leaf certificate a listener certificate presents to a new handshake now.
+    fn presented_leaf(certificate: &ListenerCertificate) -> Vec<u8> {
+        certificate.published.0.load().key.cert[0].to_vec()
+    }
+
+    fn leaf_of(path: &std::path::Path) -> Vec<u8> {
+        use rustls_pki_types::pem::PemObject as _;
+        rustls_pki_types::CertificateDer::pem_file_iter(path)
+            .expect("the test certificate file is readable")
+            .next()
+            .expect("the test certificate file holds a certificate")
+            .expect("the test certificate is valid PEM")
+            .to_vec()
+    }
+
+    /// Lays `files` out as Kubernetes projects a Secret: the files in a timestamped directory, a
+    /// `..data` link to it, and links to `..data/<name>` under the names a node is given.
+    fn project_secret(base: &std::path::Path, generation: &str, files: &[(&str, &std::path::Path)]) {
+        let directory = base.join(generation);
+        std::fs::create_dir_all(&directory).expect("create the projected directory");
+        for (name, source) in files {
+            std::fs::copy(source, directory.join(name)).expect("project a file");
+        }
+        let staged = base.join("..data_tmp");
+        std::os::unix::fs::symlink(generation, &staged).expect("stage the data link");
+        std::fs::rename(&staged, base.join("..data")).expect("swap the data link atomically");
+        for (name, _) in files {
+            let link = base.join(name);
+            if !link.exists() {
+                std::os::unix::fs::symlink(std::path::Path::new("..data").join(name), &link)
+                    .expect("link the projected name");
+            }
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_reload_reads_the_files_a_secret_style_directory_swap_replaced() {
+        let first = test_tls_files("session", &node_named("node-1"));
+        let second = test_tls_files("session", &node_named("node-1"));
+        let mounted = tempfile::tempdir().expect("a mount directory");
+        project_secret(
+            mounted.path(),
+            "..2026_12_18_01",
+            &[("tls.crt", &first.certificate), ("tls.key", &first.private_key)],
+        );
+        let listener = ListenerCertificate::load(
+            ListenerCertificateFiles {
+                certificate: mounted.path().join("tls.crt"),
+                private_key: mounted.path().join("tls.key"),
+            },
+            Default::default(),
+        )
+        .await
+        .expect("the projected files form a certificate");
+        project_secret(
+            mounted.path(),
+            "..2026_12_18_02",
+            &[("tls.crt", &second.certificate), ("tls.key", &second.private_key)],
+        );
+        let replacement = listener.check().await.expect("the swapped files pass");
+        assert!(listener.apply(replacement));
+        assert_eq!(presented_leaf(&listener), leaf_of(&second.certificate));
+    }
+
+    #[nervix_primitives::test]
+    async fn interconnect_files_that_cannot_be_read_are_named_by_their_role() {
+        let files = test_tls_files("session", &node_named("node-1"));
+        let paths = InterconnectTlsPaths {
+            ca: files.ca.clone(),
+            certificate: files.certificate.clone(),
+            private_key: files.private_key.with_file_name("unavailable.pem"),
+        };
+        let Err(error) = paths.read().await else {
+            panic!("a missing private key cannot be read");
+        };
+        assert!(matches!(
+            error.current_context(),
+            InterconnectCredentialsError::Read {
+                file: TlsFileKind::PrivateKey
+            }
+        ));
+        assert!(matches!(error.downcast_ref::<io::Error>(),
+            Some(cause) if cause.kind() == io::ErrorKind::NotFound));
+    }
 
     #[nervix_primitives::test]
     async fn grpc_tls_loads_operator_material() {
         let files = test_tls_files("session", &node_named("node-1"));
-        let result = load_grpc_tls_server_config(
-            &files.certificate,
-            &files.private_key,
-            &Default::default(),
-        )
-        .await;
+        let result = load_grpc_tls_server_config(&files.certificate, &files.private_key).await;
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[nervix_primitives::test]
+    async fn a_listener_presents_the_certificate_it_checked_once_applied_and_nothing_read_after() {
+        let first = test_tls_files("session", &node_named("node-1"));
+        let second = test_tls_files("session", &node_named("node-1"));
+        let third = test_tls_files("session", &node_named("node-1"));
+        let listener = ListenerCertificate::load(
+            ListenerCertificateFiles {
+                certificate: first.certificate.clone(),
+                private_key: first.private_key.clone(),
+            },
+            Default::default(),
+        )
+        .await
+        .expect("the first files form a certificate");
+        let original = leaf_of(&first.certificate);
+        assert_eq!(presented_leaf(&listener), original);
+
+        let unchanged = listener.check().await.expect("the same files pass");
+        assert!(matches!(unchanged, ListenerCertificateCandidate::Unchanged));
+        assert!(!listener.apply(unchanged), "unchanged files change nothing");
+
+        std::fs::copy(&second.certificate, &first.certificate).expect("replace the certificate");
+        std::fs::copy(&second.private_key, &first.private_key).expect("replace the key");
+        let replacement = listener.check().await.expect("the replacement passes");
+        assert_eq!(
+            presented_leaf(&listener),
+            original,
+            "a checked replacement changes nothing before it is applied"
+        );
+        // Files replaced again between the check and the apply are not what the apply presents.
+        std::fs::copy(&third.certificate, &first.certificate).expect("replace the certificate");
+        std::fs::copy(&third.private_key, &first.private_key).expect("replace the key");
+        assert!(listener.apply(replacement));
+        assert_eq!(presented_leaf(&listener), leaf_of(&second.certificate));
     }
 
     fn assert_grpc_tls_read_failure(
@@ -792,7 +1153,7 @@ mod tests {
         let files = test_tls_files("session", &node_named("node-1"));
         let missing = files.certificate.with_file_name("unavailable.pem");
         assert_grpc_tls_read_failure(
-            load_grpc_tls_server_config(&missing, &files.private_key, &Default::default()).await,
+            load_grpc_tls_server_config(&missing, &files.private_key).await,
             TlsFileKind::Certificate,
         );
     }
@@ -802,7 +1163,7 @@ mod tests {
         let files = test_tls_files("session", &node_named("node-1"));
         let missing = files.private_key.with_file_name("unavailable.pem");
         assert_grpc_tls_read_failure(
-            load_grpc_tls_server_config(&files.certificate, &missing, &Default::default()).await,
+            load_grpc_tls_server_config(&files.certificate, &missing).await,
             TlsFileKind::PrivateKey,
         );
     }
@@ -811,12 +1172,7 @@ mod tests {
     async fn grpc_tls_requires_a_nonempty_certificate_chain() -> io::Result<()> {
         let files = test_tls_files("session", &node_named("node-1"));
         std::fs::write(&files.certificate, b"")?;
-        let Err(error) = load_grpc_tls_server_config(
-            &files.certificate,
-            &files.private_key,
-            &Default::default(),
-        )
-        .await
+        let Err(error) = load_grpc_tls_server_config(&files.certificate, &files.private_key).await
         else {
             panic!("an empty certificate chain must fail startup");
         };
@@ -835,12 +1191,7 @@ mod tests {
         let mut chain = std::fs::read(&files.certificate)?;
         chain.extend_from_slice(b"-----BEGIN CERTIFICATE-----\n@@@\n-----END CERTIFICATE-----\n");
         std::fs::write(&files.certificate, chain)?;
-        let Err(error) = load_grpc_tls_server_config(
-            &files.certificate,
-            &files.private_key,
-            &Default::default(),
-        )
-        .await
+        let Err(error) = load_grpc_tls_server_config(&files.certificate, &files.private_key).await
         else {
             panic!("a malformed certificate after the leaf must fail startup");
         };
@@ -861,12 +1212,7 @@ mod tests {
             &files.private_key,
             b"-----BEGIN PRIVATE KEY-----\n@@@\n-----END PRIVATE KEY-----\n",
         )?;
-        let Err(error) = load_grpc_tls_server_config(
-            &files.certificate,
-            &files.private_key,
-            &Default::default(),
-        )
-        .await
+        let Err(error) = load_grpc_tls_server_config(&files.certificate, &files.private_key).await
         else {
             panic!("a malformed private key must fail startup");
         };
@@ -884,12 +1230,7 @@ mod tests {
     async fn grpc_tls_requires_a_private_key_pem_item() -> io::Result<()> {
         let files = test_tls_files("session", &node_named("node-1"));
         std::fs::write(&files.private_key, b"")?;
-        let Err(error) = load_grpc_tls_server_config(
-            &files.certificate,
-            &files.private_key,
-            &Default::default(),
-        )
-        .await
+        let Err(error) = load_grpc_tls_server_config(&files.certificate, &files.private_key).await
         else {
             panic!("an empty private key must fail startup");
         };
@@ -906,12 +1247,7 @@ mod tests {
     async fn grpc_tls_checks_the_leaf_matches_the_private_key() {
         let files = test_tls_files("session", &node_named("node-1"));
         let other = test_tls_files("session", &node_named("node-2"));
-        let Err(error) = load_grpc_tls_server_config(
-            &files.certificate,
-            &other.private_key,
-            &Default::default(),
-        )
-        .await
+        let Err(error) = load_grpc_tls_server_config(&files.certificate, &other.private_key).await
         else {
             panic!("a key that does not match the leaf must fail startup");
         };

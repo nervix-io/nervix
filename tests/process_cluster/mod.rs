@@ -40,6 +40,7 @@ fn member_signal(name: &str) -> Signal {
         "SIGSTOP" => Signal::SIGSTOP,
         "SIGCONT" => Signal::SIGCONT,
         "SIGTERM" => Signal::SIGTERM,
+        "SIGHUP" => Signal::SIGHUP,
         other => panic!("no step delivers signal '{other}' to a server process node"),
     }
 }

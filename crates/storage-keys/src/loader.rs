@@ -1,31 +1,32 @@
-//! One node's key source and the check that reads it and publishes what it provides.
+//! One node's key source: the read that publishes what it provides as the node starts, and the
+//! check and apply of a node file reload.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** The configured source (none, an inline document or a document file), the files a
-//!   check watches, stat-first change detection, confirming a loss before adopting it, and each
-//!   check's typed outcome.
+//! - **Owns.** The configured source (none, an inline document or a document file), the first read
+//!   as the node starts and its typed outcome, the check that reads the whole source again for a
+//!   reload and refuses it unless every input is present and valid, and the apply that publishes a
+//!   checked replacement.
 //! - **Depends on.** Document decoding, secret resolution, key-set adoption and Tokio's filesystem.
-//! - **Must not know.** File-change notifications, timers, metrics, logs or the command line.
+//! - **Must not know.** When a node reloads, the other files a reload reads, timers, metrics, logs
+//!   or the command line.
 //!
-//! A check that finds every watched file as the previous check saw it does nothing. A loss (the
-//! document, the metadata secret or a held generation's secret becoming missing or denied) is
-//! adopted only when the next check sees the same loss, so the instant of an atomic replacement,
-//! such as a Kubernetes secret's directory swap, does not drop keys.
+//! The first read keeps the rules a node starts with: a source that cannot be read leaves the node
+//! without keys, and a generation whose secret is missing or unreadable is adopted as unavailable.
+//! A reload is stricter, since the node already serves with the keys it holds: a document or a
+//! secret that is missing, unreadable or invalid refuses the reload and leaves those keys as they
+//! are, and a key or generation that a valid document leaves out is gone once the reload applies.
+//! A reload reads every file again, whatever its timestamps say.
 
-use std::{
-    collections::BTreeSet,
-    io,
-    os::unix::fs::MetadataExt as _,
-    path::{Path, PathBuf},
-};
+use std::fmt;
 
 use error_stack::Report;
-use nervix_primitives::{sync::Arc, task::consume_budget};
+use nervix_primitives::sync::Arc;
+use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::{
     document::{Document, DocumentError, DocumentLimits},
-    keyset::{KeySet, Loss, ProviderState, Refusal, Resolved, StorageKeys, Summary},
+    keyset::{KeySet, ProviderState, Refusal, Resolved, StorageKeys, Summary},
     provider::{Subject, Unavailability},
     secrets::{DocumentRead, read_document_file},
 };
@@ -34,10 +35,11 @@ use crate::{
 pub enum KeySource {
     /// No key source: the node runs without keys.
     None,
-    /// A document given on the command line or in the environment, fixed until restart.
+    /// A document given on the command line or in the environment, fixed until restart. The secret
+    /// files it names are read again by every reload.
     Inline(Zeroizing<String>),
-    /// A document file, re-read when it or a secret file it references changes.
-    File(PathBuf),
+    /// A document file, read again with the secret files it names by every reload.
+    File(std::path::PathBuf),
 }
 
 impl KeySource {
@@ -52,52 +54,6 @@ impl KeySource {
     }
 }
 
-/// What one file looked like at a check, compared only for equality.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Stamp {
-    Present {
-        device: u64,
-        inode: u64,
-        length: u64,
-        modified_seconds: i64,
-        modified_nanoseconds: i64,
-        changed_seconds: i64,
-        changed_nanoseconds: i64,
-    },
-    Missing(io::ErrorKind),
-}
-
-async fn stamp(path: &Path) -> Stamp {
-    match tokio::fs::metadata(path).await {
-        Ok(metadata) => Stamp::Present {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            length: metadata.size(),
-            modified_seconds: metadata.mtime(),
-            modified_nanoseconds: metadata.mtime_nsec(),
-            changed_seconds: metadata.ctime(),
-            changed_nanoseconds: metadata.ctime_nsec(),
-        },
-        Err(error) => Stamp::Missing(error.kind()),
-    }
-}
-
-/// What the check observed before reading the files, with secrets in watched-path order.
-#[derive(PartialEq, Eq)]
-struct Stamps {
-    document: Option<Stamp>,
-    secrets: Vec<Stamp>,
-}
-
-async fn secret_stamps(files: &BTreeSet<PathBuf>) -> Vec<Stamp> {
-    let mut stamps = Vec::with_capacity(files.len());
-    for path in files {
-        consume_budget().await;
-        stamps.push(stamp(path).await);
-    }
-    stamps
-}
-
 /// Why a replacement was not adopted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplacementFailure {
@@ -107,8 +63,8 @@ pub enum ReplacementFailure {
     Refused(Refusal),
 }
 
-impl std::fmt::Display for ReplacementFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for ReplacementFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Document(error) => write!(formatter, "{error}"),
             Self::Refused(refusal) => write!(formatter, "{refusal}"),
@@ -116,53 +72,81 @@ impl std::fmt::Display for ReplacementFailure {
     }
 }
 
-/// What one check did.
+/// What the first read of a source did as the node started.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckOutcome {
-    /// Nothing the check watches changed.
-    Unchanged,
+    /// The node has no key source.
+    NoSource,
     /// A document was adopted.
     Adopted {
         summary: Summary,
         unavailable: Vec<(Subject, Unavailability)>,
     },
-    /// A replacement was refused; `kept` tells whether an adopted set remains in use.
-    Refused {
-        failure: ReplacementFailure,
-        kept: bool,
-    },
+    /// The document was refused and no keys are provided.
+    Refused { failure: ReplacementFailure },
     /// The source is unavailable and no keys are provided.
     Unavailable { class: Unavailability },
-    /// A loss waits for the next check to confirm it.
-    LossPending { losses: usize },
 }
 
-/// The owner of one node's key source, checked by its reload loop.
+/// Why a reload's key source cannot replace the keys in use. The keys in use stay.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ReloadRefusal {
+    #[error("the key document is unavailable: {class}")]
+    DocumentUnavailable { class: Unavailability },
+    #[error("the key document is invalid: {error}")]
+    DocumentInvalid { error: DocumentError },
+    #[error("the secret of {subject} is unavailable: {class}")]
+    SecretUnavailable {
+        subject: Subject,
+        class: Unavailability,
+    },
+    #[error("{refusal}")]
+    Replacement { refusal: Refusal },
+}
+
+impl ReloadRefusal {
+    /// The class a refused reload is counted under.
+    #[must_use]
+    pub fn class(&self) -> Unavailability {
+        match self {
+            Self::DocumentUnavailable { class } | Self::SecretUnavailable { class, .. } => *class,
+            Self::DocumentInvalid { .. } | Self::Replacement { .. } => {
+                Unavailability::InvalidMaterial
+            }
+        }
+    }
+}
+
+/// What a reload's check found in the key source.
+pub enum ReloadCandidate {
+    /// The source holds exactly the keys in use, secret for secret.
+    Unchanged,
+    /// A set that passed every check and replaces the keys in use.
+    Replacement(KeySet),
+}
+
+/// What applying a reload's candidate did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReloadApplied {
+    /// The keys in use stay; the candidate was the set in use.
+    Unchanged,
+    /// A replacement was adopted.
+    Adopted {
+        summary: Summary,
+        unavailable: Vec<(Subject, Unavailability)>,
+    },
+}
+
+/// The owner of one node's key source.
 pub struct Loader {
     source: KeySource,
     limits: DocumentLimits,
-    secret_files: BTreeSet<PathBuf>,
-    stamps: Option<Stamps>,
-    pending_source_loss: Option<Unavailability>,
-    pending_losses: Option<BTreeSet<Loss>>,
-    /// Allows an owner test to replace a file just after the check publishes what it read.
-    #[cfg(all(test, not(feature = "shuttle")))]
-    pub(crate) after_publish: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Loader {
     #[must_use]
     pub fn new(source: KeySource, limits: DocumentLimits) -> Self {
-        Self {
-            source,
-            limits,
-            secret_files: BTreeSet::new(),
-            stamps: None,
-            pending_source_loss: None,
-            pending_losses: None,
-            #[cfg(all(test, not(feature = "shuttle")))]
-            after_publish: None,
-        }
+        Self { source, limits }
     }
 
     #[must_use]
@@ -170,7 +154,7 @@ impl Loader {
         &self.source
     }
 
-    /// The state a node publishes before its first check.
+    /// The state a node publishes before its first read.
     #[must_use]
     pub fn initial_state(&self) -> ProviderState {
         match self.source {
@@ -181,122 +165,28 @@ impl Loader {
         }
     }
 
-    /// Every file whose change should start a check: the document file and the secret files of
-    /// the last document read.
-    #[must_use]
-    pub fn watched_files(&self) -> Vec<PathBuf> {
-        let mut files = Vec::new();
-        if let KeySource::File(path) = &self.source {
-            files.push(path.clone());
-        }
-        files.extend(self.secret_files.iter().cloned());
-        files
-    }
-
-    async fn stamps(&self) -> Stamps {
-        let document = match &self.source {
-            KeySource::File(path) => Some(stamp(path).await),
-            KeySource::Inline(_) | KeySource::None => None,
-        };
-        let secrets = secret_stamps(&self.secret_files).await;
-        Stamps { document, secrets }
-    }
-
-    /// Read the source if anything it watches changed, and publish what it provides.
-    pub async fn check(&mut self, keys: &StorageKeys) -> CheckOutcome {
+    /// Reads the source as the node starts and publishes what it provides: the document's keys, a
+    /// generation whose secret cannot be read among them as unavailable, or why no keys are
+    /// provided.
+    pub async fn start(&self, keys: &StorageKeys) -> CheckOutcome {
         if let KeySource::None = self.source {
-            return CheckOutcome::Unchanged;
+            return CheckOutcome::NoSource;
         }
-        let mut stamps = self.stamps().await;
-        let pending = self.pending_source_loss.is_some() || self.pending_losses.is_some();
-        if !pending && self.stamps.as_ref() == Some(&stamps) {
-            return CheckOutcome::Unchanged;
-        }
-        let outcome = self.read_and_publish(keys, &mut stamps.secrets).await;
-        #[cfg(all(test, not(feature = "shuttle")))]
-        if let Some(after_publish) = self.after_publish.take() {
-            after_publish();
-        }
-        // A replacement during a read must still differ from the saved observation on the next check.
-        self.stamps = Some(stamps);
-        outcome
-    }
-
-    async fn read_document(&self) -> Result<Document, DocumentReadOutcome> {
-        let bytes = match &self.source {
-            KeySource::None => {
-                return Err(DocumentReadOutcome::Unavailable(Report::new(
-                    Unavailability::NoKeySource,
-                )));
-            }
-            KeySource::Inline(text) => Zeroizing::new(text.as_bytes().to_vec()),
-            KeySource::File(path) => {
-                match read_document_file(path, self.limits.max_document_bytes).await {
-                    Ok(DocumentRead::Read(bytes)) => bytes,
-                    Err(report) => return Err(DocumentReadOutcome::Unavailable(report)),
-                    Ok(DocumentRead::TooLarge { length, limit }) => {
-                        return Err(DocumentReadOutcome::Invalid(DocumentError::TooLarge {
-                            length,
-                            limit,
-                        }));
-                    }
-                }
-            }
-        };
-        Document::parse(&bytes, &self.limits)
-            .map_err(|report| DocumentReadOutcome::Invalid(report.current_context().clone()))
-    }
-
-    async fn read_and_publish(
-        &mut self,
-        keys: &StorageKeys,
-        observed_secrets: &mut Vec<Stamp>,
-    ) -> CheckOutcome {
-        let lease = keys.lease();
-        let current = match &*lease {
-            ProviderState::Adopted { keys, .. } => Some(Arc::clone(keys)),
-            ProviderState::NoSource | ProviderState::Unavailable(_) => None,
-        };
         let document = match self.read_document().await {
             Ok(document) => document,
-            Err(DocumentReadOutcome::Unavailable(report)) => {
-                // The outcome reports the class; the read's cause beneath it ends with this check.
-                let class = *report.current_context();
-                self.pending_losses = None;
-                if current.is_some() && self.pending_source_loss != Some(class) {
-                    self.pending_source_loss = Some(class);
-                    return CheckOutcome::LossPending { losses: 1 };
-                }
-                self.pending_source_loss = None;
+            Err(DocumentReadOutcome::Unavailable(class)) => {
                 keys.publish(ProviderState::Unavailable(class));
                 return CheckOutcome::Unavailable { class };
             }
             Err(DocumentReadOutcome::Invalid(error)) => {
-                self.pending_source_loss = None;
-                self.pending_losses = None;
-                return refuse(keys, current, ReplacementFailure::Document(error));
+                keys.publish(ProviderState::Unavailable(Unavailability::InvalidMaterial));
+                return CheckOutcome::Refused {
+                    failure: ReplacementFailure::Document(error),
+                };
             }
         };
-        let files = document.secret_files().await;
-        if files != self.secret_files {
-            *observed_secrets = secret_stamps(&files).await;
-        }
-        let resolved = Resolved::resolve_with_files(document, files).await;
-        self.pending_source_loss = None;
-        self.secret_files = resolved.files().clone();
-        if let Some(current) = &current {
-            let losses = current.losses(&resolved);
-            if losses.is_empty() {
-                self.pending_losses = None;
-            } else if self.pending_losses.as_ref() != Some(&losses) {
-                let count = losses.len();
-                self.pending_losses = Some(losses);
-                return CheckOutcome::LossPending { losses: count };
-            } else {
-                self.pending_losses = None;
-            }
-        }
-        match KeySet::adopt(resolved, current.as_deref()) {
+        let resolved = Resolved::resolve(document).await;
+        match KeySet::adopt(resolved, None) {
             Ok(adopted) => {
                 let summary = adopted.summary();
                 let unavailable = adopted.unavailable();
@@ -309,42 +199,127 @@ impl Loader {
                     unavailable,
                 }
             }
-            Err(refusal) => refuse(
-                keys,
-                current,
-                ReplacementFailure::Refused(refusal.current_context().clone()),
-            ),
+            Err(refusal) => {
+                keys.publish(ProviderState::Unavailable(Unavailability::InvalidMaterial));
+                CheckOutcome::Refused {
+                    failure: ReplacementFailure::Refused(refusal.current_context().clone()),
+                }
+            }
         }
+    }
+
+    /// Reads the whole source again and checks it can replace the keys `keys` provides: the
+    /// document and every secret it references present and valid, and the replacement rules met.
+    /// Publishes nothing.
+    pub async fn check_reload(
+        &self,
+        keys: &StorageKeys,
+    ) -> Result<ReloadCandidate, Report<ReloadRefusal>> {
+        let document = match self.read_document().await {
+            Ok(document) => document,
+            Err(DocumentReadOutcome::Unavailable(class)) => {
+                return Err(Report::new(ReloadRefusal::DocumentUnavailable { class }));
+            }
+            Err(DocumentReadOutcome::Invalid(error)) => {
+                return Err(Report::new(ReloadRefusal::DocumentInvalid { error }));
+            }
+        };
+        let resolved = Resolved::resolve(document).await;
+        if let Some((subject, class)) = resolved.first_unavailable() {
+            return Err(Report::new(ReloadRefusal::SecretUnavailable { subject, class }));
+        }
+        let lease = keys.lease();
+        let current = match &*lease {
+            ProviderState::Adopted { keys, .. } => Some(Arc::clone(keys)),
+            ProviderState::NoSource | ProviderState::Unavailable(_) => None,
+        };
+        let candidate = KeySet::adopt(resolved, current.as_deref()).map_err(|refusal| {
+            let refusal = refusal.current_context().clone();
+            Report::new(ReloadRefusal::Replacement { refusal })
+        })?;
+        if let Some(current) = &current
+            && candidate.holds_the_same_as(current)
+        {
+            return Ok(ReloadCandidate::Unchanged);
+        }
+        Ok(ReloadCandidate::Replacement(candidate))
+    }
+
+    /// Publishes a checked candidate. A candidate that holds the keys in use changes nothing but
+    /// clears the mark a refused reload left.
+    pub fn apply_reload(&self, keys: &StorageKeys, candidate: ReloadCandidate) -> ReloadApplied {
+        match candidate {
+            ReloadCandidate::Unchanged => {
+                let lease = keys.lease();
+                if let ProviderState::Adopted {
+                    keys: current,
+                    refused: Some(_),
+                } = &*lease
+                {
+                    keys.publish(ProviderState::Adopted {
+                        keys: Arc::clone(current),
+                        refused: None,
+                    });
+                }
+                ReloadApplied::Unchanged
+            }
+            ReloadCandidate::Replacement(adopted) => {
+                let summary = adopted.summary();
+                let unavailable = adopted.unavailable();
+                keys.publish(ProviderState::Adopted {
+                    keys: Arc::new(adopted),
+                    refused: None,
+                });
+                ReloadApplied::Adopted {
+                    summary,
+                    unavailable,
+                }
+            }
+        }
+    }
+
+    /// Marks the keys in use as kept after a reload their own source refused. A node without keys
+    /// stays as it is.
+    pub fn record_refused_reload(&self, keys: &StorageKeys, refusal: &ReloadRefusal) {
+        let lease = keys.lease();
+        if let ProviderState::Adopted { keys: current, .. } = &*lease {
+            keys.publish(ProviderState::Adopted {
+                keys: Arc::clone(current),
+                refused: Some(refusal.class()),
+            });
+        }
+    }
+
+    async fn read_document(&self) -> Result<Document, DocumentReadOutcome> {
+        let bytes = match &self.source {
+            KeySource::None => {
+                return Err(DocumentReadOutcome::Unavailable(
+                    Unavailability::NoKeySource,
+                ));
+            }
+            KeySource::Inline(text) => Zeroizing::new(text.as_bytes().to_vec()),
+            KeySource::File(path) => {
+                match read_document_file(path, self.limits.max_document_bytes).await {
+                    Ok(DocumentRead::Read(bytes)) => bytes,
+                    // The outcome reports the class; the read's cause beneath it ends here.
+                    Err(report) => {
+                        return Err(DocumentReadOutcome::Unavailable(*report.current_context()));
+                    }
+                    Ok(DocumentRead::TooLarge { length, limit }) => {
+                        return Err(DocumentReadOutcome::Invalid(DocumentError::TooLarge {
+                            length,
+                            limit,
+                        }));
+                    }
+                }
+            }
+        };
+        Document::parse(&bytes, &self.limits)
+            .map_err(|report| DocumentReadOutcome::Invalid(report.current_context().clone()))
     }
 }
 
 enum DocumentReadOutcome {
-    Unavailable(Report<Unavailability>),
+    Unavailable(Unavailability),
     Invalid(DocumentError),
-}
-
-fn refuse(
-    keys: &StorageKeys,
-    current: Option<Arc<KeySet>>,
-    failure: ReplacementFailure,
-) -> CheckOutcome {
-    match current {
-        Some(current) => {
-            keys.publish(ProviderState::Adopted {
-                keys: current,
-                refused: Some(Unavailability::InvalidMaterial),
-            });
-            CheckOutcome::Refused {
-                failure,
-                kept: true,
-            }
-        }
-        None => {
-            keys.publish(ProviderState::Unavailable(Unavailability::InvalidMaterial));
-            CheckOutcome::Refused {
-                failure,
-                kept: false,
-            }
-        }
-    }
 }

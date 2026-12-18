@@ -90,6 +90,11 @@ fn replace_atomically(path: &Path, contents: &[u8]) {
     std::fs::rename(&staged, path).assured("the scenario's directory is writable");
 }
 
+/// The path of the key document `name` that a scenario wrote.
+pub(super) fn document_path(world: &ScenarioWorld, name: &str) -> PathBuf {
+    document(world, name).path()
+}
+
 fn document<'world>(world: &'world ScenarioWorld, name: &str) -> &'world StorageKeyDocument {
     world
         .storage_key_documents

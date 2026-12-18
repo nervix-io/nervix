@@ -53,10 +53,6 @@ pub struct OperationalArgs {
     pub control_plane_model_inspection_timeout: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = LeaderKafkaPartitionWatchInterval::NAME, env = "NERVIX_CONTROL_PLANE_KAFKA_PARTITION_WATCH_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.kafka_partition_watch_interval()).to_string(), LeaderKafkaPartitionWatchInterval::DERIVATION))]
     pub control_plane_kafka_partition_watch_interval: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, long = InterconnectTlsReloadInterval::NAME, env = "NERVIX_INTERCONNECT_TLS_RELOAD_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.tls_reload_interval()).to_string(), InterconnectTlsReloadInterval::DERIVATION))]
-    pub control_plane_tls_reload_interval: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, long = StorageKeysReloadInterval::NAME, env = "NERVIX_STORAGE_KEYS_RELOAD_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.storage_keys_reload_interval()).to_string(), StorageKeysReloadInterval::DERIVATION))]
-    pub storage_keys_reload_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::BYTES, long = StorageKeysMaxDocumentBytes::NAME, env = "NERVIX_STORAGE_KEYS_MAX_DOCUMENT_BYTES", help = capability_help(HumanBytes(ubyte::ByteUnit::Byte(NodeOperationalCapabilities::default().control_plane.storage_keys_max_document_bytes().get())).to_string(), StorageKeysMaxDocumentBytes::DERIVATION))]
     pub storage_keys_max_document_bytes: Option<HumanBytes>,
     #[arg(value_name = super::value_kind::COUNT, long = StorageKeysMaxEntries::NAME, env = "NERVIX_STORAGE_KEYS_MAX_ENTRIES", help = capability_help(NodeOperationalCapabilities::default().control_plane.storage_keys_max_entries().to_string(), StorageKeysMaxEntries::DERIVATION))]
@@ -170,10 +166,6 @@ impl OperationalArgs {
                 kafka_partition_watch_interval: self
                     .control_plane_kafka_partition_watch_interval
                     .map(|value| value.0),
-                tls_reload_interval: self.control_plane_tls_reload_interval.map(|value| value.0),
-                storage_keys_reload_interval: self
-                    .storage_keys_reload_interval
-                    .map(|value| value.0),
                 storage_keys_max_document_bytes: positive_bytes::<StorageKeysMaxDocumentBytes>(
                     self.storage_keys_max_document_bytes,
                 )?,
@@ -266,12 +258,6 @@ impl OperationalArgs {
             )),
             control_plane_kafka_partition_watch_interval: Some(HumanDuration(
                 settings.control_plane.kafka_partition_watch_interval(),
-            )),
-            control_plane_tls_reload_interval: Some(HumanDuration(
-                settings.control_plane.tls_reload_interval(),
-            )),
-            storage_keys_reload_interval: Some(HumanDuration(
-                settings.control_plane.storage_keys_reload_interval(),
             )),
             storage_keys_max_document_bytes: Some(HumanBytes(ubyte::ByteUnit::Byte(
                 settings
@@ -379,14 +365,6 @@ impl OperationalArgs {
         command_line.optional(
             LeaderKafkaPartitionWatchInterval::NAME,
             self.control_plane_kafka_partition_watch_interval,
-        );
-        command_line.optional(
-            InterconnectTlsReloadInterval::NAME,
-            self.control_plane_tls_reload_interval,
-        );
-        command_line.optional(
-            StorageKeysReloadInterval::NAME,
-            self.storage_keys_reload_interval,
         );
         command_line.optional(
             StorageKeysMaxDocumentBytes::NAME,
