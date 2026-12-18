@@ -72,7 +72,7 @@ bounded depth. The Model/archive, registry and consensus properties preserve tho
 values, including inferencer state bindings and their initial expressions, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action.
-The `NERVIX PUSH CCFG` registry signature and `raft_02e77f54df4746e7_`
+The `NERVIX PUSH CCFG` registry signature and `raft_8f685aef7a7c4c16_`
 consensus namespace identify the current Model layout before decoding. The Model and canonical
 Plexus properties preserve `MAX REQUESTS` on HTTP and ClickHouse clients, and the statement
 properties preserve `ALTER CLIENT … SET MAX REQUESTS`. The archive also keeps the `parametrizer` kind text of the
@@ -105,7 +105,7 @@ clauses and properties. `ALTER WINDOW PROCESSOR`, `ALTER CORRELATOR`, `ALTER INF
 `ALTER WASM PROCESSOR` generators draw the changes of the node's own error arms and of a route's.
 The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_02e77f54df4746e7_` consensus namespace identifies the
+and the `raft_8f685aef7a7c4c16_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -113,7 +113,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_02e77f54df4746e7_` namespace and `ClusterState` encoding 94
+`raft_8f685aef7a7c4c16_` namespace and `ClusterState` encoding 95
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of
@@ -191,7 +191,7 @@ contain synthetic data and describe the current shapes.
 | Malformed keys under restore maintenance | `runtime-state-staging-namespaces-malformed` | The domain decoder fails with `InvalidStorageFormat` or names a domain whose text and separator open what it reads; a walk stops with `InvalidStorageFormat` at the first key whose namespace does not decode, and otherwise visits the namespace and domain the key's leading bytes spell exactly, resuming where that namespace ends |
 | Handoff preparations, forced-recovery preparations and completions | `runtime-state-identity-records` | Every coordination identity, operation, node, incarnation, entity, unit and fingerprint, and every checkpoint with its placement compared by archived bits; two transitions share a key exactly when they name the same handoff or recovered unit |
 | Malformed identity records | `runtime-state-identity-records-malformed` | Arbitrary bytes fail with the typed decode failure, or decode to a record whose placements convert back and which stores back unchanged |
-| Kafka offset, branch lifecycle, deduplicator and branch-aggregated metrics snapshots in the inline checkpoint envelope | `runtime-state-snapshots` | Each owner's complete oracle: offsets with their exact optional applied-start generation, lifecycle keys with activity and incarnations, keyspace parts bit for bit in arrival order, and every metrics series |
+| Kafka offset, branch lifecycle, deduplicator and branch-aggregated metrics snapshots in the inline checkpoint envelope | `runtime-state-snapshots` | Each owner's complete oracle: offsets with their exact optional applied-start generation, lifecycle keys with activity and incarnations, keyspaces with the incarnation of their branch and their parts bit for bit in arrival order, and every metrics series |
 | Malformed snapshot payloads | `runtime-state-snapshots-malformed` | Each kind's typed decode failure, or a value that stores back to the same payload |
 | Inline, chunked and restored checkpoints in the runtime-state store, and a backup cut's listing of them | `runtime-state-store-checkpoints` | The exact payload at its revision through the latest-snapshot read and the streaming reader; a cut of the domain lists exactly its checkpoints in key order, filtered by kind and ignoring an unpublished generation and another domain, each with its stored size: a whole inline value or a chunked payload, and its exact payload and revision through the aligned, entry and bounded readers; before and after the database reopens, at, beside and between the chunk boundaries |
 | Native Kafka offset checkpoints and the retained capture used by canonical-start coordination | `runtime-kafka-offset-captures` | Every partition offset and optional applied-start generation, the captured revision, written lengths within the retained topology's bound, and cancellation before every encoded and decoded entry |

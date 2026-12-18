@@ -48,6 +48,7 @@ pub(crate) mod runner_observation;
 pub(crate) mod runner_offload;
 pub(crate) mod runtime_applications;
 pub(crate) mod scenario_input;
+pub(crate) mod scenario_parallelism;
 pub(crate) mod scenario_phase;
 pub(crate) mod scenario_schedule;
 pub(crate) mod scenario_shard;

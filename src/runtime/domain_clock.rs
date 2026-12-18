@@ -743,6 +743,12 @@ impl DomainClock {
         Ok(DomainIngestionSnapshot { snapshot, window })
     }
 
+    /// Subscribes to the replacements of this clock's installation. A caller marks the subscription
+    /// seen before it reads the clock, so a replacement after that read wakes it.
+    pub(in crate::runtime) fn subscribe_changes(&self) -> watch::Receiver<()> {
+        self.inner.changes.subscribe()
+    }
+
     pub(in crate::runtime) fn deadline_at(&self, due_at: Timestamp) -> LogicalDeadline {
         LogicalDeadline {
             domain: self.inner.domain.clone(),
@@ -896,6 +902,50 @@ impl DomainClock {
             }
             DomainClockInstallation::Installed { source, .. } => Ok(source),
         }
+    }
+}
+
+/// The installation a scenario withdrew from a bound clock, which installing it again restores.
+#[cfg(feature = "testing")]
+#[derive(Debug)]
+pub(crate) struct WithdrawnDomainClock {
+    lifecycle: DomainClockLifecycle,
+    installation: DomainClockInstallation,
+}
+
+#[cfg(feature = "testing")]
+impl DomainClock {
+    /// Publishes this clock's domain as uninstalled at the bound generation, as a paced domain
+    /// whose clock authority is unassigned reads, and answers the installation it replaced. The
+    /// replacement wakes every task waiting on the clock, and none of them can read it meanwhile.
+    pub(crate) fn withdraw_for_test(&self) -> WithdrawnDomainClock {
+        let lifecycle = DomainClockLifecycle {
+            inner: self.inner.clone(),
+        };
+        let published = self.inner.published.load();
+        let installation = published.installation.clone();
+        let task_state = published.task_state.clone();
+        drop(published);
+        lifecycle.replace_with_task_state(
+            DomainClockInstallation::Uninstalled {
+                generation: self.generation,
+            },
+            task_state,
+        );
+        WithdrawnDomainClock {
+            lifecycle,
+            installation,
+        }
+    }
+}
+
+#[cfg(feature = "testing")]
+impl WithdrawnDomainClock {
+    /// Installs the withdrawn installation again, which wakes every task waiting on the clock.
+    pub(crate) fn install_again(self) {
+        let task_state = self.lifecycle.inner.published.load().task_state.clone();
+        self.lifecycle
+            .replace_with_task_state(self.installation, task_state);
     }
 }
 
@@ -1414,6 +1464,46 @@ mod shuttle_lifecycle_tests {
             &test_domain_clock_authority(),
         );
         lifecycle
+    }
+
+    /// Invariant: a task that marks the clock's replacements seen before it reads a clock it
+    /// cannot read, as the emitter does before it computes its wake, is woken by the replacement
+    /// that installs the clock again, wherever that replacement lands. A lost wake leaves the
+    /// waiter parked with no runnable thread, which Shuttle reports as a deadlock.
+    #[test]
+    fn shuttle_a_wait_registered_before_an_unreadable_read_sees_the_clock_installed_again() {
+        check_random_and_pct(wait_for_the_clock_installed_again);
+    }
+
+    fn wait_for_the_clock_installed_again() {
+        let lifecycle = installed_generation_one(ORIGIN);
+        let clock = lifecycle
+            .bind()
+            .assured("the model installs generation one before binding it");
+        lifecycle.replace(DomainClockInstallation::Uninstalled { generation: 1 });
+        let installing = {
+            let lifecycle = lifecycle.clone();
+            thread::spawn(move || {
+                lifecycle.synchronize(
+                    &running_generation(1, ORIGIN),
+                    &test_domain_clock_authority(),
+                );
+            })
+        };
+        let mut changes = clock.subscribe_changes();
+        shuttle::future::block_on(async {
+            loop {
+                changes.mark_unchanged();
+                if clock.snapshot().is_ok() {
+                    return;
+                }
+                changes
+                    .changed()
+                    .await
+                    .assured("the bound clock holds its lifecycle notification sender");
+            }
+        });
+        installing.join().assured(PANICS_END_THE_SCHEDULE);
     }
 
     /// Invariant: the production attachment order sends a generation's state before its tick,

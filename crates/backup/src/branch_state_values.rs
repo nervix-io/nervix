@@ -181,6 +181,7 @@ impl Values<'_> {
         })
         .assured("synthetic deduplicator names are valid");
         let (branch_fingerprint, branch) = self.branch_identity(parametrized, 3);
+        let incarnation = parametrized.then(|| self.0.positive_u64().get());
         let count = if parametrized {
             1 + self.0.entropy().count(2)
         } else {
@@ -229,6 +230,7 @@ impl Values<'_> {
                 branch_fingerprint,
                 branch,
                 revision: self.0.entropy().any_u64(),
+                incarnation,
                 keys,
                 groups: u32::try_from(count).assured("bounded group counts fit"),
             },
