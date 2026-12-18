@@ -127,6 +127,10 @@ impl RefusalSources for TestSources {
     fn owner_left(&self, _owner: ClusterNodeName) -> impl Future<Output = ()> + Send + 'static {
         until_true(self.left.subscribe())
     }
+
+    async fn runtime_revision_ready(&self, _revision: u64) {
+        panic!("unexpected runtime readiness wait in the refusal unit test")
+    }
 }
 
 /// The publications a test feeds the common inputs from.

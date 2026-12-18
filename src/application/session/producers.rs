@@ -25,11 +25,13 @@
 //! intake pool and, for a producer forwarded to another node, in that node's pool too, taking the
 //! two in the order of the nodes' names so that producers forwarded both ways between two nodes
 //! never wait for each other's memory. The pump grants the credit once the memory is held, and the
-//! batch that uses it keeps that memory until its reply is queued. A batch without granted credit,
-//! or larger than its credit, and a credit request beyond the window are refused, and the producer
-//! is closed and ended as a protocol violation; the batches it already submitted still receive
-//! their outcomes. A credit request within the window but above the largest batch is not granted
-//! and holds nothing, and the producer stays open.
+//! batch that uses it keeps that memory until its reply is queued. This node's share shows in the
+//! node's held memory, in its `ingest` line and its total, for as long as it is held, through the
+//! line the producer resolved when it opened. A batch without granted credit, or larger than its
+//! credit, and a credit request beyond the window are refused, and the producer is closed and ended
+//! as a protocol violation; the batches it already submitted still receive their outcomes. A credit
+//! request within the window but above the largest batch is not granted and holds nothing, and the
+//! producer stays open.
 
 #![cfg_attr(
     nervix_lint,
@@ -49,12 +51,12 @@ use nervix_client_wire::{
     ProducerEnded, ProducerId, ProducerOpened, ProgressInterval, RefusedOpenAvailable,
     RefusedOpenKind, ReplyBody, RequestId, SubmissionOutcome, SubmitBatchRequest,
 };
-use nervix_execution::{Executor, MemoryClass, Reservation};
+use nervix_execution::{Executor, HeldLine, MemoryClass, Reservation};
 use nervix_interconnect::{ClientEndpoint, ClientEndpointEntity};
 use nervix_models::{
     ClientOutcomeUncertainty, ClientProducerEndReason, ClientProducerGrant, ClientProducerRefusal,
-    ClientSubmissionOutcome, ClientSubmissionRefusal, ClusterNodeName, DomainStatus, IngestorInput,
-    MAX_CLIENT_PRODUCERS_PER_SESSION, UserName,
+    ClientSubmissionOutcome, ClientSubmissionRefusal, ClusterNodeName, DomainStatus,
+    HeldMemoryHolder, IngestorInput, MAX_CLIENT_PRODUCERS_PER_SESSION, UserName,
 };
 use nervix_primitives::sync::{Arc, CancellationToken, blocking::Mutex, mpsc, watch};
 use nervix_recovery::{Discarded as _, NoReceiver as _};
@@ -98,6 +100,8 @@ struct OpenProducer {
     commands: mpsc::UnboundedSender<PumpCommand>,
     /// Where the producer's credits need memory besides this node's own share.
     route: CreditRoute,
+    /// The node's `ingest` line, which shows this node's share of each credit while it is held.
+    ingest: HeldLine,
 }
 
 /// What the receive loop and the producer's credit reservations hand its pump.
@@ -269,6 +273,8 @@ enum CreditRouting {
 /// What reserving one credit's memory needs, away from the receive loop and the pump.
 struct ReservingCredit {
     route: CreditRoute,
+    /// Shows this node's share in the node's held memory while it is held.
+    ingest: HeldLine,
     commands: mpsc::UnboundedSender<PumpCommand>,
     released: CancellationToken,
 }
@@ -285,12 +291,13 @@ impl ReservingCredit {
     ) {
         let ReservingCredit {
             route,
+            ingest,
             commands,
             released,
         } = self;
         let credit = request.get();
         let charge = nervix_primitives::select! {
-            charge = hold_credit(&executor, &local_node, &route, credit, bytes) => charge,
+            charge = hold_credit(&executor, &ingest, &local_node, &route, credit, bytes) => charge,
             () = released.cancelled() => None,
         };
         let command = match charge {
@@ -310,33 +317,39 @@ impl ReservingCredit {
 /// memory while waiting for the other's. `None` when a share could not be held.
 async fn hold_credit(
     executor: &Executor,
+    ingest: &HeldLine,
     local_node: &ClusterNodeName,
     route: &CreditRoute,
     credit: NonZeroU64,
     bytes: NonZeroU64,
 ) -> Option<Reservation> {
     let shares = match route {
-        CreditRoute::Local => return reserve_intake(executor, bytes).await,
+        CreditRoute::Local => return reserve_intake(executor, ingest, bytes).await,
         CreditRoute::Forwarded(shares) => shares,
     };
     if local_node < shares.owner() {
-        let charge = reserve_intake(executor, bytes).await?;
+        let charge = reserve_intake(executor, ingest, bytes).await?;
         match shares.hold(credit, bytes).await {
             OwnerShare::Held => Some(charge),
             OwnerShare::NotHeld => None,
         }
     } else {
         match shares.hold(credit, bytes).await {
-            OwnerShare::Held => reserve_intake(executor, bytes).await,
+            OwnerShare::Held => reserve_intake(executor, ingest, bytes).await,
             OwnerShare::NotHeld => None,
         }
     }
 }
 
-/// This node's share of a credit, waiting for room in the intake pool while holding nothing.
-async fn reserve_intake(executor: &Executor, bytes: NonZeroU64) -> Option<Reservation> {
+/// This node's share of a credit, waiting for room in the intake pool while holding nothing, and
+/// shown in `ingest` from the moment it is held until it is given back.
+async fn reserve_intake(
+    executor: &Executor,
+    ingest: &HeldLine,
+    bytes: NonZeroU64,
+) -> Option<Reservation> {
     match executor.reserve(MemoryClass::Intake, bytes.get()).await {
-        Ok(charge) => Some(charge),
+        Ok(charge) => Some(charge.held_as(ingest)),
         Err(error) => {
             debug!(
                 error = %format_args!("{error:#}"),
@@ -475,6 +488,7 @@ impl SessionProducers {
             if open.commands.send(command).is_ok() {
                 return CreditRouting::Reserving(ReservingCredit {
                     route: open.route.clone(),
+                    ingest: open.ingest.clone(),
                     commands: open.commands.clone(),
                     released: open.credit.released.clone(),
                 });
@@ -622,12 +636,20 @@ impl SessionProducers {
         // The producer accepts credit requests and batches before its reply is queued: a client
         // sends the first one only after reading that reply, which the transport takes after it is
         // queued.
+        let ingest = shared
+            .service
+            .inner
+            .runtime
+            .executor()
+            .held_memory()
+            .line(HeldMemoryHolder::Ingest);
         self.insert(
             producer,
             OpenProducer {
                 credit: credit.clone(),
                 commands,
                 route: route.credit_route(),
+                ingest,
             },
         );
         let message = format!(
@@ -1321,6 +1343,10 @@ impl ProducerPump {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "producers_tests.rs"]
+mod tests;
 
 #[cfg(all(test, feature = "shuttle"))]
 #[cfg_attr(

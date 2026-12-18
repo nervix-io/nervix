@@ -34,6 +34,7 @@ use crate::registry::{
     graph::{ActiveGraph, ActiveNode, EdgeKind, expect_kind, expect_node, has_required_by_cycle},
     graph_loop::find_graph_loop,
     placement::PlacementAnalysis,
+    relay_edges::RelayEdgeSite,
     storage::StoredModelRecord,
     validation::{
         connector::{
@@ -50,12 +51,10 @@ use crate::registry::{
         },
         expression::add_udf_dependency_edges,
         materialized_state::{
-            add_materialized_state_dependency_edges, ensure_stream_is_materialized,
+            ensure_materialized_state_dependencies, ensure_stream_is_materialized,
             model_materialized_state_dependencies, validate_declared_materialized_state_references,
         },
-        message_error::{
-            add_error_arm_edges, add_output_error_arm_edges, validate_model_error_arms,
-        },
+        message_error::validate_model_error_arms,
         parametrization::{
             add_route_parametrizer_edges, ensure_route_parametrization,
             infer_stream_parametrizations, model_parametrization, relay_branch_schema,
@@ -63,10 +62,10 @@ use crate::registry::{
             validate_processing_parametrizations,
         },
         processor::{
-            InferencerRegistrySchema as _, add_correlation_timeout_action_edges,
-            add_processor_output_edges, effective_processor_output_filter_map_schema,
-            ensure_deduplicator_key_compiles, ensure_inferencer_input_mappings,
-            ensure_processor_output_flush_policies, ensure_processor_output_schemas,
+            InferencerRegistrySchema as _, effective_processor_output_filter_map_schema,
+            ensure_correlation_timeout_relay, ensure_deduplicator_key_compiles,
+            ensure_inferencer_input_mappings, ensure_processor_output_flush_policies,
+            ensure_processor_output_relays, ensure_processor_output_schemas,
             ensure_wasm_processor_output_schemas, ensure_window_processor_output_schemas,
             parse_window_bound_duration, processor_input_schemas, validate_correlator,
             validate_correlator_input_sides_do_not_overlap, validate_correlator_output,
@@ -243,13 +242,11 @@ impl DomainState {
                 )?;
             }
             let materialized_state = model_materialized_state_dependencies(model);
-            add_materialized_state_dependency_edges(
+            ensure_materialized_state_dependencies(
                 domain,
                 identifier,
                 models,
                 &indices,
-                &mut graph,
-                source,
                 materialized_state,
             )?;
             validate_declared_materialized_state_references(
@@ -373,16 +370,14 @@ impl DomainState {
                         identifier,
                         &generator.output_routes,
                     )?;
-                    add_processor_output_edges(
+                    ensure_processor_output_relays(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &generator.output_routes,
                     )?;
-                    let input = expect_kind(
+                    expect_kind(
                         domain,
                         identifier,
                         models,
@@ -390,8 +385,6 @@ impl DomainState {
                         &generator.materialized_relay,
                         ModelKind::Relay,
                     )?;
-                    graph.add_edge(input, source, EdgeKind::RequiredBy);
-                    graph.add_edge(input, source, EdgeKind::SendsTo);
                     ensure_stream_is_materialized(
                         domain,
                         identifier,
@@ -419,15 +412,6 @@ impl DomainState {
                     for output in generator.output_routes.outputs() {
                         validate_generator_output(domain, identifier, models, generator, output)?;
                     }
-                    add_output_error_arm_edges(
-                        domain,
-                        identifier,
-                        models,
-                        &indices,
-                        &mut graph,
-                        source,
-                        &generator.output_routes,
-                    )?;
                 }
                 Model::Inferencer(processor) => {
                     ensure_processor_output_flush_policies(
@@ -435,21 +419,17 @@ impl DomainState {
                         identifier,
                         &processor.output_routes,
                     )?;
-                    add_processor_output_edges(
+                    ensure_processor_output_relays(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &processor.output_routes,
                     )?;
 
                     let input_schemas = processor_input_schemas(
                         validation,
                         &indices,
-                        &mut graph,
-                        source,
                         &processor.from,
                         "inferencer input",
                     )?;
@@ -502,31 +482,18 @@ impl DomainState {
                             &generated_schema,
                         )?;
                     }
-                    add_output_error_arm_edges(
-                        domain,
-                        identifier,
-                        models,
-                        &indices,
-                        &mut graph,
-                        source,
-                        &processor.output_routes,
-                    )?;
                 }
                 Model::WasmProcessor(processor) => {
-                    add_processor_output_edges(
+                    ensure_processor_output_relays(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &processor.output_routes,
                     )?;
                     let input_schemas = processor_input_schemas(
                         validation,
                         &indices,
-                        &mut graph,
-                        source,
                         &processor.from,
                         "wasm processor input",
                     )?;
@@ -561,16 +528,6 @@ impl DomainState {
                         processor,
                         &input_schemas,
                         branch_schema,
-                    )?;
-
-                    add_output_error_arm_edges(
-                        domain,
-                        identifier,
-                        models,
-                        &indices,
-                        &mut graph,
-                        source,
-                        &processor.output_routes,
                     )?;
                 }
                 Model::Codec(codec) => {
@@ -613,13 +570,11 @@ impl DomainState {
                         &ingestor.output_routes,
                     )?;
 
-                    add_processor_output_edges(
+                    ensure_processor_output_relays(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &ingestor.output_routes,
                     )?;
 
@@ -812,15 +767,6 @@ impl DomainState {
                         ingestor,
                         producer_schema,
                     )?;
-                    add_output_error_arm_edges(
-                        domain,
-                        identifier,
-                        models,
-                        &indices,
-                        &mut graph,
-                        source,
-                        &ingestor.output_routes,
-                    )?;
                 }
                 Model::Relay(stream) => {
                     if identifier.as_str().eq_ignore_ascii_case(BRANCH_NAMESPACE)
@@ -861,21 +807,17 @@ impl DomainState {
                         identifier,
                         &reingestor.output_routes,
                     )?;
-                    add_processor_output_edges(
+                    ensure_processor_output_relays(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &reingestor.output_routes,
                     )?;
 
                     let input_schemas = processor_input_schemas(
                         validation,
                         &indices,
-                        &mut graph,
-                        source,
                         &reingestor.from,
                         "reingestor input",
                     )?;
@@ -937,15 +879,6 @@ impl DomainState {
                             Some(&input_parametrizations),
                         )?;
                     }
-                    add_output_error_arm_edges(
-                        domain,
-                        identifier,
-                        models,
-                        &indices,
-                        &mut graph,
-                        source,
-                        &reingestor.output_routes,
-                    )?;
                 }
                 Model::Endpoint(endpoint) => {
                     let vhost = expect_kind(
@@ -997,21 +930,17 @@ impl DomainState {
                         identifier,
                         &deduplicator.output_routes,
                     )?;
-                    add_processor_output_edges(
+                    ensure_processor_output_relays(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &deduplicator.output_routes,
                     )?;
 
                     let input_schemas = processor_input_schemas(
                         validation,
                         &indices,
-                        &mut graph,
-                        source,
                         &deduplicator.from,
                         "deduplicator input",
                     )?;
@@ -1064,61 +993,42 @@ impl DomainState {
                         "deduplicator flow",
                         ProcessorOutputSchemaCompatibility::Compatible,
                     )?;
-                    add_output_error_arm_edges(
-                        domain,
-                        identifier,
-                        models,
-                        &indices,
-                        &mut graph,
-                        source,
-                        &deduplicator.output_routes,
-                    )?;
                 }
                 Model::Correlator(correlator) => {
                     let left_schemas = processor_input_schemas(
                         validation,
                         &indices,
-                        &mut graph,
-                        source,
                         &correlator.left,
                         "correlator left input",
                     )?;
                     let right_schemas = processor_input_schemas(
                         validation,
                         &indices,
-                        &mut graph,
-                        source,
                         &correlator.right,
                         "correlator right input",
                     )?;
                     validate_correlator_input_sides_do_not_overlap(domain, identifier, correlator)?;
 
-                    add_processor_output_edges(
+                    ensure_processor_output_relays(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &correlator.output_routes,
                     )?;
 
-                    add_correlation_timeout_action_edges(
+                    ensure_correlation_timeout_relay(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &correlator.timeout_policy.left,
                     )?;
-                    add_correlation_timeout_action_edges(
+                    ensure_correlation_timeout_relay(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &correlator.timeout_policy.right,
                     )?;
 
@@ -1190,24 +1100,13 @@ impl DomainState {
                             branch_schema,
                         )?;
                     }
-                    add_output_error_arm_edges(
-                        domain,
-                        identifier,
-                        models,
-                        &indices,
-                        &mut graph,
-                        source,
-                        &correlator.output_routes,
-                    )?;
                 }
                 Model::Reorderer(reorderer) => {
-                    add_processor_output_edges(
+                    ensure_processor_output_relays(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &reorderer.output_routes,
                     )?;
 
@@ -1230,8 +1129,6 @@ impl DomainState {
                     let input_schemas = processor_input_schemas(
                         validation,
                         &indices,
-                        &mut graph,
-                        source,
                         &reorderer.from,
                         "reorderer input",
                     )?;
@@ -1267,15 +1164,6 @@ impl DomainState {
                         "reorderer flow",
                         ProcessorOutputSchemaCompatibility::Compatible,
                     )?;
-                    add_output_error_arm_edges(
-                        domain,
-                        identifier,
-                        models,
-                        &indices,
-                        &mut graph,
-                        source,
-                        &reorderer.output_routes,
-                    )?;
                 }
                 Model::Junction(junction) => {
                     ensure_processor_output_flush_policies(
@@ -1283,21 +1171,17 @@ impl DomainState {
                         identifier,
                         &junction.output_routes,
                     )?;
-                    add_processor_output_edges(
+                    ensure_processor_output_relays(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &junction.output_routes,
                     )?;
 
                     let input_schemas = processor_input_schemas(
                         validation,
                         &indices,
-                        &mut graph,
-                        source,
                         &junction.from,
                         "junction input",
                     )?;
@@ -1333,24 +1217,13 @@ impl DomainState {
                         "junction flow",
                         ProcessorOutputSchemaCompatibility::Equal,
                     )?;
-                    add_output_error_arm_edges(
-                        domain,
-                        identifier,
-                        models,
-                        &indices,
-                        &mut graph,
-                        source,
-                        &junction.output_routes,
-                    )?;
                 }
                 Model::WindowProcessor(window_processor) => {
-                    add_processor_output_edges(
+                    ensure_processor_output_relays(
                         domain,
                         identifier,
                         models,
                         &indices,
-                        &mut graph,
-                        source,
                         &window_processor.output_routes,
                     )?;
 
@@ -1369,8 +1242,6 @@ impl DomainState {
                     let input_schemas = processor_input_schemas(
                         validation,
                         &indices,
-                        &mut graph,
-                        source,
                         &window_processor.from,
                         "window processor input",
                     )?;
@@ -1406,15 +1277,6 @@ impl DomainState {
                         &input_schemas,
                         branch_schema,
                     )?;
-                    add_output_error_arm_edges(
-                        domain,
-                        identifier,
-                        models,
-                        &indices,
-                        &mut graph,
-                        source,
-                        &window_processor.output_routes,
-                    )?;
                 }
                 Model::Emitter(emitter) => {
                     validate_emitter_publishing_contract(domain, identifier, models, emitter)?;
@@ -1425,8 +1287,6 @@ impl DomainState {
                             models,
                         },
                         &indices,
-                        &mut graph,
-                        source,
                         &emitter.from,
                         "emitter input",
                     )?;
@@ -1690,11 +1550,14 @@ impl DomainState {
                     }
                 }
             }
-            if let Some(arms) = model.node_error_arms() {
-                add_error_arm_edges(
-                    domain, identifier, models, &indices, &mut graph, source, arms,
-                )?;
+            RelayEdgeSite {
+                domain,
+                identifier,
+                models,
+                indices: &indices,
+                node: source,
             }
+            .add_edges(&mut graph, model)?;
             validate_model_error_arms(domain, identifier, models, model)?;
         }
 
@@ -1703,8 +1566,8 @@ impl DomainState {
                 domain: domain.as_str().to_string(),
             }));
         }
-        // Every edge data travels is in place: routes, error routes and correlation timeouts were
-        // added with each node above, and so were its reads of materialized state.
+        // Every edge data travels is in place: each node above was joined to every relay its Model
+        // reads and writes.
         if let Some(graph_loop) = find_graph_loop(&graph) {
             return Err(Report::new(RegistryError::GraphLoop {
                 domain: domain.clone(),

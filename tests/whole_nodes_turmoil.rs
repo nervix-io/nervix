@@ -25,8 +25,8 @@ use std::{
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::{
-    Client, CommandOutcome, ConnectOptions, EmitterConsumer, Producer, ProducerOutcome,
-    SubmissionId,
+    Client, CommandOutcome, ConnectOptions, DomainClockEvent, EmitterConsumer, Producer,
+    ProducerOutcome, SubmissionId,
 };
 use nervix_client_wire::{
     CellView, Leadership, StateInspectionPage, StateInspectionResult, StateInspectionUnit,
@@ -199,6 +199,40 @@ fn whole_nodes_reassign_a_clock_when_a_lease_recovers_or_a_new_leader_wins() {
             .assured("the simulation provisions node directories and certificates")
             .run(run, Check::ClockWrite)
     });
+}
+
+#[test]
+fn whole_nodes_attach_a_receiver_registered_while_its_clock_authority_catches_up() {
+    for (fault, plan) in [
+        (
+            AttachmentFault::LinkBreak,
+            "hold the clock authority before it installs a started clock while a receiver \
+             registers, sever the link between them, let the authority install the clock, then \
+             mend the link",
+        ),
+        (
+            AttachmentFault::Reassignment,
+            "hold the clock authority before it installs a started clock while a receiver \
+             registers, then record a departed owner so the leader moves the clock",
+        ),
+        (
+            AttachmentFault::ReceiverRestart,
+            "hold the clock authority before it installs a started clock while a receiver \
+             registers, restart the receiver as a new run, then let the authority install the \
+             clock",
+        ),
+    ] {
+        Scenario {
+            name: plan,
+            fault_plan: plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::ClockAttachment(fault))
+        });
+    }
 }
 
 #[test]
@@ -380,6 +414,19 @@ enum Check {
     BackupOwnerDeparture,
     Barrier(BarrierFault),
     BranchFollowing,
+    ClockAttachment(AttachmentFault),
+}
+
+/// What a receiver meets while its clock authority keeps its attachment until it installs the clock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttachmentFault {
+    /// The link between the receiver and the authority breaks while the attachment is kept, and
+    /// returns after the authority installed the clock.
+    LinkBreak,
+    /// The leader moves the clock to another owner while the authority keeps the attachment.
+    Reassignment,
+    /// The receiver restarts as a new run while the authority keeps its predecessor's attachment.
+    ReceiverRestart,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -578,7 +625,8 @@ impl Fixture {
             | Check::Placement
             | Check::OneWayLoss(_)
             | Check::Barrier(_)
-            | Check::BranchFollowing => run.simulate_with_control(setup, move |simulation| {
+            | Check::BranchFollowing
+            | Check::ClockAttachment(_) => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                     fault.apply(simulation, &controls);
                     applied
@@ -773,6 +821,17 @@ async fn exercise(
                 [&first, &second, &third],
                 faults,
                 pauses,
+                leader,
+                fault,
+            )
+            .await;
+        }
+        Check::ClockAttachment(fault) => {
+            return clock_attachment_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
                 leader,
                 fault,
             )
@@ -1000,6 +1059,129 @@ async fn clock_write_fault_plan(
     trace.record(
         "observer",
         "a different leader committed the second clock move",
+    );
+    Ok(())
+}
+
+/// How soon after the event that lets it through the receiver's first tick must arrive. A kept
+/// attachment the event lost would leave the receiver without ticks until a committed change
+/// replaced its request, which none of the plans makes.
+const FIRST_TICK_BOUND: Duration = Duration::from_secs(10);
+
+/// Starts a paced domain while the node that is to produce its ticks is held before it installs
+/// the clock, so the other nodes install the clock first and their attachments find the authority
+/// behind. A receiver's session follows the clock; after `fault`, the receiver's first tick must
+/// follow the event that lets it through within [`FIRST_TICK_BOUND`].
+async fn clock_attachment_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; 3],
+    faults: &mpsc::Sender<FaultRequest>,
+    pauses: &ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+    fault: AttachmentFault,
+) -> io::Result<()> {
+    const CLOCK: &str = "registered_clock";
+    let domain = DomainName::parse(CLOCK).assured("the fixture domain name is valid");
+    pauses.hold_domain_clock_authority_installation(CLOCK);
+    let client = sessions[0];
+    command(
+        client,
+        "CREATE PACED DOMAIN registered_clock WITH PERIOD 100ms SKEW 10ms;",
+    )
+    .await?;
+    client.set_domain(Some(domain.clone())).await;
+    command(client, "START AT '2026-01-01T00:00:00Z' TIME RATE 1.0;").await?;
+    let authority = timeout(
+        READY,
+        pauses.wait_for_domain_clock_authority_installation_hold(CLOCK),
+    )
+    .await
+    .map_err(|_| io::Error::other("the clock authority never reached its installation"))?;
+    let authority_host = host_name(&authority)?;
+    let (receiver_host, receiver) = NODES
+        .into_iter()
+        .zip(sessions)
+        .find(|(host, _)| *host != authority_host)
+        .assured("two of three nodes receive the authority's ticks");
+    receiver
+        .attach_domain_clock(domain.clone())
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    // The receiver's node asks the held authority once it installed the clock, as its session's
+    // attachment waits for; a simulated second lets that request arrive.
+    sleep(Duration::from_secs(1)).await;
+    trace.record(
+        "observer",
+        format!("{receiver_host} follows a clock {authority_host} has not installed"),
+    );
+    // A restarted receiver's node is served by a new session; the others keep this one.
+    let mut restarted = None;
+    let released = match fault {
+        AttachmentFault::LinkBreak => {
+            request(faults, Fault::Sever(authority_host, receiver_host)).await?;
+            pauses.release_domain_clock_authority_installation(CLOCK);
+            sleep(Duration::from_secs(1)).await;
+            request(faults, Fault::Mend(authority_host, receiver_host)).await?;
+            Instant::now()
+        }
+        AttachmentFault::Reassignment => {
+            pauses
+                .assign_clock_to_departed_node(&leader, domain.clone())
+                .await
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            timeout(READY, pauses.wait_for_live_clock_owner(&leader, &domain))
+                .await
+                .map_err(|_| {
+                    io::Error::other("the leader never moved the clock to a live owner")
+                })?;
+            pauses.release_domain_clock_authority_installation(CLOCK);
+            Instant::now()
+        }
+        AttachmentFault::ReceiverRestart => {
+            // The preceding run stops with its files, as the other restart plans stop a node, so
+            // the new run opens them.
+            request(faults, Fault::Crash(receiver_host)).await?;
+            request(faults, Fault::Restart(receiver_host)).await?;
+            let session = ready(receiver_host).await?;
+            session.set_domain(Some(domain.clone())).await;
+            session
+                .attach_domain_clock(domain.clone())
+                .await
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            // The new run asks the held authority once it installed the clock again; a simulated
+            // second lets that request replace its predecessor's.
+            sleep(Duration::from_secs(1)).await;
+            restarted = Some(session);
+            pauses.release_domain_clock_authority_installation(CLOCK);
+            Instant::now()
+        }
+    };
+    let watcher = match &restarted {
+        Some(session) => session,
+        None => receiver,
+    };
+    timeout(FIRST_TICK_BOUND, async {
+        loop {
+            match watcher.next_domain_clock_event().await {
+                Ok(DomainClockEvent::Ticked(_)) => return Ok(()),
+                Ok(_) => {}
+                Err(report) => return Err(io::Error::other(report.into_error())),
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other(format!(
+            "{receiver_host} received no tick within {FIRST_TICK_BOUND:?} of the release"
+        ))
+    })??;
+    eprintln!(
+        "{receiver_host}'s first tick followed the release after {:?}",
+        released.elapsed()
+    );
+    trace.record(
+        "observer",
+        format!("{receiver_host} received its first tick after the release"),
     );
     Ok(())
 }

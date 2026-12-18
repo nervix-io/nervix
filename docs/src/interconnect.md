@@ -674,6 +674,8 @@ carries both the schema fingerprint and an `InferencerModelFingerprint`; checkpo
 catalog pages, fetches and acknowledgements retain that exact identity. The native frame records
 the revision, branch incarnation, tensor shapes and float bits. The interconnect moves the opaque
 bounded frame through the existing snapshot bulk quota; the inferencer codec validates its shape.
+A deduplicator checkpoint records the incarnation of the branch its keys belong to, which the
+deduplicator codec reads, so nodes that exchange one also agree on that shape.
 The current fingerprint also covers materialized inspection page requests and their typed
 descriptors, so checkpoint identity and inspection operations advance as one wire contract. It also
 covers processor state pages whose sections name every one of their bounded bodies, the drain
@@ -1096,7 +1098,13 @@ operation's domain semantics.
    producer whose next chunk is slow is busy: the stream waits for either for as long as the
    connection under it lives, as [Liveness And Deadlines](#liveness-and-deadlines) states.
 4. **Ordered duplex stream.** Each direction sends length-prefixed, validated frames in order and
-   may close independently. A link bound to dialing, a client producer link or consumer stream,
+   may close independently. A frame whose bytes fit one 16 KiB HTTP/2 DATA frame beside its
+   four-byte length prefix crosses in exactly one, the prefix first, when the writer holds the
+   frame's only handle: the writer moves the bytes behind the prefix under the frame's own charge,
+   so a small frame costs both nodes one DATA frame rather than two. A larger frame, or one whose
+   bytes another holder shares, sends its prefix in a DATA frame of its own and its bytes, uncopied,
+   in DATA frames of at most 16 KiB. The reader reassembles frames from whatever DATA frames carry
+   them. A link bound to dialing, a client producer link or consumer stream,
    opens within the connection-setup budget; any other stream opens under the liveness of its peer
    alone. An idle established stream is valid; the owning protocol sets the timers it defines for
    answers it is awaiting, as Raft does for its append stream. The initiator's sender reports when the peer's flow control last accepted its
@@ -1268,6 +1276,15 @@ already govern. It is not liveness: it changes no health verdict, availability v
 decision, and it arms no timer. A connection whose peer sent a GOAWAY still counts as able to take a
 request until it closes, although every new request on it fails at once; a request sent again over
 such a link waits out the retry back-off below, so it never loops on it.
+
+The runs the connections bound follow the same rule. `Transport::peer_run` reads the run of a
+member its latest authenticated connection bound, and `Transport::target_is_live` whether the live
+membership the node gave the transport lists the member. `Transport::subscribe_peer_runs` wakes at
+each republication of those runs: a connection binding a run, a newer one included, and each live
+membership the transport is given. A waiter marks it seen with `PeerRunChanges::mark_seen` before it
+reads them, so a change after the read wakes it. [Domain clock delivery](#domain-clock-progress)
+ends an attachment on these runs and Raft membership, and resumes a delivery when the live
+membership lists its receiver again, never on gossip.
 
 ### Sending A Request Again
 
@@ -3073,21 +3090,30 @@ its local installed-clock phase reaches that revision, ahead of graph readiness,
 attachment after a newer installation or authority reassignment. A receiver whose graph preparation
 waits on a departed node can therefore still receive progress.
 
-The authority checks the authenticated node name, live incarnation, addressed fence and installed
-revision. The typed receipt distinguishes acceptance, a foreign target, an unavailable target, a
-superseded authority and a stale revision. Equal repeated requests are idempotent; a newer
-attachment cancels the preceding delivery lifetime, and an older request from the same receiver
-incarnation cannot replace it. A replacement incarnation inherits no installed revision from its
-predecessor and must meet the authority's minimum revision. A reassigned authority begins without
-targets. Accepted attachments intersected with effective availability select delivery tasks; a
-newly attached or reconnected target receives the newest retained frontier. Inactive attachment
-metadata is bounded by current members and live joiners, one incarnation per node name, and holds
-no delivery task or pending report.
+The authority checks the authenticated node name, addressed fence and installed revision. The
+request's own connection proves the receiver's run: the authority keeps that connection's process
+epoch with the attachment and reads no gossip or availability view. The typed receipt distinguishes
+acceptance, registration, a foreign target, a superseded target, a superseded authority and a stale
+revision. Registration answers a request that names a revision newer than the one the authority last
+installed its clocks for, or addresses a clock committed to the authority that it does not run yet,
+while the authority holds no clock at the addressed fence: the authority keeps it, at most one per
+receiver node and domain, and accepts it itself once it runs a matching clock, or drops it once its
+installation shows it cannot. Every other
+answer is final, so the receiver never asks again while its request stands. Equal repeated requests
+are idempotent; a newer attachment cancels the preceding delivery lifetime, and an older request
+from the same receiver incarnation cannot replace it. A replacement incarnation inherits no
+installed revision from its predecessor and must meet the authority's minimum revision. A
+reassigned authority begins without targets. Every accepted attachment has a delivery task, and a
+newly attached or reconnected target receives the newest retained frontier. A delivery waits while
+its receiver's run is not connected or membership does not list it live. Another connected run of
+the receiver's node ends the attachment, and so does membership no longer listing the node while no
+run of it is connected. Attachment metadata is bounded by current members and connected joiners, one
+incarnation per node name.
 
-An attachment accepted while the producer reads availability invalidates that observation before
-it can prune targets. A delayed handler also cannot replace an accepted newer receiver incarnation
-using a preceding availability view. These checks keep an accepted attachment alive without asking
-its receiver to retry an already successful request.
+An attachment accepted while the producer reads membership and the interconnect's runs invalidates
+that observation before it can prune targets. A delayed handler also cannot replace an accepted
+newer receiver incarnation. These checks keep an accepted attachment alive without asking its
+receiver to send an already successful request again.
 
 This includes retries whose preceding acceptance reply was lost: the first duplicate overlapping
 the observation invalidates it without replacing its lifetime. Later duplicates in that read, and
@@ -3096,11 +3122,10 @@ duplicates outside a read, send no redundant notification.
 A progress request that fails on the way is sent again with the newest frontier, as [Sending A
 Request Again](#sending-a-request-again) describes: as soon as a connection to its receiver can
 carry it, or after the retry back-off while the connection that carried the failure stays, and the
-end of the receiver's run ends it. A failed attachment waits
-`--control-plane-domain-clock-progress-retry-interval`, 200 milliseconds by default, before the
-receiver sends the current attachment again. Replacement and authority shutdown cancel both active
-requests and their waits. Revision installation reaches the authority directly through attachment;
-gossip supplies membership and availability.
+end of the receiver's run ends it. An attachment that fails on the way is sent again the same way,
+and nothing else sends it again: an attachment the authority cannot accept yet is registered, not
+asked again. Replacement and authority shutdown cancel both active requests and their waits.
+Revision installation reaches the authority directly through attachment.
 
 The authority retains the authenticated receiver transport's process epoch with its attachment.
 Each progress request checks that epoch on the selected connection lease before sending, so a
@@ -3764,6 +3789,30 @@ selected on both builders. Larger configured receive windows permit more frames 
 The retry jitter varies every pause of the retry back-off downward within the declared fraction,
 never above its ceiling. Its default of zero consumes no random draws and preserves the current
 retry schedule.
+
+Both builders switch off h2's budget for small DATA frames. At its default, half the connection
+window, that budget closes the whole connection with `ENHANCE_YOUR_CALM` (`too_many_data_frames`)
+once the framing overhead of the small frames h2 holds unread passes it, so a serving node that
+falls behind on a client consumer's smallest-bound delivery chunks would lose every stream of the
+connection. Switching it off is a fixed contract: HTTP/2 flow control alone bounds what a node holds
+unread from another node. The receive windows bound those bytes, and the frames too, since every
+frame the budget counts carries at least one byte; h2 keeps one bookkeeping entry for each frame it
+holds, so those entries follow the same bound. A peer that sends past a window ends the connection
+with `FLOW_CONTROL_ERROR` before the budget counts the frame, so a budget could stop only frames the
+windows admitted, such as a slow reader's backlog from a live, healthy peer. A slow or stopped
+reader on a live peer therefore costs time only, as [Liveness And Deadlines](#liveness-and-deadlines)
+requires. h2 takes the budget as a byte count with no way to switch it off, so the builders pass the
+largest count it accepts.
+
+Both builders also set h2's limit on empty DATA frames that do not end their stream to zero, a
+fixed contract: no interconnect writer sends one. Every writer sends bytes only once flow control
+grants it credit, and sends an empty DATA frame only to end its stream, which h2 does not count. h2
+lets each stream send one such frame uncounted when it opens and again after each nonempty DATA
+frame, counts every other one over the connection's life, including any on a stream it discards,
+and closes the connection with `ENHANCE_YOUR_CALM` once the count passes the limit. A peer that
+breaks the interconnect's framing therefore loses its connection at the first frame h2 counts. The
+frames carry no bytes, so flow control does not bound how many a peer sends, and the limit is never
+switched off.
 
 Liveness uses the running committed unavailability policy. Existing connections receive an
 update through the primitive watch channel; an outstanding ping stays outstanding while its

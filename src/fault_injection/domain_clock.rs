@@ -1,24 +1,44 @@
 //! Holding and refusing domain clock work: progress before delivery, a mapping's initial elapsed
-//! wall time, and a leader's authority proposals.
+//! wall time, a leader's authority proposals, an authority's installation of a clock and the clock
+//! an emitter reads.
 //!
 //! Layer: test harness, outside the product layer order.
 //!
 //! - **Owns.** Domain- and node-scoped holds of an authority's progress before its delivery, a
-//!   domain's initial elapsed wall time, and node-scoped refusals of an authority proposal.
+//!   domain's initial elapsed wall time, node-scoped refusals of an authority proposal, and through
+//!   its submodules the holds of an authority about to install a clock and the withdrawal of the
+//!   clock a running emitter reads.
 //! - **Depends on.** Typed domain and node names, the test consensus probe and pause primitive.
 //! - **Must not know.** Authority selection or how the runtime installs a clock.
 
+mod authority_installation;
+mod emitter_clock;
+
 use std::time::Duration;
 
+use ahash::RandomState;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{ConsensusError, Proposer, WritableTenure};
 use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, DomainName};
-use nervix_primitives::sync::{
-    Arc, CancellationToken,
-    atomic::{AtomicUsize, Ordering},
+use nervix_primitives::{
+    collections::DashMap,
+    sync::{
+        Arc, CancellationToken,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use super::{FaultInjection, TestPause};
+
+/// The state of the scenarios that hold a clock authority before it installs a domain's clock, or
+/// withdraw the clock a running emitter reads and install it again.
+#[derive(Debug, Default)]
+pub(super) struct DomainClockHooks {
+    /// The clock each running emitter bound, by emitter name.
+    emitter_clocks: DashMap<String, emitter_clock::EmitterClock, RandomState>,
+    /// Domain-scoped holds of the clock controller about to install a domain's clock.
+    authority_installations: authority_installation::ClockAuthorityInstallationHolds,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct DomainClockProgressPausePoint {

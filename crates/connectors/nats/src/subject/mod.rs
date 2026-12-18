@@ -800,22 +800,23 @@ mod tests {
     }
 
     /// A core emitter publishing to subject `events` through the server at `addr`, with the client
-    /// entries `config` adds to its address.
+    /// entries `config` adds to its address. Its `max_message_size` is 1 MiB unless `config` sets
+    /// it.
     async fn core_emitter(addr: &str, config: &[(&str, &str)]) -> NatsSubjectEmitter {
         let policy = ParsedRetryPolicy {
             backoff: Duration::from_millis(50),
             max_backoff: Duration::from_millis(200),
         };
-        let mut entries = vec![
-            ClientConfigEntry {
-                key: "addr".to_string(),
-                value: addr.to_string(),
-            },
-            ClientConfigEntry {
+        let mut entries = vec![ClientConfigEntry {
+            key: "addr".to_string(),
+            value: addr.to_string(),
+        }];
+        if !config.iter().any(|(key, _)| *key == "max_message_size") {
+            entries.push(ClientConfigEntry {
                 key: "max_message_size".into(),
                 value: "1048576".into(),
-            },
-        ];
+            });
+        }
         for (key, value) in config {
             entries.push(ClientConfigEntry {
                 key: (*key).to_string(),
@@ -1127,6 +1128,7 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_core_write_does_not_deliver_a_record_its_failed_connection_discarded() {
         const PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+        const PAYLOAD_LIMIT: &str = "16777216";
         let server = ScriptedServer::with_receive_buffer(4_096).await;
         let addr = server.addr();
         let script = nervix_primitives::task::spawn(async move {
@@ -1136,7 +1138,8 @@ mod tests {
             connection.end().await;
             server.accept(PAYLOAD_BYTES).await
         });
-        let mut connector = core_emitter(&addr, &[]).await;
+        // The client takes the 16 MiB the server announces, which a 1 MiB client would refuse.
+        let mut connector = core_emitter(&addr, &[("max_message_size", PAYLOAD_LIMIT)]).await;
         let mut payload = vec![b'x'; PAYLOAD_BYTES];
         payload[..9].copy_from_slice(b"discarded");
 
@@ -1180,6 +1183,7 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_core_finish_does_not_certify_records_its_failed_connection_discarded() {
         const PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+        const PAYLOAD_LIMIT: &str = "16777216";
         let server = ScriptedServer::with_receive_buffer(4_096).await;
         let addr = server.addr();
         let (end, ended) = nervix_primitives::sync::oneshot::channel();
@@ -1193,7 +1197,15 @@ mod tests {
             connection.end().await;
             server.accept(PAYLOAD_BYTES).await
         });
-        let mut connector = core_emitter(&addr, &[("timeout_ms", WRITE_TIMEOUT_MS)]).await;
+        // The client takes the 16 MiB the server announces, which a 1 MiB client would refuse.
+        let mut connector = core_emitter(
+            &addr,
+            &[
+                ("timeout_ms", WRITE_TIMEOUT_MS),
+                ("max_message_size", PAYLOAD_LIMIT),
+            ],
+        )
+        .await;
         let mut payload = vec![b'x'; PAYLOAD_BYTES];
         payload[..9].copy_from_slice(b"discarded");
         let outcome = bounded(connector.publish(vec![record(0, &payload, &[])]))

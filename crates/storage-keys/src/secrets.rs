@@ -7,7 +7,7 @@
 //!   crypto boundary's fixed-width secrets.
 //! - **Must not know.** Key semantics, generations, adoption rules or runtime policy.
 
-use std::{io, path::Path};
+use std::{fmt, io, path::Path};
 
 use base64::Engine as _;
 use error_stack::{Report, Result};
@@ -55,12 +55,64 @@ fn unreadable(error: io::Error) -> Report<Unavailability> {
     Report::new(error).change_context(class)
 }
 
+/// The maintained decoder's refusal of a secret's base64 text, described by where the text went
+/// wrong and never by its characters.
+///
+/// The decoder's own message names the offending byte, which can be a character of a nearly valid
+/// secret, so this cause renders and debugs without it, and offers no source that would.
+struct MalformedBase64(base64::DecodeSliceError);
+
+impl fmt::Display for MalformedBase64 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            base64::DecodeSliceError::DecodeError(base64::DecodeError::InvalidByte(offset, _)) => {
+                write!(
+                    formatter,
+                    "a character outside standard base64 at offset {offset}"
+                )
+            }
+            base64::DecodeSliceError::DecodeError(base64::DecodeError::InvalidLength(length)) => {
+                write!(
+                    formatter,
+                    "{length} base64 symbols, a length no base64 text has"
+                )
+            }
+            base64::DecodeSliceError::DecodeError(base64::DecodeError::InvalidLastSymbol(
+                offset,
+                _,
+            )) => write!(
+                formatter,
+                "a last symbol at offset {offset} that no whole number of bytes encodes to"
+            ),
+            base64::DecodeSliceError::DecodeError(base64::DecodeError::InvalidPadding) => {
+                formatter.write_str("padding other than standard base64's")
+            }
+            base64::DecodeSliceError::OutputSliceTooSmall => {
+                write!(formatter, "more than the base64 of {SECRET_LEN} bytes")
+            }
+        }
+    }
+}
+
+impl fmt::Debug for MalformedBase64 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "MalformedBase64({self})")
+    }
+}
+
+impl std::error::Error for MalformedBase64 {}
+
 /// Decode standard base64 holding exactly one 32-byte secret.
 fn decode(text: &[u8]) -> Result<SecretBytes<SECRET_LEN>, Unavailability> {
     let mut scratch = Zeroizing::new([0_u8; DECODE_SCRATCH_LEN]);
-    let length = base64::engine::general_purpose::STANDARD
-        .decode_slice(text, &mut *scratch)
-        .map_err(|error| Report::new(error).change_context(Unavailability::InvalidMaterial))?;
+    let length = match base64::engine::general_purpose::STANDARD.decode_slice(text, &mut *scratch) {
+        Ok(length) => length,
+        Err(error) => {
+            return Err(
+                Report::new(MalformedBase64(error)).change_context(Unavailability::InvalidMaterial)
+            );
+        }
+    };
     if length != SECRET_LEN {
         return Err(Report::new(Unavailability::InvalidMaterial)
             .attach_printable(format!("decodes to {length} bytes, not {SECRET_LEN}")));
@@ -86,11 +138,7 @@ pub(crate) async fn resolve(
     source: SecretSource,
 ) -> Result<SecretBytes<SECRET_LEN>, Unavailability> {
     match source {
-        SecretSource::Base64(mut text) => {
-            let decoded = decode(text.as_bytes());
-            text.zeroize();
-            decoded
-        }
+        SecretSource::Base64(text) => decode(text.as_bytes()),
         SecretSource::Env(name) => {
             let Some(value) = std::env::var_os(&name) else {
                 return Err(Report::new(Unavailability::SourceUnreachable)
@@ -197,7 +245,7 @@ mod tests {
         let directory = tempfile::tempdir().assured("a temporary directory");
         let expected: [u8; 32] =
             std::array::from_fn(|index| u8::try_from(index).assured("32 indexes fit a byte"));
-        let inline = resolve(SecretSource::Base64(SECRET_TEXT.to_owned())).await;
+        let inline = resolve(SecretSource::Base64(Zeroizing::new(SECRET_TEXT.to_owned()))).await;
         assert_eq!(bytes(inline), Some(expected));
 
         for ending in ["", "\n", "\r\n"] {
@@ -232,7 +280,7 @@ mod tests {
             "",
         ] {
             assert_eq!(
-                class(resolve(SecretSource::Base64(invalid.to_owned())).await),
+                class(resolve(SecretSource::Base64(Zeroizing::new(invalid.to_owned()))).await),
                 Some(Unavailability::InvalidMaterial),
                 "{invalid:?}"
             );

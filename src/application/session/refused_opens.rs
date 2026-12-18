@@ -93,6 +93,8 @@ pub(in crate::application) enum SubscriptionRefusalCause {
     Passed,
     /// This node has not installed the relay yet: this node's local application progress.
     LocalInstallation,
+    /// A live node was still applying the revision: readiness of that revision or a later one.
+    RuntimeRevision { revision: u64 },
 }
 
 /// What a refused subscription names and why it may open later.
@@ -118,9 +120,12 @@ pub(in crate::application) trait RefusalSources:
 
     /// Resolves once membership no longer lists `owner` as live.
     fn owner_left(&self, owner: ClusterNodeName) -> impl Future<Output = ()> + Send + 'static;
+
+    /// Resolves once every live node reports `revision` or a later revision ready.
+    fn runtime_revision_ready(&self, revision: u64) -> impl Future<Output = ()> + Send;
 }
 
-/// The publications every refusal cause reads, subscribed to before an open is judged.
+/// Common publications for refusal causes, subscribed to before an open is judged.
 pub(in crate::application) struct CommonRefusalInputs {
     /// The committed schedule's revision.
     pub(in crate::application) schedule: watch::Receiver<u64>,
@@ -139,7 +144,7 @@ pub(in crate::application) struct EndpointRefusalInputs {
     pub(in crate::application) released: watch::Receiver<()>,
 }
 
-/// What a refused subscription's causes read, subscribed to before it is judged.
+/// The subscriptions to changes that can clear a refusal after the open is judged.
 pub(in crate::application) struct SubscriptionRefusalInputs {
     pub(in crate::application) common: CommonRefusalInputs,
     /// This node's local application progress.
@@ -227,6 +232,9 @@ impl SubscriptionRefusalInputs {
             SubscriptionRefusalCause::Passed => {}
             SubscriptionRefusalCause::LocalInstallation => {
                 changed(&mut self.local_progress).await;
+            }
+            SubscriptionRefusalCause::RuntimeRevision { revision } => {
+                sources.runtime_revision_ready(revision).await;
             }
         }
     }
@@ -459,6 +467,11 @@ impl RefusalSources for SessionServiceImpl {
     fn owner_left(&self, owner: ClusterNodeName) -> impl Future<Output = ()> + Send + 'static {
         let interconnect = self.inner.interconnect.clone();
         async move { interconnect.target_left(&owner).await }
+    }
+
+    fn runtime_revision_ready(&self, revision: u64) -> impl Future<Output = ()> + Send {
+        self.barrier_node()
+            .wait_until_runtime_revision_ready(revision)
     }
 }
 

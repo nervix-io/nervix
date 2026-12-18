@@ -197,6 +197,12 @@ const NATS_CONNECTION_RECEIVE_BUFFER: DeclaredBuffer = DeclaredBuffer {
     },
 };
 
+/// What a server's announcement does to a client whose own receive limit is smaller.
+const NATS_ANNOUNCED_LIMIT: &str = "A server that announces a larger max_payload than the \
+                                    client's max_message_size, when a connection opens or later \
+                                    on an open connection, is refused, and the instance using the \
+                                    client stops with a client error naming both sizes.";
+
 /// What the connector of a NATS SUBJECT ingestor holds and how long it waits.
 const NATS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
@@ -229,7 +235,7 @@ const NATS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             ),
         },
     ],
-    driver_limits: &[],
+    driver_limits: &[NATS_ANNOUNCED_LIMIT],
 };
 
 /// What the connector of a NATS SUBJECT emitter holds and how long it waits.
@@ -261,7 +267,10 @@ const NATS_SUBJECT_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
     ],
-    driver_limits: &["Messages above the server's max_payload are rejected."],
+    driver_limits: &[
+        "Messages above the server's max_payload are rejected.",
+        NATS_ANNOUNCED_LIMIT,
+    ],
 };
 
 /// What a JetStream emitter holds while it awaits publication acknowledgements.
@@ -301,7 +310,10 @@ const NATS_STREAM_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Clause("ACK TIMEOUT"),
         },
     ],
-    driver_limits: &["Messages above the server's max_payload are rejected."],
+    driver_limits: &[
+        "Messages above the server's max_payload are rejected.",
+        NATS_ANNOUNCED_LIMIT,
+    ],
 };
 
 impl IngestorDeclaration for NatsSubjectIngestor {
@@ -542,6 +554,7 @@ const NATS_STREAM_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
          statuses, so a pull request asks for at most 2^61 - 3 deliveries.",
         "The release waits share one timeout_ms if set. Loss of the original connection also ends \
          the release.",
+        NATS_ANNOUNCED_LIMIT,
     ],
 };
 
