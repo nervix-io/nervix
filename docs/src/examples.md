@@ -71,9 +71,11 @@ after output finalization and route filtering.
 ## Transforming projection
 
 ```plexus
+CREATE SCHEMA notification_key (tenant STRING, event_id STRING);
+
 CREATE DEDUPLICATOR project_notifications
   FROM notifications WHERE input.active
-  DEDUPLICATE ON input.tenant, input.event_id
+  DEDUPLICATE ON SCHEMA notification_key INHERIT tenant, event_id
   MAX TIME 10m
   PARAMETRIZED BY by_tenant
   TO projected_notifications

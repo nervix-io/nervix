@@ -216,6 +216,9 @@ impl CommandOutcome {
         match &self.disposition {
             CommandDisposition::NotLeader(redirect) => Routing::for_redirect(redirect),
             CommandDisposition::TransactionDetached { .. } => Routing::Detached,
+            CommandDisposition::OutcomeUnknown(wire::UnknownOutcomeCause::LeadershipLost) => {
+                Routing::AwaitLeader(LeaderRetryCause::UnknownOutcome)
+            }
             CommandDisposition::OutcomeUnknown(_) => Routing::AwaitOutcome,
             CommandDisposition::Completed { .. }
             | CommandDisposition::Failed
@@ -365,6 +368,16 @@ fn shifted_span(span: SourceSpan, offset: usize) -> Option<SourceSpan> {
     Some(shifted)
 }
 
+/// What a refusal establishes about the leadership needed to retry it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeaderRetryCause {
+    /// The serving node reports no usable route. A fresh announcement is needed.
+    Election,
+    /// The serving node reports an uncertain outcome. A different leader previously announced
+    /// by this exchange can already help recover it.
+    UnknownOutcome,
+}
+
 /// What a reply asks of the client before the request it answers is complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Routing<'a> {
@@ -372,25 +385,24 @@ pub(crate) enum Routing<'a> {
     Complete,
     /// The leader serves the request at this URI: move the session there and send it again.
     Redirect(&'a Url),
-    /// No leader is known, or it advertises no session URI: wait for the election to settle and
-    /// send the request again.
-    AwaitElection,
+    /// A new leader or a write readiness notice lets the client send the same request again.
+    AwaitLeader(LeaderRetryCause),
     /// The node serving the session holds no binding for its transaction. Attaching the
     /// transaction again restores the binding there, after which the command can run.
     Detached,
     /// The command was durably admitted and its outcome is not known yet. Sending it again with
-    /// the same execution reference recovers the outcome.
+    /// the same execution reference recovers the outcome. There is no session notice for it.
     AwaitOutcome,
 }
 
 impl<'a> Routing<'a> {
     pub(crate) fn for_redirect(redirect: &'a LeaderRedirect) -> Self {
         let Some(leader) = &redirect.leader else {
-            return Self::AwaitElection;
+            return Self::AwaitLeader(LeaderRetryCause::Election);
         };
         match &leader.grpc_uri {
             Some(uri) => Self::Redirect(uri),
-            None => Self::AwaitElection,
+            None => Self::AwaitLeader(LeaderRetryCause::Election),
         }
     }
 

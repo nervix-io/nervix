@@ -41,8 +41,43 @@ fn redacted_cells(world: &mut ScenarioWorld, field: String, section_name: String
 
 #[then(expr = "the last deduplicator state dates every visible key")]
 fn seen_times(world: &mut ScenarioWorld) {
+    assert_seen_times(world, "seen_at");
+}
+
+#[then(expr = "the last deduplicator state has {int} null cells in column {string}")]
+fn null_key_cells(world: &mut ScenarioWorld, expected: usize, column: String) {
+    let StateInspectionResult::Page(page) = &last_state(world).result else {
+        panic!("the fixture is a page");
+    };
+    let sections = page.units.iter().flat_map(|unit| &unit.sections);
+    let mut actual = 0;
+    for keys in sections.filter(|section| section.name == "keys") {
+        let index = keys
+            .schema
+            .fields
+            .iter()
+            .position(|field| field.name.as_str() == column)
+            .assured("the key schema declares this column");
+        assert!(keys.schema.fields[index].optional);
+        for frame in &keys.frames {
+            actual += frame
+                .batch()
+                .rows()
+                .filter(|row| matches!(row.get(index), Some(CellView::Null)))
+                .count();
+        }
+    }
+    assert_eq!(actual, expected);
+}
+
+#[then(expr = "the last deduplicator state dates every visible key in column {string}")]
+fn seen_times_in_column(world: &mut ScenarioWorld, column: String) {
+    assert_seen_times(world, &column);
+}
+
+fn assert_seen_times(world: &ScenarioWorld, column: &str) {
     let state = last_state(world);
-    let times = section_times(state, "keys", "seen_at");
+    let times = section_times(state, "keys", column);
     assert_eq!(times.len(), section_rows(state, "keys").len());
     assert!(!times.is_empty());
     assert!(

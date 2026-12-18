@@ -32,9 +32,10 @@ Feature: A stop waits for every part of the graph it ends, however long that par
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA unique_ids_key (id STRING);
       CREATE DEDUPLICATOR unique_ids
         FROM readings
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA unique_ids_key INHERIT id
         MAX TIME 1h
         PARAMETRIZED BY by_tenant
         TO unique_readings INHERIT ALL FLUSH IMMEDIATE;
@@ -129,9 +130,10 @@ Feature: A stop waits for every part of the graph it ends, however long that par
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA unique_ids_key (id STRING);
       CREATE DEDUPLICATOR unique_ids
         FROM readings
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA unique_ids_key INHERIT id
         MAX TIME 1h
         PARAMETRIZED BY by_tenant
         TO unique_readings INHERIT ALL FLUSH IMMEDIATE;
@@ -314,9 +316,10 @@ Feature: A stop waits for every part of the graph it ends, however long that par
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA unique_ids_key (id STRING);
       CREATE DEDUPLICATOR unique_ids
         FROM readings
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA unique_ids_key INHERIT id
         MAX TIME 1h
         PARAMETRIZED BY by_tenant
         TO unique_readings INHERIT ALL FLUSH IMMEDIATE;
@@ -395,9 +398,10 @@ Feature: A stop waits for every part of the graph it ends, however long that par
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA unique_ids_key (id STRING);
       CREATE DEDUPLICATOR unique_ids
         FROM readings
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA unique_ids_key INHERIT id
         MAX TIME 1h
         PARAMETRIZED BY by_tenant
         TO unique_readings INHERIT ALL FLUSH IMMEDIATE;

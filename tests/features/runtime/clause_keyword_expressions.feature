@@ -124,9 +124,11 @@ Feature: Clause keywords written inside expressions
         FILTER WHERE max(input.readings) > 10
         UNPARAMETRIZED
         TO peaks INHERIT ALL FLUSH IMMEDIATE;
+      CREATE SCHEMA peak_key (peak I64);
       CREATE DEDUPLICATOR distinct_peaks
         FROM sensors
-        DEDUPLICATE ON coalesce(max(input.readings), 0)
+        DEDUPLICATE ON SCHEMA peak_key
+        SET peak = coalesce(max(input.readings), 0)
         MAX TIME 10m
         UNPARAMETRIZED
         TO distinct_readings INHERIT ALL FLUSH IMMEDIATE;
@@ -143,7 +145,8 @@ Feature: Clause keywords written inside expressions
       CREATE DEDUPLICATOR distinct_peaks
         FROM sensors
         ATTACHED
-        DEDUPLICATE ON coalesce(max(input.readings), 0)
+        DEDUPLICATE ON SCHEMA peak_key
+        SET peak = coalesce(max(input.readings), 0)
         MAX TIME 10m
         UNPARAMETRIZED
         TO distinct_readings

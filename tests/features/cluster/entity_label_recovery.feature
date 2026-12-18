@@ -705,8 +705,9 @@ Feature: Entity labels through faults and recovery
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
           FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA distinct_ids_key (id STRING);
       CREATE DEDUPLICATOR distinct_ids FROM events
-        DEDUPLICATE ON input.id MAX TIME 5m PARAMETRIZED BY tenants
+        DEDUPLICATE ON SCHEMA distinct_ids_key INHERIT id MAX TIME 5m PARAMETRIZED BY tenants
         TO distinct_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO distinct_events;
       START;

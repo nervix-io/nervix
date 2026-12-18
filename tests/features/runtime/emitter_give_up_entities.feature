@@ -239,7 +239,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
         TO syslog_down
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s ON LOST IN FLIGHT RESEND
           ENCODE USING syslog_codec
-        SET facility = 1 AS U8, severity = 3 AS U8, message = input.id
+        SET facility = CAST::< U8 >(1), severity = CAST::< U8 >(3), message = input.id
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation;

@@ -163,7 +163,7 @@ Feature: RabbitMQ ingestion
         CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
         FROM rabbit_main QUEUE 'notifications_{{test_id}}' INSTANCES <instances> MODE <mode>
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        FILTER WHERE payload.bytes > (0 AS U64)
+        FILTER WHERE payload.bytes > (CAST::< U64 >(0))
         TO notifications
         INHERIT ALL
         PARAMETRIZED BY by_rabbit_notifications

@@ -466,8 +466,9 @@ Feature: Processor output routing
         PARAMETRIZED BY by_source_logs_a
         SET id = message.id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+        CREATE IF NOT EXISTS SCHEMA log_splitter_key (id STRING);
         CREATE DEDUPLICATOR log_splitter FROM incoming_logs_a WHERE input.level != "skip", incoming_logs_b WHERE input.level != "hold" FILTER WHERE input.active
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA log_splitter_key INHERIT id
         MAX TIME 10m
         PARAMETRIZED BY by_source_logs_a
         TO errors_ss
@@ -575,10 +576,11 @@ Feature: Processor output routing
           SET tenant = message.tenant,
               user_id = message.user_id
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+        CREATE IF NOT EXISTS SCHEMA project_notifications_key (tenant STRING, user_id I64);
         CREATE DEDUPLICATOR project_notifications
         FROM notifications
         FILTER WHERE input.active
-        DEDUPLICATE ON input.tenant, input.user_id
+        DEDUPLICATE ON SCHEMA project_notifications_key INHERIT tenant, user_id
         MAX TIME 10m
         PARAMETRIZED BY by_http_notifications
         TO projected_notifications
@@ -665,10 +667,11 @@ Feature: Processor output routing
           PARAMETRIZED BY by_source_logs
           SET id = message.id
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+        CREATE IF NOT EXISTS SCHEMA project_by_destination_key (id STRING);
         CREATE DEDUPLICATOR project_by_destination
         FROM incoming_logs
         FILTER WHERE input.active
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA project_by_destination_key INHERIT id
         MAX TIME 10m
         PARAMETRIZED BY by_source_logs
         TO errors_ss
@@ -791,8 +794,9 @@ Feature: Processor output routing
         PARAMETRIZED BY by_branch_state
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+        CREATE IF NOT EXISTS SCHEMA branch_state_fanout_key (id STRING);
         CREATE DEDUPLICATOR branch_state_fanout FROM incoming
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA branch_state_fanout_key INHERIT id
         MAX TIME 10m
         PARAMETRIZED BY by_branch_state
         USING MATERIALIZED STATE tenant_preferences REQUIRED WAIT

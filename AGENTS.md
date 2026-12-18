@@ -723,8 +723,9 @@ own contract.
   `ARRAY` and `VEC` elements uses named list functions, with distinct names for list/list and
   list/scalar arithmetic. New list functions start with `list_` and have names distinct from
   window aggregates.
-- List element types and containers change through `AS` or `TRY_CAST` with the full target list
-  type. These casts preserve nesting depth. Use `list_reshape` to give a fixed array a new shape
+- List element types and containers change through `CAST`, `TRY_CAST`, `PARSE` or `TRY_PARSE`
+  with the full target list type, written or taken from a declared assignment. Conversions
+  preserve nesting depth. Use `list_reshape` to give a fixed array a new shape
   and `list_flatten` to remove one list level. Expressions share one declared-type grammar.
 - Nullability is part of the type contract: required uninitialized fields are errors, and optional
   uninitialized fields finalize as typed nulls.

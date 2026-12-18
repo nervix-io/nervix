@@ -1089,8 +1089,9 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE IF NOT EXISTS SCHEMA dedup_events_key (id STRING);
       CREATE DEDUPLICATOR dedup_events FROM incoming
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA dedup_events_key INHERIT id
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
@@ -1104,8 +1105,9 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       """
       BEGIN;
       DROP DEDUPLICATOR dedup_events;
+      CREATE IF NOT EXISTS SCHEMA dedup_events_key (id STRING);
       CREATE DEDUPLICATOR dedup_events FROM incoming
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA dedup_events_key INHERIT id
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
@@ -1149,8 +1151,9 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_events_key (id STRING);
       CREATE DEDUPLICATOR dedup_events FROM incoming
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA dedup_events_key INHERIT id
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
@@ -1177,8 +1180,9 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       """
       BEGIN;
       DROP DEDUPLICATOR dedup_events;
+      CREATE IF NOT EXISTS SCHEMA dedup_events_key (id STRING);
       CREATE DEDUPLICATOR dedup_events FROM incoming
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA dedup_events_key INHERIT id
         MAX TIME 20m
         PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
@@ -1246,8 +1250,9 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM incoming
-        DEDUPLICATE ON input.transaction_id
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO unique_txns INHERIT ALL FLUSH IMMEDIATE;
@@ -1278,8 +1283,9 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
     # The session that ran the drop is the one the subscription reads from now.
     Then within "60s" these Plexus commands complete on node "node-1"
       """
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM incoming
-        DEDUPLICATE ON input.transaction_id
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO unique_txns INHERIT ALL FLUSH IMMEDIATE;

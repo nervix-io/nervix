@@ -35,8 +35,9 @@ Feature: Domain metrics
         PARAMETRIZED BY by_domain_metrics_source
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+        CREATE IF NOT EXISTS SCHEMA domain_metrics_dedup_key (transaction_id STRING);
         CREATE DEDUPLICATOR domain_metrics_dedup FROM domain_metrics_raw
-        DEDUPLICATE ON input.transaction_id
+        DEDUPLICATE ON SCHEMA domain_metrics_dedup_key INHERIT transaction_id
         MAX TIME 10m
         PARAMETRIZED BY by_domain_metrics_source
         TO domain_metrics_deduped

@@ -178,8 +178,8 @@ Feature: An emitter's error route reads the source row its route built the recor
         TO syslog_down
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s ON LOST IN FLIGHT RESEND
           ENCODE USING syslog_codec
-        SET facility = 1 AS U8,
-            severity = 3 AS U8,
+        SET facility = CAST::< U8 >(1),
+            severity = CAST::< U8 >(3),
             message = concat(input.tenant, ':', input.order_id)
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_orders

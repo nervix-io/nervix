@@ -3391,6 +3391,9 @@ reconciliation. The leader publishes a refused run's `AdmissionVerdict` in gossi
 node turns its own into the `JoinRefusedError` it stops with, the mismatch reversed to read from its
 side.
 
+If a new cluster cannot prepare its first signing key, the node fails startup. The startup error
+retains the key preparation failure so the operator can see which step failed.
+
 The durable store's own failure is a `StorageFailure`: a write beyond its admitted byte budget, a
 record that does not encode, a failed database write, stored state of an unrecognized shape, a
 superseded snapshot generation, and `Stopped` for every operation after a failed write, whose

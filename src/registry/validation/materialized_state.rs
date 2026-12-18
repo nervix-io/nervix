@@ -209,8 +209,7 @@ pub(super) fn expression_contains_nondeterministic_or_side_effect_call(
     match expression {
         Expression::Literal(_) | Expression::Field(_) => false,
         Expression::Unary { expression, .. }
-        | Expression::Cast { expression, .. }
-        | Expression::TryCast { expression, .. }
+        | Expression::Conversion { expression, .. }
         | Expression::JsonValue {
             document: expression,
             ..
@@ -454,9 +453,10 @@ mod tests {
     #[test]
     fn negations_and_conversions_are_as_deterministic_as_their_operand() {
         let models = ModelIndex::new();
-        let converted = |expression: Expression| Expression::TryCast {
+        let converted = |expression: Expression| Expression::Conversion {
             expression: Box::new(expression),
-            target: ParseAsType::I64,
+            function: nervix_models::ConversionFunction::TryCast,
+            target: Some(ParseAsType::I64),
         };
 
         let constant = converted(Expression::Literal(Literal::String("42".to_string())));
@@ -469,9 +469,10 @@ mod tests {
         ));
         let negated_cast = Expression::Unary {
             operator: UnaryOperator::Negate,
-            expression: Box::new(Expression::Cast {
+            expression: Box::new(Expression::Conversion {
                 expression: Box::new(generated_uuid()),
-                target: ParseAsType::I64,
+                function: nervix_models::ConversionFunction::Parse,
+                target: Some(ParseAsType::I64),
             }),
         };
         assert!(expression_contains_nondeterministic_or_side_effect_call(

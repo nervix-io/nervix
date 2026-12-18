@@ -17,6 +17,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::Reservation;
 
 use super::{ProcessorStatePageError, ProcessorStateSectionColumns, ReorderKeyPart, RuntimeRow};
+use crate::runtime::processor_key_columns::{column_depth, count_key_part};
 
 type ReadResult<T> = error_stack::Result<T, ProcessorStatePageError>;
 
@@ -389,21 +390,48 @@ pub(in crate::runtime) fn key_part(
     ty: &DataType,
     first: bool,
 ) -> ReadResult<u64> {
+    if matches!(ty, DataType::List(_) | DataType::FixedSizeList(..)) {
+        return collection_key_part(part, ty);
+    }
+    key_array_bytes(ty, 1, part.value_bytes(), first)
+}
+
+fn collection_key_part(part: &ReorderKeyPart, mut ty: &DataType) -> ReadResult<u64> {
+    let mut counts = vec![(0, 0); column_depth(ty)];
+    count_key_part(&mut counts, ty, part).ok_or_else(overflow)?;
+    let mut bytes = 0_u64;
+    for (depth, (rows, values)) in counts.into_iter().enumerate() {
+        let rows = usize::try_from(rows).map_err(|_| overflow())?;
+        bytes = add(bytes, key_array_bytes(ty, rows, values, true)?)?;
+        if depth != 0 {
+            bytes = add(bytes, slots::<&ReorderKeyPart>(rows)?)?;
+        }
+        ty = match ty {
+            DataType::List(field) | DataType::FixedSizeList(field, _) => field.data_type(),
+            _ => break,
+        };
+    }
+    Ok(bytes)
+}
+
+fn key_array_bytes(ty: &DataType, rows: usize, text: u64, first: bool) -> ReadResult<u64> {
     let values = match ty {
-        DataType::Boolean => bitmap(1, first)?,
-        DataType::Utf8 | DataType::Binary => add(part.value_bytes(), offset_slots(1, first)?)?,
-        DataType::Null | DataType::List(_) | DataType::FixedSizeList(..) => 0,
+        DataType::Boolean => bitmap(rows, first)?,
+        DataType::Utf8 | DataType::Binary => add(text, offset_slots(rows, first)?)?,
+        DataType::List(_) => offset_slots(rows, first)?,
+        DataType::Null | DataType::FixedSizeList(..) => 0,
         ty => {
             let width = ty
                 .primitive_width()
                 .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
+            let value_bytes = rows.checked_mul(width).ok_or_else(overflow)?;
             add(
-                slots::<u8>(width)?,
+                slots::<u8>(value_bytes)?,
                 if first { ARROW_BUFFER_QUANTUM - 1 } else { 0 },
             )?
         }
     };
-    add(values, bitmap(1, first)?)
+    add(values, bitmap(rows, first)?)
 }
 
 pub(in crate::runtime) fn fixed_columns(bytes: u64, columns: u64, first: bool) -> ReadResult<u64> {

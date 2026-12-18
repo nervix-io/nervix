@@ -45,9 +45,10 @@ use sorted_vec::SortedSet;
 use crate::{
     lexer::{Identifier, SpannedToken, Token, Word, lex},
     semantic_program::{
-        Prefix, RouteClause, read_assignment_prefix, read_assignment_target_prefix,
-        read_assignments_prefix, read_expression_list_prefix, read_expression_prefix,
-        read_inheritance_prefix, read_invocation_prefix, read_route_construction_prefix,
+        CONVERSION_HEAD, Prefix, RouteClause, read_assignment_prefix,
+        read_assignment_target_prefix, read_assignments_prefix, read_expression_list_prefix,
+        read_expression_prefix, read_inheritance_prefix, read_invocation_prefix,
+        read_processor_key_prefix, read_route_construction_prefix,
     },
 };
 
@@ -1548,7 +1549,7 @@ where
 
 /// A comma inside an `ALTER` operation that does not begin the next operation, so a list the
 /// operation holds goes on past it.
-fn alter_list_separator<'src>()
+pub(crate) fn alter_list_separator<'src>()
 -> impl Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone {
     tok(Token::Comma).and_is(alter_op_separator().not()).boxed()
 }
@@ -1644,6 +1645,35 @@ pub fn alter_route_construction<'src>()
         route_construction_clause(RouteClause::Where, alter_list_separator()),
         route_construction_clause(RouteClause::Invoke, alter_list_separator()),
     )
+}
+
+/// A processor key names an internal schema and writes INHERIT, SET, or both.
+pub(crate) fn processor_key<'src>(
+    inside_alter: bool,
+) -> impl Parser<'src, &'src [Token], nervix_models::ProcessorKey, extra::Err<ParseError<'src>>> + Clone
+{
+    let separator = if inside_alter {
+        alter_list_separator().boxed()
+    } else {
+        tok(Token::Comma).boxed()
+    };
+    let clause = |first: RouteClause| {
+        let separator = separator.clone();
+        kw(first.keyword()).ignore_then(embedded(first.body_label(), move |tokens| {
+            read_processor_key_prefix(tokens, first, separator.clone())
+        }))
+    };
+    schema_ref()
+        .then(boxed_choice!(
+            clause(RouteClause::Inherit),
+            clause(RouteClause::Set)
+        ))
+        .map(|(schema, construction)| nervix_models::ProcessorKey {
+            schema,
+            inherit: construction.inherit,
+            assignments: construction.assignments,
+        })
+        .boxed()
 }
 
 /// Which in-place changes a construction can take.
@@ -1760,9 +1790,8 @@ fn expression_term_word<'src>()
 /// same grammar.
 ///
 /// Where the part cannot begin, the rejection expects `label`. Further inside it, semantic
-/// expression expectations retain the reader's expected and found tokens at their statement
-/// positions. Completion uses those semantic expectations, and a finished part offers the
-/// surrounding statement's continuations.
+/// expression references and conversion heads retain their expectations at their statement
+/// positions. A finished part offers the surrounding statement's continuations.
 pub fn embedded<'src, O, R>(
     label: &'static str,
     read: R,
@@ -1795,8 +1824,8 @@ where
 /// `offset`.
 ///
 /// A reader that expected something else at its very first token found nothing of the part, so
-/// the rejection expects the part's `label` there. Any other rejection is the reader's first
-/// diagnostic, kept as its message.
+/// the rejection expects the part's `label` there. A conversion head keeps the expectations its
+/// grammar generated. Other rejections carry the reader's diagnostic and semantic references.
 fn embedded_rejection<'src>(
     errors: Vec<ParseError<'src>>,
     label: &'static str,
@@ -1822,6 +1851,16 @@ fn embedded_rejection<'src>(
         return <ParseError<'src> as LabelError<'src, &'src [Token], &'static str>>::expected_found(
             [label],
             found,
+            span,
+        );
+    }
+    if error.contexts().any(|(pattern, _)| {
+        matches!(pattern, RichPattern::Label(label) if label.as_ref() == CONVERSION_HEAD)
+    }) && let RichReason::ExpectedFound { expected, found } = error.reason()
+    {
+        return <ParseError<'src> as LabelError<'src, &'src [Token], RichPattern<'src, Token>>>::expected_found(
+            expected.iter().cloned(),
+            found.clone(),
             span,
         );
     }
@@ -2737,11 +2776,6 @@ mod tests {
             let rejection = crate::parse_expression(text).expect_err("the text is rejected alone");
             Some(first_message(&rejection))
         };
-        let list = |text: &str| {
-            let rejection =
-                crate::parse_expression_list(text).expect_err("the list is rejected alone");
-            Some(first_message(&rejection))
-        };
         let construction = |text: &str| {
             let rejection = crate::parse_route_construction(text)
                 .expect_err("the construction is rejected alone");
@@ -2778,21 +2812,24 @@ mod tests {
                 standalone: construction("WHERE input.a % * 2"),
             },
             EmbeddedRejection {
-                statement: "CREATE DEDUPLICATOR d FROM sensors DEDUPLICATE ON input.id, 'a' 'b' \
-                            MAX TIME 10m UNPARAMETRIZED TO o INHERIT ALL FLUSH IMMEDIATE;",
+                statement: "CREATE DEDUPLICATOR d FROM sensors DEDUPLICATE ON SCHEMA key_values \
+                            SET id = input.id, note = 'a' 'b' MAX TIME 10m UNPARAMETRIZED TO o \
+                            INHERIT ALL FLUSH IMMEDIATE;",
                 token: "'b'",
                 standalone: None,
             },
             EmbeddedRejection {
-                statement: "ALTER DEDUPLICATOR d SET DEDUPLICATE ON input.id, 'a' 'b';",
+                statement: "ALTER DEDUPLICATOR d SET DEDUPLICATE ON SCHEMA key_values SET id = \
+                            input.id, note = 'a' 'b';",
                 token: "'b'",
                 standalone: None,
             },
             EmbeddedRejection {
-                statement: "CREATE DEDUPLICATOR d FROM sensors DEDUPLICATE ON input.id, * 1 MAX \
-                            TIME 10m UNPARAMETRIZED TO o INHERIT ALL FLUSH IMMEDIATE;",
+                statement: "CREATE DEDUPLICATOR d FROM sensors DEDUPLICATE ON SCHEMA key_values \
+                            SET id = input.id, amount = * 1 MAX TIME 10m UNPARAMETRIZED TO o \
+                            INHERIT ALL FLUSH IMMEDIATE;",
                 token: "*",
-                standalone: list("input.id, * 1"),
+                standalone: construction("SET id = input.id, amount = * 1"),
             },
             EmbeddedRejection {
                 statement: "CREATE JUNCTION apply_defaults FROM ss1 PARAMETRIZED BY \
@@ -2875,7 +2912,8 @@ mod tests {
                 vec!["FLUSH EACH", "FLUSH IMMEDIATE"],
             ),
             (
-                "CREATE DEDUPLICATOR d FROM r DEDUPLICATE ON TRY_CAST(input.a AS I64) ",
+                "CREATE DEDUPLICATOR d FROM r DEDUPLICATE ON SCHEMA key_values SET id = \
+                 TRY_PARSE::<I64>(input.a) ",
                 vec!["MAX"],
             ),
             (

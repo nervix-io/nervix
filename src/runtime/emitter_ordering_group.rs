@@ -646,7 +646,7 @@ mod tests {
     async fn an_expression_group_fails_only_the_row_whose_evaluation_failed() {
         let input_schema =
             test_schema(&[("left", ParseAsType::I64), ("divisor", ParseAsType::I64)]);
-        let group = compile_expression("(input.left / input.divisor) AS STRING", &input_schema);
+        let group = compile_expression("CAST::<STRING>(input.left / input.divisor)", &input_schema);
         let batch = unparametrized_batch(
             input_schema,
             [(7, 2), (7, 0), (9, 3)]

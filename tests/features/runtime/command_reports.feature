@@ -119,7 +119,7 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
       CREATE RELAY unique_events SCHEMA event UNPARAMETRIZED;
       CREATE DEDUPLICATOR dedup_events FROM incoming
-        DEDUPLICATE ON input.id MAX TIME 10m UNPARAMETRIZED
+        DEDUPLICATE ON SCHEMA event INHERIT ALL MAX TIME 10m UNPARAMETRIZED
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       START;
       """

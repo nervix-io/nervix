@@ -1,9 +1,9 @@
-//! Ordered key expressions and the holding time of a visual deduplicator or reorderer.
+//! Key construction and holding time for visual deduplicators and reorderers.
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** Browser editing of the ordered `DEDUPLICATE ON` or `BY` expressions and the
-//!   `MAX TIME` text of one keyed processor draft.
+//! - **Owns.** Browser editing of a named deduplication key or ordered `BY` expressions and
+//!   the `MAX TIME` text of a processor draft.
 //! - **Depends on.** Processor drafts and Leptos signals.
 //! - **Must not know.** Key compilation, duration validation, keyspaces or ordering buffers.
 
@@ -15,7 +15,8 @@
 use leptos::prelude::*;
 
 use super::{
-    CreateSignals, event_target_textarea_value, event_target_value,
+    ChoiceControl, ChoiceGroup, CreateSignals, RequestSender, event_target_textarea_value,
+    event_target_value,
     processor_draft::{KeyClause, ProcessorFamily},
     processor_editor::indices,
 };
@@ -25,9 +26,38 @@ pub(super) fn ProcessorKeyEditor(
     family: ProcessorFamily,
     clause: KeyClause,
     signals: CreateSignals,
+    request_tx: RwSignal<Option<RequestSender>>,
+    session_generation: RwSignal<u64>,
 ) -> impl IntoView {
     let draft = signals.processor(family);
     let pending = move || signals.progress.get().is_pending();
+    let named = clause == KeyClause::DeduplicateOn;
+    let item = if named { "assignment" } else { "expression" };
+    let schema = named.then(|| {
+        view! {
+            <ChoiceGroup class_name="create-processor-key-schema" label="Key schema"
+                control=ChoiceControl::DeduplicatorKeySchema signals=signals request_tx=request_tx
+                session_generation=session_generation />
+            <label class="create-field"><span>"INHERIT fields (optional)"</span>
+                <input class="create-processor-key-inherit" type="text" autocomplete="off"
+                    placeholder="ALL, ALL EXCEPT fields, or field names"
+                    prop:value=move || match draft.get().keyed() {
+                        Some(keyed) => keyed.inherit.clone(),
+                        None => String::new(),
+                    }
+                    disabled=pending
+                    on:input=move |event| {
+                        let value = event_target_value(&event);
+                        draft.update(|state| {
+                            if let Some(keyed) = state.keyed_mut() {
+                                keyed.inherit = value;
+                            }
+                        });
+                        signals.edit();
+                    } />
+            </label>
+        }
+    });
     let expression_count = move || {
         let state = draft.get();
         match state.keyed() {
@@ -44,7 +74,8 @@ pub(super) fn ProcessorKeyEditor(
     };
     let section = view! {
         <section class="create-processor-keys">
-            <h3>{format!("Ordered {clause} expressions")}</h3>
+            <h3>{format!("Ordered {clause} {item}s")}</h3>
+            {schema}
             <div class="create-processor-key-list">
                 <For each=move || indices(expression_count()) key=|index| *index
                     children=move |index| view! {
@@ -57,7 +88,7 @@ pub(super) fn ProcessorKeyEditor(
                                 });
                                 signals.edit();
                             }>
-                            {format!("Expression {}", index + 1)}
+                            {format!("{} {}", if named { "Assignment" } else { "Expression" }, index + 1)}
                         </button>
                     } />
                 <button type="button" class="create-processor-add-key" disabled=pending
@@ -66,7 +97,7 @@ pub(super) fn ProcessorKeyEditor(
                             if let Some(keyed) = state.keyed_mut() { keyed.add(); }
                         });
                         signals.edit();
-                    }>"Add expression"</button>
+                    }>{format!("Add {item}")}</button>
             </div>
             <div class="create-processor-key-actions">
                 <button type="button" class="create-processor-key-up"
@@ -92,10 +123,11 @@ pub(super) fn ProcessorKeyEditor(
                             if let Some(keyed) = state.keyed_mut() { keyed.remove_active(); }
                         });
                         signals.edit();
-                    }>"Remove expression"</button>
+                    }>{format!("Remove {item}")}</button>
             </div>
-            <label class="create-field"><span>{format!("{clause} expression")}</span>
+            <label class="create-field"><span>{format!("{clause} {item}")}</span>
                 <textarea class="create-processor-key-expression"
+                    placeholder=if named { "key_field = input.field" } else { "" }
                     prop:value=move || {
                         let state = draft.get();
                         let Some(keyed) = state.keyed() else {

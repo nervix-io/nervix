@@ -197,8 +197,9 @@ Feature: Domain entity labels
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY received SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE IF NOT EXISTS SCHEMA dedup_key (id STRING);
       CREATE DEDUPLICATOR dedup FROM received
-        DEDUPLICATE ON input.id MAX TIME 10m
+        DEDUPLICATE ON SCHEMA dedup_key INHERIT id MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
@@ -329,8 +330,9 @@ Feature: Domain entity labels
         TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
           FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA distinct_ids_key (id STRING);
       CREATE DEDUPLICATOR distinct_ids FROM orders
-        DEDUPLICATE ON input.id MAX TIME 5m PARAMETRIZED BY tenants
+        DEDUPLICATE ON SCHEMA distinct_ids_key INHERIT id MAX TIME 5m PARAMETRIZED BY tenants
         TO distinct_orders INHERIT ALL FLUSH IMMEDIATE;
       CREATE HTTP CLIENT publication_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
@@ -1255,8 +1257,9 @@ Feature: Domain entity labels
       CREATE JUNCTION route FROM incoming PARAMETRIZED BY by_region
         TO routed INHERIT ALL FLUSH IMMEDIATE
         LABELS { 'kind' = 'junction' };
+      CREATE IF NOT EXISTS SCHEMA deduplicate_key (sequence I64);
       CREATE DEDUPLICATOR deduplicate FROM incoming
-        DEDUPLICATE ON input.sequence
+        DEDUPLICATE ON SCHEMA deduplicate_key INHERIT sequence
         MAX TIME 10m
         PARAMETRIZED BY by_region
         TO unique_events INHERIT ALL FLUSH IMMEDIATE

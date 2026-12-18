@@ -817,7 +817,7 @@ mod tests {
             }
         );
         let binding = draft.state.active_mut().assured("a state binding exists");
-        binding.initial = StateInitialDraft::Constant("[1 AS F32, 10 AS F32]".into());
+        binding.initial = StateInitialDraft::Constant("[CAST::<F32>(1), CAST::<F32>(10)]".into());
         let parts = draft.build().assured("the stateful draft is complete");
         assert_eq!(parts.state.len(), 1);
         assert!(matches!(

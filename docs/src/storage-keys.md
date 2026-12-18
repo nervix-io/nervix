@@ -180,8 +180,8 @@ The metadata secret derives, each with its own purpose and within the scope:
 
 The metadata secret can be kept wrapped, encrypted under a separate wrapping key, instead of in the
 clear. `nervix-cli storage-keys metadata` prepares such a wrapped document offline, before any
-cluster exists. It needs no node, cluster session, activation or license, and it reads nothing but
-its configuration, the wrapping key's source and its input.
+cluster exists. It needs no node, cluster session, activation or license. With Azure Key Vault it
+needs network access to the vault and a Microsoft Entra identity allowed to use the configured key.
 
 | Command | What it does |
 | --- | --- |
@@ -224,7 +224,7 @@ metadata secret.
 | --- | --- |
 | `scope` | Required. The deployment's scope, as its key document names it. Every document a command writes is bound to it, and `rewrap` refuses a document of another scope. |
 | `providers` | Each provider by name, with its `kind`. A provider of a kind this build does not support is refused by name, whatever else the configuration holds. |
-| `kind` | `local`: the provider declares local wrapping keys. |
+| `kind` | `local` for keys held in local files or other key-document secret sources. `azure_key_vault` for keys already provisioned in Azure Key Vault. |
 | `keys` | A local provider's wrapping keys by name, at least one, each with its `secret` in one of the key document's three forms. |
 
 A local wrapping key is 32 random bytes written as standard base64, like every secret of the key
@@ -232,6 +232,57 @@ document; `openssl rand -base64 32` writes one. The configuration follows the ke
 for names, duplicates and unknown members, and its `storage-keys-max-document-bytes` and
 `storage-keys-max-entries` bounds at their defaults, counting each key as an entry. Keep a wrapping
 key apart from the documents it wraps: whoever reads both reads the secret.
+
+### Azure Key Vault
+
+An Azure provider maps each Nervix key name to an existing RSA key in one Azure Key Vault. In this
+example `metadata` is the name passed to the CLI and `recovery-wrap` is the name in the vault.
+
+```json
+{
+  "scope": "acme-prod",
+  "providers": {
+    "enterprise-azure": {
+      "kind": "azure_key_vault",
+      "vault": "https://example-vault.vault.azure.net",
+      "tenant": "b006cc57-2052-4c09-8d66-63d271fe7703",
+      "identity": { "kind": "managed_identity" },
+      "keys": { "metadata": "recovery-wrap" }
+    }
+  }
+}
+```
+
+- `vault` is the trusted HTTPS origin. Nervix checks the TLS certificate and the tenant named in
+  the vault's authentication challenge before sending credentials or key material. To trust a
+  private CA for that vault, name its PEM file in `ca_file`. Remote provisioning follows the CLI's
+  `--dns-resolver-config`, `--dns-hosts-file` and `--dns-name-server` options.
+- `tenant` is the Microsoft Entra tenant ID. A system-assigned managed identity needs only
+  `{"kind":"managed_identity"}`. For a user-assigned managed identity, add its `client_id`.
+  A federated workload identity uses `{"kind":"workload_identity","client_id":"<client ID>"}`
+  and its projected `AZURE_FEDERATED_TOKEN_FILE`. You can name the projected file in
+  `token_file` in the identity declaration. The identity client reads the current assertion
+  when it needs a new token.
+- A writer needs permission to get the active key version and to call `wrapKey`. An identity
+  that only opens earlier Azure documents needs `unwrapKey` on the recorded versions. It
+  does not need permission to discover the active version. No encryption, decryption or
+  key-administration permission is needed. Configure these permissions at the vault or key
+  using [Azure Key Vault roles](https://learn.microsoft.com/en-us/azure/key-vault/general/rbac-guide).
+
+```bash
+nervix-cli storage-keys metadata generate --config providers.json --provider enterprise-azure --key metadata --output metadata.json
+nervix-cli storage-keys metadata wrap --config providers.json --provider enterprise-azure --key metadata --input-file metadata.secret --output protected.json
+nervix-cli storage-keys metadata rewrap --config providers.json --input protected.json --provider enterprise-azure --key metadata --output next.json
+```
+
+Nervix uses `RSA-OAEP-256` with the vault's dedicated wrap and unwrap operations. Rotating the
+key in Azure selects the new active version for future writes. Each earlier document still
+names its original version. Keep that version available until the documents that need it have
+been rewrapped. A configuration can list local and Azure providers together, so either can be
+the source or destination of a rewrap. [Azure key rotation](https://learn.microsoft.com/en-us/azure/key-vault/keys/how-to-configure-key-rotation)
+
+Each Azure HTTP exchange has a ten-second deadline, including its response. The vault response
+and projected assertion each have a 16 KiB limit, and the configured CA file has a 64 KiB limit.
 
 ### The Wrapped Document
 
@@ -252,8 +303,8 @@ key apart from the documents it wraps: whoever reads both reads the secret.
 | Member | Meaning |
 | --- | --- |
 | `scope` | The deployment's scope. |
-| `authority` | The key that wrapped the secret: its provider's kind, the provider and the key by name, and the algorithm. A local key wraps with AES-256 key wrapping, NIST SP 800-38F KW (`aes-256-kw`), whose integrity check refuses what another key wrapped. |
-| `wrapped` | The wrapped secret as standard base64: 1 to 8192 opaque bytes, 40 for a local key. |
+| `authority` | The provider kind, logical provider and key names, and algorithm. A local key uses AES-256 key wrapping (`aes-256-kw`). An Azure authority also records its `tenant` and the exact versioned key identifier (`kid`) returned by the vault. |
+| `wrapped` | The wrapped secret as standard base64: 1 to 8192 opaque bytes. Local wrapping produces 40 bytes. Azure wrapping keeps the RSA ciphertext bytes returned by the vault. |
 | `binding` | 32 bytes derived from the secret over the scope and the authority, with a purpose of their own ([The Derivation Input](#the-derivation-input)). |
 
 Opening a document unwraps its secret through the key it names and derives the binding again. A
@@ -262,6 +313,12 @@ so is a key that did not wrap it, even under the name of one that did. The docum
 secret: the wrapped secret opens only through its key, and the binding reveals no more of the secret
 than a generation identity does. A document is at most 16 KiB, and every member it does not list is
 refused.
+
+For an Azure document, the logical provider and key names resolve through the operator's
+configuration. The recorded tenant, vault and key name must match that configuration before
+Nervix sends a request. Only the key version comes from the document. The destination and its
+trust material come from the configuration. The binding covers the tenant and the entire key
+identifier, along with the other authority members.
 
 ### Writing The Output
 
@@ -324,7 +381,7 @@ byte selects the context's layout:
 | Lookup-token key | 2 | empty |
 | Private-header key | 3 | the 16-byte object identity |
 | Generation identity | 4 | `kind len8(key) key len8(generation) generation`, kind 1 single, 2 dictionary, 3 root |
-| Binding of a wrapped metadata document | 5 | the authority: `kind len8(provider) provider len8(key) key algorithm`, kind 1 local, algorithm 1 `aes-256-kw` |
+| Binding of a wrapped metadata document | 5 | `kind len8(provider) provider len8(key) key algorithm`, followed by the authority-specific fields. Local kind 1 uses algorithm 1 (`aes-256-kw`) and adds no fields. Azure kind 5 uses algorithm 1 (`RSA-OAEP-256`) and adds the 16-byte tenant UUID followed by the exact versioned key identifier in the remaining bytes. |
 
 A selector is a count byte followed by its components in order; each component is `len8(field)
 field`, a type byte, and the value: text (1) and bytes (2) as a two-byte big-endian length and the

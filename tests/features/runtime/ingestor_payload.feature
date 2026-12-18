@@ -20,9 +20,9 @@ Feature: Ingestor payload facts
       """
       CREATE HTTP ENDPOINT INGESTOR measured_in
         FROM intake MODE NO ACK ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        FILTER WHERE payload.bytes > (9 AS U64)
+        FILTER WHERE payload.bytes > (CAST::< U64 >(9))
         TO events INHERIT ALL SET bytes = payload.bytes, remote_ip = metadata.remote_ip
-          WHERE payload.bytes < (11 AS U64)
+          WHERE payload.bytes < (CAST::< U64 >(11))
           UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
@@ -59,9 +59,9 @@ Feature: Ingestor payload facts
       CREATE KAFKA TOPIC INGESTOR measured_in FROM broker TOPIC 'payload_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'payload_{{test_id}}' START AT EARLIEST MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING event_codec
-        FILTER WHERE payload.bytes > (9 AS U64)
+        FILTER WHERE payload.bytes > (CAST::< U64 >(9))
         TO events INHERIT ALL SET bytes = payload.bytes
-          WHERE payload.bytes < (11 AS U64)
+          WHERE payload.bytes < (CAST::< U64 >(11))
           UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
@@ -96,7 +96,7 @@ Feature: Ingestor payload facts
       CREATE CLIENT PRODUCER INGESTOR measured_in FROM SCHEMA order_in
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        FILTER WHERE payload.rows = (2 AS U64) AND payload.bytes > (0 AS U64)
+        FILTER WHERE payload.rows = (CAST::< U64 >(2)) AND payload.bytes > (CAST::< U64 >(0))
         TO events INHERIT ALL SET bytes = payload.bytes, rows = payload.rows
           UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
@@ -135,7 +135,7 @@ Feature: Ingestor payload facts
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR measured_in
         FROM intake MODE NO ACK ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        FILTER WHERE payload.bytes > (1024 AS U64)
+        FILTER WHERE payload.bytes > (CAST::< U64 >(1024))
         TO events INHERIT ALL SET bytes = payload.bytes
           UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
