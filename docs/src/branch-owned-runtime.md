@@ -12,6 +12,15 @@ no decision of the parametrizer partition, and a branch's removal never discards
 The registry compares the destination parametrizer with every input relay's parametrizer. The
 scheduler can place the units that serve a partition on different cluster nodes.
 
+A change of a direct parametrizer's partition count keeps one partition holding each branch at
+every moment while keys move. A key the new count places elsewhere stays with the unit that held it
+until the unit of its new partition claims it, and the parametrizer's epoch keeps its transition
+while any unit still holds, claims or parks a key outside its partition. The leader retires the
+transition as soon as the nodes that run the parametrizer's keyed units answer that none does, as
+[Changing The Partition Count](relay.md#changing-the-partition-count) describes. [Partition
+transitions and key claims](data-plane-concurrency.md#partition-transitions-and-key-claims)
+describes how a key moves.
+
 The
 [repository rule](https://github.com/nervix-io/nervix/blob/main/AGENTS.md#a-branch-owns-its-runtime)
 defines the ownership and partition contracts.

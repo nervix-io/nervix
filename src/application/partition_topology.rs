@@ -1,7 +1,9 @@
 //! Leader-owned observation and atomic publication of external partition topology.
 //!
 //! Layer: control plane.
-//! - **Owns.** Branch observation lifetimes, captured-input publication and leader-tenure fencing.
+//! - **Owns.** Branch observation lifetimes, captured-input publication and leader-tenure fencing,
+//!   and the supervisor that starts and stops the watchers as the committed schedule, the leadership
+//!   and each watcher's own end announce.
 //! - **Depends on.** Pure source/grouping plans, connector partition inspectors with the host handle
 //!   it builds for them from the node's executor and outward TLS policy, and consensus.
 //! - **Must not know.** Record routing, broker offset ownership, branch actors or key state.
@@ -14,24 +16,30 @@
     )
 )]
 
-use std::{collections::BTreeMap, num::NonZeroU32};
+use std::{
+    collections::BTreeMap,
+    future::{Future, pending},
+    num::NonZeroU32,
+};
 
 use error_stack::{Report, ResultExt as _};
+use futures_util::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
 use meticulous::OptionExt as _;
 use nervix_connector::{ClientResourceMounts, PartitionInspectorHost};
 use nervix_connector_kafka::TopicPartitionInspector;
 use nervix_connector_pulsar::PulsarTopicPartitionInspector;
-use nervix_consensus::{DomainPlanningInputs, LeaderTenure};
+use nervix_consensus::{DomainPlanningInputs, LeaderTenure, RaftTopologyWatcher};
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
     ClusterSchedule, DomainName, ExternalPartitionSet, IngestorName, ParametrizerName,
     ScheduledDomain, SourcePartitionObservation,
 };
 use nervix_primitives::{
-    sync::{Arc, CancellationToken},
+    sync::{Arc, CancellationToken, watch},
     time::sleep,
 };
 use thiserror::Error;
+use tracing::debug;
 
 use super::{
     background_task::BackgroundTask,
@@ -42,11 +50,18 @@ use super::{
     schedule_planning::DomainSchedulePlanningSnapshot,
     session_service::SessionServiceImpl,
 };
-use crate::registry::{
-    ActiveGraph, EntityGatePlan, KafkaPartitionSourcePlan, PartitionSourcePlan,
-    PartitionSourceSpec, PulsarPartitionSourcePlan, ScheduleDelta, decide_partition_topology,
-    partition_source_specs,
+use crate::{
+    registry::{
+        ActiveGraph, EntityGatePlan, KafkaPartitionSourcePlan, PartitionSourcePlan,
+        PartitionSourceSpec, PulsarPartitionSourcePlan, ScheduleDelta, decide_partition_topology,
+        partition_source_specs,
+    },
+    task_shutdown::JoinShutdown as _,
 };
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "partition_topology_shuttle_tests.rs"]
+mod shuttle_tests;
 
 /// What one watcher observes for: an inherited parametrizer and its producers, or one ingestor
 /// whose readers are dealt its source's partitions without an inherited parametrizer (Kafka domain
@@ -526,19 +541,120 @@ impl WatcherSpec {
     }
 }
 
+/// What the supervisor read in its last pass: the committed schedule's revision and the
+/// leadership it observed. A watcher ends by itself only when these change, when the node stops,
+/// or by a panic, so the supervisor starts a watcher that ended by itself again only once these
+/// change. A panic is a fatal error for the node, never a reason to start the watcher again, and
+/// the watcher retries its known transient failures itself, at its broker poll.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SupervisorInputs {
+    schedule: u64,
+    leadership: Option<LeaderTenure>,
+}
+
+/// What announces a change of leadership to the supervisor.
+trait LeadershipChanges {
+    /// Resolves once the leadership may have changed, or with `false` once the Raft core stopped.
+    fn changed(&mut self) -> impl Future<Output = bool> + Send + '_;
+}
+
+impl LeadershipChanges for RaftTopologyWatcher {
+    fn changed(&mut self) -> impl Future<Output = bool> + Send + '_ {
+        RaftTopologyWatcher::changed(self)
+    }
+}
+
+/// What ended the supervisor's wait.
+#[derive(Debug, Default)]
+struct SupervisorWake {
+    /// The watchers that ended by themselves, which the wait removed.
+    ended: Vec<WatcherKey>,
+    /// The schedule's publisher or the Raft core stopped.
+    closed: bool,
+}
+
+/// The first input that ended a supervisor's wait.
+enum FirstInput {
+    Schedule(bool),
+    Leadership(bool),
+    Ended(WatcherKey),
+}
+
+/// Waits for the first input that can change which watchers should run: the committed schedule,
+/// the leadership, or a watcher that ended by itself. It then takes every other input that already
+/// arrived, so inputs that arrive together cost one pass. The caller marked the schedule seen
+/// before its pass read it, so a change during the pass ends this wait at once.
+async fn wait_for_supervisor_inputs(
+    schedule: &mut watch::Receiver<u64>,
+    leadership: &mut impl LeadershipChanges,
+    watchers: &mut BTreeMap<WatcherKey, Watcher>,
+) -> SupervisorWake {
+    let first = nervix_primitives::select! {
+        changed = schedule.changed() => FirstInput::Schedule(changed.is_ok()),
+        open = leadership.changed() => FirstInput::Leadership(open),
+        key = watcher_end(watchers) => FirstInput::Ended(key),
+    };
+    let mut wake = SupervisorWake::default();
+    match first {
+        FirstInput::Schedule(open) | FirstInput::Leadership(open) => wake.closed = !open,
+        FirstInput::Ended(key) => {
+            // The task already ended, so it is dropped rather than stopped.
+            watchers.remove(&key);
+            wake.ended.push(key);
+        }
+    }
+    while let Some(key) = watcher_end(watchers).now_or_never() {
+        watchers.remove(&key);
+        wake.ended.push(key);
+    }
+    if leadership.changed().now_or_never() == Some(false) {
+        wake.closed = true;
+    }
+    wake
+}
+
+/// Resolves with the key of the first watcher whose task ended, and never while none runs. Its
+/// caller removes that watcher, so no task's end is awaited twice.
+async fn watcher_end(watchers: &mut BTreeMap<WatcherKey, Watcher>) -> WatcherKey {
+    let mut ends = watchers
+        .iter_mut()
+        .map(|(key, watcher)| async move {
+            (&mut watcher.task.handle)
+                .join_after_shutdown("partition topology watcher")
+                .await;
+            key.clone()
+        })
+        .collect::<FuturesUnordered<_>>();
+    match ends.next().await {
+        Some(key) => key,
+        None => pending().await,
+    }
+}
+
 pub(in crate::application) async fn run_partition_topology_watchers(
     service: SessionServiceImpl,
     shutdown: CancellationToken,
 ) {
-    let mut schedule_rx = service.inner.consensus.subscribe_schedule();
+    let consensus = &service.inner.consensus;
+    let local = consensus.local_node_id().clone();
+    let mut schedule_rx = consensus.subscribe_schedule();
+    let mut topology = consensus.subscribe_topology();
     let mut watchers = BTreeMap::<WatcherKey, Watcher>::new();
+    // Watchers that ended by themselves, with the inputs they ended under.
+    let mut ended = BTreeMap::<WatcherKey, SupervisorInputs>::new();
     loop {
-        let schedule = service.inner.consensus.current_schedule().await;
-        let leading = service
-            .inner
-            .consensus
-            .current_leader_tenure()
-            .is_some_and(|tenure| tenure.leader_id() == service.inner.consensus.local_node_id());
+        nervix_primitives::task::consume_budget().await;
+        // Registers for the schedule before reading it; the leadership watch counts every server
+        // state it has not returned yet.
+        let inputs = SupervisorInputs {
+            schedule: *schedule_rx.borrow_and_update(),
+            leadership: topology.leader_tenure(),
+        };
+        let schedule = consensus.current_schedule().await;
+        let leading = inputs
+            .leadership
+            .as_ref()
+            .is_some_and(|tenure| tenure.leader_id() == &local);
         let desired = if leading {
             watcher_specs(&schedule)
         } else {
@@ -546,23 +662,31 @@ pub(in crate::application) async fn run_partition_topology_watchers(
         };
         match desired {
             Ok(desired) => {
+                ended.retain(|_, under| *under == inputs);
                 let stale = watchers
                     .iter()
-                    .filter(|(key, watcher)| {
-                        desired.get(*key) != Some(&watcher.spec)
-                            || watcher.task.handle.is_finished()
-                    })
+                    .filter(|(key, watcher)| desired.get(*key) != Some(&watcher.spec))
                     .map(|(key, _)| key.clone())
                     .collect::<Vec<_>>();
                 for key in stale {
                     if let Some(watcher) = watchers.remove(&key) {
+                        debug!(
+                            domain = key.domain.as_str(),
+                            subject = ?key.subject,
+                            "stops a partition topology watcher"
+                        );
                         watcher.task.stop().await;
                     }
                 }
                 for (key, spec) in desired {
-                    if watchers.contains_key(&key) {
+                    if watchers.contains_key(&key) || ended.contains_key(&key) {
                         continue;
                     }
+                    debug!(
+                        domain = key.domain.as_str(),
+                        subject = ?key.subject,
+                        "starts a partition topology watcher"
+                    );
                     let cancel = CancellationToken::new();
                     let handle = nervix_primitives::task::spawn(
                         spec.clone().run(service.clone(), cancel.clone()),
@@ -578,10 +702,20 @@ pub(in crate::application) async fn run_partition_topology_watchers(
             }
             Err(error) => service.broadcast_error(format!("{error:#}")),
         }
-        nervix_primitives::select! {
+        let wake = nervix_primitives::select! {
             _ = shutdown.cancelled() => break,
-            changed = schedule_rx.changed() => if changed.is_err() { break; },
-            _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Watcher supervisor. notices leadership changes and ended watchers. https://app.clickup.com/t/86bd9gpjy", sleep(service.inner.runtime.partition_topology_poll_interval())) => {},
+            wake = wait_for_supervisor_inputs(&mut schedule_rx, &mut topology, &mut watchers) => wake,
+        };
+        for key in wake.ended {
+            debug!(
+                domain = key.domain.as_str(),
+                subject = ?key.subject,
+                "a partition topology watcher ended by itself"
+            );
+            ended.insert(key, inputs.clone());
+        }
+        if wake.closed {
+            break;
         }
     }
     for watcher in watchers.into_values() {

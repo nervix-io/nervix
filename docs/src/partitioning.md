@@ -112,8 +112,13 @@ the rest of the domain continues running.
 
 Before readers change, Nervix drains admitted work, including pending key claims, and transfers
 committed offsets into the new reader layout. Intake resumes after the affected owners install the
-new schedule. Kafka observation follows the leader's `control-plane-kafka-partition-watch-interval`.
-Pulsar observation and topology observer reconciliation use `connector-partition-topology-poll-interval`.
+new schedule. Kafka observation follows the leader's `control-plane-kafka-partition-watch-interval`
+and Pulsar observation `connector-partition-topology-poll-interval`: the broker cannot announce a
+topic's partitions, so its watcher asks on that cadence, and it retries on the same cadence a broker
+that does not answer and a publication that failed. The leader starts a topic's watcher, and a node
+that stops leading stops its watchers, as the committed schedule or the leadership announces it,
+with no cadence of their own. A watcher ends by itself only when one of them changes or the node
+stops; a watcher that crashed is not started again.
 
 The transfer is a planned ownership handoff of the reader's units. When a reader with `INSTANCES PER
 TRANSPORT PARTITION` grows from twelve units to sixteen, each of the sixteen new units receives its

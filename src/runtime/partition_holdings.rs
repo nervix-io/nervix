@@ -6,8 +6,9 @@
 //!
 //! - **Owns.** Each local unit's published holdings in its parametrizer's current epoch (every key
 //!   it holds that the current count places in another unit, with that unit; the keys it claimed;
-//!   the claims it has in flight), the registry claimants and observers read them through, and the
-//!   catalog pages and holdings answers built from them.
+//!   the claims it has in flight), the registry claimants and observers read them through, the
+//!   announcement of every change to it, the catalog pages and holdings answers built from them, and
+//!   the wait of a leader's question until the units it names settle.
 //! - **Depends on.** Branch-key fingerprints, units, epochs and the interconnect answer shapes.
 //! - **Must not know.** How a unit parks input, moves state, or when a transition retires.
 
@@ -30,8 +31,9 @@ use imbl::{GenericOrdMap, shared_ptr::DefaultSharedPtr};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::{
     PartitionCatalogKey, PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimStep,
-    PartitionClaimSubject, PartitionTransitionAnswer, PartitionTransitionRequest,
-    RemoteOperationFailure, RemoteOperationSubject, UnitPartitionHoldings,
+    PartitionClaimSubject, PartitionTransitionAnswer, PartitionTransitionDrainStatus,
+    PartitionTransitionRequest, RemoteOperationFailure, RemoteOperationSubject,
+    UnitPartitionHoldings,
 };
 use nervix_models::{
     BranchKeyFingerprint, DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, NodeUnitRef,
@@ -40,8 +42,9 @@ use nervix_models::{
 use nervix_primitives::{
     collections::DashMap,
     publication::ArcSwap,
-    sync::{Arc, StdArc},
+    sync::{Arc, StdArc, watch},
 };
+use tracing::debug;
 
 use super::{
     BranchKey, ProcessorNodeCommand, RelayUnitRef, Runtime,
@@ -109,12 +112,24 @@ impl UnitHoldings {
     }
 }
 
-/// Every local unit's published holdings, by unit. Each unit's owner registers once, republishes
-/// through the handle it keeps, and withdraws only its own registration, so a successor owner of
-/// the same unit keeps the one it made.
-#[derive(Default)]
+/// Every local unit's published holdings, by unit, and the announcement of each change to them.
+/// Each unit's owner registers once, republishes through the handle it keeps, and withdraws only its
+/// own registration, so a successor owner of the same unit keeps the one it made.
 pub(in crate::runtime) struct PartitionHoldingsRegistry {
     units: DashMap<DomainNodeUnitRef, Arc<ArcSwap<UnitHoldings>>, ahash::RandomState>,
+    /// Advances after every registration, publication and withdrawal. A question that waits for
+    /// what units publish marks it seen before it reads them, so a change after that read wakes it.
+    changes: watch::Sender<()>,
+}
+
+impl Default for PartitionHoldingsRegistry {
+    fn default() -> Self {
+        let (changes, _) = watch::channel(());
+        Self {
+            units: DashMap::default(),
+            changes,
+        }
+    }
 }
 
 impl PartitionHoldingsRegistry {
@@ -127,13 +142,84 @@ impl PartitionHoldingsRegistry {
     ) -> Arc<ArcSwap<UnitHoldings>> {
         let published = Arc::new(ArcSwap::from_pointee(holdings));
         self.units.insert(unit, published.clone());
+        self.changes.send_replace(());
         published
+    }
+
+    /// Replaces what `published`, a unit's registration, publishes with `holdings`.
+    fn publish(&self, published: &ArcSwap<UnitHoldings>, holdings: UnitHoldings) {
+        published.store(StdArc::new(holdings));
+        self.changes.send_replace(());
     }
 
     /// Withdraws `published` from `unit`, unless a successor owner of the unit replaced it.
     fn withdraw(&self, unit: &DomainNodeUnitRef, published: &Arc<ArcSwap<UnitHoldings>>) {
-        self.units
+        let withdrawn = self
+            .units
             .remove_if(unit, |_, registered| Arc::ptr_eq(registered, published));
+        if withdrawn.is_some() {
+            self.changes.send_replace(());
+        }
+    }
+
+    /// What each unit of `asked` publishes for `parametrizer` in `epoch`, in `asked`'s order. A unit
+    /// that publishes nothing in that epoch on this node is absent.
+    fn reading(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        epoch: PartitionEpochNumber,
+        asked: &[NodeUnitRef],
+    ) -> PartitionTransitionDrainStatus {
+        let mut units = Vec::with_capacity(asked.len());
+        for unit in asked {
+            let registered = DomainNodeUnitRef::new(unit.node.clone().in_domain(domain), unit.unit);
+            let Some(holdings) = self.get(&registered) else {
+                continue;
+            };
+            if &holdings.parametrizer != parametrizer || holdings.epoch != epoch {
+                continue;
+            }
+            units.push(UnitPartitionHoldings {
+                entity: unit.node.clone(),
+                unit: unit.unit,
+                counts: holdings.counts(),
+            });
+        }
+        PartitionTransitionDrainStatus { units }
+    }
+
+    /// Waits until every unit of `asked` publishes holdings for `parametrizer` in `epoch` that hold,
+    /// claim and park nothing outside their partition, and returns them. A unit that has published
+    /// nothing in the epoch yet is waited for like one that still holds a key. Only the registry's
+    /// own changes wake the wait, and a wait that is dropped leaves nothing registered.
+    async fn settled(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        epoch: PartitionEpochNumber,
+        asked: &[NodeUnitRef],
+    ) -> PartitionTransitionDrainStatus {
+        let mut changes = self.changes.subscribe();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // Marked seen before the units are read, so a change after the read wakes the wait.
+            changes.mark_unchanged();
+            let reading = self.reading(domain, parametrizer, epoch, asked);
+            if reading.settles(asked) {
+                return reading;
+            }
+            changes.changed().await.verified(
+                "the waiting question borrows the registry, which keeps the sender it subscribed \
+                 to",
+            );
+        }
+    }
+
+    /// How many questions wait on the registry's changes.
+    #[cfg(all(test, feature = "shuttle"))]
+    fn waiting_questions(&self) -> usize {
+        self.changes.receiver_count()
     }
 
     /// What `unit` publishes, when an owner of it does on this node.
@@ -205,6 +291,21 @@ impl UnitHoldingsPublication {
 
     /// Replaces the published holdings with `holdings`.
     pub(super) fn publish(&self, holdings: UnitHoldings) {
+        let was_settled = self.published.load().counts().is_settled();
+        let counts = holdings.counts();
+        if was_settled != counts.is_settled() {
+            debug!(
+                unit = ?self.unit,
+                parametrizer = holdings.parametrizer.as_str(),
+                epoch = holdings.epoch.get(),
+                held = counts.held,
+                claiming = counts.claiming,
+                waiting = counts.waiting,
+                claimed = counts.claimed,
+                settled = counts.is_settled(),
+                "a unit's partition transition holdings changed"
+            );
+        }
         let before = self.published.load().pending();
         self.runtime.observe_partition_keys_pending(
             &self.unit.entity.domain,
@@ -212,7 +313,10 @@ impl UnitHoldingsPublication {
             before,
             holdings.pending(),
         );
-        self.published.store(StdArc::new(holdings));
+        self.runtime
+            .inner
+            .partition_holdings
+            .publish(&self.published, holdings);
     }
 
     /// Counts one key claimed into the unit in the node's claimed counter of its parametrizer.
@@ -441,6 +545,22 @@ impl HoldingsTracker {
 }
 
 impl Runtime {
+    /// The holdings `units` publish for `parametrizer` in `epoch`, once every one of them holds,
+    /// claims and parks nothing outside its partition: a leader's question about the units this node
+    /// runs of a partition transition.
+    pub(crate) async fn settled_partition_holdings(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        epoch: PartitionEpochNumber,
+        units: &[NodeUnitRef],
+    ) -> PartitionTransitionDrainStatus {
+        self.inner
+            .partition_holdings
+            .settled(domain, parametrizer, epoch, units)
+            .await
+    }
+
     /// The holdings every unit of `parametrizer`'s entities this node owns publishes in `epoch`.
     pub(crate) fn partition_transition_holdings(
         &self,

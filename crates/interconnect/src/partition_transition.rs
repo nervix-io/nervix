@@ -6,9 +6,10 @@
 //!
 //! - **Owns.** The subject of a claim between two units of one entity, the claim exchange (a
 //!   release followed by a forget) with its typed outcomes, the catalog shard a claimant reads from
-//!   each unit of its entity, and the holdings a node reports for a parametrizer's transition.
+//!   each unit of its entity, the holdings a node reports for a parametrizer's transition, and the
+//!   drain question through which the leader waits for a node's units to settle.
 //! - **Depends on.** The vocabulary a unit, a key and an epoch name, the runtime state envelopes,
-//!   and the typed request contract.
+//!   the coordination identity a drain question carries, and the typed request contract.
 //! - **Must not know.** How a runtime parks input, stops a branch, stores the state it moves or
 //!   decides that a transition retires.
 
@@ -20,9 +21,12 @@
     )
 )]
 
+use std::collections::BTreeSet;
+
+use meticulous::OptionExt as _;
 use nervix_models::{
-    BranchKeyFingerprint, DomainName, NodeRef, ParametrizerName, PartitionEpochNumber,
-    RemoteRuntimeRecordMetadata, Timestamp, Unit, UnitPartitionCounts,
+    BranchKeyFingerprint, CoordinationIdentity, DomainName, NodeRef, NodeUnitRef, ParametrizerName,
+    PartitionEpochNumber, RemoteRuntimeRecordMetadata, Timestamp, Unit, UnitPartitionCounts,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -168,6 +172,52 @@ pub struct PartitionKeyLocation {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct PartitionTransitionResponse {
     pub result: Result<PartitionTransitionAnswer, RemoteOperationFailure>,
+}
+
+/// Asks the node that runs some of a parametrizer's keyed units to answer once each of them
+/// publishes holdings in the parametrizer's epoch with no key held, claimed or parked outside its
+/// partition. The node holds the question until then; the leader that asked withdraws it once its
+/// committed schedule moves one of the units or retires the transition, or once it stops leading.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PartitionTransitionDrainRequest {
+    pub coordination: CoordinationIdentity,
+    pub domain: DomainName,
+    pub parametrizer: ParametrizerName,
+    pub epoch: PartitionEpochNumber,
+    /// The keyed units the asking leader's committed schedule runs on the node.
+    pub units: Vec<NodeUnitRef>,
+}
+
+/// The holdings the asked units publish in the asked epoch, as a reading or as the answer. An asked
+/// unit that has published none in that epoch yet is absent.
+#[derive(Debug, Clone, Default, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PartitionTransitionDrainStatus {
+    pub units: Vec<UnitPartitionHoldings>,
+}
+
+impl PartitionTransitionDrainStatus {
+    /// Whether every unit of `asked` published holdings that hold, claim and park nothing outside
+    /// their partition.
+    pub fn settles(&self, asked: &[NodeUnitRef]) -> bool {
+        let mut settled = BTreeSet::new();
+        for holdings in &self.units {
+            if holdings.counts.is_settled() {
+                settled.insert(NodeUnitRef::new(holdings.entity.clone(), holdings.unit));
+            }
+        }
+        asked.iter().all(|unit| settled.contains(unit))
+    }
+
+    /// The keys the reported units claimed in the epoch.
+    pub fn claimed(&self) -> u64 {
+        let mut claimed: u64 = 0;
+        for holdings in &self.units {
+            claimed = claimed
+                .checked_add(holdings.counts.claimed)
+                .assured("a parametrizer's units claim fewer than 2^64 keys in one epoch");
+        }
+        claimed
+    }
 }
 
 impl InterconnectRequest for PartitionTransitionRequest {

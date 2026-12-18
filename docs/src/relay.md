@@ -264,7 +264,13 @@ themselves is outside state inspection by decision. A unit whose owner cannot an
 until it holds no key, and takes no new records. Once no partition holds a key outside its
 partition, the leader retires the transition, which pauses nothing: `previous partitions`
 disappears from `DESCRIBE PARAMETRIZER`, every partition stops claiming keys and the holding units are
-removed. Until then a change to yet another count is refused, so
+removed. The leader asks each node that runs a unit of the parametrizer's keyed entities once per
+transition, over the [drain exchange](./interconnect.md#drain-exchange), and the node answers once
+its units hold, claim and park no key outside their partition; the leader retires the transition as
+soon as every node answered, and several finished transitions retire one after another. No
+interval paces it, and with no transition the leader asks nothing. A unit that moves, or a node's
+run that ends, before the retirement commits refuses the commit, and the leader asks again. Until
+then a change to yet another count is refused, so
 every key has one partition that may hold it outside its own:
 
 ```text
