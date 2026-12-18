@@ -146,19 +146,23 @@ async fn follow_partition_creations<Offer, Offered>(
             continue;
         }
         let due = offers.due();
+        // A first replica and a due offer come before a further creation, so neither waits while
+        // branches keep being created. A creation cannot wait for ever either: the offer a timer
+        // brings owes nothing more, so the next pass waits for creations alone.
         nervix_primitives::select! {
-            changed = created.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-            }
+            biased;
+            () = offers.until_replicated(), if offers.awaits_replica() => {}
             () = nervix_primitives::declare_timer!(
                 pacing,
                 "a partition offers the registry its new branches changed at most once every \
                  runtime-state-publication-interval",
                 nervix_primitives::time::sleep_until(due.unwrap_or_else(Instant::now))
             ), if due.is_some() => {}
-            () = offers.until_replicated(), if offers.awaits_replica() => {}
+            changed = created.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
         }
     }
 }
