@@ -55,8 +55,8 @@ pub struct WebConsoleArgs {
         long = WebConsoleRetryBackoff::NAME,
         env = "NERVIX_WEB_CONSOLE_RETRY_BACKOFF",
         help = capability_help::<WebConsoleRetryBackoff>(
-            "First wait before the console connects again or repeats a command whose outcome \
-             is unknown; it doubles",
+            "First wait before the console connects again to a node that did not answer, or \
+             repeats a command or upload nothing announces the end of; it doubles",
             HumanDuration(WebConsoleRetryBackoff::DEFAULT),
         )
     )]
@@ -76,8 +76,9 @@ pub struct WebConsoleArgs {
         long = WebConsoleRestorationBackoff::NAME,
         env = "NERVIX_WEB_CONSOLE_RESTORATION_BACKOFF",
         help = capability_help::<WebConsoleRestorationBackoff>(
-            "First wait before an interrupted subscription tab is restored again, the session's \
-             retry timer, and the pause before a download or restore streams again",
+            "First wait before a refused subscription tab is restored again when nothing \
+             announces that it can be, which doubles, and the pause before a download or restore \
+             streams again",
             HumanDuration(WebConsoleRestorationBackoff::DEFAULT),
         )
     )]

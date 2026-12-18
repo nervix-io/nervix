@@ -133,7 +133,8 @@ A branch evicted for its `TTL` or the branch limit stops without a quiesce flush
 and its live instance and the work it buffered are dropped with it, as for every evicted processor
 branch. Its guest-state checkpoint stays. Guest state is addressed by branch key and generation, not
 by the incarnation of the branch, so the same key appearing again restores the last checkpoint that
-branch committed. Window state differs: an evicted window branch publishes an empty final window.
+branch committed. The other kinds of branch state differ: an evicted window, deduplicator or
+inferencer branch publishes an empty final copy.
 
 ## What Is Durable
 

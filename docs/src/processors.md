@@ -300,6 +300,20 @@ CREATE DEDUPLICATOR unique_notifications
 Deduplication state is branch-local. Duplicate details are logged at `debug` or `trace`, never at
 `info`.
 
+A parametrized deduplicator is one instance inside each branch. The instance knows only the records
+of its own branch, is created with the branch and is destroyed with it, its keys included. The next
+record of that branch key starts a new branch, with a new deduplicator that has seen nothing. A
+repeat is therefore dropped for `MAX TIME` or until its branch ends, whichever comes first. Where a
+repeat has to be dropped for the whole of `MAX TIME`, give the parametrizer a `TTL` of at least
+`MAX TIME` and enough `MAX BRANCHES` for the branches that are live in that time.
+
+A branch ends when its parametrizer partition removes it, because its `TTL` passed or the branch
+limit needed its place. It ends as well when the cluster loses its record of the branch: the node
+that ran the parametrizer partition is lost, and no replica holds that partition's list with the
+branch in it. A branch that moves to another node or partition, or stops and starts with its domain,
+is the same branch and keeps its deduplicator's keys. Unparametrized work has no branch to end, so
+its one deduplicator keeps each key for `MAX TIME`.
+
 A row's key is the list of values its `DEDUPLICATE ON` expressions compute, in written order. A part
 that evaluates to null, such as an optional field that holds no value, is a value like any other:
 rows whose keys are equal, nulls included, are repeats. A part that cannot be computed, such as a

@@ -825,15 +825,23 @@ fn runtime_state_text(state: &DescribedRuntimeState) -> String {
         ),
         DescribedRuntimeState::Deduplicator {
             descriptor, groups, ..
-        } => format!(
-            "  - deduplicator={} branch={} keys={} groups={} revision={} schema_fingerprint={}",
-            descriptor.entity,
-            branch_text(descriptor.branch_fingerprint.as_ref()),
-            descriptor.keys,
-            groups.len(),
-            descriptor.revision,
-            digest_hex(descriptor.schema.as_digest()),
-        ),
+        } => {
+            // Unparametrized work has no branch, so its line names no incarnation.
+            let incarnation = match descriptor.incarnation {
+                Some(incarnation) => format!(" incarnation={incarnation}"),
+                None => String::new(),
+            };
+            format!(
+                "  - deduplicator={} branch={} keys={} groups={}{incarnation} revision={} \
+                 schema_fingerprint={}",
+                descriptor.entity,
+                branch_text(descriptor.branch_fingerprint.as_ref()),
+                descriptor.keys,
+                groups.len(),
+                descriptor.revision,
+                digest_hex(descriptor.schema.as_digest()),
+            )
+        }
         DescribedRuntimeState::Window {
             descriptor, groups, ..
         } => format!(
@@ -1050,6 +1058,7 @@ fn runtime_state_json(state: &DescribedRuntimeState) -> Value {
             "schema_fingerprint": digest_hex(descriptor.schema.as_digest()),
             "branch_fingerprint": descriptor.branch_fingerprint.as_ref().map(|fingerprint| digest_hex(fingerprint.fingerprint())),
             "revision": descriptor.revision,
+            "incarnation": descriptor.incarnation,
             "keys": descriptor.keys,
             "descriptor": section_json(record),
             "groups": groups.iter().map(section_json).collect::<Vec<_>>(),

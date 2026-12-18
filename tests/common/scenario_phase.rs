@@ -341,7 +341,7 @@ impl AttemptTime {
 #[derive(Default)]
 struct SuiteMeasurements {
     began: Option<Instant>,
-    slots: usize,
+    slots: RunSlotTime,
     budget: Duration,
     /// The slot time finished attempts held: each attempt's running time for every run slot its
     /// admission held.
@@ -358,6 +358,71 @@ struct SuiteMeasurements {
     workers_began: Option<WorkerBusy>,
     /// The shard this run executes, when it is one shard of a sharded run.
     shard: Option<ScenarioShard>,
+}
+
+/// The run slots a run held over its length. A measured run's pool can grow while its scenarios
+/// wait, so the capacity its utilization is measured against is the slot time it actually had.
+#[derive(Debug, Default)]
+pub(crate) struct RunSlotTime {
+    /// The slots the run started with.
+    first: u32,
+    /// The slots the run holds now, and since when.
+    current: u32,
+    since: Option<Instant>,
+    /// The slot time the run had before `since`.
+    earlier: Duration,
+}
+
+impl RunSlotTime {
+    /// A run that began at `at` with `slots` run slots.
+    pub(crate) fn began(slots: usize, at: Instant) -> Self {
+        let slots = u32::try_from(slots)
+            .assured("a run holds at most the run slots of one machine, far fewer than 2^32");
+        Self {
+            first: slots,
+            current: slots,
+            since: Some(at),
+            earlier: Duration::ZERO,
+        }
+    }
+
+    /// The slot time held at `current` from `since` until `now`.
+    fn current_time(&self, now: Instant) -> Duration {
+        let Some(since) = self.since else {
+            return Duration::ZERO;
+        };
+        now.saturating_duration_since(since)
+            .checked_mul(self.current)
+            .assured("a run holds a few dozen slots for at most the suite budget")
+    }
+
+    /// Records that the run's pool grew to `slots` run slots at `at`.
+    pub(crate) fn grew_to(&mut self, slots: usize, at: Instant) {
+        let slots = u32::try_from(slots)
+            .assured("a run holds at most the run slots of one machine, far fewer than 2^32");
+        self.earlier = self
+            .earlier
+            .checked_add(self.current_time(at))
+            .assured("a run holds a few dozen slots for at most the suite budget");
+        self.current = slots;
+        self.since = Some(at);
+    }
+
+    /// The slot time the run has had until `now`.
+    pub(crate) fn until(&self, now: Instant) -> Duration {
+        self.earlier
+            .checked_add(self.current_time(now))
+            .assured("a run holds a few dozen slots for at most the suite budget")
+    }
+}
+
+impl fmt::Display for RunSlotTime {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.current == self.first {
+            return write!(formatter, "{}", self.current);
+        }
+        write!(formatter, "{}, grown from {}", self.current, self.first)
+    }
 }
 
 static MEASUREMENTS: LazyLock<Mutex<SuiteMeasurements>> =
@@ -432,15 +497,22 @@ pub(crate) fn begin_suite_measurement(
     budget: Duration,
     shard: Option<ScenarioShard>,
 ) {
+    let began = Instant::now();
     *MEASUREMENTS.lock() = SuiteMeasurements {
-        began: Some(Instant::now()),
-        slots,
+        began: Some(began),
+        slots: RunSlotTime::began(slots, began),
         budget,
         shard,
         runner_thread: Some(RunnerThread::current()),
         workers_began: WorkerBusy::of_current_runtime(),
         ..SuiteMeasurements::default()
     };
+}
+
+/// Records that the run's pool grew to `slots` run slots, so its utilization is measured against
+/// the slot time it actually had.
+pub(crate) fn record_run_slots_grown(slots: usize) {
+    MEASUREMENTS.lock().slots.grew_to(slots, Instant::now());
 }
 
 /// Adds one tick of the runner task to the run's measurement.
@@ -453,10 +525,11 @@ pub(crate) fn suite_summary() -> String {
     let active = ActiveScenario::active();
     let attempts = SCENARIO_ATTEMPTS.lock().clone();
     let measurements = MEASUREMENTS.lock();
-    let length = measurements
-        .began
-        .map(|began| began.elapsed())
-        .unwrap_or_default();
+    let now = Instant::now();
+    let length = match measurements.began {
+        Some(began) => now.saturating_duration_since(began),
+        None => Duration::ZERO,
+    };
     let mut waiting = measurements.waiting.clone();
     let mut slot_work = measurements.slot_work;
     let mut extra_slot_work = measurements.extra_slot_work;
@@ -482,7 +555,7 @@ pub(crate) fn suite_summary() -> String {
         }
     }
     longest.sort_by_key(|attempt| std::cmp::Reverse(attempt.length));
-    let capacity = length.as_secs_f64() * measurements.slots.approx_into::<f64>();
+    let capacity = measurements.slots.until(now).as_secs_f64();
     let utilization = if capacity > 0.0 {
         100.0 * slot_work.as_secs_f64() / capacity
     } else {

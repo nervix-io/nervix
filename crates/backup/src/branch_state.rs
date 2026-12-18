@@ -61,6 +61,9 @@ pub struct DeduplicatorStateDescriptor {
     pub branch_fingerprint: Option<BranchKeyFingerprint>,
     pub branch: nervix_models::BranchKeyFields<StateField>,
     pub revision: u64,
+    /// The branch lifetime the keys belong to, never zero. Absent for unparametrized work, which
+    /// has no branch.
+    pub incarnation: Option<u64>,
     pub keys: u64,
     pub groups: u32,
 }
@@ -134,6 +137,7 @@ struct DeduplicatorDescriptorWire {
     branch_fingerprint: Option<[u8; 32]>,
     branch: nervix_models::BranchKeyFields<StateField>,
     revision: u64,
+    incarnation: Option<u64>,
     keys: u64,
     groups: u32,
 }
@@ -193,7 +197,7 @@ impl ArchiveRecord for DeduplicatorStateDescriptor {
                       shape"
         )
     )]
-    const VERSION: u16 = 5;
+    const VERSION: u16 = 6;
 
     fn encode(&self) -> Result<Vec<u8>, Report<ArchiveWriteError>> {
         encode_record(
@@ -210,6 +214,7 @@ impl ArchiveRecord for DeduplicatorStateDescriptor {
                     .map(|key| *key.fingerprint()),
                 branch: self.branch.clone(),
                 revision: self.revision,
+                incarnation: self.incarnation,
                 keys: self.keys,
                 groups: self.groups,
             },
@@ -223,6 +228,11 @@ impl ArchiveRecord for DeduplicatorStateDescriptor {
         if wire.branch.is_parametrized() != wire.branch_fingerprint.is_some() {
             return Err(invalid(path, "deduplicator branch fingerprint"));
         }
+        if wire.branch.is_parametrized() != wire.incarnation.is_some()
+            || wire.incarnation == Some(0)
+        {
+            return Err(invalid(path, "deduplicator branch incarnation"));
+        }
         validate_group_count(path, wire.keys, wire.groups, "deduplicator group count")?;
         Ok(Self {
             domain: parse_domain(path, &wire.domain)?,
@@ -232,6 +242,7 @@ impl ArchiveRecord for DeduplicatorStateDescriptor {
             branch_fingerprint: wire.branch_fingerprint.map(BranchKeyFingerprint::new),
             branch: wire.branch,
             revision: wire.revision,
+            incarnation: wire.incarnation,
             keys: wire.keys,
             groups: wire.groups,
         })
