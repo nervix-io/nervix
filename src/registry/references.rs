@@ -4,8 +4,8 @@
 //!
 //! - **Owns.** Reading, from a Model alone, every entity its configuration depends on: the ones it
 //!   names together with their kind, and the runtime nodes a placement names without one.
-//! - **Depends on.** The vocabulary and the registry's readers of a Model's inputs, parametrization
-//!   and expressions.
+//! - **Depends on.** The vocabulary, whose `Model::relay_access` lists every relay a node reads or
+//!   writes, and the registry's readers of a Model's parametrization and expressions.
 //! - **Must not know.** Whether a named entity exists, or the graph. Building the graph resolves each
 //!   reference and refuses a missing one; this list says who still names an entity that is gone.
 
@@ -17,15 +17,14 @@
 use std::collections::BTreeSet;
 
 use nervix_models::{
-    CorrelationTimeoutAction, CreateEmitter, EmitterReference, ErrorArms, Expression,
-    IngestorInput, IngestorReference, Literal, LookupName, Model, ModelKind, ModelName, NodeRef,
-    NodeRuleScope, PlacementRule, PlacementScope, ProcessorOutputs, RouteParametrization,
+    CreateEmitter, EmitterReference, Expression, IngestorInput, IngestorReference, Literal,
+    LookupName, Model, ModelKind, ModelName, NodeRef, NodeRuleScope, PlacementRule, PlacementScope,
+    ProcessorOutputs, RelayAccess, RouteParametrization,
 };
 use nervix_vm::program::FunctionName;
 
-use crate::registry::{
-    entity_gate::entity_input_relays,
-    validation::{expression::visit_model_expressions, parametrization::model_parametrization},
+use crate::registry::validation::{
+    expression::visit_model_expressions, parametrization::model_parametrization,
 };
 
 /// What one Model's configuration names.
@@ -46,21 +45,7 @@ impl ConfigurationReferences {
         {
             references.name(ModelKind::Parametrizer, parametrizer);
         }
-        for relay in entity_input_relays(model) {
-            references.name(ModelKind::Relay, relay);
-        }
-        for relay in model.materialized_state_relays() {
-            references.name(ModelKind::Relay, relay);
-        }
-        if let Some(routes) = model.output_routes() {
-            for route in routes.outputs() {
-                references.name(ModelKind::Relay, &route.relay);
-                references.name_error_relays(&route.error_arms);
-            }
-        }
-        if let Some(arms) = model.node_error_arms() {
-            references.name_error_relays(arms);
-        }
+        references.name_accessed_relays(model);
         references.name_called_entities(model);
         references.name_declared_entities(model);
         references
@@ -78,9 +63,21 @@ impl ConfigurationReferences {
         self.nodes.insert(NodeRef::new(kind, identifier));
     }
 
-    fn name_error_relays(&mut self, arms: &ErrorArms) {
-        for relay in arms.send_relays() {
+    /// Every relay the node reads rows or state from, or writes rows into in any way.
+    fn name_accessed_relays(&mut self, model: &Model) {
+        let RelayAccess {
+            record_inputs,
+            state_reads,
+            writes,
+        } = model.relay_access();
+        for relay in record_inputs {
             self.name(ModelKind::Relay, relay);
+        }
+        for read in state_reads {
+            self.name(ModelKind::Relay, read.relay);
+        }
+        for write in writes {
+            self.name(ModelKind::Relay, write.relay);
         }
     }
 
@@ -215,19 +212,10 @@ impl ConfigurationReferences {
             Model::Reingestor(reingestor) => {
                 self.name_route_parametrizers(&reingestor.output_routes);
             }
-            Model::Correlator(correlator) => {
-                for action in [
-                    &correlator.timeout_policy.left,
-                    &correlator.timeout_policy.right,
-                ] {
-                    if let CorrelationTimeoutAction::SendTo { relay } = action {
-                        self.name(ModelKind::Relay, relay);
-                    }
-                }
-            }
             Model::Emitter(emitter) => self.name_emitter_destination(emitter),
             Model::Placement(placement) => self.name_placement_members(&placement.rule),
             Model::Generator(_)
+            | Model::Correlator(_)
             | Model::Inferencer(_)
             | Model::WasmProcessor(_)
             | Model::Junction(_)
