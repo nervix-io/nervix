@@ -130,13 +130,12 @@ pub use request::{
     ApplicationProgress, ApplicationProgressPhase, ApplicationProgressReceipt,
     ApplicationProgressReport, ApplicationRevisionRequest, DomainClockAttachReceipt,
     DomainClockAttachRequest, HandlerRegistrationError, HttpsListenerInstallation,
-    HttpsListenerInstallationRequest, HttpsListenerInstallationResponse, InterconnectDuplexRequest,
-    InterconnectRequest, InterconnectStreamRequest, RemoteRequestFailure, RequestContext,
-    RequestError, RequestFitError, RequestSubquota, RuntimeApplicationFailure, StreamHandlerError,
-    StreamingResponse,
+    InterconnectDuplexRequest, InterconnectRequest, InterconnectStreamRequest,
+    RemoteRequestFailure, RequestContext, RequestError, RequestFitError, RequestSubquota,
+    RuntimeApplicationFailure, StreamHandlerError, StreamingResponse,
 };
 use request::{RequestEnvelope, RequestState, ResponseEnvelope};
-pub use retry::{LinkState, PeerRetry, RetryEnd, Undelivered};
+pub use retry::{LinkState, PeerRetry, PeerRunChanges, RetryEnd, Undelivered};
 pub use runtime_state::{
     BranchCheckpointCursor, BranchCheckpointListing, BranchCheckpointListingRequest,
     BranchCheckpointListingResponse, BranchCheckpointPage, BranchCheckpointRevision,

@@ -25,8 +25,8 @@ use std::{
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::{
-    Client, CommandOutcome, ConnectOptions, EmitterConsumer, Producer, ProducerOutcome,
-    SubmissionId,
+    Client, CommandOutcome, ConnectOptions, DomainClockEvent, EmitterConsumer, Producer,
+    ProducerOutcome, SubmissionId,
 };
 use nervix_client_wire::{
     CellView, Leadership, StateInspectionPage, StateInspectionResult, StateInspectionUnit,
@@ -202,6 +202,40 @@ fn whole_nodes_reassign_a_clock_when_a_lease_recovers_or_a_new_leader_wins() {
 }
 
 #[test]
+fn whole_nodes_attach_a_receiver_registered_while_its_clock_authority_catches_up() {
+    for (fault, plan) in [
+        (
+            AttachmentFault::LinkBreak,
+            "hold the clock authority before it installs a started clock while a receiver \
+             registers, sever the link between them, let the authority install the clock, then \
+             mend the link",
+        ),
+        (
+            AttachmentFault::Reassignment,
+            "hold the clock authority before it installs a started clock while a receiver \
+             registers, then record a departed owner so the leader moves the clock",
+        ),
+        (
+            AttachmentFault::ReceiverRestart,
+            "hold the clock authority before it installs a started clock while a receiver \
+             registers, restart the receiver as a new run, then let the authority install the \
+             clock",
+        ),
+    ] {
+        Scenario {
+            name: plan,
+            fault_plan: plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::ClockAttachment(fault))
+        });
+    }
+}
+
+#[test]
 fn whole_nodes_replicate_a_resource_after_source_loss_leader_change_and_rejoin() {
     Scenario {
         name: "resource replication follows availability and leadership",
@@ -325,6 +359,38 @@ fn whole_nodes_complete_waiting_barriers_through_held_progress_exchanges() {
     }
 }
 
+#[test]
+fn whole_nodes_confirm_https_listeners_through_their_progress_records() {
+    for (fault, plan) in [
+        (
+            ListenerFault::LostLink,
+            "restart a peer after a VHOST creation's readiness, then break its link to the leader \
+             under the report of its listener's installation",
+        ),
+        (
+            ListenerFault::LeaderChange,
+            "move leadership to a follower while the leader's VHOST creation waits for a \
+             restarted peer's listener, then let the peer record its installation",
+        ),
+        (
+            ListenerFault::Restart,
+            "restart a peer again while a VHOST creation waits for its listener, then let its \
+             newest run record its installation",
+        ),
+    ] {
+        Scenario {
+            name: plan,
+            fault_plan: plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::Listener(fault))
+        });
+    }
+}
+
 fn configuration(seed: u64) -> SimulationConfig {
     SimulationConfig {
         seed,
@@ -363,6 +429,35 @@ enum Check {
     BackupOwnerDeparture,
     Barrier(BarrierFault),
     BranchFollowing,
+    Listener(ListenerFault),
+    ClockAttachment(AttachmentFault),
+}
+
+/// What a VHOST creation's HTTPS listener confirmation waits through, on the leader that runs the
+/// creation, while a peer that restarted after the creation's readiness has not yet recorded its
+/// listener's installation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListenerFault {
+    /// The peer's link to the leader breaks under the report of its installation, and the
+    /// confirmation completes once the link returns and the report owed is sent again.
+    LostLink,
+    /// Leadership moves to a follower while the confirmation waits on the former leader.
+    LeaderChange,
+    /// The peer restarts again while the confirmation waits, and counts only once its newest run
+    /// recorded its installation.
+    Restart,
+}
+
+/// What a receiver meets while its clock authority keeps its attachment until it installs the clock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttachmentFault {
+    /// The link between the receiver and the authority breaks while the attachment is kept, and
+    /// returns after the authority installed the clock.
+    LinkBreak,
+    /// The leader moves the clock to another owner while the authority keeps the attachment.
+    Reassignment,
+    /// The receiver restarts as a new run while the authority keeps its predecessor's attachment.
+    ReceiverRestart,
 }
 
 /// What a barrier waits through while a relay creation applies on every node.
@@ -555,7 +650,9 @@ impl Fixture {
             | Check::Placement
             | Check::OneWayLoss
             | Check::Barrier(_)
-            | Check::BranchFollowing => run.simulate_with_control(setup, move |simulation| {
+            | Check::BranchFollowing
+            | Check::Listener(_)
+            | Check::ClockAttachment(_) => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                     fault.apply(simulation, &controls);
                     applied
@@ -626,7 +723,7 @@ impl Fixture {
             )
             .map_err(|report| io::Error::other(format!("{report:#}")))?;
         }
-        if let Check::Barrier(_) = check {
+        if let Check::Barrier(_) | Check::Listener(_) = check {
             // Both are longer than a barrier's whole deadline, so a barrier that waited on either
             // would miss the bounds the plan measures, and a cut link starts no election.
             settings.raft = nervix_consensus::RaftTimings::resolve(Some(BARRIER_PACE))
@@ -742,6 +839,28 @@ async fn exercise(
                 [&first, &second, &third],
                 faults,
                 pauses,
+                leader,
+                fault,
+            )
+            .await;
+        }
+        Check::Listener(fault) => {
+            return listener_fault_plan(
+                trace,
+                [&first, &second, &third],
+                faults,
+                pauses,
+                leader,
+                fault,
+            )
+            .await;
+        }
+        Check::ClockAttachment(fault) => {
+            return clock_attachment_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
                 leader,
                 fault,
             )
@@ -969,6 +1088,129 @@ async fn clock_write_fault_plan(
     trace.record(
         "observer",
         "a different leader committed the second clock move",
+    );
+    Ok(())
+}
+
+/// How soon after the event that lets it through the receiver's first tick must arrive. A kept
+/// attachment the event lost would leave the receiver without ticks until a committed change
+/// replaced its request, which none of the plans makes.
+const FIRST_TICK_BOUND: Duration = Duration::from_secs(10);
+
+/// Starts a paced domain while the node that is to produce its ticks is held before it installs
+/// the clock, so the other nodes install the clock first and their attachments find the authority
+/// behind. A receiver's session follows the clock; after `fault`, the receiver's first tick must
+/// follow the event that lets it through within [`FIRST_TICK_BOUND`].
+async fn clock_attachment_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; 3],
+    faults: &mpsc::Sender<FaultRequest>,
+    pauses: &ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+    fault: AttachmentFault,
+) -> io::Result<()> {
+    const CLOCK: &str = "registered_clock";
+    let domain = DomainName::parse(CLOCK).assured("the fixture domain name is valid");
+    pauses.hold_domain_clock_authority_installation(CLOCK);
+    let client = sessions[0];
+    command(
+        client,
+        "CREATE PACED DOMAIN registered_clock WITH PERIOD 100ms SKEW 10ms;",
+    )
+    .await?;
+    client.set_domain(Some(domain.clone())).await;
+    command(client, "START AT '2026-01-01T00:00:00Z' TIME RATE 1.0;").await?;
+    let authority = timeout(
+        READY,
+        pauses.wait_for_domain_clock_authority_installation_hold(CLOCK),
+    )
+    .await
+    .map_err(|_| io::Error::other("the clock authority never reached its installation"))?;
+    let authority_host = host_name(&authority)?;
+    let (receiver_host, receiver) = NODES
+        .into_iter()
+        .zip(sessions)
+        .find(|(host, _)| *host != authority_host)
+        .assured("two of three nodes receive the authority's ticks");
+    receiver
+        .attach_domain_clock(domain.clone())
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    // The receiver's node asks the held authority once it installed the clock, as its session's
+    // attachment waits for; a simulated second lets that request arrive.
+    sleep(Duration::from_secs(1)).await;
+    trace.record(
+        "observer",
+        format!("{receiver_host} follows a clock {authority_host} has not installed"),
+    );
+    // A restarted receiver's node is served by a new session; the others keep this one.
+    let mut restarted = None;
+    let released = match fault {
+        AttachmentFault::LinkBreak => {
+            request(faults, Fault::Sever(authority_host, receiver_host)).await?;
+            pauses.release_domain_clock_authority_installation(CLOCK);
+            sleep(Duration::from_secs(1)).await;
+            request(faults, Fault::Mend(authority_host, receiver_host)).await?;
+            Instant::now()
+        }
+        AttachmentFault::Reassignment => {
+            pauses
+                .assign_clock_to_departed_node(&leader, domain.clone())
+                .await
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            timeout(READY, pauses.wait_for_live_clock_owner(&leader, &domain))
+                .await
+                .map_err(|_| {
+                    io::Error::other("the leader never moved the clock to a live owner")
+                })?;
+            pauses.release_domain_clock_authority_installation(CLOCK);
+            Instant::now()
+        }
+        AttachmentFault::ReceiverRestart => {
+            // The preceding run stops with its files, as the other restart plans stop a node, so
+            // the new run opens them.
+            request(faults, Fault::Crash(receiver_host)).await?;
+            request(faults, Fault::Restart(receiver_host)).await?;
+            let session = ready(receiver_host).await?;
+            session.set_domain(Some(domain.clone())).await;
+            session
+                .attach_domain_clock(domain.clone())
+                .await
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            // The new run asks the held authority once it installed the clock again; a simulated
+            // second lets that request replace its predecessor's.
+            sleep(Duration::from_secs(1)).await;
+            restarted = Some(session);
+            pauses.release_domain_clock_authority_installation(CLOCK);
+            Instant::now()
+        }
+    };
+    let watcher = match &restarted {
+        Some(session) => session,
+        None => receiver,
+    };
+    timeout(FIRST_TICK_BOUND, async {
+        loop {
+            match watcher.next_domain_clock_event().await {
+                Ok(DomainClockEvent::Ticked(_)) => return Ok(()),
+                Ok(_) => {}
+                Err(report) => return Err(io::Error::other(report.into_error())),
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other(format!(
+            "{receiver_host} received no tick within {FIRST_TICK_BOUND:?} of the release"
+        ))
+    })??;
+    eprintln!(
+        "{receiver_host}'s first tick followed the release after {:?}",
+        released.elapsed()
+    );
+    trace.record(
+        "observer",
+        format!("{receiver_host} received its first tick after the release"),
     );
     Ok(())
 }
@@ -1356,6 +1598,185 @@ async fn barrier_fault_plan(
             trace.record("observer", "the retired peer returned");
         }
     }
+    Ok(())
+}
+
+/// The creation of a VHOST without TLS: every node's HTTPS listener installs the revision that
+/// changes the VHOSTs, and the creation confirms each installation before it answers.
+fn vhost_creation(vhost: &str, host: &str) -> String {
+    format!("CREATE VHOST {vhost} {host}.example.com;")
+}
+
+/// Starts `statement` through `session` and returns its task.
+fn begin_command(session: &Client, statement: String) -> AbortOnDropHandle<io::Result<()>> {
+    let session = session.clone();
+    AbortOnDropHandle::new(spawn(async move {
+        command(&session, &statement).await?;
+        Ok(())
+    }))
+}
+
+/// Restarts `host` with its next runtime preparation held, so its new run has installed its
+/// listener's certificates but recorded nothing yet, and waits until that run holds the pause and
+/// `observer` serves it live.
+async fn restart_holding_preparation(
+    faults: &mpsc::Sender<FaultRequest>,
+    controls: &ConfiguredFaultInjection,
+    observer: &Client,
+    host: &'static str,
+    node: &ClusterNodeName,
+) -> io::Result<()> {
+    request(faults, Fault::Crash(host)).await?;
+    controls.pause_runtime_preparation_on(node.clone());
+    request(faults, Fault::Restart(host)).await?;
+    timeout(READY, controls.wait_for_runtime_preparation_pause(node))
+        .await
+        .map_err(|_| io::Error::other(format!("{node}'s new run never held its preparation")))?;
+    wait_for_node_live(observer, host).await
+}
+
+async fn listener_fault_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; NODES.len()],
+    faults: mpsc::Sender<FaultRequest>,
+    controls: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+    fault: ListenerFault,
+) -> io::Result<()> {
+    let leader_host = host_name(&leader)?;
+    let mut followers = NODES.into_iter().filter(|name| *name != leader_host);
+    let follower_host = followers.next().assured("three nodes leave two followers");
+    let peer_host = followers.next().assured("three nodes leave two followers");
+    let follower: ClusterNodeName = follower_host.parse().assured("the follower is named");
+    let peer: ClusterNodeName = peer_host.parse().assured("the peer is named");
+    let mut by_host = BTreeMap::new();
+    for (name, session) in NODES.into_iter().zip(sessions) {
+        by_host.insert(name, session);
+    }
+    let leader_session = *by_host
+        .get(leader_host)
+        .assured("the fixture opened one client session on every host");
+    let follower_session = *by_host
+        .get(follower_host)
+        .assured("the fixture opened one client session on every host");
+    command(leader_session, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    for session in sessions {
+        session.set_domain(Some(domain())).await;
+    }
+    trace.record(
+        "observer",
+        format!("leader {leader}, follower {follower}, peer {peer}"),
+    );
+
+    // A model change runs on the leader, whichever node its client reaches, so the creation, sent
+    // through the follower, holds on the leader before its confirmation, once every node prepared
+    // its revision. The peer then restarts, so its new run is live, has installed its listener's
+    // certificates, and has recorded no installation the confirmation can read.
+    controls.pause_https_listener_confirmation_on(leader.clone());
+    let creating = begin_command(
+        follower_session,
+        vhost_creation("confirmed_edge", "confirmed"),
+    );
+    timeout(
+        READY,
+        controls.wait_for_https_listener_confirmation_pause(&leader),
+    )
+    .await
+    .map_err(|_| io::Error::other("the creation never reached its listener confirmation"))?;
+    restart_holding_preparation(&faults, &controls, leader_session, peer_host, &peer).await?;
+    controls.release_https_listener_confirmation_pause(&leader);
+    trace.record(
+        "observer",
+        format!("{leader}'s confirmation waits for {peer}'s new run"),
+    );
+
+    let (completed_by, event) = match fault {
+        ListenerFault::LostLink => {
+            // The peer's answers to the leader's record exchange are held, so only its report can
+            // tell the confirmation that it installed. Its link to the leader breaks under that
+            // report, and the report owed is sent again once the link returns.
+            controls.pause_application_progress_reports_from(peer.clone());
+            controls.pause_application_revision_responses_from(peer.clone());
+            controls.release_runtime_preparation_pause(&peer);
+            timeout(
+                READY,
+                controls.wait_for_application_progress_report_pause(&peer),
+            )
+            .await
+            .map_err(|_| io::Error::other("the peer never held its report"))?;
+            controls
+                .break_link_under_next(leader.clone(), LinkBreakRequest::ApplicationProgressReport);
+            controls.release_application_progress_reports_from(&peer);
+            wait_for_link_break(&controls, &leader).await?;
+            trace.record(
+                "observer",
+                format!("{peer}'s link to {leader} broke under its report"),
+            );
+            (Instant::now(), "the link broke under the peer's report")
+        }
+        ListenerFault::LeaderChange => {
+            controls.request_leadership_transfer(leader.clone(), follower.clone());
+            let observer = controls.consensus_observer(&peer);
+            timeout(READY, async {
+                loop {
+                    consume_budget().await;
+                    if let Some(tenure) = observer.current_leader_tenure()
+                        && tenure.leader_id() == &follower
+                    {
+                        return;
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .map_err(|_| io::Error::other("leadership never moved to the follower"))?;
+            trace.record(
+                "observer",
+                format!("leadership moved to {follower} while {leader}'s confirmation waits"),
+            );
+            controls.release_runtime_preparation_pause(&peer);
+            (Instant::now(), "the peer recorded its installation")
+        }
+        ListenerFault::Restart => {
+            restart_holding_preparation(&faults, &controls, leader_session, peer_host, &peer)
+                .await?;
+            trace.record(
+                "observer",
+                format!("{peer} restarted again while the confirmation waits"),
+            );
+            if creating.is_finished() {
+                return Err(io::Error::other(
+                    "the creation completed before the peer's newest run installed",
+                ));
+            }
+            controls.release_runtime_preparation_pause(&peer);
+            (
+                Instant::now(),
+                "the peer's newest run recorded its installation",
+            )
+        }
+    };
+    let deadline = completed_by
+        .checked_add(BARRIER_BOUND)
+        .assured("the bound after a simulated instant is representable");
+    let answered = nervix_primitives::time::timeout_at(deadline, creating)
+        .await
+        .map_err(|_| {
+            io::Error::other(format!(
+                "the VHOST creation was not confirmed within {BARRIER_BOUND:?} after {event}"
+            ))
+        })?;
+    answered.map_err(io::Error::other)??;
+    if fault == ListenerFault::LostLink {
+        controls.release_application_revision_responses_from(&peer);
+    }
+    trace.record(
+        "observer",
+        format!(
+            "the confirmation completed {:?} after {event}",
+            completed_by.elapsed()
+        ),
+    );
     Ok(())
 }
 

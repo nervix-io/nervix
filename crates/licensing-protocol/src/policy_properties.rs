@@ -151,25 +151,46 @@ fn bolero_impact_assessment() {
                 .assured("deadline removes amount"),
                 Quota::Bounded { value }
             );
-            // Every combination of the states the conditions in force and the target give a
-            // capability whose removal affects existing use, under the same trigger: only a
-            // removal starts a transition, with the capability grace and no quota entry.
-            let state = |bit: u64| {
-                if bit.is_multiple_of(2) {
+            // Every combination of the states the conditions in force and the target give
+            // storage.encryption and its four external key providers, each a capability whose
+            // removal affects existing use, under the same trigger: exactly the ones the
+            // conditions in force enable and the target disables are removed, together in one
+            // transition that lists them in catalog order, with the capability grace and no quota
+            // entry.
+            let storage = [
+                STORAGE_ENCRYPTION,
+                STORAGE_ENCRYPTION_VAULT,
+                STORAGE_ENCRYPTION_AWS_KMS,
+                STORAGE_ENCRYPTION_GOOGLE_KMS,
+                STORAGE_ENCRYPTION_AZURE_KEY_VAULT,
+            ];
+            let masks = number(input);
+            let state = |mask: u64, index: usize| {
+                if (mask >> index) & 1 == 1 {
                     Capability::Enabled
                 } else {
                     Capability::Disabled
                 }
             };
-            let before = state(value);
-            let after = state(value / 2);
+            let before_mask = masks % 32;
+            let after_mask = (masks >> 5) % 32;
             let mut previous = current.clone();
-            previous
-                .capabilities
-                .insert(STORAGE_ENCRYPTION.to_owned(), ConditionValue::Known(before));
             let mut next = current.clone();
-            next.capabilities
-                .insert(STORAGE_ENCRYPTION.to_owned(), ConditionValue::Known(after));
+            let mut expected = Vec::new();
+            for (index, name) in storage.into_iter().enumerate() {
+                let before = state(before_mask, index);
+                let after = state(after_mask, index);
+                previous
+                    .capabilities
+                    .insert(name.to_owned(), ConditionValue::Known(before));
+                next.capabilities
+                    .insert(name.to_owned(), ConditionValue::Known(after));
+                if before == Capability::Enabled && after == Capability::Disabled {
+                    expected.push(crate::documents::AffectedCapability {
+                        condition: name.to_owned(),
+                    });
+                }
+            }
             let removals = assess_impact(
                 EffectiveUsage {
                     conditions: &previous,
@@ -182,25 +203,22 @@ fn bolero_impact_assessment() {
                 limits().bytes,
             )
             .assured("bounded removal");
-            if before == Capability::Enabled && after == Capability::Disabled {
+            if expected.is_empty() {
+                assert!(
+                    removals.is_empty(),
+                    "{before_mask:05b} to {after_mask:05b} removes nothing"
+                );
+            } else {
                 assert_eq!(removals.len(), 1);
                 assert_eq!(
                     removals[0].affected,
-                    crate::documents::AffectedConditions::Capabilities(vec![
-                        crate::documents::AffectedCapability {
-                            condition: STORAGE_ENCRYPTION.to_owned(),
-                        }
-                    ])
+                    crate::documents::AffectedConditions::Capabilities(expected),
+                    "{before_mask:05b} to {after_mask:05b}"
                 );
                 assert_eq!(removals[0].started_at, at(0));
                 assert_eq!(removals[0].deadline, at(50));
                 assert!(removals[0].affected.check_entries().is_ok());
                 round_trip(&removals);
-            } else {
-                assert!(
-                    removals.is_empty(),
-                    "{before:?} to {after:?} removes nothing"
-                );
             }
         });
 }

@@ -39,7 +39,8 @@ use thiserror::Error;
 use super::graph::{UnattributedImpactEdge, UnattributedImpactTopology};
 use crate::registry::{
     ActiveGraph, EntityGatePlan, PlannedMutations, Registry, RegistryMutation, ScheduleDelta,
-    entity_pause_relays_for_schedule, gate_boundary, scheduled_impact_coverage,
+    entity_pause_relays_for_schedule, gate_boundary, model_run::PartialModelRun,
+    scheduled_impact_coverage,
 };
 
 mod commit_plan;
@@ -792,7 +793,7 @@ impl Registry {
             statements.len(),
         )
         .map_err(|error| Report::new(TransactionPlanningError::InvalidImpactReport { error }))?;
-        let mut prefix_models = base_models.clone();
+        let mut prefix_models = PartialModelRun::starting_from(base_models.clone());
         let mut mutations = Vec::new();
         let mut no_op_operations = BTreeSet::new();
         let mut pending_operations = Vec::with_capacity(statements.len());
@@ -882,7 +883,7 @@ impl Registry {
                     _ => {}
                 }
                 let before = prefix_models.clone();
-                pinned.mutation.fold_into_models(&mut prefix_models);
+                prefix_models.fold(&pinned.mutation);
                 let mut contribution = model_contribution(&before, &prefix_models, number);
                 contribution.effects.resource_bindings = CanonicalImpactSet::new(pinned.bindings);
                 mutations.push(pinned.mutation);
@@ -1211,15 +1212,20 @@ fn model_operation(
 }
 
 fn model_contribution(
-    before: &ModelIndex,
-    after: &ModelIndex,
+    before: &PartialModelRun,
+    after: &PartialModelRun,
     operation: TransactionOperationNumber,
 ) -> ModelContribution {
     let attribution = ImpactAttribution::single(operation);
     let mut reasons = Vec::new();
     let mut changed_configuration = Vec::new();
     let mut touched_nodes = BTreeSet::new();
-    for node in model_keys(before, after) {
+    let nodes = before
+        .nodes()
+        .chain(after.nodes())
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    for node in nodes {
         let base = before.get(&node);
         let candidate = after.get(&node);
         match (base, candidate) {
@@ -2008,6 +2014,9 @@ fn operation_report(
 
 #[cfg(test)]
 mod rebind_tests;
+
+#[cfg(test)]
+mod result_graph_tests;
 
 #[cfg(test)]
 mod tests;

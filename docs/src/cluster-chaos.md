@@ -455,6 +455,7 @@ take.
 | `--case CASE`, `--partition-seconds N` | `partition-recovery` | `all`, `follower`, `asymmetric`, `leader` or `quorum-loss`, default `all`; 20 to 600, default 45 |
 | `--isolation-seconds N` | `former-owner-restart` | 20 to 600, default 45 |
 | `--fault FAULT` | `stateful`, `endpoints`, `binding-endpoints`, `lifetimes`, `domain-time`, `backup-fault`, `restore-fault` | See those scenarios. One node supports `none` and `cluster-restart`. Default `none`; `backup-fault` requires `owner-crash`, `leader-crash`, `owner-partition` or `rolling-restart`, and `restore-fault` requires `leader-crash`, `leader-partition`, `owner-crash` or `reclamation-owner-crash` |
+| `--replaces KIND` | `alteration-handover` | `deduplicator` or `error-arm`, default `deduplicator`. See [Alteration Handover](#alteration-handover) |
 | `--state-partitions N` | `stateful` | 1 or 4; default 1. Smoke and soak include four partitions through an owner crash. |
 | `--profile NAME` | `degraded-links` | `all`, `delay`, `jitter`, `random-loss`, `burst-loss`, `rate-limit` or `combined`, default `all` |
 | `--load-interval-ms N` | `degraded-links` | 100 to 5,000, default 750 |
@@ -994,7 +995,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `domain-time` | 1 or 3; one node only with no fault or a cluster restart | None, or each voter in turn crashed, paused, isolated or stopped, or a cluster restart | 1 s, and `paced-load` at 250 ms | 1,000, 2,700 s |
 | `graceful-stop` | 3 | A domain `STOP` while records rest in every buffer and a slow destination holds a publish on the wire, then a `START` | 1 s, and two [burst loads](#burst-loads) of an acknowledged and an unacknowledged source | 1,000, 1,800 s |
 | `mixed-instability` | 3 | A seeded or explicit plan of the families above, alone and combined | 1 s | Twice the planned timeline plus 15 minutes of records, at most 20,000; the duration plus the larger of the duration and 20 minutes, at most 6 hours |
-| `alteration-handover` | 1 or 3 | None; an alteration replaces a deduplicator holding 6,000 branches while a burst is in motion, after `DOMAIN_DRAIN_TIMEOUT` is lowered to 1.5 s | 1 s, and two burst loads per source | 1,000, 1,800 s |
+| `alteration-handover` | 1 or 3 | None; while a burst is in motion, an alteration replaces a deduplicator holding 6,000 branches, after `DOMAIN_DRAIN_TIMEOUT` is lowered to 1.5 s, or with `--replaces error-arm` a junction together with the reader of the relay its own error arm sends to | 1 s, and two burst loads per source | 1,000, 1,800 s |
 | `acknowledgements` | 3 | Separate Kafka sources feed a small row and an oversized row into one junction collector; node 1 refuses the oversized row, which exceeds the receive bound node 2 announced, after the junction has handed the small row to its relay | 1 s, plus two scenario records | 24 baseline records, 900 s |
 | `key-failures` | 3 | None; a deduplicator whose key cannot be computed for every third record of the source without acknowledgements | 1 s, and one burst load per source | 1,000, 1,800 s |
 | `correlator-comparison` | 1 or 3 | None; a correlator holds 60 orders while 72 payments arrive, 12 of which cannot be compared with any order | 1 s, and one burst load per source | 1,000, 1,800 s |
@@ -3313,9 +3314,15 @@ Each run's trace records what it actually met.
 just chaos run alteration-handover --image nervix:al2023 --nodes 3
 just chaos run alteration-handover --image <image of the base revision> --nodes 3 \
     --expect-failure domain-rebuilt,negative-acknowledgements
+just chaos run alteration-handover --image nervix:al2023 --nodes 3 --replaces error-arm
+just chaos run alteration-handover --image <image of the base revision> --nodes 3 \
+    --replaces error-arm --expect-failure alteration-refused
 ```
 
-This scenario is the chaos reproduction of [Graceful Lifecycle
+`--replaces` selects what the alteration replaces: `deduplicator`, the default, or `error-arm`,
+which [The error arm](#the-error-arm) describes.
+
+The default is the chaos reproduction of [Graceful Lifecycle
 18](https://app.clickup.com/t/86bd1knfh): a change that fails while it is applied never cuts the work
 of a running domain. An alteration replaces a deduplicator through an entity swap, in which the
 replaced deduplicator hands its branches over to its replacement one at a time, while records of two
@@ -3367,7 +3374,7 @@ sources and adds two:
 
 | Symptom | When |
 | --- | --- |
-| `alteration-refused` | The CLI did not exit 0 with an answer naming the altered deduplicator |
+| `alteration-refused` | The CLI did not exit 0 with an answer naming the altered deduplicator, or for `error-arm` with the `ENTITY_PAUSE` level a committed transaction reports |
 | `domain-rebuilt` | A node logged `entity-level schedule apply failed; rebuilding domain`: a rebuild without a drain stood in for the failed swap |
 
 How many processor branch tasks the nodes aborted at their stop grace is recorded beside the verdict
@@ -3381,6 +3388,39 @@ timing, the settle observations, both counter snapshots, the observers' transcri
 `results/symptoms.json` names the symptoms an expected failure matches. `just
 test-chaos-alteration-handover` runs the scenario's option checks, its fixture generator and its
 verdict without Docker.
+
+#### The error arm
+
+`--replaces error-arm` is the chaos reproduction of [Loop-Free Graph
+01](https://app.clickup.com/t/1k5v1m78kw2): an alteration that replaces a node together with the
+reader of the relay the node's own error arm sends to finishes, and every failed row arrives once.
+
+`fixtures/alteration-handover-error-arm.plexus` runs in `chaos_alter` with the same two sources. A
+junction's own filter divides by zero for every third record, and its own error arm, written before
+its route, sends those records to a relay that nothing else writes into. A second junction reads that
+relay. The first junction's route and the second junction each feed an emitter with a topic of its
+own, `chaos_alter_output` and `chaos_alter_failures`. `DOMAIN_DRAIN_TIMEOUT` keeps its default.
+
+The first junction collects its input for 30 seconds, so it still holds the bursts when the
+alteration arrives. Without that it handles each batch at once, rarely holds a failed record at the
+moment a relay is held, and an image with the defect passes. It starts `DETACHED`, since an attached
+junction would hold back the source that waits for each acknowledgement for a whole collection.
+
+Each source's backlog is 120 records on two interleaved branches. Once both outputs hold it, the same
+bursts of 4,000 records per source are produced. One transaction then drops the first junction's
+collection, sets it `ATTACHED` and sets the second junction `DETACHED`, which replaces both. An image
+that does not count the node's own arm among the relay's writers holds that relay while the first
+junction still has failed records for it. The junction then waits for the hold and the alteration for
+the junction, until the drain timeout refuses the alteration. The records arrive after the refusal,
+so the red run expects `alteration-refused` alone. An alteration that succeeds has to be answered
+within 30 seconds of the bursts. A later answer may have met an empty junction, and the run fails as
+an injection failure. The output settles only once it has stood still for longer than a collection.
+
+Two strict verdicts judge the delivery. `delivery.json` takes the failing records of both sources as
+[expected failures](#key-failures): they never reach `chaos_alter_output`, and the junction counts
+each once in `nervix_message_errors_total`. `failed-delivery.json` judges `chaos_alter_failures`,
+which must hold each of those records exactly once. The soak suite runs this form as its
+`alteration-handover-error-arm` entry.
 
 ### Acknowledgements
 
@@ -4143,7 +4183,7 @@ shards:
 | 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each; `repartition-sequential-group-holder-crash` (`--partitioning inherited-group --growth sequential --fault holder-crash`) 23 |
 | 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20 |
 | 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 21; `repartition-sequential-leader-crash` (`--partitioning inherited --growth sequential --fault leader-crash`) 20 |
-| 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `inspection-3-owner-crash` 30; `repartition-sequential-holder-crash` (`--partitioning inherited --growth sequential --fault holder-crash`) 22 |
+| 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `alteration-handover-error-arm` (`--replaces error-arm`) 12; `inspection-3-owner-crash` 30; `repartition-sequential-holder-crash` (`--partitioning inherited --growth sequential --fault holder-crash`) 22 |
 | 18 | `capability-roll` 10; `parameter-return` 9; `parameter-live` 7; `prerequisite-refusal` 10; `acknowledgements` 15; `inferencer-errors` 8; `repartition-holder-loss` (`--fault holder-crash --state-replicas 0`) 24 |
 
 A few soak entries need explanation:

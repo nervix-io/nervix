@@ -11,7 +11,9 @@
 //! prefixed by its one-byte length, each selector value by its type and (for text and bytes) a
 //! two-byte big-endian length, and `L` is the derived width in bits as four big-endian bytes.
 //! Every part either has a fixed width or carries its length, and the purpose selects the
-//! context's layout, so two different inputs never encode to the same bytes.
+//! context's layout, so two different inputs never encode to the same bytes. The binding of a
+//! wrapped metadata document takes as its context the canonical encoding of the authority record
+//! that the provisioning module owns, which carries its kind and every field's length itself.
 
 use error_stack::{Report, Result};
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -60,6 +62,8 @@ pub enum Purpose {
     PrivateHeader,
     /// The key that names one generation by an opaque, stable identity.
     ConfigurationIdentity,
+    /// The binding of a wrapped metadata document to its scope and the authority that wrapped it.
+    MetadataBinding,
 }
 
 impl Purpose {
@@ -69,6 +73,7 @@ impl Purpose {
             Self::LookupToken => 2,
             Self::PrivateHeader => 3,
             Self::ConfigurationIdentity => 4,
+            Self::MetadataBinding => 5,
         }
     }
 }
@@ -219,6 +224,10 @@ pub(crate) enum Context<'input> {
         name: &'input Name,
         generation: &'input Name,
     },
+    /// The canonical encoding of the authority record a wrapped metadata document names.
+    MetadataBinding {
+        authority: &'input [u8],
+    },
 }
 
 impl Context<'_> {
@@ -228,6 +237,7 @@ impl Context<'_> {
             Self::LookupToken => Purpose::LookupToken,
             Self::PrivateHeader { .. } => Purpose::PrivateHeader,
             Self::ConfigurationIdentity { .. } => Purpose::ConfigurationIdentity,
+            Self::MetadataBinding { .. } => Purpose::MetadataBinding,
         }
     }
 }
@@ -264,6 +274,7 @@ pub(crate) fn fixed_input<const N: usize>(scope: &Name, context: &Context<'_>) -
             push_name(&mut encoded, name);
             push_name(&mut encoded, generation);
         }
+        Context::MetadataBinding { authority } => encoded.extend_from_slice(authority),
     }
     let bits = N
         .checked_mul(8)

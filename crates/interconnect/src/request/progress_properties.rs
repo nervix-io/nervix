@@ -3,7 +3,8 @@
 //! Layer: test harness.
 //! - **Owns.** Bounded generation of every current progress query with the record its asker holds
 //!   and its answer, progress report, report receipt, and completion-peers query with the term it
-//!   addresses and the view its follower holds and its answer, and their exact round trips.
+//!   addresses and the view its follower holds and its answer, every record carrying its phases,
+//!   runtime failure and HTTPS listener installation, and their exact round trips.
 //! - **Depends on.** The current message types, the request codec, the executor and the
 //!   vocabulary generators.
 //! - **Must not know.** What a barrier waits for or which node leads.
@@ -23,7 +24,7 @@ use nervix_models::ClusterNodeName;
 use super::{
     ApplicationCompletionPeersRequest, ApplicationCompletionPeersResponse, ApplicationProgress,
     ApplicationProgressReceipt, ApplicationProgressReport, ApplicationRevisionRequest,
-    InterconnectRequest, RkyvMessage, RuntimeApplicationFailure,
+    HttpsListenerInstallation, InterconnectRequest, RkyvMessage, RuntimeApplicationFailure,
 };
 
 /// The current progress messages one generated input describes.
@@ -66,6 +67,21 @@ impl<'a> Generator<'a> {
         })
     }
 
+    /// The latest HTTPS listener installation, installed or failed, or none.
+    fn https_listener(&mut self) -> Option<HttpsListenerInstallation> {
+        if !self.arbitrary.entropy().flag() {
+            return None;
+        }
+        let revision = self.arbitrary.entropy().boundary_biased(0..=u64::MAX);
+        if self.arbitrary.entropy().flag() {
+            return Some(HttpsListenerInstallation::Installed { revision });
+        }
+        Some(HttpsListenerInstallation::Failed {
+            revision,
+            reason: self.arbitrary.string(),
+        })
+    }
+
     fn progress(&mut self) -> ApplicationProgress {
         let identity = self.arbitrary.node_identity();
         ApplicationProgress {
@@ -75,6 +91,7 @@ impl<'a> Generator<'a> {
             runtime_ready: self.phase(),
             domain_clock_installed: self.phase(),
             runtime_failure: self.runtime_failure(),
+            https_listener: self.https_listener(),
         }
     }
 
