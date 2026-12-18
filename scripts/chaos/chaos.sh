@@ -31,7 +31,8 @@ Usage:
   just chaos run lifetimes --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
   just chaos run domain-time --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
   just chaos run graceful-stop --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
-  just chaos run alteration-handover --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run alteration-handover --image IMAGE [--nodes 1|3] [--replaces KIND]
+      [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run key-failures --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run correlator-comparison --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run inferencer-errors --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -141,9 +142,12 @@ repartition  The stateful graph's partition count changes while every moving key
              previous partition, then the node holding those keys or the node claiming them is
              killed and restarted before the change retires; judged by the processor verdicts, a
              per-partition emitter's order, the recovery report and the retirement (three-node)
-             faults: none (default), holder-crash, claimant-crash
+             faults: none (default), holder-crash, claimant-crash, leader-crash (with --growth
+             sequential)
              --partitioning declared (default, 4 to 8), inherited or inherited-group (12 to 16 Kafka
              partitions); --state-replicas 0 with a declared holder-crash loses the holders' state
+             --growth together (default) grows both Kafka sources at once; sequential grows them one
+             after the other, and the fault and its restart land while their counts disagree
 endpoints  HTTP intake under MODE ACK through every node's listener into two domains that share one
            host and path, one domain withdrawn and bound again, a WebSocket kept open across the
            replacement of its source, then one fault while intake continues
@@ -173,11 +177,12 @@ graceful-stop  A domain STOP while burst loads from an acknowledged and an unack
                and an emitter's buffer, and a slow destination holds a publish on the wire, then a
                START, judged strictly: every record exactly once, no negative acknowledgement, no
                error event, and a STOP answer that reports no cut (three-node)
-alteration-handover  An alteration that replaces a deduplicator holding thousands of branches
-                     while bursts from an acknowledged and an unacknowledged Kafka source are
-                     in motion, judged strictly: every record exactly once, no negative
-                     acknowledgement, no error event, an acknowledged alteration and no domain
-                     rebuild standing in for the swap
+alteration-handover  An alteration that replaces running nodes while bursts from an acknowledged
+                     and an unacknowledged Kafka source are in motion, judged strictly: every
+                     record exactly once, no negative acknowledgement, no error event, an
+                     acknowledged alteration and no domain rebuild standing in for the swap
+                     replaces: deduplicator (default), which holds thousands of branches;
+                     error-arm, a junction and the reader of the relay its own error arm sends to
                      topologies: one-node (--nodes 1), three-node (--nodes 3, default)
 key-failures  A deduplicator whose key cannot be computed for every third record of a Kafka source
               without acknowledgements, beside an acknowledged Kafka source whose records all have

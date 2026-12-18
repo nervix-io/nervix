@@ -44,6 +44,21 @@ impl Deduplicator {
                 .assured("a malformed bounded descriptor encodes"),
             "deduplicator branch fingerprint",
         );
+        // A branch without a lifetime, a lifetime without a branch, and the number no lifetime has.
+        let contradicting = match self.descriptor.incarnation {
+            Some(_) => None,
+            None => Some(3),
+        };
+        for incarnation in [contradicting, Some(0)] {
+            descriptor = self.descriptor.clone();
+            descriptor.incarnation = incarnation;
+            rejects_field::<DeduplicatorStateDescriptor>(
+                descriptor
+                    .encode()
+                    .assured("a malformed bounded descriptor encodes"),
+                "deduplicator branch incarnation",
+            );
+        }
         descriptor = self.descriptor.clone();
         descriptor.branch_fingerprint = Some(BranchKeyFingerprint::new([9; 32]));
         descriptor.branch = nervix_models::BranchKeyFields::Direct(Vec::new().into());

@@ -35,7 +35,7 @@ use super::{
     BranchKey, NodeUnitRef, RelayProcessorOperationTemplate, ReorderKeyPart, Runtime,
     RuntimeStateKind, Timestamp, WindowAccumulatorPlan, WindowAggregateStorageKind,
     WindowArgumentColumns, checked_add_duration_to_timestamp,
-    deduplicator::PublishedDeduplicatorKey,
+    deduplicator::{PublishedDeduplicatorKey, PublishedKeys},
     processor_state_inspection::{
         PageReply, ProcessorStatePage, ProcessorStatePageBounds, ProcessorStatePageError,
         ProcessorStatePageMemory, ProcessorStatePageRead, ProcessorStateRun,
@@ -86,7 +86,7 @@ struct CapturedBranch {
 }
 
 enum CapturedState {
-    Keys(StdArc<Generation<Vec<PublishedDeduplicatorKey>>>),
+    Keys(StdArc<Generation<PublishedKeys>>),
     Window(StdArc<Generation<Option<WindowPublishedSnapshot>>>),
 }
 
@@ -98,7 +98,7 @@ struct OpenBranch {
 }
 
 enum OpenState {
-    Keys(StdArc<Generation<Vec<PublishedDeduplicatorKey>>>),
+    Keys(StdArc<Generation<PublishedKeys>>),
     Window(WindowRead),
 }
 
