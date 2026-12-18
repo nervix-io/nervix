@@ -256,8 +256,8 @@ fn whole_nodes_deliver_a_checkpoint_offer_across_a_broken_link() {
         name: "a replica catches up with the checkpoint it missed while its link was down",
         fault_plan: "partition the deduplicator's replica, publish a second key and let a save \
                      offer it, repair the link within the node unavailability timeout, check the \
-                     node is still the replica, wait past the ping bound, then crash the owner and \
-                     read both keys from the promoted replica",
+                     node is still the replica, wait past the ping bound, then crash the owner \
+                     and read both keys from the promoted replica",
         seeds: &[41],
     }
     .check(configuration, |run| {
