@@ -31,6 +31,10 @@
 //! since the owning node cannot have admitted it, and ends every producer of the link as
 //! `OwnerLost`, which leaves only the cleared batches of unknown outcome; the owning node detaches
 //! them, and admitted work continues in its graph.
+//!
+//! The owning node's share of each credit shows in its held memory, in the `ingest` line and the
+//! total, from the moment it is reserved until the batch that used it has its outcome, or until the
+//! producer is released with the credit unused.
 
 #![cfg_attr(
     nervix_lint,
@@ -45,7 +49,7 @@ use bytes::Bytes;
 use error_stack::Report;
 use futures_util::StreamExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{MemoryClass, Reservation};
+use nervix_execution::{Executor, HeldLine, MemoryClass, Reservation};
 use nervix_interconnect::{
     ChargedItem, DuplexItems, DuplexResponses, DuplexSender, HandlerRegistrationError,
     InterconnectDuplexRequest, PoolClass, RequestSubquota, StreamHandlerError, Transport,
@@ -54,7 +58,7 @@ use nervix_models::{
     AnnouncedLinkHeartbeat, ClientBatchDefect, ClientLinkCapabilities, ClientProducerAdmission,
     ClientProducerDescription, ClientProducerEndReason, ClientProducerLimits,
     ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal, ClusterNodeName,
-    DomainName, IngestorName, SchemaField, UserName,
+    DomainName, HeldMemoryHolder, IngestorName, SchemaField, UserName,
 };
 use nervix_primitives::{
     collections::DashMap,
@@ -1033,6 +1037,10 @@ pub(super) fn serve_owner_links(
                 }
                 let (answers, answered) = owner_answer_channel(settings);
                 let (held, held_shares) = mpsc::unbounded_channel();
+                let ingest = runtime
+                    .executor()
+                    .held_memory()
+                    .line(HeldMemoryHolder::Ingest);
                 let link = OwnerLink {
                     settings,
                     peer_heartbeat: request.heartbeat,
@@ -1041,6 +1049,7 @@ pub(super) fn serve_owner_links(
                     answers,
                     producers: HashMap::default(),
                     held,
+                    ingest,
                     largest_batch,
                 };
                 nervix_primitives::task::spawn(link.run(items, held_shares));
@@ -1080,6 +1089,8 @@ struct OwnerLink {
     /// Where a credit's reservation, which runs on a task of its own so that a wait for memory
     /// never holds up the link's other frames, returns to the link.
     held: mpsc::UnboundedSender<HeldShare>,
+    /// The node's `ingest` line, which shows this node's share of each credit while it is held.
+    ingest: HeldLine,
     /// The largest batch a `Submit` frame within this node's committed relay batch bound carries.
     largest_batch: NonZeroU64,
 }
@@ -1111,6 +1122,52 @@ struct HeldShare {
 struct SubmittedShare {
     submission: ClientSubmissionId,
     charge: Reservation,
+}
+
+/// What reserving this node's share of one credit needs, on a task of its own so that a wait for
+/// memory never holds up the link's other frames.
+struct ReservingShare {
+    executor: Executor,
+    /// Shows the share in the node's held memory while it is held.
+    ingest: HeldLine,
+    /// Ends the wait once the producer is released.
+    released: CancellationToken,
+    /// Where the share returns to the link.
+    held: mpsc::UnboundedSender<HeldShare>,
+}
+
+impl ReservingShare {
+    /// Reserves `bytes` for `credit` of the producer `key`, waiting for room in the intake pool
+    /// while holding nothing, and returns the share to the link. A producer released meanwhile
+    /// gets nothing reserved and nothing returned.
+    async fn hold(self, key: u64, credit: NonZeroU64, bytes: NonZeroU64) {
+        let ReservingShare {
+            executor,
+            ingest,
+            released,
+            held,
+        } = self;
+        let reserved = nervix_primitives::select! {
+            reserved = executor.reserve(MemoryClass::Intake, bytes.get()) => reserved,
+            () = released.cancelled() => return,
+        };
+        let reservation = match reserved {
+            Ok(reservation) => Some(reservation.held_as(&ingest)),
+            Err(error) => {
+                debug!(
+                    error = %format_args!("{error:#}"),
+                    "a forwarded producer's credit could not be held on this node"
+                );
+                None
+            }
+        };
+        held.send(HeldShare {
+            key,
+            credit,
+            reservation,
+        })
+        .means_shutdown("client producer link");
+    }
 }
 
 impl OwnerLink {
@@ -1325,31 +1382,13 @@ impl OwnerLink {
         let Some(producer) = self.producers.get(&key) else {
             return;
         };
-        let executor = self.runtime.executor().clone();
-        let released = producer.released.clone();
-        let held = self.held.clone();
-        nervix_primitives::task::spawn(async move {
-            let reserved = nervix_primitives::select! {
-                reserved = executor.reserve(MemoryClass::Intake, bytes.get()) => reserved,
-                () = released.cancelled() => return,
-            };
-            let reservation = match reserved {
-                Ok(reservation) => Some(reservation),
-                Err(error) => {
-                    debug!(
-                        error = %format_args!("{error:#}"),
-                        "a forwarded producer's credit could not be held on this node"
-                    );
-                    None
-                }
-            };
-            held.send(HeldShare {
-                key,
-                credit,
-                reservation,
-            })
-            .means_shutdown("client producer link");
-        });
+        let reserving = ReservingShare {
+            executor: self.runtime.executor().clone(),
+            ingest: self.ingest.clone(),
+            released: producer.released.clone(),
+            held: self.held.clone(),
+        };
+        nervix_primitives::task::spawn(reserving.hold(key, credit, bytes));
     }
 
     /// Keeps a reserved share and tells the serving node, or tells it that nothing is held. A share

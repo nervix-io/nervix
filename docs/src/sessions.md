@@ -247,7 +247,9 @@ exposes it as `Client::open_ingestor`; see [Client Library](client-library.md#pr
   memory, and no node refuses a producer for lack of memory.
 - Before sending a batch, a client asks for credit for its bytes. The serving node, and the node
   the producer is forwarded to, each reserve those bytes in their `intake` memory pool and then
-  grant the credit; while memory is short, the credit waits and the producer slows down. An idle
+  grant the credit; while memory is short, the credit waits and the producer slows down. Each
+  node's reservation shows in its held memory, in the `ingest` line and the total, until the batch
+  that used the credit has its outcome or the producer gives the credit back unused. An idle
   producer holds no memory.
 - A credit request and a submitted batch are handed on without the session's receive loop waiting
   on them, so commands, subscriptions, domain clock frames, and every other request keep moving
@@ -280,7 +282,8 @@ exact output fields, including order, optionality, and sensitivity. Its window m
 maximum-sized Arrow delivery. A session holds at most 32 consumers and 32 MiB of consumer windows
 by default. No node refuses a consumer for lack of memory. Each batch the emitter's node prepares
 for a consumer is charged to its `bulk` memory pool until the application acknowledges or rejects
-it, and while the pool is full the emitter waits, which holds back the graph feeding it. No
+it, and while the pool is full the emitter waits, which holds back the graph feeding it. Until then
+the prepared batch counts once in that node's held memory, in the `emitters` line and the total. No
 consumer reserves anything when it opens, and no open waits for memory. When the emitter runs on
 another node than the session's, the session's node asks that node for one delivery at a time, the
 next as soon as the application takes the last one, so it holds at most one delivery the
