@@ -121,11 +121,10 @@ memory; it does not change wire-frame limits or server policy. Overflow still en
 affected subscription with `ConsumerOverflow`, preserving other events. A notice that does not fit
 the notice bounds drops the notices held, and the next read reports that gap.
 
-A call that is redirected or waits for an election is sent again at most as many times as its
-budget holds waits of `--retry-backoff`: the budget is `--retry-timeout`, or `--backup-wait-timeout`
-for a `BACKUP` command, which allows 1,200 attempts by default for any call other than a `BACKUP`.
-Every wait lasts at least `--retry-backoff`, so a shorter backoff schedule never runs out of
-attempts before the deadline of a call that has one.
+A command waiting for a leader resumes as soon as its session announces a usable leader. If the
+same leader becomes able to accept writes again, its readiness notice also resumes the command.
+These waits use `--retry-timeout`, or `--backup-wait-timeout` for a `BACKUP` command.
+`--retry-backoff` paces reconnection, failed transfers and outcomes whose recovery has no notice.
 
 For a slow connection, for example:
 
@@ -824,7 +823,8 @@ nervix-cli storage-keys metadata rewrap --config providers.json --input metadata
 
 These subcommands prepare a deployment's metadata secret offline: `generate` makes a fresh one,
 `wrap` protects one read from a file, and `rewrap` moves the exact same secret under another
-wrapping key. They contact no server and need no license, so they work before a cluster exists.
+wrapping key. They work before a Nervix cluster exists and need no license. A key held by Azure
+Key Vault requires network access to Azure and permission to use the configured key.
 Each writes one wrapped document, readable only by its owner, and refuses an existing output unless
 `--replace` is given. Ctrl-C before the document is complete cancels the command with status `130`
 and writes nothing. [Protecting The Metadata Secret](storage-keys.md#protecting-the-metadata-secret)

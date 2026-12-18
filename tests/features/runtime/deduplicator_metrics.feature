@@ -36,8 +36,9 @@ Feature: Deduplicator metrics
         PARAMETRIZED BY by_dedup_metrics_source
         SET tenant = message.tenant
         FLUSH EACH 2s MAX BATCH SIZE 1MiB;
+        CREATE IF NOT EXISTS SCHEMA dedup_metrics_node_key (transaction_id STRING);
         CREATE DEDUPLICATOR dedup_metrics_node FROM raw_txns
-        DEDUPLICATE ON input.transaction_id
+        DEDUPLICATE ON SCHEMA dedup_metrics_node_key INHERIT transaction_id
         MAX TIME 10m
         PARAMETRIZED BY by_dedup_metrics_source
         TO deduped_txns

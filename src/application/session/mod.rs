@@ -868,6 +868,7 @@ impl SessionServiceImpl {
         limits: SessionLimits,
         mut inbound: S,
         outbound: SessionOutbound,
+        write_ready: watch::Receiver<()>,
     ) where
         S: Stream<Item = InboundFrame> + Unpin + Send,
     {
@@ -913,7 +914,7 @@ impl SessionServiceImpl {
         let events = self
             .inner
             .service_tasks
-            .spawn(events::run_session_events(shared.clone()));
+            .spawn(events::run_session_events(shared.clone(), write_ready));
         let progress = self
             .inner
             .service_tasks

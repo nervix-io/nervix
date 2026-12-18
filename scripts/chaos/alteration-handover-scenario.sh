@@ -60,7 +60,7 @@ alteration_handover_failing_every=3
 case "${alteration_replaces}" in
     deduplicator)
         alteration_handover_fixture=alteration-handover
-        alteration_handover_statement='ALTER DEDUPLICATOR chaos_alter_dedup SET DEDUPLICATE ON input.content;'
+        alteration_handover_statement='ALTER DEDUPLICATOR chaos_alter_dedup SET DEDUPLICATE ON SCHEMA chaos_event_key SET event_id = input.content;'
         # The text of an answer that acknowledges the alteration.
         alteration_handover_acknowledgement="altered deduplicator 'chaos_alter_dedup'"
         # Every emitter publishes to the topic of its own name.

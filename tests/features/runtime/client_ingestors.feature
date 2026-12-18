@@ -37,9 +37,10 @@ Feature: Client ingestors
           SET amount_cents = input.amount * 100
           PARAMETRIZED BY by_region SET region = message.region
           FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedupe_orders_key (order_id STRING);
       CREATE DEDUPLICATOR dedupe_orders
         FROM orders_by_region
-        DEDUPLICATE ON input.order_id
+        DEDUPLICATE ON SCHEMA dedupe_orders_key INHERIT order_id
         MAX TIME 5m
         PARAMETRIZED BY by_region
         TO orders_deduped

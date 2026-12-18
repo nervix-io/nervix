@@ -15,18 +15,20 @@ Feature: Altering deduplicators and reorderers
       CREATE RELAY state_events SCHEMA event UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE RELAY audit SCHEMA event UNPARAMETRIZED;
+      CREATE IF NOT EXISTS SCHEMA dedup_events_key (key I64);
       CREATE DEDUPLICATOR dedup_events
         FROM incoming_a
-        DEDUPLICATE ON input.key
+        DEDUPLICATE ON SCHEMA dedup_events_key INHERIT key
         MAX TIME 10m
         UNPARAMETRIZED
         TO outgoing INHERIT ALL FLUSH IMMEDIATE;
 
+      CREATE SCHEMA combined_event_key (alternate I64, key I64);
       ALTER DEDUPLICATOR dedup_events
         ADD FROM incoming_b WHERE input.key > 0,
         SET COLLECT FOR 10ms MAX BATCH SIZE 1MiB,
         SET FILTER WHERE input.alternate > 0,
-        SET DEDUPLICATE ON input.alternate, input.key,
+        SET DEDUPLICATE ON SCHEMA combined_event_key INHERIT ALL,
         SET MAX TIME 20m,
         SET DETACHED,
         ADD MATERIALIZED STATE state_events REQUIRED SKIP,
@@ -39,7 +41,8 @@ Feature: Altering deduplicators and reorderers
         FROM incoming_a, incoming_b WHERE input.key > 0 COLLECT FOR 10ms MAX BATCH SIZE 1MiB
         DETACHED
         FILTER WHERE input.alternate > 0
-        DEDUPLICATE ON input.alternate, input.key
+        DEDUPLICATE ON SCHEMA combined_event_key
+        INHERIT ALL
         MAX TIME 20m
         UNPARAMETRIZED
         USING MATERIALIZED STATE state_events REQUIRED SKIP
@@ -135,9 +138,10 @@ Feature: Altering deduplicators and reorderers
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_events_key (key I64);
       CREATE DEDUPLICATOR dedup_events
         FROM incoming
-        DEDUPLICATE ON input.key
+        DEDUPLICATE ON SCHEMA dedup_events_key INHERIT key
         MAX TIME 1h
         UNPARAMETRIZED
         TO outgoing INHERIT ALL FLUSH IMMEDIATE;
@@ -198,9 +202,10 @@ Feature: Altering deduplicators and reorderers
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_events_key (key I64);
       CREATE DEDUPLICATOR dedup_events
         FROM incoming
-        DEDUPLICATE ON input.key
+        DEDUPLICATE ON SCHEMA dedup_events_key INHERIT key
         MAX TIME 1h
         UNPARAMETRIZED
         TO outgoing INHERIT ALL FLUSH IMMEDIATE;
@@ -217,7 +222,7 @@ Feature: Altering deduplicators and reorderers
       """
     When these Plexus commands are executed on the leader node
       """
-      ALTER DEDUPLICATOR dedup_events SET DEDUPLICATE ON input.alternate;
+      ALTER DEDUPLICATOR dedup_events SET DEDUPLICATE ON SCHEMA dedup_events_key SET key = input.alternate;
       """
     Then the last command output contains
       """

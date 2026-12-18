@@ -157,9 +157,11 @@ Example enrichment:
 CREATE PARAMETRIZER by_zip
   SCHEMA zip_branch TTL 10m MAX BRANCHES 100 EVICT LRU;
 
+CREATE SCHEMA zip_key (zip STRING);
+
 CREATE DEDUPLICATOR enrich_zip
   FROM inbound
-  DEDUPLICATE ON input.zip
+  DEDUPLICATE ON SCHEMA zip_key INHERIT zip
   MAX TIME 10m
   PARAMETRIZED BY by_zip
   TO enriched

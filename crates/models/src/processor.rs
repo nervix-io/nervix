@@ -26,9 +26,9 @@ use strum::{AsRefStr, EnumString, IntoStaticStr};
 use thiserror::Error;
 
 use crate::{
-    AckMode, CorrelatorName, DeduplicatorName, ErrorArms, InferencerName, JunctionName,
-    NodeParametrization, ParseAsType, ReingestorName, RelayName, ReordererName, ResourceName,
-    WasmProcessorName, WindowProcessorName,
+    AckMode, Assignment, CorrelatorName, DeduplicatorName, ErrorArms, InferencerName, Inheritance,
+    JunctionName, NodeParametrization, ParseAsType, ReingestorName, RelayName, ReordererName,
+    ResourceName, RouteConstruction, SchemaName, WasmProcessorName, WindowProcessorName,
 };
 
 #[derive(
@@ -758,6 +758,28 @@ impl CreateJunction {
     }
 }
 
+/// The declared schema and ordered construction of a key within a processor's branch.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct ProcessorKey {
+    pub schema: SchemaName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherit: Option<Inheritance>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignments: Vec<Assignment>,
+}
+
+impl ProcessorKey {
+    pub fn construction(&self) -> RouteConstruction {
+        RouteConstruction {
+            inherit: self.inherit.clone(),
+            assignments: self.assignments.clone(),
+            ..RouteConstruction::default()
+        }
+    }
+}
+
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -767,7 +789,7 @@ pub struct CreateDeduplicator {
     pub from: ProcessorInputs,
     pub output_routes: ProcessorOutputs,
     pub parametrized_by: NodeParametrization,
-    pub deduplicate_on: Vec<crate::Expression>,
+    pub deduplicate_on: ProcessorKey,
     pub max_time: String,
     #[serde(default)]
     pub mode: AckMode,
@@ -792,7 +814,7 @@ pub struct AlterDeduplicator {
 )]
 pub enum AlterDeduplicatorOperation {
     Processor(Box<AlterProcessorOperation>),
-    SetDeduplicateOn { expressions: Vec<crate::Expression> },
+    SetDeduplicateOn { key: ProcessorKey },
     SetMaxTime { max_time: String },
 }
 
@@ -827,8 +849,8 @@ impl CreateDeduplicator {
                 AlterDeduplicatorOperation::Processor(operation) => {
                     candidate.processor_alter_target().apply(operation)?;
                 }
-                AlterDeduplicatorOperation::SetDeduplicateOn { expressions } => {
-                    candidate.deduplicate_on = expressions.clone();
+                AlterDeduplicatorOperation::SetDeduplicateOn { key } => {
+                    candidate.deduplicate_on = key.clone();
                 }
                 AlterDeduplicatorOperation::SetMaxTime { max_time } => {
                     candidate.max_time = max_time.clone();

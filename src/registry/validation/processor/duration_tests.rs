@@ -44,7 +44,7 @@ fn apply_batch_says_why_a_retention_max_time_names_no_duration() {
         CREATE RELAY deduped_metrics SCHEMA metric UNPARAMETRIZED;
         CREATE DEDUPLICATOR dedup_metrics
           FROM raw_metrics
-          DEDUPLICATE ON input.value
+          DEDUPLICATE ON SCHEMA metric INHERIT ALL
           MAX TIME 10m
           UNPARAMETRIZED
           TO deduped_metrics INHERIT ALL FLUSH IMMEDIATE;

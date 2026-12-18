@@ -59,7 +59,7 @@ fn deduplicating_revision(domain: &DomainName) -> Arc<ExecutionRevision> {
             scheduled_model(nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
                 name: named("unique_events"),
-                schema: event_schema,
+                schema: event_schema.clone(),
                 buffer: nonzero!(2usize),
                 parametrization: RelayParametrization::unparametrized(),
                 materialized_state: None,
@@ -74,7 +74,7 @@ fn deduplicating_revision(domain: &DomainName) -> Arc<ExecutionRevision> {
                         max_batch_size: "1MiB".to_string(),
                     }),
                 parametrized_by: NodeParametrization::unparametrized(),
-                deduplicate_on: vec![expression("input.event_id")],
+                deduplicate_on: test_key_declaration(event_schema.as_str(), "INHERIT ALL"),
                 max_time: "10m".to_string(),
                 mode: AckMode::Attached,
                 filter_where: None,
@@ -358,7 +358,7 @@ async fn a_materialized_relay_transition_needs_the_local_cluster_node() {
             scheduled_model(nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
                 name: named("latest_events"),
-                schema: event_schema,
+                schema: event_schema.clone(),
                 buffer: nonzero!(2usize),
                 parametrization: RelayParametrization::unparametrized(),
                 materialized_state: Some(MaterializedRelayState::LastByTimestamp),

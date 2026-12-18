@@ -297,6 +297,16 @@ impl Runtime {
             None => 0,
         };
         if let Some((_, mut existing)) = self.inner.executions.remove(domain) {
+            let reset_keys = if let Some(desired) = &revision {
+                existing
+                    .revision
+                    .processors
+                    .changed_deduplicator_keys(&desired.processors)
+                    .map(nervix_models::DeduplicatorName::from)
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             existing.routing.deactivate();
             // A test build can hold the teardown here, once the domain's execution is out of the
             // node and before its tasks end, as a teardown slow to end them would.
@@ -307,6 +317,15 @@ impl Runtime {
                 .await;
             Box::pin(self.stop_domain_execution(domain, existing, self.emitter_finish_deadline()))
                 .await;
+            // The old processors have completed their final checkpoints. Remove those histories
+            // before the revised graph can accept a row under the new key definition.
+            for deduplicator in &reset_keys {
+                self.purge_stored_deduplicator_state(domain, deduplicator)
+                    .change_context_lazy(build)?;
+            }
+            for deduplicator in &reset_keys {
+                self.purge_deduplicator_state(domain, deduplicator);
+            }
         }
         self.clear_parametrizer_partitions(domain).await;
         self.retire_previous_parametrizer_partitions(Some(domain))
