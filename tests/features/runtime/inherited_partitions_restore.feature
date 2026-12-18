@@ -213,3 +213,139 @@ Feature: Inherited topology and provenance survive a native backup and restore
       | cluster_size | replicas | owners |
       | 1            | 0        | 1      |
       | 3            | 1        | 3      |
+
+  Scenario Outline: A backup of suspended Kafka readers restores their positions and waits for agreement
+    Given Kafka is running
+    And runtime replication is configured with replica count <replicas> and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And Kafka topic "restore_first_{{test_id}}" exists with 12 partitions
+    And Kafka topic "restore_second_{{test_id}}" exists with 12 partitions
+    And Kafka topic "restore_output_{{test_id}}" exists with 16 partitions
+    And Kafka topic "restore_output_{{test_id}}" is observed
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      BEGIN;
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR first_reader
+        FROM broker TOPIC 'restore_first_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC INGESTOR second_reader
+        FROM broker TOPIC 'restore_second_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER writer FROM events INSTANCES PER PARTITION
+        TO broker TOPIC 'restore_output_{{test_id}}'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ENCODE USING event_codec PARTITION FROM BRANCH INHERIT ALL
+        FLUSH IMMEDIATE;
+      COMMIT;
+      START;
+      """
+    Then within "60s" every instance of ingestor "first_reader" reports running and ready on its scheduled owner
+    And within "60s" every instance of ingestor "second_reader" reports running and ready on its scheduled owner
+    And within "60s" every instance of emitter "writer" reports running on its scheduled owner
+    When Kafka message is published to topic "restore_first_{{test_id}}" partition 7
+      """
+      {"tenant":"alpha","seq":1}
+      """
+    And Kafka message is published to topic "restore_second_{{test_id}}" partition 2
+      """
+      {"tenant":"gamma","seq":1}
+      """
+    Then within "30s" the observed broker receives exactly these partitioned messages
+      | payload                    | key base64 | partition |
+      | {"tenant":"alpha","seq":1} | none       | 7         |
+      | {"tenant":"gamma","seq":1} | none       | 2         |
+
+    When Kafka topic "restore_first_{{test_id}}" partition count is changed to 16
+    Then within "60s" every instance of ingestor "first_reader" reports not ready on its scheduled owner with transient error "waiting for a coherent external partition topology"
+    And within "60s" every instance of ingestor "second_reader" reports not ready on its scheduled owner with transient error "waiting for a coherent external partition topology"
+    When Kafka message is published to topic "restore_first_{{test_id}}" partition 7
+      """
+      {"tenant":"alpha","seq":2}
+      """
+    And Kafka message is published to topic "restore_second_{{test_id}}" partition 2
+      """
+      {"tenant":"gamma","seq":2}
+      """
+    Then the current leader node is saved as placeholder "leader"
+    When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "suspended-readers.nvxb" reporting JSON
+    Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
+    When the CLI describes backup archive "suspended-readers.nvxb" as text
+    Then the CLI output contains "branch_lifecycle=first_reader"
+    And the CLI output contains "branch_lifecycle=second_reader"
+    And the CLI output contains "kafka_ingestor=first_reader"
+    And the CLI output contains "kafka_ingestor=second_reader"
+
+    Given the cluster is replaced by a fresh <cluster_size> node cluster whose nodes are named "restored"
+    And Kafka topic "restore_output_{{test_id}}" is observed
+    Then within "30s" the observed broker receives exactly these partitioned messages
+      | payload                    | key base64 | partition |
+      | {"tenant":"alpha","seq":1} | none       | 7         |
+      | {"tenant":"gamma","seq":1} | none       | 2         |
+    And the current leader node is saved as placeholder "leader"
+    Given the restore coordinator uses remote placement in a multi-node cluster
+    When the CLI restores "domain {{domain}} --resume" from "suspended-readers.nvxb" on node "{{leader}}" reporting JSON
+    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 10 models
+    And the CLI restore reports no warnings
+    And within "60s" every instance of ingestor "first_reader" reports not ready on its scheduled owner with transient error "waiting for a coherent external partition topology"
+    And within "60s" every instance of ingestor "second_reader" reports not ready on its scheduled owner with transient error "waiting for a coherent external partition topology"
+    And within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{leader}}" contains
+      """
+      partitions: 12
+      external partitions: 12
+      partition epoch: 1
+      """
+    When Kafka message is published to topic "restore_first_{{test_id}}" partition 13
+      """
+      {"tenant":"new","seq":1}
+      """
+    And Kafka message is published to topic "restore_second_{{test_id}}" partition 2
+      """
+      {"tenant":"gamma","seq":3}
+      """
+    Then the observed broker does not receive a payload within "1s"
+
+    When Kafka topic "restore_second_{{test_id}}" partition count is changed to 16
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{leader}}" contains
+      """
+      partitions: 16
+      external partitions: 16
+      partition epoch: 2
+      """
+    And within "60s" every instance of ingestor "first_reader" reports running and ready on its scheduled owner
+    And within "60s" every instance of ingestor "second_reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "restore_second_{{test_id}}" partition 14
+      """
+      {"tenant":"beta","seq":1}
+      """
+    Then within "30s" the observed broker receives exactly these partitioned messages
+      | payload                    | key base64 | partition |
+      | {"tenant":"alpha","seq":2} | none       | 7         |
+      | {"tenant":"beta","seq":1}  | none       | 14        |
+      | {"tenant":"gamma","seq":2} | none       | 2         |
+      | {"tenant":"gamma","seq":3} | none       | 2         |
+      | {"tenant":"new","seq":1}   | none       | 13        |
+
+    Examples:
+      | cluster_size | replicas |
+      | 1            | 0        |
+      | 3            | 1        |

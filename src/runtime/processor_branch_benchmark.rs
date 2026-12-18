@@ -199,7 +199,7 @@ impl FixtureProcessor {
                 from: ProcessorInputs::single(inputs[0].clone()),
                 output_routes: routes,
                 parametrized_by: NodeParametrization::unparametrized(),
-                deduplicate_on: super::test_key_declaration("id_key", "INHERIT ALL"),
+                deduplicate_on: super::test_key_declaration("id_key", "INHERIT id"),
                 max_time: "1h".to_owned(),
                 mode: AckMode::Attached,
                 filter_where: None,

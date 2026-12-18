@@ -1,0 +1,45 @@
+//! Offline provisioning of the metadata secret: generating a fresh one, wrapping an existing one
+//! and rewrapping it under another authority, each into one bounded wrapped document bound to its
+//! deployment's scope, the authority that wrapped it and that authority's algorithm.
+//!
+//! Layer: engines and infrastructure.
+//! - **Owns.** The wrapping-authority contract and the authorities this build supports, the
+//!   providers configuration, the wrapped metadata document and its binding, the generate, wrap,
+//!   open and rewrap operations, publishing a document safely and the conformance suite every
+//!   authority runs.
+//! - **Depends on.** The crypto boundary's randomness, key wrapping, derivation and fixed-width
+//!   secrets, validated names, secret sources and their bounded reads, serde_json and the
+//!   maintained base64 implementation.
+//! - **Must not know.** Nodes, sessions, licensing, saved state, command lines or runtime policy.
+//!
+//! Nothing here needs a node, a cluster session, an activation or a license. An authority sees the
+//! 32-byte secret only to wrap it and returns it only to the operation that opens or rewraps it;
+//! no operation writes it, and a published document holds only its wrapped form and a binding
+//! derived from it.
+
+pub mod authority;
+pub mod config;
+#[cfg(any(test, feature = "conformance"))]
+pub mod conformance;
+pub mod local;
+pub mod operation;
+pub mod output;
+pub mod wrapped;
+
+pub use authority::{Authority, AuthorityError, GeneratedSecret, WrappingAuthority};
+pub use config::{
+    ConfigLocation, LookupError, ProviderDeclaration, ProvidersConfig, ProvidersConfigError,
+};
+pub use local::LocalAuthority;
+pub use operation::{Provisioner, ProvisioningError, read_secret_file};
+pub use output::{Existing, Output, OutputError};
+pub use wrapped::{
+    Association, AuthorityKind, AuthorityRecord, Binding, LocalAlgorithm, WrappedMetadata,
+    WrappedMetadataError, WrappedSecret, WrappedSecretError,
+};
+
+#[cfg(all(test, not(feature = "shuttle")))]
+mod property_tests;
+
+#[cfg(all(test, not(feature = "shuttle")))]
+mod tests;

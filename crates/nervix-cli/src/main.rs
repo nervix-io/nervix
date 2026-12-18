@@ -70,6 +70,7 @@ mod operation_wait;
 mod restore;
 mod statement;
 mod status;
+mod storage_keys;
 
 use self::{
     backup::{BackupRequest, CliBackupScope, CliReportFormat},
@@ -259,6 +260,11 @@ enum Command {
         /// How the backup's report is printed
         #[arg(long, value_enum, default_value_t = CliReportFormat::Text)]
         format: CliReportFormat,
+    },
+    /// Prepare storage keys offline, without a node, a session or a license
+    StorageKeys {
+        #[command(subcommand)]
+        command: storage_keys::StorageKeysCommand,
     },
     /// Restore configuration, users and resources from an archive file
     Restore {
@@ -516,6 +522,7 @@ async fn main() -> Result<RunEnd, StackReport<ClientError>> {
             return Ok(RunEnd::Completed);
         }
         Some(Command::CryptoModule) => return crypto_module::report(),
+        Some(Command::StorageKeys { command }) => return Ok(storage_keys::run(command).await),
         Some(Command::Subscribe {
             name,
             relay,

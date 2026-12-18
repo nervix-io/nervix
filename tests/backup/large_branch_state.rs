@@ -92,9 +92,9 @@ async fn when_large_branch_state_workload_is_created(world: &mut ScenarioWorld) 
          BUFFER MAX SIZE 2MiB RESPOND IMMEDIATE DECODE USING metric_codec TO metrics INHERIT ALL \
          PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
          CREATE DEDUPLICATOR unique_key_filter FROM payments DEDUPLICATE ON SCHEMA payment_key \
-         INHERIT ALL MAX TIME 30m PARAMETRIZED BY by_tenant TO unique_keys SET tenant = \
-         input.tenant, amount = input.amount, key_bytes = octet_length(input.transaction_id) \
-         FLUSH IMMEDIATE;
+         INHERIT transaction_id, amount MAX TIME 30m PARAMETRIZED BY by_tenant TO unique_keys SET \
+         tenant = input.tenant, amount = input.amount, key_bytes = \
+         octet_length(input.transaction_id) FLUSH IMMEDIATE;
          CREATE WINDOW PROCESSOR latency_window FROM metrics WIDTH 41 MESSAGES STEP 1 MESSAGES \
          PARAMETRIZED BY by_tenant TO metric_summaries SET tenant = FIRST(input.tenant), samples \
          = COUNT(input.latency), total = SUM(input.latency), first_latency = \

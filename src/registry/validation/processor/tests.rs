@@ -779,17 +779,28 @@ fn apply_batch_rejects_incompatible_junction_stream_schemas() {
 
 #[test]
 fn named_keys_validate_construction_before_the_graph_is_committed() {
-    for (construction, accepted) in [
-        ("INHERIT ALL", true),
-        ("INHERIT ALL EXCEPT id SET id = input.id", true),
-        ("INHERIT id, secret", true),
-        ("INHERIT secret SET id = input.id, id = output.id", true),
-        ("INHERIT secret SET id = output.id", false),
-        ("INHERIT secret SET id = branch.id", false),
-        ("INHERIT secret SET id = input.wide", false),
-        ("INHERIT secret SET id = input.maybe", false),
-        ("INHERIT secret", false),
+    for (key_schema, construction, accepted) in [
+        ("event", "INHERIT ALL", true),
+        ("key_fields", "INHERIT ALL", false),
+        ("key_fields", "INHERIT ALL EXCEPT wide, maybe", true),
         (
+            "key_fields",
+            "INHERIT ALL EXCEPT id, wide, maybe SET id = input.id",
+            true,
+        ),
+        ("key_fields", "INHERIT id, secret", true),
+        (
+            "key_fields",
+            "INHERIT secret SET id = input.id, id = output.id",
+            true,
+        ),
+        ("key_fields", "INHERIT secret SET id = output.id", false),
+        ("key_fields", "INHERIT secret SET id = branch.id", false),
+        ("key_fields", "INHERIT secret SET id = input.wide", false),
+        ("key_fields", "INHERIT secret SET id = input.maybe", false),
+        ("key_fields", "INHERIT secret", false),
+        (
+            "key_fields",
             "INHERIT secret SET id = input.id, scratch = input.secret",
             false,
         ),
@@ -799,14 +810,18 @@ fn named_keys_validate_construction_before_the_graph_is_committed() {
              CREATE SCHEMA key_fields (id I16, secret STRING SENSITIVE, scratch STRING OPTIONAL);
              CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
              CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
-             CREATE DEDUPLICATOR remember FROM incoming DEDUPLICATE ON SCHEMA key_fields
+             CREATE DEDUPLICATOR remember FROM incoming DEDUPLICATE ON SCHEMA {key_schema}
                {construction} MAX TIME 1m UNPARAMETRIZED TO outgoing INHERIT ALL FLUSH IMMEDIATE;"
         );
         let (domain, models) = example_graph_models("named key construction", &graph);
         let path = temp_db_path();
         let registry = Registry::open(&path).expect("registry should open");
         let result = registry.apply_batch(&domain, models);
-        assert_eq!(result.is_ok(), accepted, "{construction}: {result:?}");
+        assert_eq!(
+            result.is_ok(),
+            accepted,
+            "{key_schema} {construction}: {result:?}"
+        );
         let _ = fs::remove_dir_all(path);
     }
 }

@@ -184,7 +184,9 @@ fn self_loop_of(kind: ModelKind) -> Option<SelfLoop> {
             expected: "RELAY 'a' → REINGESTOR 'n' → RELAY 'a'",
         }),
         ModelKind::Deduplicator => Some(SelfLoop {
-            shape: "CREATE DEDUPLICATOR n FROM a DEDUPLICATE ON input.k MAX TIME 10m
+            shape: "CREATE SCHEMA loop_key (k STRING);
+                    CREATE DEDUPLICATOR n FROM a DEDUPLICATE ON SCHEMA loop_key INHERIT k MAX TIME \
+                    10m
                       UNPARAMETRIZED TO a INHERIT ALL FLUSH IMMEDIATE;",
             expected: "RELAY 'a' → DEDUPLICATOR 'n' → RELAY 'a'",
         }),

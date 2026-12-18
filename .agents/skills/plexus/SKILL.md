@@ -779,10 +779,13 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - Preserve written operation order in schema, relay, junction, deduplicator, reorderer, emitter,
   ingestor, reingestor, generator, and placement ALTER statements.
   Include every dependent wire, internal, codec, and node mutation required for the candidate graph
-  to validate in the same transaction.
+  to validate in the same transaction. Statement order between different entities does not decide
+  whether that graph is accepted; read `Transaction Quiescence And Impact Inspection` → `From
+  Accepted Operations To Execution Steps`.
 - Declare a deduplicator key with `DEDUPLICATE ON SCHEMA <schema>` followed by `INHERIT`, ordered
-  `SET` assignments, or both. Use the schema's field names and exact types. Bare right-hand names
-  and `input.field` read the original record. `output.field` reads a key field initialized earlier.
+  `SET` assignments, or both. Use the schema's field names and exact types. Use a field list or
+  `INHERIT ALL EXCEPT` when the key includes only part of the input. Bare right-hand names and
+  `input.field` read the original record. `output.field` reads a key field initialized earlier.
   A change to the key definition, including a field rename, clears its history after the pause.
   Use `SET LABELS` for changes to the schema's descriptive labels.
 - Treat JSON, CBOR, and AVRO wire schemas as distinct entity kinds. Their names may coincide, so
@@ -1117,6 +1120,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `HTTP ENDPOINT And WEBSOCKETS ENDPOINT` for the declarations and optional signaling clause.
   Write every ingestor's `MODE`, using `MODE NO ACK` where nothing waits on an
   acknowledgement and only the modes `Ingestors` → `Delivery Modes` lists for that entity.
+  For a sender deciding whether to retry an interrupted HTTP request, read the endpoint response
+  contract in the same `Ingestors` chapter. An unknown outcome can include records that reached
+  the graph.
 - Write external names as string literals spelled exactly as the external system names them:
   topics, consumer groups, subscriptions, queues, channels, subjects, queue groups, and MQTT topic
   filters, within the rules in `Ingestors` → `External Names`. Keep Nervix references such as

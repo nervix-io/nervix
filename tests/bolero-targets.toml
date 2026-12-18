@@ -221,6 +221,81 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_wrapped_documents_round_trip_exactly/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-wrapped-metadata"
+invariant = "A bounded generated wrapped metadata document of valid names, a wrapped secret of 1 to 8192 bytes and any binding encodes within the 16 KiB document bound and decodes to the complete original, every member unchanged."
+manifest = "Cargo.toml"
+max_input_bytes = 16384
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/provisioning/property_tests.rs"
+test = "provisioning::property_tests::bolero_wrapped_documents_round_trip_exactly"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_malformed_wrapped_documents_are_refused_or_read_canonically/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-wrapped-metadata-malformed"
+invariant = "Arbitrary bytes are refused as a wrapped metadata document with a typed error and no panic, and a document they are accepted as encodes to a document that decodes to itself."
+manifest = "Cargo.toml"
+max_input_bytes = 4096
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/provisioning/property_tests.rs"
+test = "provisioning::property_tests::bolero_malformed_wrapped_documents_are_refused_or_read_canonically"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_providers_configurations_read_back_every_key_exactly/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-providers-config"
+invariant = "A generated providers configuration of valid unique names reads back its scope and every local provider and key with the exact inline, environment or file source written for it."
+manifest = "Cargo.toml"
+max_input_bytes = 4096
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/provisioning/property_tests.rs"
+test = "provisioning::property_tests::bolero_providers_configurations_read_back_every_key_exactly"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_malformed_providers_configurations_are_refused_without_panicking/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-providers-config-malformed"
+invariant = "Arbitrary bytes are refused as a providers configuration with a typed error and no panic, and every local provider a configuration is accepted with declares at least one key."
+manifest = "Cargo.toml"
+max_input_bytes = 4096
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/provisioning/property_tests.rs"
+test = "provisioning::property_tests::bolero_malformed_providers_configurations_are_refused_without_panicking"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_associations_share_an_encoding_exactly_when_equal/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-association-encoding"
+invariant = "The canonical encoding of a generated association decodes to its exact scope, authority kind, provider, key and algorithm, and two associations share an encoding exactly when they are equal."
+manifest = "Cargo.toml"
+max_input_bytes = 2048
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/provisioning/property_tests.rs"
+test = "provisioning::property_tests::bolero_associations_share_an_encoding_exactly_when_equal"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "tools/nervix-lint/ratchet/src/__fuzz__/representations__bolero_lease_round_trip/corpus"
 domain_version = 1
 features = []
@@ -1527,6 +1602,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/registry/transaction/__fuzz__/registry__transaction__result_graph_tests__bolero_a_model_run_is_judged_by_its_result_in_every_order/corpus"
+domain_version = 1
+features = []
+id = "registry-model-run-order"
+invariant = "Every order of a model run that keeps each name's own statements in theirs gets the verdict an independent model of the result calls for, naming every remaining user of a dropped entity, and accepted orders leave the same Models, drops, quiesce level and planned impact apart from statement attribution."
+manifest = "Cargo.toml"
+max_input_bytes = 128
+package = "nervix-server"
+random_iterations = 256
+source = "src/registry/transaction/result_graph_tests.rs"
+test = "registry::transaction::result_graph_tests::bolero_a_model_run_is_judged_by_its_result_in_every_order"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/registry/__fuzz__/registry__unit_placement__tests__bolero_branch_hops_keep_the_partition_of_the_same_parametrization/corpus"
 domain_version = 2
 features = []
@@ -1738,10 +1828,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/request/__fuzz__/request__progress_properties__bolero_application_progress_messages_round_trip/corpus"
-domain_version = 31
+domain_version = 32
 features = []
 id = "application-progress-wire"
-invariant = "Every current application progress query with the record its asker holds and its answer, progress report with its addressed leader and term, report receipt, and completion-peers query with the term it addresses and the view its follower holds and its answer with its held progress survives the production typed-request payload encoder and decoder."
+invariant = "Every current application progress query with the record its asker holds and its answer, progress report with its addressed leader and term, report receipt, and completion-peers query with the term it addresses and the view its follower holds and its answer with its held progress, every record with its HTTPS listener installation, survives the production typed-request payload encoder and decoder."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-interconnect"

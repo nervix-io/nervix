@@ -63,6 +63,7 @@ the downloaded artifact:
 | `coverage-chaos-binding` | The external Python binding client's deterministic outcome, effect, settlement, evidence and offline wheel-installation controls; its counters join the ordinary Python report, while the external product processes remain uninstrumented |
 | `coverage-connector-matrix` | Plexus connector matrix rendering, generated manual regions and declaration drift checks |
 | `coverage-ci-selection` | Exact-source suite and Bolero call selection |
+| `coverage-parallelism-runner` | The parallelism source check, the exact test-contract register, and test archive packing and restoration |
 | `coverage-wasm-bindgen` | The console build's wasm-bindgen CLI selection, installation and verification |
 | `coverage-client-suites-runner` | Host suite inventory/result accounting, guide includes, compiler-resolved C/C++ header references and native unit-test archive inputs |
 | `coverage-model-runner` | Native collector supervision, command and artifact accounting |

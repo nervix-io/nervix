@@ -366,6 +366,7 @@ Feature: Web console visual deduplicator and reorderer creation
       CREATE UNPACED DOMAIN {{domain}};
       CREATE UNPACED DOMAIN {{domain}}_other;
       CREATE SCHEMA visual_scope_event (event_id STRING, message STRING);
+      CREATE SCHEMA visual_scope_key (event_id STRING);
       CREATE RELAY visual_scope_input SCHEMA visual_scope_event UNPARAMETRIZED;
       CREATE RELAY visual_scope_output SCHEMA visual_scope_event UNPARAMETRIZED;
       """
@@ -378,7 +379,10 @@ Feature: Web console visual deduplicator and reorderer creation
     And selector ".create-processor-input .create-choice-search" is filled with "visual_scope_input"
     Then selector ".create-processor-input [data-value='visual_scope_input']" exists
     When selector ".create-processor-input [data-value='visual_scope_input']" is clicked
-    And selector ".create-processor-key-expression" is filled with "input.event_id"
+    And selector ".create-processor-key-schema .create-choice-search" is filled with "visual_scope_key"
+    Then selector ".create-processor-key-schema [data-value='visual_scope_key']" exists
+    When selector ".create-processor-key-schema [data-value='visual_scope_key']" is clicked
+    And selector ".create-processor-key-expression" is filled with "event_id = input.event_id"
     And selector ".create-processor-max-time" is filled with "1m"
     And selector ".create-processor-route-relay .create-choice-search" is filled with "visual_scope_output"
     Then selector ".create-processor-route-relay [data-value='visual_scope_output']" exists
@@ -395,7 +399,7 @@ Feature: Web console visual deduplicator and reorderer creation
     When selector ".create-scope-change" is clicked
     Then selector ".create-scope" contains "{{domain}}_other"
     And selector ".create-name" has value "visual_scope_dedup"
-    And selector ".create-processor-key-expression" has value "input.event_id"
+    And selector ".create-processor-key-expression" has value "event_id = input.event_id"
     When selector ".create-submit" is clicked
     Then selector ".create-validation" contains "changed context"
     And selector ".terminal" does not contain "visual_scope_dedup"

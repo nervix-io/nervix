@@ -317,10 +317,11 @@ is the same branch and keeps its deduplicator's keys. Unparametrized work has no
 its one deduplicator keeps each key for `MAX TIME`.
 
 A key uses the fields of its schema in declaration order. `INHERIT` copies fields of the same name
-from the input record before any `SET` assignments run. `INHERIT ALL` copies matching fields, a list
-names the fields to copy, and `INHERIT ALL EXCEPT` excludes named fields. `SET` assigns fields in
-written order and may replace an inherited value or an earlier assignment. Bare names and
-`input.field` read the original record. `output.field` reads a key field initialized earlier.
+from the input record before any `SET` assignments run. `INHERIT ALL` requires a matching key field
+for every input field. To use fewer fields, list the fields to copy or name the fields to leave out
+with `INHERIT ALL EXCEPT`. `SET` assigns fields in written order and may replace an inherited value
+or an earlier assignment. Bare names and `input.field` read the original record. `output.field`
+reads a key field initialized earlier.
 The key must have every required field assigned, with the exact declared type and sensitivity.
 An unassigned optional field holds a typed null.
 
