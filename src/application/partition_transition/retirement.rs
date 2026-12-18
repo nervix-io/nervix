@@ -27,8 +27,8 @@ use std::{
 use futures_util::{FutureExt as _, StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use meticulous::OptionExt as _;
 use nervix_consensus::{
-    AutomaticScheduleFence, ConsensusConflict, ConsensusError, DomainPlanningInputs,
-    PlacementProposalBlock, TransactionState,
+    AutomaticScheduleFence, AutomaticScheduleInput, ConsensusConflict, ConsensusError,
+    DomainPlanningInputs, PlacementProposalBlock, TransactionState,
 };
 use nervix_interconnect::{PartitionTransitionDrainRequest, PartitionTransitionDrainStatus};
 use nervix_models::{
@@ -424,6 +424,29 @@ impl Retirement {
             self.withdraw_all();
             return waits;
         };
+        self.follow_schedule(service, &input).await;
+        if !self
+            .rounds
+            .values()
+            .any(|round| round.answered() && !round.refused)
+        {
+            return waits;
+        }
+        let Some(key) = self.retirable(service, &mut waits).await else {
+            return waits;
+        };
+        self.retire_one(service, &key, &mut waits).await;
+        waits
+    }
+
+    /// Brings the rounds in line with the transitions `input`'s committed schedule holds: a
+    /// transition no current round asks about under this leadership gets a new round, and a round
+    /// whose transition the schedule no longer holds withdraws its questions.
+    async fn follow_schedule(
+        &mut self,
+        service: &SessionServiceImpl,
+        input: &AutomaticScheduleInput,
+    ) {
         let fence = input.fence();
         let mut held = BTreeSet::new();
         for (domain, scheduled) in &input.runtime_state().schedule.domains {
@@ -468,13 +491,17 @@ impl Retirement {
             }
             holds
         });
-        if !self
-            .rounds
-            .values()
-            .any(|round| round.answered() && !round.refused)
-        {
-            return waits;
-        }
+    }
+
+    /// The first round every node answered that may commit now. A round whose domain a transaction
+    /// is committing, an alteration holds or another holder's mutation lease holds waits for that
+    /// to end, as `waits` records, and a node whose answering run ended is asked again.
+    async fn retirable(
+        &mut self,
+        service: &SessionServiceImpl,
+        waits: &mut RetirementWaits,
+    ) -> Option<TransitionKey> {
+        let consensus = &service.inner.consensus;
         let mut committing = BTreeSet::new();
         for transaction in consensus.current_transactions().await.into_values() {
             if let TransactionState::Committing(_) = transaction.state {
@@ -523,12 +550,20 @@ impl Retirement {
         for (key, node) in ended_runs {
             self.ask_again(service, &key, &node);
         }
-        let Some(key) = retirable else {
-            return waits;
-        };
+        retirable
+    }
+
+    /// Commits the retirement of `key`'s transition, and records in `waits` what a refused commit
+    /// waits for.
+    async fn retire_one(
+        &mut self,
+        service: &SessionServiceImpl,
+        key: &TransitionKey,
+        waits: &mut RetirementWaits,
+    ) {
         let round = self
             .rounds
-            .get(&key)
+            .get(key)
             .assured("the retirable transition was just found among the rounds");
         let retired = round.retire(service, &key.parametrizer).await;
         let claimed = round.claimed();
@@ -542,7 +577,7 @@ impl Retirement {
                     claimed,
                     "retired a partition transition: every key lies in its partition"
                 );
-                if let Some(retired) = self.rounds.remove(&key) {
+                if let Some(retired) = self.rounds.remove(key) {
                     retired.questions.cancel();
                 }
             }
@@ -558,7 +593,7 @@ impl Retirement {
                 match refusal {
                     Refusal::Blocked(block) => waits.block = Some(block),
                     Refusal::Stale => {
-                        if let Some(stale) = self.rounds.remove(&key) {
+                        if let Some(stale) = self.rounds.remove(key) {
                             stale.questions.cancel();
                         }
                         waits.again = true;
@@ -569,14 +604,13 @@ impl Retirement {
                         waits.leases = true;
                     }
                     Refusal::Other => {
-                        if let Some(round) = self.rounds.get_mut(&key) {
+                        if let Some(round) = self.rounds.get_mut(key) {
                             round.refused = true;
                         }
                     }
                 }
             }
         }
-        waits
     }
 }
 
