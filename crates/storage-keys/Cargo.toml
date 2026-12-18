@@ -32,6 +32,12 @@ turmoil = [
 
 [dependencies]
 async-trait = { workspace = true }
+# The AWS KMS authority's credentials chain, timeouts and KMS client. The SDK crates disable their
+# TLS defaults; the authority selects AWS-LC on its own Smithy client, as the SQS connector does.
+aws-config = { workspace = true }
+aws-credential-types = { workspace = true }
+aws-sdk-kms = { workspace = true }
+aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
 azure_core = { workspace = true, features = ["reqwest", "tokio"] }
 azure_identity = { workspace = true, features = ["tokio"] }
 base64 = { workspace = true }

@@ -323,6 +323,18 @@ sources = [
 ]
 
 [[operation]]
+id = "storage-metadata-aws-kms"
+outcome = "customer-managed"
+owner = "Customer AWS KMS deployment"
+reason = "The customer's AWS KMS key wraps and opens the metadata secret inside AWS KMS. The provider's endpoint, account, key and credentials select that service and its endpoint, and the AWS SDK signs each request outside AWS-LC, as the SQS connector's requests are signed."
+scope = "The offline storage-keys metadata commands of nervix-cli with an aws_kms provider: GenerateDataKey, Encrypt and Decrypt in AWS KMS, SigV4 request signing, the SDK's default credentials chain and its connections, whose TLS configuration the SDK owns."
+sources = [
+  "crates/storage-keys/src/provisioning/aws_kms",
+  "crates/nervix-cli/src/storage_keys.rs",
+  "Cargo.lock",
+]
+
+[[operation]]
 id = "azure-metadata-provisioning-tls"
 indicator_unavailable = "Use the executed vault and Entra handshakes and the applicable module-level operation evidence."
 outcome = "approved"

@@ -7,9 +7,9 @@
 //!   providers configuration, the wrapped metadata document and its binding, the generate, wrap,
 //!   open and rewrap operations, publishing a document safely and the conformance suite every
 //!   authority runs.
-//! - **Depends on.** The crypto boundary's randomness, key wrapping, derivation and fixed-width
-//!   secrets, validated names, bounded reads, serde_json, base64 and the Nervix outbound network
-//!   policy the remote authorities use.
+//! - **Depends on.** The crypto boundary's randomness, key wrapping, derivation, digests and
+//!   fixed-width secrets, validated names, bounded reads, serde_json, base64, the Nervix outbound
+//!   network policy the remote authorities use, and the AWS SDK's KMS client.
 //! - **Must not know.** Nodes, sessions, licensing, saved state, command lines or runtime policy.
 //!
 //! Nothing here needs a node, a cluster session, an activation or a license. An authority sees the
@@ -18,6 +18,7 @@
 //! derived from it.
 
 pub mod authority;
+pub mod aws_kms;
 pub mod azure;
 pub mod config;
 #[cfg(any(test, feature = "conformance"))]
@@ -30,6 +31,7 @@ mod outward;
 pub mod wrapped;
 
 pub use authority::{Authority, AuthorityError, GeneratedSecret, WrappingAuthority};
+pub use aws_kms::{AwsKmsAuthority, AwsKmsProvider};
 pub use config::{
     ConfigLocation, LookupError, ProviderDeclaration, ProvidersConfig, ProvidersConfigError,
 };
@@ -39,9 +41,9 @@ pub use operation::{Provisioner, ProvisioningError, read_secret_file};
 pub use output::{Existing, Output, OutputError};
 pub use outward::Outward;
 pub use wrapped::{
-    Association, AuthorityKind, AuthorityRecord, Binding, GoogleAlgorithm, KeyVersion,
-    KeyVersionError, LocalAlgorithm, WrappedMetadata, WrappedMetadataError, WrappedSecret,
-    WrappedSecretError,
+    Association, AuthorityKind, AuthorityRecord, AwsKmsAlgorithm, Binding, GoogleAlgorithm, KeyArn,
+    KeyArnError, KeyVersion, KeyVersionError, LocalAlgorithm, MAX_KEY_ARN_BYTES, WrappedMetadata,
+    WrappedMetadataError, WrappedSecret, WrappedSecretError,
 };
 
 #[cfg(all(test, not(feature = "shuttle")))]

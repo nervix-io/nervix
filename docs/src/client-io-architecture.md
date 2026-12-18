@@ -50,7 +50,7 @@ The data plane executes plans without reading Models or reparsing executable Ple
 | Vocabulary | Schemas, domain generations, endpoint contracts, typed attachment/delivery identities, limits and outcomes |
 | Language | `CLIENT PRODUCER INGESTOR` and `TO CLIENT` grammar, semantic Models, canonical rendering and composed completion |
 | Decisions | Validate the candidate graph and produce typed ingestor, route, emitter and message-error plans |
-| Data plane | One ingestor endpoint/admission owner; branch route tasks; relay ownership; emitter host and competing-consumer attempt owner |
+| Data plane | Producer attachments and their acknowledgement window; shared request intake; branch route tasks; relay ownership; emitter host and competing-consumer attempt owner |
 | Control plane | Commit configuration, install revisions, establish generations, coordinate scoped holds and ownership handoff |
 | Edges | Authenticate sessions, reserve attachment capacity, correlate requests, route control/data and forward to the scheduled owner |
 | Application client | Retain desired handles and pending results, process output concurrently, decide replay and maintain application identities |
@@ -83,6 +83,12 @@ independent of placement and leadership. Native payloads and their ACKs follow t
 administrative commands retain their leader routing. A healthy native attachment continues through
 a leader change that leaves its execution owner and session intact. A console leader change ends
 the WebSocket session and is a session gap.
+
+The client producer opens through the same connector composer as an HTTP or WebSocket endpoint.
+The producer endpoint keeps the attached applications and gives each batch its turn. The connector
+decodes the batch as Arrow, and the host request intake runs its rows through the ingestor's filter
+and routes. The batch gets its own acknowledgement root and outcome, which the serving session
+returns to the producer. The client consumer opens through the emitter composer.
 
 ### Branches And Forwarding
 
