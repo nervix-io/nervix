@@ -415,7 +415,9 @@ pub(super) enum RelayProcessorOperationNode {
         timeout_policy: CorrelationTimeoutPolicy,
         compiled_key_programs: Option<Box<CompiledCorrelatorKeyPrograms>>,
         compiled_output_programs: Vec<Option<Box<CompiledCorrelatorOutputProgram>>>,
-        state: CorrelatorBranchState,
+        /// Behind its own allocation, as the index of waiting records by key is much larger than
+        /// what any other kind keeps inline.
+        state: Box<CorrelatorBranchState>,
     },
     Junction {
         output_routes: RelayProcessorOutputsNode,
