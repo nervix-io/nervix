@@ -22,11 +22,12 @@ use std::{io::Write as _, path::PathBuf};
 
 use clap::{Args, Subcommand};
 use error_stack::{Report as StackReport, Result};
+use nervix_dns::DnsConfiguration;
 use nervix_recovery::Discarded as _;
 use nervix_storage_keys::{
     DocumentLimits, Name,
     provisioning::{
-        Existing, Output, OutputError, ProvidersConfig, Provisioner, ProvisioningError,
+        Existing, Output, OutputError, Outward, ProvidersConfig, Provisioner, ProvisioningError,
         WrappedMetadata,
     },
 };
@@ -74,7 +75,7 @@ pub(super) enum MetadataCommand {
 /// The configuration, the key a command wraps under, and where its document goes.
 #[derive(Args, Debug, Clone)]
 pub(super) struct Target {
-    /// The providers configuration: the deployment's scope and the keys its providers declare
+    /// The providers configuration with the deployment scope and its local or Azure Key Vault keys
     #[arg(long)]
     config: PathBuf,
     /// The provider of the key to wrap under
@@ -146,6 +147,7 @@ fn operation(
 async fn prepare(
     command: &MetadataCommand,
     output: &Output,
+    dns: DnsConfiguration,
 ) -> Result<WrappedMetadata, MetadataCommandError> {
     let target = command.target();
     output
@@ -159,7 +161,7 @@ async fn prepare(
                 path: target.config.clone(),
             })
         })?;
-    let provisioner = Provisioner::new(config);
+    let provisioner = Provisioner::new(config).with_outward(Outward::new(dns));
     match command {
         MetadataCommand::Generate { target } => provisioner
             .generate(&target.provider, &target.key)
@@ -196,7 +198,7 @@ fn report_failure(report: &StackReport<MetadataCommandError>) {
 }
 
 /// Run one `storage-keys` command and report how it ended.
-pub(super) async fn run(command: StorageKeysCommand) -> RunEnd {
+pub(super) async fn run(command: StorageKeysCommand, dns: DnsConfiguration) -> RunEnd {
     let StorageKeysCommand::Metadata { command } = command;
     let target = command.target();
     let existing = if target.replace {
@@ -205,7 +207,7 @@ pub(super) async fn run(command: StorageKeysCommand) -> RunEnd {
         Existing::Refuse
     };
     let output = Output::new(target.output.clone(), existing);
-    let prepared = match interrupt::unless_interrupted(prepare(&command, &output)).await {
+    let prepared = match interrupt::unless_interrupted(prepare(&command, &output, dns)).await {
         Ok(Some(prepared)) => prepared,
         Ok(None) => {
             eprintln!("the metadata command was cancelled; nothing was written");

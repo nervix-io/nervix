@@ -18,12 +18,14 @@
 //! derived from it.
 
 pub mod authority;
+pub mod azure;
 pub mod config;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
 pub mod local;
 pub mod operation;
 pub mod output;
+mod outward;
 pub mod wrapped;
 
 pub use authority::{Authority, AuthorityError, GeneratedSecret, WrappingAuthority};
@@ -33,6 +35,7 @@ pub use config::{
 pub use local::LocalAuthority;
 pub use operation::{Provisioner, ProvisioningError, read_secret_file};
 pub use output::{Existing, Output, OutputError};
+pub use outward::Outward;
 pub use wrapped::{
     Association, AuthorityKind, AuthorityRecord, Binding, LocalAlgorithm, WrappedMetadata,
     WrappedMetadataError, WrappedSecret, WrappedSecretError,

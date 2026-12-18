@@ -824,7 +824,8 @@ nervix-cli storage-keys metadata rewrap --config providers.json --input metadata
 
 These subcommands prepare a deployment's metadata secret offline: `generate` makes a fresh one,
 `wrap` protects one read from a file, and `rewrap` moves the exact same secret under another
-wrapping key. They contact no server and need no license, so they work before a cluster exists.
+wrapping key. They work before a Nervix cluster exists and need no license. A key held by Azure
+Key Vault requires network access to Azure and permission to use the configured key.
 Each writes one wrapped document, readable only by its owner, and refuses an existing output unless
 `--replace` is given. Ctrl-C before the document is complete cancels the command with status `130`
 and writes nothing. [Protecting The Metadata Secret](storage-keys.md#protecting-the-metadata-secret)

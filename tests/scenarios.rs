@@ -44809,6 +44809,9 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 }
                 stop_receivers(world).await;
                 close_browser(world).await;
+                if let Some(provisioning) = &mut world.metadata_provisioning {
+                    provisioning.cleanup_azure().await;
+                }
                 world.active_session = None;
                 world.unread_session = None;
                 world.subscription_arrival = None;

@@ -19,6 +19,7 @@ use nervix_crypto::secret::SecretBytes;
 use thiserror::Error;
 
 use super::{
+    azure::AzureAuthority,
     local::LocalAuthority,
     wrapped::{Association, AuthorityRecord, WrappedSecret},
 };
@@ -87,12 +88,14 @@ pub trait WrappingAuthority: Send + Sync {
 /// Every authority this build supports, one variant per kind.
 pub enum Authority {
     Local(LocalAuthority),
+    AzureKeyVault(AzureAuthority),
 }
 
 impl WrappingAuthority for Authority {
     fn record(&self) -> AuthorityRecord {
         match self {
             Self::Local(local) => local.record(),
+            Self::AzureKeyVault(azure) => azure.record(),
         }
     }
 
@@ -103,6 +106,7 @@ impl WrappingAuthority for Authority {
     ) -> Result<WrappedSecret, AuthorityError> {
         match self {
             Self::Local(local) => local.wrap(secret, association).await,
+            Self::AzureKeyVault(azure) => azure.wrap(secret, association).await,
         }
     }
 
@@ -113,12 +117,14 @@ impl WrappingAuthority for Authority {
     ) -> Result<SecretBytes<SECRET_LEN>, AuthorityError> {
         match self {
             Self::Local(local) => local.unwrap(wrapped, association).await,
+            Self::AzureKeyVault(azure) => azure.unwrap(wrapped, association).await,
         }
     }
 
     async fn generate(&self, association: &Association) -> Result<GeneratedSecret, AuthorityError> {
         match self {
             Self::Local(local) => local.generate(association).await,
+            Self::AzureKeyVault(azure) => azure.generate(association).await,
         }
     }
 }
