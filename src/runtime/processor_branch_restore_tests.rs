@@ -29,7 +29,7 @@ use crate::{
         },
         processor_template::RetainedStateOpening,
         window_state::{
-            WindowSnapshotLifetime, WindowSnapshotSchemas, decode_window_processor_snapshot,
+            WindowSnapshotSchemas, decode_window_processor_snapshot,
             encode_window_processor_snapshot,
         },
     },
@@ -342,7 +342,7 @@ impl OpenWindowFixture {
                 input: &input,
                 arguments: &arguments,
             },
-            WindowSnapshotLifetime::Branch(incarnation),
+            incarnation,
         )
         .await
         .expect("the published window decodes")?;

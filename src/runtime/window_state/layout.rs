@@ -90,7 +90,6 @@ impl WindowCheckpointLayout {
         executor: &Executor,
         source: S,
         content: fn(&S) -> Option<&[u8]>,
-        lifetime: WindowSnapshotLifetime,
     ) -> error_stack::Result<(S, Option<AdmittedWindowLayout>), WindowSnapshotError>
     where
         S: Send + 'static,
@@ -117,7 +116,7 @@ impl WindowCheckpointLayout {
                             issue: WindowSnapshotIssue::Header,
                         })
                     })?;
-                    let layout = Self::parse(payload, &inspecting, lifetime, Some(cancellation))?;
+                    let layout = Self::parse(payload, &inspecting, Some(cancellation))?;
                     let admitted = layout.map(|layout| AdmittedWindowLayout {
                         layout,
                         _memory: memory,
@@ -161,12 +160,7 @@ impl WindowCheckpointLayout {
         let working = Self::admit_metadata(executor, native_bytes).await?;
         let inspecting = executor.clone();
         view.inspect(working, move |payload, memory, cancellation| {
-            let layout = Self::parse(
-                payload,
-                &inspecting,
-                WindowSnapshotLifetime::Recorded,
-                Some(cancellation),
-            )?;
+            let layout = Self::parse(payload, &inspecting, Some(cancellation))?;
             Ok::<_, Report<WindowSnapshotError>>(layout.map(|layout| AdmittedWindowLayout {
                 layout,
                 _memory: memory,
@@ -186,24 +180,17 @@ impl WindowCheckpointLayout {
         Ok(FramedHeader::read(payload, executor)?.lifetime())
     }
 
+    /// Validate a stored checkpoint of whatever branch lifetime it records, as a backup or an
+    /// inspection reads one, without decoding its columns; nothing when it names no lifetime, as
+    /// the checkpoint of a withdrawn window does.
     pub(super) fn parse(
         payload: &[u8],
         executor: &Executor,
-        lifetime: WindowSnapshotLifetime,
         cancellation: Option<&nervix_execution::Cancellation>,
     ) -> error_stack::Result<Option<Self>, WindowSnapshotError> {
         let framed = FramedHeader::read(payload, executor)?;
-        match lifetime {
-            WindowSnapshotLifetime::Branch(expected) => {
-                if framed.lifetime() != Some(expected) {
-                    return Ok(None);
-                }
-            }
-            WindowSnapshotLifetime::Recorded => {
-                if framed.lifetime().is_none() {
-                    return Ok(None);
-                }
-            }
+        if framed.lifetime().is_none() {
+            return Ok(None);
         }
         Self::open_sections(payload, executor, framed, cancellation).map(Some)
     }

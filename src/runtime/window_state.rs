@@ -973,16 +973,6 @@ pub(super) enum WindowPersistence {
     },
 }
 
-/// Which branch lifetime a decoded window snapshot must belong to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum WindowSnapshotLifetime {
-    /// The lifetime of the branch restoring the window. A snapshot of another lifetime decodes as
-    /// nothing, without its Arrow sections being opened.
-    Branch(u64),
-    /// Whatever lifetime the snapshot names, as a backup reads a stored window.
-    Recorded,
-}
-
 /// The schemas a window snapshot's two Arrow sections are laid out by.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WindowSnapshotSchemas<'a> {
@@ -992,18 +982,22 @@ pub(super) struct WindowSnapshotSchemas<'a> {
     pub(super) arguments: &'a StdArc<ArrowSchema>,
 }
 
-/// Decode a sealed window checkpoint for the branch lifetime `lifetime` names, its decoding jobs
-/// above the inline size waiting for data-path permits.
+/// Decode a sealed window checkpoint as tests read what one lifetime of a branch published: the
+/// snapshot when its header names the lifetime `incarnation`, and nothing, without its Arrow
+/// sections being opened, when it names another lifetime or none. It reads the header and opens
+/// the sections as a restore does.
+#[cfg(test)]
 pub(super) async fn decode_window_processor_snapshot(
     payload: &[u8],
     executor: &Executor,
     schemas: WindowSnapshotSchemas<'_>,
-    lifetime: WindowSnapshotLifetime,
+    incarnation: u64,
 ) -> Result<Option<WindowProcessorStateSnapshot>, Report<WindowSnapshotError>> {
-    let Some(layout) = layout::WindowCheckpointLayout::parse(payload, executor, lifetime, None)?
-    else {
+    let framed = layout::FramedHeader::read(payload, executor)?;
+    if framed.lifetime() != Some(incarnation) {
         return Ok(None);
-    };
+    }
+    let layout = layout::WindowCheckpointLayout::open_sections(payload, executor, framed, None)?;
     let decoded = decode_window_processor_layout(payload, executor, schemas, layout).await?;
     Ok(Some(decoded.snapshot))
 }
@@ -1087,14 +1081,9 @@ pub(in crate::runtime) fn window_restore_share(
 ) -> u64 {
     use meticulous::ResultExt as _;
 
-    let layout = layout::WindowCheckpointLayout::parse(
-        payload,
-        executor,
-        WindowSnapshotLifetime::Recorded,
-        None,
-    )
-    .assured("a stored test window's layout parses")
-    .assured("a stored test window has a lifetime");
+    let layout = layout::WindowCheckpointLayout::parse(payload, executor, None)
+        .assured("a stored test window's layout parses")
+        .assured("a stored test window has a lifetime");
     let opening = WindowOpening::of_sections(
         executor,
         schemas,
@@ -1622,7 +1611,7 @@ mod tests {
                 input: &input_schema.arrow_schema(),
                 arguments: &arguments,
             },
-            WindowSnapshotLifetime::Branch(incarnation),
+            incarnation,
         )
         .await
     }
