@@ -1369,6 +1369,20 @@ impl ReplicatedWindowProcessorState {
         Ok(())
     }
 
+    /// Publish that no window is left, unless the last publication holds none or one that admitted
+    /// no row, as an evicted branch's last does, and return whether it had to.
+    pub(super) fn withdraw_window(&self) -> bool {
+        let admitted = match &self.generations.load().value {
+            None => false,
+            Some(WindowPublishedSnapshot::Live(window)) => window.next_sequence > 0,
+            Some(WindowPublishedSnapshot::Sealed(_)) => true,
+        };
+        if admitted {
+            self.publish(None);
+        }
+        admitted
+    }
+
     /// Whether the window published last asks to be persisted at the snapshot task's next poll
     /// rather than on its interval.
     pub(super) fn persists_promptly(&self) -> bool {

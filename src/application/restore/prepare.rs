@@ -65,7 +65,9 @@ use crate::{
     application::{
         session_service::SessionServiceImpl, transaction::restored::RestoredDomainInputs,
     },
-    registry::{ArchiveToRestore, ExistingState, PlannedDomain, RestorePlan},
+    registry::{
+        ArchiveToRestore, ExistingState, PlannedDomain, RestorePlan, deduplicator_skip_reason,
+    },
     runtime::{
         Runtime, SnapshotStagingError, StagedArtifact, StagedSnapshotWriter,
         restored_keyspace_bytes,
@@ -853,6 +855,9 @@ impl SessionServiceImpl {
                     else {
                         continue;
                     };
+                    if deduplicator_skip_reason(descriptor, lifecycles.iter().copied()).is_some() {
+                        continue;
+                    }
                     super::branch_state::prepare_deduplicator_checkpoint(
                         &self.inner.runtime,
                         archive,

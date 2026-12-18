@@ -594,17 +594,19 @@ For test runs:
 just test
 ```
 
-For a registered sequential proof, first run `just install-kani` to build the pinned Kani
-driver with the host's compiler wrapper. `just validate-kani` checks the inventory without
-running a solver. `just test-kani relay-exact-fit` checks the production relay budget decision
-for every positive `u64` limit and every used count below that limit when the requested weight
-equals the remaining room. The result includes the exact target, assumptions, three reachable
-boundary witnesses, the verifier and solver versions, and any counterexample under
-`target/kani/results`. The filter selects every proof whose identifier contains it, so
-`just test-kani relay` also checks the relay's whole admission precedence, its packed budget word
-in both directions and its publication slot keys. The typed evidence reader lives in the separate
-`tools/nervix-lint` workspace and writes a normalized JSON record beside the raw verifier report.
-A proof establishes only its stated sequential decision; use the relay's unit, public scenario and
+[Kani Proofs](./kani-proofs.md) owns when a decision needs a proof, what a proof establishes and how
+to write, qualify and reproduce one; this section gives the commands and the CI budget. For a
+registered sequential proof, first run `just install-kani` to build the pinned Kani driver with the
+host's compiler wrapper. `just validate-kani` checks the inventory without running a solver. `just
+test-kani relay-exact-fit` checks the production relay budget decision for every positive `u64`
+limit and every used count below that limit when the requested weight equals the remaining room. The
+result includes the exact target, assumptions, three reachable boundary witnesses, the verifier and
+solver versions, and any counterexample under `target/kani/results`. The filter selects every proof
+whose identifier contains it, so `just test-kani relay` also checks the relay's whole admission
+precedence, its packed budget word in both directions, the inline decisions its writer makes on that
+word and its publication slot keys. The typed evidence reader lives in the separate
+`tools/nervix-lint` workspace and writes a normalized JSON record beside the raw verifier report. A
+proof establishes only its stated sequential decision; use the relay's unit, public scenario and
 concurrency checks for delivery and interleavings.
 
 Each run also writes `run.json` beside the evidence of its attempt: the revision and whether its
@@ -699,8 +701,17 @@ asked for. A concurrency that a test's own contract fixes, such as a model check
 Turmoil simulation, a Deloxide inventory's declared load or a benchmark's measurement settings, is
 part of that test, not of this policy.
 
+`just validate-parallelism` reports fixed worker settings in build workflows and actions, recipes,
+Dockerfiles and scripts. Each result names the file, line and setting. `just validate` and the
+first CI validation shard run the same check. To propose a test contract, explain why the test
+needs the count and get the product owner's agreement in the pull request. In
+`tests/parallelism-contracts.toml`, name the exact file, item, setting, value and reason. Set
+`occurrences` when the same declaration applies several times in an item. The check rejects
+additional or missing occurrences.
+
 Validation, linting and the builds every other CI job and image build starts share one owner,
-`scripts/build_parallelism.py`, which measures the machine before each step starts. The
+`scripts/build_parallelism.py`, which measures the machine before each step starts, and every test
+runner asks the same owner how many CPUs it may use right before it starts. The
 [Build Parallelism epic](https://app.clickup.com/t/86bd9jm18) tracks the remaining local and CI
 controls.
 
@@ -717,6 +728,10 @@ harness build of `benchmark-ci`, and the Miri and mutation recipes ask the owner
 of their one Cargo invocation. `just sized <recipe> [arguments]` runs any other recipe in a run of
 the owner; a CI step starts a recipe that does not size itself this way, such as
 `just sized build-web-console`.
+
+Packing test archives asks the owner for a fresh grant before stripping debug information and
+again before compressing the archive. In measured mode the grant accounts for the memory each
+worker needs as well as available CPUs. Restoring the archive uses zstd's decoder.
 
 The image builds size themselves inside the build container. `Dockerfile.al2023` copies the owner
 into the builder as `build-parallelism`. Each Cargo build there asks it for its compilers or runs in
@@ -738,12 +753,31 @@ beside the measurements.
 | Recipe bodies, such as the lint lanes of the `[parallel]` groups | `scripts/build_parallelism.py` for validation, linting and the CI build recipes. Just applies an explicit recipe `jobs` argument, `--jobs` or `JUST_JOBS`. | Validation, linting and the CI build recipes use measured sizing by default, and the `checks` shards pass no count. The scenario coverage build starts its builds together, and the owner admits each. |
 | Memory a step holds while it compiles the server | `scripts/build_parallelism.py`, for validation, linting and the CI build recipes | 11 GiB for a step that checks all of `nervix-server`'s or `nervix-scenarios`' targets, 7 GiB for one that checks only the library or one test target, each the smallest whole GiB above the peak measured on 2026-12-14 |
 | Compiler processes of one Cargo invocation | `scripts/build_parallelism.py` for validation, linting, every CI job's builds and the image builds. Cargo honors explicit `--jobs` and `CARGO_BUILD_JOBS`. | Validation, linting and every CI job's and image's builds use measured sizing by default, and no job sets a count. The `loom` job's instrumented server build fits its runner at the owner's count because the `loom` profile carries no debug information (the human's decision of 2026-12-15). Other recipes use Cargo's usual CPU allowance unless a count is set. |
-| Scenarios | `TestParallelism` in `crates/test-environment`: the CPUs it detects times `--concurrency-factor` | A factor of 1 locally; `NERVIX_TEST_CONCURRENCY_FACTOR` sets 3 in the `scenarios` job and 2 in `client-conformance`; focused recipes pass `--concurrency` 1, 2 or 4 |
-| Shuttle checks | `--jobs` of `scripts/shuttle_checks.py` | One per CPU the process may run on |
-| Typed ratchet configurations | `--jobs` or `NERVIX_TYPED_RATCHET_JOBS` | 4, beside the ratchet's own host memory queue |
-| Unit test threads | libtest's default under `scripts/unit_test_archive.py run` | Every CPU |
+| Scenarios | `tests/common/scenario_parallelism.rs`: the CPUs the owner grants the run right before it starts, times the suite's declared scenarios per CPU, and at most 48 for the one runner thread. The run tells the owner the memory its scenarios take for each CPU, and in `measured` mode gets no more CPUs than that memory fits in. A measured run whose scenarios have waited a minute for a run slot asks the owner again with `grow` and adds one CPU's slots when a CPU was idle over the owner's one-second reading and its memory fits. `--concurrency` sets the slots explicitly | Three per granted CPU for the scenario suite, 24 on an idle 8-CPU shard, with 1 GiB per scenario; two for client conformance, 32 on its idle 16-CPU runner, with 256 MiB per scenario. A run never grows past the slots of every usable CPU, so an idle CI runner, which starts with them, never grows. A focused recipe that fixes a count states the contract that fixes it |
+| Shuttle checks | The owner, asked by `scripts/shuttle_checks.py` once its checks are listed. `--jobs` sets the count explicitly | One per granted CPU |
+| Typed ratchet configurations | The owner, asked by the ratchet's recipes right before the analysis starts through `scripts/build_parallelism.py runner`. `--jobs` or `NERVIX_TYPED_RATCHET_JOBS` sets the count explicitly | One for every four granted CPUs, rounded up, beside the ratchet's own host memory queue: 4 on the idle 16-CPU validation runner |
+| Unit test threads | The owner, asked by `just test` before each Cargo test invocation and by `scripts/unit_test_archive.py run`: before each test executable in `measured` mode, whose grant follows the load, and once for the whole run in `full` and `cautious` mode, whose grants do not. CI's `tests` job runs in `full` mode, since nothing else runs on its runner. `RUST_TEST_THREADS` sets the count explicitly | One per granted CPU, all 4 on the `tests` runner |
 | Docker image builds | `build-parallelism`, the owner inside the builder of `Dockerfile.al2023` | Measured sizing from the build container's CPUs and memory, for Cargo, `make`, `cmake --build` and cargo-sonic's payloads |
-| Test contracts | `--test-threads=1` of the Loom, Turmoil and Shuttle checks, and `concurrency` in `tests/deloxide-inventory.toml` | Fixed by the test, not by the machine |
+| Test contracts | `--test-threads=1` of the Loom, Turmoil and Shuttle checks, `concurrency` in `tests/deloxide-inventory.toml`, and the focused recipes whose fixed `--concurrency` states its contract | Fixed by the test, not by the machine |
+
+A scenario run takes its slots from the owner's mode, which `NERVIX_PARALLELISM` selects. In the
+default `measured` mode it takes three slots for every idle CPU, and no more CPUs than its 1 GiB
+per scenario fits in above the owner's memory floor and the memory other steps hold, so a run
+started beside a build starts fewer scenarios than one on an idle machine. It then grows as the
+machine frees up: while its scenarios wait for a run slot, it asks the owner again every minute
+and adds three slots for one more CPU when the owner finds one idle over a whole second, the checks
+that admit another measured step pass and that CPU's memory fits. It never takes more than the slots of every
+CPU the process may use, and never gives slots back. `full` gives it three for every CPU the process may use, as an idle CI shard has,
+whatever else runs, and `cautious` takes a quarter of those CPUs; neither grows. No mode takes more
+than 48 slots, and `--concurrency` sets the count explicitly and keeps it. The owner prints each
+decision with its readings on standard error, and the run records the slots it took, and each
+growth, in `tests/logs/cucumber.log`:
+
+```bash
+just test-scenarios --input tests/features/runtime/generator.feature
+NERVIX_PARALLELISM=full just test-scenarios --input tests/features/runtime/generator.feature
+NERVIX_PARALLELISM=cautious just test-scenarios --input tests/features/runtime/generator.feature
+```
 
 The repository sets nothing for the compiler cache's scheduler: CI's kache configuration holds only
 its local store's budget and its remote, so kache's own defaults decide.
@@ -934,7 +968,7 @@ compares it with the workflows.
 | `extra-doctests` | Check | Capability doctests |
 | `extra-miri` | Check | Miri over the expiry map and standalone relay channel |
 | `extra-mutation` | Check | Mutation tests of the expiry map and standalone relay channel |
-| `extra-runners` | Check | Python coverage of the reporters, gates and collectors: patch coverage, the ordinary merge, the CRAP report, the full union, the paced simulation policy, the release gate, the deployment controller, the kache contract, the connector matrix renderer, the test selection, the wasm-bindgen tool, the external binding chaos controls, the native collector, the client suite readers with the unit-test archive, and the primitive source validator |
+| `extra-runners` | Check | Python coverage of the reporters, gates and collectors: patch coverage, the ordinary merge, the CRAP report, the full union, the paced simulation policy, the release gate, the deployment controller, the kache contract, the connector matrix renderer, the test selection, parallelism validation and test archive sizing, the wasm-bindgen tool, the external binding chaos controls, the native collector, the client suite readers with the unit-test archive, and the primitive source validator |
 | `extra-compiler` | Check | Source contracts, compiler diagnostics, the Rust runner/gate/audit owners, paired API doctests, compiler cache qualification and the Python coverage of the ratchet's callers |
 | `extra-bench-smoke` | Check | Benchmark smoke tests, including the standalone relay channel |
 | `extra-primitives` | Check | Primitive boundary conformance in ordinary, Shuttle, Loom and Turmoil modes, plus ordinary documentation and browser checks. `coverage-full` then requires those collections |
@@ -1558,8 +1592,8 @@ request without the label still checks the book's structure and its tooling.
 
 ### Credential Storage Release Note
 
-This revision requires the `raft_954b0b1d2b861f66_*` consensus namespace
-and `ClusterState` encoding 93. A stored state with a different namespace or encoding fails with
+This revision requires the `raft_add26a0c18135cfb_*` consensus namespace
+and `ClusterState` encoding 96. A stored state with a different namespace or encoding fails with
 `invalid consensus record storage; recreate the node's stored state` before user records or log
 entries are decoded. Recreate the node's stored state; no credential conversion is performed.
 User backup records require version 3 and contain the complete typed credential and the user's

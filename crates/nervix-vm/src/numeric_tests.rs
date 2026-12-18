@@ -253,14 +253,8 @@ fn float_comparison_follows_ieee_754_rather_than_the_total_order() {
     let at_least = Comparison::GtEq.evaluate(Operand::Column(&left), Operand::Column(&right));
     let less = Comparison::Lt.evaluate(Operand::Column(&left), Operand::Column(&right));
 
-    assert_eq!(
-        equal,
-        BooleanArray::from(vec![Some(false), Some(true), Some(false), None])
-    );
-    assert_eq!(
-        not_equal,
-        BooleanArray::from(vec![Some(true), Some(false), Some(true), None])
-    );
+    assert_eq!(equal, BooleanArray::from(vec![false, true, false, false]));
+    assert_eq!(not_equal, BooleanArray::from(vec![true, false, true, true]));
     assert_eq!(
         at_least,
         BooleanArray::from(vec![Some(false), Some(true), Some(false), None])
@@ -456,7 +450,7 @@ fn float_scalar_operands_keep_ieee_comparison_and_finite_checks() {
     let equal = Comparison::Eq.evaluate(Operand::Column(&column), Operand::Scalar(&scalar));
     assert_eq!(
         equal.iter().collect::<Vec<_>>(),
-        [Some(false), Some(false), None, Some(true)]
+        [Some(false), Some(false), Some(false), Some(true)]
     );
 
     let quotient =

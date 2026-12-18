@@ -27,8 +27,8 @@ Feature: Statistics over one list
         newest_z F64 OPTIONAL,
         lowest_at I64 OPTIONAL,
         highest_at I64 OPTIONAL,
-        lowest_identity BOOL OPTIONAL,
-        median_identity BOOL OPTIONAL,
+        lowest_identity BOOL,
+        median_identity BOOL,
         count_var_samp F64 OPTIONAL,
         count_stddev_pop F64 OPTIONAL,
         count_median F64 OPTIONAL,
@@ -92,8 +92,8 @@ Feature: Statistics over one list
       """
       "id":"spread" | "var_pop":11.0 | "var_samp":12.571428571428571 | "stddev_pop":3.3166247903554 | "stddev_samp":3.5456210417116734 | "median":4.5 | "lower_quartile":4.0 | "highest":13.0 | "newest_z":2.1105794120443453 | "lowest_at":1 | "highest_at":7 | "lowest_identity":true | "median_identity":true | "count_var_samp":166.66666666666666 | "count_stddev_pop":11.180339887498949 | "count_median":25.0 | "count_quantile":28.75 | "count_highest_at":3 | "label_lowest_at":1 | "label_highest_at":2 | "flag_lowest_at":1 | "flag_highest_at":0
       {"count_highest_at":0,"count_median":1.0,"count_quantile":1.0,"count_stddev_pop":0.0,"count_var_samp":0.0,"flag_highest_at":0,"flag_lowest_at":0,"highest":7.5,"highest_at":0,"id":"single","label_highest_at":0,"label_lowest_at":0,"lower_quartile":7.5,"lowest_at":0,"lowest_identity":true,"median":7.5,"median_identity":true,"stddev_pop":0.0,"var_pop":0.0}
-      {"count_highest_at":0,"count_median":0.0,"count_quantile":0.0,"count_stddev_pop":0.0,"count_var_samp":0.0,"id":"empty"}
-      {"count_highest_at":0,"count_median":2.0,"count_quantile":2.0,"count_stddev_pop":0.0,"count_var_samp":0.0,"flag_highest_at":0,"flag_lowest_at":0,"id":"absent","label_highest_at":0,"label_lowest_at":0}
+      {"count_highest_at":0,"count_median":0.0,"count_quantile":0.0,"count_stddev_pop":0.0,"count_var_samp":0.0,"id":"empty","lowest_identity":true,"median_identity":true}
+      {"count_highest_at":0,"count_median":2.0,"count_quantile":2.0,"count_stddev_pop":0.0,"count_var_samp":0.0,"flag_highest_at":0,"flag_lowest_at":0,"id":"absent","label_highest_at":0,"label_lowest_at":0,"lowest_identity":true,"median_identity":true}
       """
 
     Examples:

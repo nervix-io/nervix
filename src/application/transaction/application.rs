@@ -21,11 +21,14 @@ use nervix_consensus::{
     TransactionStepEffect,
 };
 use nervix_models::{ActualExecutionStepImpact, DomainName, DomainStatus, ModelKind, QuiesceLevel};
-use nervix_primitives::time::sleep;
 use nervix_recovery::Reported as _;
 
 use super::{TransactionApplicationAttempt, TransactionCommitError, TransactionStepImpactRecorder};
-use crate::application::{domain_clock::current_timestamp, session_service::SessionServiceImpl};
+use crate::application::{
+    completion::{CompletionError, CompletionRounds, FirstRound, Round, Rounds},
+    domain_clock::current_timestamp,
+    session_service::SessionServiceImpl,
+};
 
 impl SessionServiceImpl {
     pub(super) async fn complete_transaction_application(
@@ -45,26 +48,20 @@ impl SessionServiceImpl {
                     TransactionStepEffect::CreateResourceCatalog { .. }
                     | TransactionStepEffect::EditResourceLabels { .. },
                 )
-                | None => {
-                    if self
-                        .wait_for_authoritative_visibility()
-                        .await
-                        .inspect_err(|error| {
-                            Err::<(), _>(error).reported("wait for transaction catalog visibility")
-                        })
-                        .is_err()
-                    {
-                        nervix_primitives::expect_lint!(nervix::undeclared_timer, "Catalog step. waits again for every node to see the revision. https://app.clickup.com/t/86bd9gudt", sleep(
-                            self.inner
-                                .operational
-                                .control_plane
-                                .transaction_application_retry_interval(),
-                        ))
-                        .await;
+                | None => match self.wait_for_authoritative_visibility().await {
+                    Ok(()) => None,
+                    Err(error) if error.current_context().waits_for_visibility() => {
+                        Err::<(), _>(&error).reported("wait for transaction catalog visibility");
+                        self.pause_between_completion_rounds_if_armed().await;
                         return Ok(TransactionApplicationAttempt::Retry);
                     }
-                    None
-                }
+                    Err(error) => Some(format!(
+                        "transaction '{}' committed the effect beginning at statement {}, but it \
+                         did not become visible on every live node: {error:#}",
+                        transaction.id,
+                        applying.result.operation_range().first()
+                    )),
+                },
                 Some(TransactionStepEffect::ResetWasmState { reset, request, .. }) => {
                     match Box::pin(self.apply_transaction_wasm_state_reset(
                         transaction,
@@ -107,25 +104,13 @@ impl SessionServiceImpl {
                                     })
                                     .is_err()
                                 {
-                                    nervix_primitives::expect_lint!(nervix::undeclared_timer, "After the committed model is reapplied, checks again whether the runtime has its revision. https://app.clickup.com/t/86bd9gudt", sleep(
-                                        self.inner
-                                            .operational
-                                            .control_plane
-                                            .transaction_application_retry_interval(),
-                                    ))
-                                    .await;
+                                    self.pause_between_completion_rounds_if_armed().await;
                                     return Ok(TransactionApplicationAttempt::Retry);
                                 }
                                 None
                             }
                             Err(error) if error.current_context().waits_for_readiness() => {
-                                nervix_primitives::expect_lint!(nervix::undeclared_timer, "When model reapplication is refused while the runtime starts, checks readiness again. https://app.clickup.com/t/86bd9gudt", sleep(
-                                    self.inner
-                                        .operational
-                                        .control_plane
-                                        .transaction_application_retry_interval(),
-                                ))
-                                .await;
+                                self.pause_between_completion_rounds_if_armed().await;
                                 return Ok(TransactionApplicationAttempt::Retry);
                             }
                             Err(error) => Some(format!(
@@ -354,37 +339,48 @@ impl SessionServiceImpl {
         }
 
         if let TransactionState::Finished(finished) = &completed.state {
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                if self
-                    .wait_for_authoritative_revision(finished.outcome_revision)
-                    .await
-                    .inspect_err(|error| {
-                        Err::<(), _>(error).reported("wait for transaction completion visibility")
-                    })
-                    .is_ok()
-                {
-                    break;
+            let outcome_revision = finished.outcome_revision;
+            // The first round runs whoever leads: the outcome is recorded, and a change that is
+            // visible everywhere still answers. A later round runs only while this node leads.
+            let visible = CompletionRounds::new(&*self.inner.consensus, FirstRound::Unconditional)
+                .run(|| self.outcome_visibility_round(outcome_revision))
+                .await;
+            match visible {
+                Rounds::Ended(Ok(())) => {}
+                Rounds::Ended(Err(error)) => {
+                    return Err(
+                        error.change_context(TransactionCommitError::OutcomeVisibility {
+                            id: completed.id.clone(),
+                        }),
+                    );
                 }
-                if self.inner.consensus.current_leader().await.as_ref()
-                    != Some(self.inner.consensus.local_node_id())
-                {
-                    let leader = self.inner.consensus.current_leader().await;
+                Rounds::NotLeading(leader) => {
                     return Err(Report::new(ConsensusError::LeadershipLost {
                         observed: leader.into(),
                     })
                     .change_context(ConsensusTransactionError::Consensus)
                     .change_context(TransactionCommitError::Proposal));
                 }
-                nervix_primitives::expect_lint!(nervix::undeclared_timer, "Waits again for the finished outcome to be visible. https://app.clickup.com/t/86bd9gudt", sleep(
-                    self.inner
-                        .operational
-                        .control_plane
-                        .transaction_application_retry_interval(),
-                ))
-                .await;
             }
         }
         Ok(completed)
+    }
+
+    /// One round of the wait for a finished transaction's outcome, recorded at `revision`, to be
+    /// visible on every live node. Only a barrier that reached its deadline with a node that had
+    /// not applied the revision is waited out with another round.
+    async fn outcome_visibility_round(
+        &self,
+        revision: u64,
+    ) -> Round<Result<(), Report<CompletionError>>> {
+        match self.wait_for_authoritative_revision(revision).await {
+            Ok(()) => Round::Ended(Ok(())),
+            Err(error) if error.current_context().waits_for_visibility() => {
+                Err::<(), _>(&error).reported("wait for transaction completion visibility");
+                self.pause_between_completion_rounds_if_armed().await;
+                Round::BudgetSpent
+            }
+            Err(error) => Round::Ended(Err(error)),
+        }
     }
 }

@@ -26,12 +26,11 @@ Feature: A request that failed on the way is sent again when its link returns
     Then the link to node "node-2" broke under a "subscription interest visibility check"
     And the last cluster operation completes within "10s"
 
-  # The clock's authority sends its progress, so the pause is set long on node-2, which holds the
-  # authority of this domain on three nodes; the last step proves the link to node-3 broke under
-  # that progress. A receiver sends its attachment on the same setting, so it stays short there.
+  # The clock's authority sends its progress: node-2 holds the authority of this domain on three
+  # nodes, and the last step proves the link to node-3 broke under that progress. Nothing paces a
+  # resend there, so only the resend on the link's return delivers the first tick within the bound.
   Scenario: Clock progress whose link broke is delivered again when the link returns
     Given the production sticky scheduler is configured
-    And node-2 starts with control-plane-domain-clock-progress-retry-interval = 30s
     And a 3 node nervix cluster is started
     And the active domain is "authority_domain"
     And the leader node is configured with these Plexus commands

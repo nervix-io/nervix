@@ -878,17 +878,11 @@ async fn detached_branch_publishes_buffered_route_output_before_it_stops() {
         0,
         Vec::new(),
         None,
-        RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+        RelayPartitioning::Whole,
         nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ));
     let owner = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &output,
-            Unit::SINGLE,
-            services.clone(),
-            RelayRetention::default(),
-        )
+        .spawn_relay_owner_task(&domain, &output, Unit::SINGLE, services.clone(), None)
         .expect("a whole relay schedules its single unit");
     let mut template = junction_branch_template(processor.as_str(), "orders");
     template
@@ -1010,17 +1004,11 @@ async fn junction_branch_holding(
         0,
         Vec::new(),
         None,
-        RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+        RelayPartitioning::Whole,
         nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ));
     let owner = runtime
-        .spawn_relay_owner_task(
-            domain,
-            &output,
-            Unit::SINGLE,
-            services.clone(),
-            RelayRetention::default(),
-        )
+        .spawn_relay_owner_task(domain, &output, Unit::SINGLE, services.clone(), None)
         .expect("a whole relay schedules its single unit");
     let mut template = junction_branch_template(processor.as_str(), "orders");
     template

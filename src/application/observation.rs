@@ -16,6 +16,7 @@
     )
 )]
 
+mod continuations;
 mod describe_stream;
 use describe_stream::{PendingPart, StreamedDescribe, SummaryPart, concurrent_parts};
 mod inferencer;

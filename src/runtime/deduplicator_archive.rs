@@ -30,6 +30,7 @@ use super::{
     DeduplicatorKey, PublishedDeduplicatorKey, ReorderKeyPart, ReplicatedDeduplicatorState,
     VmTypedArray,
     deduplicator::{
+        PublishedKeys,
         stored_view::{StoredKeyGroup, StoredKeyspaceView},
         write_deduplicator_snapshot,
     },
@@ -86,7 +87,7 @@ enum KeyspaceSource {
 
 #[derive(Debug, Clone)]
 struct PublishedKeyspace {
-    generation: StdArc<Generation<Vec<PublishedDeduplicatorKey>>>,
+    generation: StdArc<Generation<PublishedKeys>>,
 }
 
 impl CapturedDeduplicatorKeyspace {
@@ -95,7 +96,7 @@ impl CapturedDeduplicatorKeyspace {
         Self::from_generation(state.generations.load())
     }
 
-    fn from_generation(generation: StdArc<Generation<Vec<PublishedDeduplicatorKey>>>) -> Self {
+    fn from_generation(generation: StdArc<Generation<PublishedKeys>>) -> Self {
         Self {
             source: KeyspaceSource::Published(PublishedKeyspace { generation }),
         }
@@ -120,9 +121,18 @@ impl CapturedDeduplicatorKeyspace {
         }
     }
 
+    /// The branch lifetime the keys belong to. Absent for unparametrized work, and for a branch
+    /// that published no key.
+    pub(crate) fn incarnation(&self) -> Option<u64> {
+        match &self.source {
+            KeyspaceSource::Published(keys) => keys.generation.value.incarnation,
+            KeyspaceSource::Stored { view, .. } => view.incarnation(),
+        }
+    }
+
     pub(crate) fn key_count(&self) -> usize {
         match &self.source {
-            KeyspaceSource::Published(keys) => keys.generation.value.len(),
+            KeyspaceSource::Published(keys) => keys.generation.value.keys.len(),
             KeyspaceSource::Stored { view, .. } => view.count(),
         }
     }
@@ -153,7 +163,10 @@ impl CapturedDeduplicatorKeyspace {
                         owner_bytes: 0,
                         _private: None,
                         revision: *revision,
-                        value: keys,
+                        value: PublishedKeys {
+                            incarnation: view.incarnation(),
+                            keys,
+                        },
                     }),
                 };
                 let encoded = keys.encode_group(executor, schema, 0..count).await;
@@ -171,7 +184,7 @@ impl PublishedKeyspace {
         let mut groups = Vec::new();
         let mut start = 0;
         let mut bytes = 0_u64;
-        for (index, published) in self.generation.value.iter().enumerate() {
+        for (index, published) in self.generation.value.keys.iter().enumerate() {
             let key_bytes = published.key.estimated_bytes();
             let next = bytes.checked_add(key_bytes);
             let overruns = match next {
@@ -186,8 +199,8 @@ impl PublishedKeyspace {
             }
             bytes = next.unwrap_or(limit);
         }
-        if start < self.generation.value.len() {
-            groups.push(start..self.generation.value.len());
+        if start < self.generation.value.keys.len() {
+            groups.push(start..self.generation.value.keys.len());
         }
         groups
     }
@@ -200,7 +213,7 @@ impl PublishedKeyspace {
         schema: &StdArc<ArrowSchema>,
         group: Range<usize>,
     ) -> error_stack::Result<ChargedBytes, DeduplicatorArchiveError> {
-        let Some(keys) = self.generation.value.get(group.clone()) else {
+        let Some(keys) = self.generation.value.keys.get(group.clone()) else {
             return Err(Report::new(DeduplicatorArchiveError::Columns));
         };
         let charge = Self::section_encoding(schema, keys)?;
@@ -249,6 +262,7 @@ impl PublishedKeyspace {
         let keys = self
             .generation
             .value
+            .keys
             .get(range)
             .ok_or_else(|| Report::new(DeduplicatorArchiveError::Columns))?;
         let Some((_seen_at, key_fields)) = schema.fields().split_last() else {
@@ -461,14 +475,16 @@ impl ArchivedDeduplicatorKeys {
         self.charge_more(conversion)
     }
 
-    /// Stream the native keyspace checkpoint a deduplicator branch restores from into `output`,
-    /// converting one entry at a time.
+    /// Stream the native keyspace checkpoint a deduplicator branch of the lifetime `incarnation`
+    /// restores from into `output`, converting one entry at a time.
     pub(crate) fn write_checkpoint(
         &self,
+        incarnation: Option<u64>,
         output: &mut dyn Write,
         cancellation: &Cancellation,
     ) -> error_stack::Result<(), DeduplicatorArchiveError> {
         write_deduplicator_snapshot(
+            incarnation,
             self.recent_keys.iter(),
             self.largest_parts,
             output,
@@ -763,8 +779,12 @@ mod tests {
         charged_bytes: u64,
     }
 
-    /// `keys` converted into their checkpoint in one bulk job.
-    async fn converted(executor: &Executor, mut keys: ArchivedDeduplicatorKeys) -> Converted {
+    /// `keys` converted into the checkpoint of the branch lifetime `incarnation` in one bulk job.
+    async fn converted(
+        executor: &Executor,
+        mut keys: ArchivedDeduplicatorKeys,
+        incarnation: Option<u64>,
+    ) -> Converted {
         keys.admit_encoding()
             .assured("a bounded keyspace's conversion is admitted");
         let charge = executor
@@ -777,7 +797,7 @@ mod tests {
                 charge,
                 move |_charge, cancellation| {
                     let mut checkpoint = Vec::new();
-                    keys.write_checkpoint(&mut checkpoint, cancellation)
+                    keys.write_checkpoint(incarnation, &mut checkpoint, cancellation)
                         .assured("a restored keyspace streams");
                     assert!(
                         u64::try_from(checkpoint.len()).assured("a test checkpoint fits 64 bits")
@@ -828,7 +848,7 @@ mod tests {
     async fn mapped_keyspace(
         executor: &Executor,
         revision: u64,
-        keys: &[PublishedDeduplicatorKey],
+        keys: &PublishedKeys,
     ) -> CapturedDeduplicatorKeyspace {
         let directory = tempfile::tempdir().assured("property staging directory opens");
         let staging = super::super::snapshot_staging::SnapshotStaging::new(
@@ -881,16 +901,21 @@ mod tests {
                 }
                 let keys = generated_keyspace(&mut entropy, &key_types);
                 let revision = entropy.any_u64();
+                let incarnation = entropy.flag().then(|| entropy.any_u64());
                 let limit = entropy.between(1..=96);
                 let generation = StdArc::new(Generation {
                     owner_bytes: 0,
                     _private: None,
                     revision,
-                    value: ReplicatedDeduplicatorState::published_keys(&keys),
+                    value: PublishedKeys {
+                        incarnation,
+                        keys: ReplicatedDeduplicatorState::published_keys(&keys),
+                    },
                 });
                 let keyspace =
                     CapturedDeduplicatorKeyspace::from_generation(StdArc::clone(&generation));
                 assert_eq!(keyspace.revision(), revision);
+                assert_eq!(keyspace.incarnation(), incarnation);
                 assert_eq!(keyspace.key_count(), keys.len());
 
                 let groups = keyspace.groups(limit);
@@ -900,7 +925,7 @@ mod tests {
                     assert!(group.end > group.start, "no group is empty");
                     if group.len() > 1 {
                         let mut bytes = 0_u64;
-                        for published in &generation.value[group.clone()] {
+                        for published in &generation.value.keys[group.clone()] {
                             bytes = bytes
                                 .checked_add(published.key.estimated_bytes())
                                 .assured("a few bounded keys stay far below u64::MAX bytes");
@@ -918,6 +943,7 @@ mod tests {
                 let (conversion, group_lengths) = runtime.block_on(async {
                     let stored = mapped_keyspace(&executor, revision, &generation.value).await;
                     assert_eq!(stored.revision(), keyspace.revision());
+                    assert_eq!(stored.incarnation(), incarnation);
                     assert_eq!(stored.key_count(), keyspace.key_count());
                     assert_eq!(stored.groups(limit), groups);
                     for group in &groups {
@@ -939,7 +965,7 @@ mod tests {
                     let (restored, lengths) =
                         archived_and_restored(&executor, &keyspace, &schema, limit).await;
                     assert_eq!(restored.len(), keys.len());
-                    (converted(&executor, restored).await, lengths)
+                    (converted(&executor, restored, incarnation).await, lengths)
                 });
                 let Converted {
                     checkpoint,
@@ -964,8 +990,14 @@ mod tests {
                 let decoded = decode_deduplicator_snapshot(&checkpoint)
                     .assured("a restored checkpoint decodes as a keyspace");
                 assert_eq!(
-                    exact_keys(&ReplicatedDeduplicatorState::published_keys(&decoded)),
-                    exact_keys(&generation.value),
+                    decoded.incarnation, incarnation,
+                    "the restored keys belong to the archived branch lifetime"
+                );
+                assert_eq!(
+                    exact_keys(&ReplicatedDeduplicatorState::published_keys(
+                        &decoded.recent_keys
+                    )),
+                    exact_keys(&generation.value.keys),
                     "every key, its order, its exact parts and its seen_at survive the archive"
                 );
                 assert_eq!(
@@ -985,7 +1017,10 @@ mod tests {
                 owner_bytes: 0,
                 _private: None,
                 revision: 1,
-                value: ReplicatedDeduplicatorState::published_keys(&keys),
+                value: PublishedKeys {
+                    incarnation: None,
+                    keys: ReplicatedDeduplicatorState::published_keys(&keys),
+                },
             }),
         }
     }
@@ -1055,9 +1090,11 @@ mod tests {
 
         use crate::{runtime_schema::write_ipc_stream, test_allocator::peak_of};
 
-        let charge =
-            PublishedKeyspace::section_encoding(schema, &keyspace.generation.value[group.clone()])
-                .assured("the key section has an addressable charge");
+        let charge = PublishedKeyspace::section_encoding(
+            schema,
+            &keyspace.generation.value.keys[group.clone()],
+        )
+        .assured("the key section has an addressable charge");
         let executor = executor();
         let section = executor
             .try_reserve(MemoryClass::Bulk, charge.encoded)
@@ -1216,10 +1253,10 @@ mod tests {
         let (restored, admitted) =
             admit_into(&executor, fresh(), archived_batch(keys, seen_at)).await;
         admitted.assured("distinct keys with their times are admitted");
-        let converted = converted(&executor, restored).await;
+        let converted = converted(&executor, restored, None).await;
         let decoded = decode_deduplicator_snapshot(&converted.checkpoint)
             .assured("a restored checkpoint decodes");
-        let published = ReplicatedDeduplicatorState::published_keys(&decoded);
+        let published = ReplicatedDeduplicatorState::published_keys(&decoded.recent_keys);
         assert_eq!(
             exact_keys(&published),
             vec![

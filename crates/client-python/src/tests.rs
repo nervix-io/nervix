@@ -853,7 +853,7 @@ fn an_ended_restoration_and_a_refused_one_say_why() {
             subscription: handle,
             cause: nervix_client_core::SubscriptionRestorationCause::InTransaction,
             message: "the session holds a transaction".to_string(),
-            retry_after: std::time::Duration::from_secs(2),
+            wait: nervix_client_core::RestorationWait::TransactionEnd,
         });
     let clock_refused = nervix_client_core::DomainClockEvent::RestorationFailed(
         nervix_client_core::DomainClockRestorationFailure {
@@ -862,7 +862,9 @@ fn an_ended_restoration_and_a_refused_one_say_why() {
                 nervix_client_core::wire::RequestRejection::TooManyRequestsInFlight,
             ),
             message: "the session already has 64 requests in flight".to_string(),
-            retry_after: std::time::Duration::from_secs(1),
+            wait: nervix_client_core::RestorationWait::Retry {
+                after: std::time::Duration::from_secs(1),
+            },
         },
     );
     run_with(
@@ -875,7 +877,8 @@ assert refused.kind == nx.EventKind.RESTORATION_FAILED
 failure = refused.restoration_failure
 assert failure.cause == nx.RestorationCause.IN_TRANSACTION
 assert failure.message == 'the session holds a transaction'
-assert failure.retry_after_nanos == 2_000_000_000
+assert failure.wait == nx.RestorationWait.TRANSACTION_END
+assert failure.retry_after_nanos is None
 try:
     refused.end_reason
 except nx.TypeMismatchError:
@@ -885,6 +888,8 @@ else:
 
 assert clock_refused.kind == nx.ClockEventKind.RESTORATION_FAILED
 assert clock_refused.restoration_failure.cause == nx.RestorationCause.REJECTED
+assert clock_refused.restoration_failure.wait == nx.RestorationWait.RETRY
+assert clock_refused.restoration_failure.retry_after_nanos == 1_000_000_000
 ",
         |py, globals| {
             let ended = host::Event::new(ended).assured("an end carries no rows");

@@ -113,6 +113,12 @@ impl super::Runtime {
     pub(crate) fn partition_topology_poll_interval(&self) -> Duration {
         self.inner.connector_host.partition_topology_poll_interval()
     }
+
+    /// How long a connector's listening socket waits after an accept failed for a reason of its
+    /// own: the node's `listener-accept-retry-delay`, which every listener of the node takes.
+    pub(in crate::runtime) fn listener_accept_retry_delay(&self) -> Duration {
+        *self.inner.listener_accept_retry_delay.value()
+    }
 }
 
 #[cfg(test)]

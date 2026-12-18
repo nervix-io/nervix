@@ -69,6 +69,14 @@ pub(super) fn spawn(
                     "the startup owner either observes this failure or has already stopped",
                 );
                 let _ = coordinator.request_stop();
+            } else {
+                // Gossip can outlive consensus while recovery settles. Withdraw this worker's
+                // last judgment so it cannot be used to admit a newcomer afterward.
+                reconciliation
+                    .shutdown
+                    .run_until_cancelled(reconciliation.cluster.publish_admission_verdicts(None))
+                    .await
+                    .discarded("shutdown also ends local admission judgment");
             }
         }
     });

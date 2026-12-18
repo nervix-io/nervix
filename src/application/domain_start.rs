@@ -30,11 +30,11 @@ use nervix_models::{
     ClusterNodeIdentity, CommandExecutionReference, DomainName, DomainStatus, LicensingStopReason,
     StartDomain,
 };
-use nervix_primitives::time::sleep;
 use thiserror::Error;
 
 use super::{
     command_result::CommandResult,
+    completion::{CompletionRounds, FirstRound, Round, Rounds},
     domain_lifecycle::PausedDomainRecovery,
     model_mutation::{command_error, command_ok},
     session_service::SessionServiceImpl,
@@ -332,9 +332,11 @@ impl SessionServiceImpl {
     /// Waits until every live node runs `domain` at `revision`, the revision its start committed.
     /// Every failure to reconcile the runtime right after the start is reported to the attached
     /// sessions. A node that is not ready keeps `START` waiting past the readiness deadline: the
-    /// revision is applied again and the wait goes on, at the control plane's application retry
-    /// interval, while the domain runs on every node that started it. Nothing undoes the start;
-    /// any other activation failure answers failed with the domain left running.
+    /// wait runs in rounds, each applying the revision again, and the next round begins at once,
+    /// while the domain runs on every node that started it. Before each round it reads the leader:
+    /// once this node no longer leads, it redirects, and the next leader resumes this execution
+    /// and waits for it. Nothing undoes the start; any other activation failure answers failed
+    /// with the domain left running.
     async fn wait_for_started_domain(&self, domain: &DomainName, revision: u64) -> CommandResult {
         if let Err(error) = self.apply_current_cluster_state().await {
             self.broadcast_error(format!(
@@ -345,40 +347,40 @@ impl SessionServiceImpl {
                 return DomainStartError::activation_failure(domain, error);
             }
         }
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let leader = self.inner.consensus.current_leader().await;
-            if leader.as_ref() != Some(self.inner.consensus.local_node_id()) {
-                // The start is committed; the next leader resumes this execution and waits for it.
-                return self.not_leader_response("", leader.into()).await;
-            }
-            let Err(error) = self.wait_for_runtime_revision(revision).await else {
-                return command_ok(format!("starting domain '{}'", domain.as_str()));
-            };
-            if !error.current_context().waits_for_readiness() {
-                return DomainStartError::activation_failure(domain, error);
-            }
-            match self.apply_current_cluster_state().await {
-                Ok(()) => {
-                    if self.wait_for_runtime_revision(revision).await.is_ok() {
-                        return command_ok(format!("starting domain '{}'", domain.as_str()));
-                    }
-                }
-                Err(error) if error.current_context().waits_for_readiness() => {}
-                Err(error) => return DomainStartError::activation_failure(domain, error),
-            }
-            nervix_primitives::expect_lint!(
-                nervix::undeclared_timer,
-                "START re-applies and re-waits for readiness. https://app.clickup.com/t/86bd9gudt",
-                sleep(
-                    self.inner
-                        .operational
-                        .control_plane
-                        .transaction_application_retry_interval(),
-                )
-            )
+        let waited = CompletionRounds::new(&*self.inner.consensus, FirstRound::AfterLeaderRead)
+            .run(|| self.start_round(domain, revision))
             .await;
+        match waited {
+            Rounds::Ended(answer) => answer,
+            // The start is committed; the next leader resumes this execution and waits for it.
+            Rounds::NotLeading(leader) => self.not_leader_response("", leader.into()).await,
         }
+    }
+
+    /// One round of the wait of a started domain: the readiness barrier, and when a node was not
+    /// ready by its deadline, the committed state applied again and the barrier once more. A round
+    /// that ends short of readiness has waited out the first barrier's whole budget.
+    async fn start_round(&self, domain: &DomainName, revision: u64) -> Round<CommandResult> {
+        let Err(error) = self.wait_for_runtime_revision(revision).await else {
+            return Round::Ended(command_ok(format!("starting domain '{}'", domain.as_str())));
+        };
+        if !error.current_context().waits_for_readiness() {
+            return Round::Ended(DomainStartError::activation_failure(domain, error));
+        }
+        match self.apply_current_cluster_state().await {
+            Ok(()) => {
+                if self.wait_for_runtime_revision(revision).await.is_ok() {
+                    return Round::Ended(command_ok(format!(
+                        "starting domain '{}'",
+                        domain.as_str()
+                    )));
+                }
+            }
+            Err(error) if error.current_context().waits_for_readiness() => {}
+            Err(error) => return Round::Ended(DomainStartError::activation_failure(domain, error)),
+        }
+        self.pause_between_completion_rounds_if_armed().await;
+        Round::BudgetSpent
     }
 }
 

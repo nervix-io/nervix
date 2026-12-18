@@ -113,5 +113,6 @@
   - [Deterministic Interconnect Simulation](./interconnect-simulation.md)
   - [External Cluster Chaos](./cluster-chaos.md)
   - [Property Testing And Fuzzing](./property-testing-and-fuzzing.md)
+  - [Kani Proofs](./kani-proofs.md)
 - [Developing Nervix](./developing-nervix.md)
 - [License](./license.md)

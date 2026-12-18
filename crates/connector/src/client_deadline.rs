@@ -2,8 +2,8 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Reading `timeout_ms`, `connect_timeout_ms`, `idle_timeout_ms` and
-//!   `pool_acquire_timeout_ms` from a client's
+//! - **Owns.** Reading `timeout_ms`, `connect_timeout_ms`, `handshake_timeout_ms`,
+//!   `idle_timeout_ms` and `pool_acquire_timeout_ms` from a client's
 //!   entries, each held to the vocabulary's one deadline rule, the default a connection takes
 //!   without its key, and the typed failure of a wait that ran out of its deadline.
 //! - **Depends on.** The vocabulary's deadline keys, rule and default, and a client's
@@ -67,6 +67,15 @@ impl ConfiguredDeadline {
                 bound: DEFAULT_CONNECT_TIMEOUT,
             }),
         }
+    }
+
+    /// The client's `handshake_timeout_ms`, where it sets one: everything between a listener
+    /// accepting a connection and that connection being ready, TLS and the protocol's own opening
+    /// handshake included, after which the listener closes that connection.
+    pub fn handshake(
+        entries: &[nervix_models::ClientConfigEntry],
+    ) -> ClientConfigResult<Option<Self>> {
+        Self::read(entries, DeadlineKey::HandshakeTimeout)
     }
 
     /// The client's `idle_timeout_ms`, where it sets one: how long a connection may carry nothing
@@ -165,6 +174,7 @@ mod tests {
         let settings = entries(&[
             ("timeout_ms", "1500"),
             ("connect_timeout_ms", "250"),
+            ("handshake_timeout_ms", "4000"),
             ("idle_timeout_ms", "60000"),
             ("pool_acquire_timeout_ms", "750"),
         ]);
@@ -176,6 +186,11 @@ mod tests {
         let connect = ConfiguredDeadline::connect(&settings).assured("250 ms is a valid deadline");
         assert_eq!(connect.key(), DeadlineKey::ConnectTimeout);
         assert_eq!(connect.bound(), Duration::from_millis(250));
+        let handshake = ConfiguredDeadline::handshake(&settings)
+            .assured("4000 ms is a valid deadline")
+            .assured("the client sets handshake_timeout_ms");
+        assert_eq!(handshake.key(), DeadlineKey::HandshakeTimeout);
+        assert_eq!(handshake.bound(), Duration::from_millis(4000));
         let idle = ConfiguredDeadline::idle(&settings)
             .assured("60000 ms is a valid deadline")
             .assured("the client sets idle_timeout_ms");
@@ -247,6 +262,18 @@ mod tests {
                 ),
                 "{value:?}: {connect:?}"
             );
+            let handshake =
+                ConfiguredDeadline::handshake(&entries(&[("handshake_timeout_ms", value)]))
+                    .expect_err("the value breaks the deadline rule");
+            assert!(
+                matches!(
+                    handshake.current_context(),
+                    ClientConfigError::InvalidDeadline {
+                        key: "handshake_timeout_ms"
+                    }
+                ),
+                "{value:?}: {handshake:?}"
+            );
             let idle = ConfiguredDeadline::idle(&entries(&[("idle_timeout_ms", value)]))
                 .expect_err("the value breaks the deadline rule");
             assert!(
@@ -259,6 +286,13 @@ mod tests {
                 "{value:?}: {idle:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_client_without_handshake_timeout_ms_sets_no_handshake_deadline() {
+        let handshake = ConfiguredDeadline::handshake(&entries(&[("connect_timeout_ms", "250")]))
+            .assured("a client without the key is valid");
+        assert_eq!(handshake, None);
     }
 
     #[test]

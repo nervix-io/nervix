@@ -28,6 +28,7 @@ mod domain_activation_plan;
 mod domain_state;
 mod emitter_units;
 mod entity_gate;
+mod entity_hold_order;
 mod entrypoint_plan;
 mod error;
 mod execution_revision;
@@ -51,6 +52,7 @@ mod placement;
 mod processor_plan;
 mod rate_limit_plan;
 mod reingestor_plan;
+mod relay_edges;
 mod relocation;
 mod resource_plan;
 mod restore_plan;
@@ -69,17 +71,18 @@ mod validation;
 
 pub(crate) use branch_state_schemas::{
     BranchStateSchemas, WindowAccumulatorShape, WindowStateSchemas, WindowStateSkip,
+    deduplicator_skip_reason,
 };
 pub(crate) use creation_order::creation_order;
 pub(crate) use domain_activation_plan::{
-    DomainActivationPlan, PlannedCodec, PlannedCodecWireFormat, PlannedRelayRetention,
-    PlannedSignalingProtocol,
+    DomainActivationPlan, PlannedCodec, PlannedCodecWireFormat, PlannedSignalingProtocol,
 };
 pub(crate) use entity_gate::{
     EntityGatePlan, entity_pause_relays_for_schedule, gate_boundary,
     ownership_handoff_gate_participants, ownership_handoff_relays_for_schedule,
     scheduled_impact_coverage,
 };
+pub(crate) use entity_hold_order::{EntityHoldOrder, EntityHoldPhase};
 #[cfg(test)]
 pub(crate) use entrypoint_plan::EntrypointPlanError;
 pub(crate) use entrypoint_plan::{
@@ -131,9 +134,9 @@ pub(crate) use placement::{
     placement_members,
 };
 pub(crate) use processor_plan::{
-    InferencerStatePlan, InferencerStatePortPlan, ParametrizedNodeSpecs,
-    ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
-    ParametrizedProcessorOutputSpec, ParametrizedProcessorOutputsSpec, ParametrizedProcessorSpec,
+    InferencerStatePlan, InferencerStatePortPlan, ParametrizedProcessorNodeSpec,
+    ParametrizedProcessorOperationSpec, ParametrizedProcessorOutputSpec,
+    ParametrizedProcessorOutputsSpec, ParametrizedProcessorSpec,
 };
 #[cfg(any(test, feature = "benchmarks"))]
 pub(crate) use processor_plan::{PlannedModel, parametrized_node_specs_from_models};

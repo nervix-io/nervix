@@ -275,8 +275,8 @@ answers once its record advances or records a failure, so a participant complete
 whichever of its report and its own answer arrives first.
 While nothing changes, a waiting barrier sends nothing. A barrier that knows no leader, or whose
 leader changes while it waits, wakes on the election and moves to the new leader's view. Its
-deadline is its only timer. Every wake still checks the current leader tenure, required process
-incarnations, fixed revision and deadline. [Application
+deadline is the only timer for a bounded request. Every wake checks the current leader tenure,
+required process incarnations and fixed revision. [Application
 Progress](./interconnect.md#application-progress) describes the exchanges and the progress slots
 they hold.
 
@@ -286,11 +286,30 @@ barrier at once with that node and its reason, instead of leaving it to the dead
 answers with them; the node keeps retrying, and a later success replaces the failure in its record.
 An authoritative barrier reads no runtime failure.
 
+A subscription refused for incomplete runtime readiness uses the same barrier to watch for
+readiness of the revision it checked. A reported failure keeps that node pending until it reaches
+readiness or leaves the live set. The watch follows progress and membership events. It ends when
+the notice is sent, the registration is replaced, the subscription opens, or the session ends. See
+[Refused Opens And Their Announcements](client-session-protocol.md#refused-opens-and-their-announcements).
+
 Runtime activation has two explicit phases. First, every required node applies the authoritative
 models, schedules, clocks, resource bindings, and stopped or running lifecycle state and reports
 `prepared` for that revision. Only after the preparation barrier may running-domain ingestors and
 listeners start. Each node then reports `ready`, and success waits for the readiness barrier. This
 prevents an ingestor from publishing into a peer that still has the preceding graph.
+
+A command whose committed change waits for every live node waits in rounds: `START`, the applying
+step of a committed transaction and the visibility of the transaction's finished outcome. Each
+round's barriers wait until their deadline, the node-unavailability timeout followed by the
+cluster's readiness propagation bound. A round whose barrier reached its deadline with a required
+incarnation still short of the revision is followed at once by the next one. `START` and a model
+step apply the committed state again first, and the next round's barriers wait again, woken by what
+they wait for. No pause runs between two rounds, so a node that catches up while the leader is
+between two rounds is seen by the next one. The leader reads its leadership before each round; once
+it no longer leads, `START` answers with a redirect and a commit with `LeadershipLost`, and the
+leader that resumes the change waits for it. An election does not cut a round short: its barrier
+follows the new leader's view until it completes or reaches its deadline. A barrier whose deadline
+cannot be represented as an instant fails the command instead of beginning another round.
 
 These barriers belong to commands. The ownership move a stopping node asks for during graceful
 shutdown is not a command, and the stopping node's shutdown timeout bounds it. Each unit it moves

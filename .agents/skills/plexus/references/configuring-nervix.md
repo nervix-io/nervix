@@ -206,7 +206,7 @@ inputs. Keep placeholders obvious and list provisioning that must happen outside
 | Decode an external feed and apply the initial parametrization | `<CONNECTOR> <ENTITY> INGESTOR`, such as `KAFKA TOPIC INGESTOR` |
 | Accept typed batches an application publishes and apply the initial parametrization | `CLIENT PRODUCER INGESTOR ... FROM SCHEMA` |
 | Filter, transform, or fan out records without changing branch identity | `JUNCTION` |
-| Suppress repeated keys for a time bound | `DEDUPLICATOR` |
+| Suppress repeated keys for a time bound, and no longer than their branch lives | `DEDUPLICATOR` |
 | Order records by expressions within a time bound | `REORDERER` |
 | Produce width/step aggregates | `WINDOW PROCESSOR` |
 | Run an ONNX model | `INFERENCER`; read `Runtime Nodes` → `Execution` for when the model runs and how a `BATCH` model takes its batch from `COLLECT FOR` |
@@ -237,7 +237,9 @@ For `ZEROMQ CLIENT`, use a `tcp://host:port` or `ipc://path` address. Set `'bind
 socket that listens for peers and `'bind' = 'false'` on a socket that connects; omission also
 selects connect. The Boolean accepts those two values ignoring letter case. A listening client must
 set `max_connections`, without a default: its socket holds at most that many peer connections and
-closes one more at once, before its handshake. A connecting client refuses the key. Every ZeroMQ
+closes one more at once, before its handshake. It must also set `handshake_timeout_ms`, without a
+default: a peer that has not completed its ZMTP handshake that long after it connected is closed,
+which frees its place. A connecting client refuses both keys. Every ZeroMQ
 client must set `max_message_size`, in bytes and without a default: a peer announcing a larger
 message, or a larger handshake frame, loses its connection before anything is reserved for it. So
 does a peer that sends a command after its handshake, such as a heartbeat or a second `READY`, or a
@@ -876,7 +878,8 @@ Choose checks relevant to the configured graph:
   materialized rows, deduplicator keys and windows. Paced mappings project downtime; normal `START`
   establishes a new generation and clears materialized state. Restored deduplicator keys expire at
   their archived first sighting plus `MAX TIME`; a window whose model or branch incarnation changed
-  starts empty and the restore warns about it. A window confirms each row as it admits it, so a
+  starts empty, as does a deduplicator branch whose incarnation changed, and the restore warns about
+  it. A window confirms each row as it admits it, so a
   Kafka ingestor restored with its offsets reads none of a quiesced cut's retained rows again; a
   window restored from a `WITHOUT PAUSE` archive continues without the rows it confirmed after its
   copy, and the restore reports it. `START` remains blocked until the complete state installation

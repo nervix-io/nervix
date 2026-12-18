@@ -17,6 +17,14 @@ use super::FaultInjection;
 use crate::cluster::ClusterHandle;
 
 impl FaultInjection {
+    /// Releases the node's observations when it stops, or when the harness reaps its task.
+    pub fn unregister_consensus(&self, node: &ClusterNodeName) {
+        if let Some(mut state) = self.inner.consensus_probes.get_mut(node) {
+            state.probe = None;
+            state.admission_gossip = None;
+        }
+    }
+
     pub(crate) fn register_admission_gossip(&self, node: ClusterNodeName, cluster: &ClusterHandle) {
         self.inner
             .consensus_probes

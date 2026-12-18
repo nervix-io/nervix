@@ -48,8 +48,8 @@ Feature: One decision for the branches of a parametrizer partition
 
   # The first processor sees the repeated A record but does not forward it. Its local activity
   # order therefore differs from the second processor's until a partition owner shares the one
-  # decision. B must be removed from both processors when C needs room. Saved deduplication state
-  # still suppresses B's old record when B returns; its next record must flow.
+  # decision. B's branch must end in both processors when C needs room, with its deduplicator in
+  # each: B's old record passes both when B returns, and B's new branch drops its repeat again.
   @branch_owner
   Scenario Outline: An upstream filter cannot leave a downstream branch alive after eviction
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -117,12 +117,19 @@ Feature: One decision for the branches of a parametrizer partition
       """
       {"tenant":"B","seq":1}
       """
-    Then the relay subscription does not receive a payload within "500ms"
+    Then the relay subscription receives a payload
+      """
+      "seq":1,"tenant":"B"
+      """
     When http payload is posted to node "node-1" with host "branch-owner-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"B","seq":1}
+      """
+    And http payload is posted to node "node-1" with host "branch-owner-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"B","seq":2}
       """
-    Then the relay subscription receives a payload
+    Then within "10s" the relay subscription receives exactly one payload for each fragment set
       """
       "seq":2,"tenant":"B"
       """
@@ -132,8 +139,9 @@ Feature: One decision for the branches of a parametrizer partition
       | 1            |
       | 3            |
 
-  # The route and deduplicator must stop the same live branch at a one-tenant limit. Saved
-  # deduplication state still survives a branch eviction, as it does after expiry.
+  # The route and deduplicator must stop the same live branch at a limit of one branch. The evicted
+  # branch's deduplicator ends with it: the one living branch is reported, and acme's old record flows
+  # when a new branch starts for acme.
   @branch_owner
   Scenario Outline: A route eviction removes its downstream deduplicator branch on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -198,18 +206,25 @@ Feature: One decision for the branches of a parametrizer partition
       """
     Then the last command output contains
       """
-      branches: 2
+      branches: 1
       """
     When http payload is posted to node "node-1" with host "branch-one-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"acme","seq":1}
       """
-    Then the relay subscription does not receive a payload within "1s"
+    Then the relay subscription receives a payload
+      """
+      "seq":1,"tenant":"acme"
+      """
     When http payload is posted to node "node-1" with host "branch-one-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    And http payload is posted to node "node-1" with host "branch-one-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"acme","seq":2}
       """
-    Then the relay subscription receives a payload
+    Then within "10s" the relay subscription receives exactly one payload for each fragment set
       """
       "seq":2,"tenant":"acme"
       """
@@ -220,9 +235,10 @@ Feature: One decision for the branches of a parametrizer partition
       | 3            |
 
   # With two partitions, eta, theta and lambda land in partition 0; beta and gamma land in
-  # partition 1. The first filter sees a repeat of eta, but the second does not. The owner must
-  # remove theta from every step in partition 0, while partition 1 keeps beta's state. Saved
-  # deduplication state still suppresses theta's old record when it returns.
+  # partition 1. MAX BRANCHES 4 gives each partition two places. The first filter sees a repeat of
+  # eta, but the second does not. The owner must remove theta from every step in partition 0, while
+  # partition 1 keeps beta and still drops its repeat. theta's keys went with its branch, so its old
+  # record flows when it returns.
   @branch_owner
   Scenario Outline: A full partition removes only one of its own branches
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -238,7 +254,7 @@ Feature: One decision for the branches of a parametrizer partition
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 1h PARTITIONS 2 MAX BRANCHES 2 EVICT LRU;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 1h PARTITIONS 2 MAX BRANCHES 4 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants;
       CREATE RELAY first_events SCHEMA event PARAMETRIZED BY tenants;
       CREATE RELAY filtered_events SCHEMA event PARAMETRIZED BY tenants;
@@ -311,12 +327,19 @@ Feature: One decision for the branches of a parametrizer partition
       """
       {"tenant":"theta","seq":1}
       """
-    Then the relay subscription does not receive a payload within "500ms"
+    Then the relay subscription receives a payload
+      """
+      "seq":1,"tenant":"theta"
+      """
     When http payload is posted to node "node-1" with host "branch-partitions-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"theta","seq":1}
+      """
+    And http payload is posted to node "node-1" with host "branch-partitions-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"theta","seq":2}
       """
-    Then the relay subscription receives a payload
+    Then within "10s" the relay subscription receives exactly one payload for each fragment set
       """
       "seq":2,"tenant":"theta"
       """

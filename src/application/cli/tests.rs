@@ -263,8 +263,6 @@ const SETTING_NAMES: &[&str] = &[
     "control-plane-resource-replication-concurrency",
     "control-plane-entity-gate-release-retry-interval",
     "control-plane-entity-gate-engagement-retry-interval",
-    "control-plane-transaction-application-retry-interval",
-    "control-plane-domain-clock-progress-retry-interval",
     "control-plane-restore-admission-wait",
     "control-plane-restore-admission-retry-interval",
     "control-plane-model-inspection-timeout",
@@ -750,7 +748,10 @@ fn shared_listener_help_identifies_the_services_each_setting_reaches() {
         ),
         (
             "listener-accept-retry-delay",
-            &["public and interconnect listeners"],
+            &[
+                "public and interconnect listeners",
+                "ZeroMQ listening sockets",
+            ],
         ),
     ] {
         let argument = command

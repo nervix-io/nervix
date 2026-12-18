@@ -270,6 +270,15 @@ pub(super) fn check(bytes: &[u8]) -> BTreeSet<wire::ServerBody> {
             }
         );
     }
+    for &kind in crate::refused_open::ALL_REFUSED_OPEN_KINDS {
+        event!(
+            RefusedOpenAvailable,
+            RefusedOpenAvailable {
+                kind,
+                request_id: values.request_id()
+            }
+        );
+    }
     for &reason in crate::producer::ALL_PRODUCER_END_REASONS {
         event!(
             ProducerEnded,

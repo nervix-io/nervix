@@ -87,7 +87,7 @@ pub use prerequisites::{
     ClockProbeError, ClockSkew, PrerequisitesView, register_clock_probe_handler,
 };
 use run_probes::PresentRunsWatcher;
-pub(crate) use run_probes::RunEvidence;
+pub(crate) use run_probes::{RunEvidence, RunProbesWatch};
 pub use settings::{
     ClockSkewTolerance, GossipInterval, GossipReceiveQueueCapacity, GossipTombstoneGracePeriod,
     MembershipSettings, MembershipSettingsError, MembershipValues, NodeUnavailabilityTimeout,
@@ -201,7 +201,8 @@ pub struct ClusterHandle {
     peer_health_state: watch::Sender<PeerHealthStateSnapshot>,
     /// What this node's probes found of every member's recorded run.
     run_probes: watch::Sender<RunProbes>,
-    node_unavailability_timeout: nervix_primitives::publication::ArcSwap<Duration>,
+    /// The interval this node judges its probes by, shared with every run-probes watch taken.
+    node_unavailability_timeout: StdArc<nervix_primitives::publication::ArcSwap<Duration>>,
     membership_task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -1564,6 +1565,8 @@ pub async fn start_cluster(settings: ClusterSettings) -> io::Result<ClusterHandl
             Err(error) => return Err(io::Error::other(error.into_error())),
         }
     }
+    #[cfg(feature = "testing")]
+    let fault_injection = settings.fault_injection.clone();
     let transport = InterconnectGossipTransport::build(
         settings.interconnect.clone(),
         gossip_advertise_addr,
@@ -1635,6 +1638,19 @@ pub async fn start_cluster(settings: ClusterSettings) -> io::Result<ClusterHandl
 
     let events = ClusterEvents::for_session_notices(settings.session_notice_capacity);
     let chitchat_state = chitchat.chitchat();
+    #[cfg(feature = "testing")]
+    {
+        let node_id = node_id.clone();
+        let state = chitchat_state.clone();
+        let closed = transport.inner.closed.clone();
+        nervix_primitives::task::spawn(async move {
+            closed
+                .run_until_cancelled(
+                    fault_injection.take_gossip_state_turns(&node_id, || state.lock()),
+                )
+                .await;
+        });
+    }
     let mut live_nodes = chitchat_state.lock().await.live_nodes_watch_stream();
     let subscription_interest = StdArc::new(SubscriptionInterestPublication::new());
     let subscription_interest_publisher = subscription_interest.clone();
@@ -1671,8 +1687,10 @@ pub async fn start_cluster(settings: ClusterSettings) -> io::Result<ClusterHandl
         events,
         peer_health_state: watch::channel(PeerHealthStateSnapshot::default()).0,
         run_probes: watch::channel(RunProbes::default()).0,
-        node_unavailability_timeout: nervix_primitives::publication::ArcSwap::from_pointee(
-            settings.membership.node_unavailability_timeout(),
+        node_unavailability_timeout: StdArc::new(
+            nervix_primitives::publication::ArcSwap::from_pointee(
+                settings.membership.node_unavailability_timeout(),
+            ),
         ),
         membership_task: Mutex::new(Some(membership_task)),
     })

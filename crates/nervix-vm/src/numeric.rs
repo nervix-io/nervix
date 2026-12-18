@@ -53,6 +53,7 @@ use arrow_buffer::{
     ArrowNativeType, BooleanBuffer, Buffer, NullBuffer, ScalarBuffer,
     bit_iterator::BitIndexIterator,
 };
+use meticulous::OptionExt as _;
 use nervix_approx_into::ApproxInto as _;
 use nervix_simd_kernels::{
     CheckedArithmetic, CheckedLanes, ConstantDivision, DivisionLane, FlagPacker, LaneOperands,
@@ -63,7 +64,7 @@ use crate::{
     batch::TypedArray,
     error::{DivisionOperation, FloatOperation, IntegerOperation, SideErrorReason},
     operand::Operand,
-    semantics::{ClassifiedFloat, FloatClass},
+    semantics::{ClassifiedFloat, Equality, FloatClass},
 };
 
 mod bitwise;
@@ -998,14 +999,21 @@ pub(crate) enum Comparison {
 }
 
 impl Comparison {
+    pub(crate) const fn for_equality(equality: Equality) -> Self {
+        match equality {
+            Equality::Equal => Self::Eq,
+            Equality::Unequal => Self::NotEq,
+        }
+    }
+
     /// Compares two numeric operands lane by lane.
     ///
     /// Floats compare by IEEE 754: NaN is unequal to every value including itself, every ordering
     /// comparison with NaN is false, and `0.0` equals `-0.0`. The Arrow comparison kernels order
     /// floats by the IEEE 754 total order instead, so numeric comparison packs the operator's own
     /// result into the bitmap, the same vectorized loop those kernels use. A scalar operand is
-    /// read once and compared against every lane of the column, and a null scalar makes every
-    /// lane null.
+    /// read once and compared against every lane of the column. Equality uses the validity
+    /// bitmaps to decide rows with null operands, while ordering propagates nulls.
     pub(crate) fn evaluate<T>(
         self,
         left: Operand<'_, PrimitiveArray<T>>,
@@ -1018,23 +1026,23 @@ impl Comparison {
         match (left, right) {
             (Operand::Scalar(scalar), Operand::Column(column)) => {
                 if scalar.is_null(0) {
-                    return BooleanArray::new_null(column.len());
+                    return self.with_null_scalar(column);
                 }
                 let value = scalar.value(0);
                 let lanes = column.len();
                 let column_values = &column.values()[..lanes];
                 let results = self.collect(lanes, |lane| (value, column_values[lane]));
-                BooleanArray::new(results, column.nulls().cloned())
+                self.with_validity(results, column.nulls(), None)
             }
             (Operand::Column(column), Operand::Scalar(scalar)) => {
                 if scalar.is_null(0) {
-                    return BooleanArray::new_null(column.len());
+                    return self.with_null_scalar(column);
                 }
                 let value = scalar.value(0);
                 let lanes = column.len();
                 let column_values = &column.values()[..lanes];
                 let results = self.collect(lanes, |lane| (column_values[lane], value));
-                BooleanArray::new(results, column.nulls().cloned())
+                self.with_validity(results, column.nulls(), None)
             }
             (Operand::Column(left), Operand::Column(right))
             | (Operand::Scalar(left), Operand::Scalar(right)) => {
@@ -1042,9 +1050,78 @@ impl Comparison {
                 let left_values = &left.values()[..lanes];
                 let right_values = &right.values()[..lanes];
                 let results = self.collect(lanes, |lane| (left_values[lane], right_values[lane]));
-                BooleanArray::new(results, NullBuffer::union(left.nulls(), right.nulls()))
+                self.with_validity(results, left.nulls(), right.nulls())
             }
         }
+    }
+
+    fn with_null_scalar(self, column: &dyn Array) -> BooleanArray {
+        let len = column.len();
+        let result = match (self, column.nulls()) {
+            (Self::Eq, Some(validity)) => !validity.inner(),
+            (Self::NotEq, Some(validity)) => validity.inner().clone(),
+            (Self::Eq, None) => BooleanBuffer::new_unset(len),
+            (Self::NotEq, None) => BooleanBuffer::new_set(len),
+            _ => return BooleanArray::new_null(len),
+        };
+        BooleanArray::new(result, None)
+    }
+
+    fn with_validity(
+        self,
+        values: BooleanBuffer,
+        left: Option<&NullBuffer>,
+        right: Option<&NullBuffer>,
+    ) -> BooleanArray {
+        let unequal = match self {
+            Self::Eq => false,
+            Self::NotEq => true,
+            _ => return BooleanArray::new(values, NullBuffer::union(left, right)),
+        };
+        let left = left.filter(|validity| validity.null_count() != 0);
+        let right = right.filter(|validity| validity.null_count() != 0);
+        let len = values.len();
+        let result = match (left, right) {
+            (None, None) => values,
+            (Some(validity), None) | (None, Some(validity)) => {
+                // Only one side can be missing. Those rows compare unequal.
+                BooleanBuffer::from_bitwise_binary_op(
+                    values.values(),
+                    values.offset(),
+                    validity.validity(),
+                    validity.offset(),
+                    len,
+                    |values, present| {
+                        if unequal {
+                            values | !present
+                        } else {
+                            values & present
+                        }
+                    },
+                )
+            }
+            (Some(left), Some(right)) => {
+                let left = left.inner().bit_chunks().iter_padded();
+                let right = right.inner().bit_chunks().iter_padded();
+                let mut value_words = values.bit_chunks().iter_padded();
+                let bits: Buffer = left
+                    .zip(right)
+                    .map(|(left, right)| {
+                        let values = value_words.next().assured(
+                            "the comparison and both validity bitmaps cover the same rows",
+                        );
+                        let present = left & right;
+                        if unequal {
+                            (values & present) | (left ^ right)
+                        } else {
+                            (values & present) | !(left | right)
+                        }
+                    })
+                    .collect();
+                BooleanBuffer::new(bits, 0, len)
+            }
+        };
+        BooleanArray::new(result, None)
     }
 
     /// Packs this comparison of the operand pair `operands` yields for each lane into a bitmap.

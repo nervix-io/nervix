@@ -20,10 +20,10 @@
 use std::{ffi::OsStr, path::PathBuf};
 
 use arch_into::ArchInto as _;
-use error_stack::{Report, ResultExt as _};
+use error_stack::Report;
 use meticulous::OptionExt as _;
 use nervix_crypto::provider::{ModuleMode, module_mode};
-use nervix_execution::{Cancellation, Cancelled, Executor, MemoryClass};
+use nervix_execution::{Cancellation, Cancelled};
 use nervix_models::{
     CudaProviderRegistration, Detected, ExecutionProviders, InferencerTensorDimension,
     InferencerTensorSchema, OnnxRuntime, OnnxRuntimeDetection, PropertyText, UndetectedReason,
@@ -288,33 +288,11 @@ pub(crate) fn onnx_environment() -> error_stack::Result<&'static Environment, On
 /// reports, and whether the CUDA execution provider registers in a session builder that is dropped
 /// afterwards, which loads the provider library and the CUDA runtime the way a session would. The
 /// shared environment qualifies the path before opening it and reports a refusal on the host probe.
-pub(crate) async fn probe_onnx_runtime(
-    executor: &Executor,
-) -> error_stack::Result<OnnxRuntimeDetection, OnnxRuntimeProbeError> {
-    // ONNX Runtime allocates what the probe loads itself, which no transient budget can stand
-    // for, so the probe takes only the admission token. Loading a library and asking it for its
-    // providers uses little CPU and may never return, so the probe is a plain blocking call that
-    // holds no permit other work needs.
-    let reservation = executor
-        .reserve_admission(MemoryClass::Bulk)
-        .await
-        .change_context(OnnxRuntimeProbeError::Execution)?;
-    let probed = executor
-        .run_blocking(reservation, |_charge, cancellation| {
-            OnnxRuntimeProbe::run(cancellation)
-        })
-        .await
-        .change_context(OnnxRuntimeProbeError::Execution)?;
-    probed.change_context(OnnxRuntimeProbeError::Cancelled)
-}
-
-/// Why the startup probe of the ONNX Runtime answered nothing.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum OnnxRuntimeProbeError {
-    #[error("the node's bounded execution did not run the ONNX Runtime probe")]
-    Execution,
-    #[error("the caller of the ONNX Runtime probe stopped waiting before its CUDA step")]
-    Cancelled,
+/// A caller that stopped waiting cancels the probe before its CUDA step, which is then not begun.
+pub(crate) fn probe_onnx_runtime(
+    cancellation: &Cancellation,
+) -> Result<OnnxRuntimeDetection, Cancelled> {
+    OnnxRuntimeProbe::run(cancellation)
 }
 
 /// The steps of the startup probe, each reading the library this process loaded.
@@ -792,7 +770,7 @@ mod tests {
     use std::{ffi::OsStr, path::PathBuf};
 
     use nervix_crypto::provider::ModuleMode;
-    use nervix_execution::Executor;
+    use nervix_execution::{Executor, MemoryClass};
     use nervix_models::{
         InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
         InferencerTensorRepresentation, InferencerTensorSchema, ParseAsType,
@@ -879,9 +857,17 @@ mod tests {
         };
 
         let executor = Executor::default();
-        let detection = super::probe_onnx_runtime(&executor)
+        let admission = executor
+            .reserve_admission(MemoryClass::Bulk)
             .await
-            .expect("the blocking runtime runs the probe");
+            .expect("an idle bulk class admits the probe");
+        let detection = executor
+            .run_blocking(admission, |_charge, cancellation| {
+                super::probe_onnx_runtime(cancellation)
+            })
+            .await
+            .expect("the blocking runtime runs the probe")
+            .expect("the probe's caller waits for it");
         let OnnxRuntimeDetection::Loaded(runtime) = &detection else {
             panic!("the test process loads ONNX Runtime from ORT_DYLIB_PATH: {detection:?}");
         };

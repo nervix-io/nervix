@@ -2932,7 +2932,7 @@ async fn current_record_storage_requires_its_metadata() -> TestResult {
 #[nervix_primitives::test]
 async fn current_consensus_storage_rejects_an_unknown_keyspace() -> TestResult {
     // The previous membership capability shape was stored under this exact namespace.
-    for name in ["unrecognized", "raft_62d3e9979e15aefd_state"] {
+    for name in ["unrecognized", "raft_8f685aef7a7c4c16_state"] {
         let directory = TempDir::new()?;
         let database = Database::builder(directory.path()).open()?;
         database.keyspace(name, KeyspaceCreateOptions::default)?;

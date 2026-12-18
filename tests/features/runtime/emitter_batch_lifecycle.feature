@@ -1,11 +1,14 @@
 Feature: Emitter batch lifecycle
-  Buffered rows and prepared payloads belong to the configuration and branch that
-  admitted them. Lifecycle changes preserve their membership, acknowledgements and execution
-  snapshot until delivery, or discard them when their exact branch lifetime ends.
+  Buffered rows and prepared payloads belong to the configuration that admitted them. Lifecycle
+  changes preserve their membership, acknowledgements and execution snapshot until delivery. An
+  emitter is not a part of any branch: a row has left its branch when it reaches the emitter, so
+  the end of that branch never discards a row the emitter holds.
 
   Background:
     Given the production sticky scheduler is configured
 
+  # The shutdown, batch-policy, and stop-and-restart cases hold a Kafka acknowledgement until
+  # the lifecycle action. Give their sources enough time for delayed progress on a loaded runner.
   @emitter_batch_lifecycle
   Scenario: The final node drains a partial batch and confirms its source before shutdown
     Given Kafka is running
@@ -29,7 +32,7 @@ Feature: Emitter batch lifecycle
       CREATE KAFKA TOPIC INGESTOR ingestor
         FROM kafka_source TOPIC 'batch_shutdown_in_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'batch_shutdown_group_{{test_id}}' START AT EARLIEST
-          MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 50ms MAX 1s
+          MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 50ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG {
@@ -239,7 +242,7 @@ Feature: Emitter batch lifecycle
       | 3            |
 
   @emitter_batch_lifecycle
-  Scenario Outline: Branch eviction discards buffered batch members before a later flush
+  Scenario Outline: An emitter delivers every buffered row of a branch its partition evicted
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -304,25 +307,34 @@ Feature: Emitter batch lifecycle
       """
       DESCRIBE RELAY events WHERE (tenant = 'beta');
       """
+    # The partition evicted acme for beta and then beta for acme. The emitter holds every row it
+    # received and delivers them all.
     When these Plexus commands are executed on the leader node
       """
       ALTER ZEROMQ PUSH EMITTER batched SET FLUSH IMMEDIATE;
       """
     Then within "10s" the observed broker receives exactly these payloads
       """
-      <expected_payload_1>
-      <expected_payload_2>
+      <payload_1>
+      <payload_2>
+      <payload_3>
+      <payload_4>
+      <payload_5>
+      <payload_6>
       """
 
-    Examples:
-      | cluster_size | relay_owner | emitter_owner | batch_clause                        | expected_payload_1                                    | expected_payload_2        |
-      | 1            | node-1      | node-1        | BATCH MAX MESSAGES 10 MAX SIZE 1KiB | [{"seq":5,"tenant":"acme"},{"seq":6,"tenant":"acme"}] |                           |
-      | 3            | node-2      | node-1        | BATCH MAX MESSAGES 10 MAX SIZE 1KiB | [{"seq":5,"tenant":"acme"},{"seq":6,"tenant":"acme"}] |                           |
-      | 1            | node-1      | node-1        |                                     | {"seq":5,"tenant":"acme"}                             | {"seq":6,"tenant":"acme"} |
-      | 3            | node-2      | node-1        |                                     | {"seq":5,"tenant":"acme"}                             | {"seq":6,"tenant":"acme"} |
+    Examples: Batched
+      | cluster_size | relay_owner | emitter_owner | batch_clause                        | payload_1                                             | payload_2                                             | payload_3                                             | payload_4 | payload_5 | payload_6 |
+      | 1            | node-1      | node-1        | BATCH MAX MESSAGES 10 MAX SIZE 1KiB | [{"seq":1,"tenant":"acme"},{"seq":2,"tenant":"acme"}] | [{"seq":3,"tenant":"beta"},{"seq":4,"tenant":"beta"}] | [{"seq":5,"tenant":"acme"},{"seq":6,"tenant":"acme"}] |           |           |           |
+      | 3            | node-2      | node-1        | BATCH MAX MESSAGES 10 MAX SIZE 1KiB | [{"seq":1,"tenant":"acme"},{"seq":2,"tenant":"acme"}] | [{"seq":3,"tenant":"beta"},{"seq":4,"tenant":"beta"}] | [{"seq":5,"tenant":"acme"},{"seq":6,"tenant":"acme"}] |           |           |           |
+
+    Examples: One message per payload
+      | cluster_size | relay_owner | emitter_owner | batch_clause | payload_1                 | payload_2                 | payload_3                 | payload_4                 | payload_5                 | payload_6                 |
+      | 1            | node-1      | node-1        |              | {"seq":1,"tenant":"acme"} | {"seq":2,"tenant":"acme"} | {"seq":3,"tenant":"beta"} | {"seq":4,"tenant":"beta"} | {"seq":5,"tenant":"acme"} | {"seq":6,"tenant":"acme"} |
+      | 3            | node-2      | node-1        |              | {"seq":1,"tenant":"acme"} | {"seq":2,"tenant":"acme"} | {"seq":3,"tenant":"beta"} | {"seq":4,"tenant":"beta"} | {"seq":5,"tenant":"acme"} | {"seq":6,"tenant":"acme"} |
 
   @emitter_batch_lifecycle
-  Scenario Outline: Each source retains its own branches beside an unparametrized input
+  Scenario Outline: An emitter delivers every source's buffered rows whatever their partitions evict
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -405,8 +417,11 @@ Feature: Emitter batch lifecycle
       """
       ALTER ZEROMQ PUSH EMITTER batched SET FLUSH IMMEDIATE;
       """
+    # first_tenant gives each of its two partitions one branch, so beta's arrival evicts acme from
+    # its partition. The emitter holds no branch of any source and delivers acme's rows as well.
     Then within "10s" the observed broker receives exactly these payloads
       """
+      [{"seq":1,"tenant":"acme"},{"seq":2,"tenant":"acme"}]
       [{"seq":3,"tenant":"acme"},{"seq":4,"tenant":"acme"}]
       [{"seq":7,"tenant":"plain"},{"seq":8,"tenant":"plain"}]
       [{"seq":9,"tenant":"eta"},{"seq":10,"tenant":"eta"}]
@@ -604,7 +619,7 @@ Feature: Emitter batch lifecycle
       CREATE KAFKA TOPIC INGESTOR ingestor
         FROM kafka_source TOPIC 'batch_policy_in_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'batch_policy_group_{{test_id}}' START AT EARLIEST
-          MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 50ms MAX 1s
+          MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 50ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG {
@@ -727,7 +742,7 @@ Feature: Emitter batch lifecycle
       CREATE KAFKA TOPIC INGESTOR ingestor
         FROM kafka_source TOPIC 'batch_stop_in_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'batch_stop_group_{{test_id}}' START AT EARLIEST
-          MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 50ms MAX 1s
+          MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 50ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;

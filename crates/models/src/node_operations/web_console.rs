@@ -102,16 +102,17 @@ web_console_wait!(
     Duration::from_secs(3)
 );
 web_console_wait!(
-    /// The first wait before the console connects again, and before it repeats a command whose
-    /// outcome is unknown. Each further wait doubles, up to the longest backoff.
+    /// The first wait before the console connects again to a node that did not answer, and before it
+    /// repeats a command whose outcome is unknown, or a command or an upload whose leader may not
+    /// have confirmed its lease. Each further wait doubles, up to the longest backoff.
     WebConsoleRetryBackoff,
     "web-console-retry-backoff",
     Duration::from_millis(250)
 );
 web_console_wait!(
-    /// The first wait before an interrupted subscription tab is restored again, which doubles up
-    /// to the longest backoff; the period of the session's retry timer; and the pause before a
-    /// backup download or a restore is streamed again.
+    /// The first wait before a subscription tab is restored again after a refusal nothing announces
+    /// the end of, which doubles up to the longest backoff; and the pause before a backup download
+    /// or a restore is streamed again for a cause nothing announces the end of.
     WebConsoleRestorationBackoff,
     "web-console-restoration-backoff",
     Duration::from_secs(1)
