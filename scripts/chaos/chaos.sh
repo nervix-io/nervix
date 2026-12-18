@@ -31,7 +31,8 @@ Usage:
   just chaos run lifetimes --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
   just chaos run domain-time --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
   just chaos run graceful-stop --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
-  just chaos run alteration-handover --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run alteration-handover --image IMAGE [--nodes 1|3] [--replaces KIND]
+      [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run key-failures --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run correlator-comparison --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run inferencer-errors --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -176,11 +177,12 @@ graceful-stop  A domain STOP while burst loads from an acknowledged and an unack
                and an emitter's buffer, and a slow destination holds a publish on the wire, then a
                START, judged strictly: every record exactly once, no negative acknowledgement, no
                error event, and a STOP answer that reports no cut (three-node)
-alteration-handover  An alteration that replaces a deduplicator holding thousands of branches
-                     while bursts from an acknowledged and an unacknowledged Kafka source are
-                     in motion, judged strictly: every record exactly once, no negative
-                     acknowledgement, no error event, an acknowledged alteration and no domain
-                     rebuild standing in for the swap
+alteration-handover  An alteration that replaces running nodes while bursts from an acknowledged
+                     and an unacknowledged Kafka source are in motion, judged strictly: every
+                     record exactly once, no negative acknowledgement, no error event, an
+                     acknowledged alteration and no domain rebuild standing in for the swap
+                     replaces: deduplicator (default), which holds thousands of branches;
+                     error-arm, a junction and the reader of the relay its own error arm sends to
                      topologies: one-node (--nodes 1), three-node (--nodes 3, default)
 key-failures  A deduplicator whose key cannot be computed for every third record of a Kafka source
               without acknowledgements, beside an acknowledged Kafka source whose records all have

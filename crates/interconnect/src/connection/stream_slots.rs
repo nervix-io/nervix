@@ -709,6 +709,49 @@ fn available_permits<const QUOTAS: usize>(quotas: [&StdArc<Semaphore>; QUOTAS]) 
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_checks;
 
+/// h2's budget for the framing overhead of the small DATA frames a receiver holds, switched off on
+/// both ends of every node-to-node connection.
+///
+/// HTTP/2 flow control already bounds what a node holds from a peer: the receive windows in
+/// bytes, and in frames too, since every frame the budget counts carries at least one byte. A peer
+/// that sends past a window ends the connection with `FLOW_CONTROL_ERROR` before the budget counts
+/// the frame, so a budget could stop only frames the windows admitted, such as the backlog of a
+/// slow reader whose peer is live and healthy, and closing a connection for that breaks the
+/// interconnect's liveness rule. h2 takes the budget as a byte count with no way to switch it off,
+/// so the largest count it accepts stands for off.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "HTTP/2 flow control alone bounds what a node holds unread from another node, as \
+                  the interconnect chapter's Declared Transport Policy states; h2 takes its small \
+                  DATA frame budget as a byte count with no off switch, so the largest count it \
+                  accepts switches that guard off"
+    )
+)]
+const UNLIMITED_DATA_FRAME_BUDGET: usize = usize::MAX;
+
+/// How many empty DATA frames that do not end their stream, beyond each stream's allowance, a node
+/// accepts from another node over a connection's life: none.
+///
+/// No interconnect writer sends one. Each sends bytes only once flow control grants it credit, and
+/// sends an empty DATA frame only to end its stream, which h2 does not count. h2 lets each stream
+/// send one such frame uncounted when it opens and again after each nonempty DATA frame, and counts
+/// every other one, including any on a stream it discards. A counted frame therefore comes only
+/// from a peer that breaks the interconnect's framing, and h2 closes the connection with
+/// `ENHANCE_YOUR_CALM` at the first one. The frames carry no bytes, so flow control does not bound
+/// how many a peer sends, and this limit is never switched off.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "no interconnect writer sends an empty DATA frame that does not end its stream, \
+                  so any that h2 counts beyond each stream's allowance breaks the interconnect's \
+                  framing, as the interconnect chapter's Declared Transport Policy states"
+    )
+)]
+const EMPTY_DATA_FRAME_LIMIT: usize = 0;
+
 pub(super) fn configure_client_builder(
     builder: &mut client::Builder,
     state: &super::TransportState,
@@ -730,7 +773,9 @@ pub(super) fn configure_client_builder(
         .initial_max_send_streams(stream_slots)
         .max_local_error_reset_streams(Some(RESET_LIMIT))
         .max_pending_accept_reset_streams(RESET_LIMIT)
-        .max_send_buffer_size(BODY_CHUNK_BYTES);
+        .max_send_buffer_size(BODY_CHUNK_BYTES)
+        .data_frame_budget(UNLIMITED_DATA_FRAME_BUDGET)
+        .max_empty_data_frames(EMPTY_DATA_FRAME_LIMIT);
     Ok(())
 }
 
@@ -754,7 +799,9 @@ pub(super) fn configure_server_builder(
         .max_concurrent_streams(streams)
         .max_local_error_reset_streams(Some(RESET_LIMIT))
         .max_pending_accept_reset_streams(RESET_LIMIT)
-        .max_send_buffer_size(BODY_CHUNK_BYTES);
+        .max_send_buffer_size(BODY_CHUNK_BYTES)
+        .data_frame_budget(UNLIMITED_DATA_FRAME_BUDGET)
+        .max_empty_data_frames(EMPTY_DATA_FRAME_LIMIT);
     Ok(())
 }
 
