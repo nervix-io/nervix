@@ -10,10 +10,8 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use ahash::RandomState;
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use error_stack::ResultExt as _;
-use indexmap::{Equivalent, IndexMap};
 use nervix_connector::{IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues};
 use nervix_execution::{CpuForm, CpuSemaphore, MemoryClass};
 use nervix_models::UserName;
@@ -823,14 +821,12 @@ pub(super) struct IngestRouteCollector {
     metrics: MessageMetricsHandle,
     routing: Option<DomainRoutingCache>,
     pub(super) pending: PendingIngestGroup,
-    #[cfg_attr(
-        nervix_lint,
-        expect(
-            nervix::branch_inversion,
-            reason = "the entry point groups work by branch outside the parametrizer partition; move the work to its branch in https://app.clickup.com/t/86bd1z13v"
-        )
-    )]
-    pub(super) routed: IndexMap<RoutedGroupKey, Vec<RelayMessage>, RandomState>,
+    /// The relays the routed messages go to, each once, in the order a message first named it.
+    /// An ingestor has few output routes, so a message finds its relay here by a short scan.
+    routed_relays: Vec<RelayName>,
+    /// The routed messages in arrival order, each with its relay's place in `routed_relays`.
+    /// [`Self::drain_groups`] groups them by relay and branch key without a map of keys.
+    routed: Vec<RoutedMessage>,
     pub(super) flush_at: Option<Instant>,
     idle_flush: Duration,
     /// Whether local input construction was refused during this collector's lifetime. This stays
@@ -860,7 +856,8 @@ impl IngestRouteCollector {
             context: None,
             metrics,
             routing: None,
-            routed: IndexMap::with_hasher(RandomState::default()),
+            routed_relays: Vec::new(),
+            routed: Vec::new(),
             flush_at: None,
             input_refused: false,
             held: None,
@@ -1016,21 +1013,16 @@ impl IngestRouteCollector {
         Ok(routing.load().clone())
     }
 
+    /// Holds `message` for `relay` until the group's routed messages are drained.
     pub(super) fn push(&mut self, relay: &RelayName, message: RelayMessage) {
-        let lookup = RoutedGroupLookup {
-            relay,
-            key: &message.key,
+        let relay = match self.routed_relays.iter().position(|known| known == relay) {
+            Some(place) => place,
+            None => {
+                self.routed_relays.push(relay.clone());
+                self.routed_relays.len() - 1
+            }
         };
-        if let Some(messages) = self.routed.get_mut(&lookup) {
-            messages.push(message);
-            return;
-        }
-
-        let group_key = RoutedGroupKey {
-            relay: relay.clone(),
-            key: message.key.clone(),
-        };
-        self.routed.insert(group_key, vec![message]);
+        self.routed.push(RoutedMessage { relay, message });
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -1050,77 +1042,107 @@ impl IngestRouteCollector {
         self.flush_at
     }
 
-    /// Groups by relay and branch key, preserving arrival order within each group.
-    /// `RelayRecordBatch::from_messages` requires a uniform key per batch.
+    /// Groups the routed messages by relay and branch key: the groups in the order each one's
+    /// first message arrived, and each group's messages in arrival order.
+    ///
+    /// `RelayRecordBatch::from_messages` requires a uniform key per batch. Equal keys that carry
+    /// different inherited partition origins form separate groups, as a relay batch carries one
+    /// origin.
     pub(super) fn drain_groups(&mut self) -> Vec<RoutedGroup> {
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "the entry point groups work by branch outside the parametrizer partition; move the work to its branch in https://app.clickup.com/t/86bd1z13v"
-            )
-        )]
+        let relays = std::mem::take(&mut self.routed_relays);
         let routed = std::mem::take(&mut self.routed);
-        let mut groups = Vec::with_capacity(routed.len());
-        for (key, messages) in routed {
-            groups.push(RoutedGroup {
-                relay: key.relay,
-                messages,
-            });
-        }
+        let groups = group_rows(
+            routed.len(),
+            |left, right| {
+                let (left, right) = (&routed[left], &routed[right]);
+                left.relay
+                    .cmp(&right.relay)
+                    .then_with(|| fingerprint_order(&left.message.key, &right.message.key))
+            },
+            |left, right| {
+                let (left, right) = (&routed[left], &routed[right]);
+                left.relay == right.relay
+                    && left.message.key == right.message.key
+                    && BranchKey::same_origin(&left.message.key, &right.message.key)
+            },
+        );
+        let mut routed = routed.into_iter().map(Some).collect::<Vec<_>>();
         groups
+            .into_iter()
+            .map(|rows| {
+                let relay = relays[routed[rows[0]]
+                    .as_ref()
+                    .verified("a group's first row is still held when the group is built")
+                    .relay]
+                    .clone();
+                let messages = rows
+                    .into_iter()
+                    .map(|row| {
+                        routed[row]
+                            .take()
+                            .verified("every routed row belongs to exactly one group")
+                            .message
+                    })
+                    .collect();
+                RoutedGroup { relay, messages }
+            })
+            .collect()
     }
 }
 
-/// The relay and branch key a routed message is grouped under. Branch identity is part of the key
-/// because a relay batch carries exactly one branch key.
-pub(super) struct RoutedGroupKey {
-    pub(super) relay: RelayName,
-    pub(super) key: Option<BranchKey>,
+/// A routed message, with the place of its relay among the collector's relays.
+struct RoutedMessage {
+    relay: usize,
+    message: RelayMessage,
 }
 
-/// A borrowed grouping key avoids reference-count traffic while an existing group is found.
-struct RoutedGroupLookup<'a> {
-    relay: &'a RelayName,
-    key: &'a Option<BranchKey>,
+/// Orders two branch scopes by their keys' fingerprints, the unparametrized execution first.
+/// Equal keys have equal fingerprints, so sorting rows by it brings each key's rows together.
+fn fingerprint_order(left: &Option<BranchKey>, right: &Option<BranchKey>) -> std::cmp::Ordering {
+    match (left, right) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (Some(left), Some(right)) => left.fingerprint().cmp(&right.fingerprint()),
+    }
 }
 
-impl std::hash::Hash for RoutedGroupKey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        RoutedGroupLookup {
-            relay: &self.relay,
-            key: &self.key,
+/// Splits rows `0..count` into groups of rows that are `same`, without a map of keys: the groups
+/// in the order of each one's first row, and each group's rows in ascending order.
+///
+/// `order` must find any two rows that are `same` equal. Sorting by it brings each group's rows
+/// together, and `same` then separates the rows it finds equal but that are not the same, such as
+/// two different keys with one fingerprint.
+fn group_rows(
+    count: usize,
+    order: impl Fn(usize, usize) -> std::cmp::Ordering,
+    same: impl Fn(usize, usize) -> bool,
+) -> Vec<Vec<usize>> {
+    if count == 0 {
+        return Vec::new();
+    }
+    // Rows that all belong to one group are the common case: an unparametrized route, or a source
+    // whose rows share a key. They need no sort.
+    if (1..count).all(|row| same(0, row)) {
+        return vec![(0..count).collect()];
+    }
+    let mut sorted = (0..count).collect::<Vec<_>>();
+    sorted.sort_unstable_by(|&left, &right| order(left, right).then(left.cmp(&right)));
+    let mut groups = Vec::<Vec<usize>>::new();
+    for run in sorted.chunk_by(|&left, &right| order(left, right).is_eq()) {
+        let first_of_run = groups.len();
+        'row: for &row in run {
+            for group in &mut groups[first_of_run..] {
+                if same(group[0], row) {
+                    group.push(row);
+                    continue 'row;
+                }
+            }
+            groups.push(vec![row]);
         }
-        .hash(state);
     }
-}
-impl PartialEq for RoutedGroupKey {
-    fn eq(&self, other: &Self) -> bool {
-        RoutedGroupLookup {
-            relay: &self.relay,
-            key: &self.key,
-        }
-        .equivalent(other)
-    }
-}
-impl Eq for RoutedGroupKey {}
-impl std::hash::Hash for RoutedGroupLookup<'_> {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.relay.hash(state);
-        self.key.hash(state);
-        if let Some(partition) = self.key.as_ref().and_then(BranchKey::inherited_origin) {
-            partition.hash(state);
-        }
-    }
-}
-
-impl Equivalent<RoutedGroupKey> for RoutedGroupLookup<'_> {
-    fn equivalent(&self, key: &RoutedGroupKey) -> bool {
-        self.relay == &key.relay
-            && self.key == &key.key
-            && self.key.as_ref().and_then(BranchKey::inherited_origin)
-                == key.key.as_ref().and_then(BranchKey::inherited_origin)
-    }
+    groups.sort_unstable_by_key(|group| group[0]);
+    groups
 }
 
 /// Messages routed to one relay under one branch key, in arrival order.
@@ -1221,29 +1243,20 @@ impl EntrypointDispatchBatch {
                 ack_sets: self.acks.len(),
             }));
         }
-        let mut selections = Vec::<RoutedBranchSelection>::new();
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "the entry point groups work by branch outside the parametrizer partition; move the work to its branch in https://app.clickup.com/t/86bd1z13v"
-            )
-        )]
-        let mut positions = HashMap::<Option<BranchKey>, usize>::default();
-        for (index, key) in self.keys.iter().enumerate() {
-            let key = key.clone();
-            if let Some(position) = positions.get(&key).copied() {
-                selections[position].rows.push(index);
-                continue;
-            }
-            positions.insert(key.clone(), selections.len());
-            selections.push(RoutedBranchSelection {
-                key,
-                rows: vec![index],
-            });
-        }
-
-        Ok(selections)
+        // A selection's key is its first row's key, and the selections follow the order in which
+        // each key's first row appears.
+        let groups = group_rows(
+            row_count,
+            |left, right| fingerprint_order(&self.keys[left], &self.keys[right]),
+            |left, right| self.keys[left] == self.keys[right],
+        );
+        Ok(groups
+            .into_iter()
+            .map(|rows| RoutedBranchSelection {
+                key: self.keys[rows[0]].clone(),
+                rows,
+            })
+            .collect())
     }
 
     pub(super) fn filter_branch(

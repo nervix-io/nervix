@@ -449,6 +449,189 @@ fn interleaved_output_relays_keep_a_consecutive_run_for_each_relay() {
     assert!(runs.iter().all(|run| run.messages.len() == 2));
 }
 
+/// A routed message of `key` whose record holds `value`, so a test can follow each message
+/// through the collector's grouping.
+fn routed_value(key: Option<BranchKey>, value: i64) -> RelayMessage {
+    RelayMessage {
+        key,
+        record: test_runtime_row([("value".to_string(), RuntimeValue::I64(value))]),
+        acks: AckSet::empty(),
+    }
+}
+
+/// The values of `messages`, in their order.
+fn routed_values(messages: &[RelayMessage]) -> Vec<i64> {
+    messages
+        .iter()
+        .map(
+            |message| match message.record.value("value").expect("readable value") {
+                Some(RuntimeValue::I64(value)) => value,
+                other => panic!("a routed test message holds an i64 value, not {other:?}"),
+            },
+        )
+        .collect()
+}
+
+/// The key of `tenant` inherited from external partition `partition`.
+fn inherited_tenant(tenant: &str, partition: u32) -> Option<BranchKey> {
+    let origin = nervix_models::InheritedPartitionOrigin {
+        partition: nervix_models::ExternalPartition::new(partition),
+        epoch: nervix_models::PartitionEpochNumber::FIRST,
+        unit: nervix_models::Unit::SINGLE,
+    };
+    Some(
+        BranchKey::from_inherited_fields(
+            [(named("tenant"), RuntimeValue::String(tenant.to_string()))],
+            origin,
+        )
+        .expect("a test inherited key is well formed"),
+    )
+}
+
+fn grouping_collector() -> IngestRouteCollector {
+    IngestRouteCollector::new(
+        IngestMetadataProjection::none(),
+        16,
+        grouped_event_ingestor_metrics(),
+        nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
+    )
+}
+
+/// The relay, key and values of each drained group, in the drained order.
+fn drained(collector: &mut IngestRouteCollector) -> Vec<(RelayName, Option<BranchKey>, Vec<i64>)> {
+    collector
+        .drain_groups()
+        .into_iter()
+        .map(|group| {
+            let key = group.messages[0].key.clone();
+            assert!(
+                group.messages.iter().all(|message| message.key == key),
+                "a routed group carries one branch key"
+            );
+            (group.relay, key, routed_values(&group.messages))
+        })
+        .collect()
+}
+
+#[test]
+fn routed_groups_follow_each_groups_first_message_and_keep_arrival_order() {
+    let mut collector = grouping_collector();
+    let (first, second) = (named::<RelayName>("first_events"), named("second_events"));
+    let (a, b, c) = (
+        string_branch_key("tenant", "A"),
+        string_branch_key("tenant", "B"),
+        string_branch_key("tenant", "C"),
+    );
+    for (relay, key, value) in [
+        (&first, &a, 1),
+        (&second, &a, 2),
+        (&first, &b, 3),
+        (&first, &None, 4),
+        (&first, &a, 5),
+        (&second, &b, 6),
+        (&first, &c, 7),
+        (&second, &a, 8),
+        (&first, &None, 9),
+    ] {
+        collector.push(relay, routed_value(key.clone(), value));
+    }
+    assert_eq!(
+        drained(&mut collector),
+        [
+            (first.clone(), a.clone(), vec![1, 5]),
+            (second.clone(), a, vec![2, 8]),
+            (first.clone(), b.clone(), vec![3]),
+            (first.clone(), None, vec![4, 9]),
+            (second, b, vec![6]),
+            (first, c, vec![7]),
+        ]
+    );
+    assert!(collector.is_empty());
+    assert!(collector.drain_groups().is_empty());
+}
+
+#[test]
+fn routed_groups_of_one_key_and_relay_stay_one_group_after_a_drain() {
+    let mut collector = grouping_collector();
+    let relay = named::<RelayName>("events");
+    for value in 1..=3 {
+        collector.push(&relay, routed_value(None, value));
+    }
+    assert_eq!(drained(&mut collector), [(relay.clone(), None, vec![1, 2, 3])]);
+
+    let other = named::<RelayName>("other_events");
+    collector.push(&other, routed_value(string_branch_key("tenant", "A"), 4));
+    collector.push(&relay, routed_value(string_branch_key("tenant", "A"), 5));
+    assert_eq!(
+        drained(&mut collector),
+        [
+            (other, string_branch_key("tenant", "A"), vec![4]),
+            (relay, string_branch_key("tenant", "A"), vec![5]),
+        ]
+    );
+}
+
+#[test]
+fn routed_groups_separate_one_key_inherited_from_two_partitions() {
+    let mut collector = grouping_collector();
+    let relay = named::<RelayName>("events");
+    let (from_zero, from_one) = (inherited_tenant("A", 0), inherited_tenant("A", 1));
+    assert_eq!(from_zero, from_one, "the keys are equal apart from their origin");
+    for (key, value) in [(&from_zero, 1), (&from_one, 2), (&from_zero, 3), (&from_one, 4)] {
+        collector.push(&relay, routed_value(key.clone(), value));
+    }
+    let groups = collector.drain_groups();
+    let origins = groups
+        .iter()
+        .map(|group| {
+            (
+                group.messages[0]
+                    .key
+                    .as_ref()
+                    .and_then(BranchKey::external_partition),
+                routed_values(&group.messages),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        origins,
+        [
+            (Some(nervix_models::ExternalPartition::new(0)), vec![1, 3]),
+            (Some(nervix_models::ExternalPartition::new(1)), vec![2, 4]),
+        ]
+    );
+    assert!(groups.iter().all(|group| {
+        group
+            .messages
+            .iter()
+            .all(|message| BranchKey::same_origin(&message.key, &group.messages[0].key))
+    }));
+}
+
+#[test]
+fn routed_groups_separate_keys_that_share_one_canonical_text() {
+    let mut collector = grouping_collector();
+    let relay = named::<RelayName>("events");
+    let unsigned = branch_key([(named("tenant"), RuntimeValue::U64(1))]);
+    let signed = branch_key([(named("tenant"), RuntimeValue::I64(1))]);
+    assert_eq!(
+        unsigned.as_ref().map(BranchKey::fingerprint),
+        signed.as_ref().map(BranchKey::fingerprint),
+        "both keys render the text {{\"tenant\":1}}"
+    );
+    assert_ne!(unsigned, signed);
+    for (key, value) in [(&unsigned, 1), (&signed, 2), (&unsigned, 3)] {
+        collector.push(&relay, routed_value(key.clone(), value));
+    }
+    assert_eq!(
+        drained(&mut collector),
+        [
+            (relay.clone(), unsigned, vec![1, 3]),
+            (relay, signed, vec![2]),
+        ]
+    );
+}
+
 fn expect_failure<T, E>(result: Result<T, E>, reason: &str) -> E {
     match result {
         Ok(_) => panic!("{reason}"),
@@ -1406,6 +1589,61 @@ fn parametrized_entrypoint_batch_reports_structural_input_errors() {
             .error
             .contains::<crate::runtime_schema::RuntimeSchemaError>()
     );
+}
+
+#[test]
+fn parametrized_entrypoint_selections_follow_each_keys_first_row() {
+    let mut batch = EntrypointDispatchBatch::from_inputs(
+        ["acme", "beta", "acme", "gamma", "beta", "acme"]
+            .into_iter()
+            .zip(1..)
+            .map(|(tenant, value)| parametrized_input(tenant, value))
+            .collect(),
+    )
+    .expect("compatible branch inputs must concatenate");
+    let plan = |batch: &EntrypointDispatchBatch| {
+        batch
+            .branch_selections()
+            .expect("aligned branch inputs must produce a plan")
+            .into_iter()
+            .map(|selection| (selection.key, selection.rows))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        plan(&batch),
+        [
+            (string_branch_key("tenant", "acme"), vec![0, 2, 5]),
+            (string_branch_key("tenant", "beta"), vec![1, 4]),
+            (string_branch_key("tenant", "gamma"), vec![3]),
+        ]
+    );
+
+    // Equal keys are one branch whatever partition they were inherited from, and the first row's
+    // key names it.
+    batch.keys[0] = inherited_tenant("acme", 1);
+    batch.keys[2] = inherited_tenant("acme", 0);
+    // Keys that render one canonical text but hold different types are different branches.
+    batch.keys[3] = branch_key([(named("tenant"), RuntimeValue::U64(1))]);
+    batch.keys[4] = branch_key([(named("tenant"), RuntimeValue::I64(1))]);
+    let selections = plan(&batch);
+    assert_eq!(
+        selections
+            .iter()
+            .map(|(_, rows)| rows.clone())
+            .collect::<Vec<_>>(),
+        [vec![0, 2, 5], vec![1], vec![3], vec![4]]
+    );
+    assert_eq!(
+        selections[0].0.as_ref().and_then(BranchKey::external_partition),
+        Some(nervix_models::ExternalPartition::new(1))
+    );
+    assert_eq!(selections[2].0, batch.keys[3]);
+    assert_eq!(selections[3].0, batch.keys[4]);
+
+    for key in &mut batch.keys {
+        *key = None;
+    }
+    assert_eq!(plan(&batch), [(None, (0..6).collect::<Vec<_>>())]);
 }
 
 #[nervix_primitives::test]
