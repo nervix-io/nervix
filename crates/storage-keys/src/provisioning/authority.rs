@@ -5,7 +5,7 @@
 //! - **Owns.** The [`WrappingAuthority`] trait, its refusals, the secret an authority generates and
 //!   the [`Authority`] that dispatches to each supported kind.
 //! - **Depends on.** The crypto boundary's randomness and fixed-width secrets, the wrapped
-//!   document's records and the local and Azure authorities.
+//!   document's records and the local, Vault and Azure authorities.
 //! - **Must not know.** Documents on disk, configuration files, command lines or runtime policy.
 //!
 //! A key service joins by implementing [`WrappingAuthority`] and a variant of [`Authority`]; the
@@ -21,6 +21,7 @@ use thiserror::Error;
 use super::{
     azure::AzureAuthority,
     local::LocalAuthority,
+    vault::VaultAuthority,
     wrapped::{Association, AuthorityRecord, WrappedSecret},
 };
 use crate::{provider::Unavailability, secrets::SECRET_LEN};
@@ -88,6 +89,7 @@ pub trait WrappingAuthority: Send + Sync {
 /// Every authority this build supports, one variant per kind.
 pub enum Authority {
     Local(LocalAuthority),
+    Vault(Box<VaultAuthority>),
     AzureKeyVault(Box<AzureAuthority>),
 }
 
@@ -95,6 +97,7 @@ impl WrappingAuthority for Authority {
     fn record(&self) -> AuthorityRecord {
         match self {
             Self::Local(local) => local.record(),
+            Self::Vault(vault) => vault.record(),
             Self::AzureKeyVault(azure) => azure.record(),
         }
     }
@@ -106,6 +109,7 @@ impl WrappingAuthority for Authority {
     ) -> Result<WrappedSecret, AuthorityError> {
         match self {
             Self::Local(local) => local.wrap(secret, association).await,
+            Self::Vault(vault) => vault.wrap(secret, association).await,
             Self::AzureKeyVault(azure) => azure.wrap(secret, association).await,
         }
     }
@@ -117,6 +121,7 @@ impl WrappingAuthority for Authority {
     ) -> Result<SecretBytes<SECRET_LEN>, AuthorityError> {
         match self {
             Self::Local(local) => local.unwrap(wrapped, association).await,
+            Self::Vault(vault) => vault.unwrap(wrapped, association).await,
             Self::AzureKeyVault(azure) => azure.unwrap(wrapped, association).await,
         }
     }
@@ -124,6 +129,7 @@ impl WrappingAuthority for Authority {
     async fn generate(&self, association: &Association) -> Result<GeneratedSecret, AuthorityError> {
         match self {
             Self::Local(local) => local.generate(association).await,
+            Self::Vault(vault) => vault.generate(association).await,
             Self::AzureKeyVault(azure) => azure.generate(association).await,
         }
     }

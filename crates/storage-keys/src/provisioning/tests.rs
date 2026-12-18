@@ -166,9 +166,9 @@ async fn each_malformed_document_is_refused_with_its_class() {
             },
         ),
         edit(
-            |value| value["authority"]["kind"] = serde_json::json!("vault"),
+            |value| value["authority"]["kind"] = serde_json::json!("pkcs11"),
             WrappedMetadataError::UnsupportedKind {
-                kind: "vault".to_owned(),
+                kind: "pkcs11".to_owned(),
             },
         ),
         edit(
@@ -676,11 +676,11 @@ async fn a_configuration_declares_local_keys_by_name_and_refuses_what_it_cannot_
 
     assert_eq!(
         parse(
-            r#"{"scope": "s", "providers": {"vault-site": {"kind": "vault", "address": "https://vault"}}}"#
+            r#"{"scope": "s", "providers": {"hsm-site": {"kind": "pkcs11", "module": "/usr/lib/hsm.so"}}}"#
         ),
         Some(ProvidersConfigError::UnsupportedKind {
-            provider: "vault-site".to_owned(),
-            kind: "vault".to_owned(),
+            provider: "hsm-site".to_owned(),
+            kind: "pkcs11".to_owned(),
         })
     );
     let refusals = [

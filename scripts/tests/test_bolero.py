@@ -306,6 +306,8 @@ class InventoryTests(unittest.TestCase):
             "storage-keys-providers-config-malformed",
             "storage-keys-azure-operation-response",
             "storage-keys-association-encoding",
+            "storage-keys-vault-transit-answers",
+            "storage-keys-vault-transit-answers-malformed",
             "nats-user-authentication",
             "nats-authentication-malformed",
             "nats-subject-grammar",

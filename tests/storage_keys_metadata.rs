@@ -26,16 +26,21 @@ use std::{
 use base64::Engine as _;
 use cucumber::{given, then, when};
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_dns::DnsConfiguration;
 use nervix_recovery::Discarded as _;
 use nervix_storage_keys::{
     DocumentLimits, Name, Selector, SelectorComponent, SelectorValue,
     document::Document,
     keyset::{KeySet, Resolved},
-    provisioning::{ProvidersConfig, WrappedMetadata},
+    provisioning::{
+        AuthorityKind, Outward, ProviderDeclaration, ProvidersConfig, VaultAuthority,
+        WrappedMetadata, conformance,
+    },
 };
 use nervix_test_environment::{
-    DependencyEnvironment,
+    DependencyEnvironment, VAULT_ADDR,
     azure_key_vault::{self, AzureKeyVault, OPEN, PROVISION, TENANT},
+    vault::VaultAdmin,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
@@ -99,6 +104,55 @@ impl AzureFixture {
     }
 }
 
+/// One Vault provider of a scenario: a Transit mount of its own, the policy its token carries,
+/// which grants exactly the keys the scenario granted it, and that token.
+struct VaultProvider {
+    mount: String,
+    policy: String,
+    granted: Vec<String>,
+    token: String,
+}
+
+/// What a scenario provisioned in the suite's Vault: a mount, a policy and a token for each of its
+/// Vault providers, and every token it issued, none of which may appear in what the CLI prints.
+struct VaultFixture {
+    admin: VaultAdmin,
+    address: String,
+    ca_file: PathBuf,
+    providers: BTreeMap<String, VaultProvider>,
+    tokens: Vec<String>,
+}
+
+impl VaultFixture {
+    fn provider(&self, provider: &str) -> &VaultProvider {
+        self.providers
+            .get(provider)
+            .verified("a preceding step declared a Vault key of this provider")
+    }
+
+    /// The paths of the Transit operations on `key` of `mount`, which a policy grants `update` on.
+    fn paths(mount: &str, key: &str) -> [String; 3] {
+        [
+            format!("{mount}/datakey/plaintext/{key}"),
+            format!("{mount}/encrypt/{key}"),
+            format!("{mount}/decrypt/{key}"),
+        ]
+    }
+
+    /// Rewrite `provider`'s policy to grant exactly the keys it was granted.
+    async fn write_policy(&self, provider: &str) {
+        let declared = self.provider(provider);
+        let mut paths = Vec::new();
+        for key in &declared.granted {
+            paths.extend(Self::paths(&declared.mount, key));
+        }
+        self.admin
+            .write_policy(&declared.policy, &paths)
+            .await
+            .assured("the scenario Vault takes the policy");
+    }
+}
+
 /// One scenario's provisioning directory and everything the scenario wrote and ran there.
 #[derive(Default)]
 pub(super) struct MetadataProvisioning {
@@ -117,6 +171,7 @@ pub(super) struct MetadataProvisioning {
     outputs: Vec<Output>,
     running: Option<RunningCli>,
     azure: Option<AzureFixture>,
+    vault: Option<VaultFixture>,
 }
 
 impl Drop for MetadataProvisioning {
@@ -253,6 +308,104 @@ impl MetadataProvisioning {
             .assured("the Azure fixture teardown task finishes");
     }
 
+    fn vault(&mut self) -> &mut VaultFixture {
+        self.vault
+            .as_mut()
+            .verified("a preceding step started the scenario Vault")
+    }
+
+    /// The token file of Vault provider `provider`, which is readable only by its owner.
+    fn write_token(&self, provider: &str, token: &str) -> PathBuf {
+        let file = self.path(&format!("{provider}.token"));
+        std::fs::write(&file, token).assured("the scenario's directory is writable");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).assured("chmod");
+        file
+    }
+
+    /// Create key `key` of Vault provider `provider` in the provider's own mount, and grant it to
+    /// the provider's token unless `granted` is false. A provider's first key enables its mount
+    /// and issues its token.
+    async fn declare_vault_key(&mut self, key: KeyName, granted: bool) {
+        let fixture = self.vault();
+        if !fixture.providers.contains_key(&key.provider) {
+            let mount = format!("metadata-{}", uuid::Uuid::now_v7().simple());
+            fixture
+                .admin
+                .enable_transit(&mount)
+                .await
+                .assured("the scenario Vault enables a Transit mount");
+            let policy = format!("{mount}-{}", key.provider);
+            fixture
+                .admin
+                .write_policy(&policy, &[])
+                .await
+                .assured("the scenario Vault takes the policy");
+            let token = fixture
+                .admin
+                .create_token(&policy)
+                .await
+                .assured("the scenario Vault issues a token");
+            fixture.tokens.push(token.clone());
+            fixture.providers.insert(
+                key.provider.clone(),
+                VaultProvider {
+                    mount,
+                    policy,
+                    granted: Vec::new(),
+                    token,
+                },
+            );
+        }
+        let mount = fixture.provider(&key.provider).mount.clone();
+        fixture
+            .admin
+            .create_key(&mount, &key.key)
+            .await
+            .assured("the scenario Vault creates the Transit key");
+        if granted {
+            self.grant_vault_key(&key).await;
+        }
+        let fixture = self.vault();
+        let declared = fixture.provider(&key.provider);
+        let token = declared.token.clone();
+        let mut declaration = serde_json::json!({
+            "kind": "vault",
+            "address": fixture.address,
+            "mount": declared.mount,
+            "ca_file": fixture.ca_file,
+        });
+        declaration["token_file"] = serde_json::json!(self.write_token(&key.provider, &token));
+        self.providers.insert(key.provider.clone(), declaration);
+        self.write_providers();
+    }
+
+    /// Grant key `key` to its provider's token, whether or not Vault holds it.
+    async fn grant_vault_key(&mut self, key: &KeyName) {
+        let fixture = self.vault();
+        let declared = fixture
+            .providers
+            .get_mut(&key.provider)
+            .verified("a preceding step declared a Vault key of this provider");
+        declared.granted.push(key.key.clone());
+        fixture.write_policy(&key.provider).await;
+    }
+
+    /// Remove what the scenario provisioned in the suite's Vault: every mount with its keys, every
+    /// policy and every token.
+    pub(super) async fn clean_up_vault(&mut self) -> std::io::Result<()> {
+        let Some(fixture) = self.vault.take() else {
+            return Ok(());
+        };
+        for token in &fixture.tokens {
+            fixture.admin.revoke_token(token).await?;
+        }
+        for declared in fixture.providers.values() {
+            fixture.admin.disable_transit(&declared.mount).await?;
+            fixture.admin.delete_policy(&declared.policy).await?;
+        }
+        Ok(())
+    }
+
     fn write_secret_text(&mut self, file: &str, text: String) {
         std::fs::write(self.path(file), &text).assured("the scenario's directory is writable");
         self.secret_texts.insert(file.to_owned(), text);
@@ -316,10 +469,21 @@ impl MetadataProvisioning {
         let record = document.association().authority();
         assert_eq!(record.provider().as_str(), provider);
         assert_eq!(record.key().as_str(), key);
-        let secret =
-            if record.kind() == nervix_storage_keys::provisioning::AuthorityKind::AzureKeyVault {
-                self.open_azure(file).await
-            } else {
+        let secret = match record.kind() {
+            AuthorityKind::AzureKeyVault => self.open_azure(file).await,
+            AuthorityKind::Vault => {
+                let outward = Outward::new(DnsConfiguration::system());
+                let authority = configuration
+                    .opening_authority(record, &outward)
+                    .await
+                    .unwrap_or_else(|report| panic!("the key is usable: {report:?}"));
+                let secret = document
+                    .open(&authority)
+                    .await
+                    .unwrap_or_else(|report| panic!("{file} opens: {report:?}"));
+                *secret.expose()
+            }
+            AuthorityKind::Local => {
                 let authority = configuration
                     .source_authority(record)
                     .await
@@ -329,7 +493,8 @@ impl MetadataProvisioning {
                     .await
                     .unwrap_or_else(|report| panic!("{file} opens: {report:?}"));
                 *secret.expose()
-            };
+            }
+        };
         self.secrets.insert(file.to_owned(), secret);
         secret
     }
@@ -451,15 +616,49 @@ async fn given_wrapping_key(
     provider: String,
 ) {
     let name = KeyName { provider, key };
-    if kind == "azure_key_vault" {
-        let fixture = provisioning(world);
-        if fixture.azure.is_none() {
-            fixture.azure = Some(AzureFixture::start().await);
+    match kind.as_str() {
+        "azure_key_vault" => {
+            let fixture = provisioning(world);
+            if fixture.azure.is_none() {
+                fixture.azure = Some(AzureFixture::start().await);
+            }
+            fixture.declare_azure_key(name).await;
         }
-        fixture.declare_azure_key(name).await;
-    } else {
-        provisioning(world).declare_key(&kind, name, 32);
+        "vault" => {
+            start_vault(world).await;
+            provisioning(world).declare_vault_key(name, true).await;
+        }
+        _ => provisioning(world).declare_key(&kind, name, 32),
     }
+}
+
+/// Start the suite's Vault, once, and give the scenario its admin, its address and the
+/// certificate authority its TLS listener's certificate chains to.
+async fn start_vault(world: &mut ScenarioWorld) {
+    if provisioning(world).vault.is_some() {
+        return;
+    }
+    let test_id = world.test_id.clone();
+    world
+        .dependencies
+        .start_vault(&test_id)
+        .await
+        .assured("the scenario Vault starts");
+    let endpoints = world.dependencies.endpoints();
+    let fixture = VaultFixture {
+        admin: VaultAdmin::new(endpoints).assured("the scenario Vault's admin address is known"),
+        address: endpoints
+            .get(VAULT_ADDR)
+            .assured("the scenario Vault's address is known")
+            .to_owned(),
+        ca_file: endpoints
+            .tls_ca_path()
+            .assured("the scenario certificate authority is generated")
+            .to_path_buf(),
+        providers: BTreeMap::new(),
+        tokens: Vec::new(),
+    };
+    provisioning(world).vault = Some(fixture);
 }
 
 #[given(expr = "a {word} wrapping key {string} in provider {string} holding {int} bytes")]
@@ -482,11 +681,227 @@ async fn when_wrapping_key_replaced(
 ) {
     let name = KeyName { provider, key };
     let fixture = provisioning(world);
-    if kind == "azure_key_vault" {
-        fixture.declare_azure_key(name).await;
-    } else {
-        assert_eq!(kind, "local");
-        fixture.write_key(&name, 32);
+    match kind.as_str() {
+        "azure_key_vault" => fixture.declare_azure_key(name).await,
+        "vault" => {
+            let vault = fixture.vault();
+            let mount = vault.provider(&name.provider).mount.clone();
+            vault
+                .admin
+                .replace_key(&mount, &name.key)
+                .await
+                .assured("the scenario Vault replaces the key with another of the same name");
+        }
+        _ => {
+            assert_eq!(kind, "local");
+            fixture.write_key(&name, 32);
+        }
+    }
+}
+
+#[given(expr = "vault key {string} is in provider {string} but not granted to its token")]
+async fn given_vault_key_not_granted(world: &mut ScenarioWorld, key: String, provider: String) {
+    start_vault(world).await;
+    provisioning(world)
+        .declare_vault_key(KeyName { provider, key }, false)
+        .await;
+}
+
+#[given(
+    expr = "the token of vault provider {string} is granted key {string}, which Vault does not \
+            hold"
+)]
+async fn given_vault_key_granted_but_absent(
+    world: &mut ScenarioWorld,
+    provider: String,
+    key: String,
+) {
+    provisioning(world)
+        .grant_vault_key(&KeyName { provider, key })
+        .await;
+}
+
+#[when(
+    expr = "Vault Agent replaces the token of vault provider {string} and the old token is revoked"
+)]
+async fn when_vault_agent_replaces_token(world: &mut ScenarioWorld, provider: String) {
+    let fixture = provisioning(world);
+    let vault = fixture.vault();
+    let declared = vault.provider(&provider);
+    let (policy, old) = (declared.policy.clone(), declared.token.clone());
+    let token = vault
+        .admin
+        .create_token(&policy)
+        .await
+        .assured("the scenario Vault issues the next token");
+    vault.tokens.push(token.clone());
+    vault
+        .providers
+        .get_mut(&provider)
+        .verified("checked just above")
+        .token = token.clone();
+    fixture.write_token(&provider, &token);
+    fixture
+        .vault()
+        .admin
+        .revoke_token(&old)
+        .await
+        .assured("the scenario Vault revokes the previous token");
+}
+
+#[when(expr = "the token of vault provider {string} is revoked")]
+async fn when_vault_token_revoked(world: &mut ScenarioWorld, provider: String) {
+    let vault = provisioning(world).vault();
+    let token = vault.provider(&provider).token.clone();
+    vault
+        .admin
+        .revoke_token(&token)
+        .await
+        .assured("the scenario Vault revokes the token");
+}
+
+#[when(expr = "Vault rotates key {string} of provider {string}")]
+async fn when_vault_rotates(world: &mut ScenarioWorld, key: String, provider: String) {
+    let vault = provisioning(world).vault();
+    let mount = vault.provider(&provider).mount.clone();
+    vault
+        .admin
+        .rotate_key(&mount, &key)
+        .await
+        .assured("the scenario Vault rotates the key");
+}
+
+#[when(
+    expr = "Vault opens with key {string} of provider {string} only what version {int} or later \
+            wrapped"
+)]
+async fn when_vault_minimum_version(
+    world: &mut ScenarioWorld,
+    key: String,
+    provider: String,
+    version: u64,
+) {
+    let vault = provisioning(world).vault();
+    let mount = vault.provider(&provider).mount.clone();
+    vault
+        .admin
+        .set_min_decryption_version(&mount, &key, version)
+        .await
+        .assured("the scenario Vault sets the key's minimum decryption version");
+}
+
+#[then(expr = "Vault holds no key {string} in the mount of provider {string}")]
+async fn then_vault_key_absent(world: &mut ScenarioWorld, key: String, provider: String) {
+    let vault = provisioning(world).vault();
+    let mount = vault.provider(&provider).mount.clone();
+    assert!(
+        !vault
+            .admin
+            .key_exists(&mount, &key)
+            .await
+            .assured("the scenario Vault answers"),
+        "Vault holds a key {key:?} that the scenario never created"
+    );
+}
+
+#[given(expr = "vault provider {string} is declared at an address where nothing answers")]
+async fn given_vault_address_unanswered(world: &mut ScenarioWorld, provider: String) {
+    let listener = nervix_primitives::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .assured("a loopback port is free");
+    let port = listener
+        .local_addr()
+        .assured("a bound listener has an address")
+        .port();
+    drop(listener);
+    let fixture = provisioning(world);
+    fixture.providers[&provider]["address"] =
+        serde_json::json!(format!("https://127.0.0.1:{port}"));
+    fixture.write_providers();
+}
+
+#[given(expr = "vault provider {string} trusts only another certificate authority")]
+fn given_vault_other_authority(world: &mut ScenarioWorld, provider: String) {
+    let key = rcgen::KeyPair::generate().assured("the key generator has entropy");
+    let mut authority =
+        rcgen::CertificateParams::new(Vec::new()).assured("a certificate without names");
+    authority.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let pem = authority
+        .self_signed(&key)
+        .assured("an authority signs its own certificate")
+        .pem();
+    let fixture = provisioning(world);
+    let file = fixture.path("other-ca.pem");
+    std::fs::write(&file, pem).assured("the scenario's directory is writable");
+    fixture.providers[&provider]["ca_file"] = serde_json::json!(file);
+    fixture.write_providers();
+}
+
+/// Two Transit keys of one Vault provider, as the conformance suite takes them.
+struct VaultKeys {
+    provider: Name,
+    primary: Name,
+    other: Name,
+    declaration: nervix_storage_keys::provisioning::VaultDeclaration,
+    outward: Outward,
+}
+
+impl VaultKeys {
+    async fn key(&self, key: &Name) -> VaultAuthority {
+        VaultAuthority::prepare(
+            self.provider.clone(),
+            key.clone(),
+            &self.declaration,
+            &self.outward,
+        )
+        .await
+        .unwrap_or_else(|report| panic!("the Vault key is usable: {report:?}"))
+    }
+}
+
+impl conformance::Fixture for VaultKeys {
+    type Authority = VaultAuthority;
+
+    async fn authority(&self) -> VaultAuthority {
+        self.key(&self.primary).await
+    }
+
+    async fn other_authority(&self) -> VaultAuthority {
+        self.key(&self.other).await
+    }
+}
+
+#[then(
+    expr = "vault keys {string} and {string} of provider {string} pass the wrapping-authority \
+            conformance suite"
+)]
+async fn then_vault_conforms(
+    world: &mut ScenarioWorld,
+    primary: String,
+    other: String,
+    provider: String,
+) {
+    let fixture = provisioning(world);
+    let configuration =
+        std::fs::read(fixture.path("providers.json")).assured("the fixture wrote it");
+    let configuration = ProvidersConfig::parse(&configuration, &LIMITS)
+        .unwrap_or_else(|report| panic!("the configuration is valid: {report:?}"));
+    let declared = configuration
+        .providers()
+        .get(&name(&provider))
+        .verified("the scenario declared the provider");
+    let ProviderDeclaration::Vault(declaration) = declared else {
+        panic!("provider {provider:?} is not a Vault provider: {declared:?}");
+    };
+    let keys = VaultKeys {
+        provider: name(&provider),
+        primary: name(&primary),
+        other: name(&other),
+        declaration: declaration.clone(),
+        outward: Outward::new(DnsConfiguration::system()),
+    };
+    if let Err(report) = conformance::run(&keys).await {
+        panic!("the Vault authority does not conform: {report:?}");
     }
 }
 
@@ -878,6 +1293,28 @@ fn then_document_names(
     assert_eq!(association.authority().key().as_str(), key);
 }
 
+#[then(expr = "wrapped document {string} holds the whole Vault ciphertext of key version {int}")]
+fn then_vault_ciphertext_version(world: &mut ScenarioWorld, file: String, version: u64) {
+    let path = provisioning(world).path(&file);
+    let document = WrappedMetadata::parse(&std::fs::read(path).assured("the CLI wrote it"))
+        .unwrap_or_else(|report| panic!("{file} is a wrapped document: {report:?}"));
+    let text = std::str::from_utf8(document.wrapped().as_bytes()).unwrap_or_else(|error| {
+        panic!("{file} holds a Transit ciphertext, which is text: {error}")
+    });
+    let prefix = format!("vault:v{version}:");
+    let Some(body) = text.strip_prefix(&prefix) else {
+        panic!("{file} holds {text:?}, not a ciphertext of key version {version}");
+    };
+    let sealed = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .unwrap_or_else(|error| panic!("{file}'s ciphertext body is base64: {error}"));
+    assert_eq!(
+        sealed.len(),
+        12 + 32 + 16,
+        "the document keeps the nonce, the sealed 32 bytes and the tag Vault wrote"
+    );
+}
+
 #[then(expr = "wrapped document {string} is readable only by its owner")]
 fn then_owner_only(world: &mut ScenarioWorld, file: String) {
     let path = provisioning(world).path(&file);
@@ -985,6 +1422,11 @@ fn then_no_secret_appears(world: &mut ScenarioWorld) {
     for secret in &secrets {
         forms.push(secret.clone());
         forms.push(base64_text(secret).into_bytes());
+    }
+    if let Some(vault) = &fixture.vault {
+        for token in &vault.tokens {
+            forms.push(token.clone().into_bytes());
+        }
     }
     let mut places: Vec<(String, Vec<u8>)> = Vec::new();
     for output in &fixture.outputs {

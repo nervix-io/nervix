@@ -222,10 +222,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_wrapped_documents_round_trip_exactly/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "storage-keys-wrapped-metadata"
-invariant = "A bounded generated wrapped metadata document of valid names, a wrapped secret of 1 to 8192 bytes and any binding encodes within the 16 KiB document bound and decodes to the complete original, every member unchanged."
+invariant = "A bounded generated wrapped metadata document of valid names, a local, Vault or Azure authority with a Vault key's mount and optional namespace, a wrapped secret of 1 to 8192 bytes and any binding encodes within the 16 KiB document bound and decodes to the complete original, every member unchanged."
 manifest = "Cargo.toml"
 max_input_bytes = 16384
 package = "nervix-storage-keys"
@@ -237,7 +237,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_malformed_wrapped_documents_are_refused_or_read_canonically/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "storage-keys-wrapped-metadata-malformed"
 invariant = "Arbitrary bytes are refused as a wrapped metadata document with a typed error and no panic, and a document they are accepted as encodes to a document that decodes to itself."
@@ -252,10 +252,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_providers_configurations_read_back_every_key_exactly/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "storage-keys-providers-config"
-invariant = "A generated providers configuration reads back its scope, local sources and every Azure vault, tenant, credential reference and key alias exactly."
+invariant = "A generated providers configuration reads back its scope, local sources, every Azure vault, tenant, credential reference and key alias, and every Vault address, namespace, mount, token file and CA file exactly."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-storage-keys"
@@ -267,10 +267,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_malformed_providers_configurations_are_refused_without_panicking/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "storage-keys-providers-config-malformed"
-invariant = "Arbitrary bytes are refused as a providers configuration with a typed error and no panic, and every accepted provider declares at least one key."
+invariant = "Arbitrary bytes are refused as a providers configuration with a typed error and no panic, every accepted local or Azure provider declares at least one key, and every accepted Vault provider names its token and CA files."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-storage-keys"
@@ -282,10 +282,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_associations_share_an_encoding_exactly_when_equal/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "storage-keys-association-encoding"
-invariant = "The canonical encoding decodes to the exact scope, authority kind, provider, key, algorithm and any Azure tenant and versioned identifier, and equal encodings imply equal associations."
+invariant = "The canonical encoding decodes to the exact scope, authority kind, provider, key, algorithm, any Vault namespace and mount, and any Azure tenant and versioned identifier, and equal encodings imply equal associations."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-storage-keys"
@@ -307,6 +307,36 @@ package = "nervix-storage-keys"
 random_iterations = 256
 source = "crates/storage-keys/src/provisioning/azure/tests.rs"
 test = "provisioning::azure::tests::bolero_azure_operation_responses_only_return_matching_key_bytes"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/provisioning/vault/__fuzz__/provisioning__vault__property_tests__bolero_transit_answers_give_back_their_exact_secret_and_ciphertext/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-vault-transit-answers"
+invariant = "A served Transit answer of a 32-byte plaintext and any ciphertext, beside members the client leaves unread, gives back the exact secret and the whole ciphertext as Vault wrote it, and is refused as malformed exactly when the ciphertext is empty or longer than 8192 bytes."
+manifest = "Cargo.toml"
+max_input_bytes = 16384
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/provisioning/vault/property_tests.rs"
+test = "provisioning::vault::property_tests::bolero_transit_answers_give_back_their_exact_secret_and_ciphertext"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/provisioning/vault/__fuzz__/provisioning__vault__property_tests__bolero_malformed_transit_answers_are_refused_without_panicking/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-vault-transit-answers-malformed"
+invariant = "Arbitrary bytes under any HTTP status are refused or read as a Transit answer without a panic, and only an answer of 200 OK is read."
+manifest = "Cargo.toml"
+max_input_bytes = 4096
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/provisioning/vault/property_tests.rs"
+test = "provisioning::vault::property_tests::bolero_malformed_transit_answers_are_refused_without_panicking"
 test_target = "lib"
 
 [[target]]

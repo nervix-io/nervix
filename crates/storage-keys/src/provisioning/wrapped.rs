@@ -24,7 +24,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use super::azure::{AzureAlgorithm, AzureKeyId, MAX_KEY_ID_BYTES};
+use super::{
+    azure::{AzureAlgorithm, AzureKeyId, MAX_KEY_ID_BYTES},
+    vault::{VaultNamespace, VaultPath},
+};
 use crate::{
     derivation::{Context, derive},
     document::SyntaxCategory,
@@ -96,10 +99,11 @@ const fn base64_len(bytes: usize) -> usize {
     nervix::constant(
         fixed,
         reason = "JSON escapes a name's quote or backslash as two bytes, and a document holds \
-                  three names"
+                  three names, and two more for a Vault key's mount and namespace"
     )
 )]
 const LARGEST_DOCUMENT_BYTES: usize = 3 * 2 * MAX_NAME_BYTES
+    + 2 * 2 * MAX_NAME_BYTES // A Vault key's mount and namespace.
     + MAX_KEY_ID_BYTES
     + 36 // The canonical tenant UUID text.
     + base64_len(MAX_WRAPPED_SECRET_BYTES)
@@ -125,6 +129,8 @@ const _: () = assert!(LARGEST_DOCUMENT_BYTES <= MAX_DOCUMENT_BYTES);
 pub enum AuthorityKind {
     /// A local key-encryption key a provider of kind `local` declares.
     Local,
+    /// A HashiCorp Vault Transit key of a provider of kind `vault`.
+    Vault,
     /// A versioned RSA key in Azure Key Vault.
     AzureKeyVault,
 }
@@ -133,6 +139,7 @@ impl AuthorityKind {
     fn tag(self) -> u8 {
         match self {
             Self::Local => 1,
+            Self::Vault => 2,
             Self::AzureKeyVault => 5,
         }
     }
@@ -156,6 +163,24 @@ impl LocalAlgorithm {
     }
 }
 
+/// The type of the Transit key a Vault authority wraps with, as Vault names it.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, strum::IntoStaticStr, strum::EnumString, strum::Display,
+)]
+pub enum VaultAlgorithm {
+    /// AES-256 in GCM with a 96-bit nonce, Transit's `aes256-gcm96` key type.
+    #[strum(serialize = "aes256-gcm96")]
+    Aes256Gcm96,
+}
+
+impl VaultAlgorithm {
+    fn tag(self) -> u8 {
+        match self {
+            Self::Aes256Gcm96 => 1,
+        }
+    }
+}
+
 /// The authority that wrapped a metadata secret, as its document names it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AuthorityRecord {
@@ -164,6 +189,17 @@ pub enum AuthorityRecord {
         provider: Name,
         key: Name,
         algorithm: LocalAlgorithm,
+    },
+    /// A Vault Transit key, by the provider that declares it and its name, and the key's identity
+    /// inside Vault: the mount that holds it and the namespace of that mount, when there is one.
+    /// The server's address is not part of it: whichever address serves the key opens what it
+    /// wrapped.
+    Vault {
+        provider: Name,
+        key: Name,
+        namespace: Option<VaultNamespace>,
+        mount: VaultPath,
+        algorithm: VaultAlgorithm,
     },
     AzureKeyVault {
         provider: Name,
@@ -179,6 +215,7 @@ impl AuthorityRecord {
     pub fn kind(&self) -> AuthorityKind {
         match self {
             Self::Local { .. } => AuthorityKind::Local,
+            Self::Vault { .. } => AuthorityKind::Vault,
             Self::AzureKeyVault { .. } => AuthorityKind::AzureKeyVault,
         }
     }
@@ -187,7 +224,9 @@ impl AuthorityRecord {
     #[must_use]
     pub fn provider(&self) -> &Name {
         match self {
-            Self::Local { provider, .. } | Self::AzureKeyVault { provider, .. } => provider,
+            Self::Local { provider, .. }
+            | Self::Vault { provider, .. }
+            | Self::AzureKeyVault { provider, .. } => provider,
         }
     }
 
@@ -195,7 +234,9 @@ impl AuthorityRecord {
     #[must_use]
     pub fn key(&self) -> &Name {
         match self {
-            Self::Local { key, .. } | Self::AzureKeyVault { key, .. } => key,
+            Self::Local { key, .. } | Self::Vault { key, .. } | Self::AzureKeyVault { key, .. } => {
+                key
+            }
         }
     }
 
@@ -204,6 +245,7 @@ impl AuthorityRecord {
     pub fn algorithm(&self) -> &'static str {
         match self {
             Self::Local { algorithm, .. } => <&'static str>::from(*algorithm),
+            Self::Vault { algorithm, .. } => <&'static str>::from(*algorithm),
             Self::AzureKeyVault { algorithm, .. } => <&'static str>::from(*algorithm),
         }
     }
@@ -216,6 +258,22 @@ impl AuthorityRecord {
         push_name(&mut encoded, self.key());
         match self {
             Self::Local { algorithm, .. } => encoded.push(algorithm.tag()),
+            Self::Vault {
+                namespace,
+                mount,
+                algorithm,
+                ..
+            } => {
+                encoded.push(algorithm.tag());
+                match namespace {
+                    None => encoded.push(0),
+                    Some(namespace) => {
+                        encoded.push(1);
+                        push_name(&mut encoded, namespace.name());
+                    }
+                }
+                push_name(&mut encoded, mount.name());
+            }
             Self::AzureKeyVault {
                 tenant,
                 kid,
@@ -243,7 +301,19 @@ impl fmt::Display for AuthorityRecord {
             self.key().as_str(),
             self.kind(),
             self.provider().as_str()
-        )
+        )?;
+        match self {
+            Self::Local { .. } | Self::AzureKeyVault { .. } => Ok(()),
+            Self::Vault {
+                namespace, mount, ..
+            } => {
+                write!(formatter, " at mount {:?}", mount.as_str())?;
+                match namespace {
+                    None => Ok(()),
+                    Some(namespace) => write!(formatter, " in namespace {:?}", namespace.as_str()),
+                }
+            }
+        }
     }
 }
 
@@ -380,6 +450,14 @@ pub enum Member {
     Provider,
     #[strum(serialize = "authority's key")]
     Key,
+    #[strum(serialize = "authority's namespace")]
+    Namespace,
+    #[strum(serialize = "authority's mount")]
+    Mount,
+    #[strum(serialize = "authority's tenant")]
+    Tenant,
+    #[strum(serialize = "authority's key identifier")]
+    KeyIdentifier,
     #[strum(serialize = "wrapped secret")]
     Wrapped,
     #[strum(serialize = "binding")]
@@ -407,6 +485,12 @@ pub enum WrappedMetadataError {
     },
     #[error("the wrapped metadata document's {member} is not a valid name")]
     InvalidName { member: Member },
+    #[error("the wrapped metadata document's {member} is not a valid Vault path")]
+    InvalidVaultPath { member: Member },
+    #[error("the wrapped metadata document's {kind} authority has no {member}")]
+    MissingMember { kind: AuthorityKind, member: Member },
+    #[error("the wrapped metadata document's {kind} authority does not name a {member}")]
+    UnexpectedMember { kind: AuthorityKind, member: Member },
     #[error(
         "the wrapped metadata document names authority kind {kind:?}, which this build does not \
          support"
@@ -462,6 +546,18 @@ struct RawAuthority {
         deserialize_with = "present"
     )]
     kid: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    namespace: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    mount: Option<String>,
 }
 
 fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
@@ -509,10 +605,21 @@ impl WrappedMetadata {
         let engine = base64::engine::general_purpose::STANDARD;
         let authority = &self.association.authority;
         let (tenant, kid) = match authority {
-            AuthorityRecord::Local { .. } => (None, None),
+            AuthorityRecord::Local { .. } | AuthorityRecord::Vault { .. } => (None, None),
             AuthorityRecord::AzureKeyVault { tenant, kid, .. } => {
                 (Some(*tenant), Some(kid.as_str().to_owned()))
             }
+        };
+        let (namespace, mount) = match authority {
+            AuthorityRecord::Local { .. } | AuthorityRecord::AzureKeyVault { .. } => (None, None),
+            AuthorityRecord::Vault {
+                namespace, mount, ..
+            } => (
+                namespace
+                    .as_ref()
+                    .map(|namespace| namespace.as_str().to_owned()),
+                Some(mount.as_str().to_owned()),
+            ),
         };
         let raw = RawDocument {
             scope: self.association.scope.as_str().to_owned(),
@@ -523,6 +630,8 @@ impl WrappedMetadata {
                 algorithm: authority.algorithm().to_owned(),
                 tenant,
                 kid,
+                namespace,
+                mount,
             },
             wrapped: engine.encode(self.wrapped.as_bytes()),
             binding: engine.encode(self.binding.0),
@@ -627,6 +736,9 @@ impl RawAuthority {
         };
         let provider = name(&self.provider, Member::Provider)?;
         let key = name(&self.key, Member::Key)?;
+        if kind != AuthorityKind::Vault {
+            self.refuse_vault_members(kind)?;
+        }
         match kind {
             AuthorityKind::Local => {
                 if self.tenant.is_some() || self.kid.is_some() {
@@ -669,6 +781,79 @@ impl RawAuthority {
                     algorithm,
                 })
             }
+            AuthorityKind::Vault => self.vault(provider, key),
         }
+    }
+
+    /// Refuse the members only a Vault authority names in an authority of another kind.
+    fn refuse_vault_members(&self, kind: AuthorityKind) -> Result<(), WrappedMetadataError> {
+        if self.namespace.is_some() {
+            return Err(Report::new(WrappedMetadataError::UnexpectedMember {
+                kind,
+                member: Member::Namespace,
+            }));
+        }
+        if self.mount.is_some() {
+            return Err(Report::new(WrappedMetadataError::UnexpectedMember {
+                kind,
+                member: Member::Mount,
+            }));
+        }
+        Ok(())
+    }
+
+    /// The Vault authority this authority names: its namespace and mount are Vault paths, and it
+    /// names no Azure member.
+    fn vault(self, provider: Name, key: Name) -> Result<AuthorityRecord, WrappedMetadataError> {
+        let kind = AuthorityKind::Vault;
+        if self.tenant.is_some() {
+            return Err(Report::new(WrappedMetadataError::UnexpectedMember {
+                kind,
+                member: Member::Tenant,
+            }));
+        }
+        if self.kid.is_some() {
+            return Err(Report::new(WrappedMetadataError::UnexpectedMember {
+                kind,
+                member: Member::KeyIdentifier,
+            }));
+        }
+        let namespace = match &self.namespace {
+            None => None,
+            Some(text) => Some(VaultNamespace::new(text).map_err(|report| {
+                report.change_context(WrappedMetadataError::InvalidVaultPath {
+                    member: Member::Namespace,
+                })
+            })?),
+        };
+        let Some(mount) = &self.mount else {
+            return Err(Report::new(WrappedMetadataError::MissingMember {
+                kind,
+                member: Member::Mount,
+            }));
+        };
+        let mount = VaultPath::new(mount).map_err(|report| {
+            report.change_context(WrappedMetadataError::InvalidVaultPath {
+                member: Member::Mount,
+            })
+        })?;
+        let algorithm = match VaultAlgorithm::from_str(&self.algorithm) {
+            Ok(algorithm) => algorithm,
+            Err(error) => {
+                return Err(Report::new(error).change_context(
+                    WrappedMetadataError::UnsupportedAlgorithm {
+                        kind,
+                        algorithm: self.algorithm,
+                    },
+                ));
+            }
+        };
+        Ok(AuthorityRecord::Vault {
+            provider,
+            key,
+            namespace,
+            mount,
+            algorithm,
+        })
     }
 }

@@ -31,7 +31,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Executor CPU semaphore permits, memory ceilings, runtime threads and pressure thresholds | `Node Settings` → `Execution Capabilities`, then `Capacity Planning` |
 | Native client-session gRPC server addresses, TLS files and connection limits | `Client Session Protocol` → `Transports, Endpoints, And Authentication`, then `Node Settings` → `Listener Bounds` |
 | Administrative durability, storage errors, and recovery of uncertain commits | `Control Plane` → `Durability and recovery` |
-| Preparing or moving the secret used for private lookups, including Azure Key Vault wrapping | `Storage Keys` → `Protecting The Metadata Secret` |
+| Preparing or moving the secret used for private lookups, including HashiCorp Vault Transit and Azure Key Vault wrapping | `Storage Keys` → `Protecting The Metadata Secret` |
 | Internal/wire schemas, schema evolution, codecs, JAQ, Protobuf, and type mapping | `Schemas And Codecs` and `Control Plane` |
 | Expressions, operators, casts, built-in functions, window aggregates, and approximate sketches | `Expression Functions` |
 | Trusted Roto user-defined expression functions | `User-Defined Functions` |

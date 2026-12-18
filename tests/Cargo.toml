@@ -78,7 +78,8 @@ aws-sdk-sqs = { workspace = true }
 nervix-crypto = { workspace = true }
 nervix-licensing-protocol = { workspace = true }
 nervix-licensing-test-service = { workspace = true }
-nervix-storage-keys = { workspace = true }
+# The conformance suite runs against the scenario Vault's Transit keys.
+nervix-storage-keys = { workspace = true, features = ["conformance"] }
 # The SDK crates disable their TLS defaults below; select AWS-LC on their shared client.
 aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
 base64 = { workspace = true }

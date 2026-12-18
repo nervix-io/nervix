@@ -26,19 +26,24 @@ pub mod local;
 pub mod operation;
 pub mod output;
 mod outward;
+pub mod vault;
 pub mod wrapped;
 
 pub use authority::{Authority, AuthorityError, GeneratedSecret, WrappingAuthority};
 pub use config::{
     ConfigLocation, LookupError, ProviderDeclaration, ProvidersConfig, ProvidersConfigError,
+    VaultRefusal,
 };
 pub use local::LocalAuthority;
 pub use operation::{Provisioner, ProvisioningError, read_secret_file};
 pub use output::{Existing, Output, OutputError};
 pub use outward::Outward;
+pub use vault::{
+    VaultAddress, VaultAuthority, VaultDeclaration, VaultNamespace, VaultPath, VaultSetupError,
+};
 pub use wrapped::{
-    Association, AuthorityKind, AuthorityRecord, Binding, LocalAlgorithm, WrappedMetadata,
-    WrappedMetadataError, WrappedSecret, WrappedSecretError,
+    Association, AuthorityKind, AuthorityRecord, Binding, LocalAlgorithm, VaultAlgorithm,
+    WrappedMetadata, WrappedMetadataError, WrappedSecret, WrappedSecretError,
 };
 
 #[cfg(all(test, not(feature = "shuttle")))]

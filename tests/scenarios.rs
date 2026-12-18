@@ -45032,6 +45032,11 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 close_browser(world).await;
                 if let Some(provisioning) = &mut world.metadata_provisioning {
                     provisioning.cleanup_azure().await;
+                    if let Err(error) = provisioning.clean_up_vault().await {
+                        append_cucumber_log_line(&format!(
+                            "scenario teardown failed: Vault Transit mounts and policies: {error}"
+                        ));
+                    }
                 }
                 world.active_session = None;
                 world.unread_session = None;

@@ -1,7 +1,7 @@
 //! Bounded properties of provisioning's representations: the wrapped metadata document round trips
 //! exactly and refuses malformed input without panicking, the providers configuration reads back
-//! every declared key exactly and refuses malformed input, and two associations share an encoding
-//! exactly when they are equal.
+//! every declared key and Vault declaration exactly and refuses malformed input, and two
+//! associations share an encoding exactly when they are equal.
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use uuid::Uuid;
@@ -9,9 +9,10 @@ use uuid::Uuid;
 use super::{
     azure::{AzureAlgorithm, AzureIdentity, AzureKeyId},
     config::{ProviderDeclaration, ProvidersConfig},
+    vault::{VaultNamespace, VaultPath},
     wrapped::{
         Association, AuthorityRecord, Binding, LocalAlgorithm, MAX_DOCUMENT_BYTES,
-        MAX_WRAPPED_SECRET_BYTES, WrappedMetadata, WrappedSecret,
+        MAX_WRAPPED_SECRET_BYTES, VaultAlgorithm, WrappedMetadata, WrappedSecret,
     },
 };
 use crate::{DocumentLimits, Name, document::SecretSource};
@@ -24,7 +25,14 @@ const LIMITS: DocumentLimits = DocumentLimits {
 #[derive(Debug, bolero::TypeGenerator)]
 enum GeneratedAuthority {
     Local,
-    Azure { tenant: u128, version: u128 },
+    Vault {
+        namespace: Option<String>,
+        mount: String,
+    },
+    Azure {
+        tenant: u128,
+        version: u128,
+    },
 }
 
 impl GeneratedAuthority {
@@ -37,6 +45,19 @@ impl GeneratedAuthority {
                 key,
                 algorithm: LocalAlgorithm::Aes256Kw,
             },
+            Self::Vault { namespace, mount } => {
+                let namespace = match namespace {
+                    None => None,
+                    Some(namespace) => Some(VaultNamespace::new(namespace).ok()?),
+                };
+                AuthorityRecord::Vault {
+                    provider,
+                    key,
+                    namespace,
+                    mount: VaultPath::new(mount).ok()?,
+                    algorithm: VaultAlgorithm::Aes256Gcm96,
+                }
+            }
             Self::Azure { tenant, version } => AuthorityRecord::AzureKeyVault {
                 provider,
                 key,
@@ -150,7 +171,69 @@ impl GeneratedKey {
 struct GeneratedProvider {
     name: String,
     keys: Vec<GeneratedKey>,
-    azure: Option<GeneratedAzure>,
+    kind: GeneratedKind,
+}
+
+/// A provider's kind and what a kind other than `local` declares beside its keys.
+#[derive(Debug, bolero::TypeGenerator)]
+enum GeneratedKind {
+    Local,
+    Azure(GeneratedAzure),
+    Vault(GeneratedVault),
+}
+
+/// A Vault provider, which declares no keys: a command names the Transit key directly.
+#[derive(Debug, bolero::TypeGenerator)]
+struct GeneratedVault {
+    port: u16,
+    namespace: Option<String>,
+    mount: String,
+    token_file: String,
+    ca_file: String,
+}
+
+impl GeneratedVault {
+    fn address(&self) -> String {
+        format!("https://vault.example.test:{}/", self.port)
+    }
+
+    /// The declaration's text, when its paths and files are valid: the declarations that read
+    /// back exactly.
+    fn document(&self) -> Option<serde_json::Value> {
+        if let Some(namespace) = &self.namespace {
+            VaultNamespace::new(namespace).ok()?;
+        }
+        VaultPath::new(&self.mount).ok()?;
+        if self.token_file.is_empty() || self.ca_file.is_empty() {
+            return None;
+        }
+        let mut document = serde_json::json!({
+            "kind": "vault",
+            "address": self.address(),
+            "mount": self.mount,
+            "token_file": self.token_file,
+            "ca_file": self.ca_file,
+        });
+        if let Some(namespace) = &self.namespace {
+            document["namespace"] = serde_json::json!(namespace);
+        }
+        Some(document)
+    }
+
+    fn check(&self, declaration: &ProviderDeclaration) {
+        let ProviderDeclaration::Vault(vault) = declaration else {
+            panic!("the Vault provider kind changed during parsing");
+        };
+        let expected = url::Url::parse(&self.address()).assured("a synthetic Vault address");
+        assert_eq!(vault.address.as_url(), &expected);
+        assert_eq!(
+            vault.namespace.as_ref().map(VaultNamespace::as_str),
+            self.namespace.as_deref()
+        );
+        assert_eq!(vault.mount.as_str(), self.mount);
+        assert_eq!(vault.token_file, std::path::PathBuf::from(&self.token_file));
+        assert_eq!(vault.ca_file, std::path::PathBuf::from(&self.ca_file));
+    }
 }
 
 #[derive(Debug, bolero::TypeGenerator)]
@@ -234,24 +317,34 @@ impl GeneratedConfig {
         let mut providers = serde_json::Map::new();
         for provider in &self.providers {
             Name::new(&provider.name).ok()?;
-            if provider.keys.is_empty() || providers.contains_key(&provider.name) {
+            if providers.contains_key(&provider.name) {
+                return None;
+            }
+            if let GeneratedKind::Vault(vault) = &provider.kind {
+                providers.insert(provider.name.clone(), vault.document()?);
+                continue;
+            }
+            if provider.keys.is_empty() {
                 return None;
             }
             let mut declared = serde_json::Map::new();
             for key in &provider.keys {
                 Name::new(&key.name).ok()?;
-                let value = if provider.azure.is_some() {
-                    serde_json::json!(key.remote_name())
-                } else {
-                    serde_json::json!({"secret": key.source.json()})
+                let value = match &provider.kind {
+                    GeneratedKind::Azure(_) => serde_json::json!(key.remote_name()),
+                    GeneratedKind::Local | GeneratedKind::Vault(_) => {
+                        serde_json::json!({"secret": key.source.json()})
+                    }
                 };
                 if declared.insert(key.name.clone(), value).is_some() {
                     return None;
                 }
             }
-            let declaration = match &provider.azure {
-                Some(azure) => azure.document(declared),
-                None => serde_json::json!({"kind": "local", "keys": declared}),
+            let declaration = match &provider.kind {
+                GeneratedKind::Azure(azure) => azure.document(declared),
+                GeneratedKind::Local | GeneratedKind::Vault(_) => {
+                    serde_json::json!({"kind": "local", "keys": declared})
+                }
             };
             providers.insert(provider.name.clone(), declaration);
         }
@@ -278,9 +371,16 @@ fn bolero_providers_configurations_read_back_every_key_exactly() {
                     .providers()
                     .get(&Name::new(&provider.name).assured("checked by valid_text"))
                     .verified("every generated provider was written");
-                if let Some(azure) = &provider.azure {
-                    azure.check(provider, declared);
-                    continue;
+                match &provider.kind {
+                    GeneratedKind::Azure(azure) => {
+                        azure.check(provider, declared);
+                        continue;
+                    }
+                    GeneratedKind::Vault(vault) => {
+                        vault.check(declared);
+                        continue;
+                    }
+                    GeneratedKind::Local => {}
                 }
                 let ProviderDeclaration::Local { keys: declared } = declared else {
                     panic!("the local provider kind changed during parsing");
@@ -313,8 +413,19 @@ fn bolero_malformed_providers_configurations_are_refused_without_panicking() {
                 let count = match declaration {
                     ProviderDeclaration::Local { keys } => keys.len(),
                     ProviderDeclaration::AzureKeyVault { keys, .. } => keys.len(),
+                    ProviderDeclaration::Vault(vault) => {
+                        assert!(
+                            !vault.token_file.as_os_str().is_empty()
+                                && !vault.ca_file.as_os_str().is_empty(),
+                            "an accepted Vault provider names its token and CA files"
+                        );
+                        continue;
+                    }
                 };
-                assert!(count > 0, "an accepted provider declares a key");
+                assert!(
+                    count > 0,
+                    "an accepted local or Azure provider declares a key"
+                );
             }
         });
 }
@@ -327,6 +438,7 @@ struct DecodedAssociation {
     provider: String,
     key: String,
     algorithm: u8,
+    vault: Option<(Option<String>, String)>,
     azure: Option<(Uuid, String)>,
 }
 
@@ -348,8 +460,17 @@ fn decode(mut encoded: &[u8]) -> Option<DecodedAssociation> {
         provider: text(&mut encoded)?,
         key: text(&mut encoded)?,
         algorithm: *take(&mut encoded, 1)?.first()?,
+        vault: None,
         azure: None,
     };
+    if decoded.kind == 2 {
+        let namespace = match *take(&mut encoded, 1)?.first()? {
+            0 => None,
+            1 => Some(text(&mut encoded)?),
+            _ => return None,
+        };
+        decoded.vault = Some((namespace, text(&mut encoded)?));
+    }
     if decoded.kind == 5 {
         let tenant = Uuid::from_bytes(take(&mut encoded, 16)?.try_into().ok()?);
         let length = encoded.len();
@@ -391,10 +512,22 @@ fn bolero_associations_share_an_encoding_exactly_when_equal() {
             let (Some(left), Some(right)) = (left.association(), right.association()) else {
                 return;
             };
-            let (kind, azure) = match left.authority() {
-                AuthorityRecord::Local { .. } => (1, None),
+            let (kind, vault, azure) = match left.authority() {
+                AuthorityRecord::Local { .. } => (1, None, None),
+                AuthorityRecord::Vault {
+                    namespace, mount, ..
+                } => (
+                    2,
+                    Some((
+                        namespace
+                            .as_ref()
+                            .map(|namespace| namespace.as_str().to_owned()),
+                        mount.as_str().to_owned(),
+                    )),
+                    None,
+                ),
                 AuthorityRecord::AzureKeyVault { tenant, kid, .. } => {
-                    (5, Some((*tenant, kid.as_str().to_owned())))
+                    (5, None, Some((*tenant, kid.as_str().to_owned())))
                 }
             };
             let expected = DecodedAssociation {
@@ -403,6 +536,7 @@ fn bolero_associations_share_an_encoding_exactly_when_equal() {
                 provider: left.authority().provider().as_str().to_owned(),
                 key: left.authority().key().as_str().to_owned(),
                 algorithm: 1,
+                vault,
                 azure,
             };
             assert_eq!(

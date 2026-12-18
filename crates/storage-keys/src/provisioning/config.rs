@@ -1,11 +1,13 @@
 //! The providers configuration: the deployment's scope and the providers whose keys may wrap its
-//! metadata secret, each declared by name with its kind and, for a local provider, its keys.
+//! metadata secret, each declared by name with its kind and, for a local provider, its keys, or,
+//! for a Vault provider, the server, mount and files its Transit keys are reached with.
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** Decoding the configuration with serde_json, its bounds and validation, and reading
 //!   one declared key into the authority it names.
-//! - **Depends on.** serde_json, validated names, secret sources and their bounded reads, and the
-//!   authorities this build supports.
+//! - **Depends on.** serde_json, validated names, Vault addresses and paths, secret sources and
+//!   their bounded reads, the operation's outward network, and the authorities this build
+//!   supports.
 //! - **Must not know.** The documents it wraps, command lines or runtime policy.
 //!
 //! The configuration keeps the key document's rules: its names, secret forms and byte and entry
@@ -31,6 +33,10 @@ use super::{
     authority::Authority,
     azure::{AzureIdentity, AzureVault, key_segment, vault_endpoint},
     local::LocalAuthority,
+    vault::{
+        VaultAddress, VaultAddressError, VaultAuthority, VaultDeclaration, VaultNamespace,
+        VaultNamespaceError, VaultPath, VaultPathError, VaultSetupError,
+    },
     wrapped::{AuthorityKind, AuthorityRecord},
 };
 use crate::{
@@ -50,6 +56,8 @@ pub enum ProviderDeclaration {
         vault: AzureVault,
         keys: BTreeMap<Name, String>,
     },
+    /// A Vault server and Transit mount whose keys a command names directly.
+    Vault(VaultDeclaration),
 }
 
 /// A validated providers configuration whose secrets are still references.
@@ -112,6 +120,27 @@ pub enum ProvidersConfigError {
     NoKeys { location: ConfigLocation },
     #[error("the Azure Key Vault {location} has invalid or missing settings")]
     InvalidAzureSettings { location: ConfigLocation },
+    #[error("the vault {location} {refusal}")]
+    InvalidVault {
+        location: ConfigLocation,
+        refusal: VaultRefusal,
+    },
+}
+
+/// Why a Vault provider's declaration was refused. No refusal quotes the address, which could
+/// carry a credential.
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub enum VaultRefusal {
+    #[error("has an address that {0}")]
+    Address(VaultAddressError),
+    #[error("has a mount that {0}")]
+    Mount(VaultPathError),
+    #[error("has a namespace that {0}")]
+    Namespace(VaultNamespaceError),
+    #[error("names an empty token file")]
+    EmptyTokenFile,
+    #[error("names an empty CA file")]
+    EmptyCaFile,
 }
 
 /// Why a declared key could not be read into its authority.
@@ -129,6 +158,21 @@ pub enum LookupError {
         key: Name,
         class: Unavailability,
     },
+    #[error("the CA file {} of provider {provider:?} cannot be used: {class}", path.display())]
+    Trust {
+        provider: Name,
+        path: PathBuf,
+        class: Unavailability,
+    },
+    #[error("provider {provider:?} cannot be reached: {class}")]
+    Network {
+        provider: Name,
+        class: Unavailability,
+    },
+    #[error("provider {provider:?} needs the network, which this operation was not given")]
+    NoNetwork { provider: Name },
+    #[error("the HTTPS client for provider {provider:?} could not be built")]
+    Client { provider: Name },
 }
 
 /// The first reading: only each provider's kind, so a kind this build does not know is refused by
@@ -166,6 +210,21 @@ enum RawProvider {
         identity: AzureIdentity,
         keys: Members<String>,
     },
+    Vault {
+        address: String,
+        #[serde(default, deserialize_with = "present")]
+        namespace: Option<String>,
+        mount: String,
+        token_file: PathBuf,
+        ca_file: PathBuf,
+    },
+}
+
+/// An optional member that is present: written with a value, never as `null`.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 fn syntax(error: &serde_json::Error) -> Report<ProvidersConfigError> {
@@ -249,6 +308,17 @@ impl ProvidersConfig {
             .await
     }
 
+    /// Resolve the authority a wrapped document names through the operator's trusted
+    /// configuration, reaching a remote key service through `outward`.
+    pub async fn opening_authority(
+        &self,
+        record: &AuthorityRecord,
+        outward: &Outward,
+    ) -> Result<Authority, LookupError> {
+        self.resolve_authority(record.provider(), record.key(), Some(record), Some(outward))
+            .await
+    }
+
     pub(super) async fn resolve_authority(
         &self,
         provider: &Name,
@@ -323,6 +393,40 @@ impl ProvidersConfig {
                     }
                 }
             }
+            ProviderDeclaration::Vault(declaration) => {
+                if historical.is_some_and(|record| !matches!(record, AuthorityRecord::Vault { .. }))
+                {
+                    return Err(Report::new(LookupError::WrongAuthority));
+                }
+                let Some(outward) = outward else {
+                    return Err(Report::new(LookupError::NoNetwork {
+                        provider: provider.clone(),
+                    }));
+                };
+                let prepared =
+                    VaultAuthority::prepare(provider.clone(), key.clone(), declaration, outward)
+                        .await;
+                match prepared {
+                    Ok(vault) => Ok(Authority::Vault(Box::new(vault))),
+                    Err(report) => {
+                        let error = match report.current_context().clone() {
+                            VaultSetupError::Trust { path, class } => LookupError::Trust {
+                                provider: provider.clone(),
+                                path,
+                                class,
+                            },
+                            VaultSetupError::Network { class } => LookupError::Network {
+                                provider: provider.clone(),
+                                class,
+                            },
+                            VaultSetupError::Client => LookupError::Client {
+                                provider: provider.clone(),
+                            },
+                        };
+                        Err(report.change_context(error))
+                    }
+                }
+            }
         }
     }
 }
@@ -363,6 +467,7 @@ impl RawConfig {
             let keys = u64::try_from(match provider {
                 RawProvider::Local { keys } => keys.0.len(),
                 RawProvider::AzureKeyVault { keys, .. } => keys.0.len(),
+                RawProvider::Vault { .. } => 0,
             })
             .assured("every supported target addresses memory with at most 64 bits");
             count = count.checked_add(keys).assured(
@@ -419,7 +524,65 @@ impl RawProvider {
                 }
                 Ok(ProviderDeclaration::AzureKeyVault { vault, keys: named })
             }
+            Self::Vault {
+                address,
+                namespace,
+                mount,
+                token_file,
+                ca_file,
+            } => Self::vault(provider, address, namespace, mount, token_file, ca_file),
         }
+    }
+
+    fn vault(
+        provider: &str,
+        address: String,
+        namespace: Option<String>,
+        mount: String,
+        token_file: PathBuf,
+        ca_file: PathBuf,
+    ) -> Result<ProviderDeclaration, ProvidersConfigError> {
+        let refused = |refusal| ProvidersConfigError::InvalidVault {
+            location: ConfigLocation::Provider {
+                name: provider.to_owned(),
+            },
+            refusal,
+        };
+        let address = match VaultAddress::parse(&address) {
+            Ok(address) => address,
+            Err(report) => {
+                let refusal = VaultRefusal::Address(*report.current_context());
+                return Err(report.change_context(refused(refusal)));
+            }
+        };
+        let namespace = match namespace.as_deref().map(VaultNamespace::new) {
+            None => None,
+            Some(Ok(namespace)) => Some(namespace),
+            Some(Err(report)) => {
+                let refusal = VaultRefusal::Namespace(*report.current_context());
+                return Err(report.change_context(refused(refusal)));
+            }
+        };
+        let mount = match VaultPath::new(&mount) {
+            Ok(mount) => mount,
+            Err(report) => {
+                let refusal = VaultRefusal::Mount(*report.current_context());
+                return Err(report.change_context(refused(refusal)));
+            }
+        };
+        if token_file.as_os_str().is_empty() {
+            return Err(Report::new(refused(VaultRefusal::EmptyTokenFile)));
+        }
+        if ca_file.as_os_str().is_empty() {
+            return Err(Report::new(refused(VaultRefusal::EmptyCaFile)));
+        }
+        Ok(ProviderDeclaration::Vault(VaultDeclaration {
+            address,
+            namespace,
+            mount,
+            token_file,
+            ca_file,
+        }))
     }
 
     fn local(

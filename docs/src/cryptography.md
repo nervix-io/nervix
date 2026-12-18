@@ -497,6 +497,15 @@ credential, and its transport and the vault connection use the Nervix outbound T
 The wrapped document's binding authenticates the exact vault key version and tenant. The
 offline CLI never uses the key identifier in a document as a network destination.
 
+HashiCorp Vault Transit wrapping uses the provisioned `aes256-gcm96` key at that service: Transit's
+`datakey/plaintext` operation generates a fresh metadata secret, and `encrypt` and `decrypt` wrap and
+open an existing one, so the secret travels to the configured Vault address over TLS. That HTTPS
+client takes the Nervix outbound TLS policy and trusts only the certificate authorities of the
+provider's declared CA file. The request body and answer that carry the secret, and the token, are
+held in buffers that never grow and are cleared when dropped; the copies the HTTP and TLS stack makes
+are outside that reach. The wrapped document's binding authenticates the key's mount and namespace,
+and a document never names a network destination.
+
 ## Classification Register
 
 A site that uses a non-approved hash records its non-security purpose where it is written, and this
@@ -988,6 +997,10 @@ an approved service or an exercised refusal before it can take effect.
 For offline Azure metadata provisioning, exercise the vault and Microsoft Entra HTTPS
 connections from the packaged CLI and record the negotiated TLS parameters. The deployment
 qualifies the configured Azure Key Vault service and key for its RSA-OAEP-256 operations.
+
+For offline Vault metadata provisioning, exercise the Vault HTTPS connection from the packaged CLI
+and record the negotiated TLS parameters. The deployment qualifies the configured Vault server and
+its Transit key for its `aes256-gcm96` operations.
 
 For state inspection continuations, follow a paged `SHOW ... STATE` read through the continuation
 key's derivation and its sealing, an opening on another node, and `ROTATE CONTINUATION SECRET`. The

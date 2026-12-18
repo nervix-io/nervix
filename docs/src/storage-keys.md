@@ -180,8 +180,9 @@ The metadata secret derives, each with its own purpose and within the scope:
 
 The metadata secret can be kept wrapped, encrypted under a separate wrapping key, instead of in the
 clear. `nervix-cli storage-keys metadata` prepares such a wrapped document offline, before any
-cluster exists. It needs no node, cluster session, activation or license. With Azure Key Vault it
-needs network access to the vault and a Microsoft Entra identity allowed to use the configured key.
+cluster exists. It needs no node, cluster session, activation or license. With a key service it
+needs network access to the service and a credential allowed to use the configured key: a Vault
+token for HashiCorp Vault Transit, a Microsoft Entra identity for Azure Key Vault.
 
 | Command | What it does |
 | --- | --- |
@@ -224,7 +225,7 @@ metadata secret.
 | --- | --- |
 | `scope` | Required. The deployment's scope, as its key document names it. Every document a command writes is bound to it, and `rewrap` refuses a document of another scope. |
 | `providers` | Each provider by name, with its `kind`. A provider of a kind this build does not support is refused by name, whatever else the configuration holds. |
-| `kind` | `local` for keys held in local files or other key-document secret sources. `azure_key_vault` for keys already provisioned in Azure Key Vault. |
+| `kind` | `local` for keys held in local files or other key-document secret sources. `vault` for keys already provisioned in a HashiCorp Vault Transit engine. `azure_key_vault` for keys already provisioned in Azure Key Vault. |
 | `keys` | A local provider's wrapping keys by name, at least one, each with its `secret` in one of the key document's three forms. |
 
 A local wrapping key is 32 random bytes written as standard base64, like every secret of the key
@@ -232,6 +233,69 @@ document; `openssl rand -base64 32` writes one. The configuration follows the ke
 for names, duplicates and unknown members, and its `storage-keys-max-document-bytes` and
 `storage-keys-max-entries` bounds at their defaults, counting each key as an entry. Keep a wrapping
 key apart from the documents it wraps: whoever reads both reads the secret.
+
+### HashiCorp Vault Transit
+
+A Vault provider names one Vault server and the Transit engine mount that holds its keys. The key a
+command names with `--key` is the Transit key's own name: here `ledger-a7`.
+
+```json
+{
+  "scope": "acme-prod",
+  "providers": {
+    "internal-vault": {
+      "kind": "vault",
+      "address": "https://vault.internal:8200",
+      "namespace": "finance",
+      "mount": "transit",
+      "token_file": "/run/vault-agent/token",
+      "ca_file": "/etc/nervix/vault-ca.pem"
+    }
+  }
+}
+```
+
+| Member | Meaning |
+| --- | --- |
+| `address` | Required. The trusted HTTPS address of the Vault server: an `https` URL with a host and an optional port, and no user information, path, query or fragment. Every request goes there, never to an address a document names. |
+| `namespace` | Optional. The Vault Enterprise namespace of the mount, sent with every request in the `X-Vault-Namespace` header. It is visible ASCII. |
+| `mount` | Required. The path the Transit engine is enabled at, such as `transit` or `team/transit`: segments joined by `/`, none of them empty, `.` or `..`. |
+| `token_file` | Required. The file that holds the Vault token, such as the file sink of a Vault Agent. Nervix reads it again for every request, so a token the agent renews or replaces is used from the next request on, and it never writes or prints the token. |
+| `ca_file` | Required. The PEM file of the certificate authorities that may sign the server's certificate. Only its certificates are trusted. |
+
+```bash
+nervix-cli storage-keys metadata generate --config providers.json --provider internal-vault --key ledger-a7 --output metadata.json
+nervix-cli storage-keys metadata wrap --config providers.json --provider internal-vault --key ledger-a7 --input-file metadata.secret --output protected.json
+nervix-cli storage-keys metadata rewrap --config providers.json --input previous.json --provider internal-vault --key ledger-a7 --output next.json
+```
+
+`generate` asks Transit's `datakey/plaintext` operation for a fresh 256-bit key, `wrap` and the
+destination of `rewrap` use `encrypt`, and the source of `rewrap` uses `decrypt`, all under the
+named key. The key must already exist, of the `aes256-gcm96` type. Nervix never enables an engine
+or creates, rotates or configures a key. The token needs `update` on exactly the operations it
+uses, and nothing else:
+
+```hcl
+path "transit/datakey/plaintext/ledger-a7" { capabilities = ["update"] }
+path "transit/encrypt/ledger-a7"           { capabilities = ["update"] }
+path "transit/decrypt/ledger-a7"           { capabilities = ["update"] }
+```
+
+Never grant `create` on an `encrypt` path: with it, Transit creates a key that does not exist on
+its first use. With `update` alone, or with `disable_upsert` set on the mount's key configuration, a
+missing key is refused and stays missing. Remote provisioning follows the CLI's
+`--dns-resolver-config`, `--dns-hosts-file` and `--dns-name-server` options.
+
+The document keeps the whole ciphertext Transit returns, `vault:v<version>:…`, as its wrapped secret,
+and Nervix never reads the version from it: Vault decrypts with the version the ciphertext names.
+After a key rotates, earlier documents still open while the key's minimum decryption version allows
+their version, and rewrapping a document under the same key moves it to the newest version. Raising
+the minimum decryption version past a document's version makes it unopenable until the minimum is
+lowered again. [Transit key rotation](https://developer.hashicorp.com/vault/docs/secrets/transit#working-set-management)
+
+A request has no deadline of its own: the command waits until Vault answers or the connection fails,
+and Ctrl-C cancels it. It is sent once, follows no redirect and reads no proxy from the environment.
+An answer is read up to 64 KiB, the token file up to 16 KiB and the CA file up to 1 MiB.
 
 ### Azure Key Vault
 
@@ -303,8 +367,8 @@ and projected assertion each have a 16 KiB limit, and the configured CA file has
 | Member | Meaning |
 | --- | --- |
 | `scope` | The deployment's scope. |
-| `authority` | The provider kind, logical provider and key names, and algorithm. A local key uses AES-256 key wrapping (`aes-256-kw`). An Azure authority also records its `tenant` and the exact versioned key identifier (`kid`) returned by the vault. |
-| `wrapped` | The wrapped secret as standard base64: 1 to 8192 opaque bytes. Local wrapping produces 40 bytes. Azure wrapping keeps the RSA ciphertext bytes returned by the vault. |
+| `authority` | The provider kind, logical provider and key names, and algorithm. A local key uses AES-256 key wrapping (`aes-256-kw`). A Vault authority names the Transit key type (`aes256-gcm96`) and also records the key's `mount` and, when the provider has one, its `namespace`. An Azure authority also records its `tenant` and the exact versioned key identifier (`kid`) returned by the vault. |
+| `wrapped` | The wrapped secret as standard base64: 1 to 8192 opaque bytes. Local wrapping produces 40 bytes. Vault wrapping keeps the whole `vault:v<version>:…` ciphertext text Transit returns. Azure wrapping keeps the RSA ciphertext bytes returned by the vault. |
 | `binding` | 32 bytes derived from the secret over the scope and the authority, with a purpose of their own ([The Derivation Input](#the-derivation-input)). |
 
 Opening a document unwraps its secret through the key it names and derives the binding again. A
@@ -313,6 +377,13 @@ so is a key that did not wrap it, even under the name of one that did. The docum
 secret: the wrapped secret opens only through its key, and the binding reveals no more of the secret
 than a generation identity does. A document is at most 16 KiB, and every member it does not list is
 refused.
+
+For a Vault document, the provider resolves through the operator's configuration, and its namespace
+and mount must be the ones the document records before Nervix sends a request. The server's address
+is not part of the document: a document opens through whichever configured address serves the same
+key, such as a disaster-recovery copy of the Vault, and a Vault that does not hold the key refuses
+to decrypt it. The binding covers the namespace and the mount, along with the other authority
+members, whatever Transit authenticates itself.
 
 For an Azure document, the logical provider and key names resolve through the operator's
 configuration. The recorded tenant, vault and key name must match that configuration before
@@ -336,7 +407,7 @@ The CLI exits with status `0` once the document is published, `1` when it refuse
 | --- | --- |
 | The output | It exists without `--replace`, its directory does not exist, or it names a directory. |
 | The configuration | It cannot be read, is not valid, exceeds a bound or declares an unsupported kind. |
-| The key | Its provider or name is not declared, or its secret is `source_unreachable`, `access_denied` or `invalid_material`, as a key document's would be. |
+| The key | Its provider or name is not declared, or its secret is `source_unreachable`, `access_denied` or `invalid_material`, as a key document's would be. A Vault key is `source_unreachable` when the server cannot be reached or its certificate is not trusted, `access_denied` when Vault refuses the token or the operation, `not_configured` when Vault has no such key or mount, and `invalid_material` when the token file or Vault's answer is not of its form; Vault's own words are reported with it. |
 | The secret file of `wrap` | It cannot be read, or does not hold the base64 of exactly 32 bytes. |
 | The document of `rewrap` | It is not a valid document, is of another scope than the configuration, names a key the configuration does not declare or that did not wrap it, or fails its binding. |
 
@@ -381,7 +452,7 @@ byte selects the context's layout:
 | Lookup-token key | 2 | empty |
 | Private-header key | 3 | the 16-byte object identity |
 | Generation identity | 4 | `kind len8(key) key len8(generation) generation`, kind 1 single, 2 dictionary, 3 root |
-| Binding of a wrapped metadata document | 5 | `kind len8(provider) provider len8(key) key algorithm`, followed by the authority-specific fields. Local kind 1 uses algorithm 1 (`aes-256-kw`) and adds no fields. Azure kind 5 uses algorithm 1 (`RSA-OAEP-256`) and adds the 16-byte tenant UUID followed by the exact versioned key identifier in the remaining bytes. |
+| Binding of a wrapped metadata document | 5 | `kind len8(provider) provider len8(key) key algorithm`, followed by the authority-specific fields. Local kind 1 uses algorithm 1 (`aes-256-kw`) and adds no fields. Vault kind 2 uses algorithm 1 (`aes256-gcm96`) and adds the namespace, `0` or `1 len8(namespace) namespace`, then `len8(mount) mount`. Azure kind 5 uses algorithm 1 (`RSA-OAEP-256`) and adds the 16-byte tenant UUID followed by the exact versioned key identifier in the remaining bytes. |
 
 A selector is a count byte followed by its components in order; each component is `len8(field)
 field`, a type byte, and the value: text (1) and bytes (2) as a two-byte big-endian length and the
@@ -400,6 +471,7 @@ selector, scope, purpose and generation derive the same key on every node.
 | A name | 1 to 255 bytes. |
 | A selector | 1 to 255 components and at most 4096 encoded bytes. |
 | A wrapped metadata document | At most 16 KiB, read up to one byte more; its wrapped secret 1 to 8192 bytes. |
+| A Vault provider's files and answers | A token file is read up to 16 KiB, a CA file up to 1 MiB and a Transit answer up to 64 KiB. |
 
 The two settings are node capabilities ([Node Settings](node-settings.md#the-servers-settings));
 the offline commands read a providers configuration within their defaults. The secret, name,
