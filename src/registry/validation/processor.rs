@@ -30,7 +30,7 @@ use nervix_vm::{
     lower_transforming_route,
     window::{WindowSketchConfig, lower_window_assignments, referenced_field_refs},
 };
-use petgraph::{graph::DiGraph, prelude::NodeIndex};
+use petgraph::prelude::NodeIndex;
 
 mod deduplicator_key;
 mod sketch;
@@ -39,7 +39,7 @@ pub(in crate::registry) use deduplicator_key::deduplicator_key_types;
 
 use crate::registry::{
     error::RegistryError,
-    graph::{ActiveNode, EdgeKind, expect_kind},
+    graph::expect_kind,
     validation::{
         expression::{
             LookupHashMapRewriteResult, collect_program_field_refs, lookup_hash_map_bindings,
@@ -67,8 +67,6 @@ pub(in crate::registry) struct ModelValidationContext<'location, 'models> {
 pub(in crate::registry) fn processor_input_schemas<'inputs, 'models>(
     context: ModelValidationContext<'_, 'models>,
     indices: &HashMap<NodeRef, NodeIndex>,
-    graph: &mut DiGraph<ActiveNode, EdgeKind>,
-    source: NodeIndex,
     inputs: &'inputs nervix_models::ProcessorInputs,
     relation: &str,
 ) -> Result<Vec<(&'inputs RelayName, &'models CreateSchema)>, Report<RegistryError>> {
@@ -100,7 +98,7 @@ pub(in crate::registry) fn processor_input_schemas<'inputs, 'models>(
                 ),
             }));
         }
-        let input = expect_kind(
+        expect_kind(
             domain,
             identifier,
             models,
@@ -108,8 +106,6 @@ pub(in crate::registry) fn processor_input_schemas<'inputs, 'models>(
             from_relay,
             ModelKind::Relay,
         )?;
-        graph.add_edge(input, source, EdgeKind::RequiredBy);
-        graph.add_edge(input, source, EdgeKind::SendsTo);
 
         let input_schema = schema_for_ack_model(domain, identifier, models, from_relay)?;
         if let Some(reference_schema) = reference_schema {
@@ -708,18 +704,17 @@ pub(in crate::registry) fn ensure_processor_output_flush_policies(
     Ok(())
 }
 
-pub(in crate::registry) fn add_processor_output_edges(
+/// Refuses a node that declares no route, or a route into a relay the domain does not have.
+pub(in crate::registry) fn ensure_processor_output_relays(
     domain: &DomainName,
     identifier: &ModelName,
     models: &ModelIndex,
     indices: &HashMap<NodeRef, NodeIndex>,
-    graph: &mut DiGraph<ActiveNode, EdgeKind>,
-    source: NodeIndex,
     outputs: &ProcessorOutputs,
 ) -> Result<(), Report<RegistryError>> {
     ensure_processor_outputs_declared(domain, identifier, outputs)?;
     for output in outputs.outputs() {
-        let output_node = expect_kind(
+        expect_kind(
             domain,
             identifier,
             models,
@@ -727,8 +722,6 @@ pub(in crate::registry) fn add_processor_output_edges(
             &output.relay,
             ModelKind::Relay,
         )?;
-        graph.add_edge(output_node, source, EdgeKind::RequiredBy);
-        graph.add_edge(source, output_node, EdgeKind::SendsTo);
     }
     Ok(())
 }
@@ -1425,21 +1418,18 @@ fn validate_correlator_timeout_action(
     ensure_internal_schema_compatibility(domain, identifier, input_schema, target_schema, relation)
 }
 
-pub(in crate::registry) fn add_correlation_timeout_action_edges(
+/// Refuses a timeout action that sends to a relay the domain does not have.
+pub(in crate::registry) fn ensure_correlation_timeout_relay(
     domain: &DomainName,
     identifier: &ModelName,
     models: &ModelIndex,
     indices: &HashMap<NodeRef, NodeIndex>,
-    graph: &mut DiGraph<ActiveNode, EdgeKind>,
-    source: NodeIndex,
     action: &CorrelationTimeoutAction,
 ) -> Result<(), Report<RegistryError>> {
     let CorrelationTimeoutAction::SendTo { relay } = action else {
         return Ok(());
     };
-    let relay = expect_kind(domain, identifier, models, indices, relay, ModelKind::Relay)?;
-    graph.add_edge(relay, source, EdgeKind::RequiredBy);
-    graph.add_edge(source, relay, EdgeKind::CorrelationTimeout);
+    expect_kind(domain, identifier, models, indices, relay, ModelKind::Relay)?;
     Ok(())
 }
 

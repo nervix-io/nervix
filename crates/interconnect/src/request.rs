@@ -760,7 +760,8 @@ impl HttpsListenerInstallation {
     }
 }
 
-/// Opens progress delivery after this receiver installed the addressed clock authority.
+/// Opens progress delivery after this receiver installed the addressed clock authority. A receiver
+/// sends each request once; only a failure on the way sends it again.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DomainClockAttachRequest {
     pub domain_id: DomainName,
@@ -771,13 +772,23 @@ pub struct DomainClockAttachRequest {
     pub authority: ClusterNodeIdentity,
 }
 
-/// The addressed authority's evaluation of one receiver attachment.
+/// The addressed authority's answer to one receiver attachment. Every answer but `Registered` is
+/// final for the request, and `Registered` asks nothing more of the receiver either.
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DomainClockAttachReceipt {
+    /// The authority delivers the addressed clock's progress to the receiver.
     Accepted,
+    /// The request names a revision the authority has not installed yet. The authority keeps it
+    /// and accepts it once it installs that revision with the addressed clock; the first progress
+    /// is the receiver's confirmation.
+    Registered,
+    /// The request names another node than the authenticated sender.
     ForeignTarget,
-    UnavailableTarget,
+    /// A newer run of the receiver's node is attached or kept.
+    SupersededTarget,
+    /// The authority does not hold, or no longer holds, the addressed authority fence.
     SupersededAuthority,
+    /// The installed revision precedes the one the authority requires.
     StaleRevision,
 }
 
