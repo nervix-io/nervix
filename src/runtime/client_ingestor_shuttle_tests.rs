@@ -285,7 +285,7 @@ fn start_endpoint(window: usize) -> StartedEndpoint {
         attachments: IndexMap::with_hasher(RandomState::default()),
         cursor: 0,
         window_used: 0,
-        in_worker: None,
+        in_intake: None,
         gauges: Arc::new(PublishedClientGauges::default()),
         published: ClientIngestorGauges::default(),
     };

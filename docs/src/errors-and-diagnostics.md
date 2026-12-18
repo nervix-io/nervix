@@ -2104,7 +2104,7 @@ partitions; every partition needs room for at least one branch`. `CREATE PARAMET
 `ALTER PARAMETRIZER ... SET PARTITIONS` and `ALTER PARAMETRIZER ... SET MAX BRANCHES` meet it alike,
 since registry validation reads the declaration they leave. An automatic inherited count is
 observed after the commit and is never refused; see
-[Inherited Partitions](./partitioning.md#the-branch-maximum-of-an-observed-count).
+[Inherited Partitions](./partitioned-branches.md#the-branch-maximum-of-an-observed-count).
 
 `ALTER PARAMETRIZER <parametrizer> SET PARTITIONS <n>` to a count other than the current one, while the
 parametrizer's previous partition count still has keys to move, is refused before anything is
