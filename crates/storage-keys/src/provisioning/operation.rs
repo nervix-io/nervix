@@ -237,13 +237,14 @@ impl Provisioner {
 /// Read the metadata secret a file holds as standard base64 of its 32 bytes, optionally followed
 /// by one line ending, as the key document's metadata secret file does.
 pub async fn read_secret_file(path: &Path) -> Result<SecretBytes<SECRET_LEN>, ProvisioningError> {
-    resolve(SecretSource::File(path.to_path_buf()))
-        .await
-        .map_err(|report| {
+    match resolve(SecretSource::File(path.to_path_buf())).await {
+        Ok(secret) => Ok(secret),
+        Err(report) => {
             let class = *report.current_context();
-            report.change_context(ProvisioningError::SecretFile {
+            Err(report.change_context(ProvisioningError::SecretFile {
                 path: path.to_path_buf(),
                 class,
-            })
-        })
+            }))
+        }
+    }
 }

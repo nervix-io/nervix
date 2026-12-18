@@ -79,9 +79,12 @@ pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024;
 )]
 const DOCUMENT_FRAME_BYTES: usize = 512;
 
-/// The base64 text of `bytes` bytes, padded.
+/// The padded base64 text of `bytes` bytes, as the maintained implementation measures it.
 const fn base64_len(bytes: usize) -> usize {
-    bytes.div_ceil(3) * 4
+    match base64::encoded_len(bytes, true) {
+        Some(length) => length,
+        None => panic!("a bound of a few KiB has a base64 length"),
+    }
 }
 
 /// The largest document the encoder writes: three names of which every byte may be escaped as two,
@@ -482,10 +485,13 @@ impl WrappedMetadata {
     pub async fn read(path: &Path) -> Result<Self, WrappedMetadataError> {
         let limit = u64::try_from(MAX_DOCUMENT_BYTES)
             .assured("the 16 KiB document bound fits every integer width");
-        let read = read_document_file(path, limit).await.map_err(|report| {
-            let class = *report.current_context();
-            report.change_context(WrappedMetadataError::Unreadable { class })
-        })?;
+        let read = match read_document_file(path, limit).await {
+            Ok(read) => read,
+            Err(report) => {
+                let class = *report.current_context();
+                return Err(report.change_context(WrappedMetadataError::Unreadable { class }));
+            }
+        };
         match read {
             DocumentRead::TooLarge { length, .. } => {
                 Err(Report::new(WrappedMetadataError::TooLarge { length }))

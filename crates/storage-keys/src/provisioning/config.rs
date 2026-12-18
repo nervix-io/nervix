@@ -158,12 +158,13 @@ impl ProvidersConfig {
     /// Read and validate the configuration file at `path`, reading at most one byte beyond the
     /// byte limit of `limits`, the key document's bounds.
     pub async fn read(path: &Path, limits: &DocumentLimits) -> Result<Self, ProvidersConfigError> {
-        let read = read_document_file(path, limits.max_document_bytes)
-            .await
-            .map_err(|report| {
+        let read = match read_document_file(path, limits.max_document_bytes).await {
+            Ok(read) => read,
+            Err(report) => {
                 let class = *report.current_context();
-                report.change_context(ProvidersConfigError::Unreadable { class })
-            })?;
+                return Err(report.change_context(ProvidersConfigError::Unreadable { class }));
+            }
+        };
         match read {
             DocumentRead::TooLarge { length, limit } => {
                 Err(Report::new(ProvidersConfigError::TooLarge {
@@ -226,16 +227,19 @@ impl ProvidersConfig {
                         key: key.clone(),
                     }));
                 };
-                let local = LocalAuthority::read(provider.clone(), key.clone(), source.clone())
-                    .await
-                    .map_err(|report| {
+                let read =
+                    LocalAuthority::read(provider.clone(), key.clone(), source.clone()).await;
+                let local = match read {
+                    Ok(local) => local,
+                    Err(report) => {
                         let class = *report.current_context();
-                        report.change_context(LookupError::Unavailable {
+                        return Err(report.change_context(LookupError::Unavailable {
                             provider: provider.clone(),
                             key: key.clone(),
                             class,
-                        })
-                    })?;
+                        }));
+                    }
+                };
                 Ok(Authority::Local(local))
             }
         }
