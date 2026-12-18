@@ -643,6 +643,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "turmoil"))]
     fn supplied() -> NodeProperties {
         NodeProperties {
             architecture: PropertyText::new("aarch64").assured("short printable text"),

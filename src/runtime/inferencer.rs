@@ -989,7 +989,7 @@ mod tests {
     };
 
     use nervix_crypto::provider::ModuleMode;
-    use nervix_execution::{Cancelled, Executor, MemoryClass};
+    use nervix_execution::{Executor, MemoryClass};
     use nervix_models::{
         InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
         InferencerTensorRepresentation, InferencerTensorSchema, ParseAsType,
@@ -1185,6 +1185,7 @@ mod tests {
     #[cfg(not(any(feature = "shuttle", feature = "loom")))]
     #[nervix_primitives::test]
     async fn cancelling_the_read_ahead_stops_before_the_next_read_and_releases_its_charge() {
+        use nervix_execution::Cancelled;
         use nervix_primitives::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
