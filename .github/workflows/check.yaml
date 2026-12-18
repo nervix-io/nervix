@@ -2085,6 +2085,10 @@ jobs:
         if: contains(github.event.pull_request.labels.*.name, 'extra-runners')
         run: just coverage-ci-selection
 
+      - name: Build parallelism validation and test archive sizing
+        if: contains(github.event.pull_request.labels.*.name, 'extra-runners')
+        run: just coverage-parallelism-runner
+
       - name: Web console wasm-bindgen CLI
         if: contains(github.event.pull_request.labels.*.name, 'extra-runners')
         run: just coverage-wasm-bindgen
@@ -2256,6 +2260,7 @@ jobs:
             target/kache-ci/python.lcov
             target/connector-matrix/python.lcov
             target/ci-selection/python.lcov
+            target/parallelism/python.lcov
             target/wasm-bindgen-coverage/python.lcov
             target/chaos-binding-coverage/python.lcov
             target/client-suites/python.lcov

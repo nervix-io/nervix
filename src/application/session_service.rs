@@ -389,6 +389,9 @@ pub(in crate::application) fn create_registry_error_response(
             format!("{err:#}"),
             find_identifier_span(query, &ModelName::from(client)),
         ),
+        RegistryError::WindowRouteLower { .. } => {
+            failed_at(format!("{err:#}"), find_identifier_span(query, model_id))
+        }
         RegistryError::LowerRouteParametrization { .. }
         | RegistryError::CompileRouteParametrization { .. } => failed_at(format!("{err:#}"), None),
         _ => failed_at(format!("{err}"), None),
@@ -2177,6 +2180,39 @@ mod tests {
             String::new(),
         );
         assert_eq!(choices_for(&pace), Err(ChoiceStatus::MissingContext));
+    }
+
+    #[test]
+    fn window_output_diagnostic_keeps_cause_and_model_span() {
+        use nervix_models::{ConversionFunction, RelayName};
+        use nervix_vm::{FrontendError, FrontendErrorKind, window::WindowAggregateError};
+
+        let query = "CREATE WINDOW PROCESSOR hourly_total";
+        let domain = DomainName::parse("default").assured("default is a valid domain name");
+        let identifier = named("hourly_total");
+        let error = error_stack::Report::new(FrontendError {
+            span: (0..0).into(),
+            kind: FrontendErrorKind::MissingConversionTarget {
+                function: ConversionFunction::Parse,
+            },
+        })
+        .change_context(WindowAggregateError::LowerExpression)
+        .change_context(RegistryError::WindowRouteLower {
+            domain: domain.clone(),
+            processor: identifier.clone(),
+            route: RelayName::parse("summaries").assured("summaries is a valid relay name"),
+        });
+        let response = create_registry_error_response(query, &domain, &identifier, &error);
+
+        assert!(!response.succeeded());
+        assert!(response.message.starts_with(
+            "model 'hourly_total' in domain 'default' is invalid: window output 'summaries' is \
+             invalid:"
+        ));
+        assert!(response.message.contains("Write PARSE::<I64>(...)"));
+        assert_eq!(response.diagnostics.len(), 1);
+        assert_eq!(response.diagnostics[0].span, Some(24..36));
+        assert_eq!(response.diagnostics[0].message, response.message);
     }
 
     #[test]

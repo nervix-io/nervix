@@ -6,7 +6,14 @@ version = "0.0.0"
 
 # The client suite check types the language-level suites with mypy, and pytest types their tests.
 [dependency-groups]
-dev = ["mypy==2.4.1", "pytest==9.2.0"]
+dev = [
+  "dockerfile==3.4.0",
+  "mypy==2.4.1",
+  "pytest==9.2.0",
+  "pyyaml==6.0.3",
+  "tree-sitter==0.25.2",
+  "tree-sitter-bash==0.25.1",
+]
 
 [tool.uv]
 package = false

@@ -65,18 +65,13 @@ impl<'a> WindowOutputSchema<'a> {
         context: ModelValidationContext<'_, '_>,
         output: &ProcessorOutput,
     ) -> error_stack::Result<SpannedNode<WindowAggregateProgram>, RegistryError> {
-        match lower_window_assignments(&output.construction, self) {
-            Ok(aggregate) => Ok(aggregate),
-            Err(error) => {
-                // InvalidModel carries the established command diagnostic and retains the VM report.
-                let reason = format!("window output '{}' is invalid: {error:#}", output.relay);
-                Err(error.change_context(RegistryError::InvalidModel {
-                    domain: context.domain.as_str().to_owned(),
-                    identifier: context.identifier.as_str().to_owned(),
-                    reason,
-                }))
+        lower_window_assignments(&output.construction, self).change_context_lazy(|| {
+            RegistryError::WindowRouteLower {
+                domain: context.domain.clone(),
+                processor: context.identifier.clone(),
+                route: output.relay.clone(),
             }
-        }
+        })
     }
 }
 
