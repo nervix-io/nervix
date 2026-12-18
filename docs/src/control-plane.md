@@ -328,9 +328,11 @@ Within a transaction, each consecutive run of model mutations can mix `CREATE`,
 `ALTER SCHEMA`, `ALTER WIRE ... SCHEMA`, `ALTER RELAY`, `ALTER JUNCTION`, `ALTER DEDUPLICATOR`,
 `ALTER REORDERER`, `ALTER <CONNECTOR> <ENTITY> EMITTER`, `ALTER <CONNECTOR> <ENTITY> INGESTOR`, `ALTER REINGESTOR`,
 `ALTER GENERATOR`, `ALTER PLACEMENT`, `ALTER CLIENT`, and `DROP`. Nervix applies that run as one registry
-mutation: all operations are evaluated in written order against one candidate model map, the
-complete domain graph is revalidated, and one atomic storage batch persists the base-to-final
-result. Drop/recreate and multi-ALTER sequences are therefore classified jointly; cancelling
+mutation: all operations are applied in written order to one candidate model map, the complete
+domain graph is built and validated once, from the result, and one atomic storage batch persists the
+base-to-final result. The order of the operations never decides whether that graph is accepted.
+[Transaction Quiescence](./transaction-quiescence.md#from-accepted-operations-to-execution-steps)
+states which checks follow the written order. Drop/recreate and multi-ALTER sequences are therefore classified jointly; cancelling
 changes can produce a no-op. A drop that the base-to-final diff keeps is a hard operation: it is
 `DYNAMIC`, every node destroys the dropped entity at once with what it holds, and the answer reports
 what was discarded, as the drop statements in the [Plexus Overview](plexus-overview.md) describe.

@@ -11,10 +11,10 @@ use meticulous::ResultExt as _;
 use nervix_models::{
     AckMode, AlterEmitter, AlterJunction, AlterProcessorOperation, AlterRelay, AlterRelayOperation,
     AlterSchema, AlterSchemaError, AlterSchemaOperation, AlterWireSchema, AlterWireSchemaOperation,
-    ClientName, ClusterNodeName, CodecWireFormat, CreateWireSchema, DropModel, EmitterName,
-    FlushPolicy, IngestorName, JsonType, MaterializedRelayState, NodeParametrization, ParseAsType,
-    ProcessorInputs, ProcessorOutputs, QuiesceLevel, RelayName, SchemaField, SchemaName,
-    WireSchemaField,
+    ClientName, ClusterNodeName, CodecWireFormat, CreateIngestor, CreateJunction, CreateRelay,
+    CreateSchema, CreateWireSchema, DropModel, EmitterName, FlushPolicy, IngestorName, JsonType,
+    MaterializedRelayState, NodeParametrization, ParseAsType, ProcessorInputs, ProcessorOutputs,
+    QuiesceLevel, RelayName, SchemaField, SchemaName, WireSchemaField,
 };
 use nonzero_ext::nonzero;
 

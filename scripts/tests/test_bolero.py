@@ -368,6 +368,7 @@ class InventoryTests(unittest.TestCase):
             "scheduled-units",
             "domain-writes",
             "execution-revision-units",
+            "registry-model-run-order",
             "branch-partition-hops",
             "registry-graph-loops",
             "registry-entity-hold-order",
