@@ -225,10 +225,10 @@ Feature: Emitter instances follow the partitions they serve
     And the keys the observed broker received came from at least 2 destination partitions
     And the observed broker does not receive a payload within "500ms"
 
-    # The four tenants fall into partitions 0, 3, 1 and 2 of the parametrizer. PARTITION FROM BRANCH
-    # writes them to destination partitions 0, 0, 1 and 2, and the producer's key routing of KEY
-    # sends them to partitions 0, 2, 1 and 0, so in both forms two tenants interleave in one
-    # destination partition while the others use the rest of the topic.
+    # The keys eta, acme, beta and lambda fall into partitions 0, 3, 1 and 2 of the parametrizer.
+    # PARTITION FROM BRANCH writes them to destination partitions 0, 0, 1 and 2, and the producer's
+    # key routing of KEY sends them to partitions 0, 2, 1 and 0, so in both forms two branches
+    # interleave in one destination partition while the others use the rest of the topic.
     Examples:
       | nodes | owners | routing               |
       | 1     | 1      | PARTITION FROM BRANCH |
