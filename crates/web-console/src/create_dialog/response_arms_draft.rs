@@ -13,9 +13,12 @@
     nervix::layer(edge, reason = "owns the edges boundary declared above")
 )]
 
-use error_stack::Report;
+use error_stack::{Context, Report};
 use meticulous::OptionExt as _;
-use nervix_models::{HttpResponseArm, HttpResponseOutcome, HttpResponseRules, HttpStatusPattern};
+use nervix_models::{
+    HttpResponseArm, HttpResponseOutcome, HttpResponseRules, HttpResponseRulesError,
+    HttpStatusPattern,
+};
 use thiserror::Error;
 
 /// One `ON RESPONSE <statuses> <outcome>` arm as a form edits it: its statuses as the author types
@@ -28,24 +31,26 @@ pub(super) struct ResponseArmDraft {
 
 impl ResponseArmDraft {
     /// The arm, `position` counted from 1 as the statement writes it. The statuses are read only by
-    /// the vocabulary's status pattern parser, one comma-separated piece at a time.
-    fn build(
+    /// the vocabulary's status pattern parser, one comma-separated piece at a time; `refusal` makes
+    /// the context the form reports a wrong arm in.
+    fn build<C: Context>(
         &self,
         position: usize,
-    ) -> error_stack::Result<HttpResponseArm, ResponseArmsDraftError> {
-        let outcome = self
-            .outcome
-            .ok_or_else(|| Report::new(ResponseArmsDraftError::Outcome { arm: position }))?;
+        refusal: &impl Fn(ResponseArmsDraftError) -> C,
+    ) -> error_stack::Result<HttpResponseArm, C> {
+        let outcome = self.outcome.ok_or_else(|| {
+            Report::new(refusal(ResponseArmsDraftError::Outcome { arm: position }))
+        })?;
         let written = self.statuses.trim();
         let mut statuses = Vec::new();
         if !written.is_empty() {
             for piece in written.split(',') {
                 let text = piece.trim();
                 let pattern = text.parse::<HttpStatusPattern>().map_err(|error| {
-                    error.change_context(ResponseArmsDraftError::Status {
+                    error.change_context(refusal(ResponseArmsDraftError::Status {
                         arm: position,
                         text: text.to_owned(),
-                    })
+                    }))
                 })?;
                 statuses.push(pattern);
             }
@@ -131,22 +136,26 @@ impl ResponseArmsDraft {
         self.arms.push(ResponseArmDraft::default());
     }
 
-    /// The arms, each parsed and the whole list held to the vocabulary's rules.
-    pub(super) fn build(&self) -> error_stack::Result<HttpResponseRules, ResponseArmsDraftError> {
+    /// The arms, each parsed and the whole list held to the vocabulary's rules. A wrong arm is
+    /// reported in the context `refusal` makes of it, so the form names the arm and what is wrong.
+    pub(super) fn build<C: Context>(
+        &self,
+        refusal: impl Fn(ResponseArmsDraftError) -> C,
+    ) -> error_stack::Result<HttpResponseRules, C> {
         let mut arms = Vec::with_capacity(self.arms.len());
         for (index, arm) in self.arms.iter().enumerate() {
             let position = index
                 .checked_add(1)
                 .assured("a vector holds fewer than usize::MAX arms");
-            arms.push(arm.build(position)?);
+            arms.push(arm.build(position, &refusal)?);
         }
         let rules = HttpResponseRules {
             arms,
             any: self.any,
         };
         if let Err(error) = rules.validate() {
-            let context = ResponseArmsDraftError::Rules(error.current_context().clone());
-            return Err(error.change_context(context));
+            let refused = ResponseArmsDraftError::refusing(error.current_context());
+            return Err(error.change_context(refusal(refused)));
         }
         Ok(rules)
     }
@@ -161,6 +170,7 @@ impl From<&HttpResponseRules> for ResponseArmsDraft {
     }
 }
 
+/// What is wrong with one arm of the form, named by the arm's position counted from 1.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub(super) enum ResponseArmsDraftError {
     #[error("ON RESPONSE arm {arm}: choose what the answer means")]
@@ -170,8 +180,40 @@ pub(super) enum ResponseArmsDraftError {
          4xx"
     )]
     Status { arm: usize, text: String },
-    #[error("{0}")]
-    Rules(nervix_models::HttpResponseRulesError),
+    #[error("ON RESPONSE: '{pattern}' is not an HTTP status from 100 to 599")]
+    NotAStatus { pattern: String },
+    #[error("ON RESPONSE arm {arm}: name at least one status")]
+    NoStatus { arm: usize },
+    #[error(
+        "ON RESPONSE arm {arm}: '{pattern}' can never match, arm {covered_by} already names it"
+    )]
+    Unreachable {
+        pattern: String,
+        arm: usize,
+        covered_by: usize,
+    },
+}
+
+impl ResponseArmsDraftError {
+    /// The form's reading of the vocabulary's refusal of a list whose statuses all parsed: which
+    /// arm is wrong, and why.
+    fn refusing(refusal: &HttpResponseRulesError) -> Self {
+        match refusal {
+            HttpResponseRulesError::NoStatus { arm } => Self::NoStatus { arm: *arm },
+            HttpResponseRulesError::Unreachable {
+                pattern,
+                arm,
+                covered_by,
+            } => Self::Unreachable {
+                pattern: pattern.clone(),
+                arm: *arm,
+                covered_by: *covered_by,
+            },
+            HttpResponseRulesError::NotAStatus { pattern } => Self::NotAStatus {
+                pattern: pattern.clone(),
+            },
+        }
+    }
 }
 
 #[cfg(test)]
@@ -182,8 +224,7 @@ pub(super) enum ResponseArmsDraftError {
 mod tests {
     use meticulous::ResultExt as _;
     use nervix_models::{
-        HttpResponseArm, HttpResponseOutcome, HttpResponseRules, HttpResponseRulesError,
-        HttpStatusPattern,
+        HttpResponseArm, HttpResponseOutcome, HttpResponseRules, HttpStatusPattern,
     };
 
     use super::{ResponseArmDraft, ResponseArmsDraft, ResponseArmsDraftError};
@@ -191,7 +232,7 @@ mod tests {
     #[test]
     fn a_new_form_starts_with_successes_ok_and_every_other_answer_retried() {
         let rules = ResponseArmsDraft::default()
-            .build()
+            .build(|refused| refused)
             .verified("the starting arms name one valid hundred");
         assert_eq!(rules.option_value(), "2xx OK ON RESPONSE ANY RETRY");
     }
@@ -212,7 +253,7 @@ mod tests {
             any: HttpResponseOutcome::Refused,
         };
         let rules = draft
-            .build()
+            .build(|refused| refused)
             .verified("both arms name valid, reachable statuses");
         assert_eq!(
             rules,
@@ -233,7 +274,12 @@ mod tests {
                 any: HttpResponseOutcome::Refused,
             }
         );
-        assert_eq!(ResponseArmsDraft::from(&rules).build().ok(), Some(rules));
+        assert_eq!(
+            ResponseArmsDraft::from(&rules)
+                .build(|refused| refused)
+                .ok(),
+            Some(rules)
+        );
     }
 
     #[test]
@@ -245,12 +291,13 @@ mod tests {
         });
         assert_eq!(
             draft
-                .build()
-                .map_err(|error| error.current_context().clone()),
+                .build(|refused| refused)
+                .map_err(|error| error.current_context().to_string()),
             Err(ResponseArmsDraftError::Status {
                 arm: 2,
                 text: "teapot".to_owned(),
-            })
+            }
+            .to_string())
         );
 
         draft.arms[1] = ResponseArmDraft {
@@ -259,9 +306,9 @@ mod tests {
         };
         assert_eq!(
             draft
-                .build()
-                .map_err(|error| error.current_context().clone()),
-            Err(ResponseArmsDraftError::Outcome { arm: 2 })
+                .build(|refused| refused)
+                .map_err(|error| error.current_context().to_string()),
+            Err(ResponseArmsDraftError::Outcome { arm: 2 }.to_string())
         );
 
         draft.arms[1] = ResponseArmDraft {
@@ -270,15 +317,14 @@ mod tests {
         };
         assert_eq!(
             draft
-                .build()
-                .map_err(|error| error.current_context().clone()),
-            Err(ResponseArmsDraftError::Rules(
-                HttpResponseRulesError::Unreachable {
-                    pattern: "204".to_owned(),
-                    arm: 2,
-                    covered_by: 1,
-                }
-            ))
+                .build(|refused| refused)
+                .map_err(|error| error.current_context().to_string()),
+            Err(ResponseArmsDraftError::Unreachable {
+                pattern: "204".to_owned(),
+                arm: 2,
+                covered_by: 1,
+            }
+            .to_string())
         );
 
         draft.arms[1] = ResponseArmDraft {
@@ -287,11 +333,9 @@ mod tests {
         };
         assert_eq!(
             draft
-                .build()
-                .map_err(|error| error.current_context().clone()),
-            Err(ResponseArmsDraftError::Rules(
-                HttpResponseRulesError::NoStatus { arm: 2 }
-            ))
+                .build(|refused| refused)
+                .map_err(|error| error.current_context().to_string()),
+            Err(ResponseArmsDraftError::NoStatus { arm: 2 }.to_string())
         );
     }
 }

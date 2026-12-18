@@ -410,10 +410,7 @@ impl EmitterDestinationDraft {
     }
 
     fn http_entity(&self) -> error_stack::Result<EmitterEntity, EmitterDraftError> {
-        let responses = self.responses.build().map_err(|error| {
-            let context = EmitterDraftError::ResponseArms(error.current_context().clone());
-            error.change_context(context)
-        })?;
+        let responses = self.responses.build(EmitterDraftError::ResponseArms)?;
         Ok(EmitterEntity::Http(vocabulary::HttpEmitter::Request(
             vocabulary::HttpRequestEmitter {
                 mode: self.publication.http()?,

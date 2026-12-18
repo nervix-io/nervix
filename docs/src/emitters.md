@@ -839,12 +839,11 @@ An HTTP/1.1 response head may carry at most 100 fields in 417,792 bytes, and an 
 list stays under 16,384 bytes as HTTP/2 counts it, 32 bytes for each field beside its name and
 value; each interim and final head is held to them. Malformed headers or
 final framing, a status above `599` and any exceeded bound fail the attempt, even when the final
-status line says `200`. Complete valid final `200`–`299` headers deliver the
-record, including `202` and `204`; a stalled or failed body after those headers does not reverse
-delivery. The emitter never waits for a body or uses bodies and trailers as graph data.
-
-Every other final status is judged by the statement's `ON RESPONSE` arms, as
-[HTTP response arms](#http-response-arms) describes. DNS, connection, TLS, send, timeout,
+status line says `200`. Complete valid final headers are judged by the statement's `ON RESPONSE`
+arms, as [HTTP response arms](#http-response-arms) describes, every `2xx` included: a status the
+arms call `OK`, such as `202` or `204` under `ON RESPONSE 2xx OK`, delivers the record, and a
+stalled or failed body after those headers does not reverse delivery. The emitter never waits for a
+body or uses bodies and trailers as graph data. DNS, connection, TLS, send, timeout,
 malformed response and loss before complete final headers are infrastructure failures, retried like
 an answer the arms call `RETRY`, and so are a declared proxy that cannot be reached and a tunnel
 the proxy refuses. A redirect the client does not follow is judged by its own status. Diagnostics
@@ -5476,7 +5475,7 @@ out the additional mode- and transport-specific duplicate and loss conditions.
 | Syslog COLLECTOR | Retry after a connection or write failure, including a partial frame write or timeout; lost upstream ACK or attached sibling failure can repeat an accepted frame | Local socket acceptance and flush do not establish remote receipt or durable storage; UDP can lose datagrams | None |
 | Sentry | Retry after an ambiguous HTTP result, which sends the same envelope and `event_id` again; lost ACK; or attached sibling failure | Any failure after detached relay acceptance; an accepted event can still be subject to Sentry service policy | None |
 | OTEL | Retry after an ambiguous Export result, which resends the same request bytes; lost ACK; or attached sibling failure | Any failure after detached relay acceptance; `partial_success` acknowledges the whole request, so receiver-rejected records in that response are lost | None |
-| HTTP | Retry after a lost response, failed connection, or timeout following an endpoint that applied the request; a lost ACK or attached sibling failure | Any failure after detached relay acceptance; a `2xx` delivers on its headers, so an endpoint that later fails its own processing loses the record | None; the endpoint can deduplicate by a stable key the codec writes into the body |
+| HTTP | Retry after a lost response, failed connection, or timeout following an endpoint that applied the request; a lost ACK or attached sibling failure | Any failure after detached relay acceptance; a status its `ON RESPONSE` arms call `OK` delivers on its headers, so an endpoint that later fails its own processing loses the record | None; the endpoint can deduplicate by a stable key the codec writes into the body |
 | ClickHouse | `ON LOST IN FLIGHT RESEND` can repeat rows after an insert starts uploading and loses its result. A lost upstream ACK or attached sibling failure can also lead to a retry. | `ASSUME DELIVERED` acknowledges rows ClickHouse may have missed. `FAIL` sends uncertain rows to the error arms. Detached relay acceptance can precede a later delivery failure. | None |
 | Postgres | Retry after an ambiguous transaction result, lost ACK, or attached sibling failure | Any failure after detached relay acceptance; a committed insert can survive a crash before Nervix observes success | `ON CONFLICT` |
 | MySQL | Retry after an ambiguous transaction result, lost ACK, or attached sibling failure | Any failure after detached relay acceptance; a committed insert can survive a crash before Nervix observes success | `ON CONFLICT` |

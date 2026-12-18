@@ -664,10 +664,7 @@ impl IngestorEntityDraft {
 
     /// The `ON RESPONSE` arms of an HTTP request ingestor, refused by the arm that is wrong.
     fn responses(&self) -> error_stack::Result<HttpResponseRules, IngestorEntityDraftError> {
-        self.responses.build().map_err(|error| {
-            let context = IngestorEntityDraftError::ResponseArms(error.current_context().clone());
-            error.change_context(context)
-        })
+        self.responses.build(IngestorEntityDraftError::ResponseArms)
     }
 
     fn required(

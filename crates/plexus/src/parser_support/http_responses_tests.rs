@@ -228,3 +228,38 @@ fn alter_restates_the_whole_list_of_arms() {
         assert!(parse_statement(statement).is_err(), "{statement}");
     }
 }
+
+/// Every valid arm list, written into either HTTP statement as its canonical text, reads back as
+/// the same list, and judges every status a service can answer with by the first arm naming it,
+/// or by the `ANY` arm where none does.
+#[test]
+fn bolero_arm_lists_read_back_and_judge_each_status_by_the_first_arm_naming_it() {
+    bolero::check!()
+        .with_iterations(256)
+        .with_max_len(256)
+        .for_each(|bytes: &[u8]| {
+            let mut arbitrary =
+                nervix_arbitrary::Arbitrary::new(bytes, nervix_arbitrary::Domain::Plexus);
+            let rules = arbitrary.http_response_rules();
+            assert_eq!(rules.validate().ok(), Some(()), "{rules:?}");
+            let canonical = rules.to_canonical_plexus();
+            for writer in &WRITERS {
+                assert_eq!(writer.rules(&canonical), rules, "{canonical}");
+            }
+            for status in nervix_models::HTTP_LOWEST_STATUS..=nervix_models::HTTP_HIGHEST_STATUS {
+                let first = rules
+                    .arms
+                    .iter()
+                    .find(|arm| arm.statuses.iter().any(|pattern| pattern.matches(status)));
+                let expected = match first {
+                    Some(arm) => arm.outcome,
+                    None => rules.any,
+                };
+                assert_eq!(
+                    rules.outcome_of(status),
+                    expected,
+                    "{status} under {canonical}"
+                );
+            }
+        });
+}
