@@ -5,7 +5,7 @@
 //! - **Owns.** The [`WrappingAuthority`] trait, its refusals, the secret an authority generates and
 //!   the [`Authority`] that dispatches to each supported kind.
 //! - **Depends on.** The crypto boundary's randomness and fixed-width secrets, the wrapped
-//!   document's records and the local authority.
+//!   document's records and the local and Azure authorities.
 //! - **Must not know.** Documents on disk, configuration files, command lines or runtime policy.
 //!
 //! A key service joins by implementing [`WrappingAuthority`] and a variant of [`Authority`]; the

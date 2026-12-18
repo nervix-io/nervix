@@ -1,6 +1,9 @@
-//! Outside the layer order: an Azure Key Vault emulator and a fixture for the Azure managed
-//! identity endpoint. The TLS front gives the emulator an Entra-shaped challenge and scopes
-//! synthetic callers to the operations their scenario needs.
+//! An isolated Azure Key Vault emulator and a fixture for the Azure managed identity endpoint.
+//!
+//! Outside the layer order: a test harness.
+//! - **Owns.** The pinned vault, its TLS front, provisioned keys and permissions for synthetic callers.
+//! - **Depends on.** The test environment's containers and certificates, and an HTTP client for setup.
+//! - **Must not know.** Nervix provisioning internals, cluster sessions or live Azure credentials.
 
 use std::{io, path::PathBuf, time::Duration};
 

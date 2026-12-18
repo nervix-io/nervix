@@ -5,8 +5,8 @@
 //!
 //! - **Owns.** The commands' arguments, reading the providers configuration and the document to
 //!   rewrap, publishing the result, cancellation by Ctrl-C, and what each command prints.
-//! - **Depends on.** The storage keys provisioning interface and the key document's bounds the node
-//!   settings declare.
+//! - **Depends on.** The storage keys provisioning interface, key document bounds and the CLI's
+//!   resolver configuration for remote authorities.
 //! - **Must not know.** Sessions, servers or licensing: the commands need none of them.
 //!
 //! Ctrl-C cancels a command until its document is complete, and nothing is written then. Once the

@@ -1,4 +1,9 @@
 //! Network configuration shared by the remote authorities of one offline operation.
+//!
+//! Layer: engines and infrastructure.
+//! - **Owns.** The resolver and outbound TLS policy that remote authorities share during an operation.
+//! - **Depends on.** Nervix DNS, outbound TLS and the primitive for initializing shared state once.
+//! - **Must not know.** Provider credentials, wrapping protocols or cluster sessions.
 
 use nervix_dns::{DnsConfiguration, DnsResolver, DnsSettings};
 use nervix_primitives::sync::OnceCell;
