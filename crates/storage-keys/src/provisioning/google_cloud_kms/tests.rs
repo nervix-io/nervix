@@ -871,3 +871,48 @@ fn a_document_names_a_version_exactly_when_its_kind_reports_one() {
         Some(WrappedMetadataError::UnexpectedVersion { .. })
     ));
 }
+
+#[test]
+fn a_document_of_another_kind_carrying_azure_key_vault_members_is_refused() {
+    let secret = SecretBytes::<32>::random();
+    let document = google_document(&secret, version(2));
+    let value: serde_json::Value = serde_json::from_slice(&document.encode()).assured("JSON");
+    let azure_members = [
+        (
+            "tenant",
+            serde_json::json!("b006cc57-2052-4c09-8d66-63d271fe7703"),
+        ),
+        (
+            "kid",
+            serde_json::json!("https://vault.example.test/keys/metadata/0123456789abcdef"),
+        ),
+    ];
+    for (member, written) in &azure_members {
+        let mut google = value.clone();
+        google["authority"][member] = written.clone();
+        assert_eq!(
+            document_refusal(&google),
+            Some(WrappedMetadataError::ForeignMember {
+                kind: AuthorityKind::GoogleCloudKms
+            }),
+            "a Cloud KMS document with {member}"
+        );
+
+        let mut local = value.clone();
+        local
+            .as_object_mut()
+            .verified("an object")
+            .remove("version");
+        local["authority"]["kind"] = serde_json::json!("local");
+        local["authority"]["algorithm"] = serde_json::json!("aes-256-kw");
+        local["authority"]["key"] = serde_json::json!("primary");
+        local["authority"][member] = written.clone();
+        assert_eq!(
+            document_refusal(&local),
+            Some(WrappedMetadataError::ForeignMember {
+                kind: AuthorityKind::Local
+            }),
+            "a local document with {member}"
+        );
+    }
+}
