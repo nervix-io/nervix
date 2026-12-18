@@ -407,7 +407,7 @@ The CLI exits with status `0` once the document is published, `1` when it refuse
 | --- | --- |
 | The output | It exists without `--replace`, its directory does not exist, or it names a directory. |
 | The configuration | It cannot be read, is not valid, exceeds a bound or declares an unsupported kind. |
-| The key | Its provider or name is not declared, or its secret is `source_unreachable`, `access_denied` or `invalid_material`, as a key document's would be. A Vault key is `source_unreachable` when the server cannot be reached or its certificate is not trusted, `access_denied` when Vault refuses the token or the operation, `not_configured` when Vault has no such key or mount, and `invalid_material` when the token file or Vault's answer is not of its form; Vault's own words are reported with it. |
+| The key | Its provider or name is not declared, or its secret is `source_unreachable`, `access_denied` or `invalid_material`, as a key document's would be. A Vault key is `source_unreachable` when the server cannot be reached or its certificate is not trusted, `access_denied` when Vault refuses the token or the operation, as it refuses `encrypt` under a missing key to a token without `create`, `not_configured` when Vault reports no such key or mount, and `invalid_material` when the token file or Vault's answer is not of its form; Vault's own words end the report. |
 | The secret file of `wrap` | It cannot be read, or does not hold the base64 of exactly 32 bytes. |
 | The document of `rewrap` | It is not a valid document, is of another scope than the configuration, names a key the configuration does not declare or that did not wrap it, or fails its binding. |
 

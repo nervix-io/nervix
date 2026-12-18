@@ -94,6 +94,14 @@ const _: () = assert!(SECRET_LEN * 8 == 256);
 const SECRET_BODY_BYTES: usize = 64;
 
 /// The room a `decrypt` request takes: `{"ciphertext":"…"}` around the longest wrapped secret.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "a decrypt request is 17 bytes of JSON around one wrapped secret, which the \
+                  wrapped document bounds at 8 KiB"
+    )
+)]
 const DECRYPT_BODY_BYTES: usize = MAX_WRAPPED_SECRET_BYTES + SECRET_BODY_BYTES;
 
 /// The base64 text of a 32-byte secret, in characters.
