@@ -866,36 +866,36 @@ fn apply_batch_rejects_a_correlation_key_side_whose_construction_does_not_fit_th
     for (case, left, right, side, detail) in [
         (
             "a mistyped field",
-            "INHERIT value",
-            "SET value = right.count",
+            "INHERIT value, count",
+            "INHERIT count SET value = right.count",
             nervix_models::CorrelatorSide::Right,
             "value",
         ),
         (
             "a required field left unset",
-            "SET value = left.value",
+            "INHERIT value, count",
             "INHERIT count",
             nervix_models::CorrelatorSide::Right,
             "value",
         ),
         (
             "the other side's record",
-            "SET value = right.value",
-            "INHERIT value",
+            "INHERIT count SET value = right.value",
+            "INHERIT value, count",
             nervix_models::CorrelatorSide::Left,
             "unavailable in the left side of a correlator key",
         ),
         (
             "the processor input",
-            "INHERIT value",
-            "SET value = input.value",
+            "INHERIT value, count",
+            "INHERIT count SET value = input.value",
             nervix_models::CorrelatorSide::Right,
             "unavailable in the right side of a correlator key",
         ),
         (
             "a sensitive value in a field the key does not declare sensitive",
-            "SET value = left.secret",
-            "INHERIT value",
+            "INHERIT count SET value = left.secret",
+            "INHERIT value, count",
             nervix_models::CorrelatorSide::Left,
             "sensitive",
         ),
@@ -910,7 +910,8 @@ fn apply_batch_rejects_a_correlation_key_side_whose_construction_does_not_fit_th
                   secret STRING SENSITIVE
                 );
                 CREATE SCHEMA event_key (
-                  value STRING
+                  value STRING,
+                  count I64
                 );
                 CREATE RELAY left_events SCHEMA event UNPARAMETRIZED;
                 CREATE RELAY right_events SCHEMA event UNPARAMETRIZED;
@@ -925,7 +926,7 @@ fn apply_batch_rejects_a_correlation_key_side_whose_construction_does_not_fit_th
                   ON CORRELATION TIMEOUT DROP, DROP
                   UNPARAMETRIZED
                   TO correlated_events
-                    SET value = left.value
+                    SET value = left.value, count = left.count
                     FLUSH IMMEDIATE;
                 "#
             ),

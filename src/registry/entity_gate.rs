@@ -728,7 +728,8 @@ mod tests {
             way: "a correlation timeout",
             kind: ModelKind::Correlator,
             node: "CREATE CORRELATOR {name} LEFT FROM {from} RIGHT FROM second_input
-                     CORRELATE WHERE left.k = right.k MATCH EARLIEST MAX TIME 30s
+                     CORRELATE BY SCHEMA rec_key LEFT INHERIT k RIGHT INHERIT k
+                     MATCH EARLIEST MAX TIME 30s
                      ON CORRELATION TIMEOUT SEND TO aside, DROP UNPARAMETRIZED
                      TO other SET k = left.k, v = right.v FLUSH IMMEDIATE;",
             also_reads: &["second_input"],

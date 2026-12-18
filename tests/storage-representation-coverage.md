@@ -69,10 +69,11 @@ Wire-schema generators carry each format's declared types, and codec generators 
 datetimes or bytes. JSON, CBOR and AVRO retain their own wire type enums; CBOR carries its six
 native representation types, and an AVRO array nests its item type, arrays included, to a
 bounded depth. The Model/archive, registry and consensus properties preserve those complete
-values, including inferencer state bindings and their initial expressions, each
+values, including each correlator's key schema with both sides' inheritance and ordered
+assignments, inferencer state bindings and their initial expressions, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action.
-The `NERVIX RANGECAST` registry signature and `raft_b3b8a7c445f84551_`
+The `NERVIX PAIR KEYS` registry signature and `raft_01f7ef49db4d54d6_`
 consensus namespace identify the current Model layout before decoding. The expression generator
 draws each conversion function with and without a written result type. Archive and canonical
 properties compare the complete expression, including the presence of that argument. The Model and canonical
@@ -107,7 +108,7 @@ clauses and properties. `ALTER WINDOW PROCESSOR`, `ALTER CORRELATOR`, `ALTER INF
 `ALTER WASM PROCESSOR` generators draw the changes of the node's own error arms and of a route's.
 The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_b3b8a7c445f84551_` consensus namespace identifies the
+and the `raft_01f7ef49db4d54d6_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -115,7 +116,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_b3b8a7c445f84551_` namespace and `ClusterState` encoding 98
+`raft_01f7ef49db4d54d6_` namespace and `ClusterState` encoding 98
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of

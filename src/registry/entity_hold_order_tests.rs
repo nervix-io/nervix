@@ -412,7 +412,8 @@ fn a_relay_another_node_writes_into_closes_once_the_moved_node_has_drained_howev
             "a correlation timeout",
             ModelKind::Correlator,
             "CREATE CORRELATOR changed LEFT FROM input RIGHT FROM second_input
-               CORRELATE WHERE left.k = right.k MATCH EARLIEST MAX TIME 30s
+               CORRELATE BY SCHEMA rec_key LEFT INHERIT k RIGHT INHERIT k
+               MATCH EARLIEST MAX TIME 30s
                ON CORRELATION TIMEOUT SEND TO aside, DROP UNPARAMETRIZED
                TO other SET k = left.k, v = right.v FLUSH IMMEDIATE;",
             &["input", "second_input"][..],

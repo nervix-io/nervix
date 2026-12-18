@@ -3537,13 +3537,13 @@ stays strict.
 **The graph.** `fixtures/correlator-comparison.plexus` runs in its own domain, `chaos_correlate`.
 Two Kafka ingestors of orders, one that acknowledges, in `MODE ACK PARALLEL MAX 64`, and one in
 `MODE NO ACK`, and a Kafka ingestor of payments in `MODE NO ACK` each read their own topic.
-The fixture uses the record's `branch_name` field as its branch key. The
-correlator `chaos_correlate_settle` pairs an order with a payment of its branch by the key
+The fixture uses the record's `branch_name` field as its branch key. The correlator
+`chaos_correlate_settle` pairs an order with a payment of its branch by the key
 `chaos_correlate_key`: the order inherits its `order_id` and sets `payable = true`, and the payment
 inherits its `order_id` and sets `payable = right.amount / right.units > 0`. It matches `EARLIEST`,
-with a `MAX TIME` of 30 minutes that no record reaches. It writes each pair as one record whose `event_id` names
-both of its records, and a Kafka emitter with an idempotent producer writes the pairs to
-`chaos_correlate_output`.
+with a `MAX TIME` of 30 minutes that no record reaches. It writes each pair as one record whose
+`event_id` names both of its records, and a Kafka emitter with an idempotent producer writes the
+pairs to `chaos_correlate_output`.
 
 **The trigger.** `fixtures/generate-correlator-comparison.jq` writes 30 orders on each of the
 branches `alpha` and `beta`, alternating, under one numbering: the orders of even order numbers go
@@ -3553,8 +3553,8 @@ branch comes a payment of zero units: dividing its amount by its units fails, so
 computed. Each of the twelve such payments arrives while the orders of its branch wait, and every
 order still has a later payment of its own. An image whose correlator takes a failed key or
 comparison for a match pairs the first such payment of a branch with the branch's earliest order,
-and acknowledges every other waiting order of the branch as an extra match. The orders without acknowledgements are lost with that, so their own payments
-find no order. That image also refuses the acknowledgement of every record it pairs, so the source
+and acknowledges every other waiting order of the branch as an extra match. The orders without
+acknowledgements are lost with that, so their own payments find no order. That image also refuses the acknowledgement of every record it pairs, so the source
 that acknowledges reads its orders again, which hides its own losses as Kafka always does, and its
 orders read again wait without a partner, so it never confirms its positions. The red run therefore
 expects `missing-records`, the pairs the lost orders never make, `unexpected-records`, the pair of

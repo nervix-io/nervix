@@ -125,10 +125,11 @@ impl CorrelatorKeying {
             Self::Id => "INHERIT id".to_owned(),
             Self::Value => format!("SET id = {side}.value"),
         };
-        let key = super::test_key_declaration("id_key", &body);
+        let construction = nervix_plexus::parse_route_construction(&body)
+            .assured("fixture key constructions are valid Plexus");
         nervix_models::KeyConstruction {
-            inherit: key.inherit,
-            assignments: key.assignments,
+            inherit: construction.inherit,
+            assignments: construction.assignments,
         }
     }
 }
