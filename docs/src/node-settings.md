@@ -81,7 +81,7 @@ that HTTP connectors may use.
 | `--public-listener-http1-request-head-timeout` | 30 s | Complete HTTP/1 request head |
 | `--public-listener-tls-handshake-timeout` | 10 s | HTTPS, console TLS and gRPC TLS handshake |
 | `--public-listener-io-idle-timeout` | 60 s | Accepted public I/O without read or write byte progress, except while an HTTP endpoint prepares a request's answer |
-| `--listener-accept-retry-delay` | 100 ms | Public and interconnect accepts after a node-local failure |
+| `--listener-accept-retry-delay` | 100 ms | Public, interconnect and ZeroMQ listening socket accepts after a node-local failure |
 | `--public-listener-http1-keepalive` | true | HTTP/1 connection reuse |
 | `--endpoint-http-max-request-body-bytes` | 32 MiB | Complete HTTP endpoint payload, including chunked input |
 | `--endpoint-http-request-body-copy-unit-bytes` | 64 KiB | Body bytes one cooperative unit of a body move copies before it yields, at most 64 KiB |
@@ -150,7 +150,9 @@ bound, not the table, bounds what a request carries.
 HTTP/2 flow control counts the bytes DATA frames carry, not the frames, so a client sending tiny
 frames would cost the listener far more memory than its window. Every nonempty DATA frame shorter
 than 256 bytes therefore counts its shortfall from 256 bytes against the connection's data frame
-budget until the listener reads it, and larger frames give budget back. The budget is
+budget until the listener reads it, and larger frames give budget back. A frame the listener
+discards rather than holds, for a stream it reset or whose request its service stopped reading,
+costs the budget nothing, however many arrive. The budget is
 `--client-session-grpc-server-data-frame-budget-permille` thousandths of `--client-session-grpc-server-connection-receive-window-bytes`, 512 KiB at the
 defaults, and a client that exceeds it is disconnected with `ENHANCE_YOUR_CALM`. Because the budget
 is a share of the window, the frames a client may fill the window with keep the same average size,
@@ -537,18 +539,15 @@ not published, every replica keeps its state, and the next scheduling pass prepa
 again. The initial membership and scheduling pass delays derive from the gossip round. Failure
 detection starts its first health round immediately. Derived values have no independent flag.
 
-Local transaction-application and gate release/engagement retries, a receiver's clock attachment,
-and restore conversion admission have their own
-`--control-plane-*` capabilities. Their defaults are 100ms for transaction application and for
-gate release and engagement, 200ms for a receiver's clock attachment
-(`--control-plane-domain-clock-progress-retry-interval`), and a 30s restore
-conversion wait retried every 50ms. A change to the Raft heartbeat changes none of them.
+Gate release and engagement retries and restore conversion admission have their own
+`--control-plane-*` capabilities. Their defaults are 100ms for gate release and engagement, and a
+30s restore conversion wait retried every 50ms. A change to the Raft heartbeat changes none of them.
 Backups wait for the domain's lease and local alteration guard to become available within each
 cut's budget. After the cut, a section waits for a stream while its owner is live.
 [The Quiesced Cut](backup-and-restore-architecture.md#the-quiesced-cut)
-A clock-progress delivery, a subscription's interest check and a joining node's clock probe that
-fail on the way are sent again on the interconnect's retry back-off instead, as soon as a connection
-can carry them ([Sending A Request Again](./interconnect.md#sending-a-request-again)):
+A clock-progress delivery, a receiver's clock attachment, a subscription's interest check and a
+joining node's clock probe that fail on the way are sent again on the interconnect's retry back-off
+instead, as soon as a connection can carry them ([Sending A Request Again](./interconnect.md#sending-a-request-again)):
 `--control-plane-membership-interval` paces only the membership pass, and `--gossip-interval` only
 gossip and the delays derived from the gossip round.
 Clock authority reassignment wakes on changes in consensus, membership and committed domain
@@ -621,9 +620,9 @@ node's capability line, and changing one requires restarting that node.
 | --- | --- | --- |
 | `--web-console-request-timeout` | 2m | how long a backup download waits for its opening and for each next frame, and a restore for its connection to take a chunk and for its reply once the last chunk was sent |
 | `--web-console-connect-timeout` | 3s | how long the console waits for the answer to its credential check after a connection failed, before it keeps the credentials for the next attempt |
-| `--web-console-retry-backoff` | 250ms | the first wait before the console connects again, and before it repeats a command whose outcome is unknown; each further wait doubles |
+| `--web-console-retry-backoff` | 250ms | the first wait before the console connects again to a node that did not answer, and before it repeats a command whose outcome is unknown, or a command or an upload whose leader may not have confirmed its lease; each further wait doubles |
 | `--web-console-retry-max-backoff` | 5s, at least each first wait | the longest wait those doubling backoffs and the subscription restoration backoff reach |
-| `--web-console-restoration-backoff` | 1s | the first wait before an interrupted subscription tab is restored again, which doubles; the period of the session's retry timer; and the pause before a download or a restore is streamed again |
+| `--web-console-restoration-backoff` | 1s | the first wait before a subscription tab is restored again after a refusal nothing announces the end of, which doubles; and the pause before a download or a restore is streamed again for a cause nothing announces the end of |
 | `--web-console-restore-frame-capacity` | 4 frames | restore frames the browser keeps queued on its connection: 1 MiB at the default 4 MiB session frame |
 
 Every wait is a whole number of milliseconds from 1ms through 24 hours, because browser timers
@@ -680,8 +679,12 @@ not copy them.
 The node detects its properties once, in the [startup preflight](#the-startup-preflight), after
 every check that can refuse it: the CPU model, the GPUs and the ONNX Runtime each in their own
 probe, side by side, each a plain blocking call that holds no CPU permit, because a probe uses
-little CPU and may never return. `--node-property-detection-timeout` (`NERVIX_NODE_PROPERTY_DETECTION_TIMEOUT`,
-a node capability, `30s` by default) bounds how long the preflight waits for them. A probe that
+little CPU and may never return. The three probes are admitted together and handed each to a
+thread of its own before any of them begins: a probe stuck inside the dynamic loader holds the
+loader's locks, which starting a thread waits for, so a probe that began while another still
+waited for its thread could keep the preflight from ever reaching its refusal.
+`--node-property-detection-timeout` (`NERVIX_NODE_PROPERTY_DETECTION_TIMEOUT`, a node capability,
+`30s` by default) bounds how long the preflight waits for them. A probe that
 fails, such as one whose library is not installed, records its property as `undetected` with the
 reason, and the node starts. A probe that has not answered by the timeout refuses the start: a probe
 that never returns is stuck in the operating system, typically opening a library on storage that
@@ -788,8 +791,11 @@ restored from an archive keeps its own UUID and key.
 ## Cluster Licensing
 
 A cluster starts with the embedded free policy, which disables every capability: the catalog's
-`licensing.dummy` and `storage.encryption` are disabled. Licensing never limits base features: it refuses no
-node join, domain creation or restore, so a cluster has only the limits it has without a license.
+`licensing.dummy`, `storage.encryption` and its four external key providers,
+`storage.encryption.vault`, `storage.encryption.aws_kms`, `storage.encryption.google_kms` and
+`storage.encryption.azure_key_vault`, are disabled. Licensing never limits base features: it
+refuses no node join, domain creation or restore, so a cluster has only the limits it has without a
+license.
 Free mode contacts no licensing service, including after restart. [Licensing](licensing.md)
 describes what a license adds and how to obtain one. [Licensing Architecture](licensing-architecture.md)
 explains how the cluster publishes policy, preserves authority through leader changes and
@@ -1034,19 +1040,30 @@ yet. A capability the cluster does not know is left out of the section and count
 `conditions not understood`. `licensing.dummy` changes nothing in Nervix: the free policy disables
 it, and a license whose plan enables it shows that a verified decision reached the cluster.
 `storage.encryption` permits Nervix to protect the state it stores, though no storage feature
-reads it yet; the free policy disables it. A follower marks the leader's incarnation- and
-tenure-bound connectivity observation as reported. Connectivity distinguishes reachable service,
+reads it yet; the free policy disables it. Each of its four external key provider add-ons,
+`storage.encryption.vault`, `storage.encryption.aws_kms`, `storage.encryption.google_kms` and
+`storage.encryption.azure_key_vault`, has a row of its own, granted, removed and kept under a grace
+independently of the others. A use of storage encryption with an external provider needs
+`storage.encryption` and that provider's add-on: `LicensingPolicy::storage_encryption` judges a
+read by the provider that protected the state, a write by the provider selected now, and both also
+by the provider of the metadata secret, all from one published cut. The use is disabled when one of
+them is, permitted until the earliest grace deadline among them when one is permitted only under a
+grace, and enabled otherwise; a provider named twice counts once, and the node's local keys need no
+add-on. A follower marks the leader's incarnation- and tenure-bound connectivity observation as
+reported. Connectivity distinguishes reachable service,
 transport outage and non-retryable service refusal, retaining each outage or refusal's start and
 typed cause. Connectivity grants nothing; a failed request renews no deadline.
 A degraded inspection also reports its decision-verification rejection.
 The command carries the same observation in a typed cluster-license state-inspection envelope
 with one unit and shared Row sections, so applications need not parse display text.
 
-A signed decision that removes `storage.encryption` while the conditions in force enable it starts
-a committed grace period at receipt: the capability stays `permitted` until the start plus the
-signed `transition.capability_removal_grace`, and is disabled from that deadline on; a grace of zero
-disables it at once. A decision that takes it away again while it is still under grace starts no
-second grace. Removing `licensing.dummy`, which nothing uses, takes effect at once. A signed
+A signed decision that removes `storage.encryption` or one of its external key providers while the
+conditions in force enable it starts a committed grace period at receipt: the capability stays
+`permitted` until the start plus the signed `transition.capability_removal_grace`, and is disabled
+from that deadline on; a grace of zero disables it at once. Capabilities one decision removes
+together share one transition and one deadline; a later decision that removes another capability
+starts a transition of its own and moves no running deadline. A decision that takes a capability
+away again while it is still under grace starts no second grace. Removing `licensing.dummy`, which nothing uses, takes effect at once. A signed
 reduction of a cluster quota below existing usage starts a committed grace period at receipt the
 same way, with `transition.quota_reduction_grace`. The current catalog declares no cluster quota, so
 no quota grace starts until a capability's own limit brings one; licensing never limits nodes or
@@ -1134,7 +1151,7 @@ policy from the policy each node has installed.
 | --- | --- | --- |
 | `DOMAIN_DRAIN_TIMEOUT` | 30s | Budget for draining a domain's admitted work |
 | `ENTITY_GATE_DEADLINE` | 30s | Budget for a coordinated entity gate |
-| `REMOTE_ACK_ALIVE_INTERVAL` | 100ms | Report cadence of a retained remote delivery and of held local work; paces retries |
+| `REMOTE_ACK_ALIVE_INTERVAL` | 100ms | Report cadence of a retained remote delivery and of held local work; paces a relay delivery's retries |
 | `REMOTE_ACK_SWEEP_INTERVAL` | 1s | How often a sender applies membership and the admission bound to the remote deliveries and acknowledgements it waits for |
 | `REMOTE_RELAY_TOTAL_TIMEOUT` | 5m | Total remote admission budget: the ceiling of one delivery |
 
@@ -1144,9 +1161,12 @@ admission budget exactly, including its nanoseconds; an assignment that breaks t
 one statement; an invalid combination publishes nothing. None of the three is a liveness timer: a
 remote delivery and an acknowledgement wait for their receiver for as long as membership and the
 transport keep its run, as [Liveness And Deadlines](interconnect.md#liveness-and-deadlines)
-states. A delivery's retries are paced from the alive interval, starting at a quarter of it and
-doubling up to twenty-five of it, 25 milliseconds up to 2.5 seconds at the default; these are
-derivations without flags of their own.
+states. A relay delivery's retries are paced from the alive interval, starting at a quarter of it
+and doubling up to twenty-five of it, 25 milliseconds up to 2.5 seconds at the default; these are
+derivations without flags of their own. The alive interval paces no resend of a report, an outcome
+or an acknowledgement another node needs: such an envelope goes again once a connection to its node
+returns, or after the interconnect's retry back-off while the connection that carried its failure
+stays, as [Sending A Request Again](interconnect.md#sending-a-request-again) describes.
 
 Both domain drain and gate budgets must independently fit every admitted node's shutdown timeout. Parameter transitions capture those capacity claims in their commit fence;
 a concurrently changed claim requires revalidation. A node joining or restarting with insufficient
@@ -1869,7 +1889,8 @@ A control that several services read stays one setting, named for the scope it a
 its help names every service it reaches. The `--public-listener-*` controls are read by the graph
 endpoints, the web console and the observability listener, and the TCP, idle and TLS handshake ones
 also by the session server; `--listener-accept-retry-delay` is read by the public and interconnect
-listeners ([Listener Bounds](#listener-bounds) lists each scope). A shared control is not split into
+listeners and by the listening sockets of ZeroMQ clients ([Listener Bounds](#listener-bounds) lists
+each scope). A shared control is not split into
 one option per consumer, and an option named for one consumer never governs another.
 
 A node that serves native client sessions and graph endpoints over HTTPS shows the rule:

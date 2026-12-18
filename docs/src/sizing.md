@@ -172,10 +172,14 @@ budgets come to a little under half of its memory:
 Client producers and consumers add nothing to these budgets. A producer's credit is held in the
 `intake` pool for each batch it is about to send, and a consumer's deliveries in the `bulk` pool
 until the application settles them, so they wait for room there rather than being refused
-([Client Session Protocol](client-session-protocol.md)). A consumer attached through another node
-holds no window on that node: the node holds at most one delivery the client has not read, at most
-the emitter's batch maximum (`BATCH … MAX SIZE`), outside every pool, so it serves any number of
-such consumers, and their deliveries wait on the emitter's node until each client reads.
+([Client Session Protocol](client-session-protocol.md)). Both show in the node's held memory. A
+credit counts in the `ingest` line of the node serving the producer, and of the node running its
+ingestor when that is another node, until its batch's outcome. A delivery counts once in the
+`emitters` line of the emitter's node until the application settles it. A consumer attached
+through another node holds no window on that node: the node holds at most one delivery the client
+has not read, at most the emitter's batch maximum (`BATCH … MAX SIZE`), outside every pool, so it
+serves any number of such consumers, and their deliveries wait on the emitter's node until each
+client reads.
 
 These are ceilings that admission charges work against, not memory allocated at startup. Graph
 state, engines and thread stacks need memory beside them; the 8 MiB `--execution-thread-stack-bytes`
@@ -308,7 +312,7 @@ its claim until `DROP NODE` removes it, so it counts too.
 
 | Parameter | Default | What the cluster promises |
 | --- | --- | --- |
-| `REMOTE_ACK_ALIVE_INTERVAL` | `100ms` | How often a receiver reports on a remote delivery it retains, and held local work reports the acknowledgements it holds alive; a delivery's retries start at a quarter of it and back off to twenty-five of it |
+| `REMOTE_ACK_ALIVE_INTERVAL` | `100ms` | How often a receiver reports on a remote delivery it retains, and held local work reports the acknowledgements it holds alive; a relay delivery's retries start at a quarter of it and back off to twenty-five of it, while a report or an outcome another node needs goes again when the link to that node returns |
 | `REMOTE_ACK_SWEEP_INTERVAL` | `1s` | How often a sender applies membership and the admission bound to the remote deliveries and acknowledgements it waits for |
 | `REMOTE_RELAY_TOTAL_TIMEOUT` | `5m` | The whole budget of one remote admission, from storing its records to its admission |
 

@@ -792,6 +792,12 @@ impl Runtime {
             .is_some_and(|owners| owners.contains(coordination))
     }
 
+    /// The branch lifecycle checkpoint of the entry point `unit` of `entity` runs, or `None` for a
+    /// node that has no entry point or a domain whose execution is passive.
+    ///
+    /// A running entry point checkpoints its branch record as it stands. An ingestor unit whose
+    /// installed plan keeps it suspended runs no entry point, and its checkpoint is the lifecycle
+    /// the unit kept when its readers stopped.
     pub(super) async fn checkpoint_entrypoint_branch_lifecycle(
         &self,
         domain: &DomainName,
@@ -814,7 +820,17 @@ impl Runtime {
                 return Ok(None);
             }
             if entity.kind == ModelKind::Ingestor {
+                let suspended = execution
+                    .revision
+                    .entrypoints
+                    .ingestor(&IngestorName::from(&entity.identifier), unit)
+                    .is_some_and(|plan| plan.suspended);
                 drop(execution);
+                if suspended {
+                    return self
+                        .suspended_ingestor_branch_lifecycle(domain, entity, unit)
+                        .map(Some);
+                }
                 let key = DomainNodeUnitRef::new(entity.in_domain(domain), unit);
                 if let Some(ingestor) = self.inner.ingestors.get(&key) {
                     ingestor
@@ -892,6 +908,40 @@ impl Runtime {
             payload: encode_branch_lru_snapshot(&entries)
                 .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?,
         }))
+    }
+
+    /// The branch lifecycle of an ingestor unit whose installed plan keeps it suspended.
+    ///
+    /// Its readers stopped when the sources of its inherited parametrizer disagreed on their
+    /// partition count, and nothing changes the lifecycle while the unit is suspended. The unit
+    /// keeps the lifecycle a start of it would restore, which it reads without consuming a copy a
+    /// transfer left for that start; a unit that kept none has no branches.
+    fn suspended_ingestor_branch_lifecycle(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        unit: Unit,
+    ) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
+        let placement = self
+            .state_placement_for_unit(
+                domain,
+                RuntimeStateKind::BranchLru,
+                entity.kind,
+                entity.identifier.clone(),
+                unit,
+                None,
+            )
+            .change_context_lazy(|| OwnershipHandoffError::StatePlacement {
+                kind: entity.kind,
+                identifier: entity.identifier.clone(),
+            })?;
+        let kept = self
+            .restorable_branch_lru_snapshot(&placement)
+            .change_context(OwnershipHandoffError::Persistence)?;
+        match kept {
+            Some(kept) => Ok(kept.snapshot),
+            None => self.empty_ownership_handoff_snapshot(&placement),
+        }
     }
 
     fn ownership_handoff_scheduled_node(
@@ -2223,30 +2273,6 @@ impl Runtime {
         .map(Some)
     }
 
-    /// Send `attempt`, this replica's request to `owner`, until the owner
-    /// answers it. A request that fails on the way is sent again at once when a new connection to
-    /// the owner exists, with no timer while none does, and after the interconnect's shared back-off
-    /// while the connection that carried the failure stays. The owner leaving or its run ending,
-    /// and a failure no later send avoids, such as a damaged transfer, end the retries.
-    pub(super) async fn until_owner_answers<M, T, C, F, Fut>(
-        &self,
-        owner: &ClusterNodeName,
-        mut attempt: F,
-    ) -> error_stack::Result<T, C>
-    where
-        M: nervix_interconnect::InterconnectRequest,
-        C: error_stack::Context,
-        F: FnMut() -> Fut,
-        Fut: Future<Output = error_stack::Result<T, C>>,
-    {
-        // Without a dispatcher the attempt fails at once with its own failure, and nothing can
-        // send it again.
-        let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
-            return attempt().await;
-        };
-        dispatcher.retry::<M>(owner).until_answered(attempt).await
-    }
-
     /// [`Self::request_state_sync_with_deadline`] for a node that decodes the checkpoint at once,
     /// receiving it into one buffer charged to its exact length.
     pub(super) async fn request_state_snapshot_with_deadline(
@@ -2893,6 +2919,7 @@ mod branch_offers;
 mod checkpoint_announcement;
 mod checkpoint_listing;
 mod lifecycle;
+mod owner_requests;
 mod replica_branch_checkpoints;
 mod replica_catch_up;
 mod replica_readiness;
@@ -2920,6 +2947,13 @@ mod inferencer_handoff_tests;
 
 #[cfg(all(test, not(feature = "loom")))]
 mod schedule_installation_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod suspended_ingestor_tests;
 
 #[cfg(test)]
 #[cfg_attr(

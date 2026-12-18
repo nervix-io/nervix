@@ -575,7 +575,7 @@ impl RelayProcessorTemplate {
                         deduplicate_on: deduplicate_on.clone(),
                         max_time: *max_time,
                         compiled_key_program: compiled_key_program.clone().map(Box::new),
-                        keyspace: ReplicatedDeduplicatorState::keyspace(&state),
+                        keyspace: ReplicatedDeduplicatorState::keyspace(&state, incarnation),
                     }
                 }
                 RelayProcessorOperationTemplate::WindowProcessor {

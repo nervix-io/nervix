@@ -434,6 +434,20 @@ impl RunProbes {
         }
     }
 
+    /// What this node's probes say at `now` about the run of `node` that this node follows: the one
+    /// its record names. A node this node does not follow stands [`RunStanding::Unknown`].
+    pub fn followed_standing(
+        &self,
+        node: &ClusterNodeName,
+        now: Instant,
+        interval: Duration,
+    ) -> RunStanding {
+        let Some(member) = self.members.get(node) else {
+            return RunStanding::Unknown;
+        };
+        self.standing(node, member.recorded, now, interval)
+    }
+
     /// The change to the recorded verdict about `run` that its standing at `now` calls for, given
     /// whether the run is recorded lost.
     pub fn ruling(
@@ -535,6 +549,43 @@ mod tests {
             probes.ruled(true, after(start, 10)),
             None,
             "a run already recorded lost needs no other verdict"
+        );
+    }
+
+    #[test]
+    fn the_followed_standing_reads_the_run_the_record_names() {
+        let (mut probes, start) = following();
+        let unfollowed = ClusterNodeName::parse("node-4").expect("the test node name is valid");
+        assert_eq!(
+            probes.followed_standing(&unfollowed, start, INTERVAL),
+            RunStanding::Unknown
+        );
+        assert_eq!(
+            probes.followed_standing(&node(), start, INTERVAL),
+            RunStanding::Unknown,
+            "a run no probe has decided about is not unreachable"
+        );
+        assert!(probes.take(&HealthProbeAnswer::Failed, start));
+        assert_eq!(
+            probes.followed_standing(&node(), start, INTERVAL),
+            probes.stands(start)
+        );
+        assert!(
+            probes
+                .followed_standing(&node(), start, INTERVAL)
+                .is_unreachable()
+        );
+        assert!(probes.take(&answered(7), after(start, 1)));
+        assert_eq!(
+            probes.followed_standing(&node(), after(start, 1), INTERVAL),
+            RunStanding::Answering
+        );
+        let recorded = BTreeMap::from([(node(), Some(ClusterNodeIncarnation::new(8)))]);
+        assert!(probes.follow(&recorded));
+        assert_eq!(
+            probes.followed_standing(&node(), after(start, 1), INTERVAL),
+            RunStanding::Unknown,
+            "a newly recorded run starts unobserved"
         );
     }
 

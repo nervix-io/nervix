@@ -120,6 +120,29 @@ impl MaterializedRelayPublication {
         Ok(())
     }
 
+    /// Visit the route of every branch state of this relay unit in one immutable publication, so
+    /// the owner applies a replica's readiness for the unit to each branch's replication.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the owner applies one replica's readiness switch to each \
+                                   route of one immutable publication; the visit is synchronous \
+                                   and holds no guard")
+    )]
+    pub(in crate::runtime) fn visit_routes(
+        &self,
+        mut visit: impl FnMut(&Arc<StateReplicationRoute>),
+    ) {
+        let routes = self.current.load();
+        for route in routes.values() {
+            visit(route);
+        }
+    }
+
+    /// Whether a copy of any branch state of this relay unit is installed and current.
+    pub(in crate::runtime) fn holds_current_state(&self) -> bool {
+        self.current.load().values().any(|route| route.is_current())
+    }
+
     pub(in crate::runtime) fn states(&self) -> Vec<MaterializedRelayStateRead> {
         let mut states = Vec::new();
         for route in self.current.load().values() {

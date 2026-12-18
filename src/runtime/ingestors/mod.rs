@@ -363,6 +363,7 @@ impl Runtime {
                     shutdown: StdArc::new(shutdown),
                     parametrized: Vec::new(),
                     tasks: Vec::new(),
+                    endpoint_intake: None,
                     domain_offsets: None,
                 },
             );
@@ -404,7 +405,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::runtime::resources::RuntimeResourceError;
+    use crate::{registry::EntrypointPlans, runtime::resources::RuntimeResourceError};
 
     fn named<T>(value: &str) -> T
     where

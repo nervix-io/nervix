@@ -81,16 +81,20 @@ impl WireValues<'_> {
             }));
         }
         for &refusal in crate::producer::ALL_PRODUCER_REFUSALS {
-            bodies.push(ReplyBody::OpenIngestor(OpenIngestorOutcome {
-                disposition: OpenIngestorDisposition::Refused(refusal),
-                message: self.arbitrary.string(),
-            }));
+            for &recovery in crate::refused_open::ALL_REFUSAL_RECOVERIES {
+                bodies.push(ReplyBody::OpenIngestor(OpenIngestorOutcome {
+                    disposition: OpenIngestorDisposition::Refused { refusal, recovery },
+                    message: self.arbitrary.string(),
+                }));
+            }
         }
         for &refusal in crate::consumer::ALL_EMITTER_OPEN_REFUSALS {
-            bodies.push(ReplyBody::OpenEmitter(OpenEmitterOutcome {
-                disposition: OpenEmitterDisposition::Refused(refusal),
-                message: self.arbitrary.string(),
-            }));
+            for &recovery in crate::refused_open::ALL_REFUSAL_RECOVERIES {
+                bodies.push(ReplyBody::OpenEmitter(OpenEmitterOutcome {
+                    disposition: OpenEmitterDisposition::Refused { refusal, recovery },
+                    message: self.arbitrary.string(),
+                }));
+            }
         }
         let mut outcomes = vec![ClientSubmissionOutcome::Completed];
         for refusal in crate::producer::all_submission_refusals() {

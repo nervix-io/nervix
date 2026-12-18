@@ -29,6 +29,7 @@ use crate::{
         CloseIngestorOutcome, OpenIngestorOutcome, ProducerAdmissionChanged, ProducerCreditOutcome,
         ProducerEnded, SubmissionOutcome,
     },
+    refused_open::RefusedOpenAvailable,
     reply::{
         CancelOutcome, InspectionOutcome, RequestCancelled, RequestRejected, SubscribeOutcome,
         SuggestOutcome, UnsubscribeOutcome,
@@ -307,6 +308,7 @@ pub enum ServerEvent {
     DomainClockAttachmentEnded(DomainClockAttachmentEnded),
     ProducerAdmissionChanged(ProducerAdmissionChanged),
     ProducerEnded(ProducerEnded),
+    RefusedOpenAvailable(RefusedOpenAvailable),
 }
 
 /// Everything a server frame can hold.
@@ -430,6 +432,12 @@ impl ServerMessage {
                 decoder,
                 server_member(message.body_as_producer_ended()),
             )?),
+            wire::ServerBody::RefusedOpenAvailable => {
+                ServerEvent::RefusedOpenAvailable(RefusedOpenAvailable::decode(
+                    decoder,
+                    server_member(message.body_as_refused_open_available()),
+                )?)
+            }
             undeclared => {
                 return Err(decoder.unknown_union("ServerMessage.body", undeclared.0));
             }

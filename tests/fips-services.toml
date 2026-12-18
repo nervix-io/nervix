@@ -7,12 +7,14 @@ outcome = "approved"
 owner = "Nervix cryptography and node identity"
 parameters = ["module", "entropy_source", "boot_and_identity_paths"]
 reason = "These values protect credentials, keys and fresh identities."
-scope = "Every dispatched server payload at boot, cluster identity creation and rotation, password salt generation and interconnect entropy."
+scope = "Every dispatched server payload at boot, cluster identity creation and rotation, continuation secret creation and rotation, each node's continuation start identity, password salt generation and interconnect entropy."
 service = "Random number generation with DRBG"
 sources = [
   "crates/crypto/src/random.rs",
   "crates/interconnect/src/entropy.rs",
   "crates/consensus/src/cluster_identity.rs",
+  "crates/consensus/src/continuation_secret.rs",
+  "src/state_inspection_cursor.rs",
 ]
 
 [[operation]]
@@ -242,6 +244,29 @@ owner = "Customer Iceberg deployment"
 reason = "The Iceberg and Parquet dependencies include encryption implementations. The emitter's existing file-format rules apply to every build."
 scope = "Encryption and decryption in the installed Iceberg and Parquet dependencies, and storage encryption settings selected for the connector."
 sources = ["crates/connectors/iceberg", "Cargo.lock"]
+
+[[operation]]
+id = "state-inspection-continuation-sealing"
+outcome = "approved"
+owner = "Nervix state inspection"
+parameters = [
+  "prf",
+  "derivation_mode",
+  "fixed_input_encoding",
+  "key_bits",
+  "iv_generation",
+  "tag_bits",
+  "invocations_per_key",
+]
+reason = "A continuation token must keep a read's position confidential from the client and refuse any token the cluster did not seal for that read."
+scope = "Each node's continuation key derivation from the cluster's continuation secret, sealing with an internally generated IV, opening on any node, a key's next generation after its invocation limit, and ROTATE CONTINUATION SECRET."
+service = "KBKDF and authenticated encryption with AES-GCM"
+sources = [
+  "src/state_inspection_cursor.rs",
+  "crates/consensus/src/continuation_secret.rs",
+  "crates/crypto/src/aead.rs",
+  "crates/crypto/src/kdf.rs",
+]
 
 [[operation]]
 id = "storage-key-wrap"

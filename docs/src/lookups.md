@@ -155,7 +155,7 @@ Example enrichment:
 
 ```plexus
 CREATE PARAMETRIZER by_zip
-  SCHEMA zip_branch TTL 5m MAX BRANCHES 100 EVICT LRU;
+  SCHEMA zip_branch TTL 10m MAX BRANCHES 100 EVICT LRU;
 
 CREATE DEDUPLICATOR enrich_zip
   FROM inbound

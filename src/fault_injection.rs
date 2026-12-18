@@ -19,6 +19,7 @@
 )]
 
 use std::{
+    collections::BTreeMap,
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -57,6 +58,7 @@ mod cluster_identity;
 mod command_pause_point;
 mod command_reconciliation;
 mod command_reply;
+mod completion_round;
 mod consensus;
 mod domain_clock;
 mod domain_drain;
@@ -72,9 +74,11 @@ mod entity_swap_tests;
 mod execution;
 mod explicit_commit;
 mod forced_recovery;
+mod gossip_state_turns;
 mod handoff_gate_link;
 mod health_links;
 mod health_rounds;
+mod https_listener_confirmation;
 mod ingestor_fault;
 pub(crate) use ingestor_fault::IngestorResumeFault;
 mod ingestor_quiesce_hold;
@@ -132,6 +136,7 @@ mod shutdown_handoff;
 mod standalone_transaction;
 mod start_placement;
 mod state_count_answer;
+mod state_replica_offers;
 mod stop_delays;
 mod storage_keys;
 mod subscription_opening;
@@ -409,6 +414,9 @@ struct FaultInjectionState {
     /// Published whenever a gossip link may have become open, which an exchange held by a blocked
     /// one waits for.
     gossip_links: watch::Sender<()>,
+    /// The nodes whose gossip state another task holds in turns, as a slow gossip round does.
+    gossip_state_turns:
+        watch::Sender<BTreeMap<ClusterNodeName, gossip_state_turns::GossipStateTurns>>,
     /// Restart regressions retain one relayed heartbeat until the first scheduling pass finishes.
     relayed_voter_gossip: DashMap<ClusterNodeName, RelayedVoterGossip, RandomState>,
     /// Whether a restart fixture waits for a leader of the restarted cluster to judge every voter,
@@ -504,6 +512,8 @@ struct FaultInjectionState {
     /// Runtime and harness waiters clone a pause so it remains alive after its map guard drops.
     domain_clock_progress_pauses:
         DashMap<DomainClockProgressPausePoint, Arc<TestPause>, RandomState>,
+    /// Holds of a clock authority's installation and withdrawals of the clock an emitter reads.
+    domain_clock_hooks: domain_clock::DomainClockHooks,
     /// One-shot, node-scoped refusals of the next domain-clock authority reconciliation the node
     /// proposes as leader, consumed before the proposal reaches Raft.
     domain_clock_authority_proposal_rejections: DashMap<ClusterNodeName, (), RandomState>,
@@ -738,6 +748,7 @@ impl Default for FaultInjection {
                 failed_health_links: DashMap::default(),
                 blocked_gossip_nodes: DashMap::default(),
                 gossip_links: watch::channel(()).0,
+                gossip_state_turns: watch::channel(BTreeMap::new()).0,
                 relayed_voter_gossip: DashMap::default(),
                 restarted_voter_judgement,
                 health_response_pauses: DashMap::default(),
@@ -773,6 +784,7 @@ impl Default for FaultInjection {
                 lowered_membership: Default::default(),
                 forced_recovery_pauses: DashMap::default(),
                 domain_clock_progress_pauses: DashMap::default(),
+                domain_clock_hooks: Default::default(),
                 domain_clock_authority_proposal_rejections: DashMap::default(),
                 clock_authority_proposal_probes: DashMap::default(),
                 wasm_checkpoint_pauses: DashMap::default(),
@@ -2113,26 +2125,6 @@ impl FaultInjection {
         }
     }
 
-    /// Make every replica task that starts wait for its owner's first offer instead of
-    /// synchronizing at once.
-    pub fn skip_state_replica_first_synchronization(&self) {
-        self.inner
-            .state_replicas_skip_first_synchronization
-            .store(true, Ordering::Release);
-    }
-
-    /// Make every node answer every runtime-state checkpoint offer it receives that it is not
-    /// ready for it, until [`Self::accept_state_replica_offers`].
-    pub fn decline_state_replica_offers(&self) {
-        self.inner.state_replicas_declining.send_replace(true);
-    }
-
-    /// Let every node take runtime-state checkpoint offers again: each tells every owner it
-    /// declined that it is ready again.
-    pub fn accept_state_replica_offers(&self) {
-        self.inner.state_replicas_declining.send_replace(false);
-    }
-
     /// Make every node's WASM guest-state checkpoint fail to reach its stable storage, as a failing
     /// disk would, until [`Self::restore_wasm_checkpoint_storage`].
     pub fn fail_wasm_checkpoint_storage(&self) {
@@ -2798,30 +2790,6 @@ impl FaultInjection {
         };
         configured.set_ip(host);
         configured
-    }
-
-    pub(crate) fn state_replicas_skip_first_synchronization(&self) -> bool {
-        self.inner
-            .state_replicas_skip_first_synchronization
-            .load(Ordering::Acquire)
-    }
-
-    pub(crate) fn state_replicas_decline_offers(&self) -> bool {
-        *self.inner.state_replicas_declining.borrow()
-    }
-
-    /// Returns once nodes take runtime-state checkpoint offers again.
-    pub(crate) async fn state_replica_offer_declines_ended(&self) {
-        let mut declining = self.inner.state_replicas_declining.subscribe();
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            if !*declining.borrow_and_update() {
-                return;
-            }
-            if declining.changed().await.is_err() {
-                return;
-            }
-        }
     }
 
     pub(crate) fn wasm_checkpoint_storage_fails(&self) -> bool {

@@ -58,11 +58,12 @@ the downloaded artifact:
 | `coverage-paced-simulation-python` | Paced Python drivers' deterministic open policy |
 | `coverage-release-evidence` | Required revision/check evidence accounting |
 | `coverage-fips-module` | The FIPS module and service inventories, release and deployment claims, and service evidence checks |
-| `coverage-operator-deployment` | Kubernetes deployment identity, public readiness observations, failure cleanup and image-publication gating |
+| `coverage-operator-deployment` | Kubernetes deployment identity and operator revision verification, public readiness observations, refused command lines, failure cleanup and the verified image pair's publication |
 | `coverage-kache-ci` | The shared compiler cache's remote publication contract and build-runner diagnostic tooling |
 | `coverage-chaos-binding` | The external Python binding client's deterministic outcome, effect, settlement, evidence and offline wheel-installation controls; its counters join the ordinary Python report, while the external product processes remain uninstrumented |
 | `coverage-connector-matrix` | Plexus connector matrix rendering, generated manual regions and declaration drift checks |
 | `coverage-ci-selection` | Exact-source suite and Bolero call selection |
+| `coverage-parallelism-runner` | The parallelism source check, the exact test-contract register, and test archive packing and restoration |
 | `coverage-wasm-bindgen` | The console build's wasm-bindgen CLI selection, installation and verification |
 | `coverage-client-suites-runner` | Host suite inventory/result accounting, guide includes, compiler-resolved C/C++ header references and native unit-test archive inputs |
 | `coverage-model-runner` | Native collector supervision, command and artifact accounting |
@@ -302,7 +303,8 @@ job's time limit keeps what its build stored. The jobs upload `lcov.info`, `comp
 `coverage-loom` and `coverage-turmoil`, whatever the verdict. The `kani` job, which runs only for a
 pull request labeled `kani`, is no producer: a proof establishes its claim for every input within
 its bounds rather than executing lines, so neither the ordinary report nor the full union reads its
-results, which stay in its own `kani-results` artifact. The [ordinary workspace
+results, which stay in its own `kani-results` artifact ([Kani
+Proofs](./kani-proofs.md#proof-evidence-and-coverage)). The [ordinary workspace
 report](#the-ordinary-workspace-report) merges ordinary collections only; mode reports describe
 modeled or diagnostic execution and retain separate attribution, which the [full workspace
 union](#the-full-workspace-union) keeps when it combines them. `just coverage-shuttle <output>

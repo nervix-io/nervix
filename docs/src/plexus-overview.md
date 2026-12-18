@@ -661,13 +661,13 @@ of Plexus.
 
 Supported expression surface:
 
-- [literals](filter-map-functions.md#literals): `I64` integers, `F64` floats, `BOOL`, and
-  `STRING`
+- [literals](filter-map-functions.md#literals): `I64` integers, `F64` floats, `BOOL`, `STRING`,
+  `DURATION`, and `NULL`
 - identifiers: field references from the current row
 - arithmetic: `+`, `-`, `*`, `/`, `%`
-- comparisons: `=`, `!=`, `>`, `<`, `>=`, `<=`
-- [null-safe equality](filter-map-functions.md#comparison-and-equality): `IS DISTINCT FROM`,
+- [equality](filter-map-functions.md#comparison-and-equality): `=`, `!=`, `IS DISTINCT FROM`,
   `IS NOT DISTINCT FROM`
+- ordering comparisons: `>`, `<`, `>=`, `<=`
 - [membership and ranges](filter-map-functions.md#membership-and-ranges): `value [NOT] IN
   (constant, ...)` and `value [NOT] BETWEEN low AND high`
 - [boolean logic](filter-map-functions.md#logical-operators): `AND`, `OR`, `NOT`
@@ -1096,6 +1096,7 @@ SHOW CLUSTER STATUS;
 SHOW NODES [WHERE <expression>] [FORMAT TEXT | JSON];
 DESCRIBE CLUSTER;
 DESCRIBE LICENSE;
+ROTATE CONTINUATION SECRET;
 DROP NODE <node_id>;
 CORDON NODE <node_id>;
 UNCORDON NODE <node_id>;
@@ -1109,7 +1110,12 @@ RELOCATE <selection> ONTO NODE <node_id>
 `FOR BRANCH KEY { <field> = <literal>, ... }`, an optional `LIMIT <n> [AFTER '<continuation>']` and
 an optional `FORMAT TEXT | JSON`. Every state read returns one typed envelope; see
 [Inspect Materialized State](relay.md#inspect-materialized-state) for the clauses and
-[State Inspection](state-inspection.md) for how a read is answered.
+[State Inspection](state-inspection.md) for how a read is answered. The continuation a read returns
+is sealed with a secret only the cluster keeps, so a client passes it back without reading or
+changing it. `ROTATE CONTINUATION SECRET;` replaces that secret on every node without a selected
+domain, outside domain transactions; continuations issued before it are refused as
+`stale_continuation`, and new reads page normally (see
+[Continuations](state-inspection.md#continuations)).
 
 A relocation `<selection>` is a kind-qualified list, `<kind> <name>[, ...]`, or a directed corridor,
 `FROM <kind> <name>[, ...] TO <kind> <name>[, ...]`.
@@ -1132,7 +1138,9 @@ DROP HASH MAP zip_codes;
 `WASM PROCESSOR`, `RELAY`, `HASH MAP`, `JUNCTION`, `DEDUPLICATOR`, `CORRELATOR`,
 `WINDOW PROCESSOR`, `EMITTER`, `PLACEMENT` or `UDF`. A drop that would leave a reference behind is
 refused: a relay a processor still reads, a parametrizer a relay or route still names, a signaling
-protocol an endpoint still binds or a hash map an expression still reads.
+protocol an endpoint still binds or a hash map an expression still reads. The refusal names every
+remaining user. Inside a transaction the reference counts only if the whole model run leaves it
+behind, so an entity may be dropped before or after the statements that release it.
 
 A drop is a hard operation: it waits for nothing and takes no clause. Every node that runs the
 entity first disconnects it from the relays it reads, so no further message reaches it and the
@@ -1294,7 +1302,7 @@ General notes:
   independent of branch count
 - materialized state adds scheduler-selected state replicas to the relay rather than a separate
   runtime-node kind; ordinary relays report no replicas
-- ingestors and reingestors construct branch keys, and a relay owner applies branch TTL and
-  `MAX BRANCHES` across all producers for that relay, each partition owner on its own keys within
-  its partition's share
+- ingestors and reingestors construct branch keys, and the parametrizer partition applies branch
+  TTL and `MAX BRANCHES` once for every relay of its branches, each partition on its own keys within
+  its share; relay owners and materialized relays follow its decisions
 - `DESCRIBE INGESTOR` exposes runtime-facing ingestor state, including memory-backpressure state and committed Kafka `OFFSET BY DOMAIN` partition assignment

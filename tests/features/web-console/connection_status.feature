@@ -18,13 +18,14 @@ Feature: Web console connection status
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
     And selector ".terminal" contains "connected to leader '{{leader}}'"
 
-  Scenario Outline: Web console reports an unknown leader once while it retries on <cluster_size> nodes
+  Scenario Outline: Web console reports an unknown leader once and keeps its session while it waits on <cluster_size> nodes
     Given a <cluster_size> node nervix cluster is started
-    When the web console is opened on the leader node with three leaderless session endings
+    When the web console is opened on the leader node with a session told three times that no leader is known
     Then selector ".terminal .term-line.info" contains "topology: not-a-leader"
     And selector ".topbar-status .pill.ok" contains "CONNECTED"
     And selector ".terminal" contains "connected to leader"
     And selector ".terminal .term-line.info:text-is('topology: not-a-leader')" contains "topology: not-a-leader" exactly 1 times
+    And the web console has opened 1 session connection
 
     Examples:
       | cluster_size |

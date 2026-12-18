@@ -337,9 +337,16 @@ impl Runtime {
                 taken
             }
         };
-        if !taken {
-            self.say_not_ready(source, &placement);
+        if taken {
+            return;
         }
+        // A materialized relay's replica answers for the whole unit. A branch whose copy is not
+        // installed yet is no reason to decline the unit: the copy's replica task fetches the
+        // owner's newest revision when it starts.
+        if placement.state.kind() == RuntimeStateKind::MaterializedRelay {
+            return;
+        }
+        self.say_not_ready(source, &placement);
     }
 
     /// Act on `source`'s offer of what changed among the branches of a branch-keyed entity this
@@ -400,22 +407,51 @@ impl Runtime {
             incarnation: said.incarnation,
             counter: said.counter,
         };
+        debug!(
+            replica = %source,
+            domain = placement.domain.as_str(),
+            kind = placement.kind.as_str(),
+            name = placement.identifier.as_str(),
+            ready = matches!(said.readiness, nervix_interconnect::ReplicaReadiness::Ready),
+            "a replica switched whether it takes the offers of a runtime state"
+        );
+        // A materialized relay's replica answers for the relay unit, so the switch applies to the
+        // replication of each of the unit's branch states.
+        if placement.state.kind() == RuntimeStateKind::MaterializedRelay {
+            let Some(published) = self
+                .inner
+                .state_replication_routing
+                .materialized_unit(&placement.unit_ref())
+            else {
+                return;
+            };
+            published.visit_routes(|route| {
+                self.apply_replica_readiness(source, said.readiness, switch, &placement, route);
+            });
+            return;
+        }
         let Some(route) = self.inner.state_replication_routing.resolve(&placement) else {
             return;
         };
+        self.apply_replica_readiness(source, said.readiness, switch, &placement, &route);
+    }
+
+    /// Apply one replica's readiness switch to the replication of the state `route` installs, and
+    /// offer the replica the newest revision when it is ready again.
+    fn apply_replica_readiness(
+        &self,
+        source: &ClusterNodeName,
+        readiness: nervix_interconnect::ReplicaReadiness,
+        switch: ReadinessSwitch,
+        placement: &RuntimeStatePlacement,
+        route: &Arc<routing::StateReplicationRoute>,
+    ) {
         let Some(state) = route.state() else {
             return;
         };
         let replication = state.replication();
-        match said.readiness {
+        match readiness {
             nervix_interconnect::ReplicaReadiness::NotReady => {
-                debug!(
-                    replica = %source,
-                    domain = placement.domain.as_str(),
-                    kind = placement.kind.as_str(),
-                    name = placement.identifier.as_str(),
-                    "a replica is not ready for the offers of a runtime state"
-                );
                 replication.replica_not_ready(source, switch);
             }
             nervix_interconnect::ReplicaReadiness::Ready => {
@@ -424,13 +460,14 @@ impl Runtime {
                     // The entity's offer makes the replica's next round catch up its lifecycle and
                     // every branch, so the lifecycle's own announcer is not needed for it.
                     drop(announcer);
-                    self.offer_changed_branches_to(source, &placement, lifecycle);
+                    self.offer_changed_branches_to(source, placement, lifecycle);
                     return;
                 }
                 let Some(announcer) = announcer else {
                     return;
                 };
                 let runtime = self.clone();
+                let route = route.clone();
                 self.inner.state_replication_tasks.spawn(async move {
                     runtime.offer_to_lagging_replicas(route, announcer).await;
                 });

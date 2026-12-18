@@ -7,6 +7,54 @@ target = "x86_64-unknown-linux-gnu"
 version = 1
 
 [[proof]]
+assumptions = "the declared total and resolved partition count are positive by type"
+bound = "every NonZeroU64 total and every NonZeroU16 count in both resolved layouts"
+harness = "parametrizer_partitions::kani_proofs::resolved_layout_reports_its_effective_limit"
+id = "branch-shares-limit"
+invariant = "the layout carries the exact total and count; the effective limit and excess flag report whether the count exceeds the total; the native division yields the expected result for a single partition and for the two maxima together"
+package = "nervix-models"
+solver = "cadical"
+source = "crates/models/src/parametrizer_partitions/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 3
+
+[[proof]]
+assumptions = "native unsigned Euclidean division on the positive total and count checked by branch-shares-limit: the remainder is below the count, the quotient and remainder cannot both be zero, and a maximum u64 quotient leaves zero remainder"
+bound = "every positive u16 partition count, every u32 index, and every full-width quotient and remainder satisfying the assumptions"
+harness = "parametrizer_partitions::kani_proofs::partition_shares_follow_the_floor_and_remainder"
+id = "branch-shares-partition"
+invariant = "each in-range index receives its widened floor-and-remainder share with a minimum of one, and an out-of-range index receives no share"
+package = "nervix-models"
+solver = "cadical"
+source = "crates/models/src/parametrizer_partitions/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 8
+
+[[proof]]
+assumptions = "the total and partition count are positive, instance indices fit the Unit identity range, and the partition lookup's result composes with branch-shares-partition"
+bound = "every NonZeroU64 total, every NonZeroU16 count in both resolved layouts, and every single, partition and representable instance unit"
+harness = "parametrizer_partitions::kani_proofs::only_scheduled_units_hold_a_share"
+id = "branch-shares-unit"
+invariant = "a layout of one partition gives its total to the single unit, a partitioned layout gives each scheduled partition unit exactly its partition's share, and other units receive no share"
+package = "nervix-models"
+solver = "cadical"
+source = "crates/models/src/parametrizer_partitions/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 5
+
+[[proof]]
+assumptions = "compose with branch-shares-limit and branch-shares-partition, using the same native Euclidean quotient and remainder bounds"
+bound = "every positive u16 partition count and every full-width quotient and remainder satisfying the assumptions, across at most two share groups"
+harness = "parametrizer_partitions::kani_proofs::groups_cover_the_layout_and_sum_to_its_effective_total"
+id = "branch-shares-groups"
+invariant = "the display groups cover the whole layout in order, agree with the per-partition shares, and sum to the declared total or to the partition count when it exceeds the total"
+package = "nervix-models"
+solver = "cadical"
+source = "crates/models/src/parametrizer_partitions/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 3
+
+[[proof]]
 assumptions = "any valid buffer after at most two earlier writes, without a refusal; the new chunk fits"
 bound = "an arbitrary prefix of 0 to 8 bytes, an arbitrary chunk of 0 to 4 bytes, and a limit of 1 to 12 bytes"
 harness = "kani_proofs::a_fitting_write_appends_the_whole_chunk"

@@ -142,6 +142,10 @@ Transaction model preflight adds its operation identity with `change_context` ab
 report. It does not nest that report in a context field: the ordinary typed report chain remains
 inspectable, so command projection can retain the schema's invalid-key diagnosis.
 
+A model run that drops an entity its result still uses is refused with `RegistryError::DeleteInUse`,
+which names every remaining user. The decision reads the Models the complete run leaves, before
+their graph is built, because the build would stop at the first reference it cannot resolve.
+
 Reingestor preflight reports `RegistryError::ReingestorParametrizationConflict` when a named
 output matches an input relay's parametrization. The command error identifies the reingestor,
 the parametrization, and both relay names.
@@ -164,14 +168,8 @@ flow. Expanding an error projection into an explicit Result branch preserves its
 context and recovery disposition. The source parser reports malformed authored Rust through a
 typed path/location context over the original parse cause; rendering includes that cause once.
 
-Emitter branch TTL/LRU retirement is a normal lifetime outcome. It NoACKs only unresolved
-host-owned rows, releases their prepared content and parked materialized-state wait, and
-preserves acknowledgements transferred to a connector. `EmitterBranchRetentionError` retains
-typed domain-clock and physical-deadline causes; a parametrized input without its concrete key has
-a distinct failure. An unavailable clock postpones a maintenance scan and records a transient
-failure; it never turns held rows into decode rejections or blocks a physical retry or stop
-deadline. New input whose retention activity cannot be established is a batch failure of the
-emitter, which is always reported and refuses that input.
+An emitter has no branch retirement: it is not a part of any branch, so a branch's removal by TTL
+or by the limit is no outcome of the emitter's and never NoACKs a row it holds.
 
 Nervix gives a failure its meaning at the boundary that can decide what went wrong. That meaning
 travels through the graph as a semantic error and an `error-stack` report. A public edge renders a
@@ -4792,8 +4790,10 @@ the previous and target quota and the affected usage, and explains that growth f
 and that remediation means reducing usage, restoring the plan or contacting the organization
 administrator. A removed capability's notice, such as one for `storage.encryption`, explains that
 its existing uses stay permitted until the deadline, that the capability is disabled from then on,
-and that remediation means restoring the plan or contacting the organization administrator.
-Licensing does not remove existing work at the deadline. The current catalog declares no cluster
+and that remediation means restoring the plan or contacting the organization administrator. A
+transition that removes several capabilities at once, such as two of `storage.encryption`'s
+external key providers, gives one notice for each of them, all with the same transition identity
+and deadline. Licensing does not remove existing work at the deadline. The current catalog declares no cluster
 quota, so no quota transition starts until a capability's own limit brings one.
 
 An unacknowledged grant also ends at its original signed offline deadline, even if a later refresh renews the

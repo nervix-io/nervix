@@ -513,7 +513,7 @@ async fn open_producer(
                     description: Box::new(opened.description),
                     frames_seen: 0,
                 }),
-                OpenIngestorDisposition::Refused(refusal) => Err(OpenRefused {
+                OpenIngestorDisposition::Refused { refusal, .. } => Err(OpenRefused {
                     refusal,
                     message: outcome.message,
                 }),
@@ -1766,6 +1766,39 @@ async fn then_producer_is_interrupted(
         );
         nervix_primitives::time::sleep(PRODUCER_POLL_INTERVAL).await;
     }
+}
+
+/// Measures how long after the event saved in a timestamp placeholder the producer's attachment was
+/// restored, and requires it within the step's bound. The wait itself outlasts the bound, so a
+/// restoration that only comes back after the client's own backoff fails with its measured delay.
+#[then(
+    expr = "producer {string} is attached again within {string} of timestamp placeholder {string}"
+)]
+async fn then_producer_is_attached_again_within(
+    world: &mut ScenarioWorld,
+    producer: String,
+    bound: String,
+    anchor: String,
+) {
+    let bound = parse_duration_text(&bound).expect("the step's delay bound is a valid duration");
+    let ScenarioProducer::Native(native) = world.scenario_producer(&producer) else {
+        panic!("a restored attachment is observed on a native producer");
+    };
+    let native = native.clone();
+    let what = format!("producer '{producer}'");
+    let delay = measured_restoration_delay(
+        world,
+        &anchor,
+        &what,
+        || native.connection() == ProducerConnection::Active,
+        || format!("{:?}", native.connection()),
+    )
+    .await;
+    assert!(
+        delay < bound,
+        "producer '{producer}' was attached again {delay:?} after timestamp placeholder \
+         '{anchor}', not within {bound:?}"
+    );
 }
 
 #[when(expr = "producer {string} is closed")]

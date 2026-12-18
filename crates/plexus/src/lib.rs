@@ -24,6 +24,7 @@ pub mod cluster_parameters;
 pub mod codec;
 #[cfg(test)]
 mod conformance_support;
+pub mod continuation_secret;
 pub mod correlator;
 pub mod create_resource;
 pub mod deduplicator;

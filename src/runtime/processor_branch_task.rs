@@ -989,9 +989,16 @@ impl FirstBatch {
         // A replica installs a branch's checkpoint only once it knows the branch, and a WASM
         // branch acknowledges nothing before its replicas hold its checkpoint. Offering the new
         // branch to them now, rather than on the next lifecycle snapshot, keeps the branch's first
-        // checkpoint from waiting on that snapshot. The unit's loop offers the new branches of every
-        // other processor whose branches publish state, at most once every publication interval.
-        if template.owner.node.kind == ModelKind::WasmProcessor
+        // checkpoint from waiting on that snapshot.
+        // An unparametrized processor's one branch is all of its work, and its replicas copy that
+        // branch's state before they hold any lifecycle. A forced recovery continues only the
+        // branches a surviving lifecycle names, so the branch is offered as it appears too, and a
+        // promoted replica continues from the copy it holds.
+        // The unit's loop offers the new branches of every other processor whose branches publish
+        // state, at most once every publication interval.
+        let offers_lifecycle =
+            template.owner.node.kind == ModelKind::WasmProcessor || template.parametrizer.is_none();
+        if offers_lifecycle
             && let Err(error) =
                 publish_branch_lru_snapshot(runtime_handle, domain, template, instances)
         {
@@ -1190,10 +1197,15 @@ impl PreparedProcessorBranch {
             })?;
         let delivery_lifetime = instance.delivery_lifetime.clone();
         let mut branch = instance.into_inner();
+        let processor = ModelName::from(&template.owner.node.identifier);
+        if let ProcessorBranchLifetime::Appeared = lifetime
+            && let Some(node) = branch.processors.get_mut(&processor)
+        {
+            node.begin_deduplicator_state();
+        }
         if template.owner.node.kind == ModelKind::WindowProcessor
             && let ProcessorBranchLifetime::Appeared = lifetime
         {
-            let processor = ModelName::from(&template.owner.node.identifier);
             if let Some(node) = branch.processors.get_mut(&processor) {
                 node.reset_window_state();
             }

@@ -202,6 +202,11 @@ impl TransportState {
     }
 }
 
+/// The name a test transport's armed link break gives a record acknowledgement, which travels as
+/// an envelope rather than as a typed request with a name of its own.
+#[cfg(feature = "testing")]
+pub(crate) const ACKNOWLEDGEMENT_LINK_BREAK: &str = "record_acknowledgement";
+
 /// A test transport's armed link break: the next request of one kind to one node closes the
 /// connection it leased before it is sent, as a link that breaks while the request is on its way.
 #[cfg(feature = "testing")]

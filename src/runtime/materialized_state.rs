@@ -36,8 +36,8 @@ use nervix_primitives::{
 };
 
 use super::{
-    BranchKey, BranchRegistry, RuntimeStateOperationError, RuntimeStatePlacement,
-    StateAssignmentAuthority, StateAssignmentToken, StateCapability, StateReplicationRoles,
+    BranchKey, RuntimeStateOperationError, RuntimeStatePlacement, StateAssignmentAuthority,
+    StateAssignmentToken, StateCapability, StateReplicationRoles,
     lsm_sequence::LsmSequence,
     materialized_snapshot::{
         MaterializedGeneration, MaterializedGenerationRecord, MaterializedSnapshotError,
@@ -197,6 +197,11 @@ pub(super) struct PublishedMaterializedRow {
 impl PublishedMaterializedRow {
     pub(super) fn row(&self) -> &RuntimeRow {
         &self.row.row
+    }
+
+    /// The key the row is stored under, with the origin it was established with.
+    pub(super) fn branch(&self) -> &Option<BranchKey> {
+        &self.branch
     }
 
     pub(super) fn same_publication(&self, other: &Self) -> bool {
@@ -806,26 +811,32 @@ impl MaterializedRelayStateRead {
         })
     }
 
-    /// Restore the materializer's nonpersisted activity registry at its domain-clock activation
-    /// time. Row event watermarks keep their ordering meaning and are never activity timestamps.
-    pub(super) fn restored_branches(
+    /// Whether this unit holds a published row for `key`.
+    pub(super) fn holds_row(&self, key: &Option<BranchKey>) -> bool {
+        self.state
+            .publications
+            .entries
+            .load()
+            .get(key)
+            .is_some_and(|published| published.load().is_some())
+    }
+
+    /// Calls `with` with the key of every row this unit holds, read from one immutable publication
+    /// of them, so the rows can change while their keys are read.
+    pub(super) fn with_held_keys<R>(
         &self,
-        activated_at: nervix_models::Timestamp,
-    ) -> BranchRegistry<Option<BranchKey>, ()> {
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
-            )
-        )]
-        let mut instances = BranchRegistry::new();
-        for (branch, published) in self.state.publications.entries.load().iter() {
-            if published.load_full().is_some() {
-                instances.insert_changed(branch.clone(), activated_at, ());
-            }
-        }
-        instances
+        with: impl FnOnce(&mut dyn Iterator<Item = &Option<BranchKey>>) -> R,
+    ) -> R {
+        with(
+            &mut self
+                .state
+                .publications
+                .entries
+                .load_full()
+                .iter()
+                .filter(|(_, published)| published.load().is_some())
+                .map(|(key, _)| key),
+        )
     }
 }
 

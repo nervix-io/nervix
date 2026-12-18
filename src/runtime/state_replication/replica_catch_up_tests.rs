@@ -290,7 +290,7 @@ impl CaughtUpReplica {
     /// return its revision.
     fn revise(&self, index: usize) -> u64 {
         let state = &self.states[index];
-        let mut keyspace = ReplicatedDeduplicatorState::keyspace(state);
+        let mut keyspace = ReplicatedDeduplicatorState::keyspace(state, 1);
         let reserved = keyspace.reserve_new_key(
             DeduplicatorKey::new(vec![ReorderKeyPart::Utf8(format!("txn-{index}"))]),
             Timestamp::from_unix_nanos(1),

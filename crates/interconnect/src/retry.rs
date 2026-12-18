@@ -4,7 +4,8 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** The one back-off every retry towards another node waits out, which failures of a
-//!   request are sent again, what ends the retries, and the wait between two sends of a request.
+//!   request or an envelope are sent again, what ends the retries, and the wait between two sends
+//!   of either.
 //! - **Depends on.** The link to each member the transport publishes, its membership, run and
 //!   shutdown waits, and the reconnect settings.
 //! - **Must not know.** What a request asks, or whether a peer lives: pings, health probes and
@@ -31,8 +32,8 @@ use thiserror::Error;
 use tracing::debug;
 
 use crate::{
-    InterconnectDuplexRequest, InterconnectRequest, PoolClass, RemoteRequestFailure, RequestError,
-    Transport, TransportError, TransportOptions, connection::MemberLink,
+    Envelope, InterconnectDuplexRequest, InterconnectRequest, PoolClass, RemoteRequestFailure,
+    RequestError, Transport, TransportError, TransportOptions, connection::MemberLink,
 };
 
 /// The pause before each retry towards another node: the first delay, doubling after each pause
@@ -106,18 +107,22 @@ pub enum RetryEnd {
 }
 
 impl RetryEnd {
-    /// What a retried request does after the failure `error` reports: `None` when a later send
-    /// can avoid it, so the request is sent again, and otherwise why its retries end.
+    /// What a retried request or envelope does after the failure `error` reports: `None` when a
+    /// later send can avoid it, so it is sent again, and otherwise why its retries end.
     ///
     /// A later send can avoid a failed or closed connection, a full pool or queue, and a refusal
     /// by a peer that has not registered the request's handler yet or is stopping, whether it
     /// refused a request or a stream opening. Every other
     /// failure ends the retries: this node stopping, the member leaving or its run ending, the
     /// caller's deadline, and a failure every later send meets the same way, such as a request or
-    /// an answer that cannot be encoded or decoded.
+    /// an answer that cannot be encoded or decoded. An envelope's send reports its transport's
+    /// failure with no request around it, and that failure means what it means for a request.
     pub fn after<C>(error: &Report<C>) -> Option<Self> {
         let Some(request) = error.downcast_ref::<RequestError>() else {
-            return Some(Self::Unavoidable);
+            let Some(transport) = error.downcast_ref::<TransportError>() else {
+                return Some(Self::Unavoidable);
+            };
+            return Self::after_transport(transport);
         };
         match request {
             RequestError::Transport { .. } => match error.downcast_ref::<TransportError>() {
@@ -149,9 +154,49 @@ impl RetryEnd {
         }
     }
 
+    /// What a retried envelope does after its transport failed with `error`, as a request does
+    /// after the failure [`RequestError::control_with_cause`] makes of it.
+    fn after_transport(error: &TransportError) -> Option<Self> {
+        match error {
+            TransportError::ShuttingDown => Some(Self::TransportStopped),
+            TransportError::DeadlinePassed { .. } => Some(Self::DeadlinePassed),
+            TransportError::PeerProcessChanged { .. } => Some(Self::RunEnded),
+            transient if transient.is_transient() => None,
+            _ => Some(Self::Unavoidable),
+        }
+    }
+
     /// Why the retries of the request that failed with `error` ended, as the retries recorded it.
     pub fn of<C>(error: &Report<C>) -> Option<Self> {
         error.downcast_ref::<Self>().copied()
+    }
+}
+
+/// Why the sends of an envelope ended before its member took it.
+#[derive(Debug)]
+pub struct Undelivered {
+    /// What ended the sends.
+    pub end: RetryEnd,
+    /// The failure of the last send, when one failed before the sends ended. This node's
+    /// transport stopping fails the envelope as a send would, with
+    /// [`TransportError::ShuttingDown`].
+    pub failure: Option<Report<TransportError>>,
+}
+
+impl Undelivered {
+    /// The sends that `end` ended after `last_failure`, the failure of the last send when one
+    /// failed.
+    fn after(end: RetryEnd, last_failure: Option<Report<TransportError>>) -> Self {
+        if let RetryEnd::TransportStopped = end {
+            return Self {
+                end,
+                failure: Some(Report::new(TransportError::ShuttingDown)),
+            };
+        }
+        Self {
+            end,
+            failure: last_failure,
+        }
     }
 }
 
@@ -205,6 +250,27 @@ impl LinkState {
     }
 }
 
+/// A subscription to the runs a transport's connections bound and the live membership they
+/// follow: it wakes when a connection binds a run, a newer one included, and when the transport is
+/// given a live membership. Mark it seen before reading what it follows, so a change after the read
+/// wakes the wait that follows it.
+pub struct PeerRunChanges {
+    subscription: watch::Receiver<()>,
+}
+
+impl PeerRunChanges {
+    /// Marks every change so far seen, so [`Self::changed`] waits for a later one.
+    pub fn mark_seen(&mut self) {
+        self.subscription.mark_unchanged();
+    }
+
+    /// Resolves at the first change after the last one this subscription marked seen, or with
+    /// `false` once the transport stopped publishing its runs.
+    pub async fn changed(&mut self) -> bool {
+        self.subscription.changed().await.is_ok()
+    }
+}
+
 /// Resolves once the link `subscription` follows can carry a new request of `class`, at once when
 /// it can now, or with `false` once its publication ended. The subscription marks every link it
 /// reads seen, so a change between a read and the wait that follows it ends that wait.
@@ -223,7 +289,8 @@ pub(crate) async fn until_usable(
     }
 }
 
-/// A request to one member that is sent until the member answers it.
+/// A request to one member that is sent until the member answers it, or an envelope sent until
+/// the member takes it.
 ///
 /// After a failure on the way that a later send can avoid, the request is sent again:
 ///
@@ -236,7 +303,7 @@ pub(crate) async fn until_usable(
 /// membership to list it live, the end of the run the request is addressed to, this node's
 /// transport stopping, the caller's stop, or a failure no later send avoids ends them unanswered,
 /// with the last failure and its [`RetryEnd`].
-#[must_use = "a retried request is sent only by `until_answered`"]
+#[must_use = "a retried request is sent only by `until_answered` or `until_delivered`"]
 pub struct PeerRetry<'a> {
     transport: &'a Transport,
     node: &'a ClusterNodeName,
@@ -259,6 +326,15 @@ impl Transport {
             transport: self.clone(),
             node: node.clone(),
             subscription: self.inner.subscribe_link(node),
+        }
+    }
+
+    /// Subscribes to the runs this transport's connections bound, which [`Self::peer_run`] reads,
+    /// and the live membership [`Self::target_is_live`] reads. Like the link, it reports what
+    /// connections and membership already decide, and arms no timer.
+    pub fn subscribe_peer_runs(&self) -> PeerRunChanges {
+        PeerRunChanges {
+            subscription: self.inner.subscribe_peer_runs(),
         }
     }
 
@@ -288,6 +364,25 @@ impl Transport {
             request: M::NAME,
             class: M::CLASS,
             requires_live_target: M::REQUIRES_LIVE_TARGET,
+            run: None,
+            caller_stop: None,
+        }
+    }
+
+    /// The retries of `envelope` to `node`, sent until `node` takes it: a record
+    /// acknowledgement, a report or an outcome another node needs. Membership no longer listing
+    /// `node` ends them.
+    pub fn retry_envelope<'a>(
+        &'a self,
+        node: &'a ClusterNodeName,
+        envelope: &Envelope,
+    ) -> PeerRetry<'a> {
+        PeerRetry {
+            transport: self,
+            node,
+            request: envelope.kind(),
+            class: envelope.pool_class(),
+            requires_live_target: true,
             run: None,
             caller_stop: None,
         }
@@ -368,6 +463,35 @@ impl<'a> PeerRetry<'a> {
         }
     }
 
+    /// Sends `attempt`, the send of an envelope, until the member takes it, as
+    /// [`Self::until_answered`] sends a request, and returns why the sends ended otherwise, with
+    /// the failure of the last send when one failed.
+    ///
+    /// The member's link is followed only once a send has failed, so a send that succeeds reads
+    /// no link: an envelope is sent for each record acknowledgement and report, and following the
+    /// link is a subscription in the transport's map of members. What ends the retries also ends
+    /// a send under way, because a send waits for its connection for as long as that connection
+    /// lives, which can outlast the member's membership and the caller's stop.
+    pub async fn until_delivered<F, Fut>(self, attempt: F) -> Result<(), Undelivered>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<(), Report<TransportError>>>,
+    {
+        let sends = EnvelopeSends {
+            node: self.node,
+            envelope: self.request,
+            class: self.class,
+            options: self.transport.inner.options(),
+        };
+        sends
+            .until_delivered(
+                || self.transport.inner.subscribe_link(self.node),
+                self.ended(),
+                attempt,
+            )
+            .await
+    }
+
     /// Resolves with what ends the retries once it happens: this node's transport stopping, the
     /// caller's stop, the member leaving, for a request that requires it live, or the end of the
     /// run the request is addressed to.
@@ -398,6 +522,88 @@ impl<'a> PeerRetry<'a> {
             () = caller_stopped => RetryEnd::CallerStopped,
             () = member_left => RetryEnd::MemberLeft,
             () = run_ended => RetryEnd::RunEnded,
+        }
+    }
+}
+
+/// The sends of one envelope to one member, apart from the transport that carries them: the
+/// member, the envelope's kind and pool class, and the retry options.
+pub(crate) struct EnvelopeSends<'a> {
+    pub(crate) node: &'a ClusterNodeName,
+    pub(crate) envelope: &'static str,
+    pub(crate) class: PoolClass,
+    pub(crate) options: &'a TransportOptions,
+}
+
+impl EnvelopeSends<'_> {
+    /// Sends `attempt` until it succeeds, as [`PeerRetry::until_delivered`] describes, and
+    /// returns why the sends ended otherwise. `subscribe` subscribes to the member's link; it is
+    /// called once a send has failed, and only once. `ended` resolves with what ends the sends,
+    /// a send under way included.
+    pub(crate) async fn until_delivered<S, E, F, Fut>(
+        self,
+        mut subscribe: S,
+        ended: E,
+        mut attempt: F,
+    ) -> Result<(), Undelivered>
+    where
+        S: FnMut() -> watch::Receiver<MemberLink>,
+        E: Future<Output = RetryEnd>,
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<(), Report<TransportError>>>,
+    {
+        let mut backoff = RetryBackoff::new(self.options);
+        let mut ended = std::pin::pin!(ended);
+        let mut link: Option<watch::Receiver<MemberLink>> = None;
+        let mut last_failure = None;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let mut sent = None;
+            if let Some(subscription) = link.as_mut() {
+                sent = Some(*subscription.borrow_and_update());
+            }
+            let delivered = nervix_primitives::select! {
+                biased;
+                end = ended.as_mut() => return Err(Undelivered::after(end, last_failure)),
+                delivered = attempt() => delivered,
+            };
+            let error = match delivered {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            if let Some(end) = RetryEnd::after(&error) {
+                return Err(Undelivered {
+                    end,
+                    failure: Some(error),
+                });
+            }
+            debug!(
+                node = %self.node,
+                envelope = self.envelope,
+                error = %format_args!("{error:#}"),
+                "an envelope that failed on the way is sent again"
+            );
+            let subscription = link.get_or_insert_with(&mut subscribe);
+            // The first failure subscribes after its send, so the link it reads now stands for the
+            // one that send found. A connection established in between, which a slot dials only
+            // after its reconnect pause, costs this envelope one pause of the back-off.
+            let sent = match sent {
+                Some(sent) => sent,
+                None => *subscription.borrow_and_update(),
+            };
+            let next = wait_to_send_again(
+                subscription,
+                &sent,
+                self.class,
+                &mut backoff,
+                self.options,
+                ended.as_mut(),
+            )
+            .await;
+            if let NextSend::Ended(end) = next {
+                return Err(Undelivered::after(end, Some(error)));
+            }
+            last_failure = Some(error);
         }
     }
 }

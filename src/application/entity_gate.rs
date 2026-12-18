@@ -34,8 +34,8 @@ use nervix_interconnect::{
     RequestError,
 };
 use nervix_models::{
-    ClusterNodeName, CoordinationIdentity, DomainName, EntityGateTargets, ModelKind,
-    PauseRequirement, QuiesceSubgraph, RelayName, UnitKind,
+    ClusterNodeName, CoordinationIdentity, DomainName, EntityGateTargets, PauseRequirement,
+    QuiesceSubgraph, RelayName, UnitKind,
 };
 use nervix_primitives::{
     sync::watch,
@@ -48,7 +48,10 @@ use super::{
     session_service::SessionServiceImpl,
     transaction::{QuiescenceAttempt, TransactionStepImpactRecorder},
 };
-use crate::runtime::{DomainDrainStatus, EntityDrainStatus, EntityGateLease, HeldEntityDrain};
+use crate::{
+    registry::{EntityHoldOrder, EntityHoldPhase},
+    runtime::{DomainDrainStatus, EntityDrainStatus, EntityGateLease, HeldEntityDrain},
+};
 
 mod drain_exchange;
 pub(super) use drain_exchange::{AskAgain, DrainAskError, DrainPeers, UnansweredDrain};
@@ -343,6 +346,38 @@ pub(in crate::application) struct ClusterEntityGateScope<'a> {
     pub(in crate::application) targets: &'a EntityGateTargets,
     pub(in crate::application) purpose: EntityGatePurpose,
     pub(in crate::application) participants: EntityGateParticipants<'a>,
+}
+
+/// What one phase of an alteration's hold engages of the subgraph pause `planned` requires: the
+/// nodes the phase drains and the boundaries it closes. Any other pause has no phases to report.
+fn phase_requirement(
+    planned: &PauseRequirement,
+    phase: &EntityHoldPhase,
+) -> Option<PauseRequirement> {
+    let PauseRequirement::Subgraph { scope } = planned else {
+        return None;
+    };
+    let drained = phase
+        .targets()
+        .entities()
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    let closed = phase.relays().iter().collect::<BTreeSet<_>>();
+    Some(PauseRequirement::Subgraph {
+        scope: QuiesceSubgraph::new(
+            scope.domain().clone(),
+            scope
+                .nodes()
+                .iter()
+                .filter(|node| drained.contains(&node.coverage.node))
+                .cloned(),
+            scope
+                .gate_boundaries()
+                .iter()
+                .filter(|gate| closed.contains(&gate.boundary.relay))
+                .cloned(),
+        ),
+    })
 }
 
 type EntityDrainAnswer<'a> = (
@@ -949,115 +984,126 @@ impl SessionServiceImpl {
             .change_context(EntityGateControlError::ProposalBarrier)
     }
 
-    pub(in crate::application) async fn engage_cluster_entity_gates(
+    /// Engages the hold of an alteration, which closes its relays in `order`.
+    ///
+    /// Each phase of the order closes its relays, or suspends its ingestors, and then waits until
+    /// its targets have drained before the next one closes more. A node therefore never delivers
+    /// what it holds into a relay that already waits for the node. Every phase stays engaged until
+    /// the whole hold is, so nothing a phase closed reopens in between, and they all share
+    /// `deadline`.
+    pub(in crate::application) async fn engage_cluster_alteration_gates(
+        &self,
+        scope: ClusterEntityGateScope<'_>,
+        order: &EntityHoldOrder,
+        deadline: nervix_primitives::time::Instant,
+        impact: Option<(&TransactionStepImpactRecorder, PauseRequirement)>,
+    ) -> Result<ClusterEntityGate, Report<DomainAlterError>> {
+        let recorder = impact.as_ref().map(|(recorder, _)| *recorder);
+        let mut phases = Vec::with_capacity(order.phases().len());
+        for phase in order.phases() {
+            nervix_primitives::task::consume_budget().await;
+            let phase_impact = match &impact {
+                Some((recorder, planned)) => {
+                    phase_requirement(planned, phase).map(|requirement| (*recorder, requirement))
+                }
+                None => None,
+            };
+            let phase_scope = ClusterEntityGateScope {
+                relays: phase.relays(),
+                targets: phase.targets(),
+                ..scope
+            };
+            let held = self
+                .hold_alteration_phase(phase_scope, deadline, phase_impact)
+                .await;
+            match held {
+                Ok(gate) => phases.push(gate),
+                Err(error) => {
+                    self.release_alteration_phases(phases, recorder).await;
+                    return Err(error);
+                }
+            }
+        }
+        let gate = match self
+            .engage_cluster_entity_gates(scope, deadline, impact)
+            .await
+        {
+            Ok(gate) => gate,
+            Err(error) => {
+                self.release_alteration_phases(phases, recorder).await;
+                return Err(error);
+            }
+        };
+        // The whole hold now closes every relay and suspends every ingestor the phases did. Their
+        // lifetimes overlap, so ending the phases reopens nothing, and neither does a cancellation.
+        let mut phases = phases.into_iter();
+        while let Some(phase) = phases.next() {
+            nervix_primitives::task::consume_budget().await;
+            if let Err(error) = self
+                .release_cluster_entity_gates_and_wait_recording(phase, recorder)
+                .await
+            {
+                self.release_alteration_phases(phases, recorder).await;
+                self.release_cluster_entity_gates_recording(gate, recorder)
+                    .await;
+                return Err(error.change_context(DomainAlterError::EntityGate {
+                    domain: scope.domain.clone(),
+                    operation: scope.purpose.operation_name(),
+                    reason: "failed to release a drained phase of the hold".to_string(),
+                }));
+            }
+        }
+        Ok(gate)
+    }
+
+    /// Engages one phase of an alteration's hold and waits until its targets have drained. A phase
+    /// that does not drain is released before its failure is returned.
+    async fn hold_alteration_phase(
         &self,
         scope: ClusterEntityGateScope<'_>,
         deadline: nervix_primitives::time::Instant,
         impact: Option<(&TransactionStepImpactRecorder, PauseRequirement)>,
     ) -> Result<ClusterEntityGate, Report<DomainAlterError>> {
-        let ClusterEntityGateScope {
-            domain,
-            relays,
-            targets,
-            purpose,
-            ..
-        } = scope;
-        let ingestors = targets
-            .entities()
-            .into_iter()
-            .filter(|entity| entity.kind == ModelKind::Ingestor)
-            .collect::<Vec<_>>();
-        let intake_targets = EntityGateTargets::Entities(ingestors.clone());
-        let alters_entities = matches!(
-            purpose,
-            EntityGatePurpose::ModelAlteration | EntityGatePurpose::PartitionChange
-        );
-        if !alters_entities || relays.is_empty() || ingestors.is_empty() {
-            return self
-                .engage_cluster_entity_gate_scope(scope, deadline, impact)
-                .await;
-        }
-
-        // A route may own an admitted partial batch that has not entered its relay yet. Closing
-        // that relay first would park the batch behind the very gate waiting for its ACK root.
-        // Hold ingestor admission on every node and drain those roots with the relay still open.
-        let intake_impact = match &impact {
-            Some((recorder, PauseRequirement::Subgraph { scope })) => Some((
-                *recorder,
-                PauseRequirement::Subgraph {
-                    scope: QuiesceSubgraph::new(
-                        domain.clone(),
-                        scope
-                            .nodes()
-                            .iter()
-                            .filter(|node| ingestors.contains(&node.coverage.node))
-                            .cloned(),
-                        [],
-                    ),
-                },
-            )),
-            _ => None,
-        };
-        let intake_recorder = intake_impact.as_ref().map(|(recorder, _)| *recorder);
-        let intake_scope = ClusterEntityGateScope {
-            relays: &[],
-            targets: &intake_targets,
-            ..scope
-        };
-        let intake_gate = self
-            .engage_cluster_entity_gate_scope(intake_scope, deadline, intake_impact)
+        let recorder = impact.as_ref().map(|(recorder, _)| *recorder);
+        let gate = self
+            .engage_cluster_entity_gates(scope, deadline, impact)
             .await?;
         if let Err(error) = self
             .wait_for_cluster_entity_drain(
-                &intake_gate,
-                &[],
-                &intake_targets,
-                purpose,
+                &gate,
+                scope.relays,
+                scope.targets,
+                scope.purpose,
                 &[],
                 deadline,
             )
             .await
         {
-            if let (Some(recorder), Some(attempt)) = (intake_recorder, intake_gate.impact_attempt())
-            {
+            if let (Some(recorder), Some(attempt)) = (recorder, gate.impact_attempt()) {
                 recorder.fail(
                     attempt,
                     nervix_models::ImpactDiagnosticKind::Quiescence,
                     error.to_string(),
                 );
             }
-            self.release_cluster_entity_gates_recording(intake_gate, intake_recorder)
+            self.release_cluster_entity_gates_recording(gate, recorder)
                 .await;
             return Err(error);
         }
-
-        let recorder = impact.as_ref().map(|(recorder, _)| *recorder);
-        let gate = match self
-            .engage_cluster_entity_gate_scope(scope, deadline, impact)
-            .await
-        {
-            Ok(gate) => gate,
-            Err(error) => {
-                self.release_cluster_entity_gates_recording(intake_gate, intake_recorder)
-                    .await;
-                return Err(error);
-            }
-        };
-        // The full hold now owns source suspension too. Overlap the two lifetimes so neither
-        // cancellation nor releasing the intake-only hold can reopen admission between phases.
-        if let Err(error) = self
-            .release_cluster_entity_gates_and_wait_recording(intake_gate, intake_recorder)
-            .await
-        {
-            self.release_cluster_entity_gates_recording(gate, recorder)
-                .await;
-            return Err(error.change_context(DomainAlterError::EntityGate {
-                domain: domain.clone(),
-                operation: purpose.operation_name(),
-                reason: "failed to release the drained ingestor admission hold".to_string(),
-            }));
-        }
         Ok(gate)
+    }
+
+    /// Releases the phases of an alteration's hold that did not come to be.
+    async fn release_alteration_phases(
+        &self,
+        phases: impl IntoIterator<Item = ClusterEntityGate>,
+        recorder: Option<&TransactionStepImpactRecorder>,
+    ) {
+        for phase in phases {
+            nervix_primitives::task::consume_budget().await;
+            self.release_cluster_entity_gates_recording(phase, recorder)
+                .await;
+        }
     }
 
     /// The nodes a gate engages, in name order: the available nodes and the coordinator itself,
@@ -1078,7 +1124,8 @@ impl SessionServiceImpl {
         nodes
     }
 
-    async fn engage_cluster_entity_gate_scope(
+    /// Engages one gate over the whole of `scope` at once, on every node that takes part.
+    pub(in crate::application) async fn engage_cluster_entity_gates(
         &self,
         scope: ClusterEntityGateScope<'_>,
         deadline: nervix_primitives::time::Instant,
@@ -1249,81 +1296,90 @@ impl SessionServiceImpl {
             sleep_until(deadline)
         );
         tokio::pin!(ceiling);
-        let required_owner_lost =
-            self.wait_for_drain_participant_loss(domain, purpose, required_live_nodes);
-        tokio::pin!(required_owner_lost);
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            #[cfg(feature = "testing")]
-            let test_observation = {
-                let armed = self
-                    .inner
-                    .runtime
-                    .fault_injection()
-                    .entity_drain_timeout_armed()
-                    .notified();
-                let progress = observed.notified();
-                if !force_timeout {
-                    force_timeout = self
-                        .forced_entity_drain_timeout(domain, purpose, relays, targets)
-                        .await;
-                }
-                if force_timeout && pending.values().all(|status| status.borrow().is_some()) {
-                    return entity_drain_timeout(domain, purpose, gate.nodes.first(), &pending);
-                }
-                async move {
-                    nervix_primitives::select! {
-                        () = armed => {}
-                        () = progress => {}
+        // The watch of the required former owners reads membership through this node's gossip
+        // state, as the read after the last answer below does. A released gossip state goes to the
+        // first task waiting for it, so the watch lives in this block only: it is dropped before
+        // that read, together with any wait for the state it was in, and the state can never be
+        // granted to a wait that nothing polls any more, which would keep that read, and every
+        // other reader of this node's gossip, waiting for good.
+        {
+            let required_owner_lost =
+                self.wait_for_drain_participant_loss(domain, purpose, required_live_nodes);
+            tokio::pin!(required_owner_lost);
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                #[cfg(feature = "testing")]
+                let test_observation = {
+                    let armed = self
+                        .inner
+                        .runtime
+                        .fault_injection()
+                        .entity_drain_timeout_armed()
+                        .notified();
+                    let progress = observed.notified();
+                    if !force_timeout {
+                        force_timeout = self
+                            .forced_entity_drain_timeout(domain, purpose, relays, targets)
+                            .await;
                     }
-                }
-            };
-            #[cfg(not(feature = "testing"))]
-            let test_observation = std::future::pending::<()>();
-            if pending.is_empty() {
-                if let Some(node) = self
-                    .unavailable_drain_participant(required_live_nodes)
-                    .await
-                {
-                    return Err(former_owner_unavailable(domain, purpose, node, None));
-                }
-                return Ok(());
-            }
-            nervix_primitives::select! {
-                biased;
-                () = &mut ceiling => {
-                    return entity_drain_timeout(domain, purpose, None, &pending);
-                }
-                error = &mut required_owner_lost => {
-                    return Err(error);
-                }
-                () = test_observation => {}
-                Some((node, answer)) = questions.next(), if !questions.is_empty() => {
-                    match answer {
-                        Ok(_) => {
-                            pending.remove(node);
+                    if force_timeout && pending.values().all(|status| status.borrow().is_some()) {
+                        return entity_drain_timeout(domain, purpose, gate.nodes.first(), &pending);
+                    }
+                    async move {
+                        nervix_primitives::select! {
+                            () = armed => {}
+                            () = progress => {}
                         }
-                        Err(error) if required_live_nodes.contains(node) => {
-                            return Err(former_owner_unavailable(domain, purpose, node, Some(error)));
-                        }
-                        Err(error) if Self::drain_status_target_left(&error) => {
-                            pending.remove(node);
-                        }
-                        Err(error) => {
-                            warn!(
-                                domain = domain.as_str(),
-                                %node, error = %format_args!("{error:#}"),
-                                "the entity drain ended without an answer"
-                            );
-                            questions.push(Box::pin(async move {
-                                self.inner.interconnect.target_left(node).await;
-                                (node, Ok(()))
-                            }));
+                    }
+                };
+                #[cfg(not(feature = "testing"))]
+                let test_observation = std::future::pending::<()>();
+                if pending.is_empty() {
+                    break;
+                }
+                nervix_primitives::select! {
+                    biased;
+                    () = &mut ceiling => {
+                        return entity_drain_timeout(domain, purpose, None, &pending);
+                    }
+                    error = &mut required_owner_lost => {
+                        return Err(error);
+                    }
+                    () = test_observation => {}
+                    Some((node, answer)) = questions.next(), if !questions.is_empty() => {
+                        match answer {
+                            Ok(_) => {
+                                pending.remove(node);
+                            }
+                            Err(error) if required_live_nodes.contains(node) => {
+                                return Err(former_owner_unavailable(domain, purpose, node, Some(error)));
+                            }
+                            Err(error) if Self::drain_status_target_left(&error) => {
+                                pending.remove(node);
+                            }
+                            Err(error) => {
+                                warn!(
+                                    domain = domain.as_str(),
+                                    %node, error = %format_args!("{error:#}"),
+                                    "the entity drain ended without an answer"
+                                );
+                                questions.push(Box::pin(async move {
+                                    self.inner.interconnect.target_left(node).await;
+                                    (node, Ok(()))
+                                }));
+                            }
                         }
                     }
                 }
             }
         }
+        if let Some(node) = self
+            .unavailable_drain_participant(required_live_nodes)
+            .await
+        {
+            return Err(former_owner_unavailable(domain, purpose, node, None));
+        }
+        Ok(())
     }
 
     async fn unavailable_drain_participant<'a>(
@@ -1546,6 +1602,8 @@ impl SessionServiceImpl {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    use nervix_models::ModelKind;
 
     use super::{
         super::test_fixtures::{TestService, build_test_service},
@@ -1960,6 +2018,264 @@ mod tests {
             .release_cluster_entity_gates_and_wait_recording(gate, None)
             .await
             .assured("the coordinator releases the gate it holds on itself");
+
+        drop(service);
+        drop(registry);
+        std::fs::remove_dir_all(path).assured("the test database is removed after the test");
+    }
+
+    /// The drain of a gate watches its required former owners through this node's gossip state,
+    /// and reads that state once more when the last participant has answered. Another task can
+    /// hold the state at that moment, as a gossip round or a status read briefly does, while the
+    /// watch already waits for it. The drain ends as soon as the state is free again, and it leaves
+    /// the state free: the state granted to the watch's wait, which the drain no longer polls, must
+    /// not stay taken and keep the drain's own read, and every other reader of this node's gossip,
+    /// waiting for good.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_drain_whose_last_answer_arrives_while_gossip_is_held_ends_once_it_is_free() {
+        use meticulous::ResultExt as _;
+
+        use super::super::test_fixtures::named;
+
+        let TestService {
+            service,
+            registry,
+            path,
+        } = build_test_service(false).await;
+        let domain: DomainName = named("default");
+        let coordinator = service.inner.consensus.local_node_id().clone();
+        let deadline = nervix_primitives::time::Instant::now() + Duration::from_secs(30);
+
+        let only_the_coordinator = BTreeSet::from([coordinator.clone()]);
+        let gate = service
+            .engage_cluster_entity_gates(
+                ClusterEntityGateScope {
+                    domain: &domain,
+                    relays: &[],
+                    targets: &EntityGateTargets::default(),
+                    purpose: EntityGatePurpose::OwnershipHandoff,
+                    participants: EntityGateParticipants::AvailableAmong(&only_the_coordinator),
+                },
+                deadline,
+                None,
+            )
+            .await
+            .assured("the coordinator engages the empty scope on itself");
+
+        // While another task holds the gossip state, the drain starts: its watch of the former
+        // owner waits for the state, the coordinator answers at once that its empty hold drained,
+        // and the drain's last read of membership waits for the state behind the watch.
+        let targets = EntityGateTargets::default();
+        let gossip = service.inner.cluster.hold_gossip_state().await;
+        {
+            let drain = service.wait_for_cluster_entity_drain(
+                &gate,
+                &[],
+                &targets,
+                EntityGatePurpose::OwnershipHandoff,
+                std::slice::from_ref(&coordinator),
+                deadline,
+            );
+            tokio::pin!(drain);
+            assert!(
+                futures_util::poll!(drain.as_mut()).is_pending(),
+                "the drain reads membership through the gossip state another task holds"
+            );
+            drop(gossip);
+
+            nervix_primitives::time::timeout(Duration::from_secs(60), drain)
+                .await
+                .assured("the drain ends once the gossip state is free")
+                .assured("the coordinator drained its empty hold and stays available");
+        }
+        nervix_primitives::time::timeout(
+            Duration::from_secs(60),
+            service.inner.cluster.status_lines(),
+        )
+        .await
+        .assured("the drain leaves this node's gossip state free for its other readers");
+
+        service
+            .release_cluster_entity_gates_and_wait_recording(gate, None)
+            .await
+            .assured("the coordinator releases the gate it holds on itself");
+
+        drop(service);
+        drop(registry);
+        std::fs::remove_dir_all(path).assured("the test database is removed after the test");
+    }
+
+    /// What a phase of an alteration's hold records of a planned subgraph pause: only the nodes it
+    /// drains and the boundaries it closes. A domain pause has no phases to record.
+    #[test]
+    fn a_phase_of_an_alteration_hold_records_the_part_of_the_planned_pause_it_holds() {
+        use meticulous::ResultExt as _;
+        use nervix_models::{
+            AttributedGateBoundary, AttributedImpactNode, BranchCoverage, ImpactAttribution,
+            ImpactGateBoundary, ImpactNodeCoverage, ModelName, NodeRef, TransactionOperationRange,
+        };
+
+        use super::super::test_fixtures::named;
+
+        let domain: DomainName = named("default");
+        let operations = TransactionOperationRange::from_index_and_count(0, 1)
+            .assured("the first operation of a transaction is addressable");
+        let node = |name: &str| AttributedImpactNode {
+            coverage: ImpactNodeCoverage::execution(
+                NodeRef::new(ModelKind::Junction, named::<ModelName>(name)),
+                BranchCoverage::Unparametrized,
+            ),
+            attribution: ImpactAttribution::for_range(operations),
+        };
+        let gate = |relay: &str| AttributedGateBoundary {
+            boundary: ImpactGateBoundary {
+                relay: named(relay),
+                branches: BranchCoverage::Unparametrized,
+            },
+            attribution: ImpactAttribution::for_range(operations),
+        };
+        let planned = PauseRequirement::Subgraph {
+            scope: QuiesceSubgraph::new(
+                domain.clone(),
+                [node("first"), node("second")],
+                [gate("input"), gate("middle")],
+            ),
+        };
+        let phase = EntityHoldPhase::new(
+            vec![named("input")],
+            EntityGateTargets::Entities(vec![NodeRef::new(
+                ModelKind::Junction,
+                named::<ModelName>("first"),
+            )]),
+        );
+
+        assert_eq!(
+            phase_requirement(&planned, &phase),
+            Some(PauseRequirement::Subgraph {
+                scope: QuiesceSubgraph::new(domain.clone(), [node("first")], [gate("input")]),
+            })
+        );
+        assert_eq!(
+            phase_requirement(&PauseRequirement::Domain { domain }, &phase),
+            None
+        );
+    }
+
+    /// An alteration's hold engages its phases one after another, then the whole hold, and only
+    /// then ends the phases: afterwards the whole hold alone is held, and every phase is recorded
+    /// as released after it was confirmed.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn an_alteration_hold_ends_its_phases_once_the_whole_hold_is_engaged() {
+        use meticulous::ResultExt as _;
+        use nervix_models::{
+            ActualExecutionStepImpact, ExecutionStepImpactReport, ImpactReportCompleteness,
+            ModelName, NodeRef, PlannedExecutionStepImpact, QuiescenceOutcome,
+            TransactionOperationRange,
+        };
+
+        use super::super::test_fixtures::named;
+
+        let TestService {
+            service,
+            registry,
+            path,
+        } = build_test_service(false).await;
+        let domain: DomainName = named("default");
+        let only_the_coordinator =
+            BTreeSet::from([service.inner.consensus.local_node_id().clone()]);
+        let first = NodeRef::new(ModelKind::Junction, named::<ModelName>("first"));
+        let second = NodeRef::new(ModelKind::Junction, named::<ModelName>("second"));
+        let relays = [
+            named::<RelayName>("input"),
+            named("middle"),
+            named("shared"),
+        ];
+        let order = EntityHoldOrder::of_phases(vec![
+            EntityHoldPhase::new(
+                vec![relays[0].clone()],
+                EntityGateTargets::Entities(vec![first.clone()]),
+            ),
+            EntityHoldPhase::new(
+                vec![relays[1].clone()],
+                EntityGateTargets::Entities(vec![second.clone()]),
+            ),
+        ]);
+        let targets = EntityGateTargets::Entities(vec![first, second]);
+        let planned = PauseRequirement::Subgraph {
+            scope: QuiesceSubgraph::new(domain.clone(), [], []),
+        };
+        let step = ExecutionStepImpactReport::new(
+            TransactionOperationRange::from_index_and_count(0, 1)
+                .assured("the first operation of a transaction is addressable"),
+            PlannedExecutionStepImpact {
+                completeness: ImpactReportCompleteness::Complete,
+                pause: planned.clone(),
+                effects: Default::default(),
+            },
+            ActualExecutionStepImpact::unattempted(),
+        );
+        let recorder = TransactionStepImpactRecorder::new(&step);
+        let deadline = nervix_primitives::time::Instant::now() + Duration::from_secs(30);
+
+        let gate = service
+            .engage_cluster_alteration_gates(
+                ClusterEntityGateScope {
+                    domain: &domain,
+                    relays: &relays,
+                    targets: &targets,
+                    purpose: EntityGatePurpose::ModelAlteration,
+                    participants: EntityGateParticipants::AvailableAmong(&only_the_coordinator),
+                },
+                &order,
+                deadline,
+                Some((&recorder, planned)),
+            )
+            .await
+            .assured("a node that runs none of the held relays drains each phase at once");
+
+        let attempts = recorder.snapshot().quiescence;
+        assert_eq!(
+            attempts.len(),
+            3,
+            "two phases and the whole hold were requested"
+        );
+        for phase in &attempts[..2] {
+            assert!(
+                matches!(
+                    phase.outcomes.as_slice(),
+                    [
+                        QuiescenceOutcome::Requested,
+                        QuiescenceOutcome::Confirmed,
+                        QuiescenceOutcome::Released
+                    ]
+                ),
+                "{:?}",
+                phase.outcomes
+            );
+        }
+        assert!(matches!(
+            attempts[2].outcomes.as_slice(),
+            [QuiescenceOutcome::Requested, QuiescenceOutcome::Confirmed]
+        ));
+        assert!(
+            service
+                .inner
+                .runtime
+                .entity_gate_operation_is_held(&gate.coordination)
+        );
+
+        service
+            .release_cluster_entity_gates_and_wait_recording(gate, Some(&recorder))
+            .await
+            .assured("the coordinator releases the whole hold it keeps on itself");
+        assert!(matches!(
+            recorder.snapshot().quiescence[2].outcomes.as_slice(),
+            [
+                QuiescenceOutcome::Requested,
+                QuiescenceOutcome::Confirmed,
+                QuiescenceOutcome::Released
+            ]
+        ));
 
         drop(service);
         drop(registry);

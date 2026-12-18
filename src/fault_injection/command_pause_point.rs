@@ -54,6 +54,8 @@ pub(super) enum CommandPausePoint {
     Admission(ClusterNodeName),
     ClientInspectionAdmission(DomainName),
     RuntimeInstallation(ClusterNodeName),
+    /// A command's confirmation that every live HTTPS listener installed its runtime revision.
+    HttpsListenerConfirmation(ClusterNodeName),
     BackgroundReconciliation(ClusterNodeName),
     DomainTeardown(DomainName),
     InitialClusterParameters(ClusterNodeName),
@@ -67,6 +69,9 @@ pub(super) enum CommandPausePoint {
     ApplicationProgressReport(ClusterNodeName),
     ReferenceLookup(ClusterNodeName),
     DurableAdmission(ClusterNodeName),
+    /// A wait for a committed change on this node between two rounds: after a round whose barriers
+    /// waited out their whole budget, before the next round begins.
+    CompletionRound(ClusterNodeName),
     Reconciliation {
         node: ClusterNodeName,
         reference: CommandExecutionReference,

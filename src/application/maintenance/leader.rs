@@ -49,6 +49,8 @@ pub(in crate::application) enum LeaderWork {
     Tombstones,
     /// Reclaiming aged command execution history.
     History,
+    /// Committing the cluster's first continuation secret.
+    ContinuationSecret,
 }
 
 /// A failure that holds every write of the pass until consensus can take one again.
@@ -458,11 +460,19 @@ impl SessionServiceImpl {
         };
         // One instant for the whole pass, so every due decision in it reads the same time.
         let now = current_timestamp();
-        self.resume_applying_commands(&mut pass, now).await;
-        if !pass.holds_writes() {
-            self.maintain_transactions(&mut pass, now).await;
-        }
+        self.leader_pass_steps(&mut pass, now).await;
         pass.due
+    }
+
+    /// The steps of one pass, in order: a step that finds every write held starts nothing more.
+    async fn leader_pass_steps(&self, pass: &mut LeaderPass<'_>, now: Timestamp) {
+        self.resume_applying_commands(pass, now).await;
+        if !pass.holds_writes() {
+            self.maintain_transactions(pass, now).await;
+        }
+        if !pass.holds_writes() {
+            self.seed_continuation_secret(pass);
+        }
     }
 
     /// Resolves once the failure that holds the writes clears: a confirmed lease or room in the
@@ -517,10 +527,7 @@ impl SessionServiceImpl {
             writable,
             due: None,
         };
-        self.resume_applying_commands(&mut pass, now).await;
-        if !pass.holds_writes() {
-            self.maintain_transactions(&mut pass, now).await;
-        }
+        self.leader_pass_steps(&mut pass, now).await;
         let due = pass.due;
         while let Some(end) = children.next().await {
             state.child_ended(end);

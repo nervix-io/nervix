@@ -136,11 +136,12 @@ fn duration_literals_compare_and_select_like_every_ordered_scalar() {
         "SET literal = 1h 30m, fraction = 1.5s, longer = input.wait > 1m, equal = input.wait = \
          30s, unequal = input.wait != 250ms, at_most = input.wait <= 30s, differs = input.wait IS \
          DISTINCT FROM 30s, chosen = CASE WHEN input.wait < 1s THEN 1s ELSE input.wait END, \
-         matched = CASE input.wait WHEN 30s THEN 1d ELSE 0s END, fallback = coalesce(input.wait, \
-         5s), unless = nullif(input.wait, 30s), within = input.wait BETWEEN 1s AND 1h, listed = \
-         input.wait IN (30s, 250ms), outside = input.wait NOT IN (), most = greatest(input.wait, \
-         1m), fewest = least(input.wait, 1m), clamped = clamp(input.wait, 1s, 1h), conditional = \
-         IF input.wait > 1h THEN 1d ELSE 0s END, unchanged = input.wait AS DURATION",
+         matched = CASE input.wait WHEN 30s THEN 1d WHEN NULL THEN 2d ELSE 0s END, fallback = \
+         coalesce(input.wait, 5s), unless = nullif(input.wait, 30s), within = input.wait BETWEEN \
+         1s AND 1h, listed = input.wait IN (30s, 250ms), outside = input.wait NOT IN (), most = \
+         greatest(input.wait, 1m), fewest = least(input.wait, 1m), clamped = clamp(input.wait, \
+         1s, 1h), conditional = IF input.wait > 1h THEN 1d ELSE 0s END, unchanged = input.wait AS \
+         DURATION",
         &input,
         vec![
             field("literal", duration()),
@@ -179,11 +180,11 @@ fn duration_literals_compare_and_select_like_every_ordered_scalar() {
     );
     assert_eq!(
         flags(&output, "equal"),
-        [Some(true), Some(false), None, Some(false)]
+        [Some(true), Some(false), Some(false), Some(false)]
     );
     assert_eq!(
         flags(&output, "unequal"),
-        [Some(true), Some(true), None, Some(false)]
+        [Some(true), Some(true), Some(true), Some(false)]
     );
     assert_eq!(
         flags(&output, "at_most"),
@@ -199,7 +200,7 @@ fn duration_literals_compare_and_select_like_every_ordered_scalar() {
     );
     assert_eq!(
         lengths(&output, "matched"),
-        [Some(DAY), Some(0), Some(0), Some(0)]
+        [Some(DAY), Some(0), Some(2 * DAY), Some(0)]
     );
     assert_eq!(
         lengths(&output, "fallback"),
@@ -215,7 +216,7 @@ fn duration_literals_compare_and_select_like_every_ordered_scalar() {
     );
     assert_eq!(
         flags(&output, "listed"),
-        [Some(true), Some(false), None, Some(true)]
+        [Some(true), Some(false), Some(false), Some(true)]
     );
     assert_eq!(flags(&output, "outside"), [Some(true); 4]);
     assert_eq!(
@@ -504,7 +505,10 @@ fn durations_add_subtract_and_negate_and_move_and_measure_instants() {
     );
     assert_eq!(lengths(&output, "negated_literal"), [Some(-30 * SECOND); 3]);
     assert_eq!(lengths(&output, "constant"), [Some(15 * SECOND); 3]);
-    assert_eq!(flags(&output, "listed"), [Some(true), Some(true), None]);
+    assert_eq!(
+        flags(&output, "listed"),
+        [Some(true), Some(true), Some(false)]
+    );
     assert_eq!(row_messages(&output), vec![Vec::<String>::new(); 3]);
 }
 

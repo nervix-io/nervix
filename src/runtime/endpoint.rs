@@ -22,13 +22,14 @@ use nervix_connector::{
 };
 use nervix_connector_websockets::CompiledSignalingProtocol;
 use nervix_models::{ConnectorKind, WebsocketsFrameType};
-use nervix_primitives::time::Instant;
+use nervix_primitives::{task::TaskTrackerToken, time::Instant};
 
 use super::{
     endpoint_acknowledgement::{
         EndpointAdmissionRefusal, EndpointInputRefusal, EndpointRequestWindow,
     },
     endpoint_pause::await_acknowledgement,
+    ingest_group::IngestGroupError,
     ingestor_quiesce::EndpointPauseIntake,
     *,
 };
@@ -227,11 +228,12 @@ pub(crate) struct EndpointAdmission {
     pub(in crate::runtime) rejected: usize,
     pub(crate) retry_after: Option<Duration>,
     pub(in crate::runtime) pause_buffer_full: bool,
+    pub(crate) interrupted: bool,
 }
 
 impl EndpointAdmission {
     pub(crate) fn is_accepted(self) -> bool {
-        self.accepted > 0
+        self.accepted > 0 && !self.interrupted
     }
 }
 
@@ -256,13 +258,6 @@ impl EndpointDispatchOutcome {
         }
     }
 
-    pub(crate) fn retry_after(self) -> Option<Duration> {
-        match self {
-            Self::NoAck(admission) => admission.retry_after,
-            Self::Ack(reply) => reply.retry_after,
-        }
-    }
-
     pub(crate) fn pause_buffer_full(self) -> bool {
         match self {
             Self::NoAck(admission) => admission.pause_buffer_full && !admission.is_accepted(),
@@ -278,6 +273,8 @@ enum EndpointNoAckIntake {
     Dispatched,
     /// Its dispatch into the graph failed after its codec decoded the payload, which it reported.
     DispatchFailed,
+    /// The runtime cut the handoff after taking the request. Some records may have reached the graph.
+    Interrupted,
     /// Its codec refused the payload, which it consumed as a decode rejection.
     DecodeRejected,
     /// Its endpoint buffer retained the payload until it resumes.
@@ -293,8 +290,7 @@ enum EndpointNoAckIntake {
 }
 
 impl EndpointNoAckIntake {
-    /// The ingestor's share of the route's answer: a payload it took is accepted, even one it could
-    /// not dispatch or decode, because sending it again would only repeat that.
+    /// The ingestor's share of the route's answer. A cut handoff has an uncertain outcome.
     fn admission(self) -> EndpointAdmission {
         match self {
             Self::Dispatched | Self::DispatchFailed | Self::DecodeRejected | Self::Buffered => {
@@ -303,6 +299,11 @@ impl EndpointNoAckIntake {
                     ..EndpointAdmission::default()
                 }
             }
+            Self::Interrupted => EndpointAdmission {
+                accepted: 1,
+                interrupted: true,
+                ..EndpointAdmission::default()
+            },
             Self::NotAdmitted => EndpointAdmission {
                 rejected: 1,
                 ..EndpointAdmission::default()
@@ -324,7 +325,7 @@ impl EndpointNoAckIntake {
     fn counted(self) -> EndpointIntakeOutcome {
         match self {
             Self::Dispatched | Self::Buffered => EndpointIntakeOutcome::Accepted,
-            Self::DispatchFailed => EndpointIntakeOutcome::ProcessingFailed,
+            Self::DispatchFailed | Self::Interrupted => EndpointIntakeOutcome::ProcessingFailed,
             Self::DecodeRejected => EndpointIntakeOutcome::DecodeRejected,
             Self::NotAdmitted => EndpointIntakeOutcome::NotAdmitted,
             Self::Refused { .. } | Self::PauseBufferFull => EndpointIntakeOutcome::Refused,
@@ -503,6 +504,7 @@ where
     for dispatched in futures_util::future::join_all(dispatches).await {
         match dispatched {
             EndpointDispatchOutcome::Ack(reply) => {
+                outcome.interrupted |= reply.outcome == EndpointRequestOutcome::Interrupted;
                 if matches!(reply.outcome, EndpointRequestOutcome::NotAdmitted(_)) {
                     outcome.rejected = outcome
                         .rejected
@@ -535,6 +537,7 @@ where
                     retry_after.push(admission.retry_after);
                 }
                 outcome.pause_buffer_full |= admission.pause_buffer_full;
+                outcome.interrupted |= admission.interrupted;
             }
         }
     }
@@ -545,7 +548,9 @@ where
         Some(mut reply) => {
             // A multi-binding request may already have entered another ingestor. It must
             // never tell its sender that no input was admitted in that case.
-            if outcome.accepted > 0
+            if outcome.interrupted {
+                reply.outcome = EndpointRequestOutcome::Interrupted;
+            } else if outcome.accepted > 0
                 && (matches!(reply.outcome, EndpointRequestOutcome::NotAdmitted(_))
                     || (outcome.rejected > 0 && reply.outcome == EndpointRequestOutcome::Completed))
             {
@@ -573,14 +578,16 @@ impl Runtime {
             metadata,
             received_at,
         } = payload;
-        let lease = lifetime.intake();
         // An intake that ended after the route was resolved leaves nothing to count the request.
-        let Some(binding) = lease.as_deref() else {
+        let Some((lease, handoff)) = lifetime.borrow_for_handoff() else {
             return EndpointDispatchOutcome::NoAck(EndpointAdmission {
                 rejected: 1,
                 ..EndpointAdmission::default()
             });
         };
+        let binding = lease
+            .as_deref()
+            .assured("a handoff always borrows a present intake");
         if let EndpointRequestPolicy::Ack(window) = &binding.request {
             let deadline = received_at + window.timeout;
             let (outcome, retry_after) = if let Err(delay) = binding.quiesce.endpoint_admission() {
@@ -606,8 +613,7 @@ impl Runtime {
                         EndpointRequestWindow::run_admitted_until(
                             async {
                                 nervix_primitives::select! {
-                                    () = lifetime.ended() => {},
-                                    () = binding.quiesce.wait_until_intake_stops() => {},
+                                    () = lifetime.interrupted() => {},
                                     () = shutdown.cancelled() => {},
                                 }
                             },
@@ -622,12 +628,14 @@ impl Runtime {
                                 metadata,
                                 observed_at,
                                 protocol,
+                                handoff,
                             ),
                         )
                         .await,
                         window.retry_after,
                     ),
                     EndpointPauseIntake::Waiting(wait) => {
+                        drop(handoff);
                         if let Some(pause) = pause {
                             pause.observe(&wait);
                         }
@@ -660,27 +668,35 @@ impl Runtime {
             .pause_endpoint(payload, metadata, observed_at, None)
         {
             EndpointPauseIntake::Live => {
+                let _handoff = handoff;
                 let payload = BufferedIngestPayload::new(
                     payload,
                     BufferedIngestMetadata::retain(&metadata),
                     observed_at,
                 );
-                self.dispatch_endpoint_binding(lifetime, binding, payload, protocol)
-                    .await
+                nervix_primitives::select! {
+                    biased;
+                    () = lifetime.interrupted() => EndpointNoAckIntake::Interrupted,
+                    outcome = self.dispatch_endpoint_binding(binding, payload, protocol) => outcome,
+                }
             }
-            EndpointPauseIntake::Waiting(wait) => match wait.finish(shutdown).await {
-                EndpointRequestOutcome::Completed => EndpointNoAckIntake::Dispatched,
-                EndpointRequestOutcome::Refused(EndpointInputRefusal::Codec) => {
-                    EndpointNoAckIntake::DecodeRejected
+            EndpointPauseIntake::Waiting(wait) => {
+                drop(handoff);
+                match wait.finish(shutdown).await {
+                    EndpointRequestOutcome::Completed => EndpointNoAckIntake::Dispatched,
+                    EndpointRequestOutcome::Refused(EndpointInputRefusal::Codec) => {
+                        EndpointNoAckIntake::DecodeRejected
+                    }
+                    EndpointRequestOutcome::Refused(EndpointInputRefusal::Route)
+                    | EndpointRequestOutcome::ProcessingFailed(_) => {
+                        EndpointNoAckIntake::DispatchFailed
+                    }
+                    EndpointRequestOutcome::NotAdmitted(_) => {
+                        EndpointNoAckIntake::Refused { retry_after: None }
+                    }
+                    EndpointRequestOutcome::Interrupted => EndpointNoAckIntake::Interrupted,
                 }
-                EndpointRequestOutcome::Refused(EndpointInputRefusal::Route)
-                | EndpointRequestOutcome::ProcessingFailed(_) => {
-                    EndpointNoAckIntake::DispatchFailed
-                }
-                EndpointRequestOutcome::NotAdmitted(_) | EndpointRequestOutcome::Interrupted => {
-                    EndpointNoAckIntake::Refused { retry_after: None }
-                }
-            },
+            }
             EndpointPauseIntake::Buffered => EndpointNoAckIntake::Buffered,
             EndpointPauseIntake::Refused {
                 cause: EndpointAdmissionRefusal::PauseBufferFull,
@@ -716,6 +732,7 @@ impl Runtime {
         metadata: IngestMetadataRow<'_>,
         observed_at: Timestamp,
         protocol: ConnectorKind,
+        handoff: TaskTrackerToken,
     ) -> EndpointRequestOutcome {
         let mut collector = IngestRouteCollector::new(
             binding.output_routes.metadata.clone(),
@@ -832,6 +849,9 @@ impl Runtime {
                 binding.ingestor.as_str(),
                 binding.domain.as_str(),
             ));
+            if handoff_was_interrupted(error.current_context()) {
+                return EndpointRequestOutcome::Interrupted;
+            }
             return EndpointRequestOutcome::ProcessingFailed(
                 nervix_models::ClientProcessingFailure::Rejected,
             );
@@ -839,23 +859,22 @@ impl Runtime {
         if collector.input_refused() {
             return EndpointRequestOutcome::Refused(EndpointInputRefusal::Route);
         }
-        await_acknowledgement(completion)
-            .await
-            .refused_after(refused)
+        drop(handoff);
+        nervix_primitives::select! {
+            biased;
+            outcome = await_acknowledgement(completion) => outcome.refused_after(refused),
+            () = binding.quiesce.wait_until_intake_stops() => EndpointRequestOutcome::Interrupted,
+        }
     }
 
     /// Decodes and dispatches the body of one unacknowledged request, its messages in groups of
     /// the normal size while the rest of it is decoded.
     ///
-    /// A message whose decoding finds every data-path permit held, or the relay class without room
-    /// for its next piece, waits, whatever its transport. A later quiesce decision does not take
-    /// back a message its quiesce let dispatch; the message ends unprocessed only when its
-    /// ingestor's intake ends, which a graceful stop does only after the message. A body its codec
-    /// refused, at its start or after the messages before the failure, is consumed as a decode
-    /// rejection.
+    /// A message waits when decoding needs a data-path permit or room for its next piece. The
+    /// caller holds the handoff token while this runs, so a graceful stop keeps the routes alive.
+    /// A body its codec refuses is consumed as a decode rejection.
     async fn dispatch_endpoint_binding(
         &self,
-        lifetime: &endpoint_route_table::EndpointBinding<EndpointIngestBinding>,
         binding: &EndpointIngestBinding,
         payload: BufferedIngestPayload,
         protocol: ConnectorKind,
@@ -881,21 +900,7 @@ impl Runtime {
         let mut rejected = false;
         loop {
             nervix_primitives::task::consume_budget().await;
-            let next = decoding.next(self, &mut collector);
-            let event = nervix_primitives::select! {
-                event = next => event,
-                () = lifetime.ended() => {
-                    debug!(
-                        domain = binding.domain.as_str(),
-                        ingestor = binding.ingestor.as_str(),
-                        %protocol,
-                        "the ingestor's intake ended while an endpoint message waited for a \
-                         data-path permit"
-                    );
-                    return EndpointNoAckIntake::Refused { retry_after: None };
-                }
-            };
-            let event = match event {
+            let event = match decoding.next(self, &mut collector).await {
                 Ok(event) => event,
                 Err(error) => {
                     binding.unfolding_refused.inc();
@@ -984,6 +989,9 @@ impl Runtime {
                             %protocol,
                             "failed to dispatch endpoint message"
                         );
+                        if handoff_was_interrupted(error.current_context()) {
+                            return EndpointNoAckIntake::Interrupted;
+                        }
                         return EndpointNoAckIntake::DispatchFailed;
                     }
                     if finished {
@@ -997,6 +1005,13 @@ impl Runtime {
         }
         EndpointNoAckIntake::Dispatched
     }
+}
+
+fn handoff_was_interrupted(error: &IngestGroupError) -> bool {
+    matches!(
+        error,
+        IngestGroupError::BranchEntrypointClosed { .. } | IngestGroupError::DomainNotRunning { .. }
+    )
 }
 
 #[cfg(test)]
@@ -1047,6 +1062,13 @@ mod tests {
             EndpointNoAckIntake::NotAdmitted.counted(),
             EndpointIntakeOutcome::NotAdmitted
         );
+        let interrupted = EndpointNoAckIntake::Interrupted;
+        assert!(interrupted.admission().interrupted);
+        assert!(!interrupted.admission().is_accepted());
+        assert_eq!(
+            interrupted.counted(),
+            EndpointIntakeOutcome::ProcessingFailed
+        );
         let retry_after = Some(Duration::from_secs(3));
         for delay in [retry_after, None] {
             let refused = EndpointNoAckIntake::Refused { retry_after: delay };
@@ -1060,6 +1082,20 @@ mod tests {
             );
             assert_eq!(refused.counted(), EndpointIntakeOutcome::Refused);
         }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_shared_http_handoff_is_uncertain_if_any_ingestor_was_interrupted() {
+        let delivered = EndpointDispatchOutcome::NoAck(EndpointNoAckIntake::Dispatched.admission());
+        let interrupted =
+            EndpointDispatchOutcome::NoAck(EndpointNoAckIntake::Interrupted.admission());
+        let response =
+            dispatch_endpoint_bindings([delivered, interrupted].map(std::future::ready)).await;
+        let EndpointDispatchOutcome::NoAck(admission) = response else {
+            panic!("both ingestors take the request without graph acknowledgement");
+        };
+        assert!(admission.interrupted);
+        assert!(!admission.is_accepted());
     }
 
     #[test]

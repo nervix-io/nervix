@@ -178,6 +178,13 @@
           "run": ["alteration-handover", "--nodes", "3"]
         },
         {
+          "id": "alteration-handover-error-arm",
+          "shard": 17,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Loop-Free Graph 01",
+          "run": ["alteration-handover", "--nodes", "3", "--replaces", "error-arm"]
+        },
+        {
           "id": "repartition-holder-crash",
           "shard": 15,
           "budget_minutes": 20,
@@ -704,6 +711,12 @@
           "budget_minutes": 30,
           "note": "every state inspection family read before, during and after the state owner's crash",
           "run": ["stateful", "--nodes", "3", "--fault", "owner-crash", "--inspect-state"]
+        },
+        {
+          "id": "repartition-sequential-holder-crash",
+          "shard": 17,
+          "budget_minutes": 22,
+          "run": ["repartition", "--partitioning", "inherited", "--growth", "sequential", "--fault", "holder-crash"]
         },
         {
           "id": "capability-roll",

@@ -37,7 +37,7 @@ use thiserror::Error;
 
 use crate::{
     emitter_start_plan::{DeclaredClientConfig, EmitterClientModels, EmitterStartPlan},
-    registry::{DomainActivationPlan, LoweredFilter, PlannedRelayRetention},
+    registry::{DomainActivationPlan, LoweredFilter},
     runtime_schema::CompiledSchema,
 };
 
@@ -101,7 +101,6 @@ pub(crate) enum EmitterExecutionPlanError {
 pub(crate) struct EmitterInputPlan {
     pub(crate) relay: RelayName,
     pub(crate) from_where: Option<LoweredFilter>,
-    pub(crate) retention: Option<PlannedRelayRetention>,
     pub(crate) partitions: Option<ResolvedParametrizerPartitions>,
 }
 
@@ -331,7 +330,6 @@ impl EmitterExecutionPlan {
             inputs.push(EmitterInputPlan {
                 relay: relay.clone(),
                 from_where,
-                retention: planned.retention,
                 partitions: planned.parametrization.partitions(),
             });
         }
@@ -955,10 +953,6 @@ mod tests {
             relay: named(relay),
             from_where: None,
             partitions,
-            retention: partitions.map(|_| PlannedRelayRetention {
-                ttl: std::time::Duration::from_secs(300),
-                max_branches: nonzero!(1024u64),
-            }),
         }
     }
 

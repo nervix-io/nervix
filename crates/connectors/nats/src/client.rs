@@ -32,6 +32,7 @@
 
 use std::num::NonZeroUsize;
 
+use arch_into::ArchInto as _;
 use async_nats::{ConnectOptions, ServerAddr};
 use error_stack::ResultExt as _;
 use meticulous::OptionExt as _;
@@ -113,7 +114,9 @@ impl NatsClientOptions {
         })
     }
 
-    /// Carries the driver's typed connection failure into the owning Nervix instance.
+    /// Carries the driver's typed connection failure into the owning Nervix instance: a frame
+    /// above `max_message_size`, or a server whose `INFO` announces a larger `max_payload`, at
+    /// connect, on reconnect or later on an open connection.
     pub(crate) fn stopping_on_receive_limit(
         mut self,
         receive_stop: nervix_connector::ClientReceiveStop,
@@ -121,12 +124,26 @@ impl NatsClientOptions {
         self.options = self
             .options
             .max_receive_bytes(self.max_message_size, move |error| {
-                receive_stop.stop(nervix_connector::ClientReceiveLimitExceeded::Frame {
-                    required: error.required,
-                    maximum: error.maximum,
-                });
+                receive_stop.stop(client_receive_failure(error));
             });
         self
+    }
+}
+
+/// The connector contract's form of the driver's receive-limit failure.
+fn client_receive_failure(
+    error: async_nats::ReceiveLimitExceeded,
+) -> nervix_connector::ClientReceiveLimitExceeded {
+    match error {
+        async_nats::ReceiveLimitExceeded::Frame { required, maximum } => {
+            nervix_connector::ClientReceiveLimitExceeded::Frame { required, maximum }
+        }
+        async_nats::ReceiveLimitExceeded::Announced { announced, maximum } => {
+            nervix_connector::ClientReceiveLimitExceeded::Announced {
+                announced: announced.arch_into(),
+                maximum,
+            }
+        }
     }
 }
 
@@ -148,10 +165,12 @@ pub(crate) fn receive_size(
 
 #[cfg(test)]
 mod tests {
-    use meticulous::OptionExt as _;
+    use meticulous::{OptionExt as _, ResultExt as _};
+    use nervix_connector::ClientReceiveLimitExceeded;
     use nervix_models::{ClientConfigEntry, ClientConfigSchemaError};
 
     use super::{NatsClientOptions, NatsClientOptionsError};
+    use crate::subject::scripted_server::ScriptedServer;
 
     fn entry(key: &str, value: &str) -> ClientConfigEntry {
         ClientConfigEntry {
@@ -320,6 +339,124 @@ mod tests {
                 .memory(nervix_execution::MemoryClass::Credentials)
                 .reserved_bytes,
             0
+        );
+    }
+
+    /// The bound on each check's wait for the client to answer the scripted server.
+    const CHECK_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+    async fn limited_client(
+        addr: &str,
+        receive_stop: nervix_connector::ClientReceiveStop,
+    ) -> NatsClientOptions {
+        NatsClientOptions::from_config(
+            &nervix_execution::Executor::default(),
+            &[entry("max_message_size", "1048576"), entry("addr", addr)],
+        )
+        .await
+        .assured("a loopback client with a receive limit prepares")
+        .stopping_on_receive_limit(receive_stop)
+    }
+
+    /// A server greeting the client with a larger `max_payload` than its `max_message_size` is
+    /// refused before the client logs in, and the instance's stop names both sizes.
+    #[nervix_primitives::test]
+    async fn a_server_announcing_more_than_the_receive_limit_stops_the_client_before_its_login() {
+        let server = ScriptedServer::start().await;
+        let receive_stop = nervix_connector::ClientReceiveStop::default();
+        let prepared = limited_client(&server.addr(), receive_stop.clone()).await;
+        let (sent, connected) = nervix_primitives::time::timeout(CHECK_BOUND, async {
+            futures_util::join!(
+                server.announce(2 * 1024 * 1024),
+                prepared.options.connect(prepared.address)
+            )
+        })
+        .await
+        .assured("the client refuses the server within the check bound");
+        assert!(
+            sent.is_empty(),
+            "a refused server must not see the client's login: {sent:?}"
+        );
+        assert!(connected.is_err(), "the refused connection fails");
+        assert_eq!(
+            receive_stop.failure(),
+            Some(ClientReceiveLimitExceeded::Announced {
+                announced: 2 * 1024 * 1024,
+                maximum: 1024 * 1024,
+            })
+        );
+    }
+
+    /// A frame above the client's `max_message_size` stops the client from its size line, naming
+    /// the frame's size and the limit, although the server announced exactly the limit.
+    #[nervix_primitives::test]
+    async fn a_frame_above_the_receive_limit_stops_the_client() {
+        let server = ScriptedServer::start().await;
+        let receive_stop = nervix_connector::ClientReceiveStop::default();
+        let prepared = limited_client(&server.addr(), receive_stop.clone()).await;
+        let (mut connection, client) = nervix_primitives::time::timeout(CHECK_BOUND, async {
+            futures_util::join!(
+                server.accept(1024 * 1024),
+                prepared.options.connect(prepared.address)
+            )
+        })
+        .await
+        .assured("the client connects within the check bound");
+        let _client = client.assured("a server announcing exactly the limit is accepted");
+
+        let payload = 2 * 1024 * 1024;
+        let line = connection.send_message_line(payload).await;
+        let failure = nervix_primitives::time::timeout(CHECK_BOUND, receive_stop.wait())
+            .await
+            .assured("the oversized frame stops the client within the check bound");
+        // The frame is its line, its payload and two line terminators.
+        let required = [line, payload, 4]
+            .into_iter()
+            .map(|bytes| u128::try_from(bytes).assured("a check's byte count fits u128"))
+            .sum();
+        assert_eq!(
+            failure,
+            ClientReceiveLimitExceeded::Frame {
+                required,
+                maximum: 1024 * 1024,
+            }
+        );
+    }
+
+    /// An updated `INFO` announcing exactly the client's `max_message_size` changes nothing, and
+    /// one announcing more stops the client on its open connection, naming both sizes.
+    #[nervix_primitives::test]
+    async fn an_updated_info_announcing_more_than_the_receive_limit_stops_the_client() {
+        let server = ScriptedServer::start().await;
+        let receive_stop = nervix_connector::ClientReceiveStop::default();
+        let prepared = limited_client(&server.addr(), receive_stop.clone()).await;
+        let (mut connection, client) = nervix_primitives::time::timeout(CHECK_BOUND, async {
+            futures_util::join!(
+                server.accept(1024 * 1024),
+                prepared.options.connect(prepared.address)
+            )
+        })
+        .await
+        .assured("the client connects within the check bound");
+        let _client = client.assured("a server announcing exactly the limit is accepted");
+
+        connection.announce(1024 * 1024).await;
+        // The client answers the ping only once it has read the update before it.
+        nervix_primitives::time::timeout(CHECK_BOUND, connection.ping_client())
+            .await
+            .assured("the client answers within the check bound");
+        assert_eq!(receive_stop.failure(), None);
+
+        connection.announce(2 * 1024 * 1024).await;
+        let failure = nervix_primitives::time::timeout(CHECK_BOUND, receive_stop.wait())
+            .await
+            .assured("the larger announcement stops the client within the check bound");
+        assert_eq!(
+            failure,
+            ClientReceiveLimitExceeded::Announced {
+                announced: 2 * 1024 * 1024,
+                maximum: 1024 * 1024,
+            }
         );
     }
 }

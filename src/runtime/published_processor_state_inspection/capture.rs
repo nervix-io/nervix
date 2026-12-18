@@ -423,10 +423,13 @@ mod tests {
             owner_bytes: 0,
             _private: None,
             revision: 7,
-            value: vec![PublishedDeduplicatorKey {
-                key: Arc::new(DeduplicatorKey::new(vec![ReorderKeyPart::UInt64(42)])),
-                seen_at: Timestamp::from_unix_nanos(11),
-            }],
+            value: PublishedKeys {
+                incarnation: Some(1),
+                keys: vec![PublishedDeduplicatorKey {
+                    key: Arc::new(DeduplicatorKey::new(vec![ReorderKeyPart::UInt64(42)])),
+                    seen_at: Timestamp::from_unix_nanos(11),
+                }],
+            },
         });
         let retained = generation.clone();
         let excluded = BTreeSet::from([first.fingerprint()]);
@@ -483,7 +486,10 @@ mod tests {
         };
         assert!(StdArc::ptr_eq(selected, &retained));
         assert_eq!(retained.revision, 7);
-        assert_eq!(retained.value.len(), 1);
-        assert_eq!(retained.value[0].seen_at, Timestamp::from_unix_nanos(11));
+        assert_eq!(retained.value.keys.len(), 1);
+        assert_eq!(
+            retained.value.keys[0].seen_at,
+            Timestamp::from_unix_nanos(11)
+        );
     }
 }
