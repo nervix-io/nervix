@@ -101,6 +101,7 @@ The registered families cover the decisions listed below.
 | Bounded writes | `nervix-bounded-write` | `bounded-write-accept`, `bounded-write-refuse`, `bounded-write-outcome`, `bounded-write-sticky-example` | Bounded sequences: up to three writes of zero to four arbitrary bytes under limits of one to twelve bytes, with every encoder result | [Value Models](./wire-schema-binding.md#value-models) |
 | Replica checkpoint progress | `nervix-checkpoint-replication` | `replica-progress-report`, `replica-progress-holding`, `replica-progress-awaiting` | Bounded sequences of up to four reports over three replica identities, every membership, full-width `u64` revisions | [Checkpoint replication](./data-plane-concurrency.md#checkpoint-replication) |
 | Whole-unit durations | `nervix-duration-interchange` | `duration-write-` and `duration-read-` for `nanoseconds`, `microseconds`, `milliseconds` and `seconds` | Full width: every `i64` nanosecond count written under every rounding rule, every `i128` whole count read | [Encoding Rules](./wire-schema-binding.md#encoding-rules) |
+| Float conversions | `nervix-vm` | `conversion-float-whole-` for `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `u64` and `i64`, and `conversion-float-narrowing` | Full width: every `F64` bit pattern, against each integer type's range and against `F32` | [Conversions](./filter-map-functions.md#conversions) |
 | Parametrizer branch shares | `nervix-models` | `branch-shares-limit`, `branch-shares-partition`, `branch-shares-unit`, `branch-shares-groups` | Full width: every positive `u64` total, positive `u16` count for direct and inherited layouts, and `u32` partition index | [The Branch Maximum](./relay.md#the-branch-maximum) |
 
 Each family's decision meets all four criteria. The relay decides whether a batch fits, and a
@@ -111,10 +112,15 @@ to split an oversized result must tell a full buffer from a bad encoding. The pr
 decides which replicas hold a checkpoint, and a stale report counted as current misstates what
 recovery can rely on. The duration conversion decides which whole number a duration becomes, and a
 tie rounded the wrong way or a count past the range changes a value without the rule the codec
-wrote. The branch share rule decides how many live branches each partition may hold. Its proofs
-check the remainder boundary, the shares of scheduled units, and the groups shown by
-`DESCRIBE PARAMETRIZER`. The groups cover all partitions in order and add up to the effective
-maximum, including one branch per partition when the resolved count exceeds the declared total.
+wrote. A float conversion decides whether a float is a whole number an integer type holds and
+whether an `F64` has a closest `F32` inside the `F32` range; a wrong answer turns `2.9` into `2` or
+a value too large for `F32` into an infinity, which changes a value without the rule `CAST` states.
+Its proofs check each integer type separately against an integer read from the float's bits alone,
+which shares no floating-point operation with the decision. The branch share rule decides how many
+live branches each partition may hold. Its proofs check the remainder boundary, the shares of
+scheduled units, and the groups shown by `DESCRIBE PARAMETRIZER`. The groups cover all partitions in
+order and add up to the effective maximum, including one branch per partition when the resolved
+count exceeds the declared total.
 The limit proof checks the declared inputs and the effective limit, and checks native division at
 the single-partition boundary and at the largest total and count. The partition and group proofs
 check the production operations for every quotient and remainder that native unsigned division
@@ -276,6 +282,7 @@ ClickUp task. The mutation is never committed. The families were qualified this 
 | Bounded writes | The refusal latch removed | A one-byte write accepted after a refused two-byte write under a three-byte limit |
 | Replica progress | `>=` changed to `==` when a report is recorded | A stale report overwriting a newer one, failing the changed-flag assertion |
 | Whole-unit durations | The halfway comparison weakened | -1,500,000,000 nanoseconds written as -1 second instead of -2 |
+| Float conversions | The whole-number check removed, the integer range limit made inclusive, the `F32` underflow check removed and the overflow check widened to the infinities, each alone | The largest subnormal converted to `U8` as 0; 256 converted to `U8` and 2^63 to `I64`, each saturated; -6.44e-232 narrowed to zero; `inf` refused although it keeps its value |
 | Parametrizer branch shares | The remainder boundary made inclusive, then the minimum share removed in a separate run | An extra share and an overflow at the boundary, and a partition with no share after removing the minimum |
 
 The runner itself is qualified the same way: an impossible witness, a harness missing from the

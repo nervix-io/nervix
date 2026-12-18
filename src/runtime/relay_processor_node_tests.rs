@@ -1041,8 +1041,10 @@ fn correlator_with_timeout_relays(
         &expression("left.value = right.value"),
         &[named("incoming")],
         value_schema.arrow_schema(),
+        value_schema.vm_sensitivity(),
         &[named("right_profiles")],
         value_schema.arrow_schema(),
+        value_schema.vm_sensitivity(),
         runtime_udf_compile_options(
             None,
             VmCompileOptions {

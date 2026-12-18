@@ -506,7 +506,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
               amount = input.weight
           FLUSH IMMEDIATE;
       """
-    And these Plexus commands fail with "IN set element 2 cannot be evaluated: cannot cast value to UInt8"
+    And these Plexus commands fail with "IN set element 2 cannot be evaluated: CAST number 300 does not fit U8"
       """
       CREATE JUNCTION oversized_member
         FROM samples
