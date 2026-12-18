@@ -28,7 +28,13 @@ use nervix_model_harness::{
     InvariantId,
     loom::{explore, spawn},
 };
-use nervix_primitives::sync::Arc;
+use nervix_primitives::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::yield_now,
+};
 
 use super::{
     LocalDomainDrainStatus, NodeQuiesceWorkGuard, OneRelayAndNode, OutputBufferQuiesceGauge, domain,
@@ -163,25 +169,37 @@ fn loom_an_ownership_handoff_drain_sees_work_resumed_before_flush_completion() {
     });
 }
 
-/// A batch a route takes into its flush buffer while a drain registers, after the drain's flush
-/// ran. The drain registers as the domain drain does: with every count it reads, the node's
-/// admitted work and then the relay's transit, before it arms any wake, and it synchronizes each
-/// count before it reads. An arrival that precedes the registration in the work-count word is in
-/// the work the drain's reading holds, and the drain's first reading flushes it. One that sees the
-/// registration counts its arrival before it publishes the arrival in that word and wakes the
-/// drain: a synchronized reading that holds it reads its arrival, or was armed before its wake, so
-/// the drain flushes again either way.
+/// A batch a route takes into its flush buffer while a drain observes the node's admitted work,
+/// after the drain's flush ran, and whose arrival ends before the drain arms its next wake: the
+/// window between two of a drain's passes, in which no wake of it is armed, so the arrival's
+/// announcement reaches nothing. The drain registers as the domain drain does, with the node's
+/// admitted work and then the relay's transit, and synchronizes each count before it reads. Its
+/// reading holds the batch, and when the arrival saw the registration, it reads the arrival's
+/// count too: the arrival counts itself before it publishes the arrival with a second update of the
+/// work-count word, which the drain's synchronization acquires. Notification is outside every Loom
+/// model, so the model holds the arrival in that window rather than relying on its wake, and builds
+/// the node's counts on a thread of their own, so the drain's thread first sees a count when it
+/// reads it.
 #[test]
 fn loom_an_arrival_in_a_flushed_buffer_is_counted_by_a_drain_or_wakes_it() {
     explore(BUFFERED_ARRIVAL, || {
-        let sources = Arc::new(OneRelayAndNode::new());
+        let sources = spawn(|| Arc::new(OneRelayAndNode::new()))
+            .join()
+            .assured("building one relay and one node's counts only allocates them");
+        let arrived = Arc::new(AtomicBool::new(false));
         let mut output = OutputBufferQuiesceGauge::new(sources.counters.clone());
+        let arrival_ended = Arc::clone(&arrived);
         let arriving = spawn(move || {
             output.add_batch();
+            // Orders nothing: it only lets the drain arm its next wake once the arrival ended.
+            arrival_ended.store(true, Ordering::Relaxed);
             output
         });
         let admitted = sources.counters.admitted_count().observe();
         let transit = sources.fanout.transit.drain_count().observe();
+        while !arrived.load(Ordering::Relaxed) {
+            yield_now();
+        }
         let woken = admitted.signal().notified();
         let mut woken = std::pin::pin!(woken);
         let transit_woken = transit.signal().notified();

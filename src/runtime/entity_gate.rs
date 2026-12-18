@@ -700,7 +700,8 @@ impl NodeQuiesceCounters {
     /// arrived flushes again.
     fn admit_buffered(&self, items: usize) {
         self.outstanding.add(items);
-        self.admitted.add_announced(items, &self.buffered_admissions);
+        self.admitted
+            .add_announced(items, &self.buffered_admissions);
     }
 
     /// Withdraws `items` of admitted work this node has finished.
@@ -757,10 +758,8 @@ impl NodeQuiesceCounters {
         }
         if next.admitted > previous.admitted {
             // What a processor collects or buffers for its routes is released by a force flush.
-            self.admitted.add_announced(
-                next.admitted - previous.admitted,
-                &self.buffered_admissions,
-            );
+            self.admitted
+                .add_announced(next.admitted - previous.admitted, &self.buffered_admissions);
         }
         Self::raise(&self.parked, previous.parked, next.parked);
         if previous.admitted > next.admitted {
