@@ -265,9 +265,9 @@ impl Runtime {
         true
     }
 
-    /// Whom an offer of the branch lifecycle `placement` places would reach now. An owner asks when
-    /// a branch appears, after the branch began publishing its state. An owner without replicas is
-    /// told when an assignment gives it the first.
+    /// Whom an offer of the branch lifecycle of a processor that `placement` places would reach
+    /// now. The processor asks when a branch appears, after the branch began publishing its state:
+    /// only the replicas of state a branch publishes wait for a lifecycle to name the branch.
     pub(in crate::runtime) fn lifecycle_audience(
         &self,
         placement: &RuntimeStatePlacement,
@@ -279,7 +279,19 @@ impl Runtime {
         if !publishes {
             return LifecycleAudience::NoPublishedState;
         }
-        if self.placement_has_replicas(placement) {
+        self.replica_audience(placement)
+    }
+
+    /// Whom an offer of the lifecycle `placement` places would reach now: the replicas the
+    /// committed schedule gives it, or, while it gives none, nobody until an assignment gives it
+    /// the first, which the report announces. The lifecycle need not exist on this node yet: the
+    /// store that comes before an offer creates it, and a parametrizer partition whose registry
+    /// did not change since its owner was installed has stored none.
+    pub(in crate::runtime) fn replica_audience(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> LifecycleAudience {
+        if self.assigns_replicas(placement) {
             return LifecycleAudience::Replicas;
         }
         let (report, reported) = oneshot::channel();
@@ -290,10 +302,29 @@ impl Runtime {
             self.inner
                 .state_replication_tasks
                 .spawn(report_first_replica(assignments, report, move || {
-                    runtime.placement_has_replicas(&placement)
+                    runtime.assigns_replicas(&placement)
                 })),
         );
         LifecycleAudience::NoReplica(reported)
+    }
+
+    /// Whether the committed schedule this node installed makes it the owner of `placement` and
+    /// gives the placement a replica, whether or not this node holds the state it places yet.
+    fn assigns_replicas(&self, placement: &RuntimeStatePlacement) -> bool {
+        let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
+            return false;
+        };
+        let Some(assignment) = self.inner.state_replication_routing.assignment(placement) else {
+            return false;
+        };
+        let assignment = assignment.load();
+        let Some(assignment) = assignment.as_deref() else {
+            return false;
+        };
+        match assignment.owned_replicas(placement, dispatcher.local_node_id()) {
+            Some(replicas) => !replicas.is_empty(),
+            None => false,
+        }
     }
 
     /// Whether the committed schedule this node installed gives `placement`, which this node owns,

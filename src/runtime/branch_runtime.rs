@@ -2611,8 +2611,8 @@ pub(super) fn persist_branch_lru_snapshot<V>(
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "branches that appear offer the entity's lifecycle to its replicas, a WASM \
-                  branch as its lifetime begins and others at most once every publication interval"
+        reason = "a branch that appears offers the entity's lifecycle to its replicas once, as \
+                  one branch lifetime begins"
     )
 )]
 pub(super) fn publish_branch_lru_snapshot<V>(

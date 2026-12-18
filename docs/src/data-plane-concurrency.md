@@ -1797,30 +1797,42 @@ recovery registry the same way.
 
 ### Naming a new branch to its replicas
 
-A branch's state reaches a replica only after a lifecycle names the branch, so the owner of a
-processor whose branches publish state names a new branch as the branch appears, and does not leave
-it to the next lifecycle snapshot. The unit's loop owns these offers. It offers its newest lifecycle
-at once for the first branch that appears, and at most once every publication interval after that:
-the branches that appear within an interval of an offer share the next one. A replica therefore
-holds a new branch's state within about one publication interval of the branch's first change, and
-a failover loses no more of a new branch than of an established one.
+A branch's state reaches a replica only after a lifecycle names the branch, and a promoted replica
+continues only the branches its lifecycles name: the registry of the branch's parametrizer partition
+decides which branches live, and every unit removes the others with their state. So two owners name
+a new branch to their replicas as it appears, rather than leaving it to their next lifecycle
+snapshot: the owner of the processor unit whose branches publish state, with the unit's lifecycle,
+and the owner of the parametrizer partition, with the partition's registry. Each offers its newest
+lifecycle at once for the first branch that appears, and at most once every publication interval
+after that: the branches that appear within an interval of an offer share the next one. A replica
+therefore holds a new branch's state, and a registry that keeps the branch alive, within about one
+publication interval of the branch's first change, and a failover loses no more of a new branch than
+of an established one.
 
-An offer carries the unit's whole lifecycle, which names every branch it holds, so its size grows
-with the unit's branches and not with how many appeared. That is why branches share an offer. It
-writes nothing to the owner's storage: the lifecycle snapshot still saves the lifecycle on its own
-interval, and a snapshot that names the new branches settles the offer the unit owed. A branch
-whose state a claim brought from another partition appears in its new unit the same way.
+The unit's loop owns the unit's offers. The partition owner offers from a task of its own, which its
+maintenance task starts and ends with itself. That task waits for the count of the branches the
+partition's table has created, which the owner advances as it publishes each creation, a claimed
+key's included, and takes the owner's lock only when an offer is due.
 
-A unit that owes no offer holds no timer, so an established branch's input arms none. A unit without
-a replica forms no lifecycle for its new branches and offers them once a state assignment gives it
-its first replica. One task for the unit waits for that assignment and reports it through a channel
-only the unit reads, because the unit's loop would otherwise register with the node's one
-announcement channel for every batch it takes. The task registers for the next assignment before it
-reads the current one, so it never misses the one that brings a replica. The Shuttle check
+An owner stores each lifecycle before it offers it, as its lifecycle snapshot does, so a revision a
+replica holds is never one the owner could reuse with other contents after a restart. An offer
+carries the owner's whole lifecycle, which names every branch it holds, so its size, and that of the
+write before it, grows with the owner's branches and not with how many appeared. That is why
+branches share an offer: while branches keep appearing, an owner writes its lifecycle at most once
+every publication interval. Each owner still saves its lifecycle on its own cadence as well, and an
+offer that finds its newest lifecycle already saved does not write it again. A branch whose state a
+claim brought from another partition appears in its new unit the same way.
+
+An owner that owes no offer holds no timer, so an established branch's input arms none. An owner
+without a replica forms no lifecycle for its new branches and offers them once a state assignment
+gives it its first replica. One task for the owner waits for that assignment and reports it through
+a channel only the owner reads, because the unit's loop would otherwise register with the node's
+one announcement channel for every batch it takes. The task registers for the next assignment
+before it reads the current one, so it never misses the one that brings a replica. The Shuttle check
 `shuttle_an_assignment_racing_the_wait_for_a_first_replica_is_never_missed` holds that order.
 
-A WASM branch is offered as it is installed and waits for no interval, because it acknowledges
-nothing before its replicas hold its checkpoint.
+A WASM processor and an unparametrized processor offer their lifecycle as each branch is installed
+instead, as described above, and their units make no offers of their own.
 
 ### Replica catch-up
 

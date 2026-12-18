@@ -1,7 +1,8 @@
-//! When a unit owes its replicas the lifecycle that names a new branch.
+//! When an owner owes its replicas the lifecycle that names a new branch.
 //!
 //! Layer: test harness.
-//! - **Owns.** The pacing and settling of the offers new branches ask for.
+//! - **Owns.** The pacing and settling of the offers new branches ask for, shared by a processor
+//!   unit and a parametrizer partition.
 //! - **Depends on.** The production owner of those offers and paused monotonic time.
 //! - **Must not know.** What a lifecycle holds or how an offer reaches a replica.
 
@@ -28,8 +29,10 @@ async fn the_first_branch_is_offered_at_once_and_later_ones_share_one_offer_an_i
     let began = Instant::now();
     offers.follow(1, || LifecycleAudience::Replicas);
     assert_eq!(offers.due(), Some(began));
+    assert!(offers.is_due(), "the first branch is offered at once");
     offers.settle(1, began + INTERVAL);
     assert_eq!(offers.due(), None);
+    assert!(!offers.is_due());
 
     // Two branches appear within the interval, at different moments, and share the next offer.
     nervix_primitives::time::advance(Duration::from_millis(200)).await;

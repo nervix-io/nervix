@@ -42,6 +42,25 @@ impl ScheduledStateAssignment {
         self.identity.names(placement.state, branch.as_ref())
     }
 
+    /// The replicas this assignment gives `placement` while it names the placement and makes
+    /// `local` the placement's owner: its primary, or one of its executors when it names no primary.
+    pub(in crate::runtime) fn owned_replicas(
+        &self,
+        placement: &RuntimeStatePlacement,
+        local: &ClusterNodeName,
+    ) -> Option<&BTreeSet<ClusterNodeName>> {
+        if !self.names(placement) {
+            return None;
+        }
+        let owners = self.checkpoint_owners.as_ref()?;
+        match owners.primary.as_ref() {
+            Some(primary) if primary != local => return None,
+            None if !owners.executors.contains(local) => return None,
+            _ => {}
+        }
+        Some(&owners.replicas)
+    }
+
     pub(in crate::runtime) fn assigned_to(&self, local: &ClusterNodeName) -> bool {
         let Some(owners) = self.checkpoint_owners.as_ref() else {
             return false;

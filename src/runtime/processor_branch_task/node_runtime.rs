@@ -12,7 +12,8 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use super::{lifecycle_offers::LifecycleOffers, *};
+use super::*;
+use crate::runtime::lifecycle_offers::LifecycleOffers;
 
 #[cfg_attr(
     nervix_lint,
@@ -405,7 +406,10 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     &mut last_persisted_lru_lsm,
                 )
             ) {
-                Ok(()) => lifecycle_offers.published(&runtime_handle, &instances),
+                Ok(()) => lifecycle_offers.published(
+                    instances.appearances(),
+                    *runtime_handle.inner.state_publication_interval.value(),
+                ),
                 Err(error) => warn!(
                     domain = domain.as_str(),
                     processor = processor.as_str(),
@@ -419,9 +423,15 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         if snapshots_lifecycle
             && nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
-                "branches that appeared share one offer of their unit's lifecycle every \
+                "branches that appeared share one stored offer of their unit's lifecycle every \
                  publication interval; a batch of a branch the unit holds owes none",
-                lifecycle_offers.offer_due(&runtime_handle, &domain, &template, &instances)
+                lifecycle_offers.offer_due(
+                    &runtime_handle,
+                    &domain,
+                    &template,
+                    &instances,
+                    &mut last_persisted_lru_lsm,
+                )
             )
         {
             did_scheduled_work = true;

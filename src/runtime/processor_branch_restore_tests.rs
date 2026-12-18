@@ -22,6 +22,7 @@ use nervix_primitives::{
 use super::*;
 use crate::{
     runtime::{
+        parametrizer_partition::TestBranchPartition,
         processor_branch_task::{ProcessorNodeChannels, run_processor_node_runtime},
         processor_partition_moves::{
             ClaimProgress, ClaimedKey, ProcessorPartitionMoves, ReleasedProcessorBranch,
@@ -2096,6 +2097,61 @@ fn assign_replicas(
     );
 }
 
+/// Parametrize the fixture's window processor by `by_tenant`, whose one partition this node owns,
+/// as a committed schedule running both on this node does. A processor of a parametrizer offers its
+/// new branches from its unit's loop, while an unparametrized one offers its one branch as it
+/// appears. The test places each branch in the partition before the branch's first row, as the
+/// entry point that computes a record's key places it.
+fn parametrize(
+    fixture: &mut OpenWindowFixture,
+    runtime: &Runtime,
+    domain: &DomainName,
+) -> TestBranchPartition {
+    let parametrizer = named::<ParametrizerName>("by_tenant");
+    fixture.template.parametrizer = Some(parametrizer.clone());
+    install_test_domain_execution(
+        runtime,
+        domain,
+        vec![scheduled_model(nervix_models::Model::Parametrizer(
+            nervix_models::CreateParametrizer {
+                labels: Default::default(),
+                name: parametrizer.clone(),
+                schema: named("tenant_key"),
+                ttl: "1h".to_string(),
+                partitions: nervix_models::ParametrizerPartitions::ONE,
+                max_branches: std::num::NonZeroU64::new(64).expect("64 is positive"),
+            },
+        ))],
+        DomainRoutingSnapshot::default(),
+    );
+    runtime.install_test_owned_branch_partition(
+        domain,
+        &parametrizer,
+        Unit::SINGLE,
+        named("node-1"),
+    )
+}
+
+/// Place `branch` in the partition `partition` holds, as the entry point does for its first row.
+async fn place(partition: &TestBranchPartition, branch: &Option<BranchKey>, millis: i64) {
+    let key = branch.as_ref().expect("the fixture's branches have keys");
+    partition
+        .place(key, Timestamp::from_unix_nanos(millis * 1_000_000))
+        .await;
+}
+
+/// The branches a lifecycle names.
+fn lifecycle_branches(payload: &[u8]) -> BTreeSet<String> {
+    decode_branch_lru_snapshot(payload)
+        .expect("the lifecycle decodes")
+        .into_iter()
+        .map(|entry| {
+            let key = entry.key.expect("the fixture's branches have keys");
+            key.as_str().to_string()
+        })
+        .collect()
+}
+
 /// The branches named by the lifecycle the processor last offered its replicas, or nothing before
 /// it offered one.
 fn offered_branches(
@@ -2106,15 +2162,21 @@ fn offered_branches(
     let placement = branch_lru_placement(runtime, domain, &fixture.template)
         .expect("the window processor's lifecycle is placed");
     let offered = runtime.branch_lifecycle(&placement)?.latest()?;
-    let names = decode_branch_lru_snapshot(&offered.snapshot().payload)
-        .expect("the offered lifecycle decodes")
-        .into_iter()
-        .map(|entry| {
-            let key = entry.key.expect("the fixture's branches have keys");
-            key.as_str().to_string()
-        })
-        .collect();
-    Some(names)
+    Some(lifecycle_branches(&offered.snapshot().payload))
+}
+
+/// The branches named by the lifecycle the processor last stored, or nothing before it stored one.
+fn stored_branches(
+    fixture: &OpenWindowFixture,
+    runtime: &Runtime,
+    domain: &DomainName,
+) -> Option<BTreeSet<String>> {
+    let placement = branch_lru_placement(runtime, domain, &fixture.template)
+        .expect("the window processor's lifecycle is placed");
+    let stored = runtime
+        .stored_runtime_state_snapshot(&placement)
+        .expect("the state store reads the lifecycle")?;
+    Some(lifecycle_branches(&stored.payload))
 }
 
 /// Wait until the lifecycle the processor offered names each of `branches`.
@@ -2138,17 +2200,25 @@ async fn until_offered(
     })
     .await
     .expect("the processor offers the lifecycle that names its new branches before its snapshot");
+    // The fixture's lifecycle snapshot comes a minute after the processor starts, so only the
+    // offer stored this lifecycle.
+    assert_eq!(
+        stored_branches(fixture, runtime, domain),
+        Some(expected),
+        "the processor stores each lifecycle before it offers it"
+    );
 }
 
-/// A replica installs a branch's state only once a lifecycle names the branch. The processor offers
-/// one as its first branch appears, long before its lifecycle snapshot, and the branches that
-/// appear within a publication interval of that offer share the next one.
+/// A replica installs a branch's state only once a lifecycle names the branch. The processor stores
+/// and offers one as its first branch appears, long before its lifecycle snapshot, and the branches
+/// that appear within a publication interval of that offer share the next one.
 #[nervix_primitives::test]
 async fn a_processor_offers_its_new_branches_at_most_once_every_publication_interval() {
-    let fixture = OpenWindowFixture::new();
+    let mut fixture = OpenWindowFixture::new();
     let directory = tempfile::tempdir().expect("the state directory opens");
     let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
     attach_loopback_cluster(&runtime, &named::<ClusterNodeName>("node-1")).await;
+    let partition = parametrize(&mut fixture, &runtime, &domain);
     assign_replicas(
         &fixture,
         &runtime,
@@ -2165,12 +2235,14 @@ async fn a_processor_offers_its_new_branches_at_most_once_every_publication_inte
     // The first offer comes after this instant, so the second comes no sooner than one interval
     // after it, however slowly this test observes either.
     let before_the_first_offer = Instant::now();
+    place(&partition, &acme, 1).await;
     input
         .broadcast(fixture.input_batch(&acme, 10, AckSet::empty()))
         .await
         .expect("the first branch's row queues");
     until_offered(&fixture, &runtime, &domain, &[&acme]).await;
     for (branch, latency) in [(&beta, 20), (&gamma, 30)] {
+        place(&partition, branch, latency).await;
         input
             .broadcast(fixture.input_batch(branch, latency, AckSet::empty()))
             .await
@@ -2193,15 +2265,17 @@ async fn a_processor_offers_its_new_branches_at_most_once_every_publication_inte
 /// it a replica, it offers the lifecycle that names the branches that appeared before.
 #[nervix_primitives::test]
 async fn a_processor_offers_its_branches_once_an_assignment_gives_it_a_replica() {
-    let fixture = OpenWindowFixture::new();
+    let mut fixture = OpenWindowFixture::new();
     let directory = tempfile::tempdir().expect("the state directory opens");
     let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
     attach_loopback_cluster(&runtime, &named::<ClusterNodeName>("node-1")).await;
+    let partition = parametrize(&mut fixture, &runtime, &domain);
     assign_replicas(&fixture, &runtime, &domain, BTreeSet::new());
     let output = fixture.start_output(&runtime, &domain);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     let acme = string_branch_key("tenant", "acme");
+    place(&partition, &acme, 1).await;
     let (acks, completion) = AckSet::root();
     input
         .broadcast(fixture.input_batch(&acme, 10, acks))

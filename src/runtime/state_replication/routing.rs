@@ -314,16 +314,10 @@ impl StateReplicationRoute {
     ) -> Option<BTreeSet<ClusterNodeName>> {
         let assignment = self.assignment.load();
         let assignment = assignment.as_deref()?;
-        if !assignment.names(&self.placement) || self.state.load().is_none() {
+        if self.state.load().is_none() {
             return None;
         }
-        let owners = assignment.checkpoint_owners.as_ref()?;
-        match owners.primary.as_ref() {
-            Some(primary) if primary != local => return None,
-            None if !owners.executors.contains(local) => return None,
-            _ => {}
-        }
-        Some(owners.replicas.clone())
+        assignment.owned_replicas(&self.placement, local).cloned()
     }
 
     pub(in crate::runtime) fn placement(&self) -> &RuntimeStatePlacement {

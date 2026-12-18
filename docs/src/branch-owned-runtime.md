@@ -12,6 +12,12 @@ no decision of the parametrizer partition, and a branch's removal never discards
 The registry compares the destination parametrizer with every input relay's parametrizer. The
 scheduler can place the units that serve a partition on different cluster nodes.
 
+A replica promoted in place of a partition's owner keeps only the branches its copy of the
+partition's registry names, and the parts of every other branch end with their state. So the owner
+stores its registry and offers it to its replicas as it creates branches, at most once every
+`--runtime-state-publication-interval`, as [Naming a new branch to its
+replicas](data-plane-concurrency.md#naming-a-new-branch-to-its-replicas) describes.
+
 The
 [repository rule](https://github.com/nervix-io/nervix/blob/main/AGENTS.md#a-branch-owns-its-runtime)
 defines the ownership and partition contracts.
