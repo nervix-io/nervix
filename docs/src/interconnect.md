@@ -3122,9 +3122,11 @@ duplicates outside a read, send no redundant notification.
 A progress request that fails on the way is sent again with the newest frontier, as [Sending A
 Request Again](#sending-a-request-again) describes: as soon as a connection to its receiver can
 carry it, or after the retry back-off while the connection that carried the failure stays, and the
-end of the receiver's run ends it. An attachment that fails on the way is sent again the same way,
-and nothing else sends it again: an attachment the authority cannot accept yet is registered, not
-asked again. Replacement and authority shutdown cancel both active requests and their waits.
+end of the receiver's run ends it. An attachment that fails on the way is sent again the same way.
+If the transport withdraws the authority before a receipt, the sender waits for the authority to
+return while the request still names the installed clock. A typed receipt ends the request,
+including registration, which the authority settles itself. Installing a different request or
+stopping the receiver cancels the pending request and its waits.
 Revision installation reaches the authority directly through attachment.
 
 The authority retains the authenticated receiver transport's process epoch with its attachment.
