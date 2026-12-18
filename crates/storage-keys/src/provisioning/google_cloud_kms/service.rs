@@ -6,8 +6,9 @@
 //! Layer: engines and infrastructure.
 //! - **Owns.** The channel, each request's metadata, the attempts and the pause between them, and
 //!   what each refusal of the service means for the wrapping authority.
-//! - **Depends on.** The maintained `tonic` gRPC client with the generated Cloud KMS messages, the
-//!   governed resolver and outward TLS policy, the credentials and the answer checks.
+//! - **Depends on.** The maintained `tonic` gRPC client with the generated Cloud KMS messages,
+//!   `tower-http`'s authorization layer for the bearer header, the governed resolver and outward
+//!   TLS policy, the credentials and the answer checks.
 //! - **Must not know.** Documents, command lines or runtime policy.
 //!
 //! Every request is bounded by the declaration's timeout, and one operation by its attempts: a
@@ -30,10 +31,11 @@ use tonic::{
     metadata::MetadataValue,
     transport::{Certificate, Channel, ClientTlsConfig, Endpoint},
 };
+use tower_http::auth::AddAuthorization;
 
 use super::{
     answer::{self, AnswerFault, Encrypted},
-    credentials::{BearerValue, Tokens},
+    credentials::{BearerToken, Tokens},
     declaration::{Bounds, GoogleCloudKmsDeclaration},
     names::CryptoKeyName,
 };
@@ -135,7 +137,7 @@ pub(super) enum Failed {
 /// The service one provider reaches, with its token and its bounds.
 #[derive(Debug)]
 pub(super) struct Service {
-    client: KeyManagementServiceClient<Channel>,
+    channel: Channel,
     tokens: Tokens,
     bounds: Bounds,
 }
@@ -204,7 +206,7 @@ impl Service {
             }
         };
         Ok(Self {
-            client: KeyManagementServiceClient::new(channel),
+            channel,
             tokens,
             bounds,
         })
@@ -227,8 +229,8 @@ impl Service {
                 plaintext_crc32c: Some(answer::crc32c(plaintext.expose())),
                 additional_authenticated_data_crc32c: Some(answer::crc32c(additional)),
             };
-            let request = request(message, key, &bearer, operation)?;
-            let mut client = self.client.clone();
+            let request = request(message, key, operation)?;
+            let mut client = self.client(&bearer);
             match client.encrypt(request).await {
                 Ok(answered) => answer::encrypted(key, answered.into_inner())
                     .map_err(|report| answer_failure(report, operation)),
@@ -255,8 +257,8 @@ impl Service {
                 ciphertext_crc32c: Some(answer::crc32c(ciphertext)),
                 additional_authenticated_data_crc32c: Some(answer::crc32c(additional)),
             };
-            let request = request(message, key, &bearer, operation)?;
-            let mut client = self.client.clone();
+            let request = request(message, key, operation)?;
+            let mut client = self.client(&bearer);
             match client.decrypt(request).await {
                 Ok(answered) => answer::decrypted(answered.into_inner())
                     .map_err(|report| answer_failure(report, operation)),
@@ -266,7 +268,19 @@ impl Service {
         .await
     }
 
-    async fn bearer(&self, operation: Operation) -> core::result::Result<BearerValue, Failed> {
+    /// A client of the channel whose requests carry `bearer` as their authorization.
+    fn client(
+        &self,
+        bearer: &BearerToken,
+    ) -> KeyManagementServiceClient<AddAuthorization<Channel>> {
+        // `BearerToken::of` admits only non-empty, header-safe text without whitespace, so the
+        // `Bearer` header the layer writes from it is a valid header value.
+        let authorized =
+            AddAuthorization::bearer(self.channel.clone(), bearer.as_str()).as_sensitive(true);
+        KeyManagementServiceClient::new(authorized)
+    }
+
+    async fn bearer(&self, operation: Operation) -> core::result::Result<BearerToken, Failed> {
         match self.tokens.bearer().await {
             Ok(bearer) => Ok(bearer),
             Err(report) => {
@@ -332,11 +346,10 @@ async fn pause(delay: Duration) {
     .await;
 }
 
-/// `message` with the bearer credential and the routing header naming `key`.
+/// `message` with the routing header naming `key`.
 fn request<M>(
     message: M,
     key: &CryptoKeyName,
-    bearer: &BearerValue,
     operation: Operation,
 ) -> core::result::Result<Request<M>, Failed> {
     let mut request = Request::new(message);
@@ -352,11 +365,7 @@ fn request<M>(
                 }),
         )
     };
-    let authorization = MetadataValue::try_from(bearer.as_str()).map_err(metadata_failure)?;
     let routing = MetadataValue::try_from(routing.as_str()).map_err(metadata_failure)?;
-    request
-        .metadata_mut()
-        .insert("authorization", authorization);
     request.metadata_mut().insert(ROUTING_HEADER, routing);
     Ok(request)
 }

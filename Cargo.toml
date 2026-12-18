@@ -929,6 +929,9 @@ tokio-util = { version = "0.7", features = ["rt"] }
 toml = "0.8"
 # The resolver service `hyper-util`'s connector resolves hosts through, implemented by nervix-dns.
 tower = { version = "0.5", default-features = false }
+# The storage keys' Google Cloud KMS authority sets each request's bearer authorization through its
+# maintained `auth` layer, which brings no cryptography into the product graph.
+tower-http = { version = "0.6.11", default-features = false }
 tower-service = "0.3"
 # Keep tonic/build on 0.13 for the workspace's Prost 0.13 API while selecting AWS-LC TLS.
 any_spawner = "0.3.0"

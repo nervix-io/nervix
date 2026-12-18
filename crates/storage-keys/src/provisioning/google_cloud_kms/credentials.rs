@@ -4,8 +4,8 @@
 //! Layer: engines and infrastructure.
 //! - **Owns.** Obtaining, renewing and presenting the token, and classifying why none was had.
 //! - **Depends on.** The maintained `yup-oauth2` Google authentication on a hyper client that dials
-//!   through the governed resolver, the maintained `headers` implementation of the bearer
-//!   credential, and the bounded reads of secret sources.
+//!   through the governed resolver, the `http` crate's header-value rule, and the bounded reads of
+//!   secret sources.
 //! - **Must not know.** Keys, documents, command lines or runtime policy.
 //!
 //! The metadata server is plain HTTP by Google's design and is reached through the resolver like
@@ -16,7 +16,6 @@
 use std::{fmt, time::Duration};
 
 use error_stack::{Report, Result};
-use headers::{Authorization, Header as _, authorization::Bearer};
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
@@ -91,27 +90,20 @@ impl CredentialError {
     }
 }
 
-/// The bearer credential one request carries, as its `authorization` value.
-pub(super) struct BearerValue(Zeroizing<String>);
+/// The access token one request carries as its bearer credential: one word of header-safe text,
+/// which tower-http's authorization layer writes after the `Bearer` scheme.
+pub(super) struct BearerToken(Zeroizing<String>);
 
-impl BearerValue {
+impl BearerToken {
     fn of(token: &str) -> Result<Self, CredentialError> {
-        // The header's syntax admits an empty value and spaces, neither of which a token holds.
+        // A header value admits spaces and an empty text, neither of which a token holds.
         if token.is_empty() || token.contains(char::is_whitespace) {
             return Err(Report::new(CredentialError::NotAToken));
         }
-        let Ok(credential) = Authorization::<Bearer>::bearer(token) else {
-            return Err(Report::new(CredentialError::NotAToken));
-        };
-        let mut values = Vec::new();
-        credential.encode(&mut values);
-        let Some(value) = values.first() else {
-            return Err(Report::new(CredentialError::NotAToken));
-        };
-        let Ok(text) = value.to_str() else {
-            return Err(Report::new(CredentialError::NotAToken));
-        };
-        Ok(Self(Zeroizing::new(text.to_owned())))
+        if let Err(error) = http::HeaderValue::from_str(token) {
+            return Err(Report::new(error).change_context(CredentialError::NotAToken));
+        }
+        Ok(Self(Zeroizing::new(token.to_owned())))
     }
 
     pub(super) fn as_str(&self) -> &str {
@@ -119,16 +111,16 @@ impl BearerValue {
     }
 }
 
-impl fmt::Debug for BearerValue {
+impl fmt::Debug for BearerToken {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("BearerValue(redacted)")
+        formatter.write_str("BearerToken(redacted)")
     }
 }
 
 /// Where the provider's tokens come from.
 pub(super) enum Tokens {
     /// A short-lived token the operator supplied, read once.
-    Supplied(BearerValue),
+    Supplied(BearerToken),
     /// The workload's own service account, from the metadata server, renewed when it expires.
     Metadata(Authenticator<HttpConnector<DnsResolver>>),
 }
@@ -143,7 +135,7 @@ impl fmt::Debug for Tokens {
 }
 
 /// Read the supplied token `source` holds, clearing every intermediate buffer.
-async fn supplied(source: &TokenSource) -> Result<BearerValue, CredentialError> {
+async fn supplied(source: &TokenSource) -> Result<BearerToken, CredentialError> {
     match source {
         TokenSource::Env(name) => {
             let Some(value) = std::env::var_os(name) else {
@@ -186,11 +178,11 @@ fn without_line_ending(text: &[u8]) -> &[u8] {
     text
 }
 
-fn token_text(bytes: &[u8]) -> Result<BearerValue, CredentialError> {
+fn token_text(bytes: &[u8]) -> Result<BearerToken, CredentialError> {
     // A UTF-8 failure names only a byte position, never the token's text.
     let text = std::str::from_utf8(bytes)
         .map_err(|error| Report::new(error).change_context(CredentialError::NotAToken))?;
-    BearerValue::of(text)
+    BearerToken::of(text)
 }
 
 impl Tokens {
@@ -228,10 +220,10 @@ impl Tokens {
         }
     }
 
-    /// The bearer credential the next request carries.
-    pub(super) async fn bearer(&self) -> Result<BearerValue, CredentialError> {
+    /// The bearer token the next request carries.
+    pub(super) async fn bearer(&self) -> Result<BearerToken, CredentialError> {
         match self {
-            Self::Supplied(value) => Ok(BearerValue(value.0.clone())),
+            Self::Supplied(token) => Ok(BearerToken(token.0.clone())),
             Self::Metadata(authenticator) => {
                 let token = match authenticator.token(&[CLOUD_KMS_SCOPE]).await {
                     Ok(token) => token,
@@ -243,7 +235,7 @@ impl Tokens {
                 let Some(text) = token.token() else {
                     return Err(Report::new(CredentialError::Malformed));
                 };
-                BearerValue::of(text)
+                BearerToken::of(text)
             }
         }
     }
@@ -271,16 +263,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_bearer_value_is_the_typed_credential_and_never_debugs_its_token() {
-        let value = BearerValue::of("ya29.a0Af-token_value~1+/=").assured("a bearer token");
-        assert_eq!(value.as_str(), "Bearer ya29.a0Af-token_value~1+/=");
-        assert_eq!(format!("{value:?}"), "BearerValue(redacted)");
+    fn a_bearer_token_keeps_its_exact_text_and_never_debugs_it() {
+        let token = BearerToken::of("ya29.a0Af-token_value~1+/=").assured("a bearer token");
+        assert_eq!(token.as_str(), "ya29.a0Af-token_value~1+/=");
+        assert_eq!(format!("{token:?}"), "BearerToken(redacted)");
     }
 
     #[test]
     fn text_that_is_no_bearer_token_is_refused() {
-        for text in ["", "two words", "line\nbreak"] {
-            let refused = BearerValue::of(text).map_err(|report| *report.current_context());
+        for text in ["", "two words", "line\nbreak", "tab\tinside", "bell\u{7}"] {
+            let refused = BearerToken::of(text).map_err(|report| *report.current_context());
             assert_eq!(refused.err(), Some(CredentialError::NotAToken), "{text:?}");
         }
     }
