@@ -693,7 +693,7 @@ writes](./consensus-storage-and-replication.md#domain-schedule-records), and tha
 layout, including the structured conversion function and its optional written result type, the `parametrizer` Model with a required positive branch maximum, rate-limit clauses on NATS subject, Redis pub/sub and WebSocket connection ingestors, the error arms of each route and emitter with the changes an `ALTER` makes to them, an
 inferencer's required `WORKING MEMORY` policy, a WASM processor's required `MAX TABLE ELEMENTS`, a
 codec's `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` rules with their rounding words, the
-typed `payload` expression scope,
+typed `payload` expression scope, the `list_range` call that selects consecutive list items,
 typed materialized relay inspection, ingestor read interactions,
 corridor/domain-wide placement coverage, pace-only domain configuration, exact partition/instance
 relocation selections, ingestor acknowledgement and connector lifecycle observations, and the current
@@ -2061,7 +2061,8 @@ acknowledgements, such as a detached send, completes at admission as before.
 
 ## Parametrizer Partition Decisions
 
-Each scheduled parametrizer partition has one owner. A route that computes a new branch key sends
+Each scheduled parametrizer partition has one owner; [Execution
+Units](partitioned-branches.md#execution-units) describes the unit. A route that computes a new branch key sends
 one typed place request to that owner while retaining its one source record and acknowledgement.
 The owner serializes these requests, chooses any capacity removal, persists its registry revision,
 and publishes the removal and creation in one immutable branch-table revision. Nodes running
