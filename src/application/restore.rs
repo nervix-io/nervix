@@ -79,7 +79,7 @@ use super::{
     subscription::SessionSubscriptions,
 };
 use crate::{
-    registry::{RestorePlan, WindowStateSkip},
+    registry::{RestorePlan, WindowStateSkip, deduplicator_skip_reason},
     runtime::StagedArtifact,
 };
 
@@ -826,6 +826,11 @@ fn restore_state_warnings(
                 .and_then(|scheduled| scheduled.node(&reference));
             let published_schema = restored_state_schema(node, unit);
             let mut reason = state_skip_reason(schema, published_schema);
+            if let DescribedRuntimeState::Deduplicator { descriptor, .. } = archived
+                && reason.is_none()
+            {
+                reason = deduplicator_skip_reason(descriptor, lifecycles.iter().copied());
+            }
             if let DescribedRuntimeState::Window { descriptor, .. } = archived
                 && let Some(window) = domain.branch_state_schemas.window(&descriptor.entity)
                 && let Some(skip) = window.skip_of(descriptor, lifecycles.iter().copied())

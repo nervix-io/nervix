@@ -109,6 +109,12 @@ impl<T> PublishedGenerations<T> {
         self.live_dirty.load(Ordering::SeqCst)
     }
 
+    /// Record that the owning task gave up the live state it had not published, so nothing of it is
+    /// left to publish.
+    pub(super) fn discard_live_changes(&self) {
+        self.live_dirty.store(false, Ordering::SeqCst);
+    }
+
     /// Publish `value`, everything the owning task's live state holds, as the next generation, and
     /// return the revision it is stamped with.
     ///

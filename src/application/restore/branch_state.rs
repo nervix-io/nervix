@@ -472,9 +472,10 @@ async fn convert_keyspace(
     let charge = VerifiedArchive::reserve_native_checkpoint_encoding(executor)
         .await
         .change_context(BranchStateRestoreError::Admission)?;
+    let incarnation = descriptor.incarnation;
     writer
         .encode_artifact(charge, move |output, cancellation| {
-            keys.write_checkpoint(output, cancellation)
+            keys.write_checkpoint(incarnation, output, cancellation)
                 .change_context(SnapshotStagingError::Encode)
         })
         .await
