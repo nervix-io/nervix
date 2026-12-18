@@ -1494,7 +1494,10 @@ unrecognized frame fails validation, and stored state outside the current namesp
 recreated. The count contract is defined in [Archived Counts](./typed-states.md#archived-counts).
 
 A snapshot from an earlier incarnation of the branch restores an empty window and marks it for
-publication, so a late checkpoint of a previous lifetime cannot restore its panes. Otherwise,
+publication, so a late checkpoint of a previous lifetime cannot restore its panes. A snapshot from a
+later incarnation also restores an empty window, but stays published for the branch it belongs to;
+[The lifetimes of a branch key](./data-plane-concurrency.md#the-lifetimes-of-a-branch-key) states
+when each happens. Its header alone names its incarnation, so neither opens its sections. Otherwise,
 restoring checks that the snapshot's sequences are consecutive, that its input schema matches, and
 that every row belongs to this branch. It then re-admits every row in order. That rebuilds every
 exact structure and every sketch pane from the rows themselves, then reapplies any delayed

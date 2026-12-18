@@ -583,9 +583,18 @@ impl BranchRuntime {
         for relay in self.relays.values_mut() {
             relay.retire();
         }
-        for processor in self.processors.values_mut() {
+        let executor = self.runtime.executor();
+        for (name, processor) in &mut self.processors {
             processor.drop_collected_inputs("processor branch was evicted");
-            processor.reset_window_state();
+            if let Err(error) = processor.remove_window_state(executor) {
+                warn!(
+                    domain = self.domain.as_str(),
+                    processor = name.as_str(),
+                    scope = %BranchScope::from(&self.key),
+                    error = %format_args!("{error:#}"),
+                    "the lifetime of an evicted branch's published window could not be read, so the window is withdrawn"
+                );
+            }
             processor.evict_deduplicator_state();
             processor.evict_inferencer_state();
         }

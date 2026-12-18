@@ -102,6 +102,7 @@ The registered families cover the decisions listed below.
 | Replica checkpoint progress | `nervix-checkpoint-replication` | `replica-progress-report`, `replica-progress-holding`, `replica-progress-awaiting` | Bounded sequences of up to four reports over three replica identities, every membership, full-width `u64` revisions | [Checkpoint replication](./data-plane-concurrency.md#checkpoint-replication) |
 | Whole-unit durations | `nervix-duration-interchange` | `duration-write-` and `duration-read-` for `nanoseconds`, `microseconds`, `milliseconds` and `seconds` | Full width: every `i64` nanosecond count written under every rounding rule, every `i128` whole count read | [Encoding Rules](./wire-schema-binding.md#encoding-rules) |
 | Parametrizer branch shares | `nervix-models` | `branch-shares-limit`, `branch-shares-partition`, `branch-shares-unit`, `branch-shares-groups` | Full width: every positive `u64` total, positive `u16` count for direct and inherited layouts, and `u32` partition index | [The Branch Maximum](./relay.md#the-branch-maximum) |
+| Branch lifetimes of published state | `nervix-branches` | `branch-lifetime-own`, `branch-lifetime-order`, `branch-lifetime-creation` | Full width: every pair of `Option<u64>` incarnations, the branch's and the published state's | [The lifetimes of a branch key](./data-plane-concurrency.md#the-lifetimes-of-a-branch-key) |
 
 Each family's decision meets all four criteria. The relay decides whether a batch fits, and a
 one-byte error keeps a batch waiting when it fits or admits one that does not. Its packed budget
@@ -121,7 +122,12 @@ check the production operations for every quotient and remainder that native uns
 can supply. The unit proof checks which partition's share the production code requests and returns.
 The group proof checks the weighted sum by counting its terms. With quotient `q`, remainder
 `r` and `P` partitions, the groups must contribute `P` shares of `q` plus exactly `r` extra
-branches. When `q` is zero, all `P` partitions contribute an extra branch instead.
+branches. When `q` is zero, all `P` partitions contribute an extra branch instead. The branch
+lifetime rule decides whether a branch continues from, leaves or withdraws the state published under
+its key. One wrong comparison at equal or neighboring incarnations either destroys the rows a key's
+present branch saved or lets a branch read the state of a lifetime that has ended. The proofs compare
+the rule with equality and with comparisons widened to `u128`, for every pair of incarnations, as
+well as for unparametrized work and for state that names none.
 
 ### Where Another Method Owns The Claim
 

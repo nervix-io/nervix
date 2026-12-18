@@ -3625,10 +3625,11 @@ the window, or a touch, which keeps its branch active and which the window's `WH
 A processor saves its list of branches one `RUNTIME_STATE_SNAPSHOT_INTERVAL` after its last save,
 as the interval stood then, while each branch's window saves on the interval in force. The run
 uses that to leave every node a stale list, one burst
-(`fixtures/generate-returning-branch.jq`) at a time:
+(`fixtures/generate-returning-branch.jq`) at a time. Which branch is the less recently active
+decides which one a new key replaces, so every record that changes that order is a burst of its own:
 
-1. acme and beta send one reading each, and the run holds while each processor saves its list of
-   both branches and their windows on the one-second interval.
+1. acme and then beta send one reading each, and the run holds while each processor saves its list
+   of both branches and their windows on the one-second interval.
 2. `ALTER CLUSTER SET RUNTIME_STATE_SNAPSHOT_INTERVAL = 1h`, and a hold, so the next save of every
    list is an hour away.
 3. gamma takes the place of acme, the less recently active branch, beta's touch leaves gamma the
@@ -3640,14 +3641,18 @@ uses that to leave every node a stale list, one burst
    Restart](#cluster-restart).
 6. acme and beta send the readings that complete their windows.
 
-Each step waits until the source has confirmed its records. The verdict is strict.
+Each step waits until the source has confirmed its records; the last one also waits for both
+results, and when they do not come it records that and goes on to the verdict. The verdict is
+strict.
 `returning-branch-expected.jq` derives the results from the accepted records: the readings of each
 lifetime of each branch, three at a time in sequence order, so the window a lifetime leaves open when
 its branch ends produces nothing. `verify-ledger.sh` requires exactly those results, every field
 included. The verdict (`verify-returning-branch.jq`) names `window-results`, and
 `returning-row-lost` with the event id of acme's returning reading when no result starts with it.
 `returning-branch/` holds the accepted records, the expected and observed results, each interval
-change with every node's installed parameters, and the crash evidence.
+change with every node's installed parameters, the crash evidence, and the window's state and the
+parametrizer's description after acme returned, before the crash, after the restart and after the
+last step.
 `just test-chaos-returning-branch` checks the option rules, the record generator, the expected
 results and the verdict without Docker.
 

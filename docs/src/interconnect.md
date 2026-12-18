@@ -2676,9 +2676,10 @@ replica task, which takes the newest announcement of each at the start of its ne
 fetches or acknowledges each announced revision then. The task also runs a round every replication
 poll interval, so a checkpoint whose announcement was lost reaches the replica within one interval.
 
-The owner publishes an empty final window checkpoint when it evicts a concrete window branch. A
-replica that installs that revision replaces the evicted branch's rows and sketch panes with the
-empty state. The branch lifecycle checkpoint records an incarnation for each branch;
+The owner publishes an empty final window checkpoint when it evicts a window branch, unless a later
+lifetime of the key published the checkpoint ([The lifetimes of a branch
+key](./data-plane-concurrency.md#the-lifetimes-of-a-branch-key)). A replica that installs that
+revision replaces the evicted branch's rows and sketch panes with the empty state. The branch lifecycle checkpoint records an incarnation for each branch;
 restoring a window checkpoint with a different incarnation starts an empty window. Reusing a branch
 key after eviction therefore cannot attach a prior lifetime's retained rows, even when the earlier
 checkpoint remains on a replica.

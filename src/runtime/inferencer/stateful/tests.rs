@@ -662,7 +662,7 @@ fn a_stale_lifetime_leaves_the_present_lifetimes_tensors_alone() {
         snapshot_bytes,
         state_metrics(),
     );
-    stale.publish();
+    stale.checkpoint();
     stale.evict();
 
     assert_eq!(
@@ -689,6 +689,110 @@ fn a_stale_lifetime_leaves_the_present_lifetimes_tensors_alone() {
         values,
         &[7.0, 7.0],
         "acme's present branch started over instead of continuing"
+    );
+}
+
+/// A branch never reads the tensors an earlier lifetime of its key left: it withdraws them as it
+/// opens its state. And a branch the partition removes takes its own tensors with it.
+#[test]
+fn an_earlier_lifetimes_tensors_are_withdrawn_and_a_removed_branch_takes_its_own() {
+    const EARLIER: u64 = 3;
+    const LIFETIME: u64 = 5;
+    let executor = Executor::default();
+    let line = executor
+        .held_memory()
+        .line(nervix_models::HeldMemoryHolder::State);
+    let plan = running_total_plan();
+    let snapshot_bytes = plan
+        .snapshot_bytes()
+        .expect("the bounded plan has a snapshot size");
+    let prepared = prepared_state(plan, &line);
+    let publication = Arc::new(ReplicatedInferencerState::from_generations(
+        carried_placement("acme"),
+        PublishedGenerations::restored(0, None),
+    ));
+    publication.publish(Some(carried_by(EARLIER, 3.0, &prepared.plan)));
+
+    let branch = CarriedState::restore(
+        publication.clone(),
+        &prepared,
+        LIFETIME,
+        snapshot_bytes,
+        state_metrics(),
+    );
+    assert_eq!(
+        published_tensors(&publication),
+        None,
+        "the earlier lifetime's tensors are still published"
+    );
+    branch.publish();
+    assert_eq!(
+        published_tensors(&publication),
+        Some((LIFETIME, vec![0.0, 0.0]))
+    );
+    branch.evict();
+    assert_eq!(
+        published_tensors(&publication),
+        None,
+        "a removed branch's tensors outlive it"
+    );
+}
+
+/// A partition that lost its list of branches numbers them anew, so a branch built for a key
+/// withdraws the tensors any other lifetime of the key published, a later number included. It
+/// keeps what its own lifetime published, as acme's present branch does when a unit restored from
+/// a stale list builds it again.
+#[test]
+fn a_branch_built_for_a_key_withdraws_every_other_lifetimes_tensors_and_keeps_its_own() {
+    const RENUMBERED: u64 = 4;
+    const ENDED: u64 = 7;
+    const PRESENT: u64 = 5;
+    let executor = Executor::default();
+    let line = executor
+        .held_memory()
+        .line(nervix_models::HeldMemoryHolder::State);
+    let plan = running_total_plan();
+    let snapshot_bytes = plan
+        .snapshot_bytes()
+        .expect("the bounded plan has a snapshot size");
+    let prepared = prepared_state(plan, &line);
+    let publication = Arc::new(ReplicatedInferencerState::from_generations(
+        carried_placement("acme"),
+        PublishedGenerations::restored(0, None),
+    ));
+    publication.publish(Some(carried_by(ENDED, 7.0, &prepared.plan)));
+
+    let created = CarriedState::restore(
+        publication.clone(),
+        &prepared,
+        RENUMBERED,
+        snapshot_bytes,
+        state_metrics(),
+    );
+    assert_eq!(
+        published_tensors(&publication),
+        Some((ENDED, vec![7.0, 7.0]))
+    );
+    created.begin();
+    assert_eq!(
+        published_tensors(&publication),
+        None,
+        "a created branch left the tensors of a lifetime that has ended"
+    );
+
+    publication.publish(Some(carried_by(PRESENT, 5.0, &prepared.plan)));
+    let present = CarriedState::restore(
+        publication.clone(),
+        &prepared,
+        PRESENT,
+        snapshot_bytes,
+        state_metrics(),
+    );
+    present.begin();
+    assert_eq!(
+        published_tensors(&publication),
+        Some((PRESENT, vec![5.0, 5.0])),
+        "a branch built again withdrew the tensors its own lifetime saved"
     );
 }
 
