@@ -17,7 +17,7 @@ error-stack = { workspace = true }
 googleapis-tonic-google-cloud-kms-v1 = { workspace = true }
 hickory-proto = { workspace = true }
 http-body-util = { workspace = true }
-hyper = { workspace = true, features = ["http1", "server"] }
+hyper = { workspace = true, features = ["http1", "http2", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 memchr = { workspace = true }
 meticulous = { workspace = true }
@@ -43,6 +43,7 @@ tokio = { workspace = true, features = [
   "sync",
   "time",
 ] }
+tokio-rustls = { workspace = true }
 tonic = { workspace = true, features = ["server"] }
 tonic-prost = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }

@@ -33,8 +33,12 @@ use googleapis_tonic_google_cloud_kms_v1::google::cloud::kms::v1::{
     key_management_service_client::KeyManagementServiceClient,
 };
 use http_body_util::Full;
-use hyper::{body::Bytes, server::conn::http1, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper::{
+    body::Bytes,
+    server::conn::{http1, http2},
+    service::service_fn,
+};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use meticulous::OptionExt as _;
 use nervix_primitives::{
     net::TcpListener,
@@ -47,11 +51,12 @@ use testcontainers::{
     GenericImage, ImageExt,
     core::{IntoContainerPort, WaitFor},
 };
+use tokio_rustls::TlsAcceptor;
 use tonic::{
     Code, Request, Response, Status,
     codegen::{BoxFuture, Context, Poll, Service, http},
     server::{NamedService, UnaryService},
-    transport::{Channel, Server, ServerTlsConfig, server::TcpIncoming},
+    transport::Channel,
 };
 
 /// The emulator's image, at the digest the Google Keys epic qualified.
@@ -422,16 +427,19 @@ impl CloudKmsFront {
         let (ca_pem, tls) = fixture_tls()?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
-        let incoming = TcpIncoming::from(listener);
-        let router = Server::builder()
-            .tls_config(ServerTlsConfig::new().rustls_server_config(tls))
-            .map_err(|error| std::io::Error::other(format!("the front's TLS is invalid: {error}")))?
-            .add_service(FrontService(state.clone()));
+        let acceptor = TlsAcceptor::from(tls);
+        let service = FrontService(state.clone());
+        // The listener comes from the execution primitives, so this fixture also compiles in a
+        // Turmoil build, whose simulated sockets tonic's own listener types cannot take; Rustls
+        // and hyper serve each connection over whichever stream the build selected.
         let server = spawn(async move {
-            router
-                .serve_with_incoming(incoming)
-                .await
-                .discarded("the front ends with the scenario that owns it");
+            loop {
+                consume_budget().await;
+                let Ok((stream, _)) = listener.accept().await else {
+                    continue;
+                };
+                spawn(serve_connection(acceptor.clone(), stream, service.clone()));
+            }
         });
         Ok(Self {
             address,
@@ -591,6 +599,28 @@ impl CloudKmsFront {
         self.grant(&token, None, Some(lifetime));
         token
     }
+}
+
+/// Serve one client of the front: its TLS handshake, then gRPC over HTTP/2 until it leaves.
+async fn serve_connection(
+    acceptor: TlsAcceptor,
+    stream: nervix_primitives::net::TcpStream,
+    service: FrontService,
+) {
+    let Ok(stream) = acceptor.accept(stream).await else {
+        // A client that fails its handshake simply leaves; the front serves the next one.
+        return;
+    };
+    let connection = http2::Builder::new(TokioExecutor::new()).serve_connection(
+        TokioIo::new(stream),
+        service_fn(move |request: http::Request<hyper::body::Incoming>| {
+            let mut service = service.clone();
+            service.call(request.map(tonic::body::Body::new))
+        }),
+    );
+    connection
+        .await
+        .discarded("a client may leave in the middle of its requests");
 }
 
 /// A fixture certificate authority and the `localhost` certificate it signs, as the front's TLS
