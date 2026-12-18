@@ -60,7 +60,23 @@ macro_rules! source_integers {
     ($($integer:ty => $to_f32:expr, $to_f64:expr;)+) => {
         $(
             impl SourceInteger for $integer {
+                #[cfg_attr(
+                    nervix_lint,
+                    nervix::constant(
+                        fixed,
+                        reason = "zero, the number the conversion tables read as false and \
+                                  write for false"
+                    )
+                )]
                 const ZERO: Self = 0;
+                #[cfg_attr(
+                    nervix_lint,
+                    nervix::constant(
+                        fixed,
+                        reason = "one, the number the conversion tables read as true and write \
+                                  for true"
+                    )
+                )]
                 const ONE: Self = 1;
 
                 fn closest_f32(self) -> f32 {
@@ -105,7 +121,21 @@ pub(super) trait SourceFloat: Copy + PartialEq + std::fmt::Display {
 }
 
 impl SourceFloat for f32 {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "zero, the number the conversion tables read as false and write for false"
+        )
+    )]
     const ZERO: Self = 0.0;
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "one, the number the conversion tables read as true and write for true"
+        )
+    )]
     const ONE: Self = 1.0;
 
     fn is_whole(self) -> bool {
@@ -126,7 +156,21 @@ impl SourceFloat for f32 {
 }
 
 impl SourceFloat for f64 {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "zero, the number the conversion tables read as false and write for false"
+        )
+    )]
     const ZERO: Self = 0.0;
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "one, the number the conversion tables read as true and write for true"
+        )
+    )]
     const ONE: Self = 1.0;
 
     fn is_whole(self) -> bool {

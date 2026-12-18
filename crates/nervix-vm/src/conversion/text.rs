@@ -47,6 +47,7 @@ use chrono::{
 };
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
+use thiserror::Error;
 
 use super::{
     ConversionDefect, Converted, Disclosure, ShownInstant, ShownNumber, ShownText, TextReader,
@@ -62,11 +63,21 @@ use crate::{
 };
 
 /// Why a text did not read as a value of its target type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "a text that does not read is a row outcome its conversion reports with a reason \
+                  of its own, and a reader's failure says no more than which of these it is"
+    )
+)]
 pub(crate) enum TextDefect {
     /// The text is not written as a value of the target's kind.
+    #[error("is not written as a value of the target's kind")]
     Unreadable,
     /// The text writes a value the target type cannot hold.
+    #[error("writes a value the target type cannot hold")]
     DoesNotFit,
 }
 
