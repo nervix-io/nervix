@@ -19,7 +19,7 @@
 
 use std::fmt;
 
-use error_stack::Report;
+use error_stack::{Report, ResultExt as _};
 use nervix_primitives::sync::Arc;
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -100,8 +100,9 @@ pub enum ReloadRefusal {
         subject: Subject,
         class: Unavailability,
     },
-    #[error("{refusal}")]
-    Replacement { refusal: Refusal },
+    /// The set the source holds cannot replace the keys in use; the refusal beneath says why.
+    #[error("the key set the source holds cannot replace the keys in use")]
+    Replacement,
 }
 
 impl ReloadRefusal {
@@ -110,7 +111,7 @@ impl ReloadRefusal {
     pub fn class(&self) -> Unavailability {
         match self {
             Self::DocumentUnavailable { class } | Self::SecretUnavailable { class, .. } => *class,
-            Self::DocumentInvalid { .. } | Self::Replacement { .. } => {
+            Self::DocumentInvalid { .. } | Self::Replacement => {
                 Unavailability::InvalidMaterial
             }
         }
@@ -236,10 +237,8 @@ impl Loader {
             ProviderState::Adopted { keys, .. } => Some(Arc::clone(keys)),
             ProviderState::NoSource | ProviderState::Unavailable(_) => None,
         };
-        let candidate = KeySet::adopt(resolved, current.as_deref()).map_err(|refusal| {
-            let refusal = refusal.current_context().clone();
-            Report::new(ReloadRefusal::Replacement { refusal })
-        })?;
+        let candidate = KeySet::adopt(resolved, current.as_deref())
+            .change_context(ReloadRefusal::Replacement)?;
         if let Some(current) = &current
             && candidate.holds_the_same_as(current)
         {
