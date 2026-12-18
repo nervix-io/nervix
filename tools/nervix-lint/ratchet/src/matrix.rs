@@ -46,9 +46,27 @@ pub struct Analyze {
     pub output: Option<PathBuf>,
     #[arg(long)]
     pub show: bool,
+    /// How many configurations to analyze at once, instead of one for every four CPUs the sizing
+    /// owner grants the run.
     #[arg(long)]
     pub jobs: Option<NonZeroUsize>,
 }
+
+/// The explicit count of configurations to analyze at once, the override `--jobs` also sets.
+const JOBS_ENV: &str = "NERVIX_TYPED_RATCHET_JOBS";
+/// The CPUs the sizing owner, `scripts/build_parallelism.py runner`, granted the run right before
+/// the recipe started it.
+const GRANTED_CPUS_ENV: &str = "NERVIX_PARALLELISM_CPUS";
+/// One configuration is analyzed at once for every this many CPUs the sizing owner grants, rounded
+/// up. Each configuration is one Cargo analysis whose compilations the host memory admission queue
+/// still admits. Four keeps the count CI used before the owner sized the ratchet: four
+/// configurations on the 16-CPU validation runner. The human directing the work chose this ratio
+/// on Build Parallelism 05; changing it changes how much every run starts, which AGENTS.md
+/// reserves for that human.
+const CPUS_PER_CONFIGURATION: NonZeroUsize = match NonZeroUsize::new(4) {
+    Some(cpus) => cpus,
+    None => panic!("a configuration uses at least one CPU"),
+};
 
 impl Analyze {
     pub fn root(&self) -> PathBuf {
@@ -72,25 +90,29 @@ impl Analyze {
         }
     }
 
+    /// How many configurations run at once: the explicit count, or one for every four CPUs the
+    /// sizing owner granted the run.
     pub fn jobs(&self) -> Result<usize> {
-        let value = std::env::var("NERVIX_TYPED_RATCHET_JOBS");
-        self.jobs_from(value)
+        self.jobs_from(std::env::var(JOBS_ENV), std::env::var(GRANTED_CPUS_ENV))
     }
 
-    fn jobs_from(&self, value: std::result::Result<String, std::env::VarError>) -> Result<usize> {
+    fn jobs_from(
+        &self,
+        explicit: std::result::Result<String, std::env::VarError>,
+        granted_cpus: std::result::Result<String, std::env::VarError>,
+    ) -> Result<usize> {
         if let Some(jobs) = self.jobs {
             return Ok(jobs.get());
         }
-        match value {
-            Ok(value) if !value.is_empty() => value
-                .parse::<NonZeroUsize>()
-                .map(NonZeroUsize::get)
-                .change_context(Error::Options { issue: Issue::Jobs }),
-            Ok(_) | Err(std::env::VarError::NotPresent) => Ok(4),
-            Err(error) => {
-                Err(Report::new(error).change_context(Error::Options { issue: Issue::Jobs }))
-            }
+        if let Some(jobs) = count_from(explicit, Issue::Jobs)? {
+            return Ok(jobs.get());
         }
+        let granted_cpus = count_from(granted_cpus, Issue::GrantedCpus)?.ok_or_else(|| {
+            Report::new(Error::Options {
+                issue: Issue::GrantedCpus,
+            })
+        })?;
+        Ok(granted_cpus.get().div_ceil(CPUS_PER_CONFIGURATION.get()))
     }
 
     fn configurations(&self, runner: &Runner) -> Result<Vec<Configuration>> {
@@ -267,6 +289,21 @@ impl Analyze {
             configuration: configuration.clone(),
             output,
         }))
+    }
+}
+
+/// A positive count an environment variable holds, or `None` when it is unset or empty.
+fn count_from(
+    value: std::result::Result<String, std::env::VarError>,
+    issue: Issue,
+) -> Result<Option<NonZeroUsize>> {
+    match value {
+        Ok(value) if !value.is_empty() => value
+            .parse::<NonZeroUsize>()
+            .map(Some)
+            .change_context(Error::Options { issue }),
+        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(Report::new(error).change_context(Error::Options { issue })),
     }
 }
 

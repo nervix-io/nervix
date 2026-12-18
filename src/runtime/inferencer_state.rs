@@ -117,6 +117,16 @@ impl ReplicatedInferencerState {
         ))
     }
 
+    /// Publish that no tensor is left, unless the last publication already says so, and return
+    /// whether it had to.
+    pub(super) fn withdraw_tensors(&self) -> bool {
+        if self.generations.load().value.is_none() {
+            return false;
+        }
+        self.publish(None);
+        true
+    }
+
     pub(super) async fn snapshot_after(
         &self,
         after_lsm: Option<u64>,

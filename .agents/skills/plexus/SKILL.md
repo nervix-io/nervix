@@ -361,6 +361,9 @@ Use the CLI's `subscribe` and `domain-clock` subcommands for shell streams of re
 the selected domain's clock. See [Command Line Client](https://docs.nervix.io/client-tools-cli.html)
 for their line formats, recovery notices, stream endings and exit statuses before scripting either
 observer.
+For a subscription refused while a live node applies a graph revision, read
+[Refused Opens And Their Announcements](../../../docs/src/client-session-protocol.md#refused-opens-and-their-announcements)
+to explain when Nervix tells the client to reopen it.
 
 For diagnostic-node lock findings, follow the local report inspection and triage guidance in
 [references/configuring-nervix.md](references/configuring-nervix.md#verification-and-troubleshooting).

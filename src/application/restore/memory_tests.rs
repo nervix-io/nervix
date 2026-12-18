@@ -199,6 +199,7 @@ async fn archive(keyspace: Keyspace, schema: SchemaFingerprint) -> Vec<u8> {
         branch_fingerprint: None,
         branch: BranchKeyFields::Unparametrized,
         revision: 5,
+        incarnation: None,
         keys: keyspace.keys(),
         groups: keyspace.groups,
     };
