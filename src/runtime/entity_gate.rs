@@ -116,6 +116,14 @@ pub(super) struct EntityGateScope {
     purpose: EntityGatePurpose,
 }
 
+/// What an engagement does with the hold it found or created for its operation.
+enum ExistingHold {
+    /// It waits until the hold is held: a new engagement, or a repeated one.
+    Observed(Arc<EntityGateOperation>),
+    /// It extends the hold by a planned move's next wave.
+    Extended(Arc<EntityGateOperation>),
+}
+
 /// How a scope an engagement asks for relates to the scope a hold keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScopeRelation {
@@ -1468,31 +1476,30 @@ impl Runtime {
             }));
         }
         let scope = EntityGateScope::new(domain, relays, targets, purpose);
-        let operation = match self.inner.entity_gate_holds.entry(held_for.clone()) {
+        // The registry entry is decided and dropped before anything awaits, so no engagement holds
+        // its shard while it waits.
+        let existing = match self.inner.entity_gate_holds.entry(held_for.clone()) {
             nervix_primitives::collections::dash_map::Entry::Occupied(entry) => {
                 let operation = entry.get().clone();
-                drop(entry);
                 match operation.scope().relation_to(&scope) {
-                    ScopeRelation::Same | ScopeRelation::EarlierWave => {}
-                    ScopeRelation::LaterWave => {
-                        return self
-                            .extend_ownership_hold(held_for, &operation, scope, lease)
-                            .await;
+                    // Another engagement of the same identity and scope, or of a wave the hold
+                    // already covers, is a retry: it observes the operation, and moves nothing of
+                    // it.
+                    ScopeRelation::Same | ScopeRelation::EarlierWave => {
+                        if operation.has_ended() {
+                            return Err(Report::new(EntityGateOperationError::LeaseEnded {
+                                held_for: held_for.clone(),
+                            }));
+                        }
+                        ExistingHold::Observed(operation)
                     }
+                    ScopeRelation::LaterWave => ExistingHold::Extended(operation),
                     ScopeRelation::Conflicting => {
                         return Err(Report::new(EntityGateOperationError::ScopeConflict {
                             held_for: held_for.clone(),
                         }));
                     }
                 }
-                // Another engagement of the same identity and scope, or of a wave the hold already
-                // covers, is a retry: it observes the operation, and moves nothing of it.
-                if operation.has_ended() {
-                    return Err(Report::new(EntityGateOperationError::LeaseEnded {
-                        held_for: held_for.clone(),
-                    }));
-                }
-                operation
             }
             nervix_primitives::collections::dash_map::Entry::Vacant(entry) => {
                 let operation = Arc::new(EntityGateOperation::new(scope.clone(), deadline));
@@ -1501,11 +1508,12 @@ impl Runtime {
                 let held_for = held_for.clone();
                 let reason = reason.to_string();
                 let engagement = operation.clone();
+                let engaged_scope = scope.clone();
                 let stopping = self.inner.entity_gate_tasks.stopping();
                 drop(self.inner.entity_gate_tasks.spawn(async move {
                     let completion = runtime.clone().complete_entity_gate_engagement(
                         held_for.clone(),
-                        scope,
+                        engaged_scope,
                         deadline,
                         reason,
                         engagement.clone(),
@@ -1518,10 +1526,16 @@ impl Runtime {
                         _ = completion => {}
                     }
                 }));
-                operation
+                ExistingHold::Observed(operation)
             }
         };
-        operation.wait_until_held().await
+        match existing {
+            ExistingHold::Observed(operation) => operation.wait_until_held().await,
+            ExistingHold::Extended(operation) => {
+                self.extend_ownership_hold(held_for, &operation, scope, lease)
+                    .await
+            }
+        }
     }
 
     /// Extends the hold `operation` keeps for a planned move by the move's next wave: fences the
