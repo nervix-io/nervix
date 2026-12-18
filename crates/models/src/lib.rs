@@ -350,10 +350,11 @@ pub use error_arm::{
 };
 pub use execution_unit::{Unit, UnitIndexError, UnitKind};
 pub use expression::{
-    Assignment, AssignmentTarget, AssignmentTargetScope, BinaryOperator, CaseBranch, Expression,
-    ExternalValue, FieldReference, FieldScope, Float64Literal, Inheritance, InheritedField,
-    Invocation, Literal, MaterializedStateDependency, MaterializedStatePolicy, MembershipOperator,
-    RangeOperator, RouteConstruction, RouteParametrization, UnaryOperator,
+    Assignment, AssignmentTarget, AssignmentTargetScope, BinaryOperator, CaseBranch,
+    ConversionFunction, Expression, ExternalValue, FieldReference, FieldScope, Float64Literal,
+    Inheritance, InheritedField, Invocation, Literal, MaterializedStateDependency,
+    MaterializedStatePolicy, MembershipOperator, RangeOperator, RouteConstruction,
+    RouteParametrization, UnaryOperator,
 };
 pub use held_memory::{HeldMemoryHolder, HeldMemoryLine, HeldMemoryReport, NodeHeldMemory};
 pub use http_request::{

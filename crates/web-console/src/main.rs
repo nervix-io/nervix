@@ -13393,7 +13393,7 @@ mod tests {
 
     #[test]
     fn a_node_selector_preview_prints_its_row_diagnostics() {
-        let query = "SHOW NODES WHERE (tag('zone') AS I64) = 1;";
+        let query = "SHOW NODES WHERE (PARSE::<I64>(tag('zone'))) = 1;";
         let warning = "node selector failed on 'node-1': invalid cast";
         let mut outcome = completed_outcome("no matching nodes");
         outcome.node_inspection = Some(Box::new(nervix_models::NodeInspection {

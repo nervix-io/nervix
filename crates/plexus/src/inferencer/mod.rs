@@ -449,7 +449,12 @@ mod tests {
 
     #[test]
     fn canonical_state_constants_keep_their_expression_kind() {
-        for initial in ["[1 AS F32, 2 AS F32]", "(zeros)", "zeros()", "zeros + 1"] {
+        for initial in [
+            "[CAST::<F32>(1), CAST::<F32>(2)]",
+            "(zeros)",
+            "zeros()",
+            "zeros + 1",
+        ] {
             let text = format!(
                 "CREATE INFERENCER running FROM events USING RESOURCE model VERSION 1 FILE \
                  'running_sum.onnx' WORKING MEMORY RELEASED INPUTS {{ 'features' DENSE \

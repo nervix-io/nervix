@@ -10887,7 +10887,7 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
             r#"
         CREATE RELAY counted_secondary_events SCHEMA counted_output_event{relay_parametrization};
         CREATE WASM PROCESSOR secondary_guest FROM counted_input_events
-          FILTER WHERE input.sequence < 0 AS I32
+          FILTER WHERE input.sequence < CAST::<I32>(0)
           USING RESOURCE wasm_reset_guest VERSION 1
           FILE 'processors/filter_even.wasm'
           MAX FUEL 1000000000

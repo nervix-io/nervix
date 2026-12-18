@@ -35,7 +35,7 @@ use crate::registry::{
     validation::{
         parametrization::relay_branch_schema,
         processor::{ModelValidationContext, deduplicator_key_types},
-        window_route::compile_window_route,
+        window_route::{WindowOutputSchema, compile_window_route},
         wire::schema_for_ack_model,
     },
 };
@@ -227,12 +227,14 @@ fn window_state_schemas(
     let mut demands: Vec<CompiledWindowDemand> = Vec::new();
     for output in window.output_routes.outputs() {
         let output_schema = schema_for_ack_model(domain, identifier, models, &output.relay)?;
-        let aggregate = lower_window_assignments(&output.construction).map_err(|reason| {
-            invalid(format!(
-                "window output '{}' is invalid: {reason}",
-                output.relay
-            ))
-        })?;
+        let output_schema = WindowOutputSchema::new(output_schema);
+        let aggregate =
+            lower_window_assignments(&output.construction, output_schema.arrow().as_ref())
+                .change_context_lazy(|| RegistryError::WindowRouteLower {
+                    domain: domain.clone(),
+                    processor: identifier.clone(),
+                    route: output.relay.clone(),
+                })?;
         let compiled = compile_window_route(
             ModelValidationContext {
                 domain,
@@ -242,7 +244,7 @@ fn window_state_schemas(
             output,
             &aggregate.inner,
             window,
-            output_schema,
+            &output_schema,
             input_schema,
             branch_schema,
         )?;

@@ -318,7 +318,7 @@ async fn a_routing_key_is_computed_for_every_row_and_names_its_clause_where_it_f
         vec![value(
             EnvelopeTarget::RoutingKey,
             ParseAsType::String,
-            "concat(input.category, '.', (6 / input.divisor) AS STRING)",
+            "concat(input.category, '.', CAST::<STRING>(6 / input.divisor))",
         )],
         &input,
         None,
@@ -377,7 +377,7 @@ async fn a_row_whose_value_fails_has_no_envelope_and_names_the_value_that_failed
             value(
                 EnvelopeTarget::Clause(EnvelopeClauseKind::MessageId),
                 ParseAsType::String,
-                "(input.left / input.divisor) AS STRING",
+                "CAST::<STRING>(input.left / input.divisor)",
             ),
         ],
         &input,

@@ -313,17 +313,38 @@ fn materialize_nodes(
                     }
                     // Lower each written route's construction into its own aggregate program.
                     // Written route order is the order every later step counts in.
+                    struct LoweredWindowRoute<'a> {
+                        relay: &'a RelayName,
+                        schema: &'a CompiledSchema,
+                        aggregate: WindowAggregateProgram,
+                    }
                     let mut route_aggregates = Vec::with_capacity(output_routes.routes.len());
                     for output in output_routes.outputs() {
-                        let lowered =
-                            lower_window_assignments(&output.construction).map_err(|reason| {
-                                Report::new(PlanningError::InvalidWindowConstruction {
-                                    node: node.processor.clone(),
-                                    route: output.relay.clone(),
-                                })
-                                .attach_printable(reason)
-                            })?;
-                        route_aggregates.push(lowered.inner);
+                        let output_schema = CompiledWindowAggregateProgram::output_schema(
+                            &output.relay,
+                            relay_schemas,
+                        )
+                        .change_context_lazy(|| {
+                            PlanningError::WindowOutputCompilation {
+                                node: node.processor.clone(),
+                                route: output.relay.clone(),
+                            }
+                        })?;
+                        let lowered = lower_window_assignments(
+                            &output.construction,
+                            output_schema.arrow_schema().as_ref(),
+                        )
+                        .change_context_lazy(|| {
+                            PlanningError::InvalidWindowConstruction {
+                                node: node.processor.clone(),
+                                route: output.relay.clone(),
+                            }
+                        })?;
+                        route_aggregates.push(LoweredWindowRoute {
+                            relay: &output.relay,
+                            schema: output_schema,
+                            aggregate: lowered.inner,
+                        });
                     }
 
                     // Compile the routes in that same order. Each route's demands land in the
@@ -331,12 +352,12 @@ fn materialize_nodes(
                     // so a route's offset is the number of demands those routes already claimed.
                     let mut compiled_aggregates = Vec::with_capacity(route_aggregates.len());
                     let mut demand_offset = 0;
-                    for (output, route_aggregate) in output_routes.outputs().zip(&route_aggregates)
-                    {
-                        let compiled = CompiledWindowAggregateProgram::compile(
-                            route_aggregate,
+                    for route in &route_aggregates {
+                        let compiled = CompiledWindowAggregateProgram::compile_for_output(
+                            &route.aggregate,
                             &node.input_relays,
-                            &output.relay,
+                            route.relay,
+                            route.schema,
                             relay_schemas,
                             udfs,
                             nervix_vm::CompileOptions {
@@ -345,14 +366,14 @@ fn materialize_nodes(
                                 ..nervix_vm::CompileOptions::default()
                             },
                         )
-                        .map_err(|reason| {
-                            reason.change_context(PlanningError::WindowOutputCompilation {
+                        .change_context_lazy(|| {
+                            PlanningError::WindowOutputCompilation {
                                 node: node.processor.clone(),
-                                route: output.relay.clone(),
-                            })
+                                route: route.relay.clone(),
+                            }
                         })?;
                         compiled_aggregates.push(compiled.with_demand_offset(demand_offset));
-                        demand_offset += route_aggregate.demands().len();
+                        demand_offset += route.aggregate.demands().len();
                     }
 
                     // Every input relay shares the schema each route above compiled against. A
@@ -366,8 +387,9 @@ fn materialize_nodes(
 
                     // The shared accumulator plan the branch-local window state is built from,
                     // whose demands follow the same written route order as the offsets above.
-                    let aggregate =
-                        WindowAggregateProgram::combine_route_programs(&route_aggregates);
+                    let aggregate = WindowAggregateProgram::combine_route_programs(
+                        route_aggregates.iter().map(|route| &route.aggregate),
+                    );
 
                     // Compilation is done, so the compiled programs now own the assignments and
                     // the materialized routes keep only their relay, flush, and error contracts.

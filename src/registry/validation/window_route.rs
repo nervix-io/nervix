@@ -13,9 +13,10 @@
 )]
 
 use ahash::HashSet;
-use arrow_schema::DataType;
+use arrow_schema::{DataType, Schema};
 use error_stack::{Report, ResultExt as _};
 use nervix_models::{CreateSchema, CreateWindowProcessor, ProcessorOutput};
+use nervix_primitives::sync::StdArc;
 use nervix_vm::{
     CompileOptions,
     program::{FieldRef, Program, SpannedNode},
@@ -38,6 +39,25 @@ use crate::registry::{
     },
 };
 
+/// The output declaration and its Arrow projection, shared by route lowering and compilation.
+pub(in crate::registry) struct WindowOutputSchema<'a> {
+    model: &'a CreateSchema,
+    arrow: StdArc<Schema>,
+}
+
+impl<'a> WindowOutputSchema<'a> {
+    pub(in crate::registry) fn new(model: &'a CreateSchema) -> Self {
+        Self {
+            model,
+            arrow: arrow_schema_for_internal_schema(model),
+        }
+    }
+
+    pub(in crate::registry) fn arrow(&self) -> &StdArc<Schema> {
+        &self.arrow
+    }
+}
+
 /// Compile the route's aggregate program with the compiler the runtime uses, so every argument
 /// type, result type, nullability and sensitivity contract of its aggregates holds when the
 /// processor is applied rather than surfacing when a branch first runs it.
@@ -46,7 +66,7 @@ pub(in crate::registry) fn validate_window_route_types(
     output: &ProcessorOutput,
     aggregate: &WindowAggregateProgram,
     processor: &CreateWindowProcessor,
-    output_schema: &CreateSchema,
+    output_schema: &WindowOutputSchema<'_>,
     input_schema: &CreateSchema,
     branch_schema: Option<&CreateSchema>,
 ) -> Result<(), Report<RegistryError>> {
@@ -98,7 +118,7 @@ pub(in crate::registry) fn compile_window_route(
     output: &ProcessorOutput,
     aggregate: &WindowAggregateProgram,
     window: &CreateWindowProcessor,
-    output_schema: &CreateSchema,
+    output_schema: &WindowOutputSchema<'_>,
     input_schema: &CreateSchema,
     branch_schema: Option<&CreateSchema>,
 ) -> Result<CompiledWindowRoute, Report<RegistryError>> {
@@ -145,15 +165,14 @@ pub(in crate::registry) fn compile_window_route(
     )?);
     let input_arrow_schema = arrow_schema_for_internal_schema(input_schema);
     let input_sensitivity = schema_sensitivity_for_internal_schema(input_schema);
-    let output_arrow_schema = arrow_schema_for_internal_schema(output_schema);
-    let output_sensitivity = schema_sensitivity_for_internal_schema(output_schema);
+    let output_sensitivity = schema_sensitivity_for_internal_schema(output_schema.model);
     CompiledWindowRoute::compile(
         aggregate,
         WindowRouteSchemas {
             input: &input_arrow_schema,
             input_sensitivity: &input_sensitivity,
             readable: &readable,
-            output: &output_arrow_schema,
+            output: output_schema.arrow(),
             output_sensitivity: &output_sensitivity,
         },
         &udf_compile_options(

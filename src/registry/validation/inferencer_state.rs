@@ -12,16 +12,16 @@
 
 use ahash::HashSet;
 use error_stack::{Report, ResultExt as _};
-use meticulous::ResultExt as _;
 use nervix_models::{
-    Assignment, AssignmentTarget, CreateInferencer, DomainName, FieldName, InferencerStateInitial,
-    InferencerTensorDimension, InferencerTensorSchema, ModelIndex, ModelName, RouteConstruction,
+    CreateInferencer, DomainName, InferencerStateInitial, InferencerTensorDimension,
+    InferencerTensorSchema, ModelIndex, ModelName,
 };
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
-    CompileBinding, CompileOptions, OutputMode, SchemaSensitivity, SemanticScopePolicy,
-    compile_program_with_options_for_bindings_with_sensitivity,
-    infer_set_expr_types_for_bindings_with_udfs, lower_route_construction,
+    CompileBinding, CompileOptions, DeclaredResult, OutputMode, SchemaSensitivity,
+    SemanticScopePolicy, compile_program_with_options_for_bindings_with_sensitivity,
+    infer_set_expr_types_for_bindings_with_udfs, lower_assignment_value,
+    program::{FieldRef, Program},
 };
 
 use super::{
@@ -154,21 +154,21 @@ pub(in crate::registry) fn ensure_inferencer_state(
                     .change_context(context()),
             );
         }
-        let parsed = lower_route_construction(
-            &RouteConstruction {
-                assignments: vec![Assignment {
-                    target: AssignmentTarget::bare(
-                        FieldName::parse("initial_tensor")
-                            .assured("initial_tensor is a language-defined field name"),
-                    ),
-                    value: expression.clone(),
-                }],
-                ..RouteConstruction::default()
-            },
+        let declared = binding.schema.message_type().arrow_data_type();
+        let value = lower_assignment_value(
+            expression,
             SemanticScopePolicy::read_write("input", "initial"),
+            DeclaredResult::Type(&declared),
         )
         .change_context(InferencerStateValidationError::LowerInitial)
         .change_context_lazy(context)?;
+        let parsed = Program::single_assignment(
+            FieldRef {
+                relay: "initial".to_owned(),
+                field: "initial_tensor".to_owned(),
+            },
+            value,
+        );
         let inferred = infer_set_expr_types_for_bindings_with_udfs(
             &parsed,
             [

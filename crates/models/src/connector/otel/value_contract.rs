@@ -11,7 +11,8 @@
 )]
 
 use crate::{
-    Expression, Literal, MappedValueField, MappedValueType, MappedValueTypes, ParseAsType,
+    ConversionFunction, Expression, Literal, MappedValueField, MappedValueType, MappedValueTypes,
+    ParseAsType,
 };
 
 /// Whether a mapping must occur in the statement. Required fields also refuse NULL records.
@@ -56,9 +57,10 @@ impl OtelValueRule {
     /// Record-dependent expressions retain their row-time checks. Written literals can be
     /// refused before the graph is installed, using the same domain as the record encoder.
     pub fn admits_literal(self, expression: &Expression) -> bool {
-        if let Expression::Cast {
+        if let Expression::Conversion {
             expression,
-            target: ParseAsType::String,
+            function: ConversionFunction::Cast,
+            target: Some(ParseAsType::String),
         } = expression
         {
             return self.admits_literal(expression);

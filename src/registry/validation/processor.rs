@@ -13,21 +13,21 @@
 )]
 
 use ahash::{HashMap, HashSet, HashSetExt};
-use error_stack::Report;
+use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt;
 use nervix_models::{
-    Assignment, AssignmentTarget, CorrelationTimeoutAction, CreateCorrelator, CreateDeduplicator,
-    CreateGenerator, CreateInferencer, CreateLookup, CreateSchema, CreateWindowProcessor,
-    DomainName, Expression, FieldName, FlushPolicy, ModelIndex, ModelKind, ModelName, NodeRef,
-    ProcessorOutput, ProcessorOutputs, RelayName, RouteConstruction, SchemaField, SchemaName,
-    parse_duration_text,
+    CorrelationTimeoutAction, CreateCorrelator, CreateDeduplicator, CreateGenerator,
+    CreateInferencer, CreateLookup, CreateSchema, CreateWindowProcessor, DomainName, Expression,
+    FieldName, FlushPolicy, ModelIndex, ModelKind, ModelName, NodeRef, ProcessorOutput,
+    ProcessorOutputs, RelayName, RouteConstruction, SchemaField, SchemaName, parse_duration_text,
 };
 use nervix_vm::{
-    CompileBinding, CompileOptions, OutputMode, SemanticScopePolicy,
+    CompileBinding, CompileOptions, DeclaredResult, OutputMode, SemanticScopePolicy,
     compile_program_with_options_for_bindings_with_sensitivity,
-    infer_set_expr_types_for_bindings_with_udfs, lower_finalized_output_filter,
-    lower_generated_route, lower_route_construction, lower_set_only_route,
-    lower_transforming_route,
+    infer_set_expr_types_for_bindings_with_udfs, lower_assignment_value,
+    lower_declared_route_construction, lower_finalized_output_filter, lower_generated_route,
+    lower_route_construction, lower_set_only_route, lower_transforming_route,
+    program::{FieldRef, Program},
     window::{WindowSketchConfig, lower_window_assignments, referenced_field_refs},
 };
 use petgraph::{graph::DiGraph, prelude::NodeIndex};
@@ -53,7 +53,7 @@ use crate::registry::{
             schema_sensitivity_for_internal_schema, writable_binding_for_internal_schema,
         },
         vm::{BRANCH_NAMESPACE, INNER_OUTPUT_NAMESPACE, udf_compile_options},
-        window_route::validate_window_route_types,
+        window_route::{WindowOutputSchema, validate_window_route_types},
         wire::schema_for_ack_model,
     },
 };
@@ -407,13 +407,13 @@ fn validate_window_processor_output(
         identifier,
         models,
     } = context;
-    let aggregate = lower_window_assignments(&output.construction).map_err(|reason| {
-        Report::new(RegistryError::InvalidModel {
-            domain: domain.as_str().to_string(),
-            identifier: identifier.as_str().to_string(),
-            reason: format!("window output '{}' is invalid: {reason}", output.relay),
-        })
-    })?;
+    let window_output = WindowOutputSchema::new(output_schema);
+    let aggregate = lower_window_assignments(&output.construction, window_output.arrow().as_ref())
+        .change_context_lazy(|| RegistryError::WindowRouteLower {
+            domain: domain.clone(),
+            processor: identifier.clone(),
+            route: output.relay.clone(),
+        })?;
     if aggregate.inner.demands().is_empty() {
         return Err(Report::new(RegistryError::InvalidModel {
             domain: domain.as_str().to_string(),
@@ -495,7 +495,7 @@ fn validate_window_processor_output(
         output,
         &aggregate.inner,
         processor,
-        output_schema,
+        &window_output,
         input_schema,
         branch_schema,
     )?;
@@ -1257,9 +1257,11 @@ pub(in crate::registry) fn validate_correlator_output(
             ),
         }));
     }
-    let parsed = lower_route_construction(
+    let output_arrow_schema = arrow_schema_for_internal_schema(output_schema);
+    let parsed = lower_declared_route_construction(
         &output.construction,
         SemanticScopePolicy::write_only("output"),
+        &output_arrow_schema,
     )
     .map_err(|reason| {
         Report::new(RegistryError::InvalidModel {
@@ -1297,7 +1299,6 @@ pub(in crate::registry) fn validate_correlator_output(
             reason: "correlator right input requires at least one input relay".to_string(),
         }));
     };
-    let output_arrow_schema = arrow_schema_for_internal_schema(output_schema);
     let mut bindings = vec![
         readonly_binding_for_internal_schema("left", left_schema),
         readonly_binding_for_internal_schema("right", right_schema),
@@ -1459,22 +1460,11 @@ pub(in crate::registry) fn ensure_inferencer_input_mappings(
     };
     let mut sensitive = false;
     for mapping in &processor.inputs {
-        let target = FieldName::parse("mapped_tensor").map_err(|error| {
-            Report::new(RegistryError::InvalidModel {
-                domain: domain.as_str().to_string(),
-                identifier: identifier.as_str().to_string(),
-                reason: format!("invalid inferencer mapping target: {error}"),
-            })
-        })?;
-        let parsed = lower_route_construction(
-            &RouteConstruction {
-                assignments: vec![Assignment {
-                    target: AssignmentTarget::bare(target.clone()),
-                    value: mapping.expression.clone(),
-                }],
-                ..RouteConstruction::default()
-            },
+        let expected_type = mapping.schema.message_type().arrow_data_type();
+        let value = lower_assignment_value(
+            &mapping.expression,
             SemanticScopePolicy::read_write("input", "input"),
+            DeclaredResult::Type(&expected_type),
         )
         .map_err(|reason| {
             Report::new(RegistryError::InvalidModel {
@@ -1483,6 +1473,13 @@ pub(in crate::registry) fn ensure_inferencer_input_mappings(
                 reason: format!("inference input '{}' is invalid: {reason}", mapping.tensor),
             })
         })?;
+        let parsed = Program::single_assignment(
+            FieldRef {
+                relay: "input".to_owned(),
+                field: "mapped_tensor".to_owned(),
+            },
+            value,
+        );
         let inferred = {
             let mapping_input = infer_set_expr_types_for_bindings_with_udfs(
                 &parsed,
@@ -1511,7 +1508,6 @@ pub(in crate::registry) fn ensure_inferencer_input_mappings(
                 reason: format!("inference input '{}' produced no value", mapping.tensor),
             }));
         };
-        let expected_type = mapping.schema.message_type().arrow_data_type();
         sensitive |= inferred.sensitive;
         if inferred.data_type != expected_type || inferred.nullable {
             return Err(Report::new(RegistryError::IncompatibleSchema {
