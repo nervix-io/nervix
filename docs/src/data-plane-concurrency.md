@@ -908,13 +908,21 @@ upgrade through all later frames, including signaling data frames. Readers share
 allocation and borrow its prepared intakes; they do not clone route vectors, programs, codecs, or
 sender maps and do not return to a concurrent registry for each frame.
 
-Each ingestor lifetime publishes its optional intake through `ArcSwapOption`. Close, drop, domain
-replacement, domain teardown, and runtime clear publish absence before withdrawing that lifetime.
-Retained routes therefore refuse later admission even after a replacement ingestor starts. A request
-that already loaded a present intake keeps its lease until dispatch finishes. Unbind removes the
-exact ingestor allocation, so a late close cannot remove a replacement with the same typed identity.
-Configuration withdrawal removes the route; ingestor withdrawal alone leaves configured metadata
-available to report unavailable intake. These publications remain volatile data-plane state.
+Each ingestor lifetime publishes its optional intake through `ArcSwapOption`. It also owns a
+`TaskTracker` for request handoffs. A request borrows the published intake, registers a token, and
+then checks that admission to that tracker is open. The count and closed bit share one atomic
+state. Unbind closes admission permanently before publishing absence and withdrawing the exact
+ingestor allocation. A retained route refuses later requests, including after a replacement with
+the same identity starts. Configuration withdrawal removes the route, while ingestor withdrawal
+retains the endpoint definition so it can report unavailable intake.
+
+The unit that stops its source waits for the closed tracker to empty before stopping its routes.
+An admitted request holds its token through decoding and the handoff to those routes. A request
+retained in a pause buffer gives ownership to that buffer. A response still waiting on a graph
+acknowledgement has already released its handoff token. The stop waits on the tracker without a
+deadline of its own. An enforced stop or the limit of node termination can interrupt the
+remaining handoffs. A planned retry follows the same upstream-first order as the first attempt.
+The route publication and handoff tracker are volatile data-plane state.
 
 A stopping domain withdraws its routes once its intake holds. The table moves the domain's
 definitions and the bindings of its ingestors aside without ending their lifetimes: a request that
@@ -922,9 +930,9 @@ resolved the route before keeps the intake it borrowed, so work it admitted fini
 request finds no route and is answered 404. The stop's teardown ends the withdrawn lifetimes with
 the domain. A stop that is called off publishes the definitions again with every lifetime that has
 not ended, and a source bound meanwhile waits with them. Each route keeps its bindings in the order
-the table created them, a sequence a relaxed counter assigns for uniqueness alone, so a binding
-published again returns to its place and a shared request's first failure stays the earliest
-binding's.
+the table created them, a sequence a relaxed counter assigns for uniqueness alone. A binding
+published again returns to its place. An interrupted handoff makes the shared HTTP result
+uncertain. Otherwise the first failure stays the earliest acknowledged binding's.
 
 A request dispatches all bindings of its resolved endpoint concurrently before waiting for their
 combined result. One binding's downstream ACK cannot gate delivery to another binding. The
@@ -933,13 +941,14 @@ until both bindings start, completes them in reverse order, and checks independe
 
 An acknowledged endpoint intake owns one semaphore window, created from its typed positive count.
 It tries admission once and holds the borrowed permit through graph ACK/NACK, its absolute
-physical timeout, or intake ending. Exact lifetime ending cancels the lifetime token before
-publishing absent intake. A separate wait observes shutdown or handoff through the quiesce owner's
-existing register-before-read publication wait, so the HTTP response does not wait for ingestor
-close after drain. Resumable pauses preserve the admitted root. Completion ready in the same poll
-as an ending wins; otherwise ending or deadline returns its unavailable outcome and releases the
-slot. Listener admission shutdown also ends the wait before graph drain. No response slot, payload, ACK root or outcome is persisted. Dropping a request drops its
-permit; admitted graph work can still complete and sender retries can duplicate effects.
+physical timeout, or interruption. Once the request has handed off its records, a separate wait
+observes shutdown or ownership handoff through the quiesce owner's register-before-read publication
+wait. A routine intake close lets the graph resolve its existing acknowledgement root. Resumable
+pauses also preserve that root. Completion ready in the same poll as an interruption or deadline
+wins. Otherwise the response reports the unavailable outcome and releases its slot. Listener
+admission shutdown can also end the wait. Response slots and acknowledgement roots stay in memory.
+Dropping a request releases its permit. The graph can finish admitted work afterwards, so a
+sender's retry can duplicate effects.
 
 Registered Shuttle checks drive this production window with scheduler-visible ACK and deadline
 events, assert exact capacity and independent completion order, race ACK against expiry, and
@@ -2404,7 +2413,8 @@ An ingestor route's force-flush participant releases its partial batches into br
 the admitted client submission's tracked ACK root stays outstanding until its downstream work
 settles. For a model alteration with a shared relay gate, the control plane suspends the affected
 ingestors on every node and drains those roots before closing the relay gate. Otherwise a flushed
-batch could wait behind the gate whose drain waits for that same root. Intake and full entity
+batch could wait behind the gate whose drain waits for that same root. For the same reason an
+affected node drains before the gate of a relay it delivers into closes. Intake and full entity
 holds overlap on the same quiesce control: releasing one `EntityHold` removes only its share, so
 the remaining hold keeps admission suspended. The client admission Shuttle check exercises that
 overlap with racing batch admission; the public buffered alteration scenarios exercise delivery
@@ -2615,11 +2625,11 @@ then hands them to the unit's owner on the published route, its own owner buffer
 moved to its node. A producer whose own branch ended meanwhile fails the rows instead. A route
 change that retires a channel before a delivery sent anything on it does the same while the change
 holds the unit's gate; with no change in progress the delivery fails as before. Each further delivery follows another route change, so a producer never loops on a
-retired route. Remote admission that may have reached the former owner reconciles by cancellation,
-asked again until the former owner answers, membership removes it, or the delivery's admission
-bound passes, rather than retaining a permit until the former owner resumes or the entity gate
-deadline passes. Unconfirmed deliveries fail their record ACKs for ingestor retry; already admitted
-work keeps its acknowledgement until its receiver run ends. The owner tests
+retired route. Remote admission that may have reached the former owner reconciles by cancellation.
+The receiver's answer or the end of its run can resolve the attempt. After a forced swap withdraws
+the exact route, failed local health probes also let the delivery give back its permits while
+cancellation continues. Unconfirmed deliveries fail their record ACKs for ingestor retry. Work
+confirmed as admitted keeps its acknowledgement obligation. The owner tests
 `a_batch_forwarded_to_a_departed_owner_follows_the_route_that_replaces_it`,
 `a_batch_waiting_to_store_its_records_follows_the_route_that_replaces_its_departed_owner`,
 `a_batch_held_before_its_grant_follows_the_route_that_replaces_its_departed_owner`,
@@ -2633,7 +2643,8 @@ failover installation is held.
 The production channel-owner Shuttle check
 `shuttle_forced_routing_fence_cancels_racing_bindings_until_successor_publication` races first-use
 binding against retirement and requires every preceding slot to remain cancelled across successor
-publication. For a partitioned relay,
+publication. A withdrawn consumer gets the same signal whether its channel binds before or during
+the fence. A consumer still serving that unit retains its settlement obligation. For a partitioned relay,
 `shuttle_replacing_one_partition_owner_retires_only_that_partitions_channels` races the producers
 of two partitions against replacing one partition's owner: the other partition's channel is never
 cancelled or rebound, the moved partition's preceding channel is cancelled, and its branch rebinds

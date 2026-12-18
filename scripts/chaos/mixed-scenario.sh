@@ -629,7 +629,8 @@ mixed_inject() {
             mixed_action_since_ns["${id}"]="${node_fault_since_ns}"
             ;;
         pause)
-            node_fault_pause_inject "${action_dir}" "${hosts[0]}" "${hold}" ""
+            node_fault_pause_inject "${action_dir}" "${hosts[0]}" "${hold}" "" \
+                "${mixed_step_dir}/pause-cluster-parameters"
             mixed_action_since_ns["${id}"]="${node_fault_since_ns}"
             mixed_pause_pid["${id}"]="${node_fault_pause_pid}"
             ;;
@@ -1043,6 +1044,10 @@ mixed_run_step() {
     fi
     mixed_select_nodes "${mixed_step_dir}" "${role}" "${pick}" "${ordinal}"
     mixed_trace_record nodes-selected "${ordinal}" --argjson selection "$(jq -c . "${mixed_step_dir}/nodes.json")"
+    if jq -e 'any(.actions[]; .family == "pause")' <<<"${step}" >/dev/null; then
+        capture_cluster_parameters "${mixed_step_dir}/pause-cluster-parameters" "${node_names[@]}" \
+            || recovery_fail product 'the nodes did not publish one installed cluster policy before the mixed step'
+    fi
     mixed_active=()
     mixed_step_ids=()
     mapfile -t mixed_step_ids < <(jq -r '.actions[].id' <<<"${step}")

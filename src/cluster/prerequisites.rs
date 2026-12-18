@@ -51,6 +51,28 @@ const KEY_PREREQUISITES: &str = "prerequisites";
 /// The verdicts a leader holds on the live runs it judged, as their gossip text.
 const KEY_ADMISSION_VERDICTS: &str = "admission_verdicts";
 
+/// The real admission advertisement visible in a running test node's gossip view.
+#[cfg(feature = "testing")]
+#[derive(Debug, Clone)]
+pub(crate) struct AdmissionGossipObservation(
+    nervix_primitives::sync::StdWeak<super::ChitchatState>,
+);
+
+#[cfg(feature = "testing")]
+impl AdmissionGossipObservation {
+    pub(crate) async fn from(&self, publisher: &ClusterNodeName) -> Option<AdmissionVerdicts> {
+        let gossip = self.0.upgrade()?;
+        let gossip = gossip.lock().await;
+        let local = gossip.self_chitchat_id();
+        let publisher = std::iter::once(local)
+            .chain(gossip.live_nodes())
+            .filter(|node| node.node_id == publisher.as_str())
+            .max_by_key(|node| node.generation_id)?;
+        let text = gossip.node_state(publisher)?.get(KEY_ADMISSION_VERDICTS)?;
+        AdmissionVerdicts::from_gossip_text(text).ok()
+    }
+}
+
 /// The gossip key and value that publish `prerequisites` from a node's first gossip round.
 pub(super) fn initial_key_value(prerequisites: &NodePrerequisites) -> (String, String) {
     (
@@ -280,6 +302,11 @@ pub fn register_clock_probe_handler(
 }
 
 impl ClusterHandle {
+    #[cfg(feature = "testing")]
+    pub(crate) fn observe_admission_gossip(&self) -> AdmissionGossipObservation {
+        AdmissionGossipObservation(StdArc::downgrade(&self.chitchat))
+    }
+
     /// Every live node's published prerequisite record, as this node's gossip last saw it.
     pub fn prerequisites_view(&self) -> PrerequisitesView {
         self.prerequisites.clone()

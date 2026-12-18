@@ -53,12 +53,11 @@ fn unique_users() -> Arc<BranchTemplate> {
         .processors
         .get_mut(&processor)
         .assured("the fixture declares its one processor");
-    let keys = vec![expression("input.user_id")];
+    let keys = test_inherited_key_plan("user_id", ParseAsType::I64);
     let program = compile_deduplicator_key_program(
         &processor,
-        &[named::<RelayName>("orders")],
         &keys,
-        user_schema().arrow_schema(),
+        &user_schema(),
         None,
         nervix_vm::VmSettings::default(),
     )

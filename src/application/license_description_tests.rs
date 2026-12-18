@@ -817,3 +817,184 @@ fn a_released_storage_encryption_stays_permitted_until_its_grace_ends_and_is_dis
         ("disabled".to_owned(), None)
     );
 }
+
+#[test]
+fn every_external_key_provider_reports_its_own_grant_in_catalog_order() {
+    use crate::licensing::ExternalKeyProvider;
+    let (state, _) = activated_with(|decision| {
+        for name in [
+            CapabilityName::StorageEncryption,
+            ExternalKeyProvider::Vault.capability(),
+            ExternalKeyProvider::AzureKeyVault.capability(),
+        ] {
+            decision.conditions.usage.capabilities.insert(
+                name.as_str().to_owned(),
+                nervix_licensing_protocol::conditions::ConditionValue::Known(
+                    nervix_licensing_protocol::conditions::Capability::Enabled,
+                ),
+            );
+        }
+    });
+    let capabilities = capabilities_batch(&policy_of(&state));
+    let conditions = cells::<StringArray>(&capabilities, "condition");
+    let mut listed = Vec::new();
+    for row in 0..capabilities.num_rows() {
+        listed.push(conditions.value(row));
+    }
+    assert_eq!(
+        listed,
+        [
+            "licensing.dummy",
+            "storage.encryption",
+            "storage.encryption.vault",
+            "storage.encryption.aws_kms",
+            "storage.encryption.google_kms",
+            "storage.encryption.azure_key_vault",
+        ]
+    );
+    for (provider, state) in [
+        (ExternalKeyProvider::Vault, "enabled"),
+        (ExternalKeyProvider::AwsKms, "disabled"),
+        (ExternalKeyProvider::GoogleKms, "disabled"),
+        (ExternalKeyProvider::AzureKeyVault, "enabled"),
+    ] {
+        assert_eq!(
+            capability_row(&capabilities, provider.capability()),
+            (state.to_owned(), None),
+            "{provider:?} reports its own grant"
+        );
+    }
+}
+
+#[test]
+fn each_released_provider_keeps_its_own_deadline_and_a_use_ends_with_the_earliest_it_needs() {
+    use crate::licensing::{ExternalKeyProvider, KeyProviderKind, StorageEncryptionUse};
+    let (state, _) = activated();
+    let release = test_fixture::capability_transition(TransitionTrigger::Release {
+        request_id: test_fixture::id(9),
+    });
+    let removed = |names: &[CapabilityName]| {
+        nervix_licensing_protocol::documents::AffectedConditions::Capabilities(
+            names
+                .iter()
+                .map(
+                    |name| nervix_licensing_protocol::documents::AffectedCapability {
+                        condition: name.as_str().to_owned(),
+                    },
+                )
+                .collect(),
+        )
+    };
+    // The release keeps storage.encryption and Vault; an earlier removal of Azure Key Vault, still
+    // under its own grace, carries into the release with its earlier deadline.
+    let at_release = nervix_licensing_protocol::documents::Transition {
+        affected: removed(&[
+            CapabilityName::StorageEncryption,
+            ExternalKeyProvider::Vault.capability(),
+        ]),
+        ..release.clone()
+    };
+    let earlier_removal = nervix_licensing_protocol::documents::Transition {
+        transition_id: test_fixture::id(92),
+        deadline: test_fixture::at(40),
+        affected: removed(&[ExternalKeyProvider::AzureKeyVault.capability()]),
+        ..release
+    };
+    let later = signed(at_release.deadline);
+    let earlier = signed(earlier_removal.deadline);
+    assert!(earlier < later);
+    let released = released(&state, &[at_release, earlier_removal]);
+    let policy = policy_of(&released);
+    let capabilities = capabilities_batch(&policy);
+    for (name, row) in [
+        (
+            CapabilityName::StorageEncryption,
+            ("permitted".to_owned(), Some(later)),
+        ),
+        (
+            ExternalKeyProvider::Vault.capability(),
+            ("permitted".to_owned(), Some(later)),
+        ),
+        (
+            ExternalKeyProvider::AzureKeyVault.capability(),
+            ("permitted".to_owned(), Some(earlier)),
+        ),
+        (
+            ExternalKeyProvider::AwsKms.capability(),
+            ("disabled".to_owned(), None),
+        ),
+    ] {
+        assert_eq!(capability_row(&capabilities, name), row, "{name:?}");
+    }
+    assert_eq!(policy.active_transition_count(), 2);
+
+    let vault = KeyProviderKind::External(ExternalKeyProvider::Vault);
+    let azure = KeyProviderKind::External(ExternalKeyProvider::AzureKeyVault);
+    let aws = KeyProviderKind::External(ExternalKeyProvider::AwsKms);
+    let vault_only = StorageEncryptionUse::Write {
+        selected: vault,
+        metadata: KeyProviderKind::Local,
+    };
+    let vault_and_azure = StorageEncryptionUse::Read {
+        protected_by: vault,
+        metadata: azure,
+    };
+    assert_eq!(
+        policy.storage_encryption(vault_only),
+        CapabilityVerdict::PermittedUntil { deadline: later }
+    );
+    assert_eq!(
+        policy.storage_encryption(vault_and_azure),
+        CapabilityVerdict::PermittedUntil { deadline: earlier },
+        "a use ends with the earliest grace it needs"
+    );
+    assert_eq!(
+        policy.storage_encryption(StorageEncryptionUse::Write {
+            selected: aws,
+            metadata: KeyProviderKind::Local,
+        }),
+        CapabilityVerdict::Disabled,
+        "a provider the license never granted permits nothing"
+    );
+
+    let just_before = |deadline: Timestamp| {
+        deadline
+            .checked_sub(std::time::Duration::from_nanos(1))
+            .assured("a fixture deadline is after the epoch")
+    };
+    let before_earlier = policy_of(&at_licensing_time(&released, just_before(earlier)));
+    assert_eq!(
+        before_earlier.storage_encryption(vault_and_azure),
+        CapabilityVerdict::PermittedUntil { deadline: earlier },
+        "the earlier grace holds until its deadline"
+    );
+    let at_earlier = policy_of(&at_licensing_time(&released, earlier));
+    assert_eq!(
+        at_earlier.storage_encryption(vault_and_azure),
+        CapabilityVerdict::Disabled,
+        "the earlier grace ends at its deadline"
+    );
+    assert_eq!(
+        at_earlier.storage_encryption(vault_only),
+        CapabilityVerdict::PermittedUntil { deadline: later },
+        "the end of Azure Key Vault's grace leaves Vault's use as it was"
+    );
+    assert_eq!(
+        capability_row(
+            &capabilities_batch(&at_earlier),
+            ExternalKeyProvider::AzureKeyVault.capability()
+        ),
+        ("disabled".to_owned(), None)
+    );
+    let before_later = policy_of(&at_licensing_time(&released, just_before(later)));
+    assert_eq!(
+        before_later.storage_encryption(vault_only),
+        CapabilityVerdict::PermittedUntil { deadline: later }
+    );
+    let at_later = policy_of(&at_licensing_time(&released, later));
+    assert_eq!(
+        at_later.storage_encryption(vault_only),
+        CapabilityVerdict::Disabled
+    );
+    assert_eq!(at_later.active_transition_count(), 0);
+}

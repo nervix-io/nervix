@@ -38,6 +38,26 @@ Feature: A domain's graph has no loops
         TO b INHERIT ALL FLUSH IMMEDIATE
           ON ANY ERROR SEND TO a SET k = input.k, v = input.v;
       """
+    # A node whose own error arm, which handles what fails before its routes, sends back.
+    And these Plexus commands fail with "the graph of domain '{{domain}}' would contain a loop: RELAY 'a' → JUNCTION 'own_arm_junction' →[error route] RELAY 'a'"
+      """
+      CREATE JUNCTION own_arm_junction FROM a
+        FILTER WHERE 10 / input.v > 0
+        UNPARAMETRIZED
+        ON EVALUATION ERROR SEND TO a SET k = input.k, v = input.v
+        TO b INHERIT ALL FLUSH IMMEDIATE;
+      """
+    # An emitter, which writes into a relay only through its error arms.
+    And these Plexus commands fail with "the graph of domain '{{domain}}' would contain a loop: RELAY 'a' → EMITTER 'arm_emitter' →[error route] RELAY 'a'"
+      """
+      CREATE CLIENT CONSUMER EMITTER arm_emitter FROM a
+        TO SCHEMA rec
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        INHERIT ALL
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB
+        FLUSH IMMEDIATE
+        ON REJECTED ERROR SEND TO a SET k = input.k, v = input.v;
+      """
     # A correlator whose timeout sends an unmatched row back into its own left input.
     And these Plexus commands fail with "the graph of domain '{{domain}}' would contain a loop: RELAY 'a' → CORRELATOR 'timeout_correlator' →[correlation timeout] RELAY 'a'"
       """
@@ -96,6 +116,18 @@ Feature: A domain's graph has no loops
       CREATE JUNCTION error_junction FROM a UNPARAMETRIZED
         TO b INHERIT ALL FLUSH IMMEDIATE
           ON ANY ERROR SEND TO c SET k = input.k, v = input.v;
+      CREATE JUNCTION own_arm_junction FROM a
+        FILTER WHERE 10 / input.v > 0
+        UNPARAMETRIZED
+        ON EVALUATION ERROR SEND TO c SET k = input.k, v = input.v
+        TO b INHERIT ALL FLUSH IMMEDIATE;
+      CREATE CLIENT CONSUMER EMITTER arm_emitter FROM a
+        TO SCHEMA rec
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        INHERIT ALL
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB
+        FLUSH IMMEDIATE
+        ON REJECTED ERROR SEND TO c SET k = input.k, v = input.v;
       CREATE CORRELATOR timeout_correlator
         LEFT FROM a
         RIGHT FROM b

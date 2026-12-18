@@ -216,10 +216,20 @@ impl StreamingService<VerifiedFrame<ClientFrame>> for Exchange {
                 .map(move |item| failure_report.inbound_frame(item));
             let (outbound, frames) =
                 outbound::channel(CancellationToken::new(), &service.inner.operational.session);
+            // The response opens the exchange to the client. Register before it can send a
+            // write or a transfer, even if the session event task has not started polling yet.
+            let write_ready = service.inner.leadership.follow_write_readiness();
             let session_service = service.clone();
             service.inner.service_tasks.spawn(async move {
                 session_service
-                    .run_session(user, SessionTransport::Grpc, limits, inbound, outbound)
+                    .run_session(
+                        user,
+                        SessionTransport::Grpc,
+                        limits,
+                        inbound,
+                        outbound,
+                        write_ready,
+                    )
                     .await;
             });
             // The frames end once the session wrote its ending, or once it and every task it

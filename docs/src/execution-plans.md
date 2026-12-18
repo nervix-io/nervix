@@ -151,6 +151,11 @@ both use the same schedule-to-revision planning boundary.
 | Emitters | Typed emitter and optional connector client or codec, ordered source relays and predicates, construction, request, ordering and envelope expressions, flush, batching, ACK, and whether its error arms read rows | Resolve local mounts and schemas, bind programs, register local or remote consumers, and open the emitter |
 | Message errors | Every list of error arms in order, with the source and optional partial-output schemas its programs read, each arm's class and lowered `WHERE`, and each `SEND TO`'s target relay and branch, route flush contract and ordered `SET` program | Bind once for the installed revision; offer each failed record to its list, using the record's captured state |
 
+Expression lowering settles a conversion's result type against the declared field of the
+candidate graph when the expression omits its type argument. Validation and plan binding use the
+same rule, including for branch keys, window results, materialized defaults and error outputs.
+Changing a declaration validates and prepares the affected conversions before publication.
+
 Inherited entrypoint routes carry a typed projection of the source's committed external set,
 parametrizer layout and epoch, together with the declared immutable partition metadata field.
 Binding prepares that projection once. Record admission reads the transport coordinate and
@@ -437,6 +442,32 @@ registry. The runtime receives typed dynamic values, affected node identities, s
 gate relays and the order in which the swap stops the parts it replaces. It does not reclassify
 the new schedule.
 
+One answer in the vocabulary, `Model::relay_access`, says which relays a node reads and which it
+writes into: every relay whose rows it reads, every relay whose materialized state it reads, and
+every way it writes rows into one. A node writes along a route, through an error arm of a route,
+through an error arm of its own, which handles what fails before its routes, through an emitter's
+error arm, and along a correlation timeout. The edges data travels in the domain's graph, the search
+that refuses a loop, the order in which a swap stops parts and the relays an alteration holds all
+read that answer, so no decision misses a writer another one counts. It takes every Model apart
+field by field: a new kind, field or clause that names a relay does not compile until the answer
+says what the node does with it.
+
+An alteration holds the input relays of the nodes it affects, except a relay that only those nodes
+write into, whichever way they write it. They stop writing once they have drained, and what they
+still hold, a record their own error arm sends included, has to reach that relay before the
+alteration replaces its reader.
+
+The hold closes its relays upstream first. An affected node empties itself by delivering what it
+holds, so a relay closes only once every affected node whose rows reach it has drained. When a node
+the alteration leaves alone writes into the same relay as an affected one, the registry orders the
+hold in phases, from the schedule the domain runs. Each phase closes the relays that no affected
+node still delivers into and drains the nodes that read them, and what those nodes deliver into
+closes in a later one. A relay between two such nodes is then held too, even if only affected nodes
+write into it, so that the second node can drain in its turn. A domain's graph has no loops, so this
+order always exists. When no affected node delivers into a relay the hold closes, the hold closes
+them all at once. Either way, the ingestors it suspends drain before any relay closes ([Transaction
+Quiescence](transaction-quiescence.md)).
+
 An entity swap stops the parts it replaces upstream first. Every part delivers what it holds as it
 stops, with no limit of its own, and the swap holds the input relays of every part it replaces
 until it ends, so a part that delivered into a relay the swap already holds would wait for the swap
@@ -444,8 +475,8 @@ while the swap waited for it. The registry decides the order with the typed chan
 schedule the domain runs:
 
 - Before it holds any relay, the swap stops every generator unit it replaces or moves, and every
-  ingestor unit it stops whose rows reach a relay it holds, through any number of routes, error
-  routes, correlation timeouts and running nodes; a read of materialized state carries no rows. A
+  ingestor unit it stops whose rows reach a relay it holds, through any number of running nodes and
+  in whichever way each writes them on; a read of materialized state carries no rows. A
   node the same change drops counts too, since a node that has not applied the change yet still runs
   it. Each finishes the work in its hands into relays nobody holds yet. An ingestor unit whose rows
   reach no relay the swap holds stops under the swap's hold, so its intake ends no sooner than the

@@ -35,7 +35,7 @@ use nervix_models::{
     ResolvedParametrization, ResolvedStateBranchSelection, ScheduledDomain, ScheduledNode,
     SchemaField, ShowProcessorState, StateInspectedProcessor, StateInspectionBranchSelection,
     StateInspectionCounts, StateInspectionOrigin, StateInspectionPosition,
-    StateInspectionRejection, StateInspectionStage, Unit,
+    StateInspectionRejection, StateInspectionStage, Unit, processor_key_metadata_field,
 };
 use nervix_primitives::time::timeout;
 
@@ -124,18 +124,22 @@ fn section_fields(
             ));
         }
         ProcessorStateSection::Keys => {
-            if key_types.len() != layout.sensitive_keys.len() {
+            if key_types.len() != fields.len()
+                || key_types
+                    .iter()
+                    .zip(&fields)
+                    .any(|((ty, optional), field)| ty != &field.ty || *optional != field.optional)
+            {
                 return Err(StateInspectionRejection::NotReady);
             }
-            for (index, ((ty, _optional), sensitive)) in
-                key_types.iter().zip(&layout.sensitive_keys).enumerate()
-            {
-                let position = index
-                    .checked_add(1)
-                    .assured("the compiled key list fits usize");
-                appended.push((format!("key_{position}"), ty.clone(), true, *sensitive));
-            }
-            appended.push(("seen_at".to_string(), ParseAsType::Datetime, false, false));
+            cancellation
+                .check()
+                .map_err(|error| inspection_refusal(error, StateInspectionRejection::Deadline))?;
+            fields.push(processor_key_metadata_field(
+                &fields,
+                nervix_backup::DEDUPLICATOR_SEEN_AT_COLUMN,
+                ParseAsType::Datetime,
+            ));
         }
         ProcessorStateSection::Rows => {
             if key_types.len() != layout.sensitive_keys.len() {
@@ -288,22 +292,17 @@ fn processor_layout(
             let deduplicator = scheduled
                 .scheduled::<CreateDeduplicator>(processor.identifier.clone())
                 .ok_or(StateInspectionRejection::UnknownEntity)?;
-            let payload = relay_schema_fields(schedule, deduplicator.config.from.relays())?;
-            let branch = branch_fields(deduplicator.placed.node);
-            let sensitive_keys = deduplicator
-                .config
-                .deduplicate_on
-                .iter()
-                .map(|expression| reads_sensitive_field(expression, &payload, &branch))
-                .collect();
+            let key_schema = schedule
+                .configured::<CreateSchema>(&deduplicator.config.deduplicate_on.schema)
+                .ok_or(StateInspectionRejection::NotReady)?;
             Ok(ProcessorLayout {
                 scheduled: deduplicator.placed.cloned(),
                 moving_partitions: None,
                 _metadata: None,
                 sections: vec![SectionLayout {
                     section: ProcessorStateSection::Keys,
-                    payload: Vec::new(),
-                    sensitive_keys,
+                    payload: key_schema.fields.clone(),
+                    sensitive_keys: Vec::new(),
                 }],
             })
         }
@@ -352,8 +351,11 @@ fn window_layout(
     };
     let mut sensitive_keys = Vec::new();
     for output in window.config.output_routes.outputs() {
-        let program = nervix_vm::window::lower_window_assignments(&output.construction)
-            .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
+        let fields = relay_schema_fields(schedule, std::slice::from_ref(&output.relay))?;
+        let output_schema = SchemaField::arrow_schema(&fields);
+        let program =
+            nervix_vm::window::lower_window_assignments(&output.construction, &output_schema)
+                .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
         let inferred = nervix_vm::window::CompiledWindowRoute::argument_inspection_fields(
             &program.inner,
             &input,

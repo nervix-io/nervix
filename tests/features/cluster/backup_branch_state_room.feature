@@ -41,8 +41,9 @@ Feature: Deduplicator and window restore conversions held back by a full node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA unique_payment_filter_key (transaction_id STRING, amount I64);
       CREATE DEDUPLICATOR unique_payment_filter FROM payments
-        DEDUPLICATE ON input.transaction_id, input.amount
+        DEDUPLICATE ON SCHEMA unique_payment_filter_key INHERIT transaction_id, amount
         MAX TIME 30m
         PARAMETRIZED BY by_tenant
         TO unique_payments INHERIT ALL FLUSH IMMEDIATE;
@@ -516,7 +517,7 @@ Feature: Deduplicator and window restore conversions held back by a full node
     And within "30s" node "{{leader}}" grants its whole restore-metadata memory
     # The refused restores created nothing, and the configuration alone needs no room for keys.
     When the CLI restores "domain {{domain}} --without-state" from "never-fits.nvxb" on node "{{leader}}" reporting JSON
-    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 21 models
+    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 22 models
 
     Examples:
       | cluster_size | replica_count |

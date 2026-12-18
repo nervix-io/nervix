@@ -31,6 +31,7 @@ use petgraph::{graph::DiGraph, prelude::NodeIndex};
 use sorted_vec::SortedSet;
 
 use crate::registry::{
+    domain_state::in_node_order,
     error::RegistryError,
     graph::{ActiveNode, EdgeKind, expect_kind},
     validation::{
@@ -525,7 +526,7 @@ pub(in crate::registry) fn validate_processing_parametrizations(
     // relay parametrization. Only REINGESTOR may change parametrization and
     // only EMITTER may fan in across branches, so every processor source checked
     // here must already have an inferred parametrization.
-    for (key, model) in models {
+    for (key, model) in in_node_order(models) {
         match model {
             Model::Generator(generator) => {
                 let check = ProcessorParametrizationCheck {
@@ -1926,6 +1927,7 @@ mod tests {
                     client_model("broker_in"),
                     relay_parametrized_by_relay_parametrizer("notifications", "event_schema"),
                     relay_parametrized_like("projected", "event_schema", "notifications"),
+                    branch_schema("value_branch", &["value"]),
                     branch_schema_with_types(
                         "tenant_user_id_branch",
                         &[
@@ -2209,6 +2211,7 @@ mod tests {
                     client_model("broker_in"),
                     relay_parametrized_by_relay_parametrizer("notifications", "notification"),
                     relay_parametrized_like("deduped", "notification", "notifications"),
+                    branch_schema("value_branch", &["value"]),
                     branch_schema("tenant_branch", &["tenant"]),
                     parametrizer_for_relay("notifications", "tenant_branch"),
                     ingestor_with_params(
@@ -2627,6 +2630,7 @@ mod tests {
                     relay_parametrized_by_relay_parametrizer("left", "event_schema"),
                     relay_parametrized_by_relay_parametrizer("right", "event_schema"),
                     relay_parametrized_like("merged", "event_schema", "left"),
+                    branch_schema("value_branch", &["value"]),
                     branch_schema("tenant_branch", &["tenant"]),
                     parametrizer_for_relay("left", "tenant_branch"),
                     ingestor_with_params(

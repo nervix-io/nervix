@@ -93,7 +93,7 @@ CREATE RELAY order_scores SCHEMA order_score PARAMETRIZED BY by_customer;
 CREATE GENERATOR sample_orders
   USING MATERIALIZED STATE orders_by_customer EACH 5s
   PARAMETRIZED BY by_customer TO order_samples
-    SET amount = relay_state.orders_by_customer.amount AS F32,
+    SET amount = CAST(relay_state.orders_by_customer.amount),
         sampled_at = now()
     FLUSH IMMEDIATE;
 
@@ -177,8 +177,10 @@ CREATE GENERATOR sample_readings USING MATERIALIZED STATE readings EACH 100ms
         sample_id = relay_state.readings.sample_id,
         value = relay_state.readings.value
     FLUSH IMMEDIATE;
+CREATE SCHEMA sample_key (sample_id I64);
+
 CREATE DEDUPLICATOR sample_once FROM samples
-  DEDUPLICATE ON input.sample_id MAX TIME 5m
+  DEDUPLICATE ON SCHEMA sample_key INHERIT sample_id MAX TIME 5m
   PARAMETRIZED BY by_tenant TO unique_samples INHERIT ALL
     FLUSH IMMEDIATE;
 ```
@@ -209,7 +211,7 @@ CREATE JUNCTION normalize_samples FROM histories PARAMETRIZED BY by_tenant
     SET list_deviation = list_stddev_pop(input.values),
         normalized = list_div_scalar(list_sub_scalar(list_flatten(input.neighborhoods), input.average),
                                      coalesce(output.list_deviation, 1.0)),
-        matrix = list_reshape(output.normalized AS ARRAY<F32, 6>, 2, 3)
+        matrix = list_reshape(CAST::<ARRAY<F32, 6>>(output.normalized), 2, 3)
     FLUSH IMMEDIATE;
 CREATE INFERENCER read_matrix FROM matrices
   USING RESOURCE inference VERSION 1 FILE 'models/matrix_identity.onnx' WORKING MEMORY RELEASED

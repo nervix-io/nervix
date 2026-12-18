@@ -30,9 +30,10 @@ Feature: Explicit parametrizers
         SCHEMA notification
         PARAMETRIZED BY by_output_tenant;
 
+      CREATE IF NOT EXISTS SCHEMA cross_named_branches_key (message STRING);
       CREATE DEDUPLICATOR cross_named_branches
         FROM input_notifications
-        DEDUPLICATE ON input.message
+        DEDUPLICATE ON SCHEMA cross_named_branches_key INHERIT message
         MAX TIME 5m
         PARAMETRIZED BY by_output_tenant
         TO output_notifications

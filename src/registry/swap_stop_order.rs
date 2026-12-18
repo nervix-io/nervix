@@ -3,9 +3,10 @@
 //! Layer: decisions.
 //!
 //! - **Owns.** Which ingestors a swap stops before it holds any relay, and the order in which it
-//!   stops the reingestors it replaces or moves, decided from the schedule whose parts it stops.
-//! - **Depends on.** The vocabulary's schedules, the record inputs and outputs of their Models,
-//!   and the relays the swap holds.
+//!   stops the reingestors it replaces or moves, decided from the schedule whose parts it stops. How
+//!   rows travel through one schedule, which every order that follows them reads.
+//! - **Depends on.** The vocabulary's schedules, its one answer to which relays a Model reads and
+//!   writes, and the relays the swap holds.
 //! - **Must not know.** How a part stops, how a relay is held, or which cluster node runs what.
 //!
 //! A swap holds the input relays of every part it replaces until it ends, and a part that stops
@@ -23,11 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use meticulous::OptionExt as _;
-use nervix_models::{
-    CorrelationTimeoutAction, DomainSchedule, IngestorName, Model, ModelKind, NodeRef, RelayName,
-};
-
-use crate::registry::entity_gate::entity_input_relays;
+use nervix_models::{DomainSchedule, IngestorName, ModelKind, NodeRef, RelayAccess, RelayName};
 
 /// The order in which one entity swap stops the parts it replaces, so that no stopping part
 /// delivers into a relay the same swap already holds.
@@ -77,34 +74,49 @@ impl SwapStopOrder {
     }
 }
 
-/// How rows travel through one schedule: the relays each node delivers rows into, each with the
-/// relays whose rows it carries there, and the relays each node reads rows from. A read of a
-/// relay's materialized state carries no rows, so it is not a record input: the node that reads
-/// state never holds back the relay it reads.
-struct RecordFlow {
-    deliveries: BTreeMap<NodeRef, Vec<Delivery>>,
-    inputs: BTreeMap<NodeRef, Vec<RelayName>>,
+/// How rows travel through one schedule: the relays each node reads rows from, and every way it
+/// writes rows into one, each with the relays whose rows it carries there. A read of a relay's
+/// materialized state carries no rows, so it is not a record input: the node that reads state never
+/// holds back the relay it reads.
+pub(super) struct RecordFlow<'schedule> {
+    nodes: BTreeMap<NodeRef, RelayAccess<'schedule>>,
 }
 
-/// One relay a node delivers rows into.
-struct Delivery {
-    relay: RelayName,
-    /// The node's record inputs whose rows it carries into `relay`: every one of them along a
-    /// route or an error route, and only one side's along a correlator's timeout action.
-    from: Vec<RelayName>,
-}
-
-impl RecordFlow {
-    fn of(schedule: &DomainSchedule) -> Self {
-        let mut deliveries = BTreeMap::new();
-        let mut inputs = BTreeMap::new();
+impl<'schedule> RecordFlow<'schedule> {
+    pub(super) fn of(schedule: &'schedule DomainSchedule) -> Self {
+        let mut nodes = BTreeMap::new();
         for node in schedule.nodes.values() {
-            let model = node.config.as_ref();
-            let record_inputs = record_inputs(model);
-            deliveries.insert(node.identity(), deliveries_of(model, &record_inputs));
-            inputs.insert(node.identity(), record_inputs);
+            nodes.insert(node.identity(), node.config.relay_access());
         }
-        Self { deliveries, inputs }
+        Self { nodes }
+    }
+
+    /// What `node`, one of this schedule's, reads and writes.
+    pub(super) fn access(&self, node: &NodeRef) -> &RelayAccess<'schedule> {
+        self.nodes
+            .get(node)
+            .verified("every node an order of this flow names is a node of its schedule")
+    }
+
+    /// Every relay rows travel on from into one of `held`, through any number of nodes, and `held`
+    /// itself. A node that waits to deliver takes nothing more in, so every relay it takes its work
+    /// from counts, whichever rows it waits to deliver.
+    pub(super) fn relays_leading_into<'a>(
+        &'a self,
+        held: &'a [RelayName],
+    ) -> BTreeSet<&'a RelayName> {
+        let mut leading = held.iter().collect::<BTreeSet<_>>();
+        for node in self.upstream_first().iter().rev() {
+            let access = self.access(node);
+            let delivers = access
+                .writes
+                .iter()
+                .any(|write| leading.contains(write.relay));
+            if delivers {
+                leading.extend(access.intake());
+            }
+        }
+        leading
     }
 
     /// Every node whose rows reach one of `held`: a node that delivers into one of them, and every
@@ -113,15 +125,15 @@ impl RecordFlow {
         /// A node that delivers into one relay, with the inputs whose rows it carries there.
         struct Writer<'a> {
             node: &'a NodeRef,
-            from: &'a [RelayName],
+            carries: &'a [&'a RelayName],
         }
 
         let mut writers = BTreeMap::<&RelayName, Vec<Writer<'_>>>::new();
-        for (node, deliveries) in &self.deliveries {
-            for delivery in deliveries {
-                writers.entry(&delivery.relay).or_default().push(Writer {
+        for (node, access) in &self.nodes {
+            for write in &access.writes {
+                writers.entry(write.relay).or_default().push(Writer {
                     node,
-                    from: &delivery.from,
+                    carries: &write.carries,
                 });
             }
         }
@@ -134,9 +146,9 @@ impl RecordFlow {
             };
             for writer in relay_writers {
                 reaching.insert(writer.node.clone());
-                for input in writer.from {
-                    if reached_relays.insert(input) {
-                        pending.push(input);
+                for input in writer.carries {
+                    if reached_relays.insert(*input) {
+                        pending.push(*input);
                     }
                 }
             }
@@ -144,26 +156,27 @@ impl RecordFlow {
         reaching
     }
 
-    /// Every node of the schedule, each after every node whose rows reach it, and in node order
-    /// where rows decide nothing.
-    fn upstream_first(&self) -> Vec<NodeRef> {
+    /// Every node of the schedule, each after every node whose rows reach it or, for a generator,
+    /// the relay it samples, and in node order where rows decide nothing.
+    pub(super) fn upstream_first(&self) -> Vec<NodeRef> {
         let mut readers = BTreeMap::<&RelayName, Vec<&NodeRef>>::new();
-        for (node, relays) in &self.inputs {
-            for relay in relays {
+        for (node, access) in &self.nodes {
+            for relay in access.intake() {
                 readers.entry(relay).or_default().push(node);
             }
         }
         let mut downstream = BTreeMap::<&NodeRef, Vec<&NodeRef>>::new();
         let mut waiting_on = self
-            .deliveries
+            .nodes
             .keys()
             .map(|node| (node, 0_usize))
             .collect::<BTreeMap<_, _>>();
-        // The order follows every relay a node delivers into, whichever of its inputs the rows
-        // came from: a domain's graph has no loop between nodes, so the order always exists.
-        for (node, deliveries) in &self.deliveries {
-            for delivery in deliveries {
-                let Some(relay_readers) = readers.get(&delivery.relay) else {
+        // The order follows every relay a node writes into, in whichever way and whichever of its
+        // inputs the rows came from: a domain's graph has no loop between nodes, so the order
+        // always exists.
+        for (node, access) in &self.nodes {
+            for write in &access.writes {
+                let Some(relay_readers) = readers.get(write.relay) else {
                     continue;
                 };
                 for reader in relay_readers {
@@ -207,60 +220,6 @@ impl RecordFlow {
         }
         order
     }
-}
-
-/// The relays `model` delivers rows into, each with the inputs whose rows reach it. Its routes,
-/// the error arms of its routes and an emitter's own error arms carry rows from every input in
-/// `record_inputs`; a correlator's timeout action sends only its own side's unmatched rows.
-fn deliveries_of(model: &Model, record_inputs: &[RelayName]) -> Vec<Delivery> {
-    let mut sources = BTreeMap::<RelayName, BTreeSet<RelayName>>::new();
-    let mut deliver = |relay: &RelayName, from: &[RelayName]| {
-        sources
-            .entry(relay.clone())
-            .or_default()
-            .extend(from.iter().cloned());
-    };
-    if let Some(outputs) = model.output_routes() {
-        for output in outputs.outputs() {
-            deliver(&output.relay, record_inputs);
-            for relay in output.error_arms.send_relays() {
-                deliver(relay, record_inputs);
-            }
-        }
-    }
-    match model {
-        Model::Emitter(emitter) => {
-            for relay in emitter.error_arms.send_relays() {
-                deliver(relay, record_inputs);
-            }
-        }
-        Model::Correlator(correlator) => {
-            if let CorrelationTimeoutAction::SendTo { relay } = &correlator.timeout_policy.left {
-                deliver(relay, correlator.left.relays());
-            }
-            if let CorrelationTimeoutAction::SendTo { relay } = &correlator.timeout_policy.right {
-                deliver(relay, correlator.right.relays());
-            }
-        }
-        _ => {}
-    }
-    let mut deliveries = Vec::with_capacity(sources.len());
-    for (relay, from) in sources {
-        deliveries.push(Delivery {
-            relay,
-            from: from.into_iter().collect(),
-        });
-    }
-    deliveries
-}
-
-/// The relays whose rows `model` reads. A generator reads only its source relay's materialized
-/// state, so it reads no rows.
-fn record_inputs(model: &Model) -> Vec<RelayName> {
-    if let Model::Generator(_) = model {
-        return Vec::new();
-    }
-    entity_input_relays(model)
 }
 
 #[cfg(test)]

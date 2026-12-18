@@ -139,10 +139,20 @@ CREATE NATS SUBJECT INGESTOR nats_machine_signals
     PARAMETRIZED BY by_site SET site = message.site
     FLUSH EACH 250ms MAX BATCH SIZE 32kb;
 
+CREATE SCHEMA signal_key (
+  site STRING,
+  line STRING,
+  asset_id STRING,
+  sensor STRING,
+  ts DATETIME,
+  seq U64
+);
+
 CREATE DEDUPLICATOR intake_quality_gate
   FROM signals_by_site
   ATTACHED
-  DEDUPLICATE ON input.site, input.line, input.asset_id, input.sensor, input.ts, input.seq
+  DEDUPLICATE ON SCHEMA signal_key
+  INHERIT site, line, asset_id, sensor, ts, seq
   MAX TIME 5m
   PARAMETRIZED BY by_site
   TO rejected_signals
@@ -178,7 +188,8 @@ CREATE REORDERER asset_signal_reorderer
 CREATE DEDUPLICATOR process_alert_splitter
   FROM signals_ordered
   ATTACHED
-  DEDUPLICATE ON input.site, input.line, input.asset_id, input.sensor, input.ts, input.seq
+  DEDUPLICATE ON SCHEMA signal_key
+  INHERIT site, line, asset_id, sensor, ts, seq
   MAX TIME 5m
   PARAMETRIZED BY by_asset_signal
   TO critical_signals

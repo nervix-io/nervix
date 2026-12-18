@@ -251,8 +251,9 @@ restore_samples_summary() {
 # Starts restoring ARCHIVE, a file directly under ARCHIVE_DIR, as the domain TARGET through the
 # packaged CLI on SERVER_HOST in the background, in a container named after LABEL. Further CLI
 # options follow. The report, the CLI's standard error, the time the CLI exited and its exit status
-# go to CASE_DIR/LABEL.*, so they hold while the run's foreground still holds or heals a fault. Sets
-# restore_pid and restore_container.
+# go to CASE_DIR/LABEL.*, so they hold while the run's foreground still holds or heals a fault.
+# With --retain-client before the CLI options, the container stays on the network after the CLI
+# exits. The caller stops it after healing any fault that targets the client's address.
 restore_start() {
     local case_dir="$1"
     local label="$2"
@@ -263,13 +264,22 @@ restore_start() {
     shift 6
     rm -f "${case_dir}/${label}.exit" "${case_dir}/${label}.ended-ms"
     : >"${case_dir}/${label}.stderr"
-    epoch_ms >"${case_dir}/${label}.started-ms"
     restore_container="${project_name}-${label}"
+    local -a container=(run --rm --no-deps --name "${restore_container}" --user "$(id -u):$(id -g)"
+        -v "${archive_dir}:/chaos-backup:ro")
+    local -a invoke=(compose "${container[@]}" admin)
+    if [[ "${1:-}" == --retain-client ]]; then
+        shift
+        compose "${container[@]}" --detach admin >"${case_dir}/${label}.client.txt" 2>&1 \
+            || return 1
+        invoke=(run_bounded "${restore_command_seconds}" docker exec "${restore_container}"
+            timeout -k 5s "${restore_command_seconds}s")
+    fi
+    epoch_ms >"${case_dir}/${label}.started-ms"
     (
         local status=0
         compose_call_timeout="${restore_command_seconds}"
-        compose run --rm --no-deps --name "${restore_container}" --user "$(id -u):$(id -g)" \
-            -v "${archive_dir}:/chaos-backup:ro" admin \
+        "${invoke[@]}" \
             nervix-cli --server "http://${server_host}:47391" \
             --domain chaos_baseline --password "${CHAOS_PASSWORD}" \
             restore domain chaos_baseline --as "${target}" \

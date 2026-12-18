@@ -129,6 +129,16 @@ pub(super) fn check(bytes: &[u8]) -> BTreeSet<wire::ServerBody> {
     ] {
         event!(Leadership, LeadershipObserved { leadership });
     }
+    let ready = LeaderWriteReady
+        .encode(&limits)
+        .assured("a write readiness notice fits the frame limit");
+    let frame = ready.verify(&limits).assured("the notice verifies");
+    covered.insert(frame.root().body_type());
+    assert_eq!(frame.request_id(), None);
+    assert!(matches!(
+        ServerMessage::decode(&frame).assured("the notice decodes"),
+        ServerMessage::Event(ServerEvent::LeaderWriteReady)
+    ));
     let mut domains = Vec::new();
     for status in crate::domain::ALL_DOMAIN_STATUSES {
         let pace = if values.arbitrary.entropy().flag() {

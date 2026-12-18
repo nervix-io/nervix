@@ -47,7 +47,7 @@ use crate::{
     DomainClockAttachmentEndReason, DomainClockAttachmentEnded, DomainClockDetachDisposition,
     DomainClockDetachOutcome, DomainClockObserved, DomainClockTicked, DomainPaceChoice,
     EmitterBatchReceived, EmitterCloseDisposition, EmitterOpenRefusal, EmitterOpened,
-    EmitterSettlement, LeaderRedirect, NodeEndpoints, NoticeKind, NoticeLevel,
+    EmitterSettlement, LeaderRedirect, LeaderWriteReady, NodeEndpoints, NoticeKind, NoticeLevel,
     OpenEmitterDisposition, OpenEmitterOutcome, OpenIngestorDisposition, OpenIngestorOutcome,
     OutcomeOrigin, ProducerAdmissionChanged, ProducerCreditDisposition, ProducerCreditOutcome,
     ProducerCreditRefusal, ProducerEnded, ProducerOpened, ReadEmitterBatchOutcome,
@@ -1080,6 +1080,13 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             refused_open_available.into_bytes(),
         ),
         (
+            "server_leader_write_ready.nxsm",
+            LeaderWriteReady
+                .encode(&limits())
+                .assured("a corpus write readiness notice fits the default limits")
+                .into_bytes(),
+        ),
+        (
             "server_rejected.nxsm",
             reply(
                 5,
@@ -1972,6 +1979,9 @@ fn render_server(message: &ServerMessage, lines: &mut Vec<String>) {
                 schema_name(wire::RefusedOpenKind::from(available.kind).variant_name()),
                 available.request_id
             ));
+        }
+        ServerMessage::Event(ServerEvent::LeaderWriteReady) => {
+            lines.push("EVENT LEADER_WRITE_READY".to_string());
         }
         ServerMessage::Event(ServerEvent::ProducerAdmissionChanged(changed)) => {
             lines.push(format!(

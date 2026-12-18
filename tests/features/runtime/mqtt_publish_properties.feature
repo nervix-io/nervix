@@ -32,7 +32,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         ENCODE USING notification_codec
         RETAIN PROPERTIES {
           'content_type' = 'application/json',
-          'message_expiry' = (600 AS U32),
+          'message_expiry' = (CAST::< U32 >(600)),
           'response_topic' = 'responses/{{test_id}}',
           'correlation_data' = hex_decode('00ff10')
         }
@@ -134,7 +134,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         ENCODE USING notification_codec
         RETAIN PROPERTIES {
           'content_type' = 'application/json',
-          'message_expiry' = (600 AS U32),
+          'message_expiry' = (CAST::< U32 >(600)),
           'response_topic' = 'responses/{{test_id}}',
           'correlation_data' = hex_decode('00ff10')
         }

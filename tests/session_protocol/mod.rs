@@ -13,9 +13,10 @@ use std::io::{BufRead as _, Seek as _};
 use cucumber::{given, then, when};
 use nervix_client_wire::{
     CancelState, CancellationStage, ClientMessage, ClientRequest, CommandDisposition,
-    CommandRequest, DomainList, InspectTransactionRequest, InspectionOutcome, ReplyBody, RequestId,
-    RequestRejection, SessionEndReason, SubscriptionEndReason, SuggestRequest, SuggestionStatus,
-    UnknownOutcomeCause, UnsubscribeDisposition, UploadDisposition,
+    CommandRequest, DomainList, InspectTransactionRequest, InspectionOutcome, Leadership,
+    ReplyBody, RequestId, RequestRejection, SessionEndReason, SubscriptionEndReason,
+    SuggestRequest, SuggestionStatus, UnknownOutcomeCause, UnsubscribeDisposition,
+    UploadDisposition,
 };
 use nervix_models::{
     CommandExecutionReference, ResourceUploadIdentity, SubscriptionName,
@@ -815,6 +816,75 @@ fn scenario_execution_reference(
     let reference = command_execution_reference(world, name);
     CommandExecutionReference::parse(reference)
         .assured("the scenario maps every reference name to a UUIDv7 execution reference")
+}
+
+#[when(
+    expr = "the native client with retry backoff {string} sends {string} to node {string} under \
+            reference {string}"
+)]
+async fn when_native_client_sends_a_command(
+    world: &mut ScenarioWorld,
+    backoff: String,
+    query: String,
+    node: String,
+    reference: String,
+) -> std::io::Result<()> {
+    let node = expand_placeholders(world, &node);
+    let endpoint = world.cluster().grpc_uri(&node)?;
+    let mut options = crate::common::cluster::client_connect_options(&endpoint)?;
+    options.retry_backoff = parse_duration_text(&backoff).map_err(std::io::Error::other)?;
+    options.retry_max_backoff = options.retry_backoff;
+    let client = Client::connect_with_options(&endpoint, client_domain(&world.domain), options)
+        .await
+        .map_err(std::io::Error::other)?;
+    // Consume the opening observation before sending. Only a later change can then wake
+    // this request, so the same-leader scenario needs the actual write readiness notice.
+    nervix_primitives::time::timeout(Duration::from_secs(20), async {
+        while !matches!(client.leadership(), Some(Leadership::ServingNode(_))) {
+            nervix_primitives::time::sleep(crate::common::command_recovery::LEADER_POLL_INTERVAL)
+                .await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::other("the native session did not announce its leader at opening")
+    })?;
+    let query = expand_placeholders(world, &query);
+    let expected = scenario_execution_reference(world, &reference);
+    let execution = client
+        .prepare_execution(&query)
+        .await
+        .with_reference(expected.clone());
+    let sent_at = Instant::now();
+    let outcome = client
+        .execute_prepared(&execution)
+        .await
+        .map_err(std::io::Error::other)?;
+    world.native_command_elapsed = Some(sent_at.elapsed());
+    assert_eq!(outcome.execution_reference, Some(expected));
+    world.last_client_outcome = Some(outcome);
+    Ok(())
+}
+
+#[then(expr = "the native client completes the command within {string} of sending it")]
+fn then_native_client_command_completed(world: &mut ScenarioWorld, bound: String) {
+    let bound = parse_duration_text(&bound).assured("the scenario provides a valid duration");
+    let elapsed = world
+        .native_command_elapsed
+        .assured("the scenario sent a timed native command");
+    let outcome = world
+        .last_client_outcome
+        .as_ref()
+        .assured("the native command returned an outcome");
+    assert!(
+        outcome.succeeded(),
+        "the command must complete: {outcome:?}"
+    );
+    append_cucumber_log_line(&format!("The native command completed after {elapsed:?}."));
+    assert!(
+        elapsed < bound,
+        "the command completed after {elapsed:?}, beyond {bound:?}"
+    );
 }
 
 #[given(

@@ -30,7 +30,7 @@ Feature: Postgres statement deadlines
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
         VALUES {
           'postgres_user_id' = input.user_id,
-          'postgres_now' = NOW() AS STRING,
+          'postgres_now' = CAST::< STRING >(NOW()),
           'postgres_action' = LOWER(input.action)
         }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
@@ -90,7 +90,7 @@ Feature: Postgres statement deadlines
         MODE ACK RETRY POLICY BACKOFF 10s MAX 10s
         VALUES {
           'postgres_user_id' = input.user_id,
-          'postgres_now' = NOW() AS STRING,
+          'postgres_now' = CAST::< STRING >(NOW()),
           'postgres_action' = LOWER(input.action)
         }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB

@@ -164,9 +164,24 @@ fn section_rows(state: &StateInspection, name: &str) -> Vec<Value> {
             "the unit's owner served its page"
         );
         for section in unit.sections.iter().filter(|section| section.name == name) {
+            let key_timestamp = if name == "keys" {
+                let field = section
+                    .schema
+                    .fields
+                    .last()
+                    .assured("a deduplicator appends its first-seen time after the key fields");
+                assert_eq!(field.ty, nervix_models::ParseAsType::Datetime);
+                Some(field.name.as_str())
+            } else {
+                None
+            };
             for mut row in displayed_rows(section) {
-                for column in TIME_COLUMNS {
+                if let Some(column) = key_timestamp {
                     row.fields.remove(column);
+                } else {
+                    for column in TIME_COLUMNS {
+                        row.fields.remove(column);
+                    }
                 }
                 rows.push(serde_json::json!({"branch": row.branch, "fields": row.fields}));
             }

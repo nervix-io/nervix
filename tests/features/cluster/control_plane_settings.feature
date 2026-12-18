@@ -80,8 +80,7 @@ Feature: Control-plane and session settings
       | 3            |
 
   Scenario Outline: Configured control-plane cadences are visible through inspection and metrics on a cluster of <cluster_size>
-    Given node-1 starts with control-plane-membership-interval = 100ms
-    And node-1 starts with control-plane-scheduling-interval = 200ms
+    Given node-1 starts with control-plane-scheduling-interval = 200ms
     And node-1 starts with control-plane-resource-replication-retry-interval = 350ms
     And node-1 starts with control-plane-restore-staging-memory-retry-interval = 3s
     And a <cluster_size> node nervix cluster is started
@@ -91,7 +90,7 @@ Feature: Control-plane and session settings
       """
     Then the last command output contains
       """
-      control-plane-membership-interval=100ms control-plane-scheduling-interval=200ms
+      control-plane-scheduling-interval=200ms
       """
     And the last command output contains
       """
@@ -101,29 +100,11 @@ Feature: Control-plane and session settings
       """
       control-plane-restore-staging-memory-retry-interval=3s
       """
-    And node "node-1" control-plane cadence metric for "membership" eventually equals 0.1
     And node "node-1" control-plane cadence metric for "scheduling" eventually equals 0.2
     And node "node-1" control-plane cadence metric for "restore_staging_memory_retry" eventually equals 3
     And node "node-1" observability metric "nervix_control_plane_cadence_seconds" with labels is eventually absent
       """
       operation="resource_replication"
-      """
-
-    Examples:
-      | cluster_size |
-      | 1            |
-      | 3            |
-
-  Scenario Outline: The configured clock-progress delivery cadence appears in cluster inspection on a cluster of <cluster_size>
-    Given node-1 starts with control-plane-domain-clock-progress-retry-interval = 350ms
-    And a <cluster_size> node nervix cluster is started
-    When these Plexus commands are executed through the client on node "node-1"
-      """
-      DESCRIBE CLUSTER;
-      """
-    Then the last command output contains
-      """
-      control-plane-domain-clock-progress-retry-interval=350ms
       """
 
     Examples:

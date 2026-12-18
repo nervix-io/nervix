@@ -13,6 +13,7 @@
 )]
 
 use super::*;
+use crate::runtime::branch_runtime::handoff_branch_lru_snapshot;
 
 /// Run one processor unit, whose parts follow the partition its template names.
 pub(in crate::runtime) async fn run_processor_node_runtime(
@@ -111,6 +112,7 @@ pub(in crate::runtime) async fn run_processor_unit(
         runtime_handle.register_branch_lifecycle_metrics(&domain, None);
     }
     let mut last_persisted_lru_lsm = 0;
+    let initial_lru_placement = branch_lru_placement(&runtime_handle, &domain, &template);
     // The task restores its branches before it takes any input. Until one attempt installs every
     // branch, its input stays queued in its relays, so no record starts a new lifetime for a branch
     // the restore would resume. An attempt that makes progress keeps every command waiting behind
@@ -1239,18 +1241,36 @@ pub(in crate::runtime) async fn run_processor_unit(
             drop(input.work);
         }
     }
-    if let Err(error) = nervix_primitives::expect_lint!(
-        nervix::lifecycle_call,
-        "explicit checkpoint cadence or terminal teardown captures one branch lifecycle \
-         generation; the record path does not invoke it",
-        persist_branch_lru_snapshot(
-            &runtime_handle,
-            &domain,
-            &template,
-            &parts,
-            &mut last_persisted_lru_lsm,
+    let final_lifecycle = if handoff_response.is_some()
+        && let Ok(initial) = initial_lru_placement
+        && let Ok(placement) = branch_lru_placement(&runtime_handle, &domain, &template)
+        && initial != placement
+    {
+        nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "a processor handoff checkpoints the lifecycle for rollback and the replacement",
+            handoff_branch_lru_snapshot(
+                &runtime_handle,
+                initial,
+                placement,
+                pending_restore.is_none().then_some(&parts),
+            )
         )
-    ) {
+    } else {
+        nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "explicit checkpoint cadence or terminal teardown captures one branch lifecycle \
+             generation; the record path does not invoke it",
+            persist_branch_lru_snapshot(
+                &runtime_handle,
+                &domain,
+                &template,
+                &parts,
+                &mut last_persisted_lru_lsm,
+            )
+        )
+    };
+    if let Err(error) = final_lifecycle {
         warn!(
             domain = domain.as_str(),
             processor = processor.as_str(),

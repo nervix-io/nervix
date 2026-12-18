@@ -73,7 +73,7 @@ mod url_component;
 pub mod window;
 
 pub use batch::{TypedArray, TypedBatch};
-pub use cast::{CastTarget, ListCast};
+pub use cast::{CastTarget, ConversionKind, ListCast};
 pub use compiler::{
     CompileBinding, CompileNamespace, CompileOptions, InferredSetField, OutputMode,
     PredicateCompileOptions, SchemaSensitivity, UdfParameter, UdfSignature, UdfSignatures,
@@ -98,10 +98,11 @@ pub use error::{
 };
 pub use extremum::{ClampBoundsDefect, Extremum};
 pub use frontend::{
-    ArgumentCount, AssignmentTargetSet, DatetimeLiteral, FrontendError, FrontendErrorKind,
-    FrontendResult, SemanticScopePolicy, lower_expression, lower_finalized_output_filter,
-    lower_generated_route, lower_parametrization, lower_route_construction, lower_set_only_route,
-    lower_transforming_route,
+    ArgumentCount, AssignmentTargetSet, AssignmentTypes, DatetimeLiteral, DeclaredResult,
+    FrontendError, FrontendErrorKind, FrontendResult, SemanticScopePolicy, lower_assignment_value,
+    lower_declared_route_construction, lower_expression, lower_finalized_output_filter,
+    lower_generated_route, lower_parametrization, lower_processor_key, lower_route_construction,
+    lower_set_only_route, lower_transforming_route,
 };
 pub use ip_address::{IpFamily, IpNetwork, NetworkDefect, NetworkSource};
 pub use ir::{

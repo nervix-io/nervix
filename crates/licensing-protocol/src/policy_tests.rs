@@ -834,3 +834,180 @@ fn the_catalog_declares_storage_encryption_a_capability_whose_removal_affects_ex
         "a plan that leaves storage.encryption out stays complete"
     );
 }
+
+/// `storage.encryption` and its four external key providers, in catalog order.
+const STORAGE_CAPABILITIES: [&str; 5] = [
+    STORAGE_ENCRYPTION,
+    STORAGE_ENCRYPTION_VAULT,
+    STORAGE_ENCRYPTION_AWS_KMS,
+    STORAGE_ENCRYPTION_GOOGLE_KMS,
+    STORAGE_ENCRYPTION_AZURE_KEY_VAULT,
+];
+
+#[test]
+fn the_catalog_declares_each_external_key_provider_a_cluster_capability_of_its_own() {
+    for name in &STORAGE_CAPABILITIES[1..] {
+        let definition =
+            Catalog::definition(name).assured("the catalog declares every external key provider");
+        assert_eq!(
+            definition.shape,
+            ConditionShape::Capability {
+                affects_existing: true
+            },
+            "removing {name} affects its existing use"
+        );
+        assert_eq!(
+            definition.scope(),
+            Scope::Cluster,
+            "{name} is a cluster grant"
+        );
+        assert_eq!(
+            FREE_POLICY
+                .usage()
+                .capability(name)
+                .assured("the free policy lists every capability"),
+            Capability::Disabled,
+            "the free policy grants no external key provider"
+        );
+        let mut without = plan();
+        without.usage.capabilities.remove(*name);
+        assert!(
+            Catalog::validate(&without, true, false, false).is_ok(),
+            "a plan that leaves {name} out stays complete"
+        );
+        assert_eq!(
+            without
+                .usage
+                .capability(name)
+                .assured("an absent capability resolves"),
+            Capability::Disabled,
+            "a decision that leaves {name} out disables it"
+        );
+    }
+    let mut every = plan();
+    for name in STORAGE_CAPABILITIES {
+        every
+            .usage
+            .capabilities
+            .insert(name.to_owned(), ConditionValue::Known(Capability::Enabled));
+    }
+    assert!(
+        Catalog::validate(&every, true, false, false).is_ok(),
+        "a plan may enable storage.encryption and every provider together"
+    );
+}
+
+#[test]
+fn one_change_that_removes_several_storage_capabilities_keeps_them_under_one_transition() {
+    let previous = enabling(&STORAGE_CAPABILITIES);
+    let target = enabling(&[STORAGE_ENCRYPTION, STORAGE_ENCRYPTION_AWS_KMS]);
+    let transitions = assess(&previous, &target, &[], &counts(0, 0), context(1, 2, 10));
+    let [transition] = transitions.as_slice() else {
+        panic!("one transition keeps every removed provider: {transitions:?}");
+    };
+    assert_eq!(
+        transition.affected,
+        removed(&[
+            STORAGE_ENCRYPTION_VAULT,
+            STORAGE_ENCRYPTION_GOOGLE_KMS,
+            STORAGE_ENCRYPTION_AZURE_KEY_VAULT,
+        ]),
+        "the removed providers in catalog order, and none the target keeps"
+    );
+    assert_eq!(transition.started_at, at(10));
+    assert_eq!(transition.deadline, at(60));
+    assert!(transition.affected.check_entries().is_ok());
+    round_trip(transition);
+}
+
+#[test]
+fn every_combination_of_storage_capability_states_removes_exactly_what_it_takes_away() {
+    let state = |mask: usize, index: usize| {
+        if (mask >> index) & 1 == 1 {
+            Capability::Enabled
+        } else {
+            Capability::Disabled
+        }
+    };
+    for before in 0..32 {
+        for after in 0..32 {
+            let mut previous = enabling(&[]);
+            let mut target = enabling(&[]);
+            let mut expected = Vec::new();
+            for (index, name) in STORAGE_CAPABILITIES.into_iter().enumerate() {
+                previous
+                    .capabilities
+                    .insert(name.to_owned(), ConditionValue::Known(state(before, index)));
+                target
+                    .capabilities
+                    .insert(name.to_owned(), ConditionValue::Known(state(after, index)));
+                if state(before, index) == Capability::Enabled
+                    && state(after, index) == Capability::Disabled
+                {
+                    expected.push(name);
+                }
+            }
+            let transitions = assess(&previous, &target, &[], &counts(0, 0), context(1, 2, 0));
+            if expected.is_empty() {
+                assert!(
+                    transitions.is_empty(),
+                    "{before:05b} to {after:05b} removes nothing"
+                );
+            } else {
+                let [transition] = transitions.as_slice() else {
+                    panic!("{before:05b} to {after:05b} starts one transition: {transitions:?}");
+                };
+                assert_eq!(
+                    transition.affected,
+                    removed(&expected),
+                    "{before:05b} to {after:05b}"
+                );
+                assert_eq!(transition.deadline, at(50));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_later_removal_starts_its_own_transition_and_never_removes_a_provider_already_under_grace() {
+    let all = enabling(&STORAGE_CAPABILITIES);
+    let without_vault = enabling(&[
+        STORAGE_ENCRYPTION,
+        STORAGE_ENCRYPTION_AWS_KMS,
+        STORAGE_ENCRYPTION_GOOGLE_KMS,
+        STORAGE_ENCRYPTION_AZURE_KEY_VAULT,
+    ]);
+    let earlier = assess(&all, &without_vault, &[], &counts(0, 0), context(1, 2, 10));
+    let [vault] = earlier.as_slice() else {
+        panic!("one transition keeps vault: {earlier:?}");
+    };
+    assert_eq!(vault.affected, removed(&[STORAGE_ENCRYPTION_VAULT]));
+    assert_eq!(vault.deadline, at(60));
+    let only_aws = enabling(&[STORAGE_ENCRYPTION, STORAGE_ENCRYPTION_AWS_KMS]);
+    let later = assess(
+        &without_vault,
+        &only_aws,
+        std::slice::from_ref(vault),
+        &counts(0, 0),
+        context(2, 3, 30),
+    );
+    let [cloud] = later.as_slice() else {
+        panic!("one transition keeps the cloud providers: {later:?}");
+    };
+    assert_eq!(
+        cloud.affected,
+        removed(&[
+            STORAGE_ENCRYPTION_GOOGLE_KMS,
+            STORAGE_ENCRYPTION_AZURE_KEY_VAULT,
+        ]),
+        "vault, already disabled under its grace, is not removed again"
+    );
+    assert_eq!(cloud.started_at, at(30));
+    assert_eq!(cloud.deadline, at(80));
+    assert_ne!(cloud.transition_id, vault.transition_id);
+    assert_eq!(
+        vault.deadline,
+        at(60),
+        "the later removal leaves the earlier deadline where it was"
+    );
+}

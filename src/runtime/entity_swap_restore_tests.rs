@@ -69,7 +69,7 @@ fn mixed_schedule(domain: &DomainName) -> ScheduledDomain {
             output_routes: with_inherit_all(ProcessorOutputs::single(named("unique")))
                 .with_flush_policy(FlushPolicy::Immediate),
             parametrized_by: NodeParametrization::unparametrized(),
-            deduplicate_on: vec![expression("input.tenant")],
+            deduplicate_on: test_key_declaration("payload", "INHERIT ALL"),
             max_time: "10m".to_string(),
             mode: AckMode::Attached,
             filter_where: None,

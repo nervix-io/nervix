@@ -2,7 +2,7 @@
 //!
 //! Test harness outside the product layer order.
 //! - **Owns.** Assertions that a publication announces exactly the changes its revision made to
-//!   command executions, restore staging retention and cluster parameters.
+//!   command executions, restore staging retention, cluster parameters and membership.
 //! - **Depends on.** The production state machine, its commands and the derivation.
 //! - **Must not know.** Waiters, maintenance or storage.
 
@@ -10,8 +10,8 @@ use std::{collections::BTreeSet, num::NonZeroU64, time::Duration};
 
 use meticulous::ResultExt as _;
 use nervix_models::{
-    ClusterParameterRecord, ClusterParameterValues, CommandExecutionReference, DomainName,
-    Timestamp, UserName,
+    ClusterNodeIncarnation, ClusterNodeName, ClusterParameterRecord, ClusterParameterValues,
+    CommandExecutionReference, DomainName, Timestamp, UserName,
 };
 
 use crate::{
@@ -98,6 +98,23 @@ fn a_parameter_change_announces_only_the_parameters() {
         state.derived_changes_since(&preceding),
         DerivedChanges {
             cluster_parameters: true,
+            ..DerivedChanges::default()
+        }
+    );
+}
+
+#[test]
+fn an_admission_fence_change_announces_only_membership() {
+    let preceding = StateMachineData::default();
+    let mut state = preceding.clone();
+    let node = ClusterNodeName::parse("newcomer").assured("the fixture is a valid node name");
+    state
+        .node_admission_fences
+        .insert(node, ClusterNodeIncarnation::new(1));
+    assert_eq!(
+        state.derived_changes_since(&preceding),
+        DerivedChanges {
+            membership: true,
             ..DerivedChanges::default()
         }
     );

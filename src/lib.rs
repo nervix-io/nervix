@@ -122,6 +122,14 @@ impl ConfiguredFaultInjection {
         std::time::Duration::ZERO
     }
 
+    /// Use ordinary key import when the test harness is absent.
+    pub(crate) const fn take_first_cluster_key_import_failure(
+        &self,
+        _node: &nervix_models::ClusterNodeName,
+    ) -> bool {
+        false
+    }
+
     pub(crate) const fn gossip_send_delay(
         &self,
         _destination: &nervix_models::ClusterNodeName,

@@ -490,7 +490,7 @@ fn dedup_users_fixture() -> (Arc<CompiledSchema>, Arc<BranchTemplate>) {
                             compiled_program: None,
                         }],
                     },
-                    deduplicate_on: vec![expression("input.user_id")],
+                    deduplicate_on: test_inherited_key_plan("user_id", ParseAsType::I64),
                     max_time: Duration::from_secs(600),
                     compiled_key_program: None,
                 },

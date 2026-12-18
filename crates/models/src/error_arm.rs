@@ -219,7 +219,7 @@ impl ErrorArmBody {
     /// What the arm does, in the order it does it.
     pub fn actions(&self) -> impl Iterator<Item = &ErrorArmAction> {
         let (first, rest) = match self {
-            Self::Handle(actions) => (Some(&actions.first), actions.rest.as_slice()),
+            Self::Handle(ErrorArmActions { first, rest }) => (Some(first), rest.as_slice()),
             Self::Rethrow(actions) => (None, actions.as_slice()),
         };
         first.into_iter().chain(rest)
@@ -385,9 +385,17 @@ impl ErrorArms {
     pub fn send_relays(&self) -> BTreeSet<&RelayName> {
         let mut relays = BTreeSet::new();
         for arm in &self.0 {
-            for action in arm.actions() {
+            let ErrorArm {
+                class: _,
+                where_clause: _,
+                body,
+            } = arm;
+            for action in body.actions() {
                 match action {
-                    ErrorArmAction::SendTo { relay, .. } => {
+                    ErrorArmAction::SendTo {
+                        relay,
+                        assignments: _,
+                    } => {
                         relays.insert(relay);
                     }
                     ErrorArmAction::Log | ErrorArmAction::Drop => {}

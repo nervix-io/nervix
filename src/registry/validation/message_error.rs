@@ -5,7 +5,7 @@
 //! - **Owns.** Validating every error arm a model declares: that an error can reach it, the scopes
 //!   its condition and records read, the relays it sends to, the parametrization such a relay must
 //!   carry, and the schema an error record is constructed against.
-//! - **Depends on.** The schema rules and the graph's edges.
+//! - **Depends on.** The schema rules.
 //! - **Must not know.** How an error is handled or a record is emitted at runtime.
 
 #![cfg_attr(
@@ -15,26 +15,24 @@
 
 use std::fmt;
 
-use ahash::{HashMap, HashSet};
+use ahash::HashSet;
 use error_stack::{Report, ResultExt as _};
 use nervix_models::{
     Assignment, CreateSchema, DomainName, ErrorArmAction, ErrorArmPosition, ErrorArms, Expression,
     FieldName, FieldScope, IngestorMetadataDeclaration, MessageErrorClass, Model, ModelIndex,
-    ModelKind, ModelName, NodeParametrization, NodeRef, ParametrizerName, ProcessorOutputs,
+    ModelKind, ModelName, NodeParametrization, ParametrizerName, ProcessorOutputs,
     RateLimitHandling, RelayName, RouteConstruction, SchemaName, StructuredMessageError,
 };
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
     CompileBinding, CompileOptions, OutputMode, SchemaSensitivity, SemanticScopePolicy,
-    compile_program_with_options_for_bindings_with_sensitivity, lower_route_construction,
+    compile_program_with_options_for_bindings_with_sensitivity, lower_declared_route_construction,
     program::{Program, SpannedNode},
 };
-use petgraph::{graph::DiGraph, prelude::NodeIndex};
 use thiserror::Error;
 
 use crate::registry::{
     error::{ErrorArmList, ErrorArmPart, RegistryError},
-    graph::{ActiveNode, EdgeKind, expect_kind},
     message_error_plan::lower_error_condition,
     validation::{
         materialized_state::referenced_materialized_stream_bindings,
@@ -49,25 +47,6 @@ use crate::registry::{
         wire::{ingestor_input_schema, schema_for_ack_model, schema_for_codec_model},
     },
 };
-
-/// Adds the edges of every relay the arms of one route or node send to.
-pub(in crate::registry) fn add_error_arm_edges(
-    domain: &DomainName,
-    identifier: &ModelName,
-    models: &ModelIndex,
-    indices: &HashMap<NodeRef, NodeIndex>,
-    graph: &mut DiGraph<ActiveNode, EdgeKind>,
-    source: NodeIndex,
-    arms: &ErrorArms,
-) -> Result<(), Report<RegistryError>> {
-    for relay in arms.send_relays() {
-        let error_relay =
-            expect_kind(domain, identifier, models, indices, relay, ModelKind::Relay)?;
-        graph.add_edge(error_relay, source, EdgeKind::RequiredBy);
-        graph.add_edge(source, error_relay, EdgeKind::MessageError);
-    }
-    Ok(())
-}
 
 #[derive(Clone, Copy, Default)]
 struct MessageErrorSchemas<'a> {
@@ -684,29 +663,36 @@ fn validate_error_record(
     if let Some(unset) = UnsetErrorRecordFields::of(error_output, assignments) {
         return Err(Report::new(unset).change_context(refusal()));
     }
-    let lowered = lower_route_construction(
+    let output_schema = arrow_schema_for_internal_schema(error_output);
+    let lowered = lower_declared_route_construction(
         &RouteConstruction {
             assignments: assignments.to_vec(),
             ..RouteConstruction::default()
         },
         SemanticScopePolicy::read_write("error_output", "error_output"),
+        &output_schema,
     )
     .change_context_lazy(refusal)?;
     compile_error_program(
         site.node,
         models,
         &lowered,
-        ErrorProgramOutput::Record(error_output),
+        ErrorProgramOutput::Record {
+            schema: error_output,
+            arrow: output_schema,
+        },
         schemas,
         refusal,
     )
 }
 
 /// What a program of an error arm produces.
-#[derive(Clone, Copy)]
 enum ErrorProgramOutput<'a> {
     /// The record an error relay of this schema takes.
-    Record(&'a CreateSchema),
+    Record {
+        schema: &'a CreateSchema,
+        arrow: StdArc<arrow_schema::Schema>,
+    },
     /// Whether the arm handles the error.
     Condition,
 }
@@ -725,10 +711,9 @@ fn compile_error_program(
         domain, identifier, ..
     } = node;
     let (output_schema, output_sensitivity) = match output {
-        ErrorProgramOutput::Record(schema) => (
-            arrow_schema_for_internal_schema(schema),
-            schema_sensitivity_for_internal_schema(schema),
-        ),
+        ErrorProgramOutput::Record { schema, arrow } => {
+            (arrow, schema_sensitivity_for_internal_schema(schema))
+        }
         ErrorProgramOutput::Condition => (
             StdArc::new(arrow_schema::Schema::empty()),
             SchemaSensitivity::default(),
@@ -808,29 +793,6 @@ fn compile_error_program(
         ),
     )
     .change_context_lazy(refusal)?;
-    Ok(())
-}
-
-pub(in crate::registry) fn add_output_error_arm_edges(
-    domain: &DomainName,
-    identifier: &ModelName,
-    models: &ModelIndex,
-    indices: &HashMap<NodeRef, NodeIndex>,
-    graph: &mut DiGraph<ActiveNode, EdgeKind>,
-    source: NodeIndex,
-    outputs: &ProcessorOutputs,
-) -> Result<(), Report<RegistryError>> {
-    for output in outputs.outputs() {
-        add_error_arm_edges(
-            domain,
-            identifier,
-            models,
-            indices,
-            graph,
-            source,
-            &output.error_arms,
-        )?;
-    }
     Ok(())
 }
 
@@ -1232,9 +1194,9 @@ mod tests {
         ArmOwner {
             kind: ModelKind::Deduplicator,
             route: None,
-            statement: "CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON input.id MAX \
-                        TIME 10m UNPARAMETRIZED {arms} TO totals INHERIT id, amount FLUSH \
-                        IMMEDIATE;",
+            statement: "CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON SCHEMA reading \
+                        INHERIT ALL MAX TIME 10m UNPARAMETRIZED {arms} TO totals INHERIT id, \
+                        amount FLUSH IMMEDIATE;",
         },
         ArmOwner {
             kind: ModelKind::Reorderer,
@@ -1292,9 +1254,9 @@ mod tests {
         ArmOwner {
             kind: ModelKind::Deduplicator,
             route: Some("totals"),
-            statement: "CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON input.id MAX \
-                        TIME 10m UNPARAMETRIZED TO totals INHERIT id, amount FLUSH IMMEDIATE \
-                        {arms};",
+            statement: "CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON SCHEMA reading \
+                        INHERIT ALL MAX TIME 10m UNPARAMETRIZED TO totals INHERIT id, amount \
+                        FLUSH IMMEDIATE {arms};",
         },
         ArmOwner {
             kind: ModelKind::Reorderer,

@@ -444,7 +444,8 @@ impl InterconnectRequest for ApplicationHealthProbe {
 ///
 /// Each phase holds the newest revision the incarnation reached in it, and is absent until the
 /// incarnation reaches one. A phase only advances, and a new incarnation starts with every phase
-/// absent, so no incarnation reports progress its predecessor made.
+/// absent and no HTTPS listener installation, so no incarnation reports progress its predecessor
+/// made.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApplicationProgress {
     pub identity: ClusterNodeIdentity,
@@ -459,6 +460,9 @@ pub struct ApplicationProgress {
     /// The newest runtime revision the incarnation failed to prepare, until it prepares that
     /// revision or a later one.
     pub runtime_failure: Option<RuntimeApplicationFailure>,
+    /// The latest installation of the incarnation's HTTPS listener, absent until the incarnation
+    /// attempted one.
+    pub https_listener: Option<HttpsListenerInstallation>,
 }
 
 /// A runtime revision one process incarnation failed to prepare, and why.
@@ -490,6 +494,7 @@ impl ApplicationProgress {
             runtime_ready: None,
             domain_clock_installed: None,
             runtime_failure: None,
+            https_listener: None,
         }
     }
 
@@ -552,9 +557,69 @@ impl ApplicationProgress {
         self.runtime_failure.as_ref()
     }
 
+    /// Records `installation` as the latest installation of the incarnation's HTTPS listener, and
+    /// answers whether that changed the progress. A listener attempts each runtime revision once,
+    /// in order, so an installation for the revision of the one already recorded, or an earlier
+    /// one, changes nothing.
+    pub fn install_https_listener(&mut self, installation: HttpsListenerInstallation) -> bool {
+        if let Some(latest) = &self.https_listener
+            && latest.revision() >= installation.revision()
+        {
+            return false;
+        }
+        self.https_listener = Some(installation);
+        true
+    }
+
+    /// The latest installation of the incarnation's HTTPS listener, absent until it attempted one.
+    pub const fn https_listener(&self) -> Option<&HttpsListenerInstallation> {
+        self.https_listener.as_ref()
+    }
+
+    /// Records that the incarnation prepared runtime revision `revision`, together with
+    /// `https_listener`, the latest installation of its HTTPS listener, and answers whether that
+    /// changed the progress. The incarnation installs its listener just before it prepares a
+    /// revision, so the two land in one change.
+    pub fn prepare_runtime(
+        &mut self,
+        revision: u64,
+        https_listener: Option<HttpsListenerInstallation>,
+    ) -> bool {
+        let installed = self.install_latest_https_listener(https_listener);
+        let prepared = self.advance(ApplicationProgressPhase::RuntimePrepared, revision);
+        installed || prepared
+    }
+
+    /// Records that the incarnation failed to prepare runtime revision `revision` for `reason`,
+    /// together with `https_listener`, the latest installation of its HTTPS listener, and answers
+    /// whether that changed the progress. The incarnation installs its listener just before it
+    /// prepares a revision, so the two land in one change.
+    pub fn fail_runtime_preparation(
+        &mut self,
+        revision: u64,
+        reason: String,
+        https_listener: Option<HttpsListenerInstallation>,
+    ) -> bool {
+        let installed = self.install_latest_https_listener(https_listener);
+        let failed = self.fail_runtime(revision, reason);
+        installed || failed
+    }
+
+    /// Records `https_listener` when the incarnation attempted an installation, and answers whether
+    /// that changed the progress.
+    fn install_latest_https_listener(
+        &mut self,
+        https_listener: Option<HttpsListenerInstallation>,
+    ) -> bool {
+        match https_listener {
+            Some(installation) => self.install_https_listener(installation),
+            None => false,
+        }
+    }
+
     /// Takes every phase `report`, a later report of the same incarnation, reached beyond this
-    /// progress, and answers whether any phase advanced. A report that arrives late moves no
-    /// phase back.
+    /// progress, its newer runtime failure and its newer HTTPS listener installation, and answers
+    /// whether anything advanced. A report that arrives late moves nothing back.
     pub fn absorb(&mut self, report: &Self) -> bool {
         let mut advanced = false;
         for phase in [
@@ -575,6 +640,11 @@ impl ApplicationProgress {
         {
             advanced = true;
         }
+        if let Some(installation) = &report.https_listener
+            && self.install_https_listener(installation.clone())
+        {
+            advanced = true;
+        }
         advanced
     }
 }
@@ -583,8 +653,9 @@ impl ApplicationProgress {
 /// that record differs from the one the asker holds.
 ///
 /// The node answers at once when its record already differs from `held`, and otherwise holds the
-/// request until its record changes: a phase advances or a runtime failure is recorded. An asker
-/// follows an incarnation by asking again after every answer, naming the record it was answered.
+/// request until its record changes: a phase advances, or a runtime failure or an HTTPS listener
+/// installation is recorded. An asker follows an incarnation by asking again after every answer,
+/// naming the record it was answered.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApplicationRevisionRequest {
     /// The record the asker holds for the incarnation the node runs, absent when it holds none.
@@ -667,52 +738,30 @@ impl InterconnectRequest for ApplicationCompletionPeersRequest {
     const ANSWER: RequestAnswer = RequestAnswer::Held;
 }
 
-/// Where one process incarnation's HTTPS listener stands against a requested runtime revision.
+/// How one process incarnation's HTTPS listener ended its installation of the TLS VHOSTs of a
+/// runtime revision.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum HttpsListenerInstallation {
-    /// The listener has not yet installed the TLS VHOSTs of the requested revision or a later one.
-    Pending,
-    /// The listener serves the TLS VHOSTs of `revision`, which is at or after the requested one.
+    /// The listener serves the TLS VHOSTs of `revision`.
     Installed { revision: u64 },
-    /// The TLS VHOSTs of `revision`, at or after the requested one, could not be installed, so the
-    /// listener still presents the certificates it presented before. The reason names the VHOST
-    /// and the resource version, never the contents of their files.
+    /// The TLS VHOSTs of `revision` could not be installed, so the listener still presents the
+    /// certificates it presented before. The reason is the failing incarnation's own description,
+    /// because the installation ran inside it: it names the VHOST and the resource version, never
+    /// the contents of their files.
     Failed { revision: u64, reason: String },
 }
 
 impl HttpsListenerInstallation {
-    /// The runtime revision an installation attempt was made for, absent while one is pending.
-    pub const fn revision(&self) -> Option<u64> {
+    /// The runtime revision the installation was made for.
+    pub const fn revision(&self) -> u64 {
         match self {
-            Self::Pending => None,
-            Self::Installed { revision } | Self::Failed { revision, .. } => Some(*revision),
+            Self::Installed { revision } | Self::Failed { revision, .. } => *revision,
         }
     }
 }
 
-/// The HTTPS listener installation one process incarnation reports.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct HttpsListenerInstallationResponse {
-    pub identity: ClusterNodeIdentity,
-    pub installation: HttpsListenerInstallation,
-}
-
-/// Asks one authenticated node whether its HTTPS listener installed the TLS VHOSTs of a runtime
-/// revision.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct HttpsListenerInstallationRequest {
-    pub revision: u64,
-}
-
-impl InterconnectRequest for HttpsListenerInstallationRequest {
-    type Response = HttpsListenerInstallationResponse;
-
-    const NAME: &'static str = "https_listener_installation";
-    const CLASS: PoolClass = PoolClass::Management;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Progress;
-}
-
-/// Opens progress delivery after this receiver installed the addressed clock authority.
+/// Opens progress delivery after this receiver installed the addressed clock authority. A receiver
+/// sends each request once; only a failure on the way sends it again.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DomainClockAttachRequest {
     pub domain_id: DomainName,
@@ -723,13 +772,23 @@ pub struct DomainClockAttachRequest {
     pub authority: ClusterNodeIdentity,
 }
 
-/// The addressed authority's evaluation of one receiver attachment.
+/// The addressed authority's answer to one receiver attachment. Every answer but `Registered` is
+/// final for the request, and `Registered` asks nothing more of the receiver either.
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DomainClockAttachReceipt {
+    /// The authority delivers the addressed clock's progress to the receiver.
     Accepted,
+    /// The request names a revision the authority has not installed yet. The authority keeps it
+    /// and accepts it once it installs that revision with the addressed clock; the first progress
+    /// is the receiver's confirmation.
+    Registered,
+    /// The request names another node than the authenticated sender.
     ForeignTarget,
-    UnavailableTarget,
+    /// A newer run of the receiver's node is attached or kept.
+    SupersededTarget,
+    /// The authority does not hold, or no longer holds, the addressed authority fence.
     SupersededAuthority,
+    /// The installed revision precedes the one the authority requires.
     StaleRevision,
 }
 
@@ -2587,29 +2646,6 @@ mod tests {
     }
 
     #[test]
-    fn https_listener_installation_uses_reserved_management_progress_capacity() {
-        fn assert_installation_response<M>()
-        where
-            M: InterconnectRequest<Response = HttpsListenerInstallationResponse>,
-        {
-        }
-
-        assert_installation_response::<HttpsListenerInstallationRequest>();
-        assert_eq!(
-            HttpsListenerInstallationRequest::NAME,
-            "https_listener_installation"
-        );
-        assert_eq!(
-            HttpsListenerInstallationRequest::CLASS,
-            PoolClass::Management
-        );
-        assert_eq!(
-            HttpsListenerInstallationRequest::SUBQUOTA,
-            RequestSubquota::Progress
-        );
-    }
-
-    #[test]
     fn application_progress_requests_use_reserved_management_progress_capacity() {
         fn assert_progress_response<M>()
         where
@@ -2683,6 +2719,7 @@ mod tests {
             runtime_ready: None,
             domain_clock_installed: Some(2),
             runtime_failure: None,
+            https_listener: None,
         };
         assert!(progress.absorb(&late));
         assert_eq!(
@@ -2694,6 +2731,7 @@ mod tests {
                 runtime_ready: None,
                 domain_clock_installed: Some(2),
                 runtime_failure: None,
+                https_listener: None,
             },
             "a report takes every phase it reached further and keeps every phase it reached less"
         );
@@ -2701,6 +2739,65 @@ mod tests {
             !progress.absorb(&late),
             "absorbing the same report again advances nothing"
         );
+    }
+
+    #[test]
+    fn an_https_listener_installation_keeps_the_newest_revision_whatever_its_outcome() {
+        let identity = ClusterNodeIdentity::new(
+            ClusterNodeName::parse("node-a")
+                .assured("the test node name follows the public node-name grammar"),
+            nervix_models::ClusterNodeIncarnation::new(7),
+        );
+        let mut progress = ApplicationProgress::new(identity.clone());
+        assert_eq!(
+            progress.https_listener(),
+            None,
+            "an incarnation that attempted no installation records none"
+        );
+        let failed = HttpsListenerInstallation::Failed {
+            revision: 4,
+            reason: "bundle 'tls@2' names no certificate".to_owned(),
+        };
+        assert!(progress.install_https_listener(failed.clone()));
+        assert!(
+            !progress.install_https_listener(HttpsListenerInstallation::Installed { revision: 4 }),
+            "a listener attempts each revision once, so the first outcome of a revision stays"
+        );
+        assert!(
+            !progress.install_https_listener(HttpsListenerInstallation::Installed { revision: 3 }),
+            "an earlier installation never replaces a later one"
+        );
+        assert_eq!(progress.https_listener(), Some(&failed));
+        let installed = HttpsListenerInstallation::Installed { revision: 5 };
+        assert!(
+            progress.install_https_listener(installed.clone()),
+            "a later success replaces the failure"
+        );
+        assert_eq!(progress.https_listener(), Some(&installed));
+
+        let mut held = ApplicationProgress::new(identity.clone());
+        assert!(held.install_https_listener(installed.clone()));
+        let late = ApplicationProgress {
+            https_listener: Some(failed),
+            ..ApplicationProgress::new(identity.clone())
+        };
+        assert!(
+            !held.absorb(&late),
+            "a late report of an earlier failure leaves the newer installation"
+        );
+        assert_eq!(held.https_listener(), Some(&installed));
+        let newer = ApplicationProgress {
+            https_listener: Some(HttpsListenerInstallation::Failed {
+                revision: 6,
+                reason: "bundle 'tls@3' names no certificate".to_owned(),
+            }),
+            ..ApplicationProgress::new(identity)
+        };
+        assert!(
+            held.absorb(&newer),
+            "a report of a newer installation replaces the one held, even when it failed"
+        );
+        assert_eq!(held.https_listener(), newer.https_listener());
     }
 
     #[test]

@@ -295,6 +295,7 @@ pub enum ServerEvent {
     SessionOpened(crate::SessionOpened),
     Notice(ServerNotice),
     Leadership(LeadershipObserved),
+    LeaderWriteReady,
     Domains(DomainsObserved),
     DomainSnapshot(DomainSnapshotObserved),
     Cluster(ClusterObserved),
@@ -361,6 +362,7 @@ impl ServerMessage {
                     server_member(message.body_as_leadership_observed()),
                 )?)
             }
+            wire::ServerBody::LeaderWriteReady => ServerEvent::LeaderWriteReady,
             wire::ServerBody::DomainsObserved => ServerEvent::Domains(DomainsObserved::decode(
                 decoder,
                 server_member(message.body_as_domains_observed()),

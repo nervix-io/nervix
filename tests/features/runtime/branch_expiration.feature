@@ -45,7 +45,7 @@ Feature: Parametrized branch expiration
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR passthrough FROM reingested_notifications
-        DEDUPLICATE ON input.user_id
+        DEDUPLICATE ON SCHEMA notification INHERIT ALL
         MAX TIME 10m
         PARAMETRIZED BY by_reproject_notifications
         TO projected_notifications
@@ -134,7 +134,7 @@ Feature: Parametrized branch expiration
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE DEDUPLICATOR passthrough FROM notifications
-        DEDUPLICATE ON input.user_id
+        DEDUPLICATE ON SCHEMA notification INHERIT ALL
         MAX TIME 10m
         PARAMETRIZED BY by_http_notifications
         TO projected_notifications
@@ -314,8 +314,9 @@ Feature: Parametrized branch expiration
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visit_codec
         TO visits INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA remember_users_key (user_id I64);
       CREATE DEDUPLICATOR remember_users FROM visits
-        DEDUPLICATE ON input.user_id MAX TIME 10m PARAMETRIZED BY by_tenant
+        DEDUPLICATE ON SCHEMA remember_users_key INHERIT user_id MAX TIME 10m PARAMETRIZED BY by_tenant
         TO first_visits INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observed TO first_visits;
       START;
