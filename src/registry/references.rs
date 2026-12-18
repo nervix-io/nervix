@@ -212,6 +212,9 @@ impl ConfigurationReferences {
             Model::Reingestor(reingestor) => {
                 self.name_route_parametrizers(&reingestor.output_routes);
             }
+            Model::Deduplicator(deduplicator) => {
+                self.name(ModelKind::Schema, &deduplicator.deduplicate_on.schema);
+            }
             Model::Emitter(emitter) => self.name_emitter_destination(emitter),
             Model::Placement(placement) => self.name_placement_members(&placement.rule),
             Model::Generator(_)
@@ -219,7 +222,6 @@ impl ConfigurationReferences {
             | Model::Inferencer(_)
             | Model::WasmProcessor(_)
             | Model::Junction(_)
-            | Model::Deduplicator(_)
             | Model::Reorderer(_)
             | Model::WindowProcessor(_)
             | Model::Schema(_)
