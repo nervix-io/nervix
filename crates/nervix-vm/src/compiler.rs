@@ -3645,7 +3645,7 @@ fn fold_builtin_call(function: &FunctionName, args: &[FoldedValue]) -> Option<Fo
         | FunctionName::Array
         | FunctionName::Vec
         | FunctionName::Overlap
-        | FunctionName::Slice
+        | FunctionName::ListRange
         | FunctionName::Min
         | FunctionName::Max
         | FunctionName::Mean
