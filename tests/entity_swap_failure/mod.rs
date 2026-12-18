@@ -190,6 +190,32 @@ async fn when_entity_swap_is_released_from_replacement_pause(
         .release_entity_swap_replacement_pause(&target.node, &target.domain);
 }
 
+#[then(
+    expr = "the entity swap in domain {string} on node {string} stays before its replacement \
+            pause for {string}"
+)]
+async fn then_entity_swap_stays_before_replacement_pause(
+    world: &mut ScenarioWorld,
+    domain: String,
+    node: String,
+    duration: String,
+) {
+    let target = SwapTarget::new(world, &domain, &node);
+    let duration =
+        nervix_models::parse_duration_text(&duration).expect("the observation has a duration");
+    let reached = nervix_primitives::time::timeout(
+        duration,
+        world
+            .fault_injection
+            .wait_for_entity_swap_replacement_pause(&target.node, &target.domain),
+    )
+    .await;
+    assert!(
+        reached.is_err(),
+        "the retry reached the reader's replacement before the ingestor finished its request"
+    );
+}
+
 #[given(
     expr = "the rebind of {word} {string} in domain {string} on node {string} pauses once its \
             placement is bound"

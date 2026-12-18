@@ -326,6 +326,7 @@ mod session_tls;
 mod standalone_transaction;
 mod start_placement;
 mod storage_keys;
+mod storage_keys_metadata;
 mod store_encodings;
 mod subscription_restoration;
 mod unit_stops;
@@ -938,6 +939,8 @@ struct ScenarioWorld {
     storage_key_tokens: storage_keys::DerivedTokens,
     /// A data key wrapped under a customer's derived key, with its root.
     storage_key_wrapped: storage_keys::DerivedWrapped,
+    /// The directory, keys and CLI runs of a scenario that provisions a metadata secret offline.
+    metadata_provisioning: Option<storage_keys_metadata::MetadataProvisioning>,
 }
 
 impl fmt::Debug for ScenarioWorld {
@@ -1786,6 +1789,47 @@ fn when_controlled_nats_endpoint_holds_after(world: &mut ScenarioWorld, publishe
 #[when(expr = "the controlled NATS endpoint sends each connected client a message of {int} bytes")]
 fn when_controlled_nats_endpoint_sends_message(world: &mut ScenarioWorld, bytes: usize) {
     controlled_nats_endpoint(world).send_each_client_a_message(bytes);
+}
+
+/// Each client connected through the endpoint receives an updated `INFO`, the greeting it saw
+/// announcing a `max_payload` of `bytes`, as a server that announces a new limit on an open
+/// connection.
+#[when(
+    expr = "the controlled NATS endpoint sends each connected client an updated INFO announcing a \
+            maximum of {int} bytes"
+)]
+fn when_controlled_nats_endpoint_sends_info(world: &mut ScenarioWorld, bytes: u32) {
+    controlled_nats_endpoint(world).send_each_client_an_info(bytes);
+}
+
+/// A client that stopped opens no further connection through the endpoint. That connection must
+/// never arrive, so the window only strengthens the assertion.
+#[then(expr = "the controlled NATS endpoint accepts no further connection within {string}")]
+async fn then_controlled_nats_endpoint_accepts_no_further_connection(
+    world: &mut ScenarioWorld,
+    window: String,
+) {
+    let window = parse_duration_text(&window)
+        .unwrap_or_else(|error| panic!("the window '{window}' is invalid: {error}"));
+    let endpoint = controlled_nats_endpoint(world);
+    let accepted = endpoint.accepted();
+    let Some(beyond) = accepted.checked_add(1) else {
+        panic!("the controlled NATS endpoint cannot be held to {accepted} connections");
+    };
+    if nervix_primitives::time::timeout(window, endpoint.accepted_at_least(beyond))
+        .await
+        .is_ok()
+    {
+        panic!(
+            "the controlled NATS endpoint accepted connection {beyond} within {}, expected no \
+             more than {accepted}",
+            humantime::format_duration(window)
+        );
+    }
+    append_cucumber_log_line(&format!(
+        "the controlled NATS endpoint accepted no connection beyond {accepted} within {}",
+        humantime::format_duration(window)
+    ));
 }
 
 #[when("the controlled NATS endpoint drops replies after its next publish")]
@@ -15689,6 +15733,7 @@ async fn then_runtime_installation_is_paused(world: &mut ScenarioWorld, node_id:
 #[when(expr = "runtime installation on node {string} is released")]
 async fn when_runtime_installation_is_released(world: &mut ScenarioWorld, node_id: String) {
     let node_id = expand_placeholders(world, &node_id);
+    world.background_plexus_unblocked_at = Some(Instant::now());
     world
         .fault_injection
         .release_runtime_installation_pause(&crate::common::cluster::node_name(&node_id));
@@ -18040,6 +18085,53 @@ async fn given_https_listener_installation_failure(world: &mut ScenarioWorld, no
     world
         .fault_injection
         .fail_next_https_listener_installation_on(crate::common::cluster::node_name(&node_id));
+}
+
+/// Holds the next command on `node_id` that confirms its HTTPS listeners just before it reads any
+/// listener's installation, so the scenario can change the cluster between the command's runtime
+/// readiness and its confirmation.
+#[given(expr = "the next HTTPS listener confirmation on node {string} pauses")]
+async fn given_https_listener_confirmation_pauses(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .pause_https_listener_confirmation_on(crate::common::cluster::node_name(&node_id));
+}
+
+#[then(expr = "within {string} the HTTPS listener confirmation pause on node {string} is reached")]
+async fn then_https_listener_confirmation_pause_is_reached(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let bound = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    nervix_primitives::time::timeout(
+        bound,
+        world
+            .fault_injection
+            .wait_for_https_listener_confirmation_pause(&crate::common::cluster::node_name(
+                &node_id,
+            )),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "no command on node '{node_id}' reached its HTTPS listener confirmation in {duration}"
+        )
+    });
+}
+
+#[when(expr = "the HTTPS listener confirmation pause on node {string} is released")]
+async fn when_https_listener_confirmation_pause_is_released(
+    world: &mut ScenarioWorld,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    world.background_plexus_unblocked_at = Some(Instant::now());
+    world
+        .fault_injection
+        .release_https_listener_confirmation_pause(&crate::common::cluster::node_name(&node_id));
 }
 
 #[then(expr = "the resource installation pause on node {string} is reached")]

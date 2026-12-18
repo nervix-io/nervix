@@ -286,6 +286,7 @@ async fn ingestor_units_that_take_long_to_stop_are_waited_for_together_until_the
                 shutdown: StdArc::new(shutdown),
                 parametrized: Vec::new(),
                 tasks: vec![slow_task(stopping, &finished)],
+                endpoint_intake: None,
                 domain_offsets: None,
             },
         );

@@ -6,15 +6,16 @@ Feature: An emitter that ends answers only the messages it has not answered
   waits for its other holders.
 
   # A NATS STREAM emitter and an HTTP REQUEST emitter both read the relay an acknowledged endpoint
-  # ingestor writes, and the ingestor's route collects two requests into one batch. The NATS
-  # emitter publishes through an endpoint the scenario controls, which forwards its first publish
-  # and then stops reading: JetStream confirms the first record, the second gets no answer within
-  # ACK TIMEOUT, and the emitter keeps the batch to send the second record again. The HTTP receiver
-  # holds the HTTP emitter's requests. The endpoint then sends the NATS client a message larger
-  # than its receive limit, which stops the NATS emitter with the batch. The second request fails
-  # with it, while the first, which the NATS emitter delivered, waits for the HTTP emitter and
-  # succeeds once that emitter delivers it. Everything runs on one node, so both emitters hold
-  # shares of the same acknowledgement.
+  # ingestor writes, and the ingestor's route collects two requests into one batch. The NATS emitter
+  # publishes through an endpoint the scenario controls, which announces the client's own 64 KiB
+  # receive limit as the server's max_payload, so the client accepts the server, and which forwards
+  # its first publish and then stops reading: JetStream confirms the first record, the second gets
+  # no answer within ACK TIMEOUT, and the emitter keeps the batch to send the second record again.
+  # The HTTP receiver holds the HTTP emitter's requests. The endpoint then sends the NATS client a
+  # message larger than its receive limit, which stops the NATS emitter with the batch. The second
+  # request fails with it, while the first, which the NATS emitter delivered, waits for the HTTP
+  # emitter and succeeds once that emitter delivers it. Everything runs on one node, so both
+  # emitters hold shares of the same acknowledgement.
   Scenario Outline: An emitter its client stopped fails only the messages it had not delivered on <cluster_size> nodes
     Given NATS is running
     And a NATS endpoint the scenario controls is configured
@@ -28,7 +29,8 @@ Feature: An emitter that ends answers only the messages it has not answered
       """
     And NATS JetStream stream "ended_{{test_id}}" exists for subject "ended_out_{{test_id}}"
     And client "observer" is connected to the leader node
-    When these Plexus commands are executed on the leader node
+    When the controlled NATS endpoint forwards with an advertised maximum of 65536 bytes
+    And these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event ( id STRING );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( id string );

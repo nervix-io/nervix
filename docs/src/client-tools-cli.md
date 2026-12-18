@@ -136,7 +136,8 @@ nervix-cli --connect-timeout 30s --request-timeout 3m --retry-timeout 5m --retry
 
 The client runs in one of these modes. A subcommand takes precedence over the other modes:
 
-1. **A subcommand**, such as `subscribe`, `domain-clock`, `backup`, `restore`, or `drain-node`.
+1. **A subcommand**, such as `subscribe`, `domain-clock`, `backup`, `restore`, `drain-node`, or
+   `storage-keys metadata`.
 2. **`--suggest`**, which prints completion candidates as JSON and exits; see [Completion](#completion).
 3. **`--command`**, which submits Plexus, prints the result, and exits. A single supported
    inspection with `FORMAT JSON` reserves stdout for its typed JSON report; see
@@ -161,7 +162,7 @@ never from the text it printed:
 | `1` | It failed: the server reported that a statement failed, a subscription or an upload was refused, a statement was refused before it was sent, or the CLI could not connect, authenticate, or obtain an answer to a request that changed nothing. |
 | `2` | The arguments were invalid. |
 | `3` | An outcome did not arrive: a command or an upload may have taken effect and its outcome is not known yet, or a completed `BACKUP` did not download its archive. The CLI printed the execution reference or upload identity that recovers it; see [Uncertain Outcomes](#uncertain-outcomes). |
-| `130` | Ctrl-C cancelled the command before the server admitted it, so it changed nothing; see [Interrupting A Statement](#interrupting-a-statement). |
+| `130` | Ctrl-C cancelled the command before the server admitted it, or a `storage-keys metadata` command before its document was complete, so it changed nothing; see [Interrupting A Statement](#interrupting-a-statement). |
 
 A command of several statements takes the status of its worst statement: an unknown outcome over a
 failure, and a failure over a completion. The REPL reports each statement's outcome as it ends and
@@ -811,6 +812,22 @@ retries the units it still owns.
 The subcommand exits with status `1` for that failed outcome, even when some units moved; a
 completed drain exits `0`, and an outcome that is not known yet exits `3` with its execution
 reference.
+
+## Preparing The Metadata Secret
+
+```bash
+nervix-cli storage-keys metadata generate --config providers.json --provider site --key metadata --output metadata.json
+nervix-cli storage-keys metadata wrap --config providers.json --provider site --key metadata --input-file metadata.secret --output metadata.json
+nervix-cli storage-keys metadata rewrap --config providers.json --input metadata.json --provider site --key metadata-2027 --output next.json
+```
+
+These subcommands prepare a deployment's metadata secret offline: `generate` makes a fresh one,
+`wrap` protects one read from a file, and `rewrap` moves the exact same secret under another
+wrapping key. They contact no server and need no license, so they work before a cluster exists.
+Each writes one wrapped document, readable only by its owner, and refuses an existing output unless
+`--replace` is given. Ctrl-C before the document is complete cancels the command with status `130`
+and writes nothing. [Protecting The Metadata Secret](storage-keys.md#protecting-the-metadata-secret)
+describes the providers configuration, the document and every refusal.
 
 ## Shell Completions
 
