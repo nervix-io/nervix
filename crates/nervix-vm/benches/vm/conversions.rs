@@ -33,11 +33,21 @@ fn fails(row: usize, failing: bool) -> bool {
     failing && row % FAILING_ROW_PERIOD == FAILING_ROW_PERIOD - 1
 }
 
+/// The row of every [`NULL_ROW_PERIOD`] rows that is null, in a case with or without failing rows.
+const NULL_ROW: usize = 30;
+
+/// How many rows hold one null.
+const NULL_ROW_PERIOD: usize = 32;
+
+// A null row is never a failing row, so a case with failing rows has the same nulls as one without.
+const _: () = assert!(NULL_ROW % FAILING_ROW_PERIOD != FAILING_ROW_PERIOD - 1);
+const _: () = assert!(NULL_ROW_PERIOD.is_multiple_of(FAILING_ROW_PERIOD));
+
 /// `rows` rows of every operand type. Every 32nd row is null. With `failing`, one row in sixteen
 /// holds a value no conversion below accepts: an integer above `U8`, a float with a fraction and
 /// beyond `F32`, and text that reads as nothing.
 fn conversion_batch(rows: usize, failing: bool) -> TypedBatch {
-    let null = |row: usize| row % 32 == 31 && !fails(row, failing);
+    let null = |row: usize| row % NULL_ROW_PERIOD == NULL_ROW;
     let integer = Int64Array::from_iter((0..rows).map(|row| {
         if null(row) {
             return None;

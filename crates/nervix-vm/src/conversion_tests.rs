@@ -1643,14 +1643,14 @@ fn reads_as_float(text: &str) -> bool {
 }
 
 /// Every generated decimal text reads as `F64` and `F32` exactly as an independent reader does: the
-/// accepted text an independent pattern recognizes, the closest value `lexical-core` reads, bit for
-/// bit, and a number that does not fit where that value is an infinity or a zero the text does not
-/// write.
+/// accepted text an independent pattern recognizes, the closest value the standard library's reader
+/// reads, bit for bit, and a number that does not fit where that value is an infinity or a zero the
+/// text does not write.
 #[test]
 fn bolero_float_text_reads_match_an_independent_reader() {
     fn check<F>(text: &str, read: Result<F, TextDefect>)
     where
-        F: lexical_core::FromLexical + Copy + std::fmt::Debug + Into<f64>,
+        F: std::str::FromStr + Copy + std::fmt::Debug + Into<f64>,
     {
         if !reads_as_float(text) {
             assert_eq!(
@@ -1660,9 +1660,10 @@ fn bolero_float_text_reads_match_an_independent_reader() {
             );
             return;
         }
-        let reference: f64 = lexical_core::parse::<F>(text.as_bytes())
-            .expect("the independent reader reads the accepted text")
-            .into();
+        let Ok(reference) = text.parse::<F>() else {
+            panic!("the independent reader reads the accepted text {text:?}");
+        };
+        let reference: f64 = reference.into();
         let writes_nonzero = text
             .split(['e', 'E'])
             .next()

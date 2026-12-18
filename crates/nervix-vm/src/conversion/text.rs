@@ -28,7 +28,6 @@
 use std::{
     fmt::{self, Write as _},
     num::NonZeroUsize,
-    str::FromStr,
 };
 
 use arrow_array::{
@@ -39,7 +38,9 @@ use arrow_array::{
         TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
     },
 };
-use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, NullBuffer};
+use arrow_buffer::{
+    ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, NullBuffer, ScalarBuffer,
+};
 use chrono::{
     DateTime,
     format::{Item, StrftimeItems},
@@ -70,12 +71,23 @@ pub(crate) enum TextDefect {
 }
 
 /// Whether `text` is written as an integer: an optional `+` or `-` and one or more decimal digits,
-/// and nothing else. The standard reader reports a number too large for its type as soon as its
-/// digits overflow, before it reaches a character that is no digit, so the written form is checked
-/// first and a refusal of a text written as an integer means only that the number does not fit.
+/// and nothing else.
 fn writes_an_integer(text: &str) -> bool {
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
     !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Why the standard reader refused `text` as an integer. It reads exactly an optional sign and
+/// decimal digits, so a text it reads needs no check of its form, and a refused text written that
+/// way holds a number outside the type's range. The form is checked only after a refusal, because
+/// the reader reports an overflow as soon as its digits overflow, before it reaches a later
+/// character that is no digit.
+fn integer_refusal(text: &str) -> TextDefect {
+    if writes_an_integer(text) {
+        TextDefect::DoesNotFit
+    } else {
+        TextDefect::Unreadable
+    }
 }
 
 /// A type `PARSE` reads from text.
@@ -94,10 +106,7 @@ macro_rules! signed_integer_text {
                 const READER: TextReader = TextReader::Integer;
 
                 fn read_text(text: &str) -> Result<Self, TextDefect> {
-                    if !writes_an_integer(text) {
-                        return Err(TextDefect::Unreadable);
-                    }
-                    text.parse::<Self>().map_err(|_| TextDefect::DoesNotFit)
+                    text.parse::<Self>().map_err(|_| integer_refusal(text))
                 }
             }
         )+
@@ -106,6 +115,19 @@ macro_rules! signed_integer_text {
 
 signed_integer_text!(i8, i16, i32, i64);
 
+/// The zero a refused `text` writes as a negative zero, or why it does not read as an unsigned
+/// integer. The standard reader refuses a minus sign for an unsigned type, and a negative number is
+/// still an integer, which an unsigned type cannot hold unless it is zero.
+fn unsigned_refusal<U: From<u8>>(text: &str) -> Result<U, TextDefect> {
+    if let Some(digits) = text.strip_prefix('-')
+        && !digits.is_empty()
+        && digits.bytes().all(|byte| byte == b'0')
+    {
+        return Ok(U::from(0));
+    }
+    Err(integer_refusal(text))
+}
+
 macro_rules! unsigned_integer_text {
     ($($integer:ty),+ $(,)?) => {
         $(
@@ -113,19 +135,10 @@ macro_rules! unsigned_integer_text {
                 const READER: TextReader = TextReader::Integer;
 
                 fn read_text(text: &str) -> Result<Self, TextDefect> {
-                    if !writes_an_integer(text) {
-                        return Err(TextDefect::Unreadable);
+                    match text.parse::<Self>() {
+                        Ok(value) => Ok(value),
+                        Err(_) => unsigned_refusal(text),
                     }
-                    // The standard reader refuses a minus sign for an unsigned type. A negative
-                    // number is still an integer, which an unsigned type cannot hold unless it is
-                    // zero.
-                    let Some(digits) = text.strip_prefix('-') else {
-                        return text.parse::<Self>().map_err(|_| TextDefect::DoesNotFit);
-                    };
-                    if digits.bytes().all(|byte| byte == b'0') {
-                        return Ok(0);
-                    }
-                    Err(TextDefect::DoesNotFit)
                 }
             }
         )+
@@ -135,7 +148,7 @@ macro_rules! unsigned_integer_text {
 unsigned_integer_text!(u8, u16, u32, u64);
 
 /// A float type `PARSE` reads from text.
-trait FloatText: FromStr + Copy {
+trait FloatText: lexical_core::FromLexical + Copy {
     fn is_infinite(self) -> bool;
     fn is_zero(self) -> bool;
 }
@@ -160,13 +173,28 @@ impl FloatText for f64 {
     }
 }
 
-/// The closest float of type `F` that `text` writes. The standard reader rounds the checked
-/// digits to the closest value and returns an infinity or zero beyond the type's range, which
-/// this reader refuses unless the text writes an infinity or a zero itself.
+/// The closest float of type `F` that `text` writes. `lexical-core`, the reader Arrow's own
+/// parsing used, reads exactly the published grammar, rounds the digits to the closest value and
+/// returns an infinity or zero beyond the type's range, which [`read_extreme_float`] refuses unless
+/// the text writes an infinity or a zero itself.
 fn read_float<F: FloatText>(text: &str) -> Result<F, TextDefect> {
-    let Ok(value) = text.parse::<F>() else {
+    let Ok(value) = lexical_core::parse::<F>(text.as_bytes()) else {
         return Err(TextDefect::Unreadable);
     };
+    // An infinity or a zero is rare, so its check stays out of the loop that reads every text,
+    // which the compiler then keeps as tight as a read without it.
+    if value.is_infinite() || value.is_zero() {
+        return read_extreme_float(text, value);
+    }
+    Ok(value)
+}
+
+/// `value`, the infinity or zero the reader returned for `text`, or why `text` does not fit: the
+/// reader returns an infinity for a finite number too large for the type and a zero for a nonzero
+/// number too small for it.
+#[cold]
+#[inline(never)]
+fn read_extreme_float<F: FloatText>(text: &str, value: F) -> Result<F, TextDefect> {
     if value.is_infinite() && !writes_an_infinity(text) {
         return Err(TextDefect::DoesNotFit);
     }
@@ -325,39 +353,86 @@ fn unreadable(reader: TextReader, text: &str, disclosure: Disclosure) -> Convers
     }
 }
 
-/// The values every text of `values` reads as, a default value and a failure for each text that
-/// does not read, and the input's validity.
+/// The values every text of `values` reads as, with a default value for each text that does not
+/// read, and those texts. `failed` is `None` when every text read.
 struct ReadValues<N> {
     values: Vec<N>,
-    failed: BooleanBuffer,
+    failed: Option<BooleanBuffer>,
 }
 
-impl<N: Default> ReadValues<N> {
+impl<N: Copy + Default> ReadValues<N> {
     fn of(values: &StringArray, read: impl Fn(&str) -> Result<N, TextDefect>) -> Self {
-        let mut converted = Vec::with_capacity(values.len());
-        let mut failed = BooleanBufferBuilder::new(values.len());
-        for text in values {
-            let Some(text) = text else {
-                converted.push(N::default());
-                failed.append(false);
-                continue;
-            };
-            match read(text) {
-                Ok(value) => {
-                    converted.push(value);
-                    failed.append(false);
+        let rows = values.len();
+        // Every row starts at the default, which a null row and a failed row keep, so only the
+        // texts present are read, one by one through the validity bitmap.
+        let mut converted = vec![N::default(); rows];
+        // A failure is rare, so the bitmap of failures is built only once a text fails, and a
+        // batch whose every text reads pays for none.
+        let mut failed: Option<BooleanBufferBuilder> = None;
+        let mut read_row = |row: usize, slot: &mut N| match read(values.value(row)) {
+            Ok(value) => *slot = value,
+            Err(_) => failed
+                .get_or_insert_with(|| no_failures(rows))
+                .set_bit(row, true),
+        };
+        match values.nulls() {
+            Some(nulls) => {
+                for row in nulls.valid_indices() {
+                    read_row(row, &mut converted[row]);
                 }
-                Err(_) => {
-                    converted.push(N::default());
-                    failed.append(true);
+            }
+            None => {
+                for (row, slot) in converted.iter_mut().enumerate() {
+                    read_row(row, slot);
                 }
             }
         }
         Self {
             values: converted,
-            failed: failed.finish(),
+            failed: failed.map(|mut failures| failures.finish()),
         }
     }
+
+    /// The values read as a column of `T`, null where the input is null or its text failed, with
+    /// the default beneath each, and the rows that failed. Only the texts present were read, so
+    /// every failed row is valid in the input and needs no restriction to the valid rows.
+    fn into_column<T>(
+        self,
+        nulls: Option<&NullBuffer>,
+    ) -> (PrimitiveArray<T>, Option<BooleanBuffer>)
+    where
+        T: ArrowPrimitiveType<Native = N>,
+        N: ArrowNativeType,
+    {
+        let values = ScalarBuffer::from(self.values);
+        let Some(failed) = self.failed else {
+            return (PrimitiveArray::new(values, nulls.cloned()), None);
+        };
+        let read = !&failed;
+        let valid = match nulls {
+            Some(nulls) => nulls.inner() & &read,
+            None => read,
+        };
+        let column = PrimitiveArray::new(values, Some(NullBuffer::new(valid)));
+        (column, Some(failed))
+    }
+
+    /// The values read, as lanes whose failures are a bitmap of every row even when no text
+    /// failed.
+    fn into_lanes(self) -> Lanes<N> {
+        let rows = self.values.len();
+        let failed = self
+            .failed
+            .unwrap_or_else(|| BooleanBuffer::new_unset(rows));
+        Lanes::from_values(self.values, failed)
+    }
+}
+
+/// A bitmap of `rows` rows none of which has failed yet.
+fn no_failures(rows: usize) -> BooleanBufferBuilder {
+    let mut failures = BooleanBufferBuilder::new(rows);
+    failures.append_n(rows, false);
+    failures
 }
 
 fn read_numbers<T>(values: &StringArray) -> Converted
@@ -367,24 +442,28 @@ where
     TypedArray: From<PrimitiveArray<T>>,
 {
     let read = ReadValues::of(values, T::Native::read_text);
-    Converted::of_values::<T>(read.values, read.failed, values.nulls())
+    let (column, failed) = read.into_column::<T>(values.nulls());
+    Converted {
+        column: column.into(),
+        failed,
+    }
 }
 
 fn read_booleans(values: &StringArray) -> Converted {
     let read = ReadValues::of(values, bool::read_text);
     // A failed text holds `false`, the default of `BOOL`, beneath its null.
     let trues = BooleanBuffer::from(read.values);
-    if read.failed.count_set_bits() == 0 {
+    let Some(failed) = read.failed else {
         return Converted::unfailed(BooleanArray::new(trues, values.nulls().cloned()));
-    }
-    let converted = !&read.failed;
+    };
+    let converted = !&failed;
     let valid = match values.nulls() {
         Some(nulls) => nulls.inner() & &converted,
         None => converted,
     };
     Converted {
         column: TypedArray::Boolean(BooleanArray::new(trues, Some(NullBuffer::new(valid)))),
-        failed: Some(read.failed),
+        failed: Some(failed),
     }
 }
 
@@ -392,7 +471,7 @@ fn read_instants(values: &StringArray) -> Converted {
     let read = ReadValues::of(values, |text| {
         Instant::read_text(text).map(|instant| instant.0)
     });
-    let lanes = Lanes::from_values(read.values, read.failed);
+    let lanes = read.into_lanes();
     utc_instants(Checked::<TimestampNanosecondType>::from_lanes(
         lanes,
         values.nulls().cloned(),

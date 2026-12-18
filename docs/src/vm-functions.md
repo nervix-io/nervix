@@ -902,9 +902,9 @@ cases:
   ranges, the kernels and the reasons of every `CAST` and `PARSE`, for scalars, list elements and
   constants, by the rules the reference's [Conversions](./filter-map-functions.md#conversions)
   tables give. Numeric kernels reuse the checked lanes; text is written through the bounded
-  column builder. Turning checked digits into the closest float stays with the standard
-  library's reader, integer text is written by `itoa`, and RFC 3339 instants are read and
-  written by chrono; the module checks each result's range.
+  column builder. Turning checked digits into the closest float stays with `lexical-core`, the
+  reader Arrow's parsing used, integer text is written by `itoa`, and RFC 3339 instants are read
+  and written by chrono; the module checks each result's range.
 - **UTC `date_part`.** It reads the column as a zoneless timestamp, so Arrow does not convert every
   lane through an offset.
 

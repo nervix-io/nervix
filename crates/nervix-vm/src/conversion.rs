@@ -35,16 +35,13 @@
 use std::{fmt, num::NonZeroUsize};
 
 use arrow_array::{ArrowPrimitiveType, PrimitiveArray};
-use arrow_buffer::{BooleanBuffer, NullBuffer};
+use arrow_buffer::BooleanBuffer;
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 
 use crate::{
-    batch::TypedArray,
-    cast::ConversionKind,
-    error::RuntimeError,
-    ir::RegisterType,
-    numeric::{Checked, Lanes},
+    batch::TypedArray, cast::ConversionKind, error::RuntimeError, ir::RegisterType,
+    numeric::Checked,
 };
 
 mod numbers;
@@ -338,21 +335,6 @@ impl Converted {
             column: checked.column.into(),
             failed: checked.failed.into_bitmap(),
         }
-    }
-
-    /// The column of `values` and `failed`, a value for each row of an input with `nulls`: a row
-    /// is null where the input is and where it failed, and only a row holding a value can fail.
-    fn of_values<T>(
-        values: Vec<T::Native>,
-        failed: BooleanBuffer,
-        nulls: Option<&NullBuffer>,
-    ) -> Self
-    where
-        T: ArrowPrimitiveType,
-        TypedArray: From<PrimitiveArray<T>>,
-    {
-        let lanes = Lanes::from_values(values, failed);
-        Self::checked(Checked::<T>::from_lanes(lanes, nulls.cloned()))
     }
 
     /// The rows whose value did not convert, which are null in the column. `None` when every value

@@ -30,6 +30,7 @@ indexmap = { workspace = true }
 itoa = { workspace = true }
 jiff = { workspace = true }
 jiff-tzdb = { workspace = true }
+lexical-core = { workspace = true }
 md5 = { workspace = true }
 meticulous = { workspace = true }
 nervix-approx-into = { workspace = true }
@@ -57,7 +58,6 @@ xxhash-rust = { workspace = true }
 bolero = { workspace = true }
 criterion = { workspace = true }
 fastrand = { workspace = true }
-lexical-core = { workspace = true }
 nervix-arbitrary = { workspace = true }
 nervix-plexus = { workspace = true }
 nonzero_ext = { workspace = true }

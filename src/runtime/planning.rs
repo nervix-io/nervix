@@ -1178,11 +1178,9 @@ fn bind_processor_template_programs(
                         &processor.processor,
                         correlate_where,
                         left_relays,
-                        left_schema.arrow_schema(),
-                        left_schema.vm_sensitivity(),
+                        left_schema,
                         right_relays,
-                        right_schema.arrow_schema(),
-                        right_schema.vm_sensitivity(),
+                        right_schema,
                         runtime_udf_compile_options(
                             udfs,
                             VmCompileOptions {

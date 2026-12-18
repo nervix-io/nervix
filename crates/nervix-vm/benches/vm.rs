@@ -680,8 +680,10 @@ fn compile_float_arithmetic() -> Arc<CompiledProgram> {
 }
 
 fn compile_nullable_casts() -> Arc<CompiledProgram> {
+    // The whole numbers of `divisor` convert to `I64`, so this measures the conversion kernels over
+    // nullable columns; the conversion benchmarks measure rows that fail.
     let program = parse_program(
-        "SET left_int = CAST::<I64>(input.left), right_f32 = CAST::<F32>(input.right)",
+        "SET left_int = CAST::<I64>(input.divisor), right_f32 = CAST::<F32>(input.right)",
     )
     .expect("benchmark program must parse");
     compile_program_with_options_for_bindings(

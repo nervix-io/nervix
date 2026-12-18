@@ -1269,6 +1269,7 @@ mod tests {
             emitter: &emitter,
             mapping: &mapping,
             input_schema: input_schema().arrow_schema(),
+            input_sensitivity: input_schema().vm_sensitivity(),
             udfs: None,
         })
         .expect("the test VALUES mapping should compile")
