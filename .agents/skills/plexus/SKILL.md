@@ -1112,6 +1112,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `HTTP ENDPOINT And WEBSOCKETS ENDPOINT` for the declarations and optional signaling clause.
   Write every ingestor's `MODE`, using `MODE NO ACK` where nothing waits on an
   acknowledgement and only the modes `Ingestors` → `Delivery Modes` lists for that entity.
+  For a sender deciding whether to retry an interrupted HTTP request, read the endpoint response
+  contract in the same `Ingestors` chapter. An unknown outcome can include records that reached
+  the graph.
 - Write external names as string literals spelled exactly as the external system names them:
   topics, consumer groups, subscriptions, queues, channels, subjects, queue groups, and MQTT topic
   filters, within the rules in `Ingestors` → `External Names`. Keep Nervix references such as

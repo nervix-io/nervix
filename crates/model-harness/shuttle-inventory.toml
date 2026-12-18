@@ -304,6 +304,7 @@ checks = [
   "runtime::endpoint_route_table::shuttle_tests::shuttle_endpoint_a_source_that_ends_while_its_stop_is_called_off_is_never_published_again",
   "runtime::endpoint_route_table::shuttle_tests::shuttle_endpoint_a_stopping_domains_withdrawal_keeps_the_intake_a_retained_request_borrowed",
   "runtime::endpoint_route_table::shuttle_tests::shuttle_endpoint_domain_teardown_ends_intake_even_when_a_request_retains_the_table",
+  "runtime::endpoint_route_table::shuttle_tests::shuttle_endpoint_graceful_unbind_waits_for_the_handoff_of_its_own_intake",
   "runtime::endpoint_route_table::shuttle_tests::shuttle_endpoint_publication_keeps_every_route_of_a_domain_in_one_revision",
   "runtime::endpoint_route_table::shuttle_tests::shuttle_endpoint_unbind_fences_retained_requests_and_preserves_a_concurrent_replacement",
   "runtime::entity_gate::shuttle_tests::shuttle_a_failed_engagement_wakes_every_waiter_with_its_failure",
