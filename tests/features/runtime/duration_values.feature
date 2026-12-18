@@ -25,6 +25,8 @@ Feature: Duration values
         second_step DURATION OPTIONAL,
         longest_step DURATION OPTIONAL,
         later_steps <duration_list>,
+        third_step <duration_list>,
+        upper_bound <duration_list>,
         all_steps <duration_list>,
         quick BOOL,
         bounded BOOL,
@@ -61,7 +63,9 @@ Feature: Duration values
               first_step = first(output.steps),
               second_step = nth(output.steps, 1),
               longest_step = max(output.steps),
-              later_steps = slice(output.steps, 1, 2),
+              later_steps = list_range(output.steps, 1, 2),
+              third_step = list_range(output.steps, 2, 1),
+              upper_bound = list_range(output.bounds, 1, 9223372036854775807),
               all_steps = concat(output.steps, vec(1500ms)),
               quick = output.wait < 1m,
               bounded = coalesce(output.retry, 5s) BETWEEN 1s AND 10s,
@@ -88,7 +92,7 @@ Feature: Duration values
       """
     Then within "30s" the relay subscription receives payloads containing all fragments
       """
-      key={"tenant":"acme"} | "id":"a1" | "wait":"30s" | "steps":["1s","1s 500ms","2m"] | "bounds":["1d","1d 12h"] | "step_count":3 | "first_step":"1s" | "second_step":"1s 500ms" | "longest_step":"2m" | "later_steps":["1s 500ms","2m"] | "all_steps":["1s","1s 500ms","2m","1s 500ms"] | "quick":true | "bounded":true | "listed":true | "has_step":true | "changed":false | "floor":"1m" | "clamped":"1m"
+      key={"tenant":"acme"} | "id":"a1" | "wait":"30s" | "steps":["1s","1s 500ms","2m"] | "bounds":["1d","1d 12h"] | "step_count":3 | "first_step":"1s" | "second_step":"1s 500ms" | "longest_step":"2m" | "later_steps":["1s 500ms","2m"] | "third_step":["2m"] | "upper_bound":["1d 12h"] | "all_steps":["1s","1s 500ms","2m","1s 500ms"] | "quick":true | "bounded":true | "listed":true | "has_step":true | "changed":false | "floor":"1m" | "clamped":"1m"
       key={"tenant":"beta"} | "id":"b1" | "wait":"1h 30m" | "quick":false | "bounded":true | "listed":false | "changed":true | "floor":"1h 30m" | "clamped":"1h" | "unless_default":"1h 30m"
       key={"tenant":"acme"} | "id":"a2" | "wait":"30s" | "retry":"250ms" | "bounded":false | "listed":true
       key={"tenant":"beta"} | "id":"b2" | "wait":"30s" | "quick":true | "bounded":true

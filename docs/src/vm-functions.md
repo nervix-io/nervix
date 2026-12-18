@@ -1096,7 +1096,7 @@ The reference owns each family's contract. These notes describe its implementati
   - Search, capture, and normalization are described [above](#operations-that-do-not-reduce-to-simd).
   - Only NFC normalization exists.
 - **Arrays and vectors.** `ListColumn` reads a variable list's offsets or a fixed list's width.
-  - Construction and `concat` use Arrow `interleave`. `slice` builds indices for one `take`.
+  - Construction and `concat` use Arrow `interleave`. `list_range` builds indices for one `take`.
   - `ListElements` in the catalog decides, when the call is compiled, which functions reject
     nested elements, so no batch reaches a kernel with an element type it cannot read.
   - `list_reshape` resolves positive literal dimensions at lowering and validates their product

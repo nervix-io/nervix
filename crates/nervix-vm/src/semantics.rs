@@ -358,7 +358,7 @@ pub enum BuiltinLowering {
     VecConstruct,
     EmptyVec(DataType),
     Overlap,
-    Slice,
+    ListRange,
     ListMin,
     ListMax,
     Mean,
@@ -936,7 +936,7 @@ pub const fn builtin_arm_execution(lowering: &BuiltinLowering) -> ArmExecution {
         | BuiltinLowering::VecConstruct
         | BuiltinLowering::EmptyVec(_)
         | BuiltinLowering::Overlap
-        | BuiltinLowering::Slice
+        | BuiltinLowering::ListRange
         | BuiltinLowering::ListMin
         | BuiltinLowering::ListMax
         | BuiltinLowering::Mean
@@ -1099,7 +1099,7 @@ pub const fn builtin_semantics_for_lowering(lowering: &BuiltinLowering) -> Opera
         | BuiltinLowering::VecConstruct
         | BuiltinLowering::EmptyVec(_)
         | BuiltinLowering::Overlap
-        | BuiltinLowering::Slice
+        | BuiltinLowering::ListRange
         | BuiltinLowering::ListMin
         | BuiltinLowering::ListMax
         | BuiltinLowering::First
@@ -1780,7 +1780,7 @@ fn builtin_output_type(
                 Ok(DataType::Float64)
             }
         }
-        BuiltinLowering::Slice => {
+        BuiltinLowering::ListRange => {
             require_builtin_arity_exact(function, arg_types, 3, span.clone())?;
             let element =
                 list_element_type(function, &arg_types[0], ListElements::Any, span.clone())?;
