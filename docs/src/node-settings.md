@@ -150,7 +150,9 @@ bound, not the table, bounds what a request carries.
 HTTP/2 flow control counts the bytes DATA frames carry, not the frames, so a client sending tiny
 frames would cost the listener far more memory than its window. Every nonempty DATA frame shorter
 than 256 bytes therefore counts its shortfall from 256 bytes against the connection's data frame
-budget until the listener reads it, and larger frames give budget back. The budget is
+budget until the listener reads it, and larger frames give budget back. A frame the listener
+discards rather than holds, for a stream it reset or whose request its service stopped reading,
+costs the budget nothing, however many arrive. The budget is
 `--client-session-grpc-server-data-frame-budget-permille` thousandths of `--client-session-grpc-server-connection-receive-window-bytes`, 512 KiB at the
 defaults, and a client that exceeds it is disconnected with `ENHANCE_YOUR_CALM`. Because the budget
 is a share of the window, the frames a client may fill the window with keep the same average size,
