@@ -819,6 +819,45 @@ Feature: HTTP client ingestion
       | 1            | 413    | destination_limit |
       | 3            | 413    | destination_limit |
 
+  # An answer the arms call OK is data whatever its status: this service answers 404 with a body
+  # that still carries records.
+  @http_polling_responses
+  Scenario Outline: A poll the ON RESPONSE arms call OK is decoded whatever its status on <cluster_size> nodes
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers with
+      """
+      respond 404; body {"user_id":7}
+      """
+    And HTTP receiver "api" answers unscripted requests with "respond 204"
+    And a <cluster_size> node nervix cluster is started
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (user_id I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE HTTP CLIENT source CONFIG {
+        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+      };
+      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET'
+        ON RESPONSE 2xx, 404 OK ON RESPONSE ANY RETRY EVERY 1s
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION event_subscription TO events;
+      START;
+      """
+    Then within "30s" the relay subscription receives a payload
+      """
+      {"user_id":7}
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @http_polling_responses
   Scenario Outline: A poll the ON RESPONSE arms call MISCONFIGURED is shown as misconfigured until the endpoint accepts it on <cluster_size> nodes
     Given HTTP receiver "api" is running
