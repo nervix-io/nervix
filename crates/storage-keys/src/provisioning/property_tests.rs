@@ -9,7 +9,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use uuid::Uuid;
 
 use super::{
-    aws_kms::{AwsKeyId, AwsKmsProvider, AwsRegion, AwsTrust},
+    aws_kms::{AwsKmsProvider, AwsRegion, AwsTrust},
     azure::{AzureAlgorithm, AzureIdentity, AzureKeyId},
     config::{ProviderDeclaration, ProvidersConfig},
     wrapped::{
@@ -167,7 +167,8 @@ struct GeneratedKey {
     name: String,
     source: GeneratedSource,
     remote_number: u64,
-    key_id: Vec<u8>,
+    key_id_first: u8,
+    key_id_rest: Vec<u8>,
 }
 
 impl GeneratedKey {
@@ -175,10 +176,13 @@ impl GeneratedKey {
         format!("metadata-{:016x}", self.remote_number)
     }
 
-    /// The AWS KMS key ID an AWS KMS provider declares the key with: visible ASCII characters.
+    /// The AWS KMS key ID an AWS KMS provider declares the key with: 1 to 2048 visible ASCII
+    /// characters.
     fn key_id(&self) -> String {
         let graphic: Vec<u8> = (b'!'..=b'~').collect();
-        spelled(&self.key_id, &graphic)
+        let mut bytes = vec![self.key_id_first];
+        bytes.extend(self.key_id_rest.iter().take(2047));
+        spelled(&bytes, &graphic)
     }
 }
 
@@ -189,15 +193,38 @@ enum GeneratedRemote {
     Azure(GeneratedAzure),
 }
 
+/// One generated provider. Its kind is drawn first, before the names and keys that can take the
+/// rest of a bounded input, so every kind is generated as often as the local one.
 #[derive(Debug, bolero::TypeGenerator)]
 struct GeneratedProvider {
+    remote: Option<GeneratedRemote>,
     name: String,
     keys: Vec<GeneratedKey>,
-    remote: Option<GeneratedRemote>,
 }
 
-/// The characters an AWS region code is written in.
+/// The characters an AWS region code is written in, and those it begins and ends with.
 const REGION_CHARACTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789-";
+const REGION_FIRST: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
+const REGION_LAST: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+
+/// A region code by construction: a letter, up to 61 letters, digits and hyphens, and a letter or
+/// digit, so every length the rule admits from 2 to its 63-byte bound.
+#[derive(Debug, bolero::TypeGenerator)]
+struct GeneratedRegion {
+    first: u8,
+    middle: Vec<u8>,
+    last: u8,
+}
+
+impl GeneratedRegion {
+    fn text(&self) -> String {
+        let middle: Vec<u8> = self.middle.iter().take(61).copied().collect();
+        let mut text = spelled(&[self.first], REGION_FIRST);
+        text.push_str(&spelled(&middle, REGION_CHARACTERS));
+        text.push_str(&spelled(&[self.last], REGION_LAST));
+        text
+    }
+}
 
 /// Hosts an endpoint can name: AWS KMS's standard, FIPS and VPC endpoint forms and addresses.
 const ENDPOINT_HOSTS: [&str; 5] = [
@@ -242,7 +269,7 @@ impl GeneratedEndpoint {
 
 #[derive(Debug, bolero::TypeGenerator)]
 struct GeneratedAwsKms {
-    region: Vec<u8>,
+    region: GeneratedRegion,
     account: u64,
     profile: Option<String>,
     endpoint: Option<GeneratedEndpoint>,
@@ -252,7 +279,7 @@ struct GeneratedAwsKms {
 
 impl GeneratedAwsKms {
     fn region(&self) -> String {
-        spelled(&self.region, REGION_CHARACTERS)
+        self.region.text()
     }
 
     fn account(&self) -> String {
@@ -264,7 +291,7 @@ impl GeneratedAwsKms {
         &self,
         keys: serde_json::Map<String, serde_json::Value>,
     ) -> Option<serde_json::Value> {
-        AwsRegion::new(&self.region()).ok()?;
+        AwsRegion::new(&self.region()).assured("a generated region follows the region rule");
         if let Some(profile) = &self.profile {
             Name::new(profile).ok()?;
         }
@@ -291,14 +318,15 @@ impl GeneratedAwsKms {
         Some(serde_json::Value::Object(members))
     }
 
-    /// Asserts that `declaration` holds every member and key `provider` was written with.
-    fn check(&self, provider: &GeneratedProvider, declaration: &ProviderDeclaration) {
+    /// Asserts that `declaration` holds every member this provider and every key `keys` was
+    /// written with.
+    fn check(&self, keys: &[&GeneratedKey], declaration: &ProviderDeclaration) {
         let ProviderDeclaration::AwsKms(declared) = declaration else {
             panic!("the AWS KMS provider kind changed during parsing");
         };
         self.check_members(declared);
-        assert_eq!(declared.keys().len(), provider.keys.len());
-        for key in &provider.keys {
+        assert_eq!(declared.keys().len(), keys.len());
+        for key in keys {
             let read = declared
                 .keys()
                 .get(&Name::new(&key.name).assured("checked before writing"))
@@ -368,7 +396,7 @@ impl GeneratedAzure {
         })
     }
 
-    fn check(&self, provider: &GeneratedProvider, declaration: &ProviderDeclaration) {
+    fn check(&self, written: &[&GeneratedKey], declaration: &ProviderDeclaration) {
         let ProviderDeclaration::AzureKeyVault { vault, keys } = declaration else {
             panic!("the Azure provider kind changed during parsing");
         };
@@ -389,8 +417,8 @@ impl GeneratedAzure {
             vault.ca_file,
             self.ca_file.as_ref().map(std::path::PathBuf::from)
         );
-        assert_eq!(keys.len(), provider.keys.len());
-        for key in &provider.keys {
+        assert_eq!(keys.len(), written.len());
+        for key in written {
             let alias = Name::new(&key.name).assured("checked before writing");
             assert_eq!(keys.get(&alias), Some(&key.remote_name()));
         }
@@ -403,41 +431,73 @@ struct GeneratedConfig {
     providers: Vec<GeneratedProvider>,
 }
 
+/// One provider as the generator wrote it, with the keys it wrote for it.
+struct WrittenProvider<'generated> {
+    provider: &'generated GeneratedProvider,
+    keys: Vec<&'generated GeneratedKey>,
+}
+
+/// A configuration as the generator wrote it: its text and every provider it wrote.
+struct WrittenConfig<'generated> {
+    text: String,
+    providers: Vec<WrittenProvider<'generated>>,
+}
+
 impl GeneratedConfig {
-    /// The configuration's text, when every name is valid and unique and every provider declares
-    /// a key: the configurations that read back exactly.
-    fn valid_text(&self) -> Option<String> {
+    /// The configuration of every generated provider and key whose names are valid and unique,
+    /// each provider with at least one key and valid members, within the entry bound; none when
+    /// the scope is not a valid name. Invalid entries are left out rather than refusing the whole
+    /// configuration, so a configuration of many providers and keys of every kind still reads
+    /// back.
+    fn written(&self) -> Option<WrittenConfig<'_>> {
         Name::new(&self.scope).ok()?;
         let mut providers = serde_json::Map::new();
+        let mut written = Vec::new();
+        let mut entries = 0_u64;
         for provider in &self.providers {
-            Name::new(&provider.name).ok()?;
-            if provider.keys.is_empty() || providers.contains_key(&provider.name) {
-                return None;
+            if Name::new(&provider.name).is_err() || providers.contains_key(&provider.name) {
+                continue;
             }
             let mut declared = serde_json::Map::new();
+            let mut keys = Vec::new();
             for key in &provider.keys {
-                Name::new(&key.name).ok()?;
+                if entries == LIMITS.max_entries {
+                    break;
+                }
+                if Name::new(&key.name).is_err() || declared.contains_key(&key.name) {
+                    continue;
+                }
                 let value = match &provider.remote {
                     None => serde_json::json!({"secret": key.source.json()}),
-                    Some(GeneratedRemote::AwsKms(_)) => {
-                        let key_id = key.key_id();
-                        AwsKeyId::new(&key_id).ok()?;
-                        serde_json::json!({"key_id": key_id})
-                    }
+                    Some(GeneratedRemote::AwsKms(_)) => serde_json::json!({"key_id": key.key_id()}),
                     Some(GeneratedRemote::Azure(_)) => serde_json::json!(key.remote_name()),
                 };
-                if declared.insert(key.name.clone(), value).is_some() {
-                    return None;
-                }
+                declared.insert(key.name.clone(), value);
+                keys.push(key);
+                entries = entries
+                    .checked_add(1)
+                    .verified("the entries stop at the entry bound, far below 2^64");
+            }
+            if keys.is_empty() {
+                continue;
             }
             let declaration = match &provider.remote {
                 None => serde_json::json!({"kind": "local", "keys": declared}),
-                Some(GeneratedRemote::AwsKms(aws)) => aws.document(declared)?,
+                Some(GeneratedRemote::AwsKms(aws)) => {
+                    let Some(declaration) = aws.document(declared) else {
+                        continue;
+                    };
+                    declaration
+                }
                 Some(GeneratedRemote::Azure(azure)) => azure.document(declared),
             };
             providers.insert(provider.name.clone(), declaration);
+            written.push(WrittenProvider { provider, keys });
         }
-        Some(serde_json::json!({"scope": self.scope, "providers": providers}).to_string())
+        Some(WrittenConfig {
+            text: serde_json::json!({"scope": self.scope, "providers": providers}).to_string(),
+            providers: written,
+        })
     }
 }
 
@@ -448,41 +508,36 @@ fn bolero_providers_configurations_read_back_every_key_exactly() {
         .with_iterations(256)
         .with_max_len(4096)
         .for_each(|generated| {
-            let Some(text) = generated.valid_text() else {
+            let Some(written) = generated.written() else {
                 return;
             };
-            let config = ProvidersConfig::parse(text.as_bytes(), &LIMITS)
+            let config = ProvidersConfig::parse(written.text.as_bytes(), &LIMITS)
                 .assured("a configuration of valid unique names within the limits is accepted");
             assert_eq!(config.scope().as_str(), generated.scope);
-            assert_eq!(config.providers().len(), generated.providers.len());
-            for provider in &generated.providers {
+            assert_eq!(config.providers().len(), written.providers.len());
+            for WrittenProvider { provider, keys } in &written.providers {
                 let declared = config
                     .providers()
-                    .get(&Name::new(&provider.name).assured("checked by valid_text"))
-                    .verified("every generated provider was written");
+                    .get(&Name::new(&provider.name).assured("checked before writing"))
+                    .verified("every written provider was read");
                 match &provider.remote {
-                    Some(GeneratedRemote::AwsKms(aws)) => {
-                        aws.check(provider, declared);
-                        continue;
+                    Some(GeneratedRemote::AwsKms(aws)) => aws.check(keys, declared),
+                    Some(GeneratedRemote::Azure(azure)) => azure.check(keys, declared),
+                    None => {
+                        let ProviderDeclaration::Local { keys: declared } = declared else {
+                            panic!("the local provider kind changed during parsing");
+                        };
+                        assert_eq!(declared.len(), keys.len());
+                        for key in keys {
+                            let read = declared
+                                .get(&Name::new(&key.name).assured("checked before writing"))
+                                .verified("every written key was read");
+                            assert!(
+                                key.source.matches(read),
+                                "the key's source returns unchanged"
+                            );
+                        }
                     }
-                    Some(GeneratedRemote::Azure(azure)) => {
-                        azure.check(provider, declared);
-                        continue;
-                    }
-                    None => {}
-                }
-                let ProviderDeclaration::Local { keys: declared } = declared else {
-                    panic!("the local provider kind changed during parsing");
-                };
-                assert_eq!(declared.len(), provider.keys.len());
-                for key in &provider.keys {
-                    let read = declared
-                        .get(&Name::new(&key.name).assured("checked by valid_text"))
-                        .verified("every generated key was written");
-                    assert!(
-                        key.source.matches(read),
-                        "the key's source returns unchanged"
-                    );
                 }
             }
         });
@@ -565,12 +620,14 @@ fn decode(mut encoded: &[u8]) -> Option<DecodedAssociation> {
     Some(decoded)
 }
 
+/// One generated association. Its authority's kind is drawn first, before the names that can take
+/// the rest of a bounded input, so every kind is generated as often as the local one.
 #[derive(Debug, bolero::TypeGenerator)]
 struct GeneratedAssociation {
+    authority: GeneratedAuthority,
     scope: String,
     provider: String,
     key: String,
-    authority: GeneratedAuthority,
 }
 
 impl GeneratedAssociation {
