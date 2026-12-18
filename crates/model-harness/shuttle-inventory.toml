@@ -186,6 +186,7 @@ checks = [
   "application::partition_transition::retirement::shuttle_tests::shuttle_a_burst_of_commits_and_an_answer_costs_one_more_retirement_pass",
   "application::partition_transition::retirement::shuttle_tests::shuttle_a_commit_end_racing_a_retirement_that_waits_for_it_ends_its_wait",
   "application::partition_transition::retirement::shuttle_tests::shuttle_a_guard_release_racing_a_retirement_that_waits_for_it_ends_its_wait",
+  "application::partition_transition::retirement::shuttle_tests::shuttle_a_lease_change_racing_a_retirement_that_waits_for_it_ends_its_wait",
   "application::partition_transition::retirement::shuttle_tests::shuttle_an_answer_racing_the_retirement_pass_ends_its_wait",
   "application::partition_transition::retirement::shuttle_tests::shuttle_the_retirement_passs_own_commit_wakes_one_pass_that_rests",
   "application::session::producers::shuttle_tests::shuttle_a_credit_waiting_for_room_racing_its_producers_release_hands_its_pump_one_outcome",

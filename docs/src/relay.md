@@ -269,8 +269,10 @@ transition, over the [drain exchange](./interconnect.md#drain-exchange), and the
 its units hold, claim and park no key outside their partition; the leader retires the transition as
 soon as every node answered, and several finished transitions retire one after another. No
 interval paces it, and with no transition the leader asks nothing. A unit that moves, or a node's
-run that ends, before the retirement commits refuses the commit, and the leader asks again. Until
-then a change to yet another count is refused, so
+run that ends, before the retirement commits refuses the commit, and the leader asks again. A
+statement that holds the domain, such as a `STOP` or a `START`, or a transaction that commits
+it, defers the retirement until it gives the domain up. Until then a change to yet another count
+is refused, so
 every key has one partition that may hold it outside its own:
 
 ```text

@@ -80,7 +80,8 @@ enum Refusal {
     /// Something the round read changed before the commit applied: a round planned again from the
     /// current inputs may commit.
     Stale,
-    /// A transaction or an alteration was changing the domain.
+    /// A transaction, an alteration or the holder of the domain's mutation lease, such as a command
+    /// that stops or starts it, was changing the domain.
     DomainChanging,
     /// Anything else, such as another leader or a refusal that is a defect: only a newer schedule
     /// or another leadership plans the round again.
@@ -199,6 +200,9 @@ struct RetirementWaits {
     transactions: bool,
     /// Domains whose transition every node answered while an alteration holds them.
     guards: BTreeSet<DomainName>,
+    /// A domain whose transition every node answered has its mutation lease held, by a command
+    /// that stops or starts it or by another holder, which refuses the commit until it is given up.
+    leases: bool,
     /// The Raft progress a refused commit waits for.
     block: Option<PlacementProposalBlock>,
     /// A commit's reads changed: one more pass plans the transition again at once.
@@ -211,6 +215,7 @@ enum RetirementInput {
     Schedule,
     Transactions,
     Leadership,
+    /// An alteration guard was released, or a domain's mutation lease changed.
     Released,
     Progress,
     Answer(NodeAnswer),
@@ -219,9 +224,10 @@ enum RetirementInput {
 }
 
 /// Waits for the first input that can let a retirement proceed: a schedule or leadership change,
-/// an answer, and, while a pass left one owed, a commit's end, an alteration guard's release or the
-/// Raft progress a refused commit waits for. The caller registered for the schedule and the
-/// transactions before its pass read them, so a change during the pass ends this wait at once.
+/// an answer, and, while a pass left one owed, a commit's end, the end of a hold on a domain (an
+/// alteration guard's release or a change of its mutation lease) or the Raft progress a refused
+/// commit waits for. The caller registered for the schedule, the transactions and the leases before
+/// its pass read them, so a change during the pass ends this wait at once.
 async fn wait_for_retirement_input(
     schedule: &mut watch::Receiver<u64>,
     transactions: &mut watch::Receiver<u64>,
@@ -246,7 +252,7 @@ async fn wait_for_retirement_input(
             RetirementInput::Closed
         },
         Some(answer) = answers.next(), if !answers.is_empty() => RetirementInput::Answer(answer),
-        () = released, if !waits.guards.is_empty() => RetirementInput::Released,
+        () = released, if !waits.guards.is_empty() || waits.leases => RetirementInput::Released,
         unblocked = progress, if waits.block.is_some() => if unblocked {
             RetirementInput::Progress
         } else {
@@ -478,6 +484,7 @@ impl Retirement {
         let mut ended_runs = Vec::new();
         let mut retirable = None;
         for (key, round) in &self.rounds {
+            nervix_primitives::task::consume_budget().await;
             if !round.answered() || round.refused {
                 continue;
             }
@@ -487,6 +494,15 @@ impl Retirement {
             }
             if service.inner.runtime.domain_alter_is_active(&key.domain) {
                 waits.guards.insert(key.domain.clone());
+                continue;
+            }
+            // The commit is refused while anything else holds the domain's mutation lease.
+            if consensus
+                .current_domain_mutation(&key.domain)
+                .await
+                .is_some()
+            {
+                waits.leases = true;
                 continue;
             }
             // An answer counts only while the run that gave it lasts.
@@ -550,6 +566,7 @@ impl Retirement {
                     Refusal::DomainChanging => {
                         waits.transactions = true;
                         waits.guards.insert(key.domain.clone());
+                        waits.leases = true;
                     }
                     Refusal::Other => {
                         if let Some(round) = self.rounds.get_mut(&key) {
@@ -673,6 +690,28 @@ async fn settled_node(
     }
 }
 
+/// Resolves once a hold that kept an answered transition from retiring may have ended:
+/// `guard_released`, or a change of the domains' mutation leases when `leases` watches them. Never
+/// resolves for neither.
+async fn released_hold(
+    guard_released: impl Future<Output = ()>,
+    leases: Option<&mut watch::Receiver<u64>>,
+) {
+    let lease_changed = async {
+        let Some(leases) = leases else {
+            return pending::<()>().await;
+        };
+        if leases.changed().await.is_err() {
+            // The store stopped with the node; the schedule's watch ends the task.
+            pending::<()>().await;
+        }
+    };
+    nervix_primitives::select! {
+        () = guard_released => {}
+        () = lease_changed => {}
+    }
+}
+
 /// Resolves once the alteration guard of any of `domains` is released, and never for none.
 async fn released_guard(service: &SessionServiceImpl, domains: &BTreeSet<DomainName>) {
     let mut releases = domains
@@ -687,14 +726,15 @@ async fn released_guard(service: &SessionServiceImpl, domains: &BTreeSet<DomainN
 /// Retires each partition transition on the leader once every node that runs its keyed units
 /// answered that they hold, claim and park nothing outside their partition. The task waits on
 /// events only: the committed schedule, the leadership, the answers, and, while a retirement owes
-/// one, a transaction's end, an alteration guard's release or the Raft progress a refused commit
-/// waits for. With no transition in the committed schedule it asks nothing until the schedule or
-/// the leadership changes.
+/// one, a transaction's end, an alteration guard's release, a change of a domain's mutation lease
+/// or the Raft progress a refused commit waits for. With no transition in the committed schedule it
+/// asks nothing until the schedule or the leadership changes.
 pub(in crate::application) async fn run(service: SessionServiceImpl, shutdown: CancellationToken) {
     let consensus = &service.inner.consensus;
     let local = consensus.local_node_id().clone();
     let mut schedule = consensus.subscribe_schedule();
     let mut transactions = consensus.subscribe_transactions();
+    let mut leases = consensus.subscribe_domain_mutations();
     let mut topology = consensus.subscribe_topology();
     let mut proposals = consensus.subscribe_placement_proposal_progress();
     let mut retirement = Retirement::default();
@@ -703,6 +743,7 @@ pub(in crate::application) async fn run(service: SessionServiceImpl, shutdown: C
         // Registers for every input before the pass reads any of them.
         schedule.mark_unchanged();
         transactions.mark_unchanged();
+        leases.mark_unchanged();
         proposals.before_attempt();
         let leads = topology
             .leader_tenure()
@@ -711,7 +752,10 @@ pub(in crate::application) async fn run(service: SessionServiceImpl, shutdown: C
         if waits.again {
             continue;
         }
-        let released = released_guard(&service, &waits.guards);
+        let released = released_hold(
+            released_guard(&service, &waits.guards),
+            waits.leases.then_some(&mut leases),
+        );
         let progress = async {
             match waits.block {
                 Some(block) => proposals.changed(block).await,

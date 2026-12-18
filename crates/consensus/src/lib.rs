@@ -4005,6 +4005,12 @@ impl Observer {
         self.inner.store.inner.command_execution_tx.subscribe()
     }
 
+    /// The applied index of the last publication that changed a domain's mutation lease: a command,
+    /// or another holder, taking, renewing or giving it up. Subscribe before reading the leases.
+    pub fn subscribe_domain_mutations(&self) -> watch::Receiver<u64> {
+        self.inner.store.inner.domain_mutation_tx.subscribe()
+    }
+
     /// The applied index of the last publication that changed what restore staging retention
     /// reads: a domain restore installation, or whether an installing restore still applies.
     /// Subscribe before reading the retention.
@@ -7295,7 +7301,9 @@ fn apply_consensus_command_at(
         }
         ConsensusCommand::ApplyAutomaticDomainSchedule { fence, change } => {
             if let Err(reason) = validate_domain_mutation(state, change.domain(), None) {
-                return AppliedConsensusCommand::conflict(reason.to_string());
+                return AppliedConsensusCommand::conflict(ConsensusConflict::DomainMutation {
+                    cause: Box::new(reason.current_context().clone()),
+                });
             }
             if context.leader_term != fence.leader_tenure.term {
                 return AppliedConsensusCommand::conflict(

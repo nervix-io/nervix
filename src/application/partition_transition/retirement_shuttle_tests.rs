@@ -2,8 +2,9 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The checks that a retirement wait registered before its pass read the inputs ends on
-//!   an answer, a commit's end or an alteration guard's release that races the pass, that a burst
-//!   costs one more pass, and that the pass's own commit wakes one pass that rests.
+//!   an answer, a commit's end, an alteration guard's release or a change of the domains' mutation
+//!   leases that races the pass, that a burst costs one more pass, and that the pass's own commit
+//!   wakes one pass that rests.
 //! - **Depends on.** The production retirement wait, watch and oneshot channels and Shuttle.
 //! - **Must not know.** How a node answers a question or how consensus commits a retirement.
 
@@ -25,7 +26,7 @@ use nervix_primitives::{
 use shuttle::future::block_on;
 
 use super::{
-    NodeAnswer, RetirementInput, RetirementWaits, SettledNode, TransitionKey,
+    NodeAnswer, RetirementInput, RetirementWaits, SettledNode, TransitionKey, released_hold,
     wait_for_retirement_input,
 };
 
@@ -178,6 +179,43 @@ fn shuttle_a_guard_release_racing_a_retirement_that_waits_for_it_ends_its_wait()
                 "the wait ended on {input:?}"
             );
             releasing.await.assured(MODEL_TASK_JOINS);
+        });
+    });
+}
+
+#[test]
+fn shuttle_a_lease_change_racing_a_retirement_that_waits_for_it_ends_its_wait() {
+    check_random_and_pct(|| {
+        block_on(async {
+            let (_schedule_publisher, mut schedule, _transactions_publisher, mut transactions) =
+                registered();
+            // The domains' mutation leases, registered before the pass read them, as the task does.
+            let (leases_publisher, mut leases) = watch::channel(0);
+            leases.mark_unchanged();
+            let given_up = task::spawn(async move {
+                leases_publisher.send_replace(1);
+                leases_publisher
+            });
+            let mut answers = FuturesUnordered::<BoxFuture<'static, NodeAnswer>>::new();
+            let waits = RetirementWaits {
+                leases: true,
+                ..RetirementWaits::default()
+            };
+            let input = wait_for_retirement_input(
+                &mut schedule,
+                &mut transactions,
+                pending(),
+                &mut answers,
+                released_hold(pending(), Some(&mut leases)),
+                pending(),
+                &waits,
+            )
+            .await;
+            assert!(
+                matches!(input, RetirementInput::Released),
+                "the wait ended on {input:?}"
+            );
+            let _publisher = given_up.await.assured(MODEL_TASK_JOINS);
         });
     });
 }
