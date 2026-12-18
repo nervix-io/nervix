@@ -61,8 +61,10 @@ Feature: The parametrization vocabulary on one revision
         TO recent_readings INHERIT ALL
         PARAMETRIZED BY by_recent_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA unique_sequences_key (sequence I64);
       CREATE DEDUPLICATOR unique_sequences FROM readings
-        DEDUPLICATE ON input.sequence MAX TIME 1h PARAMETRIZED BY by_tenant
+        DEDUPLICATE ON SCHEMA unique_sequences_key
+        INHERIT sequence MAX TIME 1h PARAMETRIZED BY by_tenant
         TO unique_readings INHERIT ALL FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR counting_guest FROM unique_readings
         USING RESOURCE vocabulary_guest VERSION 1
@@ -435,7 +437,8 @@ Feature: The parametrization vocabulary on one revision
       CREATE DEDUPLICATOR unique_sequences
         FROM readings
         ATTACHED
-        DEDUPLICATE ON input.sequence
+        DEDUPLICATE ON SCHEMA unique_sequences_key
+        INHERIT sequence
         MAX TIME 1h
         PARAMETRIZED BY by_tenant
         TO unique_readings

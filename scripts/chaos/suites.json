@@ -185,6 +185,13 @@
           "run": ["alteration-handover", "--nodes", "3"]
         },
         {
+          "id": "alteration-handover-error-arm",
+          "shard": 17,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Loop-Free Graph 01",
+          "run": ["alteration-handover", "--nodes", "3", "--replaces", "error-arm"]
+        },
+        {
           "id": "repartition-holder-crash",
           "shard": 15,
           "budget_minutes": 20,

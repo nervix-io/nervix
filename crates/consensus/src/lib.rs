@@ -70,7 +70,7 @@ pub use openraft::raft::{
 use openraft::{
     BasicNode, ChangeMembers, Config, LogId, Raft, RaftNetworkFactory, Snapshot, SnapshotMeta,
     StoredMembership, Vote,
-    error::{ClientWriteError, RPCError, RaftError, StreamingError},
+    error::{ClientWriteError, InitializeError, RPCError, RaftError, StreamingError},
     metrics::{RaftMetrics, RaftServerMetrics},
     network::{RPCOption, RaftNetworkV2},
     type_config::{
@@ -110,6 +110,7 @@ pub use licensing::{
     StoredDecision, StoredDecisionOperation, StoredLicenseTransitions, StoredTrustDocument,
     VerifiedLicenseDecision,
 };
+mod membership_retry;
 mod node_losses;
 mod node_records;
 #[cfg(any(test, feature = "testing"))]
@@ -127,6 +128,7 @@ pub use cluster_parameters::ClusterParameterPlanningInputs;
 pub use continuation_secret::{
     CONTINUATION_KEY_LEN, CONTINUATION_SECRET_LEN, ContinuationSecret, ContinuationSecretBytes,
 };
+pub use membership_retry::MembershipRetry;
 pub use node_losses::{LedMembers, NodeLossRefusal, RecordedMember};
 pub use node_records::CommittedNodeObservations;
 mod connectivity_fault;
@@ -1290,6 +1292,25 @@ pub struct GossipState {
     pub dead_node_identities: BTreeSet<ClusterNodeIdentity>,
 }
 
+/// The live runs and advertisements that can change automatic membership decisions.
+/// Gossip also carries other data, such as cluster settings and subscription interest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MembershipCandidates(BTreeMap<ClusterNodeName, MembershipCandidate>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MembershipCandidate {
+    node_id: ClusterNodeName,
+    incarnation: ClusterNodeIncarnation,
+    interconnect_endpoint: Option<NodeEndpoint>,
+    prerequisites: Option<NodePrerequisites>,
+}
+
+impl MembershipCandidate {
+    fn identity(&self) -> ClusterNodeIdentity {
+        ClusterNodeIdentity::new(self.node_id.clone(), self.incarnation)
+    }
+}
+
 impl GossipState {
     fn admission_candidates(&self) -> impl Iterator<Item = &GossipNode> {
         self.live_nodes
@@ -1321,7 +1342,27 @@ impl GossipState {
     }
 
     pub fn latest_nodes_by_id(&self) -> BTreeMap<ClusterNodeName, GossipNode> {
-        self.latest_nodes(self.live_nodes.iter())
+        Self::latest_nodes(self.live_nodes.iter())
+            .into_iter()
+            .map(|(id, node)| (id, node.clone()))
+            .collect()
+    }
+
+    pub fn membership_candidates(&self) -> MembershipCandidates {
+        MembershipCandidates(
+            self.latest_admission_candidates()
+                .into_iter()
+                .map(|(id, node)| {
+                    let candidate = MembershipCandidate {
+                        node_id: id.clone(),
+                        incarnation: node.incarnation,
+                        interconnect_endpoint: node.interconnect_endpoint.clone(),
+                        prerequisites: node.prerequisites.clone(),
+                    };
+                    (id, candidate)
+                })
+                .collect(),
+        )
     }
 
     /// The newest observed process for an explicit removal, including an incarnation that
@@ -1344,24 +1385,23 @@ impl GossipState {
     }
 
     fn latest_nodes<'a>(
-        &self,
         nodes: impl IntoIterator<Item = &'a GossipNode>,
-    ) -> BTreeMap<ClusterNodeName, GossipNode> {
-        let mut current = BTreeMap::<ClusterNodeName, GossipNode>::new();
+    ) -> BTreeMap<ClusterNodeName, &'a GossipNode> {
+        let mut current = BTreeMap::<ClusterNodeName, &'a GossipNode>::new();
         for node in nodes {
             let replace = match current.get(&node.node_id) {
                 Some(observed) => observed.incarnation < node.incarnation,
                 None => true,
             };
             if replace {
-                current.insert(node.node_id.clone(), node.clone());
+                current.insert(node.node_id.clone(), node);
             }
         }
         current
     }
 
-    fn latest_admission_candidates(&self) -> BTreeMap<ClusterNodeName, GossipNode> {
-        self.latest_nodes(self.admission_candidates())
+    fn latest_admission_candidates(&self) -> BTreeMap<ClusterNodeName, &GossipNode> {
+        Self::latest_nodes(self.admission_candidates())
     }
 }
 
@@ -1500,6 +1540,13 @@ enum MembershipMutation {
 }
 
 impl MembershipSnapshot {
+    fn observed(metrics: &RaftMetrics<TypeConfig>) -> Self {
+        Self {
+            effective: metrics.membership_config.clone(),
+            committed: metrics.committed_membership_config.clone(),
+        }
+    }
+
     fn voter_ids(&self) -> BTreeSet<ClusterNodeName> {
         self.effective.membership().voter_ids().collect()
     }
@@ -1530,20 +1577,19 @@ impl MembershipSnapshot {
     /// `refused` holds keeps the refusal it received and stays outside, whatever else would
     /// admit it now. A newcomer that would take the membership past `largest_membership` members
     /// stays outside too.
-    fn automatic_mutations(
+    fn membership_plan(
         &self,
-        gossip: &GossipState,
+        candidates: &MembershipCandidates,
         admission_fences: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
         refused: &RefusedRuns,
         largest_membership: usize,
     ) -> MembershipPlan {
-        let candidates = gossip.latest_admission_candidates();
         let voters = self.voter_ids();
         let VoterJudgment {
             accepted,
             mut verdicts,
             mut refusals,
-        } = self.judge_voter_runs(&candidates, &voters);
+        } = self.judge_voter_runs(candidates, &voters);
         if self.joint_target().is_some() {
             return MembershipPlan {
                 mutations: vec![MembershipMutation::CompleteVoterChange],
@@ -1557,7 +1603,7 @@ impl MembershipSnapshot {
         let mut refused_newcomers = BTreeMap::new();
         // How many members there are, the newcomers this plan admits included.
         let mut members = self.effective.membership().nodes().count();
-        for node in candidates.into_values() {
+        for node in candidates.0.values() {
             let run = node.identity();
             let is_member = self.node(&node.node_id).is_some();
             if !is_member && let Some(refusal) = refused.refusal_of(&run) {
@@ -1571,7 +1617,7 @@ impl MembershipSnapshot {
                 continue;
             }
             if !voters.contains(&node.node_id)
-                && let Some(reason) = AdmissionRefusalReason::of(&node, &accepted)
+                && let Some(reason) = AdmissionRefusalReason::of(node, &accepted)
             {
                 if let AdmissionRefusalReason::Incompatible { voter, mismatch } = &reason {
                     verdicts.insert(
@@ -1599,7 +1645,7 @@ impl MembershipSnapshot {
                 });
                 continue;
             }
-            let Some(endpoint) = node.interconnect_endpoint else {
+            let Some(endpoint) = &node.interconnect_endpoint else {
                 continue;
             };
             let is_fenced = match admission_fences.get(&node.node_id) {
@@ -1645,10 +1691,10 @@ impl MembershipSnapshot {
             if !is_voter {
                 mutations.push(MembershipMutation::AddLearner {
                     node_id: node.node_id.clone(),
-                    endpoint,
+                    endpoint: endpoint.clone(),
                 });
             }
-            desired_voters.insert(node.node_id);
+            desired_voters.insert(node.node_id.clone());
         }
 
         if desired_voters != voters {
@@ -1664,6 +1710,22 @@ impl MembershipSnapshot {
         }
     }
 
+    #[cfg(test)]
+    fn automatic_mutations(
+        &self,
+        gossip: &GossipState,
+        admission_fences: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
+        refused: &RefusedRuns,
+        largest_membership: usize,
+    ) -> MembershipPlan {
+        self.membership_plan(
+            &gossip.membership_candidates(),
+            admission_fences,
+            refused,
+            largest_membership,
+        )
+    }
+
     /// Judges the runs of the live voters that published a record this build reads, in the order
     /// the runs started. A run is accepted when it can run beside every run accepted before it, and
     /// refused naming the first of those, in name order, that it cannot. The run that started
@@ -1673,11 +1735,11 @@ impl MembershipSnapshot {
     /// joining.
     fn judge_voter_runs(
         &self,
-        candidates: &BTreeMap<ClusterNodeName, GossipNode>,
+        candidates: &MembershipCandidates,
         voters: &BTreeSet<ClusterNodeName>,
     ) -> VoterJudgment {
         let mut oldest_first = BTreeMap::new();
-        for node in candidates.values() {
+        for node in candidates.0.values() {
             if voters.contains(&node.node_id) {
                 oldest_first.insert(RunStart::of(node), node);
             }
@@ -1724,7 +1786,7 @@ struct RunStart {
 }
 
 impl RunStart {
-    fn of(node: &GossipNode) -> Self {
+    fn of(node: &MembershipCandidate) -> Self {
         Self {
             incarnation: node.incarnation,
             node_id: node.node_id.clone(),
@@ -1779,7 +1841,7 @@ impl AdmissionRefusalReason {
     /// Why `candidate` cannot join beside the live voters whose records are `voter_records`, if it
     /// cannot.
     fn of(
-        candidate: &GossipNode,
+        candidate: &MembershipCandidate,
         voter_records: &BTreeMap<ClusterNodeName, NodePrerequisites>,
     ) -> Option<Self> {
         let Some(record) = &candidate.prerequisites else {
@@ -1932,19 +1994,13 @@ impl RefusedRuns {
 
     /// Forgets every refused run that is no longer the current run of one of `candidates`: its
     /// node left gossip, or a newer run of the node replaced it.
-    fn retain_candidates(&mut self, candidates: &BTreeMap<ClusterNodeName, GossipNode>) {
-        self.0
-            .retain(|run, _| Self::is_current_run(run, candidates));
-    }
-
-    fn is_current_run(
-        run: &ClusterNodeIdentity,
-        candidates: &BTreeMap<ClusterNodeName, GossipNode>,
-    ) -> bool {
-        match candidates.get(run.node_id()) {
-            Some(node) => node.identity() == *run,
-            None => false,
-        }
+    fn retain_candidates(&mut self, candidates: &MembershipCandidates) {
+        self.0.retain(|run, _| {
+            candidates
+                .0
+                .get(run.node_id())
+                .is_some_and(|node| node.incarnation == run.incarnation())
+        });
     }
 }
 
@@ -2757,6 +2813,25 @@ impl RaftTopologyWatcher {
             leader_id: elected.node_id.clone(),
             term: elected.term,
         })
+    }
+
+    /// Coalesce topology changes before a pass reads the current state. A publication still
+    /// crossing from the server metrics into the full metrics remains pending.
+    pub fn mark_seen(&mut self) {
+        let metrics = self.metrics.borrow_watched();
+        let server = self.state.borrow_and_update();
+        self.pending = !Self::matches(&metrics, &server);
+    }
+
+    /// Wait for a different leadership observation or for consensus to stop.
+    pub async fn changed_tenure(&mut self, preceding: Option<&LeaderTenure>) -> bool {
+        while self.leader_tenure().as_ref() == preceding {
+            nervix_primitives::task::consume_budget().await;
+            if !self.changed().await {
+                return false;
+            }
+        }
+        true
     }
 
     /// Wait for a server-state change, returning `false` after the Raft core has stopped.
@@ -4016,6 +4091,12 @@ impl Observer {
     /// Subscribe before reading them.
     pub fn subscribe_cluster_parameters(&self) -> watch::Receiver<u64> {
         self.inner.store.inner.parameters_tx.subscribe()
+    }
+
+    /// The last applied revision that changed the presence of the cluster identity or the
+    /// admission fences. Ordinary application writes leave this subscription quiet.
+    pub fn subscribe_membership_inputs(&self) -> watch::Receiver<u64> {
+        self.inner.store.inner.membership_tx.subscribe()
     }
 
     /// The applied index of the last publication that changed a cordon, node record or loss
@@ -5555,13 +5636,12 @@ impl Administrator {
             self.inner.local_node_id.clone(),
             BasicNode::new(self.inner.interconnect_advertise_addr.to_string()),
         );
-        {
-            let mapping_input = self.inner.raft.initialize(nodes).await.map(|_| ());
-            match mapping_input {
-                Ok(mapped_value) => Ok(mapped_value),
-                Err(error) => Err(Report::new(error).change_context(ConsensusError::Startup)),
-            }
-        }?;
+        match self.inner.raft.initialize(nodes).await {
+            Ok(()) => {}
+            // A received Raft message may have initialized the node after the local store read.
+            Err(RaftError::APIError(InitializeError::NotAllowed(_))) => return Ok(false),
+            Err(error) => return Err(Report::new(error).change_context(ConsensusError::Startup)),
+        }
         self.inner.events.report(format!(
             "raft initialized with single-node membership {}",
             self.inner.local_node_id
@@ -5569,23 +5649,19 @@ impl Administrator {
         Ok(true)
     }
 
-    /// Brings the membership in line with what gossip shows while this node leads, and judges
-    /// every live run against the live voters. The verdicts are held for
-    /// [`Self::admission_verdicts`] before any membership change is attempted, so a change that
-    /// fails does not withhold them, and a reconciliation that finds another node leading
-    /// withdraws them.
+    /// Judges the live runs while this node leads and, when writes may proceed, reconciles
+    /// membership. It reads the live runs inside the same turn as the membership plan.
     pub async fn reconcile_nodes(
         &self,
-        gossip: impl Future<Output = GossipState>,
+        inputs: impl Future<Output = (MembershipCandidates, bool)>,
     ) -> error_stack::Result<(), ConsensusError> {
         let mut judgments = self.inner.membership_mutation.lock().await;
-        let gossip = gossip.await;
-        let candidates = gossip.latest_admission_candidates();
+        let (candidates, apply) = inputs.await;
         judgments.refused.retain_candidates(&candidates);
         // One observation gives both the leadership and the term the verdicts are published under.
         let metrics = self.inner.raft.metrics().borrow_watched().clone();
         if metrics.current_leader.as_ref() != Some(&self.inner.local_node_id) {
-            self.inner.admission_verdicts.send_replace(None);
+            self.set_admission_verdicts(None);
             return Ok(());
         }
 
@@ -5602,8 +5678,8 @@ impl Administrator {
                 refusals,
                 verdicts,
                 refused_newcomers,
-            } = current.automatic_mutations(
-                &gossip,
+            } = current.membership_plan(
+                &candidates,
                 &admission_fences,
                 &judgments.refused,
                 self.inner.largest_membership,
@@ -5612,12 +5688,13 @@ impl Administrator {
             judgments
                 .refused
                 .record_refused_newcomers(refused_newcomers);
-            self.inner
-                .admission_verdicts
-                .send_replace(Some(AdmissionVerdicts::new(
-                    metrics.current_term,
-                    verdicts.clone(),
-                )));
+            self.set_admission_verdicts(Some(AdmissionVerdicts::new(
+                metrics.current_term,
+                verdicts,
+            )));
+            if !apply {
+                return Ok(());
+            }
             for mutation in mutations {
                 nervix_primitives::task::consume_budget().await;
                 match mutation {
@@ -5626,35 +5703,18 @@ impl Administrator {
                     }
                     MembershipMutation::UpdateAddress { node_id, endpoint } => {
                         let operation = format!("update address of '{node_id}' to {endpoint}");
-                        self.inner.events.report(format!("raft {operation}"));
-                        let proposed_under = self.inner.leader_tenure();
-                        let update = nervix_primitives::declare_timer!(
-                            deadline,
-                            "Bounds the wait by the operation's deadline",
-                            timeout(
-                                *self.inner.operations.membership_mutation_timeout.value(),
-                                self.inner.raft.change_membership(
-                                    ChangeMembers::SetNodes(BTreeMap::from([(
-                                        node_id,
-                                        BasicNode::new(endpoint.to_string()),
-                                    )])),
-                                    true,
-                                ),
-                            )
+                        self.change_member(
+                            &node_id,
+                            operation,
+                            self.inner.raft.change_membership(
+                                ChangeMembers::SetNodes(BTreeMap::from([(
+                                    node_id.clone(),
+                                    BasicNode::new(endpoint.to_string()),
+                                )])),
+                                true,
+                            ),
                         )
-                        .await;
-                        let result = match update {
-                            Ok(result) => result,
-                            Err(_) => {
-                                let observed = self.membership_snapshot();
-                                return Err(Report::new(
-                                    self.membership_timeout(operation, &observed),
-                                ));
-                            }
-                        };
-                        if let Err(error) = result {
-                            return Err(self.inner.write_failure(error, proposed_under));
-                        }
+                        .await?;
                     }
                     MembershipMutation::AddLearner { node_id, endpoint } => {
                         let operation = if current.node(&node_id).is_some() {
@@ -5662,33 +5722,16 @@ impl Administrator {
                         } else {
                             format!("add learner '{node_id}' at {endpoint}")
                         };
-                        self.inner.events.report(format!("raft {operation}"));
-                        let proposed_under = self.inner.leader_tenure();
-                        let admission = nervix_primitives::declare_timer!(
-                            deadline,
-                            "Bounds the wait by the operation's deadline",
-                            timeout(
-                                *self.inner.operations.membership_mutation_timeout.value(),
-                                membership_admission::catch_up_learner(
-                                    &self.inner.raft,
-                                    node_id,
-                                    endpoint.to_string(),
-                                ),
-                            )
+                        self.change_member(
+                            &node_id,
+                            operation,
+                            membership_admission::catch_up_learner(
+                                &self.inner.raft,
+                                node_id.clone(),
+                                endpoint.to_string(),
+                            ),
                         )
-                        .await;
-                        let result = match admission {
-                            Ok(result) => result,
-                            Err(_) => {
-                                let observed = self.membership_snapshot();
-                                return Err(Report::new(
-                                    self.membership_timeout(operation, &observed),
-                                ));
-                            }
-                        };
-                        if let Err(error) = result {
-                            return Err(self.inner.write_failure(error, proposed_under));
-                        }
+                        .await?;
                     }
                     MembershipMutation::ChangeVoters { voters } => {
                         if voters == current.voter_ids() {
@@ -5696,6 +5739,7 @@ impl Administrator {
                         }
                         let operation = format!("promote voters {voters:?}");
                         let proposed_under = self.inner.leader_tenure();
+                        let progress = self.observe_membership_attempt(None);
                         let membership = nervix_primitives::declare_timer!(
                             deadline,
                             "Bounds the wait by the operation's deadline",
@@ -5710,17 +5754,22 @@ impl Administrator {
                         let result = match membership {
                             Ok(result) => result,
                             Err(_) => {
-                                let observed = self.membership_snapshot();
-                                if observed.is_committed_uniform(&voters) {
+                                let metrics = self.inner.raft.metrics().borrow_watched().clone();
+                                if MembershipSnapshot::observed(&metrics)
+                                    .is_committed_uniform(&voters)
+                                {
                                     continue;
                                 }
-                                return Err(Report::new(
-                                    self.membership_timeout(operation, &observed),
-                                ));
+                                return Err(self
+                                    .automatic_membership_timeout(operation, &metrics, progress));
                             }
                         };
                         if let Err(error) = result {
-                            return Err(self.inner.write_failure(error, proposed_under));
+                            return Err(self.membership_write_failure(
+                                error,
+                                proposed_under,
+                                progress,
+                            ));
                         }
                     }
                 }
@@ -5738,6 +5787,39 @@ impl Administrator {
         Ok(())
     }
 
+    async fn change_member(
+        &self,
+        peer: &ClusterNodeName,
+        operation: String,
+        mutation: impl Future<
+            Output = Result<
+                openraft::raft::ClientWriteResponse<TypeConfig>,
+                RaftError<TypeConfig, ClientWriteError<TypeConfig>>,
+            >,
+        >,
+    ) -> error_stack::Result<(), ConsensusError> {
+        self.inner.events.report(format!("raft {operation}"));
+        let proposed_under = self.inner.leader_tenure();
+        let progress = self.observe_membership_attempt(Some(peer));
+        let result = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait for this member's change by the membership mutation timeout",
+            timeout(
+                *self.inner.operations.membership_mutation_timeout.value(),
+                mutation
+            )
+        )
+        .await;
+        match result {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => Err(self.membership_write_failure(error, proposed_under, progress)),
+            Err(_) => {
+                let metrics = self.inner.raft.metrics().borrow_watched().clone();
+                Err(self.automatic_membership_timeout(operation, &metrics, progress))
+            }
+        }
+    }
+
     /// Finish the existing transition's target, preserving ordinary learners and removing voters
     /// excluded by a pending DROP NODE. Further discovery work uses the current publication.
     async fn complete_voter_change(
@@ -5745,6 +5827,7 @@ impl Administrator {
     ) -> error_stack::Result<MembershipSnapshot, ConsensusError> {
         let operation = "complete recorded voter change".to_string();
         let proposed_under = self.inner.leader_tenure();
+        let progress = self.observe_membership_attempt(None);
         let completion = async {
             let result = async {
                 let current = self
@@ -5760,7 +5843,9 @@ impl Administrator {
                     .await
             }
             .await
-            .map_err(|error| self.inner.write_failure(error, proposed_under))?;
+            .map_err(|error| {
+                self.membership_write_failure(error, proposed_under, progress.clone())
+            })?;
             match result {
                 MembershipCompletion::NoJointChange { current } => Ok(current),
                 MembershipCompletion::Applied { voters } => {
@@ -5780,14 +5865,15 @@ impl Administrator {
         {
             Ok(result) => result,
             Err(_) => {
-                let observed = self.membership_snapshot();
+                let metrics = self.inner.raft.metrics().borrow_watched().clone();
+                let observed = MembershipSnapshot::observed(&metrics);
                 if observed
                     .target_voters()
                     .is_some_and(|voters| observed.is_committed_uniform(voters))
                 {
                     return Ok(observed);
                 }
-                Err(Report::new(self.membership_timeout(operation, &observed)))
+                Err(self.automatic_membership_timeout(operation, &metrics, progress))
             }
         }
     }
@@ -5860,10 +5946,20 @@ impl Administrator {
         }
     }
 
-    /// The verdicts on live runs this node holds while it leads, as its last membership
-    /// reconciliation judged them, or `None` while it does not lead.
-    pub fn admission_verdicts(&self) -> Option<AdmissionVerdicts> {
-        self.inner.admission_verdicts.borrow().clone()
+    /// The verdicts on live runs this node holds while it leads. The watch publishes them
+    /// before membership mutations begin and stays quiet when the verdicts are unchanged.
+    pub fn subscribe_admission_verdicts(&self) -> watch::Receiver<Option<AdmissionVerdicts>> {
+        self.inner.admission_verdicts.subscribe()
+    }
+
+    fn set_admission_verdicts(&self, verdicts: Option<AdmissionVerdicts>) {
+        self.inner.admission_verdicts.send_if_modified(|current| {
+            if *current == verdicts {
+                return false;
+            }
+            *current = verdicts;
+            true
+        });
     }
 
     pub async fn drop_node(
@@ -5963,11 +6059,17 @@ impl Administrator {
     }
 
     fn membership_snapshot(&self) -> MembershipSnapshot {
-        let metrics = self.inner.raft.metrics().borrow_watched().clone();
-        MembershipSnapshot {
-            effective: metrics.membership_config,
-            committed: metrics.committed_membership_config,
-        }
+        MembershipSnapshot::observed(&self.inner.raft.metrics().borrow_watched())
+    }
+
+    fn automatic_membership_timeout(
+        &self,
+        operation: String,
+        metrics: &RaftMetrics<TypeConfig>,
+        progress: MembershipRetry,
+    ) -> Report<ConsensusError> {
+        let observed = MembershipSnapshot::observed(metrics);
+        Report::new(self.membership_timeout(operation, &observed)).attach(progress)
     }
 
     fn membership_timeout(
@@ -10502,7 +10604,7 @@ mod tests {
             dead_node_identities: BTreeSet::from([node_identity("node-4", 4)]),
         };
 
-        refused.retain_candidates(&gossip.latest_admission_candidates());
+        refused.retain_candidates(&gossip.membership_candidates());
 
         assert_eq!(
             refused.refusal_of(&node_identity("node-2", 2)),
@@ -10820,7 +10922,7 @@ mod tests {
             dead_node_ids: BTreeSet::new(),
             dead_node_identities: BTreeSet::new(),
         };
-        refused.retain_candidates(&without_node_4.latest_admission_candidates());
+        refused.retain_candidates(&without_node_4.membership_candidates());
         let next_pass = voters(&["node-1", "node-2"]).automatic_mutations(
             &without_node_4,
             &BTreeMap::new(),
@@ -11042,7 +11144,7 @@ mod tests {
             live_voter("node-1", 1, HEARTBEAT),
             live_voter("node-3", 3, HEARTBEAT),
         ]);
-        refused.retain_candidates(&without_node_2.latest_admission_candidates());
+        refused.retain_candidates(&without_node_2.membership_candidates());
         let next_pass =
             voters(&["node-1"]).automatic_mutations(&without_node_2, &BTreeMap::new(), &refused, 2);
         assert!(next_pass.mutations.is_empty());
@@ -11056,7 +11158,7 @@ mod tests {
             live_voter("node-1", 1, HEARTBEAT),
             live_voter("node-3", 9, HEARTBEAT),
         ]);
-        refused.retain_candidates(&newer.latest_admission_candidates());
+        refused.retain_candidates(&newer.membership_candidates());
         let last_pass =
             voters(&["node-1"]).automatic_mutations(&newer, &BTreeMap::new(), &refused, 2);
         assert!(last_pass.refusals.is_empty());

@@ -3,7 +3,8 @@
 //! Layer: decisions.
 //!
 //! - **Owns.** Pure derivation of the relay gates required by a scheduled entity scope.
-//! - **Depends on.** Scheduled Models and their typed node identities.
+//! - **Depends on.** Scheduled Models, the vocabulary's one answer to which relays a Model writes
+//!   rows into, and their typed node identities.
 //! - **Must not know.** Runtime tasks, gate leases, cluster coordination or persistence.
 
 #![cfg_attr(
@@ -11,7 +12,7 @@
     nervix::layer(decisions, reason = "owns the decisions boundary declared above")
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ahash::HashSet;
 use meticulous::OptionExt as _;
@@ -21,7 +22,10 @@ use nervix_models::{
     ScheduledNode,
 };
 
-use super::{graph::is_schedulable_model, validation::parametrization::model_parametrization};
+use super::{
+    entity_hold_order::EntityHoldOrder, graph::is_schedulable_model, swap_stop_order::RecordFlow,
+    validation::parametrization::model_parametrization,
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct EntityGatePlan {
@@ -132,6 +136,16 @@ impl EntityGatePlan {
 
     pub(crate) fn relays(&self) -> &[RelayName] {
         &self.relays
+    }
+
+    /// The order in which an alteration of the domain that runs `running` closes this plan's relays.
+    pub(crate) fn hold_order(&self, running: Option<&DomainSchedule>) -> EntityHoldOrder {
+        match running {
+            Some(schedule) => {
+                EntityHoldOrder::plan(schedule, &self.affected_entities(), &self.relays)
+            }
+            None => EntityHoldOrder::default(),
+        }
     }
 
     pub(crate) fn from_commit_plan(plan: nervix_models::TransactionEntityGatePlan) -> Self {
@@ -282,31 +296,56 @@ fn model_change_relays_for_schedule(
     relays.sort_by(|left, right| left.as_str().cmp(right.as_str()));
     relays.dedup();
 
-    let affected = affected_entities.iter().cloned().collect::<HashSet<_>>();
-    relays.retain(|relay| relay_has_external_producer(schedule, relay, &affected));
+    // A relay only the affected nodes write into stays open: they stop writing once they drained,
+    // and what they still hold has to reach it first. A relay nothing writes into is held, since
+    // nothing waits for it.
+    let producers = relay_producers(schedule, affected_entities);
+    let mut held = Vec::new();
+    for relay in &relays {
+        match producers.get(relay) {
+            Some(RelayProducers::OnlyAffected) => {}
+            Some(RelayProducers::External) | None => held.push(relay.clone()),
+        }
+    }
+    // A relay whose rows travel on into a held one is held too. It closes once the nodes that write
+    // into it have drained, so the nodes that read it can drain before the hold closes what they
+    // deliver into.
+    let flow = RecordFlow::of(schedule);
+    let leading = flow.relays_leading_into(&held);
+    relays.retain(|relay| leading.contains(relay));
     relays
 }
 
-fn relay_has_external_producer(
-    schedule: &DomainSchedule,
-    relay: &RelayName,
-    affected_entities: &HashSet<NodeRef>,
-) -> bool {
-    let mut has_producer = false;
+/// Who writes rows into a relay, seen from the nodes a change affects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayProducers {
+    /// Every node that writes into the relay is affected.
+    OnlyAffected,
+    /// A node the change leaves alone writes into the relay too.
+    External,
+}
+
+/// The producers of every relay a node of `schedule` writes rows into, in whichever way it writes
+/// them. A relay nothing writes into has no entry.
+fn relay_producers<'schedule>(
+    schedule: &'schedule DomainSchedule,
+    affected_entities: &[NodeRef],
+) -> BTreeMap<&'schedule RelayName, RelayProducers> {
+    let affected = affected_entities.iter().collect::<BTreeSet<_>>();
+    let mut producers = BTreeMap::new();
     for node in schedule.nodes.values() {
-        let produces_relay = node
-            .config
-            .output_routes()
-            .is_some_and(|outputs| outputs.relays().any(|output| output == relay));
-        if !produces_relay {
-            continue;
-        }
-        has_producer = true;
-        if !affected_entities.contains(&node.identity()) {
-            return true;
+        let is_affected = affected.contains(&node.identity());
+        for write in node.config.relay_access().writes {
+            if is_affected {
+                producers
+                    .entry(write.relay)
+                    .or_insert(RelayProducers::OnlyAffected);
+            } else {
+                producers.insert(write.relay, RelayProducers::External);
+            }
         }
     }
-    !has_producer
+    producers
 }
 
 pub(in crate::registry) fn entity_input_relays(model: &Model) -> Vec<RelayName> {
@@ -339,7 +378,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::registry::test_fixtures::{ingestor, ingestor_statement, junction, named, relay};
+    use crate::registry::test_fixtures::{
+        example_graph_models, ingestor, ingestor_statement, junction, named, relay,
+    };
 
     fn placed_on(model: Model, nodes: &[&str]) -> NodeSchedule {
         let nodes = nodes
@@ -573,5 +614,101 @@ mod tests {
 
         assert_eq!(plan.affected_entities(), &[first, second, third]);
         assert_eq!(plan.relays(), &[named::<RelayName>("input")]);
+    }
+
+    /// The base of every schedule below: `changed` reads `input`, `reader` reads `aside`, and the
+    /// change replaces both.
+    const GATED_GRAPH: &str = "
+        CREATE UNPACED DOMAIN gates;
+        CREATE SCHEMA rec ( k STRING, v I64 );
+        CREATE RELAY input SCHEMA rec UNPARAMETRIZED;
+        CREATE RELAY second_input SCHEMA rec UNPARAMETRIZED;
+        CREATE RELAY elsewhere SCHEMA rec UNPARAMETRIZED;
+        CREATE RELAY aside SCHEMA rec UNPARAMETRIZED;
+        CREATE RELAY other SCHEMA rec UNPARAMETRIZED;
+        CREATE RELAY result SCHEMA rec UNPARAMETRIZED;
+        CREATE JUNCTION reader FROM aside UNPARAMETRIZED TO result INHERIT ALL FLUSH IMMEDIATE;
+    ";
+
+    /// The relays an alteration of `changed` and of the reader of `aside` holds, when the graph
+    /// also runs `nodes`.
+    fn held_by_changing_both(case: &str, changed: ModelKind, nodes: &str) -> Vec<RelayName> {
+        let (domain, models) = example_graph_models(case, &format!("{GATED_GRAPH}{nodes}"));
+        let schedule = ScheduledDomain::new(
+            domain,
+            models
+                .into_iter()
+                .map(|model| NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32]))),
+            Vec::new(),
+        );
+        let entities = [
+            NodeRef::new(changed, named::<ModelName>("changed")),
+            NodeRef::new(ModelKind::Junction, named::<ModelName>("reader")),
+        ];
+        let plan =
+            EntityGatePlan::for_model_change(Some(&schedule.schedule), entities.clone(), entities);
+        plan.relays().to_vec()
+    }
+
+    #[test]
+    fn a_relay_only_changed_nodes_write_into_stays_open_however_they_write_it() {
+        let input: RelayName = named("input");
+        for (way, nodes) in [
+            (
+                "a route",
+                "CREATE JUNCTION changed FROM input UNPARAMETRIZED
+                   TO aside INHERIT ALL FLUSH IMMEDIATE;",
+            ),
+            (
+                "a route's error arm",
+                "CREATE JUNCTION changed FROM input UNPARAMETRIZED
+                   TO other INHERIT ALL FLUSH IMMEDIATE
+                   ON ANY ERROR SEND TO aside SET k = input.k, v = input.v;",
+            ),
+            (
+                "the node's own error arm",
+                "CREATE JUNCTION changed FROM input FILTER WHERE 10 / input.v > 0 UNPARAMETRIZED
+                   ON EVALUATION ERROR SEND TO aside SET k = input.k, v = input.v
+                   TO other INHERIT ALL FLUSH IMMEDIATE;",
+            ),
+        ] {
+            assert_eq!(
+                held_by_changing_both(way, ModelKind::Junction, nodes),
+                std::slice::from_ref(&input),
+                "{way}: what the changed node still holds reaches the relay before the change"
+            );
+        }
+        let emitter = "CREATE CLIENT CONSUMER EMITTER changed FROM input TO SCHEMA rec
+                         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+                         INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
+                         ON REJECTED ERROR SEND TO aside SET k = input.k, v = input.v;";
+        assert_eq!(
+            held_by_changing_both("an emitter's error arm", ModelKind::Emitter, emitter),
+            std::slice::from_ref(&input),
+        );
+        let correlator = "CREATE CORRELATOR changed LEFT FROM input RIGHT FROM second_input
+                            CORRELATE WHERE left.k = right.k MATCH EARLIEST MAX TIME 30s
+                            ON CORRELATION TIMEOUT SEND TO aside, DROP UNPARAMETRIZED
+                            TO other SET k = left.k, v = right.v FLUSH IMMEDIATE;";
+        assert_eq!(
+            held_by_changing_both("a correlation timeout", ModelKind::Correlator, correlator),
+            [input, named("second_input")],
+        );
+    }
+
+    #[test]
+    fn a_relay_another_node_writes_into_through_its_own_error_arm_is_held() {
+        let nodes = "CREATE JUNCTION changed FROM input UNPARAMETRIZED
+                       TO aside INHERIT ALL FLUSH IMMEDIATE;
+                     CREATE JUNCTION kept FROM elsewhere FILTER WHERE 10 / input.v > 0
+                       UNPARAMETRIZED
+                       ON EVALUATION ERROR SEND TO aside SET k = input.k, v = input.v
+                       TO other INHERIT ALL FLUSH IMMEDIATE;";
+
+        assert_eq!(
+            held_by_changing_both("another node's own arm", ModelKind::Junction, nodes),
+            [named::<RelayName>("aside"), named("input")],
+            "the change holds back the rows the node it leaves alone sends to the relay"
+        );
     }
 }

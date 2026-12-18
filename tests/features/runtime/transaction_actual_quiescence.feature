@@ -10,9 +10,10 @@ Feature: Transaction actual quiescence
       CREATE SCHEMA actual_gate_event ( key I64, alternate I64 );
       CREATE RELAY actual_gate_incoming SCHEMA actual_gate_event UNPARAMETRIZED;
       CREATE RELAY actual_gate_outgoing SCHEMA actual_gate_event UNPARAMETRIZED;
+      CREATE IF NOT EXISTS SCHEMA actual_gate_dedup_key (key I64);
       CREATE DEDUPLICATOR actual_gate_dedup
         FROM actual_gate_incoming
-        DEDUPLICATE ON input.key
+        DEDUPLICATE ON SCHEMA actual_gate_dedup_key INHERIT key
         MAX TIME 10m
         UNPARAMETRIZED
         TO actual_gate_outgoing INHERIT ALL FLUSH IMMEDIATE;
@@ -23,7 +24,7 @@ Feature: Transaction actual quiescence
       """
       BEGIN;
       ALTER DEDUPLICATOR actual_gate_dedup
-        SET DEDUPLICATE ON input.alternate;
+        SET DEDUPLICATE ON SCHEMA actual_gate_dedup_key SET key = input.alternate;
       """
     Then client "owner" transaction id is saved as placeholder "transaction_id"
     Given the next entity gate engagement in domain "{{domain}}" is rejected
@@ -88,9 +89,10 @@ Feature: Transaction actual quiescence
       CREATE SCHEMA actual_entity_event ( key I64, alternate I64 );
       CREATE RELAY actual_entity_incoming SCHEMA actual_entity_event UNPARAMETRIZED;
       CREATE RELAY actual_entity_outgoing SCHEMA actual_entity_event UNPARAMETRIZED;
+      CREATE IF NOT EXISTS SCHEMA actual_entity_dedup_key (key I64);
       CREATE DEDUPLICATOR actual_entity_dedup
         FROM actual_entity_incoming
-        DEDUPLICATE ON input.key
+        DEDUPLICATE ON SCHEMA actual_entity_dedup_key INHERIT key
         MAX TIME 10m
         UNPARAMETRIZED
         TO actual_entity_outgoing INHERIT ALL FLUSH IMMEDIATE;
@@ -101,7 +103,7 @@ Feature: Transaction actual quiescence
       """
       BEGIN;
       ALTER DEDUPLICATOR actual_entity_dedup
-        SET DEDUPLICATE ON input.alternate;
+        SET DEDUPLICATE ON SCHEMA actual_entity_dedup_key SET key = input.alternate;
       """
     Then client "owner" transaction id is saved as placeholder "transaction_id"
     Given the next pending entity drain in domain "{{domain}}" is forced to time out
@@ -134,9 +136,10 @@ Feature: Transaction actual quiescence
       CREATE SCHEMA actual_remote_event ( key I64, alternate I64 );
       CREATE RELAY actual_remote_incoming SCHEMA actual_remote_event UNPARAMETRIZED;
       CREATE RELAY actual_remote_outgoing SCHEMA actual_remote_event UNPARAMETRIZED;
+      CREATE IF NOT EXISTS SCHEMA actual_remote_dedup_key (key I64);
       CREATE DEDUPLICATOR actual_remote_dedup
         FROM actual_remote_incoming
-        DEDUPLICATE ON input.key
+        DEDUPLICATE ON SCHEMA actual_remote_dedup_key INHERIT key
         MAX TIME 10m
         UNPARAMETRIZED
         TO actual_remote_outgoing INHERIT ALL FLUSH IMMEDIATE;
@@ -147,7 +150,7 @@ Feature: Transaction actual quiescence
       """
       BEGIN;
       ALTER DEDUPLICATOR actual_remote_dedup
-        SET DEDUPLICATE ON input.alternate;
+        SET DEDUPLICATE ON SCHEMA actual_remote_dedup_key SET key = input.alternate;
       """
     Then client "owner" transaction id is saved as placeholder "transaction_id"
     Given the entity gate response from node "{{remote_node}}" for domain "{{domain}}" pauses after engagement
@@ -208,9 +211,10 @@ Feature: Transaction actual quiescence
       CREATE SCHEMA actual_partial_event ( key I64, alternate I64 );
       CREATE RELAY actual_partial_incoming SCHEMA actual_partial_event UNPARAMETRIZED;
       CREATE RELAY actual_partial_outgoing SCHEMA actual_partial_event UNPARAMETRIZED;
+      CREATE IF NOT EXISTS SCHEMA actual_partial_dedup_key (key I64);
       CREATE DEDUPLICATOR actual_partial_dedup
         FROM actual_partial_incoming
-        DEDUPLICATE ON input.key
+        DEDUPLICATE ON SCHEMA actual_partial_dedup_key INHERIT key
         MAX TIME 10m
         UNPARAMETRIZED
         TO actual_partial_outgoing INHERIT ALL FLUSH IMMEDIATE;
@@ -223,7 +227,7 @@ Feature: Transaction actual quiescence
       ALTER SCHEMA actual_partial_event ADD FIELD note STRING OPTIONAL;
       CREATE RESOURCE actual_partial_resource;
       ALTER DEDUPLICATOR actual_partial_dedup
-        SET DEDUPLICATE ON input.alternate;
+        SET DEDUPLICATE ON SCHEMA actual_partial_dedup_key SET key = input.alternate;
       """
     Then client "owner" transaction id is saved as placeholder "transaction_id"
     Given the next entity gate engagement in domain "{{domain}}" is rejected

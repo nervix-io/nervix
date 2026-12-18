@@ -162,7 +162,9 @@ pub struct ConnectOptions {
     pub retry_timeout: Duration,
     /// Overall BACKUP command wait, including redirects and reconnects, before archive download.
     pub backup_wait_timeout: Duration,
+    /// The first delay for a reconnect, failed transfer or outcome with no session announcement.
     pub retry_backoff: Duration,
+    /// The ceiling for timed retries as the delay grows.
     pub retry_max_backoff: Duration,
     /// The first wait before a restoration its new session refused is sent again on that session.
     pub restoration_backoff: Duration,

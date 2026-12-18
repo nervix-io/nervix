@@ -673,7 +673,7 @@ fn syntax_refusals_carry_no_document_text() {
 #[test]
 fn debug_output_of_a_secret_source_hides_inline_secrets() {
     let secret = secret_text(6);
-    let source = crate::document::SecretSource::Base64(secret.clone());
+    let source = crate::document::SecretSource::Base64(zeroize::Zeroizing::new(secret.clone()));
     assert!(!format!("{source:?}{source}").contains(&secret));
     let held = SecretBytes::copy_from(&[6; 32]);
     assert!(!format!("{held:?}").contains('6'));

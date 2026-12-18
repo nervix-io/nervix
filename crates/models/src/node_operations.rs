@@ -239,7 +239,6 @@ macro_rules! capability_group {
 
 capability_group! {
     ControlPlaneCapabilities, ControlPlaneCapabilityValues {
-        membership_interval: MembershipReconcileInterval => ("control-plane-membership-interval", Duration, Duration::from_secs(1)),
         scheduling_interval: SchedulingReconcileInterval => ("control-plane-scheduling-interval", Duration, Duration::from_secs(1)),
         resource_replication_retry_interval: ResourceReplicationRetryInterval => ("control-plane-resource-replication-retry-interval", Duration, Duration::from_secs(1)),
         health_probe_interval: HealthProbeInterval => ("control-plane-health-probe-interval", Duration, Duration::from_secs(1)),
@@ -250,7 +249,6 @@ capability_group! {
         resource_replication_concurrency: ResourceReplicationConcurrency => ("control-plane-resource-replication-concurrency", Count, 4),
         entity_gate_release_retry_interval: EntityGateReleaseRetryInterval => ("control-plane-entity-gate-release-retry-interval", Duration, Duration::from_millis(100)),
         entity_gate_engagement_retry_interval: EntityGateEngagementRetryInterval => ("control-plane-entity-gate-engagement-retry-interval", Duration, Duration::from_millis(100)),
-        domain_clock_progress_retry_interval: DomainClockProgressRetryInterval => ("control-plane-domain-clock-progress-retry-interval", Duration, Duration::from_millis(200)),
         restore_admission_wait: RestoreAdmissionWait => ("control-plane-restore-admission-wait", Duration, Duration::from_secs(30)),
         restore_admission_retry_interval: RestoreAdmissionRetryInterval => ("control-plane-restore-admission-retry-interval", Duration, Duration::from_millis(50)),
         model_inspection_timeout: ModelInspectionTimeout => ("control-plane-model-inspection-timeout", Duration, Duration::from_secs(30)),

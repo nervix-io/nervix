@@ -17,8 +17,9 @@ Feature: A backup cut reaches every scheduled state owner
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING payment_codec
         TO payments INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA unique_payment_filter_key (transaction_id STRING, amount I64);
       CREATE DEDUPLICATOR unique_payment_filter FROM payments
-        DEDUPLICATE ON input.transaction_id, input.amount
+        DEDUPLICATE ON SCHEMA unique_payment_filter_key INHERIT transaction_id, amount
         MAX TIME 30m
         PARAMETRIZED BY by_tenant
         TO unique_payments INHERIT ALL FLUSH IMMEDIATE;

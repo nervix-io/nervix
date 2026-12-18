@@ -115,7 +115,6 @@ impl Entropy<'_> {
         let rows = self.boundary_biased(1..=bounds.collection_entries().get().min(4096));
         NodeOperationalCapabilities {
             control_plane: ControlPlaneCapabilities::resolve(ControlPlaneCapabilityValues {
-                membership_interval: Some(self.operational_duration()),
                 scheduling_interval: Some(self.operational_duration()),
                 resource_replication_retry_interval: Some(self.operational_duration()),
                 health_probe_interval: Some(self.operational_duration()),
@@ -126,7 +125,6 @@ impl Entropy<'_> {
                 resource_replication_concurrency: Some(self.operational_count()),
                 entity_gate_release_retry_interval: Some(self.operational_duration()),
                 entity_gate_engagement_retry_interval: Some(self.operational_duration()),
-                domain_clock_progress_retry_interval: Some(self.operational_duration()),
                 restore_admission_wait: Some(self.operational_duration()),
                 restore_admission_retry_interval: Some(self.operational_duration()),
                 model_inspection_timeout: Some(self.operational_duration()),

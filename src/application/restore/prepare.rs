@@ -207,15 +207,9 @@ impl VerifiedArchive {
                 else {
                     continue;
                 };
-                // The key columns are followed by the time each key was seen.
-                let parts = schema
-                    .fields()
-                    .len()
-                    .checked_sub(1)
-                    .verified("every key schema ends with its seen-at column");
                 let keyspace = restored_keyspace_bytes(
                     descriptor.keys,
-                    parts,
+                    schema,
                     groups.iter().map(|group| group.length),
                 );
                 let keyspace = match keyspace {

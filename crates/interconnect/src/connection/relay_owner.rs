@@ -96,6 +96,12 @@ impl TransportState {
         self.peer_runs.ended(node, epoch).await;
     }
 
+    /// Subscribes to the republications of the peer runs: each connection binding and each live
+    /// membership the transport is given.
+    pub(crate) fn subscribe_peer_runs(&self) -> watch::Receiver<()> {
+        self.peer_runs.subscribe()
+    }
+
     /// Applies the live membership `live` to the relay owners: activates the owners of live peers,
     /// ends and withdraws those of departed peers unless they still await membership, and
     /// republishes the peer runs. Only a membership change calls it.
@@ -170,6 +176,8 @@ pub(super) struct PeerRuns {
     published: ArcSwap<BTreeMap<ClusterNodeName, u64>>,
     /// Wakes whoever waits for a peer's run to end, when `published` is republished.
     changed: Notify,
+    /// Announces each republication to the subscribers that follow the runs as a whole.
+    announced: watch::Sender<()>,
 }
 
 impl Default for PeerRuns {
@@ -177,6 +185,7 @@ impl Default for PeerRuns {
         Self {
             published: ArcSwap::from_pointee(BTreeMap::new()),
             changed: Notify::new(),
+            announced: watch::channel(()).0,
         }
     }
 }
@@ -206,6 +215,13 @@ impl PeerRuns {
             runs
         });
         self.changed.notify_waiters();
+        self.announced.send_replace(());
+    }
+
+    /// Subscribes to the republications of the runs. The subscription starts with every
+    /// republication so far seen.
+    fn subscribe(&self) -> watch::Receiver<()> {
+        self.announced.subscribe()
     }
 
     /// The process epoch of `node`'s run that the relay protocol is bound to, or `None` before any

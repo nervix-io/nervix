@@ -128,8 +128,7 @@ async fn a_cancelled_interruption_keeps_cleanup_owned_until_close_finishes() {
 
     let events = SessionEvents::new(crate::ClientCapabilities::default());
     let (frames, _outbound) = mpsc::channel(1);
-    let pending = Arc::new(Mutex::new(PendingReplies::new()));
-    let mut exchange = detached_exchange(frames, pending, events.emitters.clone());
+    let mut exchange = detached_exchange(frames, events.emitters.clone());
     let mut interrupt = Box::pin(exchange.interrupt(crate::exchange::ExchangeEnd::Closed));
     let waiting =
         std::future::poll_fn(|context| Poll::Ready(interrupt.as_mut().poll(context))).await;

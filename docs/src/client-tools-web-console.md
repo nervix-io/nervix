@@ -443,7 +443,9 @@ A deduplicator or reorderer form follows the junction form's contracts: it choos
 parametrizer, or none, before its input relays, offers additional inputs and its output, error
 and state relays under the same schema and parametrization rules, and keeps input predicates, collection
 bounds, materialized dependencies, and routes in visible order. It also edits its ordered
-`DEDUPLICATE ON` or `BY` expressions and its `MAX TIME` duration. Expressions can be added, removed,
+key construction and its `MAX TIME` duration. For a deduplicator, choose a key schema, list any
+fields to inherit, and enter the ordered field assignments. For a reorderer, enter the `BY`
+expressions. Assignments and expressions can be added, removed,
 and moved, and their written order is the key or ordering order the preview and the stored Model
 keep. The form requires at least one expression, reads each as a typed expression before the
 preview appears, and requires a duration, which it keeps exactly as typed. The registry reports a

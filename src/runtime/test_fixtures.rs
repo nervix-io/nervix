@@ -227,7 +227,7 @@ pub(super) fn with_inherit_all(mut outputs: ProcessorOutputs) -> ProcessorOutput
 }
 
 pub(super) fn window_aggregate(set: &str) -> nervix_vm::window::WindowAggregateProgram {
-    lower_window_assignments(&construction(set))
+    lower_window_assignments(&construction(set), &arrow_schema::Schema::empty())
         .expect("window route construction should lower")
         .inner
 }
@@ -580,6 +580,52 @@ pub(super) fn test_domain_clock(domain: &DomainName) -> super::DomainClock {
     lifecycle
         .bind()
         .expect("the fixture installs an unpaced domain clock")
+}
+
+pub(super) fn test_key_declaration(schema: &str, body: &str) -> nervix_models::ProcessorKey {
+    let construction = construction(body);
+    nervix_models::ProcessorKey {
+        schema: named(schema),
+        inherit: construction.inherit,
+        assignments: construction.assignments,
+    }
+}
+
+pub(super) fn test_key_plan(
+    body: &str,
+    fields: &[OptionalTestField],
+) -> crate::registry::ProcessorKeyPlan {
+    let declaration = test_key_declaration("test_key", body);
+    let schema = nervix_models::SchemaDefinition {
+        name: declaration.schema.clone(),
+        fields: fields
+            .iter()
+            .map(|field| SchemaField {
+                name: named(field.name),
+                ty: field.ty.clone(),
+                optional: field.optional,
+                sensitive: false,
+            })
+            .collect(),
+    };
+    crate::registry::ProcessorKeyPlan {
+        declaration,
+        schema: Arc::new(schema),
+    }
+}
+
+pub(super) fn test_inherited_key_plan(
+    field: &'static str,
+    ty: ParseAsType,
+) -> crate::registry::ProcessorKeyPlan {
+    test_key_plan(
+        &format!("INHERIT {field}"),
+        &[OptionalTestField {
+            name: field,
+            ty,
+            optional: false,
+        }],
+    )
 }
 
 pub(super) fn test_schema(fields: &[(&str, ParseAsType)]) -> Arc<super::CompiledSchema> {

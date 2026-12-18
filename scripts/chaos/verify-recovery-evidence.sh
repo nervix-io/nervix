@@ -27,11 +27,11 @@ its metrics, no applied entry past its first sample, and no runtime admission in
 samples must run from --isolated-at-ms, when the isolation was verified, until at least
 --min-window-ms later, with no gap longer than --max-gap-ms.
 
-admission requires the node log to report runtime admission no earlier than --not-before-ns, and
-evidence that the node waited for linearizable consensus catch-up before it: the log's waiting
-warning before the admission, or a passing pre-admission verdict, --pre-admission, from the samples
-that saw the node inert for the whole isolation. The node logs the warning only when an admission
-read fails; a read that stays pending until the link returns fails nothing and logs none.
+admission requires a runtime admission log with a committed index no earlier than --not-before-ns.
+With --pre-admission, the observations must show that the node stayed inert through the isolation
+and that the observations ended by the start of healing. Without observations, a preceding
+catch-up warning proves the wait. Any logged catch-up warning must precede admission. The first
+admission read can wait for the link to return and succeed without a warning.
 
 ownership compares the owners before and after a whole-cluster restart with the verdicts the nodes
 reported: an owner may lose its work only if a status sample reports its run recorded lost.
@@ -212,15 +212,14 @@ admission() {
     done
     [[ -n "${output}" ]] || fail_usage '--output is required'
     [[ "${not_before_ns}" =~ ^[0-9]+$ ]] || fail_usage '--not-before-ns must be a nanosecond Unix time'
-    [[ -f "${log}" ]] || fail_usage "node log is missing: ${log}"
-    # The pre-admission verdict, when given, is the samples' finding that the node stayed inert for
-    # the whole isolation, which shows the wait as directly as the warning does.
-    local pre_admission_verdict=null
+    require_file "${log}"
+    local observation=null
     if [[ -n "${pre_admission}" ]]; then
         require_file "${pre_admission}"
-        jq -e '(.verdict | type == "string") and (.checks | type == "object")' "${pre_admission}" \
-            >/dev/null 2>&1 || fail_usage "the pre-admission verdict does not match its contract: ${pre_admission}"
-        pre_admission_verdict="$(jq -c '.verdict' "${pre_admission}")"
+        observation="$(jq -ce 'select(
+            (.verdict | type == "string") and (.checks | type == "object")
+            and (.isolated_at_ms | type == "number") and (.window_ms | type == "number")
+        )' "${pre_admission}")" || fail_usage "the pre-admission verdict does not match its contract: ${pre_admission}"
     fi
     local waiting_ns admitted_ns committed_index
     waiting_ns="$(first_log_ns "${log}" 'runtime execution is waiting for linearizable consensus catch-up')"
@@ -228,17 +227,21 @@ admission() {
     committed_index="$(grep -F -m 1 'runtime execution admitted after linearizable consensus catch-up' "${log}" \
         | sed -n 's/.*committed_log_index=\([0-9][0-9]*\).*/\1/p' || true)"
     jq -n \
+        --argjson observation "${observation}" \
         --argjson not_before "${not_before_ns}" \
         --argjson waiting "${waiting_ns:-null}" \
         --argjson admitted "${admitted_ns:-null}" \
-        --argjson committed "${committed_index:-null}" \
-        --argjson pre_admission "${pre_admission_verdict}" '
+        --argjson committed "${committed_index:-null}" '
         ($waiting != null and ($admitted == null or $waiting <= $admitted)) as $warned
-        | ($pre_admission == "pass") as $observed_inert
+        | ($observation.verdict == "pass"
+            and ($observation.isolated_at_ms + $observation.window_ms) * 1000000 <= $not_before) as $observed_inert
         | {
             waited_for_catch_up: ($warned or $observed_inert),
+            inert_before_healing: ($observation == null or $observed_inert),
+            warning_precedes_admission: ($waiting == null or $warned),
             admitted: ($admitted != null),
-            admitted_after_boundary: ($admitted != null and $admitted >= $not_before)
+            admitted_after_boundary: ($admitted != null and $admitted >= $not_before),
+            admission_reports_committed_index: ($admitted == null or $committed != null)
           } as $checks
         | {
             verdict: (if all($checks[]; .) then "pass" else "fail" end),
@@ -247,7 +250,7 @@ admission() {
             waiting_evidence: (if $warned then "warning"
                                elif $observed_inert then "inert through the isolation"
                                else null end),
-            pre_admission_verdict: $pre_admission,
+            pre_admission_verdict: $observation.verdict,
             admitted_logged_ns: $admitted,
             admitted_after_boundary_ms: (if $admitted == null then null
                                          else (($admitted - $not_before) / 1000000 | floor) end),

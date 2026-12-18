@@ -516,6 +516,8 @@ axum = { version = "0.8.9", default-features = false, features = [
   "json",
   "tokio",
 ] }
+azure_core = { version = "1.1", default-features = false }
+azure_identity = { version = "1.0", default-features = false }
 # RFC 9964 support and key-import fixes live in the maintained Nervix integration branch.
 jsonwebtoken = { git = "https://github.com/nervix-io/jsonwebtoken.git", rev = "2529d56b4769837a11e29e9375827db1cb60f6f3", default-features = false, features = [
   "aws_lc_rs",
@@ -1015,8 +1017,10 @@ openraft = { git = "https://github.com/nervix-io/openraft.git", rev = "1fa0ac534
 # generation lets a Core NATS write reject a replacement connection's flush after buffer loss.
 # Header pairs retain their wire order, including interleaved names; JetStream metadata can be
 # parsed from an acknowledgement subject without constructing another client context.
-# The same maintained driver also exposes borrowed credentials for external nonce signers.
-async-nats = { git = "https://github.com/nervix-io/nats.rs.git", rev = "f5d1603b99b63832eddfbbfeeaaeeb2c363c5807" }
+# The same maintained driver also exposes borrowed credentials for external nonce signers. A
+# client's own receive limit stops it on a frame above the limit and on a server announcing a
+# larger max_payload, at connect, on reconnect or in an updated INFO.
+async-nats = { git = "https://github.com/nervix-io/nats.rs.git", rev = "58f6def6b1c7c313934ff2195a12a04fe029e0cb" }
 # Chitchat 0.10.1 lists every run it knows in a digest and fits nothing but the delta after it into
 # one 65,507-byte message: a digest close to that size panics the gossip server task, and a larger
 # one makes a message too large to send. Pin the 0.10.1 fork whose digests leave out the oldest dead

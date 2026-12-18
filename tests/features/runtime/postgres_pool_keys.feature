@@ -33,7 +33,7 @@ Feature: Postgres connection pool keys
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
         VALUES {
           "postgres_user_id" = input.user_id,
-          "postgres_now" = NOW() AS STRING,
+          "postgres_now" = CAST::< STRING >(NOW()),
           "postgres_action" = LOWER(input.action)
         }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
@@ -88,7 +88,7 @@ Feature: Postgres connection pool keys
         MODE ACK RETRY POLICY BACKOFF 5m MAX 5m
         VALUES {
           "postgres_user_id" = input.user_id,
-          "postgres_now" = NOW() AS STRING,
+          "postgres_now" = CAST::< STRING >(NOW()),
           "postgres_action" = LOWER(input.action)
         }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
@@ -152,7 +152,7 @@ Feature: Postgres connection pool keys
         MODE ACK RETRY POLICY BACKOFF 30s MAX 30s
         VALUES {
           "postgres_user_id" = input.user_id,
-          "postgres_now" = NOW() AS STRING,
+          "postgres_now" = CAST::< STRING >(NOW()),
           "postgres_action" = LOWER(input.action)
         }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
@@ -218,7 +218,7 @@ Feature: Postgres connection pool keys
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s GIVE UP AFTER 1s
         VALUES {
           "postgres_user_id" = input.user_id,
-          "postgres_now" = NOW() AS STRING,
+          "postgres_now" = CAST::< STRING >(NOW()),
           "postgres_action" = LOWER(input.action)
         }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
@@ -228,7 +228,7 @@ Feature: Postgres connection pool keys
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s GIVE UP AFTER 1s
         VALUES {
           "postgres_user_id" = input.user_id,
-          "postgres_now" = NOW() AS STRING,
+          "postgres_now" = CAST::< STRING >(NOW()),
           "postgres_action" = LOWER(input.action)
         }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB

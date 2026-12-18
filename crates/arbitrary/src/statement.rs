@@ -632,7 +632,7 @@ impl Arbitrary<'_> {
             StatementVariant::AlterDeduplicator => {
                 let operations = self.operations(|arbitrary| match arbitrary.entropy.byte() % 3 {
                     0 => AlterDeduplicatorOperation::SetDeduplicateOn {
-                        expressions: arbitrary.key_expression_list(),
+                        key: arbitrary.processor_key(),
                     },
                     1 => AlterDeduplicatorOperation::SetMaxTime {
                         max_time: arbitrary.duration(),

@@ -19,6 +19,16 @@ pub enum AppError {
     InvalidListenerSettings,
     #[error("invalid cluster parameters")]
     InvalidClusterParameters,
+    #[error("the source of the cluster parameters stopped during startup")]
+    ClusterParameterSourceStopped,
+    #[error("failed to create the first cluster signing identity")]
+    SeedClusterIdentity,
+    #[error("failed to seed the cluster parameters")]
+    SeedClusterParameters,
+    #[error("failed to reconcile cluster membership")]
+    ReconcileMembership,
+    #[error("consensus stopped while coordinating cluster membership")]
+    MembershipConsensusStopped,
     #[error("invalid --initial-user-password")]
     InvalidInitialUserPassword,
     #[error("{parameter} is a first-bootstrap seed; use ALTER CLUSTER SET")]

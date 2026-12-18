@@ -220,8 +220,16 @@ impl SessionServiceImpl {
             .inner
             .service_tasks
             .spawn(write_frames(connector, codec, frames, violation));
-        self.run_session(user, SessionTransport::Console, limits, inbound, outbound)
-            .await;
+        let write_ready = self.inner.leadership.follow_write_readiness();
+        self.run_session(
+            user,
+            SessionTransport::Console,
+            limits,
+            inbound,
+            outbound,
+            write_ready,
+        )
+        .await;
         writer
             .await
             .reported("wait for a console session's writer to close its connection");

@@ -54,8 +54,9 @@ Feature: Composed sequence values
               sample_id = relay_state.readings.sample_id,
               value = relay_state.readings.value
           FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA sample_once_key (sample_id I64);
       CREATE DEDUPLICATOR sample_once FROM samples
-        DEDUPLICATE ON input.sample_id MAX TIME 5m
+        DEDUPLICATE ON SCHEMA sample_once_key INHERIT sample_id MAX TIME 5m
         PARAMETRIZED BY by_tenant TO unique_samples INHERIT ALL
           FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR collect_samples FROM unique_samples
@@ -72,7 +73,7 @@ Feature: Composed sequence values
           SET list_deviation = list_stddev_pop(input.values),
               normalized = list_div_scalar(list_sub_scalar(list_flatten(input.neighborhoods), input.average),
                                            coalesce(output.list_deviation, 1.0)),
-              matrix = list_reshape(output.normalized AS <cast_type>, 2, 3)
+              matrix = list_reshape(CAST::< <cast_type> >(output.normalized), 2, 3)
           FLUSH IMMEDIATE;
       CREATE INFERENCER read_matrix FROM matrices
         USING RESOURCE inference VERSION 1 FILE 'models/matrix_identity.onnx' WORKING MEMORY RELEASED

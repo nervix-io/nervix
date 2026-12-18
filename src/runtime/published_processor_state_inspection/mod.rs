@@ -31,11 +31,14 @@ use nervix_execution::{
 use nervix_models::{ProcessorStateSection, StateInspectionBranchSelection, StateInspectionCounts};
 use nervix_primitives::sync::{Arc, StdArc};
 
+#[cfg(test)]
+use super::ReorderKeyPart;
 use super::{
-    BranchKey, NodeUnitRef, RelayProcessorOperationTemplate, ReorderKeyPart, Runtime,
-    RuntimeStateKind, Timestamp, WindowAccumulatorPlan, WindowAggregateStorageKind,
-    WindowArgumentColumns, checked_add_duration_to_timestamp,
+    BranchKey, NodeUnitRef, RelayProcessorOperationTemplate, Runtime, RuntimeStateKind, Timestamp,
+    WindowAccumulatorPlan, WindowAggregateStorageKind, WindowArgumentColumns,
+    checked_add_duration_to_timestamp,
     deduplicator::{PublishedDeduplicatorKey, PublishedKeys},
+    processor_key_columns::{masked_key_bytes, named_key_column},
     processor_state_inspection::{
         PageReply, ProcessorStatePage, ProcessorStatePageBounds, ProcessorStatePageError,
         ProcessorStatePageMemory, ProcessorStatePageRead, ProcessorStateRun,
@@ -68,6 +71,7 @@ type ReadResult<T> = error_stack::Result<T, ProcessorStatePageError>;
 enum ReadPlan {
     Keys {
         fields: Vec<FieldRef>,
+        masked_widths: Vec<u64>,
         max_time: std::time::Duration,
     },
     Window {

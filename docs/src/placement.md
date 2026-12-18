@@ -507,15 +507,16 @@ ALTER PLACEMENT scoring_local
   RENAME TO scoring_preferred;
 ```
 
-A corridor placement pins the entities named in its `FROM` and `TO` lists even when its current coverage is
-empty, and a node rule pins its `FOR` members the same way. Dropping a referenced runtime node is blocked until every pinning placement is altered or
-dropped. A change that would make a member ineligible, such as changing an ingestor to an endpoint
-or Syslog ingestor, is blocked in the same way. Adding or dropping a relay's materialized state does
-not change its placement identity.
+A corridor placement pins the entities named in its `FROM` and `TO` lists even when its current
+coverage is empty, and a node rule pins its `FOR` members the same way. Dropping a referenced runtime
+node is refused while a placement still pins it. One transaction can drop the node and alter or drop
+the placements that pin it, in any order. A change that would make a member ineligible, such as
+changing an ingestor to an endpoint or Syslog ingestor, is blocked in the same way. Adding or
+dropping a relay's materialized state does not change its placement identity.
 
 When a topology edit and its placement update depend on one another, put the complete set of model
-changes in one explicit transaction and order creation before reference. Nervix validates the
-resulting candidate graph before publishing it. See [Control Plane](control-plane.md) for
+changes in one explicit transaction. Nervix validates only the graph the whole transaction leaves,
+so its statements may come in any order. See [Control Plane](control-plane.md) for
 transaction and quiesce behavior.
 
 ## Inspecting Placement

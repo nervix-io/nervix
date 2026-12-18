@@ -337,6 +337,7 @@ pub mod processor_branch_benchmark;
 mod processor_branch_events;
 mod processor_branch_restore;
 mod processor_branch_task;
+mod processor_key_columns;
 mod processor_output;
 mod processor_partition_moves;
 mod processor_plan_binding;
@@ -700,9 +701,7 @@ use relay_transit::{
 };
 use remote_ack_owner::RemoteDispatchRegistry;
 use remote_dispatch::{RemoteAckStorage, RemoteDispatcher, SharedRemoteAckTiming};
-use reorderer::{
-    ReordererFlushContext, RowKey, flush_branch_reorderer_output, reorder_key_part, row_key,
-};
+use reorderer::{ReordererFlushContext, RowKey, flush_branch_reorderer_output, row_key};
 use schedule_apply::ScheduleApplication;
 use scheduled_node::{
     EmitterTaskBuildDeps, EmitterTaskDeps, ExecutionBuildDeps, PlacedNodeState, PlacementTasks,
@@ -742,21 +741,22 @@ use test_fixtures::{
     publish_state_identity, publish_test_relay_routing, quiesce_test_batch, row_value,
     runtime_with_dns, scheduled_model, scheduled_unit_without_reads, single_unit_base,
     single_unit_target, string_branch_key, test_domain_clock, test_domain_clock_authority,
-    test_execution_revision, test_ingestor_quiesce_control, test_named_parametrization,
-    test_optional_schema, test_parametrization, test_relay_boundary_services, test_schema,
-    test_topology_revision, u32_branch_key, unpaced_domain_state,
-    unparametrized_subscription_definition, validate_wasm_test_output_groups,
-    validate_wasm_test_outputs, vm_input_from_test_rows, wait_for_persisted_runtime_state_lsm,
-    wasm_generated_pool, wasm_guest_column, wasm_guest_stream, wasm_input_acks,
-    wasm_input_for_records, wasm_input_for_values, wasm_test_generated_output, wasm_test_output,
-    window_aggregate, window_outputs, window_plan, with_inherit_all,
+    test_execution_revision, test_ingestor_quiesce_control, test_inherited_key_plan,
+    test_key_declaration, test_key_plan, test_named_parametrization, test_optional_schema,
+    test_parametrization, test_relay_boundary_services, test_schema, test_topology_revision,
+    u32_branch_key, unpaced_domain_state, unparametrized_subscription_definition,
+    validate_wasm_test_output_groups, validate_wasm_test_outputs, vm_input_from_test_rows,
+    wait_for_persisted_runtime_state_lsm, wasm_generated_pool, wasm_guest_column,
+    wasm_guest_stream, wasm_input_acks, wasm_input_for_records, wasm_input_for_values,
+    wasm_test_generated_output, wasm_test_output, window_aggregate, window_outputs, window_plan,
+    with_inherit_all,
 };
 #[cfg(test)]
 pub(crate) use test_fixtures::{FilledCpuPlace, single_worker_executor};
 pub(in crate::runtime) use vm_compile::{
     CompiledEmitterFilterMapProgram, CompiledParametrizationProgram, EmitterHeaders, KeyPartErrors,
     KeyProjectionKind, MaterializedFieldInterest, MaterializedLookupKeyMode,
-    compile_emitter_filter_map_program, compile_key_projection_program,
+    compile_emitter_filter_map_program,
 };
 use vm_compile::{
     CompiledMessageErrorSites, GeneratorSetProgramSchemas, OutputNamespaceInput, RouteProgram,
@@ -768,7 +768,7 @@ use vm_compile::{
     compile_message_error_condition, compile_message_error_set_program,
     compile_processor_output_filter_map_program, compile_reorderer_program,
     compile_scoped_filter_program, compile_wasm_output_filter_map_program,
-    compiled_message_error_sites, evaluate_constant_expression_vm,
+    compiled_message_error_sites, evaluate_constant_expression_vm, lower_constant_expression_vm,
     referenced_materialized_stream_bindings, relay_schema_for_routing, runtime_udf_compile_options,
     runtime_udf_signatures,
 };
@@ -871,6 +871,8 @@ mod window_state_charge;
 #[doc(hidden)]
 pub use branch_key::BranchKey;
 pub(crate) use branch_key::{BranchKeyShapeError, RelayPartitionError, RelayPartitioning};
+#[cfg(feature = "testing")]
+pub(crate) use domain_clock::WithdrawnDomainClock;
 pub(crate) use domain_clock::{
     DomainClock, DomainClockAccessError, DomainClockLifecycle, DomainClockObserver,
     DomainExecutionSnapshot,

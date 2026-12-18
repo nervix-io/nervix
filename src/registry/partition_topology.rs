@@ -27,7 +27,7 @@ use nervix_models::{
 use serde::Serialize;
 use thiserror::Error;
 
-use super::RegistryError;
+use super::{RegistryError, domain_state::in_node_order};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub(crate) enum PartitionTopologyError {
@@ -256,7 +256,7 @@ pub(in crate::registry) fn validate_producers(
     domain: &DomainName,
     models: &ModelIndex,
 ) -> Result<(), Report<RegistryError>> {
-    for (node, model) in models {
+    for (node, model) in in_node_order(models) {
         let (routes, enumerable) = match model {
             Model::Ingestor(ingestor) => (
                 &ingestor.output_routes,

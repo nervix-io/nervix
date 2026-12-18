@@ -10,11 +10,13 @@ Feature: A WASM guest's memory waits for room in its node's memory
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
     And a parametrized state-counting WASM reset graph is running
+    # The guest counts batches. Wait for each pair's first record to leave in its own batch.
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":1}
       """
-    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+    Then within "30s" DESCRIBE DOMAIN section "input_output" metric "batches_total" "sent" relay "counted_input_events" across physical nodes totals 1
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":2}
       """
@@ -27,7 +29,8 @@ Feature: A WASM guest's memory waits for room in its node's memory
       """
       {"tenant":"beta","sequence":1}
       """
-    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+    Then within "30s" DESCRIBE DOMAIN section "input_output" metric "batches_total" "sent" relay "counted_input_events" across physical nodes totals 3
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"beta","sequence":2}
       """
@@ -39,7 +42,8 @@ Feature: A WASM guest's memory waits for room in its node's memory
       """
       {"tenant":"alpha","sequence":3}
       """
-    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+    Then within "30s" DESCRIBE DOMAIN section "input_output" metric "batches_total" "sent" relay "counted_input_events" across physical nodes totals 5
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":4}
       """
