@@ -20,8 +20,8 @@ use nervix_primitives::sync::StdArc;
 
 use super::execute_program_sync;
 use crate::{
-    CastTarget, CompileBinding, CompileError, CompileOptions, CompiledProgram, InstructionKind,
-    SchemaSensitivity, SideErrorReason, TypedArray, TypedBatch,
+    CastTarget, CompileBinding, CompileError, CompileOptions, CompiledProgram, ConversionKind,
+    InstructionKind, SchemaSensitivity, SideErrorReason, TypedArray, TypedBatch,
     compile_program_with_options_for_bindings,
     compile_program_with_options_for_bindings_with_sensitivity, program::CastFailure,
     test_support::parse_program,
@@ -89,15 +89,15 @@ fn a_list_conversion_takes_its_target_type_and_the_nullability_of_its_policy() {
     ]);
     let pair = array_type(DataType::Float32, 2);
     compile(
-        "SET result = input.required AS ARRAY<F32, 2>",
+        "SET result = CAST::<ARRAY<F32, 2>>(input.required)",
         &input_schema,
         vec![Field::new("result", pair.clone(), false)],
     )
     .expect("AS of a required list is required");
     for source in [
-        "SET result = input.optional AS ARRAY<F32, 2>",
+        "SET result = CAST::<ARRAY<F32, 2>>(input.optional)",
         // A conversion that can never fail is still optional under TRY_CAST.
-        "SET result = TRY_CAST(input.required AS VEC<I64>)",
+        "SET result = TRY_CAST::<VEC<I64>>(input.required)",
     ] {
         let target = if source.contains("VEC<I64>") {
             vec_type(DataType::Int64)
@@ -123,7 +123,7 @@ fn a_list_conversion_takes_its_target_type_and_the_nullability_of_its_policy() {
         .unwrap_or_else(|error| panic!("`{source}` initializes an optional field: {error:?}"));
     }
     let error = compile(
-        "SET result = input.required AS VEC<F64>",
+        "SET result = CAST::<VEC<F64>>(input.required)",
         &input_schema,
         vec![Field::new("result", vec_type(DataType::Float32), true)],
     )
@@ -141,33 +141,33 @@ fn a_list_conversion_that_never_succeeds_is_refused_when_the_program_compiles() 
     ]);
     for (source, result, message) in [
         (
-            "SET result = input.counts AS STRING",
+            "SET result = CAST::<STRING>(input.counts)",
             DataType::Utf8,
             "an ARRAY or VEC value converts only to an ARRAY or VEC type",
         ),
         (
-            "SET result = TRY_CAST(input.pair AS I64)",
+            "SET result = TRY_CAST::<I64>(input.pair)",
             DataType::Int64,
             "an ARRAY or VEC value converts only to an ARRAY or VEC type",
         ),
         (
-            "SET result = input.name AS VEC<STRING>",
+            "SET result = CAST::<VEC<STRING>>(input.name)",
             vec_type(DataType::Utf8),
             "only an ARRAY or VEC value converts to an ARRAY or VEC type",
         ),
         (
-            "SET result = TRY_CAST(input.counts AS VEC<VEC<I64>>)",
+            "SET result = TRY_CAST::<VEC<VEC<I64>>>(input.counts)",
             vec_type(vec_type(DataType::Int64)),
             "an ARRAY or VEC value nested 1 deep converts only to a type nested 1 deep, found one \
              nested 2 deep",
         ),
         (
-            "SET result = input.pair AS ARRAY<I64, 3>",
+            "SET result = CAST::<ARRAY<I64, 3>>(input.pair)",
             array_type(DataType::Int64, 3),
             "an ARRAY of length 2 never converts to an ARRAY of length 3",
         ),
         (
-            "SET result = TRY_CAST(input.chunks AS VEC<STRING>)",
+            "SET result = TRY_CAST::<VEC<STRING>>(input.chunks)",
             vec_type(DataType::Utf8),
             "BYTES conversions require bytes_from_utf8, bytes_to_utf8, base64 or hex functions",
         ),
@@ -212,8 +212,8 @@ fn a_conditional_arm_reports_the_failures_of_only_the_rows_it_selects() {
     ]);
     // A CASE selects only scalar results, so each arm reduces the list it converts.
     let compiled = compile(
-        "SET total = CASE WHEN input.strict THEN sum(input.counts AS ARRAY<I64, 2>) ELSE \
-         sum(TRY_CAST(input.counts AS ARRAY<I64, 2>)) END",
+        "SET total = CASE WHEN input.strict THEN sum(CAST::<ARRAY<I64, 2>>(input.counts)) ELSE \
+         sum(TRY_CAST::<ARRAY<I64, 2>>(input.counts)) END",
         &input_schema,
         vec![Field::new("total", DataType::Int64, true)],
     )
@@ -264,8 +264,8 @@ fn a_tolerant_list_conversion_of_text_runs_only_over_the_rows_its_arm_selects() 
         Field::new("counts", vec_type(DataType::Int64), false),
     ]);
     let compiled = compile(
-        "SET parsed = CASE WHEN input.convert THEN sum(TRY_CAST(input.texts AS VEC<I64>)) END, \
-         widened = CASE WHEN input.convert THEN sum(TRY_CAST(input.counts AS VEC<F64>)) END",
+        "SET parsed = CASE WHEN input.convert THEN sum(TRY_PARSE::<VEC<I64>>(input.texts)) END, \
+         widened = CASE WHEN input.convert THEN sum(TRY_CAST::<VEC<F64>>(input.counts)) END",
         &input_schema,
         vec![
             Field::new("parsed", DataType::Int64, true),
@@ -334,10 +334,10 @@ fn a_list_conversion_keeps_the_sensitivity_of_its_operand() {
             CompileOptions::default(),
         )
     };
-    let leak = compile_sensitive("SET result = TRY_CAST(input.secret AS VEC<F64>)")
+    let leak = compile_sensitive("SET result = TRY_CAST::<VEC<F64>>(input.secret)")
         .expect_err("a converted sensitive list stays sensitive");
     assert_eq!(leak.current_context().code(), "sensitive_leak");
-    compile_sensitive("SET result = leak_sensitive(input.secret AS VEC<F64>)")
+    compile_sensitive("SET result = leak_sensitive(CAST::<VEC<F64>>(input.secret))")
         .expect("an explicit leak removes the sensitivity");
 }
 
@@ -372,7 +372,7 @@ enum ElementPair {
     TextToInteger,
     FloatToInteger,
     FloatToText,
-    FlagToDatetime,
+    TextToDatetime,
 }
 
 impl ElementPair {
@@ -390,7 +390,7 @@ impl ElementPair {
             Self::TextToInteger => (DataType::Utf8, DataType::Int64),
             Self::FloatToInteger => (DataType::Float64, DataType::Int32),
             Self::FloatToText => (DataType::Float64, DataType::Utf8),
-            Self::FlagToDatetime => (DataType::Boolean, datetime),
+            Self::TextToDatetime => (DataType::Utf8, datetime),
         }
     }
 
@@ -429,12 +429,17 @@ impl ElementPair {
                 }
                 StdArc::new(arrow_array::Float64Array::from(values))
             }
-            Self::FlagToDatetime => {
+            Self::TextToDatetime => {
                 let mut values = Vec::with_capacity(raw.len());
                 for element in raw {
-                    values.push(element.map(|element| element.flag));
+                    let text = match element {
+                        Some(RawElement { flag: true, .. }) => Some("2026-01-01T00:00:00Z"),
+                        Some(RawElement { flag: false, .. }) => Some("yesterday"),
+                        None => None,
+                    };
+                    values.push(text);
                 }
-                StdArc::new(BooleanArray::from(values))
+                StdArc::new(StringArray::from(values))
             }
         }
     }
@@ -539,10 +544,15 @@ struct PolicyConversion {
     errors: crate::RowErrors,
 }
 
-/// Converts `column` under both policies with the plan for `value` AS `target`.
-fn convert_both(value: &DataType, target: &DataType, column: &ArrayRef) -> Vec<PolicyConversion> {
+/// Converts `column` under both failure policies with the plan from `value` to `target`.
+fn convert_both(
+    value: &DataType,
+    target: &DataType,
+    kind: ConversionKind,
+    column: &ArrayRef,
+) -> Vec<PolicyConversion> {
     let CastTarget::List(plan) =
-        CastTarget::between(value, target).expect("the generated pair converts")
+        CastTarget::between(value, target, kind).expect("the generated pair converts")
     else {
         panic!("the generated pair is a list conversion");
     };
@@ -602,8 +612,8 @@ fn row_reasons(errors: &crate::RowErrors, row: usize) -> Vec<SideErrorReason> {
     reasons
 }
 
-/// Every list a conversion converts equals the scalar `AS` of each of its elements, a list with an
-/// element that `AS` fails is null and fails under `AS` alone, and a null list stays null whatever
+/// Every converted list equals the scalar conversion of its elements. An element failure nulls
+/// the list and the strict policy reports the failure. A null list stays null whatever
 /// it hides.
 #[test]
 fn bolero_list_conversions_equal_the_scalar_conversion_of_each_element() {
@@ -613,6 +623,11 @@ fn bolero_list_conversions_equal_the_scalar_conversion_of_each_element() {
         .with_type::<ConvertedColumn>()
         .for_each(|case| {
             let (element_type, target_element) = case.pair.types();
+            let kind = if element_type == DataType::Utf8 {
+                ConversionKind::Parse
+            } else {
+                ConversionKind::Cast
+            };
             let target_register = crate::RegisterType::from_data_type(&target_element)
                 .expect("every generated target element has a register type");
             let (array_size, value_type, target_type) = match case.containers {
@@ -669,7 +684,7 @@ fn bolero_list_conversions_equal_the_scalar_conversion_of_each_element() {
                 on_failure,
                 converted,
                 errors,
-            } in convert_both(&value_type, &target_type, &column)
+            } in convert_both(&value_type, &target_type, kind, &column)
             {
                 assert!(
                     element_nulls(&converted) <= element_nulls(&column),
@@ -740,7 +755,7 @@ struct ReshapedColumn {
 }
 
 /// A `VEC` becomes an `ARRAY` exactly when it holds the `ARRAY`'s length: any other length fails
-/// its row under `AS` with both lengths and nulls it under `TRY_CAST`, and a null row stays null.
+/// its row under `CAST` with both lengths and nulls it under `TRY_CAST`, and a null row stays null.
 #[test]
 fn bolero_vecs_of_another_length_than_the_array_fail_their_rows() {
     bolero::check!()
@@ -785,8 +800,12 @@ fn bolero_vecs_of_another_length_than_the_array_fail_their_rows() {
                 on_failure,
                 converted,
                 errors,
-            } in convert_both(&vec_type(DataType::Int64), &target_type, &column)
-            {
+            } in convert_both(
+                &vec_type(DataType::Int64),
+                &target_type,
+                ConversionKind::Cast,
+                &column,
+            ) {
                 assert_eq!(
                     element_nulls(&converted),
                     0,

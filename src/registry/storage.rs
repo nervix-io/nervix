@@ -19,7 +19,7 @@
     )
 )]
 
-use std::{path::Path, str::FromStr};
+use std::{cell::OnceCell, path::Path, str::FromStr};
 
 use ahash::{HashMap, HashSet};
 use error_stack::{Report, ResultExt};
@@ -28,13 +28,19 @@ use meticulous::OptionExt;
 #[cfg(test)]
 use nervix_models::{AlterRelay, DropModel};
 use nervix_models::{
-    ClusterSchedule, CreateCodec, CreateEmitter, DomainName, EmitterPayloadPresentation, Model,
-    ModelIndex, ModelKind, ModelName, NodeRef, RequestedResourceVersion,
-    TransactionModelTransition, UniquelyKindedModel,
+    ClusterSchedule, CreateCodec, CreateEmitter, CreateRelay, CreateSchema, CreateWindowProcessor,
+    DomainName, EmitterPayloadPresentation, FieldName, Model, ModelIndex, ModelKind, ModelName,
+    NodeRef, RelayName, RequestedResourceVersion, SchemaField, TransactionModelTransition,
+    UniquelyKindedModel,
 };
 use nervix_primitives::sync::{
     Arc,
     blocking::{Mutex, RwLock},
+};
+use nervix_vm::{
+    AssignmentTypes, FrontendError, FrontendErrorKind, FrontendResult,
+    program::Span,
+    window::{WindowAggregateProgram, lower_window_assignments},
 };
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -78,6 +84,11 @@ pub(crate) struct Registry {
     storage: ModelStorage,
     state: RwLock<Arc<RegistryState>>,
     commit_lock: Mutex<()>,
+}
+
+pub(crate) struct WindowConfiguration {
+    pub(crate) processor: CreateWindowProcessor,
+    pub(crate) aggregate: WindowAggregateProgram,
 }
 
 /// The execution graph one registry state gives a domain. It is `None` when the domain has nothing
@@ -811,6 +822,44 @@ impl Registry {
         }
     }
 
+    /// Reads the configured window and any types its aggregate description needs from one cut.
+    pub(crate) fn window_configuration(
+        &self,
+        domain: &DomainName,
+        identifier: &ModelName,
+    ) -> Result<Option<WindowConfiguration>, Report<RegistryError>> {
+        let snapshot = self.storage.db.snapshot();
+        let Some(processor) = self
+            .storage
+            .get_at::<CreateWindowProcessor>(&snapshot, domain, identifier)
+            .change_context(RegistryError::LoadStoredModels)?
+        else {
+            return Ok(None);
+        };
+        let mut routes = Vec::with_capacity(processor.output_routes.routes.len());
+        for output in processor.output_routes.outputs() {
+            let types = WindowRouteTypes {
+                storage: &self.storage,
+                snapshot: &snapshot,
+                domain,
+                processor: identifier,
+                relay: &output.relay,
+                schema: OnceCell::new(),
+            };
+            let route = lower_window_assignments(&output.construction, &types)
+                .change_context_lazy(|| RegistryError::WindowRouteLower {
+                    domain: domain.clone(),
+                    processor: identifier.clone(),
+                    route: output.relay.clone(),
+                })?;
+            routes.push(route.inner);
+        }
+        Ok(Some(WindowConfiguration {
+            processor,
+            aggregate: WindowAggregateProgram::combine_route_programs(&routes),
+        }))
+    }
+
     /// Reads an emitter and its effective payload from one short-lived storage snapshot.
     /// Both reads retain storage/decode failures, without cloning the domain's model index.
     pub(crate) fn emitter_configuration(
@@ -916,6 +965,54 @@ fn log_registry_state(message: &str, state: &RegistryState) {
 struct ModelStorage {
     db: Database,
     index: Keyspace,
+}
+
+/// The output schema of a window route is read only when an omitted type needs it.
+struct WindowRouteTypes<'a> {
+    storage: &'a ModelStorage,
+    snapshot: &'a Snapshot,
+    domain: &'a DomainName,
+    processor: &'a ModelName,
+    relay: &'a RelayName,
+    schema: OnceCell<arrow_schema::Schema>,
+}
+
+impl WindowRouteTypes<'_> {
+    fn read_schema(&self) -> error_stack::Result<arrow_schema::Schema, RegistryError> {
+        let missing = |kind: ModelKind, reference: &str| RegistryError::MissingReference {
+            domain: self.domain.as_str().to_owned(),
+            identifier: self.processor.as_str().to_owned(),
+            expected_kind: kind.as_str(),
+            reference: reference.to_owned(),
+        };
+        let relay = self
+            .storage
+            .get_at::<CreateRelay>(self.snapshot, self.domain, &ModelName::from(self.relay))?
+            .ok_or_else(|| Report::new(missing(ModelKind::Relay, self.relay.as_str())))?;
+        let schema = self
+            .storage
+            .get_at::<CreateSchema>(self.snapshot, self.domain, &ModelName::from(&relay.schema))?
+            .ok_or_else(|| Report::new(missing(ModelKind::Schema, relay.schema.as_str())))?;
+        Ok(SchemaField::arrow_schema(&schema.fields))
+    }
+}
+
+impl AssignmentTypes for WindowRouteTypes<'_> {
+    fn field_type(&self, field: &FieldName, span: Span) -> FrontendResult<arrow_schema::DataType> {
+        let schema = match self.schema.get() {
+            Some(schema) => schema,
+            None => {
+                let schema = self.read_schema().change_context_lazy(|| FrontendError {
+                    span,
+                    kind: FrontendErrorKind::DeclaredTypeUnavailable {
+                        field: field.clone(),
+                    },
+                })?;
+                self.schema.get_or_init(|| schema)
+            }
+        };
+        schema.field_type(field, span)
+    }
 }
 
 /// The options a keyspace of this store is created with. The engine records them on creation
@@ -1261,7 +1358,7 @@ fn deserialize_value(bytes: &[u8]) -> Result<Model, Report<RegistryError>> {
 }
 
 // The header identifies the current persisted Model shape before archive decoding.
-const MODEL_ARCHIVE_HEADER: &[u8; 16] = b"NERVIX PUSH CCFG";
+const MODEL_ARCHIVE_HEADER: &[u8; 16] = b"NERVIX CONVERTED";
 #[cfg_attr(
     nervix_lint,
     nervix::constant(

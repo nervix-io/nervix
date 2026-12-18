@@ -63,7 +63,7 @@ Feature: OTEL emission
         'severity_text' = input.level,
         'severity_number' = input.level_num,
         'body' = CASE
-          WHEN now() < ('2001-01-01T00:00:00Z' AS DATETIME) THEN input.message
+          WHEN now() < (PARSE::< DATETIME >('2001-01-01T00:00:00Z')) THEN input.message
           ELSE 'physical-time'
         END,
         'trace_id' = input.trace_id,
@@ -85,7 +85,7 @@ Feature: OTEL emission
         'trace_id' = input.trace_id,
         'span_id' = input.span_id,
         'name' = CASE
-          WHEN now() < ('2001-01-01T00:00:00Z' AS DATETIME) THEN 'otel-trace-{{test_id}}'
+          WHEN now() < (PARSE::< DATETIME >('2001-01-01T00:00:00Z')) THEN 'otel-trace-{{test_id}}'
           ELSE 'physical-time-trace'
         END,
         'kind' = 'INTERNAL',

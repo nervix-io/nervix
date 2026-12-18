@@ -837,7 +837,7 @@ CREATE INFERENCER running_total
   TO scores SET score = score FLUSH IMMEDIATE;
 ```
 
-`INITIAL ZEROS` initializes every element to zero. `INITIAL [1 AS F32, 10 AS F32]` supplies a
+`INITIAL ZEROS` initializes every element to zero. `INITIAL [CAST::<F32>(1), CAST::<F32>(10)]` supplies a
 constant two-element tensor instead. The expression must have exactly the declared non-null type
 and shape, use deterministic functions, read no fields and perform no side effects. An uncast
 floating-point literal is `F64`, so cast each element to `F32` explicitly.
@@ -1125,7 +1125,7 @@ CREATE CORRELATOR correlate_orders
   TO paid_orders
     SET order_id = left.order_id,
         amount = right.amount,
-        label = concat("paid:", output.amount AS STRING)
+        label = concat("paid:", CAST::<STRING>(output.amount))
     FLUSH IMMEDIATE;
 ```
 

@@ -1098,11 +1098,12 @@ fn apply_batch_rejects_window_message_target() {
 
     assert!(matches!(
         err.current_context(),
-        RegistryError::InvalidModel { .. }
+        RegistryError::WindowRouteLower { domain: owner, processor, route }
+            if owner == &domain && processor.as_str() == "window" && route.as_str() == "summaries"
     ));
     assert!(
-        format!("{err}").contains("window SET targets must be bare or output.<field>"),
-        "unexpected error: {err}"
+        format!("{err:#}").contains("window SET targets must be bare or output.<field>"),
+        "unexpected error: {err:#}"
     );
 
     let _ = fs::remove_dir_all(path);
@@ -1135,11 +1136,12 @@ fn apply_batch_rejects_window_aggregate_argument_outside_input() {
 
     assert!(matches!(
         err.current_context(),
-        RegistryError::InvalidModel { .. }
+        RegistryError::WindowRouteLower { domain: owner, processor, route }
+            if owner == &domain && processor.as_str() == "window" && route.as_str() == "summaries"
     ));
     assert!(
-        format!("{err}").contains("window aggregate arguments may read only input fields"),
-        "unexpected error: {err}"
+        format!("{err:#}").contains("window aggregate arguments may read only input fields"),
+        "unexpected error: {err:#}"
     );
 
     let _ = fs::remove_dir_all(path);

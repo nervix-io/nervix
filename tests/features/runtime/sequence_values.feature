@@ -72,7 +72,7 @@ Feature: Composed sequence values
           SET list_deviation = list_stddev_pop(input.values),
               normalized = list_div_scalar(list_sub_scalar(list_flatten(input.neighborhoods), input.average),
                                            coalesce(output.list_deviation, 1.0)),
-              matrix = list_reshape(output.normalized AS <cast_type>, 2, 3)
+              matrix = list_reshape(CAST::< <cast_type> >(output.normalized), 2, 3)
           FLUSH IMMEDIATE;
       CREATE INFERENCER read_matrix FROM matrices
         USING RESOURCE inference VERSION 1 FILE 'models/matrix_identity.onnx' WORKING MEMORY RELEASED

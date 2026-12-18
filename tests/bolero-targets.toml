@@ -613,7 +613,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/src/connector/otel/__fuzz__/connector__otel__tests__bolero_otel_mappings_round_trip_with_literal_domains/corpus"
-domain_version = 1
+domain_version = 2
 features = ["arrow"]
 id = "models-otel-mappings"
 invariant = "Complete OTEL mappings, attributes, resource and scope round-trip through JSON and archives; every declared field admits exactly its reference Arrow type, and signed severity and identifier literals obey independent domain references."
@@ -718,10 +718,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_expression_roundtrip_minimal_parentheses/corpus"
-domain_version = 42
+domain_version = 43
 features = []
 id = "plexus-expression"
-invariant = "A generated current expression of every form renders to text that a statement and every standalone expression reader read back as the complete structured expression."
+invariant = "A generated current expression of every form, including each conversion with and without a type argument, renders to text that a statement and every standalone expression reader read back as the complete structured expression."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-plexus"
@@ -733,7 +733,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_model_roundtrip_canonical_plexus/corpus"
-domain_version = 94
+domain_version = 95
 features = []
 id = "plexus-model"
 invariant = "Canonical Plexus of a generated Model of every family reparses through the client and server grammars to the complete CREATE statement."
@@ -748,7 +748,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/backup/__fuzz__/backup__tests__bolero_models_exported_through_an_archive_reparse_to_themselves/corpus"
-domain_version = 98
+domain_version = 99
 features = []
 id = "plexus-archive-model"
 invariant = "Complete cluster/domain archives preserve every ordered canonical Model document through export, production restore reads, semantic reparse and byte-exact re-export."
@@ -1003,7 +1003,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_statement_roundtrip_canonical_plexus/corpus"
-domain_version = 111
+domain_version = 112
 features = []
 id = "plexus-statement"
 invariant = "Canonical Plexus of every generated current statement form, session-only forms included, reparses through the client and server grammars to the complete statement."
@@ -1018,7 +1018,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_expression_text_reads_alike_at_every_entry_point/corpus"
-domain_version = 38
+domain_version = 39
 features = []
 id = "plexus-expression-text"
 invariant = "Edited expression text reads as the same expression through a statement and every standalone expression reader, or none of them reads it as one."
@@ -1063,7 +1063,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_statement_text_is_canonical_or_rejected/corpus"
-domain_version = 110
+domain_version = 111
 features = []
 id = "plexus-statement-text"
 invariant = "Edited canonical text is either rejected with located diagnostics or read as statements whose canonical Plexus reparses to them."
@@ -1078,7 +1078,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus-format/src/__fuzz__/format_round_trip_tests__bolero_formatted_documents_keep_their_statements/corpus"
-domain_version = 109
+domain_version = 110
 features = []
 id = "plexus-format-document"
 invariant = "Formatting a generated document with gaps, comments and either line ending keeps its statements and comments and is idempotent."
@@ -1093,7 +1093,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus-format/src/__fuzz__/format_round_trip_tests__bolero_formatter_text_is_formatted_or_rejected/corpus"
-domain_version = 108
+domain_version = 109
 features = []
 id = "plexus-format-text"
 invariant = "Edited documents are either refused as unparseable or formatted without changing their statements, idempotently."
@@ -1108,7 +1108,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/tests/representations/__fuzz__/names__bolero_names_round_trip_through_every_representation/corpus"
-domain_version = 16
+domain_version = 17
 features = []
 id = "models-names"
 invariant = "Every name type keeps valid text through parsing, display, conversions, JSON, the archive and model-name widening."
@@ -1663,7 +1663,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/tests/representations/__fuzz__/models__bolero_models_and_statements_round_trip_through_their_archives/corpus"
-domain_version = 103
+domain_version = 104
 features = []
 id = "models-archived-models"
 invariant = "Every generated Model family and statement form keeps every field through its archive, including the ordered client settings blocks, and a stored Model widens to requested versions and pins back to itself."
@@ -2292,7 +2292,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/registry/storage/__fuzz__/registry__storage__tests__bolero_registry_archived_models_round_trip/corpus"
-domain_version = 86
+domain_version = 87
 features = []
 id = "registry-archived-models"
 invariant = "The registry's current tagged Model archive restores the complete generated vocabulary Model, including full-width counts and pinned resource bindings."
@@ -3267,7 +3267,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_consensus_state_records_recover_every_stored_value/corpus"
-domain_version = 145
+domain_version = 146
 features = []
 id = "consensus-state-records"
 invariant = "A generated replicated state holding records of every family, including each domain's Models with their parametrizer partition epochs and the record of each of its units, completed transaction drop publications and verdicts that a recorded run is lost, stored by the consensus state writer into a real keyspace, and a second revision stored as the changes from it each recover with complete equality of every record, index and metadata field."
@@ -3282,7 +3282,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_corrupt_consensus_state_records_fail_typed_or_recover_canonically/corpus"
-domain_version = 145
+domain_version = 146
 features = []
 id = "consensus-state-corruption"
 invariant = "Flipped, truncated, extended, rekeyed, copied, unknown and missing consensus state records free every decoding allocation and either fail recovery with the typed invalid-state failure or recover a state stored under its own canonical keys whose readers' invariants hold and which recovers again unchanged."
@@ -3297,7 +3297,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_consensus_raft_records_round_trip_through_the_storage_codec/corpus"
-domain_version = 146
+domain_version = 147
 features = []
 id = "consensus-raft-records"
 invariant = "Votes, log positions, log entries of every consensus command, current state metadata, snapshot manifests and sections restore with complete equality through the storage codec, and every log and section key names exactly the position or section it was built for."
@@ -3312,7 +3312,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_malformed_consensus_raft_records_fail_typed/corpus"
-domain_version = 125
+domain_version = 126
 features = []
 id = "consensus-raft-records-malformed"
 invariant = "Arbitrary bytes read as any Raft record, log key or section key free every decoding allocation and fail with the typed storage failure or name a value that stores back to the same record."
@@ -3327,7 +3327,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/registry/storage/__fuzz__/registry__storage__properties__bolero_registry_stored_models_list_back_from_memory_and_tables/corpus"
-domain_version = 79
+domain_version = 80
 features = []
 id = "registry-stored-models"
 invariant = "Committed Models named across the whole name rule list back complete and in key order, and read back by their own keys, from a reopened registry serving them from its journal or from the on-disk table a flush moved them into."
@@ -3342,7 +3342,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/registry/storage/__fuzz__/registry__storage__properties__bolero_corrupt_registry_records_fail_typed_or_list_canonically/corpus"
-domain_version = 79
+domain_version = 80
 features = []
 id = "registry-stored-models-corruption"
 invariant = "Damaged registry records free every decoding allocation, and damaged records and keys either fail the listing with the registry's typed storage failure or list Models whose own keys are exactly the stored keys."
@@ -4227,10 +4227,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/nervix-vm/src/__fuzz__/runtime__list_cast_tests__bolero_list_conversions_equal_the_scalar_conversion_of_each_element/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "vm-list-conversions"
-invariant = "Every generated VEC or ARRAY column, fixed, ragged, empty, sliced, and with null rows hiding elements or null elements, converts under AS and TRY_CAST to the target type exactly as the scalar AS converts each of its rows' elements, bit for bit: a row with an element AS fails is null and records one typed list element failure under AS alone, a null row stays null without an error, a conversion adds no null element, and every result is a valid Arrow column of the target type."
+invariant = "Every generated VEC or ARRAY column, fixed, ragged, empty, sliced, and with null rows hiding elements or null elements, converts under CAST, TRY_CAST, PARSE and TRY_PARSE to the target type exactly as the corresponding scalar operation converts each of its rows' elements, bit for bit: a row with an element that fails is null and records one typed list element failure under CAST and PARSE, a null row stays null without an error, a conversion adds no null element, and every result is a valid Arrow column of the target type."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-vm"
@@ -4245,7 +4245,7 @@ corpus = "crates/nervix-vm/src/__fuzz__/runtime__list_cast_tests__bolero_vecs_of
 domain_version = 1
 features = []
 id = "vm-list-conversion-lengths"
-invariant = "A generated VEC<I64> column, ragged, empty, sliced and with null rows, becomes an ARRAY of a generated length exactly for the rows holding that length, with their elements kept or widened to F64; a row of any other length is null and records the typed length mismatch with both lengths under AS alone, a null row stays null without an error, and the ARRAY holds no null element."
+invariant = "A generated VEC<I64> column, ragged, empty, sliced and with null rows, becomes an ARRAY of a generated length exactly for the rows holding that length, with their elements kept or widened to F64; a row of any other length is null and records the typed length mismatch with both lengths under CAST, a null row stays null without an error, and the ARRAY holds no null element."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-vm"

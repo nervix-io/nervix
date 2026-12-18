@@ -78,16 +78,16 @@ Feature: HTTP ingestor specific filter-map logic
     When the ingestor logic fixture "http_endpoint" starts with output schema "arithmetic_matrix" and program
       """
       INHERIT ALL EXCEPT active, amount, raw
-      SET parsed = input.raw AS INT64,
-          sum = input.amount + (input.raw AS INT64),
-          difference = input.amount - (input.raw AS INT64),
-          product = input.amount * (input.raw AS INT64),
-          quotient = input.amount / (input.raw AS INT64),
-          remainder = input.amount % (input.raw AS INT64),
-          complex = (input.amount + (input.raw AS INT64)) * (input.amount - (input.raw AS INT64)),
-          comparison = (input.amount / (input.raw AS INT64)) > ((input.raw AS INT64) - 4),
+      SET parsed = PARSE::< I64 >(input.raw),
+          sum = input.amount + (PARSE::< I64 >(input.raw)),
+          difference = input.amount - (PARSE::< I64 >(input.raw)),
+          product = input.amount * (PARSE::< I64 >(input.raw)),
+          quotient = input.amount / (PARSE::< I64 >(input.raw)),
+          remainder = input.amount % (PARSE::< I64 >(input.raw)),
+          complex = (input.amount + (PARSE::< I64 >(input.raw))) * (input.amount - (PARSE::< I64 >(input.raw))),
+          comparison = (input.amount / (PARSE::< I64 >(input.raw))) > ((PARSE::< I64 >(input.raw)) - 4),
           chained = lower(trim(upper(message.tenant)))
-      WHERE (input.active AND input.amount < 0) OR (NOT input.active AND ((input.raw AS INT64) < input.amount AND input.amount > 10))
+      WHERE (input.active AND input.amount < 0) OR (NOT input.active AND ((PARSE::< I64 >(input.raw)) < input.amount AND input.amount > 10))
       """
     And the ingestor logic transport "http_endpoint" delivers payload fixture "arithmetic_message"
     Then the relay subscription receives a payload
@@ -124,7 +124,7 @@ Feature: HTTP ingestor specific filter-map logic
     When the ingestor logic fixture "http_endpoint" starts with output schema "extended_builtin_matrix" and program
       """
       INHERIT ALL EXCEPT active, amount, raw
-      SET now_text = now() AS STRING,
+      SET now_text = CAST(now()),
           uuid4 = uuid_v4(),
           uuid7 = uuid_v7(),
           bit_len = bit_length(trim(input.raw)),
@@ -223,16 +223,16 @@ Feature: HTTP ingestor specific filter-map logic
     When the ingestor logic fixture "http_endpoint" starts with output schema "cast_matrix" and program
       """
       INHERIT ALL EXCEPT active, amount, raw
-      SET parsed = input.raw AS INT64,
-          amount_text = input.amount AS STRING,
-          amount_float = input.amount AS FLOAT64,
-          truthy = 1 AS BOOLEAN,
+      SET parsed = PARSE::< I64 >(input.raw),
+          amount_text = CAST::< STRING >(input.amount),
+          amount_float = CAST::< F64 >(input.amount),
+          truthy = CAST::< BOOL >(1),
           not_active = NOT input.active,
           literal_bool = true,
           literal_float = 3.5,
           literal_int = 9,
           label = 'ready',
-          is_exact = input.raw = (input.amount AS STRING),
+          is_exact = input.raw = (CAST::< STRING >(input.amount)),
           negated = -input.amount
       WHERE message.tenant = 'acme' AND NOT input.active
       """
@@ -331,20 +331,20 @@ Feature: HTTP ingestor specific filter-map logic
     When the ingestor logic fixture "http_endpoint" starts with output schema "internal_types" and program
       """
       INHERIT ALL EXCEPT active, u8, i8, u16, i16, u32, i32, u64, i64, f32, f64, occurred_at, raw
-      SET u8_next = (input.u8 AS U8) + (1 AS U8),
-          i8_abs = abs(input.i8 AS I8),
-          u16_keep = coalesce((input.u16 AS U16), (0 AS U16)),
-          i16_prev = (input.i16 AS I16) - (1 AS I16),
-          u32_same = coalesce(nullif((input.u32 AS U32), (999 AS U32)), (0 AS U32)),
-          i32_neg = -(input.i32 AS I32),
-          u64_next = (input.u64 AS U64) + (2 AS U64),
+      SET u8_next = (CAST::< U8 >(input.u8)) + (CAST::< U8 >(1)),
+          i8_abs = abs(CAST::< I8 >(input.i8)),
+          u16_keep = coalesce((CAST::< U16 >(input.u16)), (CAST::< U16 >(0))),
+          i16_prev = (CAST::< I16 >(input.i16)) - (CAST::< I16 >(1)),
+          u32_same = coalesce(nullif((CAST::< U32 >(input.u32)), (CAST::< U32 >(999))), (CAST::< U32 >(0))),
+          i32_neg = -(CAST::< I32 >(input.i32)),
+          u64_next = (CAST::< U64 >(input.u64)) + (CAST::< U64 >(2)),
           i64_keep = input.i64,
-          f32_next = (input.f32 AS F32) + (1.5 AS F32),
+          f32_next = (CAST::< F32 >(input.f32)) + (CAST::< F32 >(1.5)),
           f64_keep = input.f64,
           bool_copy = input.active,
-          occurred_text = (input.occurred_at AS DATETIME) AS STRING,
-          occurred_copy = (input.occurred_at AS STRING) AS DATETIME
-      WHERE input.active AND (input.occurred_at AS DATETIME) > ('2026-04-07T00:00:00Z' AS DATETIME)
+          occurred_text = CAST(input.occurred_at),
+          occurred_copy = PARSE(CAST::< STRING >(input.occurred_at))
+      WHERE input.active AND (CAST::< DATETIME >(input.occurred_at)) > (PARSE::< DATETIME >('2026-04-07T00:00:00Z'))
       """
     And the ingestor logic transport "http_endpoint" delivers payload fixture "internal_types_message"
     Then the relay subscription receives a payload

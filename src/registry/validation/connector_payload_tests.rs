@@ -24,9 +24,10 @@ fn predicate(field: &str) -> Expression {
     Expression::Binary {
         operator: BinaryOperator::GreaterThan,
         left: Box::new(payload(field)),
-        right: Box::new(Expression::Cast {
+        right: Box::new(Expression::Conversion {
             expression: Box::new(Expression::Literal(Literal::I64(0))),
-            target: ParseAsType::U64,
+            function: nervix_models::ConversionFunction::Cast,
+            target: Some(ParseAsType::U64),
         }),
     }
 }

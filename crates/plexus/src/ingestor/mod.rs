@@ -2538,7 +2538,7 @@ mod tests {
               ON QUIESCE SUSPEND DECODE USING notification_kafka_message
               FILTER WHERE message.active
               TO notifications
-                SET normalized = lower(message.name), total = message.amount AS INT64
+                SET normalized = lower(message.name), total = CAST::<I64>(message.amount)
                 WHERE message.kind = "audit"
                 PARAMETRIZED BY user_id_branch SET user_id = message.user_id
                 FLUSH EACH 100ms MAX BATCH SIZE 1MiB
