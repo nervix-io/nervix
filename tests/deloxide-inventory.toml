@@ -6207,7 +6207,7 @@ scenario = "A client batch completes while an HTTP request waits for its own ack
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress, the HTTP and client request paths reach the ingestor quiesce and acknowledgement root owners. Async response waits and transport I/O are outside the detector."
+coverage = "Under scheduling stress: the HTTP and client request paths reach the ingestor quiesce and acknowledgement root owners. Async response waits and transport I/O are outside the detector."
 examples = 2
 feature = "tests/features/runtime/endpoint_acknowledgement.feature"
 id = "stress.request-intake-outcomes"
