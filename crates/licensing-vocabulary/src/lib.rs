@@ -65,15 +65,62 @@ pub enum CapabilityName {
     Dummy,
     /// Permits Nervix to protect the state it stores and to read protected state back.
     StorageEncryption,
+    /// Permits storage encryption to keep its wrapping keys in one external key provider. It is an
+    /// add-on beside `StorageEncryption`, and a license grants each provider on its own.
+    ExternalKeyProvider(ExternalKeyProvider),
+}
+
+/// An external service that holds the wrapping keys of protected state. A license grants the use
+/// of each one on its own, as an add-on beside `storage.encryption`; a node's own local keys need
+/// no add-on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ExternalKeyProvider {
+    /// HashiCorp Vault.
+    Vault,
+    /// AWS Key Management Service.
+    AwsKms,
+    /// Google Cloud Key Management Service.
+    GoogleKms,
+    /// Azure Key Vault.
+    AzureKeyVault,
+}
+
+impl ExternalKeyProvider {
+    pub const ALL: [Self; 4] = [
+        Self::Vault,
+        Self::AwsKms,
+        Self::GoogleKms,
+        Self::AzureKeyVault,
+    ];
+
+    /// The add-on capability that grants this provider.
+    pub const fn capability(self) -> CapabilityName {
+        CapabilityName::ExternalKeyProvider(self)
+    }
 }
 
 impl CapabilityName {
-    pub const ALL: [Self; 2] = [Self::Dummy, Self::StorageEncryption];
+    pub const ALL: [Self; 6] = [
+        Self::Dummy,
+        Self::StorageEncryption,
+        Self::ExternalKeyProvider(ExternalKeyProvider::Vault),
+        Self::ExternalKeyProvider(ExternalKeyProvider::AwsKms),
+        Self::ExternalKeyProvider(ExternalKeyProvider::GoogleKms),
+        Self::ExternalKeyProvider(ExternalKeyProvider::AzureKeyVault),
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Dummy => "licensing.dummy",
             Self::StorageEncryption => "storage.encryption",
+            Self::ExternalKeyProvider(ExternalKeyProvider::Vault) => "storage.encryption.vault",
+            Self::ExternalKeyProvider(ExternalKeyProvider::AwsKms) => "storage.encryption.aws_kms",
+            Self::ExternalKeyProvider(ExternalKeyProvider::GoogleKms) => {
+                "storage.encryption.google_kms"
+            }
+            Self::ExternalKeyProvider(ExternalKeyProvider::AzureKeyVault) => {
+                "storage.encryption.azure_key_vault"
+            }
         }
     }
 }
@@ -131,6 +178,46 @@ mod tests {
             .into_iter()
             .map(CapabilityName::as_str)
             .collect();
-        assert_eq!(spellings, ["licensing.dummy", "storage.encryption"]);
+        assert_eq!(
+            spellings,
+            [
+                "licensing.dummy",
+                "storage.encryption",
+                "storage.encryption.vault",
+                "storage.encryption.aws_kms",
+                "storage.encryption.google_kms",
+                "storage.encryption.azure_key_vault",
+            ]
+        );
+        assert!(
+            CapabilityName::ALL.is_sorted(),
+            "the catalog order is the order capability names compare in"
+        );
+    }
+
+    #[test]
+    fn each_external_key_provider_is_granted_by_a_capability_of_its_own() {
+        let granting: Vec<CapabilityName> = ExternalKeyProvider::ALL
+            .into_iter()
+            .map(ExternalKeyProvider::capability)
+            .collect();
+        assert_eq!(
+            granting.as_slice(),
+            &CapabilityName::ALL[2..],
+            "the providers' capabilities follow storage.encryption in the catalog, one each"
+        );
+        for provider in ExternalKeyProvider::ALL {
+            assert_eq!(
+                provider.capability(),
+                CapabilityName::ExternalKeyProvider(provider)
+            );
+            assert!(
+                provider
+                    .capability()
+                    .as_str()
+                    .starts_with("storage.encryption."),
+                "{provider:?} is an add-on of storage.encryption"
+            );
+        }
     }
 }

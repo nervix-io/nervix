@@ -2070,6 +2070,12 @@ state can change while its incarnation stays live. Application readiness travels
 [progress reports and queries](#application-progress), and clock installation through
 [receiver attachments](#domain-clock-progress). Neither becomes a per-revision gossip key.
 
+Membership reconciliation checks the live runs, interconnect addresses and prerequisite records
+that can change an admission. A subscription-interest update leaves those inputs unchanged and
+does no consensus work. The leader publishes its verdicts into gossip when it judges the runs,
+even while it is waiting for a learner's replication. A node withdraws its verdicts when it
+stops leading. Gossip carries a verdict or withdrawal to the joiner on its regular rounds.
+
 Cluster membership gossip uses management discovery capacity. It discovers topology and incarnations
 but does not replace application health checks. Chitchat decides what each gossip message carries,
 and the interconnect carries each message as one exchange in the Management class. Chitchat budgets
