@@ -17,9 +17,9 @@
 use std::collections::BTreeSet;
 
 use nervix_models::{
-    CorrelationTimeoutAction, EmitterReference, ErrorArms, Expression, IngestorInput,
-    IngestorReference, Literal, LookupName, Model, ModelKind, ModelName, NodeRef, NodeRuleScope,
-    PlacementRule, PlacementScope, ProcessorOutputs, RouteParametrization,
+    CorrelationTimeoutAction, CreateEmitter, EmitterReference, ErrorArms, Expression,
+    IngestorInput, IngestorReference, Literal, LookupName, Model, ModelKind, ModelName, NodeRef,
+    NodeRuleScope, PlacementRule, PlacementScope, ProcessorOutputs, RouteParametrization,
 };
 use nervix_vm::program::FunctionName;
 
@@ -113,6 +113,68 @@ impl ConfigurationReferences {
         });
     }
 
+    /// An ingestor reads through a codec from a client or an endpoint, or consumes rows of a schema
+    /// from a client session.
+    fn name_ingestor_input(&mut self, input: &IngestorInput) {
+        match input {
+            IngestorInput::Transport(input) => {
+                self.name(ModelKind::Codec, &input.codec);
+                match input.source.reference() {
+                    IngestorReference::Client(client) => {
+                        self.name(ModelKind::Client, client);
+                    }
+                    IngestorReference::Endpoint(endpoint) => {
+                        self.name(ModelKind::Endpoint, endpoint);
+                    }
+                }
+            }
+            IngestorInput::Client(client) => {
+                self.name(ModelKind::Schema, &client.schema);
+            }
+        }
+    }
+
+    /// An emitter writes through its codec to a client, a storage client or a schema's consumers,
+    /// and may register what it writes with a catalog client.
+    fn name_emitter_destination(&mut self, emitter: &CreateEmitter) {
+        if let Some(codec) = emitter.body.codec() {
+            self.name(ModelKind::Codec, codec);
+        }
+        match emitter.connector.reference() {
+            EmitterReference::Client(reference) => {
+                self.name(ModelKind::Client, reference.client);
+            }
+            EmitterReference::StorageClient(client) => {
+                self.name(ModelKind::Client, client);
+            }
+            EmitterReference::Schema(schema) => {
+                self.name(ModelKind::Schema, schema);
+            }
+        }
+        if let Some(catalog) = emitter.connector.catalog_client() {
+            self.name(ModelKind::Client, catalog.client);
+        }
+    }
+
+    /// A placement names its members, a domain-wide one none.
+    fn name_placement_members(&mut self, rule: &PlacementRule) {
+        match rule {
+            PlacementRule::Colocation { scope, .. } => match scope {
+                PlacementScope::Corridor { from, to } => {
+                    self.placement_members.extend(from.iter().cloned());
+                    self.placement_members.extend(to.iter().cloned());
+                }
+                PlacementScope::DomainWide => {}
+            },
+            PlacementRule::Nodes { scope, .. } => match scope {
+                NodeRuleScope::Members(members) => {
+                    self.placement_members.extend(members.iter().cloned());
+                }
+                NodeRuleScope::DomainWide => {}
+            },
+        }
+    }
+
     /// The entities only this kind's own declaration names. Every kind is listed, so a new one
     /// states what it names before it compiles.
     fn name_declared_entities(&mut self, model: &Model) {
@@ -148,22 +210,7 @@ impl ConfigurationReferences {
             }
             Model::Ingestor(ingestor) => {
                 self.name_route_parametrizers(&ingestor.output_routes);
-                match &ingestor.input {
-                    IngestorInput::Transport(input) => {
-                        self.name(ModelKind::Codec, &input.codec);
-                        match input.source.reference() {
-                            IngestorReference::Client(client) => {
-                                self.name(ModelKind::Client, client);
-                            }
-                            IngestorReference::Endpoint(endpoint) => {
-                                self.name(ModelKind::Endpoint, endpoint);
-                            }
-                        }
-                    }
-                    IngestorInput::Client(client) => {
-                        self.name(ModelKind::Schema, &client.schema);
-                    }
-                }
+                self.name_ingestor_input(&ingestor.input);
             }
             Model::Reingestor(reingestor) => {
                 self.name_route_parametrizers(&reingestor.output_routes);
@@ -178,40 +225,8 @@ impl ConfigurationReferences {
                     }
                 }
             }
-            Model::Emitter(emitter) => {
-                if let Some(codec) = emitter.body.codec() {
-                    self.name(ModelKind::Codec, codec);
-                }
-                match emitter.connector.reference() {
-                    EmitterReference::Client(reference) => {
-                        self.name(ModelKind::Client, reference.client);
-                    }
-                    EmitterReference::StorageClient(client) => {
-                        self.name(ModelKind::Client, client);
-                    }
-                    EmitterReference::Schema(schema) => {
-                        self.name(ModelKind::Schema, schema);
-                    }
-                }
-                if let Some(catalog) = emitter.connector.catalog_client() {
-                    self.name(ModelKind::Client, catalog.client);
-                }
-            }
-            Model::Placement(placement) => match &placement.rule {
-                PlacementRule::Colocation { scope, .. } => match scope {
-                    PlacementScope::Corridor { from, to } => {
-                        self.placement_members.extend(from.iter().cloned());
-                        self.placement_members.extend(to.iter().cloned());
-                    }
-                    PlacementScope::DomainWide => {}
-                },
-                PlacementRule::Nodes { scope, .. } => match scope {
-                    NodeRuleScope::Members(members) => {
-                        self.placement_members.extend(members.iter().cloned());
-                    }
-                    NodeRuleScope::DomainWide => {}
-                },
-            },
+            Model::Emitter(emitter) => self.name_emitter_destination(emitter),
+            Model::Placement(placement) => self.name_placement_members(&placement.rule),
             Model::Generator(_)
             | Model::Inferencer(_)
             | Model::WasmProcessor(_)
