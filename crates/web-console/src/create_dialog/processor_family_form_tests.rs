@@ -193,9 +193,17 @@ fn correlator_choices_ask_for_each_side_and_its_timeout_by_that_side_s_first_rel
             missing(signals, ChoiceControl::ProcessorRightInputRelay),
             "Choose the correlator’s parametrization before its left and right relays"
         );
+        let key_schema = signals
+            .choice_query(ChoiceControl::ProcessorKeySchema)
+            .assured("the key schema needs only the domain");
+        assert_eq!(key_schema.target, ChoiceTarget::Schema);
         assert_eq!(
-            question(signals, ChoiceControl::ProcessorKeySchema),
-            (ChoiceTarget::Schema, ChoiceValue::Domain(orders())),
+            key_schema
+                .dependencies
+                .iter()
+                .map(|dependency| dependency.value.clone())
+                .collect::<Vec<_>>(),
+            vec![ChoiceValue::Domain(orders())],
             "the key schema is any schema of the domain"
         );
         signals
