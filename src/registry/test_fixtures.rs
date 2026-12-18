@@ -836,10 +836,17 @@ pub(in crate::registry) fn deduplicator(
         parametrized_by: NodeParametrization::parametrized_by(parametrizer_name_for_relay(
             from_relay,
         )),
-        deduplicate_on: vec![
-            nervix_plexus::parse_expression(&field.replace(&format!("{from_relay}."), "input."))
-                .expect("deduplicate expression must parse"),
-        ],
+        deduplicate_on: nervix_models::ProcessorKey {
+            schema: named("value_branch"),
+            inherit: None,
+            assignments: vec![nervix_models::Assignment {
+                target: nervix_models::AssignmentTarget::bare(named("value")),
+                value: nervix_plexus::parse_expression(
+                    &field.replace(&format!("{from_relay}."), "input."),
+                )
+                .expect("deduplicate assignment value must parse"),
+            }],
+        },
         max_time: max_time.to_string(),
         mode: AckMode::Attached,
         filter_where: None,

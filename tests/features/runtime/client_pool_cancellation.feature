@@ -23,7 +23,7 @@ Feature: Cancelling a shared database pool open
       CREATE POSTGRES TABLE EMITTER writer FROM notifications
         TO postgres_shared TABLE 'cancelled_pool_out_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
-        VALUES { "postgres_user_id" = input.user_id, "postgres_now" = NOW() AS STRING, "postgres_action" = input.action }
+        VALUES { "postgres_user_id" = input.user_id, "postgres_now" = CAST::< STRING >(NOW()), "postgres_action" = input.action }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
       START;
@@ -43,7 +43,7 @@ Feature: Cancelling a shared database pool open
       CREATE POSTGRES TABLE EMITTER writer FROM notifications
         TO postgres_shared TABLE 'cancelled_pool_out_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
-        VALUES { "postgres_user_id" = input.user_id, "postgres_now" = NOW() AS STRING, "postgres_action" = input.action }
+        VALUES { "postgres_user_id" = input.user_id, "postgres_now" = CAST::< STRING >(NOW()), "postgres_action" = input.action }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
       COMMIT;

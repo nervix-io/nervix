@@ -1511,6 +1511,10 @@ function serverLines(frame: Uint8Array, schema: OpenedSchema): string[] {
         `EVENT REFUSED_OPEN_AVAILABLE kind=${wire.RefusedOpenKind[member(available.kind())]} request=${available.requestId()}`,
       ];
     }
+    case wire.ServerBody.LeaderWriteReady: {
+      member(message.body(new wire.LeaderWriteReady()) as wire.LeaderWriteReady | null);
+      return ['EVENT LEADER_WRITE_READY'];
+    }
     case wire.ServerBody.ServerNotice: {
       const notice = member(message.body(new wire.ServerNotice()) as wire.ServerNotice | null);
       const noticeError = notice.error();

@@ -15,7 +15,6 @@
 
 use std::{
     io::SeekFrom,
-    num::NonZeroU32,
     path::{Path, PathBuf},
 };
 
@@ -199,8 +198,11 @@ impl Client {
         };
         let mut source = DownloadSource::Session;
         let routing_attempts = self.inner.connector.capabilities().routing_attempts();
-        for attempt in 0..routing_attempts.get() {
+        let mut leadership_wait = self.inner.connector.retry_timeout();
+        let mut attempts = 0..routing_attempts.get();
+        while let Some(attempt) = attempts.next() {
             nervix_primitives::task::consume_budget().await;
+            let mut leadership = self.observe_leader_retry().await;
             file.restart().await?;
             let ended = self
                 .download_attempt(&source, request.clone(), summary, &mut file)
@@ -208,9 +210,37 @@ impl Client {
             let failure = match ended {
                 Ok(AttemptEnd::Complete) => return file.persist(&destination).await,
                 Ok(AttemptEnd::NotLeader(redirect)) => {
+                    let sent_to_holder = matches!(source, DownloadSource::Holder(_));
                     source = DownloadSource::Session;
-                    self.follow_download_redirect(&redirect, attempt, routing_attempts)
-                        .await?;
+                    match Routing::for_redirect(&redirect) {
+                        Routing::Redirect(leader) => {
+                            self.follow_leader(leader, RecoveryDeadline::RetryBudget)
+                                .await
+                                .change_context(BackupDownloadError::SessionLost)?;
+                        }
+                        Routing::AwaitLeader(cause) if !sent_to_holder => {
+                            let ready = match leadership
+                                .resume_stream(self, &mut leadership_wait, cause)
+                                .await
+                            {
+                                Ok(ready) => ready,
+                                Err(report) => {
+                                    let context = match report.current_context() {
+                                        ClientError::RetryDeadline => BackupDownloadError::NoLeader,
+                                        _ => BackupDownloadError::SessionLost,
+                                    };
+                                    return Err(report.change_context(context));
+                                }
+                            };
+                            if !ready {
+                                return Err(Report::new(BackupDownloadError::NoLeader));
+                            }
+                            attempts.start = attempt;
+                        }
+                        // A direct archive holder cannot send announcements on the session.
+                        _ if self.await_retry(attempt, routing_attempts).await => {}
+                        _ => return Err(Report::new(BackupDownloadError::NoLeader)),
+                    }
                     continue;
                 }
                 Ok(AttemptEnd::Holder(holder)) => match holder.grpc_uri {
@@ -253,25 +283,6 @@ impl Client {
             }
         }
         Err(Report::new(BackupDownloadError::RedirectLoop))
-    }
-
-    /// Moves the session to the leader a node sent the download to, or waits for an election
-    /// while no leader is known.
-    async fn follow_download_redirect(
-        &self,
-        redirect: &LeaderRedirect,
-        attempt: u32,
-        routing_attempts: NonZeroU32,
-    ) -> Result<(), Report<BackupDownloadError>> {
-        let Routing::Redirect(leader) = Routing::for_redirect(redirect) else {
-            if self.await_retry(attempt, routing_attempts).await {
-                return Ok(());
-            }
-            return Err(Report::new(BackupDownloadError::NoLeader));
-        };
-        self.follow_leader(leader, RecoveryDeadline::RetryBudget)
-            .await
-            .change_context(BackupDownloadError::SessionLost)
     }
 
     /// Downloads the archive once, from `source`, into `file`.

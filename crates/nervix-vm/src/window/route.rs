@@ -617,7 +617,7 @@ mod tests {
     ) -> Result<CompiledWindowRoute, Report<WindowRouteCompileError>> {
         let construction = nervix_plexus::parse_route_construction(&format!("SET {assignments}"))
             .expect("every route construction in these tests is valid Plexus");
-        let program = lower_window_assignments(&construction)
+        let program = lower_window_assignments(&construction, output.as_ref())
             .expect("every route construction in these tests lowers");
         CompiledWindowRoute::compile(
             &program.inner,
@@ -791,7 +791,8 @@ mod tests {
              ARG_MAX(input.value, input.sensor)",
         )
         .expect("current aggregate syntax");
-        let program = lower_window_assignments(&construction).expect("aggregate arguments lower");
+        let program = lower_window_assignments(&construction, &Schema::empty())
+            .expect("aggregate arguments lower");
         let sensitivity = SchemaSensitivity::from_sensitive_fields(["sensor"]);
         let fields = CompiledWindowRoute::argument_inspection_fields(
             &program.inner,

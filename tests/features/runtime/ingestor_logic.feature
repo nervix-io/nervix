@@ -92,7 +92,7 @@ Feature: Ingestor filter-map logic
     When the ingestor logic fixture "<transport_fixture>" starts with output schema "parsed" and program
       """
       INHERIT ALL EXCEPT active, amount, raw
-      SET parsed = input.raw AS INT64
+      SET parsed = PARSE::< I64 >(input.raw)
       """
     And the ingestor logic transport "<transport_fixture>" delivers payload fixture "runtime_failure_message"
     Then the ingestor logic expectation "runtime_error_drop" is observed

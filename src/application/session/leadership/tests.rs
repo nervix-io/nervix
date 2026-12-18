@@ -19,15 +19,25 @@ use super::{modeled_inputs::*, *};
 async fn a_session_is_told_the_first_published_value_and_then_each_one_that_differs() {
     let publication = LeadershipPublication::new();
     let mut session = publication.follow();
-    assert!(publication.publish(Leadership::Unknown));
+    let unknown = PublishedLeadership {
+        term: None,
+        leadership: Leadership::Unknown,
+    };
+    assert!(publication.publish(unknown.clone()));
     assert_eq!(told_next(&mut session).await, Leadership::Unknown);
     assert!(
-        !publication.publish(Leadership::Unknown),
+        !publication.publish(unknown.clone()),
         "the published value is not published again"
     );
-    assert!(publication.publish(Leadership::ServingNode(node("node-3"))));
-    assert!(publication.publish(Leadership::Unknown));
-    assert!(publication.publish(Leadership::Remote(advertised("node-1"))));
+    assert!(publication.publish(PublishedLeadership {
+        term: Some(1),
+        leadership: Leadership::ServingNode(node("node-3")),
+    }));
+    assert!(publication.publish(unknown));
+    assert!(publication.publish(PublishedLeadership {
+        term: Some(2),
+        leadership: Leadership::Remote(advertised("node-1")),
+    }));
     assert_eq!(
         told_next(&mut session).await,
         Leadership::Remote(advertised("node-1")),
@@ -49,7 +59,7 @@ async fn the_owner_publishes_who_leads_as_this_node_observes_it() {
         Leadership::Remote(advertised("node-1")),
         "another node leads, with the endpoints discovery established for it"
     );
-    cluster.leader.send_replace(Some(node("node-3")));
+    cluster.leader.send_replace(Some(tenure("node-3", 2)));
     assert_eq!(
         told_next(&mut session).await,
         Leadership::ServingNode(node("node-3")),
@@ -65,6 +75,20 @@ async fn the_owner_publishes_who_leads_as_this_node_observes_it() {
 }
 
 #[nervix_primitives::test]
+async fn a_new_tenure_is_reported_when_the_same_leader_wins_again() {
+    let cluster = ModeledCluster::start();
+    let mut session = cluster.publication.follow();
+    let leader = Leadership::Remote(advertised("node-1"));
+    assert_eq!(told_next(&mut session).await, leader);
+
+    // The topology watch may coalesce the election into its result before the owner next runs.
+    cluster.leader.send_replace(Some(tenure("node-1", 2)));
+    drop(cluster.stop().await);
+    assert_eq!(session.next().await, Some(leader));
+    assert_eq!(session.next().await, None);
+}
+
+#[nervix_primitives::test]
 async fn a_leader_whose_endpoints_gossip_lists_later_is_published_again_with_them() {
     let cluster = ModeledCluster::start();
     let mut session = cluster.publication.follow();
@@ -72,7 +96,7 @@ async fn a_leader_whose_endpoints_gossip_lists_later_is_published_again_with_the
         told_next(&mut session).await,
         Leadership::Remote(advertised("node-1"))
     );
-    cluster.leader.send_replace(Some(node("node-2")));
+    cluster.leader.send_replace(Some(tenure("node-2", 2)));
     assert_eq!(
         told_next(&mut session).await,
         Leadership::Remote(undiscovered(node("node-2"))),

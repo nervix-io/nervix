@@ -9,7 +9,6 @@ Feature: A request that failed on the way is sent again when its link returns
 
   Scenario: A subscription interest check whose link broke is asked again when the link returns
     Given the production sticky scheduler is configured
-    And node-3 starts with control-plane-membership-interval = 30s
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """

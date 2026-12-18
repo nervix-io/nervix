@@ -29,6 +29,7 @@ pub use comparison::{
 pub use definition::{
     BenchmarkDefinition, BenchmarkDependency, ContainerImplementation, DefinitionError,
     Implementation, LoadConfiguration, LoadDuration, LoadSetting, LoadShape, NervixImplementation,
+    ScheduledRelayPartitions,
 };
 pub use kafka::{TopicProvisionError, provision_topics};
 pub use metrics_report::{

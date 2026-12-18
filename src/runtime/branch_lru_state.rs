@@ -157,6 +157,8 @@ pub(super) enum BranchLruSnapshotError {
     Restore { entry: usize },
     #[error("failed to persist the branch-LRU snapshot at lsm {lsm}")]
     Persist { lsm: u64 },
+    #[error("failed to carry the branch lifecycle checkpoint to the replacement")]
+    Handoff,
 }
 
 pub(super) fn encode_branch_lru_snapshot(
