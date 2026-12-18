@@ -875,6 +875,8 @@ mod window_state_charge;
 #[doc(hidden)]
 pub use branch_key::BranchKey;
 pub(crate) use branch_key::{BranchKeyShapeError, RelayPartitionError, RelayPartitioning};
+#[cfg(feature = "testing")]
+pub(crate) use domain_clock::WithdrawnDomainClock;
 pub(crate) use domain_clock::{
     DomainClock, DomainClockAccessError, DomainClockLifecycle, DomainClockObserver,
     DomainExecutionSnapshot,

@@ -1138,7 +1138,9 @@ DROP HASH MAP zip_codes;
 `WASM PROCESSOR`, `RELAY`, `HASH MAP`, `JUNCTION`, `DEDUPLICATOR`, `CORRELATOR`,
 `WINDOW PROCESSOR`, `EMITTER`, `PLACEMENT` or `UDF`. A drop that would leave a reference behind is
 refused: a relay a processor still reads, a parametrizer a relay or route still names, a signaling
-protocol an endpoint still binds or a hash map an expression still reads.
+protocol an endpoint still binds or a hash map an expression still reads. The refusal names every
+remaining user. Inside a transaction the reference counts only if the whole model run leaves it
+behind, so an entity may be dropped before or after the statements that release it.
 
 A drop is a hard operation: it waits for nothing and takes no clause. Every node that runs the
 entity first disconnects it from the relays it reads, so no further message reaches it and the

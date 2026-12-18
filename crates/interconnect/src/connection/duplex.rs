@@ -53,6 +53,8 @@ use super::{
 };
 
 #[cfg(test)]
+mod small_frame_tests;
+#[cfg(test)]
 mod write_progress_tests;
 use crate::{
     PoolClass, RequestError, TransportError,
@@ -287,6 +289,10 @@ impl FrameWriter {
         }
     }
 
+    /// Write one frame, its length prefix first. A frame that fits one DATA frame beside its prefix
+    /// crosses in exactly one when this writer holds its only handle, so a small frame costs both
+    /// nodes one DATA frame rather than two. Any other frame sends its prefix in a DATA frame of its
+    /// own and its bytes, uncopied, in DATA frames of at most one body chunk.
     async fn send_frame(
         &mut self,
         payload: ChargedBytes,
@@ -297,8 +303,13 @@ impl FrameWriter {
                 "duplex frame exceeds u32 bytes".to_string(),
             ))
         })?;
+        let prefix = length.to_be_bytes();
+        let payload = match Self::behind_prefix(prefix, payload) {
+            Ok(framed) => return self.send_all(Bytes::from_owner(framed), end_stream).await,
+            Err(payload) => payload,
+        };
         self.send_all(
-            Bytes::copy_from_slice(&length.to_be_bytes()),
+            Bytes::copy_from_slice(&prefix),
             end_stream && payload.is_empty(),
         )
         .await?;
@@ -320,6 +331,28 @@ impl FrameWriter {
                 .await?;
         }
         Ok(())
+    }
+
+    /// The frame's bytes moved behind its length prefix into one allocation under the frame's own
+    /// charge, when the two fit one DATA frame and this writer holds the frame's only handle; the
+    /// frame back, untouched, otherwise. The prefix's few bytes stay outside the charge, as a prefix
+    /// sent on its own does.
+    fn behind_prefix(
+        prefix: [u8; FRAME_HEADER_BYTES],
+        payload: ChargedBytes,
+    ) -> Result<ChargedBytes, ChargedBytes> {
+        let Some(framed_bytes) = FRAME_HEADER_BYTES.checked_add(payload.len()) else {
+            return Err(payload);
+        };
+        if framed_bytes > BODY_CHUNK_BYTES {
+            return Err(payload);
+        }
+        let (bytes, charge) = payload.try_into_parts()?;
+        let mut framed = Vec::with_capacity(framed_bytes);
+        framed.extend_from_slice(&prefix);
+        framed.extend_from_slice(&bytes);
+        drop(bytes);
+        Ok(ChargedBytes::from_owned(framed, charge))
     }
 
     async fn send_all(

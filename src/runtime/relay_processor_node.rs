@@ -489,6 +489,22 @@ impl RelayProcessorNode {
         continued_from.take()
     }
 
+    /// Begin a deduplicator branch the partition has just created, without the keys another
+    /// lifetime of its key left behind.
+    pub(super) fn begin_deduplicator_state(&mut self) {
+        if let RelayProcessorOperationNode::Deduplicator { keyspace, .. } = &mut self.operation {
+            keyspace.begin_with_branch();
+        }
+    }
+
+    /// End the deduplicator of a branch the partition removed: drop its keys, and publish that none
+    /// is left, before the branch's last checkpoint is written.
+    pub(super) fn evict_deduplicator_state(&mut self) {
+        if let RelayProcessorOperationNode::Deduplicator { keyspace, .. } = &mut self.operation {
+            keyspace.remove_with_branch();
+        }
+    }
+
     pub(super) fn evict_inferencer_state(&mut self) {
         if let RelayProcessorOperationNode::Inferencer { session, .. } = &self.operation
             && let Some(carried) = session.carried()

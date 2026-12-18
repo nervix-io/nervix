@@ -482,6 +482,15 @@ secret, an unwrapped key and every secret the provider reads are `SecretBytes`; 
 encoded secrets are cleared after decoding, which leaves the copies the operating system, a file
 cache, an environment block or a command line keep outside Nervix's control.
 
+The offline `storage-keys metadata` commands of `nervix-cli` use the same operations. A local
+wrapping key wraps the 32-byte metadata secret with key wrapping, a fresh secret and the random name
+of the file a document is staged in come from AWS-LC's random generator, and each wrapped document's
+binding is a 256-bit derivation from the secret under the storage keys' purpose 5, over the scope
+and the authority that wrapped it. [Storage Keys](storage-keys.md#protecting-the-metadata-secret)
+owns the document, its binding and the authorities' contract; an authority that a key service
+provides wraps through its own service, and the binding authenticates the scope and the authority
+whatever the service binds itself.
+
 ## Classification Register
 
 A site that uses a non-approved hash records its non-security purpose where it is written, and this

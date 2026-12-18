@@ -1510,10 +1510,10 @@ mod tests {
     }
 
     #[test]
-    fn placement_alter_then_member_drop_uses_ordered_candidate_graph() {
+    fn a_member_drop_is_judged_by_the_placements_the_run_leaves() {
         let path = temp_db_path();
         let registry = Registry::open(&path).expect("registry should open");
-        let domain = DomainName::parse("placement_ordered_drop").expect("valid domain");
+        let domain = DomainName::parse("placement_member_drop").expect("valid domain");
         let mut models = full_graph_batch();
         models.push(placement(
             "pin_ing",
@@ -1526,28 +1526,47 @@ mod tests {
             .apply_batch(&domain, models)
             .expect("placement should validate");
 
-        let alter = RegistryMutation::AlterPlacement(AlterPlacement {
-            placement: named("pin_ing"),
-            operations: vec![AlterPlacementOperation::SetMembers {
-                from: vec![named("p99_proc")],
-                to: vec![named("emit")],
-            }],
+        let alter = |operation| {
+            RegistryMutation::AlterPlacement(AlterPlacement {
+                placement: named("pin_ing"),
+                operations: vec![operation],
+            })
+        };
+        let release = alter(AlterPlacementOperation::SetMembers {
+            from: vec![named("p99_proc")],
+            to: vec![named("emit")],
+        });
+        let keep = alter(AlterPlacementOperation::SetPolicy {
+            policy: PlacementPolicy::SuggestSeparation,
         });
         let drop_member = RegistryMutation::Drop(DropModel {
             kind: ModelKind::Ingestor,
             name: named("ing"),
         });
-        registry
-            .plan_mutations(&domain, &[alter.clone(), drop_member.clone()])
-            .expect("an earlier placement alter must release the later drop");
 
-        let error = registry
-            .plan_mutations(&domain, &[drop_member, alter])
-            .expect_err("dropping before releasing the placement pin must fail");
-        let RegistryError::DeleteInUse { blockers, .. } = error.current_context() else {
-            panic!("unexpected error: {error:#}");
-        };
-        assert_eq!(blockers, "pin_ing");
+        let released_first = registry
+            .plan_mutations(&domain, &[release.clone(), drop_member.clone()])
+            .expect("the run leaves a placement that names no dropped member");
+        let dropped_first = registry
+            .plan_mutations(&domain, &[drop_member.clone(), release])
+            .expect("the run leaves the same placement in the other order");
+        assert_eq!(
+            released_first.domain_state.models,
+            dropped_first.domain_state.models
+        );
+
+        for run in [
+            [keep.clone(), drop_member.clone()],
+            [drop_member.clone(), keep.clone()],
+        ] {
+            let error = registry
+                .plan_mutations(&domain, &run)
+                .expect_err("the run leaves a placement that names the dropped member");
+            let RegistryError::DeleteInUse { blockers, .. } = error.current_context() else {
+                panic!("unexpected error: {error:#}");
+            };
+            assert_eq!(blockers, "pin_ing");
+        }
 
         let _ = fs::remove_dir_all(path);
     }

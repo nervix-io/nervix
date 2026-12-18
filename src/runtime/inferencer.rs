@@ -231,9 +231,9 @@ pub(crate) enum OnnxEnvironmentError {
     StartupLoadFailed,
 }
 
-/// The library every inference path is allowed to open. The ordinary build follows the ORT
-/// loader's path rules. The FIPS image selects the library covered by its image evidence.
-pub(crate) fn onnx_runtime_library_path() -> error_stack::Result<PathBuf, OnnxEnvironmentError> {
+/// The library the startup load opens. The ordinary build follows the ORT loader's path rules. The
+/// FIPS image selects the library covered by its image evidence.
+fn onnx_runtime_library_path() -> error_stack::Result<PathBuf, OnnxEnvironmentError> {
     let mode = module_mode();
     // Real-process scenarios can exercise the stricter policy on an ordinary test build.
     #[cfg(feature = "testing")]

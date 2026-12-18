@@ -562,21 +562,45 @@ def run_step(script: str, working_directory: Path, environment: dict[str, str]) 
     )
 
 
-def run_cli(arguments: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+# The size the tests give the volume below kache's store, and the quarter of it the store may hold.
+# No test compares with the size of the disk it runs on: on a shared host, other builds can change
+# what that disk reports between the setup's reading and the test's own.
+VOLUME_BYTES = 520 * 1024**3
+VOLUME_BUDGET = "130GiB"
+# Runs the script its second argument names as its own program, on volumes of the size its first
+# argument gives. As in `known_volume`, the live measurement still refuses a missing directory.
+ON_A_KNOWN_VOLUME = r'''
+import runpy
+import shutil
+import sys
+
+measure = shutil.disk_usage
+volume_bytes = int(sys.argv[1])
+shutil.disk_usage = lambda path: measure(path)._replace(total=volume_bytes)
+sys.argv = sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+'''
+
+
+def known_volume() -> contextlib.AbstractContextManager[object]:
+    """Gives every volume this process measures the size VOLUME_BYTES. The live measurement still
+    runs, so a directory that does not exist is still refused."""
+    measure = shutil.disk_usage
+    return mock.patch("shutil.disk_usage", lambda path: measure(path)._replace(total=VOLUME_BYTES))
+
+
+def run_cli(
+    arguments: list[str], environment: dict[str, str], volume_bytes: int | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run the script as its own program, on volumes of `volume_bytes` when a size is given."""
+    launcher = [] if volume_bytes is None else ["-c", ON_A_KNOWN_VOLUME, str(volume_bytes)]
     return subprocess.run(
-        [sys.executable, "scripts/kache_remote.py", *arguments],
+        [sys.executable, *launcher, "scripts/kache_remote.py", *arguments],
         capture_output=True,
         env=isolated(environment),
         text=True,
         check=False,
     )
-
-
-def quarter_of_volume_gib(path: Path) -> int:
-    """A quarter of the volume holding `path`, in whole GiB rounded half up, and at least 5."""
-    volume = shutil.disk_usage(path).total
-    quarter_mib = volume // 4 // 1024**2
-    return max((quarter_mib + 512) // 1024, 5)
 
 
 class RemoteConfigurationTests(unittest.TestCase):
@@ -585,17 +609,17 @@ class RemoteConfigurationTests(unittest.TestCase):
             config = Path(directory) / "nested" / "kache.toml"
             # The cache directory does not exist yet: its budget comes from the volume it will be on.
             cache = Path(directory) / "home" / ".cache" / "kache"
-            result = run_cli(["configure", str(config)], REMOTE_ENVIRONMENT | {"KACHE_CACHE_DIR": str(cache)})
+            environment = REMOTE_ENVIRONMENT | {"KACHE_CACHE_DIR": str(cache)}
+            result = run_cli(["configure", str(config)], environment, volume_bytes=VOLUME_BYTES)
             self.assertEqual(result.returncode, 0, result.stderr)
             parsed = tomllib.loads(config.read_text())
             mode = stat.S_IMODE(config.stat().st_mode)
-            budget = quarter_of_volume_gib(Path(directory))
 
         self.assertEqual(
             parsed,
             {
                 "cache": {
-                    "local_max_size": f"{budget}GiB",
+                    "local_max_size": VOLUME_BUDGET,
                     "index_mode": "off",
                     "remote": {
                         "type": "s3",
@@ -641,12 +665,11 @@ class RemoteConfigurationTests(unittest.TestCase):
     def test_configure_without_any_remote_setting_writes_only_the_store(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "kache.toml"
-            result = run_cli(["configure", str(config)], {"KACHE_CACHE_DIR": directory})
+            result = run_cli(["configure", str(config)], {"KACHE_CACHE_DIR": directory}, volume_bytes=VOLUME_BYTES)
             self.assertEqual(result.returncode, 0, result.stderr)
             parsed = tomllib.loads(config.read_text())
-            budget = quarter_of_volume_gib(Path(directory))
 
-        self.assertEqual(parsed, {"cache": {"local_max_size": f"{budget}GiB", "index_mode": "off"}})
+        self.assertEqual(parsed, {"cache": {"local_max_size": VOLUME_BUDGET, "index_mode": "off"}})
 
     def test_a_remote_needs_every_setting_once_any_is_given(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1447,6 +1470,7 @@ class StorePreparationTests(unittest.TestCase):
 
 class StartTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(known_volume())
         self.directory = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.directory)], check=True))
         self.runner_temp = self.directory / "runner-temp"
@@ -1495,7 +1519,7 @@ class StartTests(unittest.TestCase):
         )
         written = tomllib.loads(configuration.read_text())["cache"]
         self.assertEqual(written["remote"]["bucket"], "kache-ci")
-        self.assertEqual(written["local_max_size"], f"{quarter_of_volume_gib(self.directory)}GiB")
+        self.assertEqual(written["local_max_size"], VOLUME_BUDGET)
         started = kache.calls()[0]
         self.assertEqual(started["argv"], ["daemon", "start"])
         self.assertEqual(
@@ -1621,7 +1645,7 @@ class StartTests(unittest.TestCase):
                 self.assertIn(message, errors.getvalue())
         written = tomllib.loads(configuration.read_text())["cache"]
         self.assertEqual(written["remote"]["prefix"], "artifacts")
-        self.assertEqual(written["local_max_size"], f"{quarter_of_volume_gib(self.directory)}GiB")
+        self.assertEqual(written["local_max_size"], VOLUME_BUDGET)
 
     def test_the_command_line_reports_configuration_and_start_failures(self) -> None:
         kache = FakeKache(self.directory, {"daemon_start_status": 1})

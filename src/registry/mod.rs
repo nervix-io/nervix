@@ -28,6 +28,7 @@ mod domain_activation_plan;
 mod domain_state;
 mod emitter_units;
 mod entity_gate;
+mod entity_hold_order;
 mod entrypoint_plan;
 mod error;
 mod execution_revision;
@@ -40,6 +41,7 @@ pub(crate) use inferencer_archive_plan::InferencerArchivePlan;
 pub(crate) use ingestor_delivery::BrokerAcknowledgement;
 mod ingestor_units;
 mod message_error_plan;
+mod model_run;
 mod mutation;
 mod node_capacity;
 mod node_rules;
@@ -50,7 +52,9 @@ mod partition_topology;
 mod placement;
 mod processor_plan;
 mod rate_limit_plan;
+mod references;
 mod reingestor_plan;
+mod relay_edges;
 mod relocation;
 mod resource_plan;
 mod restore_plan;
@@ -69,6 +73,7 @@ mod validation;
 
 pub(crate) use branch_state_schemas::{
     BranchStateSchemas, WindowAccumulatorShape, WindowStateSchemas, WindowStateSkip,
+    deduplicator_skip_reason,
 };
 pub(crate) use creation_order::creation_order;
 pub(crate) use domain_activation_plan::{
@@ -79,6 +84,7 @@ pub(crate) use entity_gate::{
     ownership_handoff_gate_participants, ownership_handoff_relays_for_schedule,
     scheduled_impact_coverage,
 };
+pub(crate) use entity_hold_order::{EntityHoldOrder, EntityHoldPhase};
 #[cfg(test)]
 pub(crate) use entrypoint_plan::EntrypointPlanError;
 pub(crate) use entrypoint_plan::{
