@@ -112,7 +112,7 @@ async fn when_server_process_without_onnx_runtime_is_started(world: &mut Scenari
 }
 
 /// The refusal names the requirement, the library the process looked for and the loader's own
-/// cause, in one line of the process's error output.
+/// cause, in the record the node logs at `error` with the refusal's whole chain.
 #[then("the server process refused its start because its ONNX Runtime library is missing")]
 fn then_server_process_refused_its_start_without_onnx_runtime(world: &mut ScenarioWorld) {
     let library = world
@@ -128,13 +128,13 @@ fn then_server_process_refused_its_start_without_onnx_runtime(world: &mut Scenar
         .log()
         .unwrap_or_else(|error| panic!("the server process log is unreadable: {error}"));
     let refusal = format!(
-        "the startup preflight refused this node: this node cannot start without ONNX Runtime, \
-         which every node loads before it serves: ONNX Runtime did not load: could not load the \
-         ONNX Runtime library {}: ",
+        "the startup preflight refused this node error=\"this node cannot start without ONNX \
+         Runtime, which every node loads before it serves: ONNX Runtime did not load: could not \
+         load the ONNX Runtime library {}: ",
         library.display()
     );
     assert!(
-        log.lines().any(|line| line.starts_with(&refusal)),
+        log.lines().any(|line| line.contains(&refusal)),
         "nervix-server did not refuse its start with {refusal:?}\n{}",
         process.log_tail()
     );

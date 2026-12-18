@@ -24,7 +24,8 @@ Feature: Native libraries a node loads before it serves
   Scenario: A FIPS server refuses a replacement model library and does not start
     When a nervix-server process enforcing the FIPS model library policy is started with a replacement library
     Then the server process exits with status 1
-    And the server process log contains "the startup preflight refused this node: this node cannot start without ONNX Runtime, which every node loads before it serves: ONNX Runtime did not load: the FIPS image refuses to load an unqualified ONNX Runtime library. Use the packaged library at /usr/local/lib/libonnxruntime.so"
+    And the server process log contains "the startup preflight refused this node"
+    And the server process log contains "this node cannot start without ONNX Runtime, which every node loads before it serves: ONNX Runtime did not load: the FIPS image refuses to load an unqualified ONNX Runtime library. Use the packaged library at /usr/local/lib/libonnxruntime.so"
     And the server process log does not contain "the startup preflight passed"
     And the server process log does not contain "Loaded ONNX Runtime dylib from"
 
