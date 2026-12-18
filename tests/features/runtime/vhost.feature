@@ -322,6 +322,56 @@ Feature: Vhost persistence
       | 1            | node-1       |
       | 3            | node-3       |
 
+  # A command confirms its HTTPS listeners after every live node prepared its runtime revision, and
+  # a node installs its listener before it reports a revision prepared, so a listener is still
+  # pending at the confirmation only when its node joined or restarted after the command's
+  # readiness. The Raft heartbeat is set longer than the confirmation's whole deadline: the
+  # confirmation must learn of the restarted node's installation from its progress record, as soon
+  # as it is recorded, never by asking the node again on a timer. A model change runs on the leader
+  # whichever node its client reaches, so the client goes through a follower and the confirmation
+  # holds on the leader. It is topology-specific: it needs a follower and another node to restart.
+  @command_completion @slots_2
+  Scenario: A TLS rebinding sent through a follower is confirmed as soon as a node that restarted before its confirmation installs it, whatever the Raft heartbeat
+    Given the production sticky scheduler is configured
+    And node-1 starts with raft-heartbeat-interval = 60s
+    And node-2 starts with raft-heartbeat-interval = 60s
+    And node-3 starts with raft-heartbeat-interval = 60s
+    And a 3 node nervix cluster is started
+    And node "node-1" eventually reports leader "node-1"
+    And node "node-1" has TLS resource directory "tls_v1" for hosts "confirm-{{test_id}}.example.com"
+    And node "node-1" has TLS resource directory "tls_v2" for hosts "confirm-{{test_id}}.example.com"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed through the client on the leader node
+      """
+      CREATE RESOURCE tls_bundle;
+      UPLOAD RESOURCE tls_bundle VERSION '{{tls_v1}}';
+      UPLOAD RESOURCE tls_bundle VERSION '{{tls_v2}}';
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE VHOST edge confirm-{{test_id}}.example.com WITH TLS tls_bundle VERSION 1;
+      """
+    Then the HTTPS listener of every node for host "confirm-{{test_id}}.example.com" presents the certificate from resource directory "tls_v1"
+    Given client "follower" is connected to node "node-2"
+    And the next HTTPS listener confirmation on node "node-1" pauses
+    When client "follower" begins executing these Plexus commands in the background
+      """
+      REBIND RESOURCE tls_bundle TO VERSION 2 FOR VHOST edge;
+      """
+    Then within "60s" the HTTPS listener confirmation pause on node "node-1" is reached
+    When node "node-3" is stopped
+    And runtime installation on node "node-3" is paused
+    And node "node-3" is started without waiting for it to catch up
+    Then node "node-3" reaches its runtime installation pause
+    And every other node's gossip eventually lists a run of node "node-3" that is not terminating
+    When the HTTPS listener confirmation pause on node "node-1" is released
+    And runtime installation on node "node-3" is released
+    Then within "3s" the background Plexus execution succeeds after the release
+    And the HTTPS listener of every node for host "confirm-{{test_id}}.example.com" presents the certificate from resource directory "tls_v2"
+
   Scenario Outline: Changing a TLS VHOST's hostnames still pauses the domain and refreshes every HTTPS listener
     Given a <cluster_size> node nervix cluster is started
     And node "node-1" has TLS resource directory "tls_bundle" for hosts "before-{{test_id}}.example.com, after-{{test_id}}.example.com"
