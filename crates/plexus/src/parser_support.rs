@@ -45,9 +45,10 @@ use sorted_vec::SortedSet;
 use crate::{
     lexer::{Identifier, SpannedToken, Token, Word, lex},
     semantic_program::{
-        Prefix, RouteClause, read_assignment_prefix, read_assignment_target_prefix,
-        read_assignments_prefix, read_expression_list_prefix, read_expression_prefix,
-        read_inheritance_prefix, read_invocation_prefix, read_route_construction_prefix,
+        CONVERSION_HEAD, Prefix, RouteClause, read_assignment_prefix,
+        read_assignment_target_prefix, read_assignments_prefix, read_expression_list_prefix,
+        read_expression_prefix, read_inheritance_prefix, read_invocation_prefix,
+        read_route_construction_prefix,
     },
 };
 
@@ -1758,9 +1759,8 @@ fn expression_term_word<'src>()
 /// same grammar.
 ///
 /// Where the part cannot begin, the rejection expects `label`. Further inside it, semantic
-/// expression expectations retain the reader's expected and found tokens at their statement
-/// positions. Completion uses those semantic expectations, and a finished part offers the
-/// surrounding statement's continuations.
+/// expression references and conversion heads retain their expectations at their statement
+/// positions. A finished part offers the surrounding statement's continuations.
 pub fn embedded<'src, O, R>(
     label: &'static str,
     read: R,
@@ -1793,8 +1793,8 @@ where
 /// `offset`.
 ///
 /// A reader that expected something else at its very first token found nothing of the part, so
-/// the rejection expects the part's `label` there. Any other rejection is the reader's first
-/// diagnostic, kept as its message.
+/// the rejection expects the part's `label` there. A conversion head keeps the expectations its
+/// grammar generated. Other rejections carry the reader's diagnostic and semantic references.
 fn embedded_rejection<'src>(
     errors: Vec<ParseError<'src>>,
     label: &'static str,
@@ -1820,6 +1820,16 @@ fn embedded_rejection<'src>(
         return <ParseError<'src> as LabelError<'src, &'src [Token], &'static str>>::expected_found(
             [label],
             found,
+            span,
+        );
+    }
+    if error.contexts().any(|(pattern, _)| {
+        matches!(pattern, RichPattern::Label(label) if label.as_ref() == CONVERSION_HEAD)
+    }) && let RichReason::ExpectedFound { expected, found } = error.reason()
+    {
+        return <ParseError<'src> as LabelError<'src, &'src [Token], RichPattern<'src, Token>>>::expected_found(
+            expected.iter().cloned(),
+            found.clone(),
             span,
         );
     }
@@ -2873,7 +2883,7 @@ mod tests {
                 vec!["FLUSH EACH", "FLUSH IMMEDIATE"],
             ),
             (
-                "CREATE DEDUPLICATOR d FROM r DEDUPLICATE ON TRY_CAST(input.a AS I64) ",
+                "CREATE DEDUPLICATOR d FROM r DEDUPLICATE ON TRY_PARSE::<I64>(input.a) ",
                 vec!["MAX"],
             ),
             (

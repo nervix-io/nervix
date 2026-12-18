@@ -121,11 +121,10 @@ memory; it does not change wire-frame limits or server policy. Overflow still en
 affected subscription with `ConsumerOverflow`, preserving other events. A notice that does not fit
 the notice bounds drops the notices held, and the next read reports that gap.
 
-A call that is redirected or waits for an election is sent again at most as many times as its
-budget holds waits of `--retry-backoff`: the budget is `--retry-timeout`, or `--backup-wait-timeout`
-for a `BACKUP` command, which allows 1,200 attempts by default for any call other than a `BACKUP`.
-Every wait lasts at least `--retry-backoff`, so a shorter backoff schedule never runs out of
-attempts before the deadline of a call that has one.
+A command waiting for a leader resumes as soon as its session announces a usable leader. If the
+same leader becomes able to accept writes again, its readiness notice also resumes the command.
+These waits use `--retry-timeout`, or `--backup-wait-timeout` for a `BACKUP` command.
+`--retry-backoff` paces reconnection, failed transfers and outcomes whose recovery has no notice.
 
 For a slow connection, for example:
 

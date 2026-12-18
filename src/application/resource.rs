@@ -1455,12 +1455,13 @@ impl SessionServiceImpl {
             .fault_injection()
             .refuses_resource_publication(self.inner.consensus.local_node_id())
         {
-            return Err(Report::new(ConsensusError::LeadershipLost {
-                observed: nervix_consensus::LeadershipObservation::NoLeader,
-            })
-            .change_context(ResourceUploadError::Publish {
-                id: manifest.resource.id.clone(),
-            }));
+            return Err(
+                Report::new(self.inner.consensus.lapsed_lease_refusal()).change_context(
+                    ResourceUploadError::Publish {
+                        id: manifest.resource.id.clone(),
+                    },
+                ),
+            );
         }
         self.inner
             .consensus

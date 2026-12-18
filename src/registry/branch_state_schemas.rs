@@ -29,7 +29,6 @@ use nervix_models::{
 use nervix_primitives::sync::StdArc;
 use nervix_vm::window::{
     CompiledWindowDemand, WindowAggregateStorageKind, argument_snapshot_schema,
-    lower_window_assignments,
 };
 
 use crate::registry::{
@@ -37,7 +36,7 @@ use crate::registry::{
     validation::{
         parametrization::relay_branch_schema,
         processor::{ModelValidationContext, deduplicator_key_types},
-        window_route::compile_window_route,
+        window_route::{WindowOutputSchema, compile_window_route},
         wire::schema_for_ack_model,
     },
 };
@@ -275,24 +274,21 @@ fn window_state_schemas(
     let input_schema = schema_for_ack_model(domain, identifier, models, input_relay)?;
     let branch_schema = relay_branch_schema(domain, identifier, models, input_relay)?;
     let mut demands: Vec<CompiledWindowDemand> = Vec::new();
+    let context = ModelValidationContext {
+        domain,
+        identifier,
+        models,
+    };
     for output in window.output_routes.outputs() {
         let output_schema = schema_for_ack_model(domain, identifier, models, &output.relay)?;
-        let aggregate = lower_window_assignments(&output.construction).map_err(|reason| {
-            invalid(format!(
-                "window output '{}' is invalid: {reason}",
-                output.relay
-            ))
-        })?;
+        let output_schema = WindowOutputSchema::new(output_schema);
+        let aggregate = output_schema.lower(context, output)?;
         let compiled = compile_window_route(
-            ModelValidationContext {
-                domain,
-                identifier,
-                models,
-            },
+            context,
             output,
             &aggregate.inner,
             window,
-            output_schema,
+            &output_schema,
             input_schema,
             branch_schema,
         )?;

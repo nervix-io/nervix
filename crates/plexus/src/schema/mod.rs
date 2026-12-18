@@ -75,27 +75,36 @@ fn avro_type<'src>()
     })
 }
 
+pub(crate) fn nervix_scalar_type<'src>()
+-> impl Parser<'src, &'src [Token], ParseAsType, extra::Err<ParseError<'src>>> + Clone {
+    boxed_choice!(
+        kw(Identifier::U8).to(ParseAsType::U8),
+        kw(Identifier::I8).to(ParseAsType::I8),
+        kw(Identifier::U16).to(ParseAsType::U16),
+        kw(Identifier::I16).to(ParseAsType::I16),
+        kw(Identifier::U32).to(ParseAsType::U32),
+        kw(Identifier::I32).to(ParseAsType::I32),
+        kw(Identifier::U64).to(ParseAsType::U64),
+        kw(Identifier::I64).to(ParseAsType::I64),
+        kw(Identifier::Bool).to(ParseAsType::Bool),
+        kw(Identifier::String).to(ParseAsType::String),
+        kw(Identifier::Bytes).to(ParseAsType::Bytes),
+        kw(Identifier::Datetime).to(ParseAsType::Datetime),
+        kw(Identifier::Duration).to(ParseAsType::Duration),
+        kw(Identifier::F32).to(ParseAsType::F32),
+        kw(Identifier::F64).to(ParseAsType::F64),
+    )
+}
+
 pub(crate) fn nervix_type<'src>()
 -> impl Parser<'src, &'src [Token], ParseAsType, extra::Err<ParseError<'src>>> + Clone {
-    recursive(|ty| {
-        let scalar = boxed_choice!(
-            kw(Identifier::U8).to(ParseAsType::U8),
-            kw(Identifier::I8).to(ParseAsType::I8),
-            kw(Identifier::U16).to(ParseAsType::U16),
-            kw(Identifier::I16).to(ParseAsType::I16),
-            kw(Identifier::U32).to(ParseAsType::U32),
-            kw(Identifier::I32).to(ParseAsType::I32),
-            kw(Identifier::U64).to(ParseAsType::U64),
-            kw(Identifier::I64).to(ParseAsType::I64),
-            kw(Identifier::Bool).to(ParseAsType::Bool),
-            kw(Identifier::String).to(ParseAsType::String),
-            kw(Identifier::Bytes).to(ParseAsType::Bytes),
-            kw(Identifier::Datetime).to(ParseAsType::Datetime),
-            kw(Identifier::Duration).to(ParseAsType::Duration),
-            kw(Identifier::F32).to(ParseAsType::F32),
-            kw(Identifier::F64).to(ParseAsType::F64),
-        );
+    declared_type(nervix_scalar_type())
+}
 
+pub(crate) fn declared_type<'src>(
+    scalar: impl Parser<'src, &'src [Token], ParseAsType, extra::Err<ParseError<'src>>> + Clone + 'src,
+) -> impl Parser<'src, &'src [Token], ParseAsType, extra::Err<ParseError<'src>>> + Clone {
+    recursive(|ty| {
         // The label goes on the number itself, not on the checked parser: labelling the check
         // would rewrite the messages below into a bare expectation and lose the explanation.
         let array_len = select! { Token::NumberLiteral(raw) => raw }

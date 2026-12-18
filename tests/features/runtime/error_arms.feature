@@ -684,7 +684,7 @@ Feature: Error arms
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
-        TO ratios SET ratio = 1 AS F32 / dot(score, score) FLUSH IMMEDIATE
+        TO ratios SET ratio = CAST::< F32 >(1) / dot(score, score) FLUSH IMMEDIATE
           ON INTERNAL ERROR LOG
           ON INTERNAL ERROR DROP;
       """
@@ -695,7 +695,7 @@ Feature: Error arms
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
-        TO ratios SET ratio = 1 AS F32 / dot(score, score) FLUSH IMMEDIATE
+        TO ratios SET ratio = CAST::< F32 >(1) / dot(score, score) FLUSH IMMEDIATE
           ON ANY ERROR SEND TO stored SET tenant = input.tenant, id = input.id;
       """
     And these Plexus statements are executed
@@ -705,7 +705,7 @@ Feature: Error arms
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
-        TO ratios SET ratio = 1 AS F32 / dot(score, score) FLUSH IMMEDIATE
+        TO ratios SET ratio = CAST::< F32 >(1) / dot(score, score) FLUSH IMMEDIATE
           ON EVALUATION ERROR WHERE input.handling = 'stored'
             SEND TO stored SET tenant = input.tenant, id = input.id, reason = error.class
           ON REJECTED ERROR WHERE input.handling = 'dropped' DROP
@@ -859,7 +859,7 @@ Feature: Error arms
         ON FAILED ERROR DROP
         ON REFUSED ERROR WHERE input.handling = 'failing'
           SEND TO stored SET tenant = input.tenant, id = input.id, reason = 'unreachable',
-            value = input.value / (input.value + 100 AS I32);
+            value = input.value / (input.value + CAST::< I32 >(100));
       CREATE SUBSCRIPTION stored_subscription TO stored;
       START;
       """

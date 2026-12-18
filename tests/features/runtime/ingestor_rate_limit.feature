@@ -1067,7 +1067,7 @@ Feature: Ingestor rate limits
         FROM kafka_main TOPIC 'rate_measure_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'rate_measure_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
-        RATE LIMIT 1KiB OF payload.bytes - (10 AS U64) PER 1s BURST 1KiB
+        RATE LIMIT 1KiB OF payload.bytes - (CAST::< U64 >(10)) PER 1s BURST 1KiB
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;

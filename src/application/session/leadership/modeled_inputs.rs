@@ -21,7 +21,7 @@ use super::*;
 
 /// Who leads and the endpoints each node advertises, as a test announces them.
 pub(super) struct ModeledInputs {
-    leader: watch::Receiver<Option<ClusterNodeName>>,
+    leader: watch::Receiver<Option<LeaderTenure>>,
     endpoints: watch::Receiver<BTreeMap<ClusterNodeName, NodeEndpoints>>,
 }
 
@@ -36,7 +36,7 @@ impl LeadershipInputs for ModeledInputs {
         }
     }
 
-    fn leader(&mut self) -> Option<ClusterNodeName> {
+    fn tenure(&mut self) -> Option<LeaderTenure> {
         self.leader.borrow_and_update().clone()
     }
 
@@ -51,6 +51,10 @@ impl LeadershipInputs for ModeledInputs {
 
 pub(super) fn node(name: &str) -> ClusterNodeName {
     ClusterNodeName::parse(name).assured("the tests name their nodes by the name rule")
+}
+
+pub(super) fn tenure(name: &str, term: u64) -> LeaderTenure {
+    LeaderTenure::new(node(name), term)
 }
 
 fn url(text: &str) -> Url {
@@ -77,7 +81,7 @@ pub(super) fn undiscovered(node: ClusterNodeName) -> NodeEndpoints {
 
 /// The cluster as a test starts it: node-1 leads with its endpoints, observed from node-3.
 pub(super) struct ModeledCluster {
-    pub(super) leader: watch::Sender<Option<ClusterNodeName>>,
+    pub(super) leader: watch::Sender<Option<LeaderTenure>>,
     pub(super) endpoints: watch::Sender<BTreeMap<ClusterNodeName, NodeEndpoints>>,
     pub(super) publication: LeadershipPublication,
     owner: nervix_primitives::task::JoinHandle<()>,
@@ -86,7 +90,7 @@ pub(super) struct ModeledCluster {
 impl ModeledCluster {
     /// Subscribes the owner's inputs, then starts the owner, as a node does.
     pub(super) fn start() -> Self {
-        let (leader, leader_input) = watch::channel(Some(node("node-1")));
+        let (leader, leader_input) = watch::channel(Some(tenure("node-1", 1)));
         let (endpoints, endpoints_input) =
             watch::channel(BTreeMap::from([(node("node-1"), advertised("node-1"))]));
         let publication = LeadershipPublication::new();

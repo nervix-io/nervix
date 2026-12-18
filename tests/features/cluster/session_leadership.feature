@@ -22,3 +22,25 @@ Feature: What a session is told about leadership
     When session "watcher" is opened on node "node-1" to watch leadership
     Then within "30s" session "watcher" is told that its own node leads
     And session "watcher" is told nothing more about leadership for "3s"
+
+  Scenario Outline: A native command resumes when the same leader can write again on a cluster of <cluster_size>
+    Given a <cluster_size> node nervix cluster is started
+    Then the current leader node is saved as placeholder "leader"
+    Given the leader refuses the admission of execution reference "retry" as a leader whose lease lapsed
+    When the native client with retry backoff "60s" sends "CREATE UNPACED DOMAIN {{domain}};" to node "{{leader}}" under reference "retry"
+    Then the leader refused the admission of execution reference "retry" as a leader whose lease lapsed
+    And the native client completes the command within "20s" of sending it
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario: A native command resumes when leadership changes during execution
+    Given a 3 node nervix cluster is started
+    Then the current leader node is saved as placeholder "admitted_leader"
+    And a node other than placeholder "admitted_leader" is saved as placeholder "successor"
+    Given leadership moves from node "{{admitted_leader}}" to node "{{successor}}" under its next durably admitted command
+    When the native client with retry backoff "60s" sends "CREATE UNPACED DOMAIN {{domain}};" to node "{{admitted_leader}}" under reference "retry"
+    Then the leadership move under the durably admitted command completed
+    And the native client completes the command within "20s" of sending it
