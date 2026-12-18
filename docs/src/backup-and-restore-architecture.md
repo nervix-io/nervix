@@ -1374,7 +1374,7 @@ restored schedule remains the restore planner's contract, exercised by the publi
   branch and partition offset is the same. The native metadata restore scenario also restarts the
   restored owner and replicas, preserves their placements and exact stored values, and checks later
   Kafka input and isolated output for both tenants. `just test-native-metadata-restore-repeat`
-  qualifies its three-node example ten consecutive times with concurrency four and no retries; each
+  qualifies its three-node example ten consecutive times with no retries; each
   attempt keeps its source revision, source patch, scenario output and node logs under
   `target/native-metadata-restore`, and only ten passing examples produce a completion record.
 - The guest-save scenario uses two 40 MiB branch saves on one and three nodes. It measures every
