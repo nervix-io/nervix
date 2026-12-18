@@ -510,6 +510,55 @@ impl CreateSignals {
                     page_size: 100,
                 })
             }
+            ChoiceControl::InferencerInputField
+            | ChoiceControl::InferencerStateSchema
+            | ChoiceControl::InferencerStateField
+            | ChoiceControl::InferencerInputStateField => {
+                self.inferencer_choice_query(draft, control)
+            }
+            ChoiceControl::ProcessorBranchKeyField => {
+                let Some(parametrizer) = draft.parametrization.current_parametrizer() else {
+                    return Err("Choose the parametrizer before its key fields");
+                };
+                if !draft.has_output_assignment() {
+                    return Err("Add an output assignment before a field to assign");
+                }
+                self.processor_model_question(
+                    ChoiceTarget::BranchField,
+                    NodeRef::new(ModelKind::Parametrizer, parametrizer),
+                    "Select a domain before choosing a branch field",
+                    100,
+                )
+            }
+            ChoiceControl::WasmGuestField => {
+                let Some(route) = draft.active_route() else {
+                    return Err("Add a route before choosing a guest output field");
+                };
+                let Some(relay) = route.current_relay() else {
+                    return Err("Choose the output relay before the guest fields aligned to it");
+                };
+                if route.assignments.is_empty() {
+                    return Err("Add an output assignment before a field to assign");
+                }
+                self.processor_relay_question(
+                    ChoiceTarget::RelayField,
+                    relay,
+                    "Select a domain before choosing a guest output field",
+                    100,
+                )
+            }
+            _ => Err("This control is not a generator, inferencer or WASM processor choice"),
+        }
+    }
+
+    /// The question behind one of the inferencer form's choices: a live input field for an
+    /// `INPUTS` tensor, the `STATE SCHEMA`, or one of that schema's fields.
+    fn inferencer_choice_query(
+        self,
+        draft: &ProcessorDraft,
+        control: ChoiceControl,
+    ) -> Result<ChoiceQuery, &'static str> {
+        match control {
             ChoiceControl::InferencerInputField => {
                 let Some(input) = draft.current_first_input() else {
                     return Err("Choose an input relay before its fields");
@@ -567,38 +616,7 @@ impl CreateSignals {
                     100,
                 )
             }
-            ChoiceControl::ProcessorBranchKeyField => {
-                let Some(parametrizer) = draft.parametrization.current_parametrizer() else {
-                    return Err("Choose the parametrizer before its key fields");
-                };
-                if !draft.has_output_assignment() {
-                    return Err("Add an output assignment before a field to assign");
-                }
-                self.processor_model_question(
-                    ChoiceTarget::BranchField,
-                    NodeRef::new(ModelKind::Parametrizer, parametrizer),
-                    "Select a domain before choosing a branch field",
-                    100,
-                )
-            }
-            ChoiceControl::WasmGuestField => {
-                let Some(route) = draft.active_route() else {
-                    return Err("Add a route before choosing a guest output field");
-                };
-                let Some(relay) = route.current_relay() else {
-                    return Err("Choose the output relay before the guest fields aligned to it");
-                };
-                if route.assignments.is_empty() {
-                    return Err("Add an output assignment before a field to assign");
-                }
-                self.processor_relay_question(
-                    ChoiceTarget::RelayField,
-                    relay,
-                    "Select a domain before choosing a guest output field",
-                    100,
-                )
-            }
-            _ => Err("This control is not a generator, inferencer or WASM processor choice"),
+            _ => Err("This control is not an inferencer choice"),
         }
     }
 
