@@ -197,7 +197,7 @@ impl UnfoldingDomain {
             parametrized_templates,
         );
         self.entrypoints.extend(entrypoints.runtimes);
-        RuntimeIngestorHost::new(RuntimeIngestorHostSpec {
+        let spec = RuntimeIngestorHostSpec {
             kind: plan.ingestor.declared_input.entity_kind(),
             routing,
             handles,
@@ -207,7 +207,6 @@ impl UnfoldingDomain {
             timestamp_source: plan.ingestor.timestamp_source.clone(),
             output_routes,
             filter_where,
-            codec,
             metrics,
             parametrized_senders: entrypoints.senders,
             quiesce,
@@ -222,7 +221,8 @@ impl UnfoldingDomain {
             retry: super::tests::cadence_of(HELD_TRANSPORT_POLICY),
             rate_limit,
             connector_host,
-        })
+        };
+        RuntimeIngestorHost::new(spec, codec)
     }
 
     /// The work the fixture's ingestor unit has admitted in the node's quiesce accounting, which

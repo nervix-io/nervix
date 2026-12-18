@@ -454,7 +454,7 @@ impl ComposingNode {
             ..
         } = start;
         let ingestor = self.ingestor();
-        let host = RuntimeIngestorHost::new(RuntimeIngestorHostSpec {
+        let spec = RuntimeIngestorHostSpec {
             kind: P::Connector::KIND,
             routing: self
                 .runtime
@@ -470,7 +470,6 @@ impl ComposingNode {
             timestamp_source: None,
             output_routes: self.routes.clone(),
             filter_where: None,
-            codec: self.codec.clone(),
             metrics: self
                 .runtime
                 .inner
@@ -499,7 +498,8 @@ impl ComposingNode {
             ),
             rate_limit: None,
             connector_host,
-        });
+        };
+        let host = RuntimeIngestorHost::new(spec, self.codec.clone());
         HostedUnit { instance, host }
     }
 
@@ -526,6 +526,15 @@ impl ComposingNode {
             take_values(batch, &mut values);
         }
         values
+    }
+
+    /// One delivery whose acknowledgement the check settles itself.
+    #[cfg(feature = "shuttle")]
+    pub(super) async fn next_delivery(&mut self) -> EntrypointInput {
+        self.delivered
+            .recv()
+            .await
+            .assured("the fixture retains the sender its hosts deliver through")
     }
 }
 
