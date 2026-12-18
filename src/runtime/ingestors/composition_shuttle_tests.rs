@@ -24,6 +24,10 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use nervix_connector::{
+    IngestMetadataRow, IngestorConnector, IngestorHost, IngestorResult, NoIngestHeaders,
+    NoIngestMetadata,
+};
 use nervix_connector_fake::{
     FakeIngestor, FakeIngestorEntity, FakeKafkaTopic, FakeMqttTopic, FakeNatsSubject,
     FakeOffsetPartition, FakeWebsocketsConnection, IngestorObservations,
@@ -34,16 +38,186 @@ use nervix_primitives::sync::blocking::Mutex;
 
 use super::{
     super::*,
-    composition::BrokerLoop,
+    IngestorStartError,
+    composition::{BrokerLoop, ComposedUnit, IngestorComposition, NoClient, RequestLoop},
     composition_fixture::{
         ComposingNode, FakeMode, FakeStartPlan, HostedUnit, LOCAL_NODE, OFFSET_TOPIC, message,
+        payload,
     },
+    connector::{IngestorInstance, RuntimeIngestorHost, StartedIngestor},
 };
 
 const JOIN: &str = "the unit runs until the check stops it";
 
 /// How many turns the check gives the unit to reach what the check waits for.
 const ACCOUNTING_TURNS: usize = 1024;
+
+struct FakeRequestConnector(oneshot::Sender<EndpointIngestBinding>);
+
+impl IngestorConnector for FakeRequestConnector {
+    const KIND: nervix_models::IngestorEntityKind =
+        nervix_models::IngestorEntityKind::Http(nervix_models::HttpIngestorEntity::Endpoint);
+    type Plan = Self;
+
+    async fn open(
+        plan: Self::Plan,
+        _host: &IngestorHost,
+        _instance_index: u64,
+    ) -> IngestorResult<Self> {
+        Ok(plan)
+    }
+}
+
+impl IngestorComposition for FakeRequestConnector {
+    type Connector = Self;
+    type Loop = RequestLoop;
+    type Client = NoClient;
+
+    async fn connector_plan(
+        self,
+        _unit: &ComposedUnit<'_>,
+        _client: NoClient,
+        _host: &IngestorHost,
+    ) -> error_stack::Result<Self, IngestorStartError> {
+        Ok(self)
+    }
+}
+
+impl IngestorInstance for FakeRequestConnector {
+    fn start(
+        self: Box<Self>,
+        host: RuntimeIngestorHost,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> StartedIngestor {
+        let binding = host.request_intake(&EndpointRequestPlan::NoAck);
+        assert!(self.0.send(binding).is_ok(), "the test awaits the intake");
+        StartedIngestor {
+            run: Box::pin(async move {
+                let _host = host;
+                shutdown.changed().await.assured("the test stops the host");
+            }),
+            endpoint_intake: None,
+        }
+    }
+}
+
+async fn codec_request(runtime: &Runtime, binding: &EndpointIngestBinding) -> AckOutcome {
+    let intake = &binding.intake;
+    let payload = payload(1);
+    let body_size = NoIngestMetadata(payload.len());
+    let metadata = IngestMetadataRow::headers(&NoIngestHeaders, &body_size);
+    let (root, completion) = intake.context.handles.tracked_root();
+    let mut collector = intake.collector(runtime, intake.context.output_routes.metadata.clone(), 1);
+    let mut decoding = BatchDecoding::new(
+        &binding.codec,
+        [BatchPayload::Lent(&payload)],
+        64,
+        RefusedPayloadBytes::Discard,
+    );
+    let mut runs = Vec::new();
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        match decoding.next(runtime, &mut collector).await {
+            Ok(DecodeEvent::Run { messages, .. }) => runs.push(IngestRun {
+                metadata,
+                acks: root.attached(),
+                messages,
+            }),
+            Ok(DecodeEvent::Ended { .. }) => {}
+            Ok(DecodeEvent::Finished) => break,
+            _ => panic!("the one valid JSON row fits in the request's ingest group"),
+        }
+    }
+    intake
+        .dispatch_runs(runtime, &mut collector, runs, Timestamp::from_unix_nanos(1))
+        .await
+        .assured("the fixture dispatches the HTTP row");
+    root.ack_success();
+    completion.wait().await
+}
+
+async fn batch_request(runtime: &Runtime, intake: &RequestIntake) -> AckOutcome {
+    let (root, completion) = intake.context.handles.tracked_root();
+    let user = nervix_models::UserName::parse("writer").assured("the literal user is valid");
+    let row =
+        crate::runtime_schema::test_runtime_row([("value".to_string(), RuntimeValue::I64(2))]);
+    intake
+        .dispatch_client_batch(
+            runtime,
+            ClientBatchDispatch {
+                user: &user,
+                batch: row.one_row_batch(),
+                payload_bytes: 8,
+                acks: root.attached(),
+                ingested_at: Timestamp::from_unix_nanos(1),
+            },
+        )
+        .await
+        .assured("the fixture dispatches the client row");
+    root.ack_success();
+    completion.wait().await
+}
+
+#[test]
+fn shuttle_each_request_gets_its_own_acknowledgement_through_the_shared_intake() {
+    let run = || {
+        shuttle::future::block_on(async {
+            let mut node = ComposingNode::resolving().await;
+            let (publish, bound) = oneshot::channel();
+            let (shutdown, signal) = watch::channel(false);
+            let quiesce = node.quiesce(IngestQuiesceMode::Reject {
+                retry_after: "1s".to_string(),
+            });
+            let composed = node.compose(FakeRequestConnector(publish)).await;
+            let HostedUnit { instance, host } =
+                node.host::<FakeRequestConnector>(composed, quiesce, signal.clone());
+            let connector = nervix_primitives::task::spawn(instance.start(host, signal).run);
+            let binding = Arc::new(bound.await.assured("the connector binds when it starts"));
+            let web = nervix_primitives::task::spawn({
+                let binding = binding.clone();
+                let runtime = node.runtime.clone();
+                async move { codec_request(&runtime, &binding).await }
+            });
+            let client = nervix_primitives::task::spawn({
+                let runtime = node.runtime.clone();
+                async move { batch_request(&runtime, &binding.intake).await }
+            });
+            let mut rows = Vec::new();
+            for _ in 0..2 {
+                let delivery = node.next_delivery().await;
+                let value = delivery
+                    .batch
+                    .value(0, "value")
+                    .assured("a delivered row reads its own field");
+                let Some(RuntimeValue::I64(value)) = value else {
+                    panic!("the relay's value is a required I64");
+                };
+                rows.push(value);
+                for acknowledgement in delivery.acks {
+                    if value == 1 {
+                        acknowledgement.no_ack("web order rejected");
+                    } else {
+                        acknowledgement.ack_success();
+                    }
+                }
+            }
+            rows.sort_unstable();
+            assert_eq!(rows, [1, 2]);
+            assert_eq!(
+                web.await.assured("the HTTP payload is answered"),
+                AckOutcome::NoAck("web order rejected".to_string()),
+            );
+            assert_eq!(
+                client.await.assured("the batch is answered"),
+                AckOutcome::Ack
+            );
+            shutdown.send_replace(true);
+            connector.await.assured(JOIN);
+        });
+    };
+    check_random(run, 100);
+    check_pct(run, 100, 3);
+}
 
 /// What a pause does with a payload the unit reads while the pause is in force.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

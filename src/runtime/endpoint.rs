@@ -59,16 +59,8 @@ pub(super) struct RoutedEndpoint {
 /// endpoint publishes while that endpoint ingestor runs.
 pub(crate) struct EndpointIngestBinding {
     pub(super) request: EndpointRequestPolicy,
-    pub(super) handles: IngestTaskHandles,
-    pub(super) quiesce: Arc<IngestorQuiesceControl>,
-    pub(super) domain: DomainName,
-    pub(super) ingestor: IngestorName,
-    pub(super) timestamp_source: Option<IngestTimestampSource>,
-    pub(super) output_routes: Arc<BoundIngestorRoutes>,
-    pub(super) filter_where: Option<CompiledProgramWithMaterializedInterest>,
+    pub(super) intake: RequestIntake,
     pub(super) codec: Arc<CompiledCodec>,
-    pub(super) metrics: MessageMetricsHandle,
-    pub(super) parametrized_senders: HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
     /// Consumes a body the ingestor's codec refuses.
     pub(super) decode_rejections: DecodeRejections,
     /// Counts the header values of the requests and WebSocket upgrades routed to the ingestor that
@@ -87,7 +79,7 @@ impl EndpointIngestBinding {
     /// Why this ingestor cannot take a request now, before the request's body is read, or `None`
     /// when it can. Nothing is counted: the request is counted once, where it is answered.
     fn refusal(&self) -> Option<EndpointBindingRefusal> {
-        if let Err(retry_after) = self.quiesce.endpoint_availability() {
+        if let Err(retry_after) = self.intake.quiesce.endpoint_availability() {
             return Some(EndpointBindingRefusal::Quiesced { retry_after });
         }
         if !self.request.has_capacity() {
@@ -367,7 +359,8 @@ impl EndpointIntakeRoute<EndpointIngestBinding> {
         for lifetime in self.bindings() {
             if let Some(binding) = lifetime.intake().as_deref()
                 && let EndpointRequestPolicy::Ack(window) = &binding.request
-                && (window.retry_after.is_none() || binding.quiesce.has_endpoint_pause_replies())
+                && (window.retry_after.is_none()
+                    || binding.intake.quiesce.has_endpoint_pause_replies())
             {
                 return true;
             }
@@ -410,7 +403,7 @@ impl EndpointIntakeRoute<EndpointIngestBinding> {
                 continue;
             };
             if let EndpointBindingRefusal::Quiesced { .. } = refusal {
-                binding.quiesce.record_rejected(1);
+                binding.intake.quiesce.record_rejected(1);
             }
             binding.requests.record(refusal.counted());
             let mut delay = refusal.retry_after();
@@ -588,9 +581,10 @@ impl Runtime {
         let binding = lease
             .as_deref()
             .assured("a handoff always borrows a present intake");
+        let quiesce = &binding.intake.quiesce;
         if let EndpointRequestPolicy::Ack(window) = &binding.request {
             let deadline = received_at + window.timeout;
-            let (outcome, retry_after) = if let Err(delay) = binding.quiesce.endpoint_admission() {
+            let (outcome, retry_after) = if let Err(delay) = quiesce.endpoint_admission() {
                 (
                     EndpointRequestOutcome::NotAdmitted(EndpointAdmissionRefusal::Suspended),
                     delay.or(window.retry_after),
@@ -605,10 +599,7 @@ impl Runtime {
                 )
             } else if let Some(_slot) = window.try_admit() {
                 let observed_at = actual_utc_now();
-                match binding
-                    .quiesce
-                    .pause_endpoint(payload, metadata, observed_at, Some(deadline))
-                {
+                match quiesce.pause_endpoint(payload, metadata, observed_at, Some(deadline)) {
                     EndpointPauseIntake::Live => (
                         EndpointRequestWindow::run_admitted_until(
                             async {
@@ -663,10 +654,7 @@ impl Runtime {
             });
         }
         let observed_at = actual_utc_now();
-        let intake = match binding
-            .quiesce
-            .pause_endpoint(payload, metadata, observed_at, None)
-        {
+        let intake = match quiesce.pause_endpoint(payload, metadata, observed_at, None) {
             EndpointPauseIntake::Live => {
                 let _handoff = handoff;
                 let payload = BufferedIngestPayload::new(
@@ -734,20 +722,16 @@ impl Runtime {
         protocol: ConnectorKind,
         handoff: TaskTrackerToken,
     ) -> EndpointRequestOutcome {
-        let mut collector = IngestRouteCollector::new(
-            binding.output_routes.metadata.clone(),
-            1,
-            binding.metrics.clone(),
-            self.inner.data_plane.ingest_group_idle_flush(),
-        )
-        .held_in(self.executor());
-        let (root, completion) = binding.handles.tracked_root();
+        let intake = &binding.intake;
+        let context = &intake.context;
+        let mut collector = intake.collector(self, context.output_routes.metadata.clone(), 1);
+        let (root, completion) = context.handles.tracked_root();
         let mut root = PayloadRoot::new(root);
         let mut decoding = BatchDecoding::new(
             &binding.codec,
             [BatchPayload::Lent(payload)],
             self.ingest_group_row_bound(),
-            binding.decode_rejections.refused_bytes(&binding.ingestor),
+            binding.decode_rejections.refused_bytes(&context.ingestor),
         );
         let mut runs = Vec::new();
         let mut refused = None;
@@ -759,7 +743,7 @@ impl Runtime {
                 Err(report) => {
                     binding.unfolding_refused.inc();
                     debug!(
-                        domain = binding.domain.as_str(), ingestor = binding.ingestor.as_str(),
+                        domain = context.domain.as_str(), ingestor = context.ingestor.as_str(),
                         error = %format_args!("{report:#}"), %protocol,
                         "the node could not unfold an acknowledged endpoint message at all"
                     );
@@ -773,7 +757,7 @@ impl Runtime {
                 DecodeEvent::Run { messages, .. } => {
                     runs.push(IngestRun {
                         metadata,
-                        acks: root.next_run(binding.parametrized_senders.is_empty()),
+                        acks: root.next_run(intake.parametrized_senders.is_empty()),
                         messages,
                     });
                 }
@@ -789,8 +773,8 @@ impl Runtime {
                         .decode_rejections
                         .consume(
                             self,
-                            &binding.domain,
-                            &binding.ingestor,
+                            &context.domain,
+                            &context.ingestor,
                             rejection,
                             RefusedPayload {
                                 bytes,
@@ -808,31 +792,10 @@ impl Runtime {
                 }
                 DecodeEvent::GroupFull | DecodeEvent::Finished => {
                     let finished = matches!(event, DecodeEvent::Finished);
-                    let dispatch = if runs.is_empty() {
-                        Ok(())
-                    } else {
-                        self.dispatch_ingested_records(IngestGroupDispatch {
-                            handles: &binding.handles,
-                            collector: &mut collector,
-                            domain: &binding.domain,
-                            ingestor: &binding.ingestor,
-                            timestamp_source: binding.timestamp_source.as_ref(),
-                            output_routes: &binding.output_routes,
-                            filter_where: binding.filter_where.as_ref(),
-                            runs: std::mem::take(&mut runs),
-                            ingested_at: observed_at,
-                        })
-                        .await
-                    };
-                    let flush = self
-                        .flush_ingest_collector(
-                            &binding.domain,
-                            &binding.ingestor,
-                            &binding.parametrized_senders,
-                            &mut collector,
-                        )
+                    let dispatch = intake
+                        .dispatch_runs(self, &mut collector, std::mem::take(&mut runs), observed_at)
                         .await;
-                    if let Err(error) = dispatch.and(flush) {
+                    if let Err(error) = dispatch {
                         dispatched = Err(error);
                         break;
                     }
@@ -846,8 +809,8 @@ impl Runtime {
         if let Err(error) = dispatched {
             self.inner.events.report_error(format!(
                 "failed to dispatch {protocol} message for ingestor '{}' in domain '{}': {error:#}",
-                binding.ingestor.as_str(),
-                binding.domain.as_str(),
+                context.ingestor.as_str(),
+                context.domain.as_str(),
             ));
             if handoff_was_interrupted(error.current_context()) {
                 return EndpointRequestOutcome::Interrupted;
@@ -863,7 +826,7 @@ impl Runtime {
         nervix_primitives::select! {
             biased;
             outcome = await_acknowledgement(completion) => outcome.refused_after(refused),
-            () = binding.quiesce.wait_until_intake_stops() => EndpointRequestOutcome::Interrupted,
+            () = intake.quiesce.wait_until_intake_stops() => EndpointRequestOutcome::Interrupted,
         }
     }
 
@@ -880,21 +843,17 @@ impl Runtime {
         protocol: ConnectorKind,
     ) -> EndpointNoAckIntake {
         let _admitted = NodeQuiesceWorkGuard::begin(binding.work.clone());
+        let intake = &binding.intake;
+        let context = &intake.context;
         // One request's builders are sized for the single payload this binding decodes; a payload
         // that unfolds into several messages grows them.
-        let mut collector = IngestRouteCollector::new(
-            binding.output_routes.metadata.clone(),
-            1,
-            binding.metrics.clone(),
-            self.inner.data_plane.ingest_group_idle_flush(),
-        )
-        .held_in(self.executor());
+        let mut collector = intake.collector(self, context.output_routes.metadata.clone(), 1);
         let metadata = payload.first_metadata_row();
         let mut decoding = BatchDecoding::new(
             &binding.codec,
             [BatchPayload::Lent(payload.payload())],
             self.ingest_group_row_bound(),
-            binding.decode_rejections.refused_bytes(&binding.ingestor),
+            binding.decode_rejections.refused_bytes(&context.ingestor),
         );
         let mut runs = Vec::new();
         let mut rejected = false;
@@ -905,8 +864,8 @@ impl Runtime {
                 Err(error) => {
                     binding.unfolding_refused.inc();
                     debug!(
-                        domain = binding.domain.as_str(),
-                        ingestor = binding.ingestor.as_str(),
+                        domain = context.domain.as_str(),
+                        ingestor = context.ingestor.as_str(),
                         error = %format_args!("{error:#}"),
                         %protocol,
                         "the node could not unfold an endpoint message at all"
@@ -936,8 +895,8 @@ impl Runtime {
                         .decode_rejections
                         .consume(
                             self,
-                            &binding.domain,
-                            &binding.ingestor,
+                            &context.domain,
+                            &context.ingestor,
                             rejection,
                             RefusedPayload {
                                 bytes,
@@ -950,41 +909,25 @@ impl Runtime {
                 }
                 DecodeEvent::GroupFull | DecodeEvent::Finished => {
                     let finished = matches!(event, DecodeEvent::Finished);
-                    let dispatch_result = if runs.is_empty() {
-                        Ok(())
-                    } else {
-                        self.dispatch_ingested_records(IngestGroupDispatch {
-                            handles: &binding.handles,
-                            collector: &mut collector,
-                            domain: &binding.domain,
-                            ingestor: &binding.ingestor,
-                            timestamp_source: binding.timestamp_source.as_ref(),
-                            output_routes: &binding.output_routes,
-                            filter_where: binding.filter_where.as_ref(),
-                            runs: std::mem::take(&mut runs),
-                            ingested_at: payload.observed_at(),
-                        })
-                        .await
-                    };
-                    let flush_result = self
-                        .flush_ingest_collector(
-                            &binding.domain,
-                            &binding.ingestor,
-                            &binding.parametrized_senders,
+                    let dispatched = intake
+                        .dispatch_runs(
+                            self,
                             &mut collector,
+                            std::mem::take(&mut runs),
+                            payload.observed_at(),
                         )
                         .await;
-                    if let Err(error) = dispatch_result.and(flush_result) {
+                    if let Err(error) = dispatched {
                         let reason = format!("{error:#}");
                         self.inner.events.report_error(format!(
                             "failed to dispatch {protocol} message for ingestor '{}' in domain \
                              '{}': {reason}",
-                            binding.ingestor.as_str(),
-                            binding.domain.as_str(),
+                            context.ingestor.as_str(),
+                            context.domain.as_str(),
                         ));
                         warn!(
-                            domain = binding.domain.as_str(),
-                            ingestor = binding.ingestor.as_str(),
+                            domain = context.domain.as_str(),
+                            ingestor = context.ingestor.as_str(),
                             error = %reason,
                             %protocol,
                             "failed to dispatch endpoint message"

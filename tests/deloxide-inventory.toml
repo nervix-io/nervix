@@ -5628,6 +5628,8 @@ workloads = [
   "stress.endpoint-ack-fanout",
   "scenario.endpoint-metadata-buffer",
   "stress.endpoint-metadata-buffer",
+  "scenario.request-intake-outcomes",
+  "stress.request-intake-outcomes",
   "scenario.mqtt-parallel-gather-at-quiesce",
   "stress.mqtt-parallel-gather-at-quiesce",
   "scenario.sqs-receive-at-quiesce",
@@ -5950,6 +5952,8 @@ workloads = [
   "stress.shutdown-source-confirmation-handoff",
   "stress.shutdown-kafka-refused-commit",
   "stress.wasm-kafka-restore",
+  "scenario.request-intake-outcomes",
+  "stress.request-intake-outcomes",
 ]
 
 [[workload]]
@@ -6190,6 +6194,26 @@ id = "stress.endpoint-ack-fanout"
 invariant = "Every binding receives a shared request before its response waits for all graph acknowledgements, and each window returns its own slot."
 invocation = "stress-endpoint-acknowledgement"
 scenario = "Shared endpoint intake reaches both consumers before either acknowledgement"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "The HTTP and client producer request paths on one and three nodes reach the ingestor quiesce and acknowledgement root owners. Their async channels, response waits and transport I/O are outside the detector."
+examples = 2
+feature = "tests/features/runtime/endpoint_acknowledgement.feature"
+id = "scenario.request-intake-outcomes"
+invariant = "A client batch completes independently of a held HTTP request, which answers with its own downstream rejection."
+invocation = "scenarios"
+scenario = "A client batch completes while an HTTP request waits for its own acknowledgement"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress, the HTTP and client request paths reach the ingestor quiesce and acknowledgement root owners. Async response waits and transport I/O are outside the detector."
+examples = 2
+feature = "tests/features/runtime/endpoint_acknowledgement.feature"
+id = "stress.request-intake-outcomes"
+invariant = "A client batch completes independently of a held HTTP request, which answers with its own downstream rejection."
+invocation = "stress-endpoint-acknowledgement"
+scenario = "A client batch completes while an HTTP request waits for its own acknowledgement"
 selections = ["deloxide-stress"]
 
 [[workload]]
