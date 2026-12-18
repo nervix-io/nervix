@@ -159,12 +159,19 @@ execution and every producer still attached.
 When a model alteration pauses an ingestor and gates a shared downstream relay, the coordinator
 first engages an ingestor-only admission hold on every node. It force-flushes the current graph
 and waits for those ingestors' route work and admitted ACK roots while the relay gates remain
-open. A partial branch batch can therefore reach its relay and acknowledging emitter. The full
-subgraph hold is engaged before the intake hold is released, so admission never reopens between
-the two phases. Both phases share the alteration's physical deadline and retain separate exact
+open. A partial branch batch can therefore reach its relay and acknowledging emitter.
+
+A paused node that delivers into a gated relay drains before that gate closes as well. This is the
+case when a node outside the pause writes into the same relay. A phase gates the relays the paused
+node reads and waits until it has drained, and a later phase gates the relay it delivers into. A
+chain of such nodes takes one phase for each of them, in the order [Execution
+Plans](execution-plans.md#incremental-changes-and-rebuilds) describes.
+
+Every phase stays engaged until the full subgraph hold is, so neither admission nor a gate reopens
+between the phases. They share the alteration's physical deadline and retain separate exact
 coordination identities. Failure releases the attempted holds and keeps the committed contract;
 dropping the coordinator leaves their existing owned release and lease cleanup responsible.
-For a planned subgraph pause, transaction inspection records the intake-only scope separately
+For a planned subgraph pause, transaction inspection records the scope of each phase separately
 from the full subgraph scope, with each scope's actual engagement, drain failure, and release
 outcomes. An already engaged domain pause covers its ingestors throughout these phases.
 

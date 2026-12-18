@@ -114,7 +114,7 @@ def qualify(evidence: Path) -> None:
         digest = hashlib.file_digest(binary, "sha256").hexdigest()
     (evidence / "executable.sha256").write_text(f"{digest}  {executable}\n")
     command = [str(executable), "--input", "tests/fixtures/backup_cut_cleanup.feature",
-               "--concurrency", "4", "--retry", "0", "--suite-budget", "6m"]
+               "--retry", "0", "--suite-budget", "6m"]
     (evidence / "command.json").write_text(json.dumps(command) + "\n")
     logs = ("cucumber.log", "scenarios.log", "suite-summary.md")
     previous = evidence / "previous-run"

@@ -25,9 +25,10 @@ Model. Merely having structurally equal schemas is not enough. The relays must a
 exact parametrizer, or all be unparametrized.
 
 A domain's graph has no loops. Data never comes back to a relay it already passed: no chain of
-routes, `SEND TO` actions of error arms, `ON CORRELATION TIMEOUT SEND TO` actions and reads of a
-relay's materialized state, a generator's `USING MATERIALIZED STATE` source included, leads from a
-relay back to itself. A node never writes into a relay it reads or whose state it reads, and two
+routes, `SEND TO` actions of error arms, a route's and the node's own alike, `ON CORRELATION TIMEOUT
+SEND TO` actions and reads of a relay's materialized state, a generator's `USING MATERIALIZED STATE`
+source included, leads from a relay back to itself. A node never writes into a relay it reads or
+whose state it reads, and two
 nodes never feed each other. Nervix refuses a statement, a transaction or a restore that would
 close a loop before any of it applies. The refusal names the loop in the order data would travel
 it, starting at the relay whose name sorts first, and names every hop that is not an ordinary
@@ -296,6 +297,20 @@ CREATE DEDUPLICATOR unique_notifications
 
 Deduplication state is branch-local. Duplicate details are logged at `debug` or `trace`, never at
 `info`.
+
+A parametrized deduplicator is one instance inside each branch. The instance knows only the records
+of its own branch, is created with the branch and is destroyed with it, its keys included. The next
+record of that branch key starts a new branch, with a new deduplicator that has seen nothing. A
+repeat is therefore dropped for `MAX TIME` or until its branch ends, whichever comes first. Where a
+repeat has to be dropped for the whole of `MAX TIME`, give the parametrizer a `TTL` of at least
+`MAX TIME` and enough `MAX BRANCHES` for the branches that are live in that time.
+
+A branch ends when its parametrizer partition removes it, because its `TTL` passed or the branch
+limit needed its place. It ends as well when the cluster loses its record of the branch: the node
+that ran the parametrizer partition is lost, and no replica holds that partition's list with the
+branch in it. A branch that moves to another node or partition, or stops and starts with its domain,
+is the same branch and keeps its deduplicator's keys. Unparametrized work has no branch to end, so
+its one deduplicator keeps each key for `MAX TIME`.
 
 A row's key is the list of values its `DEDUPLICATE ON` expressions compute, in written order. A part
 that evaluates to null, such as an optional field that holds no value, is a value like any other:
@@ -1426,6 +1441,11 @@ once for each input the guest held, or for each message of the batch when the gu
 not be created, with that input as `input`. What the node's own arms send goes to a relay with the
 node's exact parametrizer (for a reingestor, its input's), at once, since the list belongs to no
 route and to no route's `FLUSH`.
+
+A change treats a relay the node's own arms send to like one its routes write into. An alteration
+that replaces the node first lets it deliver what it holds into that relay, failed rows included,
+also when another node writes into the relay. So the alteration finishes and each failed row arrives
+once.
 
 ```plexus
 CREATE JUNCTION total_orders
