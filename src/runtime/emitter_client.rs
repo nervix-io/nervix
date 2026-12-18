@@ -393,3 +393,7 @@ impl EmitterConnector for ClientConsumerConnector {
 #[cfg(test)]
 #[path = "emitter_client_properties.rs"]
 mod properties;
+
+#[cfg(test)]
+#[path = "emitter_client_tests.rs"]
+mod tests;

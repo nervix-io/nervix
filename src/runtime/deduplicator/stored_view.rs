@@ -41,6 +41,8 @@ pub(in crate::runtime) struct StoredKeyspaceView {
 
 #[derive(Debug)]
 struct KeyspaceIndex {
+    /// The branch lifetime the stored keys belong to.
+    incarnation: Option<u64>,
     prefixes: Vec<u64>,
     _memory: Reservation,
 }
@@ -110,6 +112,10 @@ impl StoredKeyspaceView {
                     );
                 }
                 Ok::<_, Report<DeduplicatorArchiveError>>(KeyspaceIndex {
+                    incarnation: root
+                        .incarnation
+                        .as_ref()
+                        .map(|incarnation| incarnation.to_native()),
                     prefixes,
                     _memory: memory,
                 })
@@ -120,6 +126,12 @@ impl StoredKeyspaceView {
             view,
             index: Arc::new(index),
         })
+    }
+
+    /// The branch lifetime the stored keys belong to, absent for unparametrized work and where no
+    /// branch's keys are left.
+    pub(in crate::runtime) fn incarnation(&self) -> Option<u64> {
+        self.index.incarnation
     }
 
     pub(in crate::runtime) fn count(&self) -> usize {
@@ -324,6 +336,7 @@ mod tests {
                 SnapshotStagingLimits::default(),
             );
             let native = DeduplicatorSnapshot {
+                incarnation: None,
                 entries: values
                     .into_iter()
                     .enumerate()

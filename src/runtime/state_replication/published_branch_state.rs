@@ -37,6 +37,16 @@ impl PublishedBranchState {
         }
     }
 
+    /// Publish that nothing of the branch is left, unless the last publication already says so, and
+    /// return whether it had to.
+    pub(super) fn withdraw(&self) -> bool {
+        match self {
+            Self::Deduplicator(state) => state.withdraw_keys(),
+            Self::Inferencer(state) => state.withdraw_tensors(),
+            Self::WindowProcessor(state) => state.withdraw_window(),
+        }
+    }
+
     /// Ask the selected state owner to publish its branch task's changed live state.
     /// Whether the state published last asks to be persisted at the snapshot task's next poll
     /// rather than on its interval: a window's first running copy after a final one.
