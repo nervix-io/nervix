@@ -691,9 +691,10 @@ same at any state size. A mutation that leaves equal contents can still announce
 waiter one extra read. Callers subscribe before reading, and a burst coalesces in the same way.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
-expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_6e134450ce85bade_logs`, `raft_6e134450ce85bade_meta`, `raft_6e134450ce85bade_state` and
-`raft_6e134450ce85bade_snapshots`, named by the stored-shape marker `6e134450ce85bade` ([Keyspace
+expression-only SQS FIFO groups. A deduplicator Model carries its named key schema and
+construction. The dedicated database owns exactly four current keyspaces:
+`raft_b10d024c5bb293c3_logs`, `raft_b10d024c5bb293c3_meta`, `raft_b10d024c5bb293c3_state` and
+`raft_b10d024c5bb293c3_snapshots`, named by the stored-shape marker `b10d024c5bb293c3` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery

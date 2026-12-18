@@ -893,6 +893,15 @@ pub(crate) enum RegistryError {
         identifier: String,
         reason: String,
     },
+    #[error(
+        "deduplicator '{node}' in domain '{domain}' DEDUPLICATE ON compile failed for schema \
+         '{schema}'"
+    )]
+    DeduplicatorKey {
+        domain: DomainName,
+        node: ModelName,
+        schema: nervix_models::SchemaName,
+    },
     #[error("{kind} emitter '{identifier}' in domain '{domain}' has an invalid LOCATION")]
     EmitterLocation {
         domain: DomainName,

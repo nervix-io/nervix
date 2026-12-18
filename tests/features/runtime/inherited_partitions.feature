@@ -361,8 +361,9 @@ Feature: Parametrizers inherit their external producers' partitions
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA distinct_events_key (seq I64);
       CREATE DEDUPLICATOR distinct_events FROM events
-        DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY by_tenant
+        DEDUPLICATE ON SCHEMA distinct_events_key INHERIT seq MAX TIME 10m PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER inherited_writer FROM unique_events INSTANCES PER PARTITION
         TO broker TOPIC 'growing_output_{{test_id}}'
@@ -481,8 +482,9 @@ Feature: Parametrizers inherit their external producers' partitions
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA distinct_events_key (seq I64);
       CREATE DEDUPLICATOR distinct_events FROM events
-        DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY by_tenant
+        DEDUPLICATE ON SCHEMA distinct_events_key INHERIT seq MAX TIME 10m PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER inherited_writer FROM unique_events INSTANCES PER PARTITION
         TO broker TOPIC 'growing_output_{{test_id}}'

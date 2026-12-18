@@ -64,8 +64,9 @@ Feature: A move whose swap fails holds the moved unit until every node applied i
           PARAMETRIZED BY by_move_tenant
           SET tenant = message.tenant
           FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA move_dedup_key (event_id STRING);
       CREATE DEDUPLICATOR move_dedup FROM move_events
-        DEDUPLICATE ON input.event_id
+        DEDUPLICATE ON SCHEMA move_dedup_key INHERIT event_id
         MAX TIME 10m
         PARAMETRIZED BY by_move_tenant
         TO move_unique_events INHERIT ALL FLUSH IMMEDIATE;

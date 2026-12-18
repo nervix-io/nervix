@@ -16,6 +16,7 @@ Feature: Error arms
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA reading ( tenant STRING, id STRING, handling STRING, divisor I64 );
+      CREATE SCHEMA handling_key (id STRING);
       CREATE SCHEMA ratio ( tenant STRING, id STRING, ratio I64 );
       CREATE SCHEMA failure ( tenant STRING, id STRING, reason STRING, ratio I64 OPTIONAL );
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT (
@@ -182,15 +183,15 @@ Feature: Error arms
     And the relay subscription does not receive a payload within "1s"
 
     Examples:
-      | kind         | cluster_size | ratios                    | head                                                                                                                                                                  |
-      | junction     | 1            | PARAMETRIZED BY by_tenant | CREATE JUNCTION handling FROM readings PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor                                          |
-      | junction     | 3            | PARAMETRIZED BY by_tenant | CREATE JUNCTION handling FROM readings PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor                                          |
-      | deduplicator | 1            | PARAMETRIZED BY by_tenant | CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor |
-      | deduplicator | 3            | PARAMETRIZED BY by_tenant | CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor |
-      | reorderer    | 1            | PARAMETRIZED BY by_tenant | CREATE REORDERER handling FROM readings BY input.id MAX TIME 100ms PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor              |
-      | reorderer    | 3            | PARAMETRIZED BY by_tenant | CREATE REORDERER handling FROM readings BY input.id MAX TIME 100ms PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor              |
-      | reingestor   | 1            | UNPARAMETRIZED            | CREATE REINGESTOR handling FROM readings TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor UNPARAMETRIZED                                                   |
-      | reingestor   | 3            | UNPARAMETRIZED            | CREATE REINGESTOR handling FROM readings TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor UNPARAMETRIZED                                                   |
+      | kind         | cluster_size | ratios                    | head                                                                                                                                                                                        |
+      | junction     | 1            | PARAMETRIZED BY by_tenant | CREATE JUNCTION handling FROM readings PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor                                                                |
+      | junction     | 3            | PARAMETRIZED BY by_tenant | CREATE JUNCTION handling FROM readings PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor                                                                |
+      | deduplicator | 1            | PARAMETRIZED BY by_tenant | CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON SCHEMA handling_key INHERIT id MAX TIME 10m PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor |
+      | deduplicator | 3            | PARAMETRIZED BY by_tenant | CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON SCHEMA handling_key INHERIT id MAX TIME 10m PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor |
+      | reorderer    | 1            | PARAMETRIZED BY by_tenant | CREATE REORDERER handling FROM readings BY input.id MAX TIME 100ms PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor                                    |
+      | reorderer    | 3            | PARAMETRIZED BY by_tenant | CREATE REORDERER handling FROM readings BY input.id MAX TIME 100ms PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor                                    |
+      | reingestor   | 1            | UNPARAMETRIZED            | CREATE REINGESTOR handling FROM readings TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor UNPARAMETRIZED                                                                         |
+      | reingestor   | 3            | UNPARAMETRIZED            | CREATE REINGESTOR handling FROM readings TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor UNPARAMETRIZED                                                                         |
 
   # An ingestor refuses a row before it enters the graph, so its endpoint answers a row its arms
   # rethrow or do not handle at once. Its error relays are unparametrized, as its errors are.

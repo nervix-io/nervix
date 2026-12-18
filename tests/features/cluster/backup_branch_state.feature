@@ -37,8 +37,9 @@ Feature: Deduplicator and window state in backup archives
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA unique_payment_filter_key (transaction_id STRING, amount I64);
       CREATE DEDUPLICATOR unique_payment_filter FROM payments
-        DEDUPLICATE ON input.transaction_id, input.amount
+        DEDUPLICATE ON SCHEMA unique_payment_filter_key INHERIT transaction_id, amount
         MAX TIME 3m
         PARAMETRIZED BY by_tenant
         TO unique_payments INHERIT ALL FLUSH IMMEDIATE;
@@ -167,7 +168,7 @@ Feature: Deduplicator and window state in backup archives
     Then the current leader node is saved as placeholder "leader"
     Given the restore coordinator uses remote placement in a multi-node cluster
     When the CLI restores "domain {{domain}} --resume" from "branch-state.nvxb" on node "{{leader}}" reporting JSON
-    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 20 models
+    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 21 models
     And the CLI restore reports domain "{{domain}}" as "RUNNING" at start version 1
     And the CLI restore reports no warnings
     And within "60s" node "restored-1" accepts http payload for host "backup-branch-state-{{test_id}}.example.com" path "/metrics"
@@ -358,7 +359,7 @@ Feature: Deduplicator and window state in backup archives
     Then the current leader node is saved as placeholder "leader"
     Given the restore coordinator uses remote placement in a multi-node cluster
     When the CLI restores "domain {{domain}}" from "branch-state.nvxb" on node "{{leader}}" reporting JSON
-    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 20 models
+    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 21 models
     And the CLI restore reports domain "{{domain}}" as "STOPPED" at start version 1
     And the CLI restore reports no warnings
     When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "branch-state-stopped.nvxb" reporting JSON
@@ -371,7 +372,7 @@ Feature: Deduplicator and window state in backup archives
     Then the current leader node is saved as placeholder "leader"
     Given the restore coordinator uses remote placement in a multi-node cluster
     When the CLI restores "domain {{domain}} --resume --without-state" from "branch-state.nvxb" on node "{{leader}}" reporting JSON
-    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 20 models
+    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 21 models
     And the CLI restore reports no warnings
     And within "60s" node "restored-1" accepts http payload for host "backup-branch-state-{{test_id}}.example.com" path "/metrics"
       """
@@ -533,7 +534,7 @@ Feature: Deduplicator and window state in backup archives
     Then the current leader node is saved as placeholder "leader"
     Given the restore coordinator uses remote placement in a multi-node cluster
     When the CLI restores "domain {{domain}} --resume" from "changed-window.nvxb" on node "{{leader}}" reporting JSON
-    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 20 models
+    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 21 models
     And the CLI restore warns "skipped window_processor state 'latency_window'"
     And the CLI restore warns "the archived window model differs from the restored window processor"
     And within "60s" node "restored-1" accepts http payload for host "backup-branch-state-{{test_id}}.example.com" path "/metrics"
@@ -560,7 +561,7 @@ Feature: Deduplicator and window state in backup archives
     Then the current leader node is saved as placeholder "leader"
     Given the restore coordinator uses remote placement in a multi-node cluster
     When the CLI restores "domain {{domain}} --resume" from "advanced-incarnation.nvxb" on node "{{leader}}" reporting JSON
-    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 20 models
+    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 21 models
     And the CLI restore warns "skipped window_processor state 'latency_window'"
     And the CLI restore warns "the archived window branch incarnation differs from the restored branch lifecycle"
     And within "60s" node "restored-1" accepts http payload for host "backup-branch-state-{{test_id}}.example.com" path "/metrics"
@@ -625,7 +626,7 @@ Feature: Deduplicator and window state in backup archives
     Then the current leader node is saved as placeholder "leader"
     Given the restore coordinator uses remote placement in a multi-node cluster
     When the CLI restores "domain {{domain}} --resume" from "advanced-incarnation.nvxb" on node "{{leader}}" reporting JSON
-    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 20 models
+    Then the CLI restore succeeded, restoring domain "{{domain}}" with 0 resource versions and 21 models
     And the CLI restore warns "skipped deduplicator state 'unique_payment_filter'"
     And the CLI restore warns "the archived deduplicator branch incarnation differs from the restored branch lifecycle"
     And within "60s" node "restored-1" accepts http payload for host "backup-branch-state-{{test_id}}.example.com" path "/payments"

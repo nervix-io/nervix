@@ -678,6 +678,7 @@ where
             kw(Identifier::Except)
                 .ignore_then(
                     name(FieldName::parse)
+                        .labelled("ref:inherit_field")
                         .separated_by(separator.clone())
                         .at_least(1)
                         .collect::<Vec<_>>(),
@@ -693,6 +694,7 @@ where
             }
         });
     let explicit = name(FieldName::parse)
+        .labelled("ref:inherit_field")
         .then(
             kw(Identifier::Leak)
                 .ignore_then(kw(Identifier::Sensitive))
@@ -851,13 +853,14 @@ where
 /// its body, then each clause the route may write after it, in order.
 fn route_construction_after<'src, S>(
     first: RouteClause,
+    later_clauses: &'static [RouteClause],
     separator: S,
 ) -> impl Parser<'src, &'src [Token], RouteConstruction, extra::Err<ParseError<'src>>> + Clone
 where
     S: Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone + 'src,
 {
     let mut parts = first.body(separator.clone()).map(|part| vec![part]).boxed();
-    for later in first.later() {
+    for later in later_clauses {
         let clause = kw(later.keyword())
             .ignore_then(later.body(separator.clone()))
             .or_not();
@@ -886,7 +889,11 @@ fn route_construction<'src>()
 -> impl Parser<'src, &'src [Token], RouteConstruction, extra::Err<ParseError<'src>>> + Clone {
     let starts = RouteClause::ALL.map(|first| {
         kw(first.keyword())
-            .ignore_then(route_construction_after(first, tok(Token::Comma)))
+            .ignore_then(route_construction_after(
+                first,
+                first.later(),
+                tok(Token::Comma),
+            ))
             .boxed()
     });
     choice(starts).boxed()
@@ -1002,7 +1009,26 @@ pub(crate) fn read_route_construction_prefix<'src, S>(
 where
     S: Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone + 'src,
 {
-    read_prefix(route_construction_after(first, separator), tokens)
+    read_prefix(
+        route_construction_after(first, first.later(), separator),
+        tokens,
+    )
+}
+
+/// Reads the shared INHERIT and SET clauses that follow a processor key's schema reference.
+pub(crate) fn read_processor_key_prefix<'src, S>(
+    tokens: &'src [Token],
+    first: RouteClause,
+    separator: S,
+) -> Result<Prefix<RouteConstruction>, Vec<ParseError<'src>>>
+where
+    S: Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone + 'src,
+{
+    let later = match first {
+        RouteClause::Inherit => &[RouteClause::Set][..],
+        _ => &[],
+    };
+    read_prefix(route_construction_after(first, later, separator), tokens)
 }
 
 /// Reads what an inheritance inherits at the front of `tokens`, which begin just after its

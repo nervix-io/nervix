@@ -2631,7 +2631,11 @@ fn deduplicator_node(identifier: &ModelName, fingerprint: SchemaFingerprint) -> 
             from: nervix_models::ProcessorInputs::new(Vec::new(), Vec::new()),
             output_routes: nervix_models::ProcessorOutputs::new(Vec::new()),
             parametrized_by: nervix_models::NodeParametrization::unparametrized(),
-            deduplicate_on: Vec::new(),
+            deduplicate_on: nervix_models::ProcessorKey {
+                schema: named("test_key"),
+                inherit: Some(nervix_models::Inheritance::All),
+                assignments: Vec::new(),
+            },
             max_time: "1m".to_string(),
             mode: nervix_models::AckMode::Attached,
             filter_where: None,

@@ -183,7 +183,7 @@ ALTER JUNCTION <name>
   [, ...];
 
 ALTER DEDUPLICATOR <name>
-  SET DEDUPLICATE ON <expr> [, <expr> ...] |
+  SET DEDUPLICATE ON SCHEMA <schema> [INHERIT ...] [SET ...] |
   SET MAX TIME <duration> |
   ADD|DROP|ALTER FROM ... |
   SET|DROP COLLECT ... |

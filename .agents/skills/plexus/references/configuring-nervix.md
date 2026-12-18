@@ -207,7 +207,7 @@ inputs. Keep placeholders obvious and list provisioning that must happen outside
 | Decode an external feed and apply the initial parametrization | `<CONNECTOR> <ENTITY> INGESTOR`, such as `KAFKA TOPIC INGESTOR` |
 | Accept typed batches an application publishes and apply the initial parametrization | `CLIENT PRODUCER INGESTOR ... FROM SCHEMA` |
 | Filter, transform, or fan out records without changing branch identity | `JUNCTION` |
-| Suppress repeated keys for a time bound, and no longer than their branch lives | `DEDUPLICATOR` |
+| Suppress repeated keys for a time bound, and no longer than their branch lives | `DEDUPLICATOR` with `DEDUPLICATE ON SCHEMA <schema>` and a key construction |
 | Order records by expressions within a time bound | `REORDERER` |
 | Produce width/step aggregates | `WINDOW PROCESSOR` |
 | Run an ONNX model | `INFERENCER`; read `Runtime Nodes` → `Execution` for when the model runs and how a `BATCH` model takes its batch from `COLLECT FOR` |
@@ -221,6 +221,11 @@ inputs. Keep placeholders obvious and list provisioning that must happen outside
 | Deliver constructed Arrow batches to competing application consumers | `CLIENT CONSUMER EMITTER ... TO SCHEMA` |
 | Read a session-local filtered view | `CREATE SUBSCRIPTION` |
 | Follow the active domain's clock from a client session | `ATTACH DOMAIN CLOCK` |
+
+For deduplication, define the identifying fields in an internal schema. `INHERIT` copies matching
+fields and `SET` computes or renames them in written order. The remembered key is separate from
+the branch key that places the record. Use `SHOW DEDUPLICATOR ... STATE` to read the typed fields
+and first-seen time.
 
 Use materialized relay dependencies when a node needs the latest record from another compatible
 relay. Do not use them to scan across branches.
