@@ -2394,7 +2394,8 @@ An ingestor route's force-flush participant releases its partial batches into br
 the admitted client submission's tracked ACK root stays outstanding until its downstream work
 settles. For a model alteration with a shared relay gate, the control plane suspends the affected
 ingestors on every node and drains those roots before closing the relay gate. Otherwise a flushed
-batch could wait behind the gate whose drain waits for that same root. Intake and full entity
+batch could wait behind the gate whose drain waits for that same root. For the same reason an
+affected node drains before the gate of a relay it delivers into closes. Intake and full entity
 holds overlap on the same quiesce control: releasing one `EntityHold` removes only its share, so
 the remaining hold keeps admission suspended. The client admission Shuttle check exercises that
 overlap with racing batch admission; the public buffered alteration scenarios exercise delivery

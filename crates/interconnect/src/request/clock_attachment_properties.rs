@@ -43,8 +43,9 @@ fn bolero_domain_clock_attachments_round_trip() {
                 assert_round_trips::<DomainClockAttachRequest, _>(&executor, request).await;
                 for receipt in [
                     DomainClockAttachReceipt::Accepted,
+                    DomainClockAttachReceipt::Registered,
                     DomainClockAttachReceipt::ForeignTarget,
-                    DomainClockAttachReceipt::UnavailableTarget,
+                    DomainClockAttachReceipt::SupersededTarget,
                     DomainClockAttachReceipt::SupersededAuthority,
                     DomainClockAttachReceipt::StaleRevision,
                 ] {

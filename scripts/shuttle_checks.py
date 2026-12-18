@@ -19,11 +19,12 @@ record explored nothing. The command reports how many checks it discovered, sele
 saw complete, and a filter that selects nothing across every package fails, although a package
 with no match inside a nonempty selection is fine.
 
-Checks run beside each other, `--jobs` at a time and by default one per CPU this process may run
-on, so a run lasts about as long as its longest check rather than the sum of every check. A check's
-two runs stay one after the other, because they share its failure directory. The runner starts
-checks in selection order, records each one in the evidence as it starts, and prints a check's
-output, with how long each run took, once the check ends. `--jobs 1` runs the checks in turn.
+Checks run beside each other, `--jobs` at a time and by default one per CPU the sizing owner,
+`scripts/build_parallelism.py`, grants the run right before its first check starts, so a run lasts
+about as long as its longest check rather than the sum of every check. A check's two runs stay one
+after the other, because they share its failure directory. The runner starts checks in selection
+order, records each one in the evidence as it starts, and prints a check's output, with how long
+each run took, once the check ends. `--jobs 1` runs the checks in turn.
 
 A failed check leaves `<target>/shuttle-failures/<package>/<test>/` behind: the schedule Shuttle
 persisted for the failing execution, the run's output, and `metadata.json` naming the check, the
@@ -53,6 +54,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
+from scripts import build_parallelism
 from scripts.model_evidence import Evidence
 
 INVENTORY = Path("crates/model-harness/shuttle-inventory.toml")
@@ -338,15 +340,6 @@ def failure_metadata(
     }
 
 
-def available_cpus() -> int:
-    """How many checks run at once by default: one per CPU this process may run on."""
-
-    affinity = getattr(os, "sched_getaffinity", None)
-    if affinity is not None:
-        return len(affinity(0))
-    return os.cpu_count() or 1
-
-
 def positive_count(text: str) -> int:
     count = int(text)
     if count < 1:
@@ -477,9 +470,9 @@ def run_checks(
     target: Path,
     filter_text: str,
     report: Path | None = None,
-    jobs: int = 1,
+    jobs: int | None = None,
 ) -> int:
-    if jobs < 1:
+    if jobs is not None and jobs < 1:
         raise RunnerError(f"{jobs} is not a positive number of checks to run at once")
     evidence = Evidence(report, "shuttle", filter_text, INVENTORY)
     discoveries = [discover(commands, package) for package in inventory.packages()]
@@ -498,6 +491,12 @@ def run_checks(
     # order they were selected however their runs end.
     waiting = deque(selected)
     running: dict[Future[list[Exploration]], Started] = {}
+    if jobs is None:
+        # One check per CPU the owner grants now, after discovery built and listed every package.
+        try:
+            jobs = build_parallelism.size_runner("Shuttle checks").cpus
+        except ValueError as error:
+            raise RunnerError(str(error)) from error
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         while waiting or running:
             while waiting and len(running) < jobs:
@@ -642,8 +641,7 @@ def main(
     run_parser.add_argument(
         "--jobs",
         type=positive_count,
-        default=available_cpus(),
-        help="how many checks run at once (default: one per CPU this process may run on)",
+        help="how many checks run at once (default: one per CPU the sizing owner grants the run)",
     )
     replay_parser = subcommands.add_parser("replay")
     replay_parser.add_argument("schedule", type=Path)

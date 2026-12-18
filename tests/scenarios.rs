@@ -25,7 +25,7 @@ use std::{
     fs::{OpenOptions, create_dir_all},
     io::{Read as _, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    num::NonZeroU64,
+    num::{NonZeroU64, NonZeroUsize},
     os::unix::process::{CommandExt as _, ExitStatusExt as _},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::{Path, PathBuf},
@@ -110,8 +110,8 @@ use nervix_server::{
     },
 };
 use nervix_test_environment::{
-    ContainerMode, DependencyEnvironment, TestParallelism, TestParallelismArgs,
-    counting_redis::CountingRedis, workspace_root,
+    ContainerMode, DependencyEnvironment, TestParallelism, counting_redis::CountingRedis,
+    workspace_root,
 };
 use nervix_wasm::{
     WasmAckSidecar, WasmAckToken, WasmEnvelope, WasmOutputColumnRef, WasmOutputRow,
@@ -195,9 +195,13 @@ use crate::common::{
     restricted_tls_endpoint::RestrictedTlsEndpoint,
     runner_lag::{RunnerLagObserver, purge_freed_memory_in_the_background},
     runner_observation::ArrivalObservation,
+    scenario_parallelism::{
+        RUN_SLOT_GROWTH_PERIOD, RUNNER_THREAD_SLOTS, RunSlotGrowth, ScenarioSuite,
+        ScenarioSuiteArgs, grow_while_scenarios_wait,
+    },
     scenario_phase::{
         ActiveScenario, ActiveScenarioRegistration, ScenarioIdentity, ScenarioPhase,
-        begin_suite_measurement, record_runner_tick, suite_summary,
+        begin_suite_measurement, record_run_slots_grown, record_runner_tick, suite_summary,
     },
     scenario_schedule::{
         FeatureLimit, SCENARIO_RETRIES, ScenarioAdmission, ScenarioLength, ScenarioRunSlots,
@@ -787,6 +791,10 @@ struct ScenarioWorld {
     captured_schedule_records: Option<schedule_records::AppliedScheduleRecords>,
     /// When the scenario released the work a background Plexus command was waiting for.
     background_plexus_unblocked_at: Option<Instant>,
+    /// When the scenario let a held clock authority install its domain's clock.
+    clock_authority_installed_at: Option<Instant>,
+    /// When the scenario installed again the domain clock an emitter reads.
+    emitter_clock_installed_at: Option<Instant>,
     /// When a client's background Plexus execution finished, which its task records itself.
     background_plexus_finished_at: Option<StdArc<OnceLock<Instant>>>,
     /// The process incarnation each node answered its application progress under when the
@@ -2668,6 +2676,25 @@ async fn then_http_receiver_eventually_receives_requests(
     {
         panic!("HTTP receiver '{name}': {error}");
     }
+}
+
+#[then(expr = "within {string} HTTP receiver {string} receives at least {int} request(s)")]
+async fn then_http_receiver_receives_requests_within(
+    world: &mut ScenarioWorld,
+    duration: String,
+    name: String,
+    expected: usize,
+) {
+    let limit = parse_duration_text(&duration).assured("the scenario duration is valid");
+    let receiver = http_receiver(world, &name);
+    let started = Instant::now();
+    if let Err(error) = receiver.wait_for_requests(expected, limit).await {
+        panic!("HTTP receiver '{name}' within {limit:?}: {error}");
+    }
+    append_cucumber_log_line(&format!(
+        "HTTP receiver {name} received {expected} request(s) {:?} after the step began",
+        started.elapsed()
+    ));
 }
 
 /// Waits until the receiver holds at least `expected` requests besides those for one exact target,
@@ -8522,7 +8549,9 @@ fn append_cucumber_log_line(line: &str) {
         .append(true)
         .open(CUCUMBER_LOG_FILE)
     {
-        let _ = writeln!(file, "{line}");
+        // One write per line: an append lands whole, so a line written from another thread, such
+        // as the run's growth, never splits one the runner thread writes.
+        let _ = file.write_all(format!("{line}\n").as_bytes());
     }
 }
 
@@ -19616,6 +19645,121 @@ async fn when_domain_clock_progress_resumes(world: &mut ScenarioWorld, domain: S
     .unwrap_or_else(|error| {
         panic!("domain clock progress for '{domain}' was not delivered after release: {error}")
     });
+}
+
+#[given(
+    expr = "the clock authority of domain {string} holds its installation of the domain's clock"
+)]
+async fn given_clock_authority_installation_is_held(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    world
+        .fault_injection
+        .hold_domain_clock_authority_installation(domain);
+}
+
+/// Waits for the clock authority of `domain` to reach its held installation, and logs which node it
+/// is.
+#[then(
+    expr = "within {string} the clock authority of domain {string} reaches its held installation"
+)]
+async fn then_clock_authority_reaches_held_installation(
+    world: &mut ScenarioWorld,
+    duration: String,
+    domain: String,
+) {
+    let limit = parse_duration_text(&duration).assured("the scenario duration is valid");
+    let domain = expand_placeholders(world, &domain);
+    let authority = nervix_primitives::time::timeout(
+        limit,
+        world
+            .fault_injection
+            .wait_for_domain_clock_authority_installation_hold(&domain),
+    )
+    .await
+    .unwrap_or_else(|error| {
+        panic!(
+            "the clock authority of '{domain}' did not reach its held installation within \
+             {limit:?}: {error}"
+        )
+    });
+    append_cucumber_log_line(&format!(
+        "the clock authority of {domain} is {authority}, held before it installs the clock"
+    ));
+}
+
+#[when(expr = "the clock authority of domain {string} installs the domain's clock")]
+async fn when_clock_authority_installs_the_domain_clock(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    world.clock_authority_installed_at = Some(Instant::now());
+    world
+        .fault_injection
+        .release_domain_clock_authority_installation(&domain);
+}
+
+/// Measures the time since the scenario let the held clock authority install its clock, right
+/// after the step that took the receiver's first tick, and logs it.
+#[then(expr = "the first tick followed the clock authority's installation within {string}")]
+async fn then_first_tick_followed_the_installation(world: &mut ScenarioWorld, bound: String) {
+    let bound = parse_duration_text(&bound).assured("the scenario duration is valid");
+    let elapsed = world
+        .clock_authority_installed_at
+        .verified("a preceding step let the clock authority install its clock")
+        .elapsed();
+    append_cucumber_log_line(&format!(
+        "the receiver's first tick followed the clock authority's installation after {elapsed:?}"
+    ));
+    assert!(
+        elapsed <= bound,
+        "the receiver's first tick followed the clock authority's installation after {elapsed:?}, \
+         beyond {bound:?}"
+    );
+}
+
+#[when(expr = "the domain clock emitter {string} reads is withdrawn")]
+async fn when_emitter_clock_is_withdrawn(world: &mut ScenarioWorld, emitter: String) {
+    let emitter = expand_placeholders(world, &emitter);
+    world.fault_injection.withdraw_emitter_clock(&emitter);
+}
+
+#[when(expr = "the domain clock emitter {string} reads is installed again")]
+async fn when_emitter_clock_is_installed_again(world: &mut ScenarioWorld, emitter: String) {
+    let emitter = expand_placeholders(world, &emitter);
+    world.emitter_clock_installed_at = Some(Instant::now());
+    world.fault_injection.install_emitter_clock_again(&emitter);
+}
+
+/// Measures how long after the scenario installed the emitter's clock again one captured request
+/// reached the HTTP receiver, and logs it.
+#[then(
+    expr = "HTTP receiver {string} request {int} followed the emitter clock's installation within \
+            {string}"
+)]
+async fn then_http_request_followed_the_emitter_clock_installation(
+    world: &mut ScenarioWorld,
+    name: String,
+    position: usize,
+    bound: String,
+) {
+    let bound = parse_duration_text(&bound).assured("the scenario duration is valid");
+    let installed_at = world
+        .emitter_clock_installed_at
+        .verified("a preceding step installed the emitter's clock again");
+    let request = captured_http_request(world, &name, position);
+    let Some(elapsed) = request.received_at.checked_duration_since(installed_at) else {
+        panic!(
+            "HTTP receiver '{name}' request {position} arrived before the emitter's clock was \
+             installed again"
+        );
+    };
+    append_cucumber_log_line(&format!(
+        "HTTP receiver {name} request {position} followed the emitter clock's installation after \
+         {elapsed:?}"
+    ));
+    assert!(
+        elapsed <= bound,
+        "HTTP receiver '{name}' request {position} followed the emitter clock's installation \
+         after {elapsed:?}, beyond {bound:?}"
+    );
 }
 
 #[when(expr = "domain clock progress for domain {string} on node {string} resumes")]
@@ -44098,14 +44242,14 @@ fn main() -> ExitCode {
     start_deadlock_diagnostics();
 
     if let Some(scope) = helper_scope {
-        run_scenario_process(Some(scope));
+        run_scenario_process(ScenarioProcess::LifecycleHelper(scope));
         return ExitCode::SUCCESS;
     }
 
     let runner = nervix_primitives::thread::Builder::new()
         .name("scenario-runner".to_string())
         .stack_size(SCENARIO_RUNNER_STACK_BYTES)
-        .spawn(|| run_scenario_process(None));
+        .spawn(|| run_scenario_process(ScenarioProcess::Suite(Box::new(ScenarioRun::prepare()))));
     let runner = match runner {
         Ok(runner) => runner,
         Err(error) => {
@@ -44119,19 +44263,60 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_scenario_process(helper_scope: Option<OsString>) {
-    let parallelism = TestParallelism::detect();
+/// The options a scenario run accepts: Cucumber's own, and the harness's in [`ScenarioRunArgs`].
+type ScenarioCli = cucumber::cli::Opts<
+    common::scenario_input::ScenarioInput,
+    cucumber::runner::basic::Cli,
+    cucumber::writer::basic::Cli,
+    ScenarioRunArgs,
+>;
+
+/// A run of a scenario suite, prepared before its runtime exists: its options, and what the sizing
+/// owner granted it right before it starts. The owner's reading of the CPUs the process may use
+/// sizes the runtime as well.
+struct ScenarioRun {
+    cli: ScenarioCli,
+    parallelism: TestParallelism,
+}
+
+impl ScenarioRun {
+    fn prepare() -> Self {
+        let cli = ScenarioCli::parsed();
+        let suite = cli.custom.suite.suite();
+        let parallelism = TestParallelism::from_owner(suite.step(), suite.memory_per_cpu_bytes())
+            .unwrap_or_else(|error| {
+                panic!("the {suite} run could not learn how many scenarios to start: {error:#}")
+            });
+        Self { cli, parallelism }
+    }
+}
+
+/// What this process runs: a scenario suite, or a lifecycle helper, which only holds its scenario's
+/// dependency containers until the scenario kills it and so asks the sizing owner for nothing.
+enum ScenarioProcess {
+    /// Boxed, since a run's options and grant are far larger than a helper's scope.
+    Suite(Box<ScenarioRun>),
+    LifecycleHelper(OsString),
+}
+
+fn run_scenario_process(process: ScenarioProcess) {
+    let worker_threads = match &process {
+        ScenarioProcess::Suite(run) => run.parallelism.tokio_worker_threads(),
+        ScenarioProcess::LifecycleHelper(_) => {
+            nervix_primitives::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+        }
+    };
     let runtime = nervix_primitives::runtime::Builder::new_multi_thread()
         .enable_all()
-        .worker_threads(parallelism.tokio_worker_threads())
+        .worker_threads(worker_threads)
         .thread_stack_size(8 * 1024 * 1024)
         .build()
         .expect("scenario runtime should build");
-    let execution = catch_unwind(AssertUnwindSafe(|| match helper_scope {
-        Some(scope) => runtime.block_on(run_dependency_lifecycle_helper(
-            scope.to_string_lossy().into_owned(),
-        )),
-        None => runtime.block_on(run_scenarios(parallelism)),
+    let execution = catch_unwind(AssertUnwindSafe(|| match process {
+        ScenarioProcess::LifecycleHelper(scope) => runtime.block_on(
+            run_dependency_lifecycle_helper(scope.to_string_lossy().into_owned()),
+        ),
+        ScenarioProcess::Suite(run) => runtime.block_on(run_scenarios(*run)),
     }));
     // Both bounded, because a run whose result is already decided must still end in time for that
     // result to be uploaded. Stopping containers and dropping a multi-threaded runtime both wait
@@ -44273,7 +44458,7 @@ const _: () = assert!(
 #[derive(Clone, Copy, Debug, clap::Args)]
 struct ScenarioRunArgs {
     #[command(flatten)]
-    parallelism: TestParallelismArgs,
+    suite: ScenarioSuiteArgs,
     #[command(flatten)]
     watchdog: SuiteWatchdogArgs,
     #[command(flatten)]
@@ -44342,9 +44527,60 @@ const _: () = assert!(
     "a reported runner stall spans at least four tick periods"
 );
 
-async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
-    let mut cli =
-        cucumber::cli::Opts::<_, cucumber::runner::basic::Cli, _, ScenarioRunArgs>::parsed();
+/// How a run's slots may grow while its scenarios wait: only when the sizing owner's grant followed
+/// the machine's load and no `--concurrency` set the slots, and never past the slots of every
+/// usable CPU.
+fn run_slot_growth(
+    suite: ScenarioSuite,
+    explicit_run_slots: Option<usize>,
+    suite_run_slots: NonZeroUsize,
+    parallelism: TestParallelism,
+) -> Option<RunSlotGrowth> {
+    if explicit_run_slots.is_some() || !parallelism.follows_load() {
+        return None;
+    }
+    RunSlotGrowth::after_start(suite, suite_run_slots, parallelism.usable_cpus())
+}
+
+/// Grows the run's slots beside its scenarios, on a worker rather than the runner thread, until
+/// the run holds the slots of every usable CPU or the sizing owner fails. Each growth is logged and
+/// measured; a failure is logged, and the run goes on with the slots it holds.
+fn spawn_run_slot_growth(
+    growth: RunSlotGrowth,
+    suite: ScenarioSuite,
+    run_slots: StdArc<ScenarioRunSlots>,
+) -> AbortOnDropHandle<()> {
+    append_cucumber_log_line(&format!(
+        "scenario parallelism may grow: run_slots={} most_run_slots={} suite={suite} \
+         growth_period={RUN_SLOT_GROWTH_PERIOD:?}",
+        growth.slots(),
+        growth.most(),
+    ));
+    AbortOnDropHandle::new(nervix_primitives::task::spawn(async move {
+        let grown = grow_while_scenarios_wait(
+            growth,
+            &run_slots,
+            || TestParallelism::added_cpus(suite.step(), suite.memory_per_cpu_bytes()),
+            |grown| {
+                record_run_slots_grown(grown.run_slots.get());
+                append_cucumber_log_line(&format!(
+                    "scenario parallelism grew: run_slots={} added_cpus={} suite={suite}",
+                    grown.run_slots, grown.added_cpus
+                ));
+            },
+        )
+        .await;
+        if let Err(error) = grown {
+            append_cucumber_log_line(&format!("scenario parallelism stopped growing: {error:#}"));
+        }
+    }))
+}
+
+async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
+    let ScenarioRun {
+        mut cli,
+        parallelism,
+    } = run;
     if cli.tags_filter.is_none() {
         cli.tags_filter = Some(
             "(not @client_wire_expected_failure) and (not @client_wire_tls_cost) and (not \
@@ -44356,12 +44592,13 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
     }
     let watchdog = cli.custom.watchdog.watchdog();
     let shard = cli.custom.shard.shard();
-    let concurrency_factor = cli.custom.parallelism.concurrency_factor();
-    let default_max_concurrent_scenarios = parallelism.max_concurrent_scenarios(concurrency_factor);
-    let effective_max_concurrent_scenarios = cli
-        .runner
-        .concurrency
-        .unwrap_or(default_max_concurrent_scenarios);
+    let suite = cli.custom.suite.suite();
+    let granted_cpus = parallelism.granted_cpus();
+    // The suite's own slots for the CPUs the sizing owner granted, unless `--concurrency` sets them.
+    let suite_run_slots = suite.run_slots(granted_cpus);
+    let explicit_run_slots = cli.runner.concurrency;
+    let effective_max_concurrent_scenarios = explicit_run_slots.unwrap_or(suite_run_slots.get());
+    let growth = run_slot_growth(suite, explicit_run_slots, suite_run_slots, parallelism);
     // Cucumber's cap controls task take-up, not work. All queued scenarios may enter their before
     // hooks; the harness permits below are the only run capacity charged to a scenario.
     cli.runner.concurrency = None;
@@ -44372,12 +44609,19 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
     truncate_cucumber_log();
     begin_suite_measurement(effective_max_concurrent_scenarios, watchdog.budget(), shard);
     append_cucumber_log_line(&format!(
-        "scenario parallelism: run_slots={effective_max_concurrent_scenarios} \
-         concurrency_factor={concurrency_factor} tokio_worker_threads={} suite_budget={:?} \
+        "scenario parallelism: run_slots={effective_max_concurrent_scenarios} suite={suite} \
+         suite_run_slots={suite_run_slots} granted_cpus={granted_cpus} slots_per_cpu={} \
+         runner_thread_slots={RUNNER_THREAD_SLOTS} tokio_worker_threads={} suite_budget={:?} \
+         follows_load={} memory_per_slot_bytes={} \
          freed_memory_purged_by=jemalloc_background_threads",
+        suite.slots_per_cpu(),
         parallelism.tokio_worker_threads(),
-        watchdog.budget()
+        watchdog.budget(),
+        parallelism.follows_load(),
+        suite.memory_per_slot_bytes(),
     ));
+    // Ends with this function, so a run never grows after its scenarios have finished.
+    let _growing = growth.map(|growth| spawn_run_slot_growth(growth, suite, run_slots.clone()));
     let writer = writer::Basic::raw(
         std::io::stdout(), // Output to stdout
         writer::Coloring::Auto,
