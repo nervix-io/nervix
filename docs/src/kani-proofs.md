@@ -283,6 +283,7 @@ ClickUp task. The mutation is never committed. The families were qualified this 
 | Replica progress | `>=` changed to `==` when a report is recorded | A stale report overwriting a newer one, failing the changed-flag assertion |
 | Whole-unit durations | The halfway comparison weakened | -1,500,000,000 nanoseconds written as -1 second instead of -2 |
 | Parametrizer branch shares | The remainder boundary made inclusive, then the minimum share removed in a separate run | An extra share and an overflow at the boundary, and a partition with no share after removing the minimum |
+| Branch lifetimes of published state | The arm that makes state naming no lifetime unparametrized work's own removed; a later lifetime required to be more than one ahead; a created branch leaving a later lifetime's state; a removed branch leaving its own state; each alone | Unparametrized work withdrawing its own state; the next lifetime's state withdrawn instead of left, at incarnations 15852670688344145918 and one above; a created branch leaving incarnation 14411518807585587193's state; a removed branch leaving its own |
 
 The runner itself is qualified the same way: an impossible witness, a harness missing from the
 inventory and an unwinding bound too small for the registered depth each fail the run. The proofs
